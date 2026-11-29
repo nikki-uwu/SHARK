@@ -2534,7 +2534,7 @@ public final class EtalonReplayRunner {
                 double[] rm = mul3(mul3(transpose3(rRawSamples.get(i)[j]), yInv), rAdjSamples.get(i)[j]);
                 rmList.add(rm);
             }
-            rmGt[j] = ContinuousMountingCalibrator.Companion.meanRotationSo3(rmList);
+            rmGt[j] = IkMath.INSTANCE.meanRotationSo3(rmList);
         }
         return rmGt;
     }
@@ -2544,7 +2544,7 @@ public final class EtalonReplayRunner {
         double[] rStand = new double[9];
         for (int k = 0; k < N_IMUS; k++) {
             Quaternion q = qRawStand[k];
-            ContinuousMountingCalibrator.Companion.quatToMat3(
+            IkMath.INSTANCE.quatToMat3(
                 q.getX(), q.getY(), q.getZ(), q.getW(), rStand, 0
             );
             double[] rmEst = mul3(transpose3(rStand), rotYMat(-phiRad[k]));
@@ -4157,7 +4157,7 @@ public final class EtalonReplayRunner {
                     if (ts < 55.3) continue;
                     int flags = bb.getInt(16);
                     normQuatXyzwInto(bb.getFloat(36), bb.getFloat(40), bb.getFloat(44), bb.getFloat(48), qSc);
-                    double hYaw = ContinuousMountingCalibrator.Companion.hmdYawRad(qSc[0], qSc[1], qSc[2], qSc[3]) * RAD_TO_DEG;
+                    double hYaw = IkMath.INSTANCE.hmdYawRad(qSc[0], qSc[1], qSc[2], qSc[3]) * RAD_TO_DEG;
                     for (int k = 0; k < N_IMUS; k++) {
                         int o = 120 + k * 48;
                         boolean ic = (flags & (1 << (15 + k))) != 0;
@@ -4166,7 +4166,7 @@ public final class EtalonReplayRunner {
                             bb.getFloat(o + 32), bb.getFloat(o + 36), bb.getFloat(o + 40), ic, bb.getFloat(o + 44), nowNs);
                     }
                     Quaternion qCh = rig.imus[2].getRotation();
-                    double chYaw = ContinuousMountingCalibrator.Companion.hmdYawRad(qCh.getX(), qCh.getY(), qCh.getZ(), qCh.getW()) * RAD_TO_DEG;
+                    double chYaw = IkMath.INSTANCE.hmdYawRad(qCh.getX(), qCh.getY(), qCh.getZ(), qCh.getW()) * RAD_TO_DEG;
                     chestErrAt55Deg = Math.abs(IkMath.INSTANCE.wrapDeg(chYaw - hYaw));
                     break;
                 }
