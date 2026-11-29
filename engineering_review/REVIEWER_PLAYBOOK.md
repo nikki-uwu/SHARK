@@ -31,6 +31,8 @@ Keep the **Builder** fast and unafraid during initial implementation, then run a
   2. `L2 Signal Processing & Control`
   3. `L3/L4 Real-Time 200 Hz Runtime, Memory & Lifecycle`
   4. `L5 Verification, GUI, API 26 & Build`
+- **Dynamic Full-Speed SIL Execution (No Hardcoded Small Worker Caps):**
+  - All SIL tools (`run_ref_spike_gate.py`, `run_etalon_check.py`, `run_cmu_sil_check.py`) auto-scale dynamically to available CPU/RAM instead of using hardcoded `8-10` caps: safe default keeps `>= 2` physical cores (`4` SMT threads on Windows, `>= 2` cores on Spark) and `>= 6 GB` RAM/VRAM free; pass `--max-speed` to use full power (`os.cpu_count()` on Windows, `19/20` cores on Spark, always leaving `speech-to-text` port `8002` untouched).
 - **Explicit Windows tool hints (never assume `rg` or bare `python`):**
   - Python interpreter on Windows workstation: `C:\Users\manok\anaconda3\python.exe`
   - Project JDK 17 on Windows workstation: `JAVA_HOME=E:\Development\SlimeVR\SlimeVR-Server\.tooling\jdk\jdk-17.0.21.1+2` (always set explicitly; never scan disks for `javac.exe`).
@@ -53,8 +55,11 @@ Keep the **Builder** fast and unafraid during initial implementation, then run a
 
 ---
 
-## 5. Fast-Feedback & Anti-Looping Worker Discipline
+## 5. Sub-Manager vs. Worker Dispatch & Fast-Feedback Discipline
 
+- **Manager -> Sub-Manager vs. Worker split (check `CODE_MAP.md` file sizes first; do NOT read large files in parent chat to plan):**
+  - **Worker (`Model: "pro"`):** Use only for a single short, clearly bounded job (e.g., 1 file with exact scope, or 1 build/test/Spark command).
+  - **Sub-Manager (`Model: "pro"`):** Use for any multi-file, multi-step, or large-file task. Assign the **Sub-Manager** role explicitly: learn only the minimal orientation needed, then organize and spawn as many parallel Workers (or child Sub-Managers) as needed rather than doing large reads/edits solo.
 - Use `CODE_MAP.md` or `Select-String` first to jump directly to the relevant functions instead of scanning 3,000-line files end-to-end repeatedly. Always trace callers and downstream consumers of any constant, offset, or interface you touch (e.g., checking where a SlimeVR constant is actually referenced in `HumanSkeleton`) so edits are grounded in real behavior, not assumptions.
 - Run the fast 1-10 s syntax/compile gate FIRST before any multi-minute suite or Spark sweep: `python -m py_compile <script>` (Python), `./gradlew :server:core:compileKotlin :server:core:compileTestKotlin` (Kotlin), `npx tsc --noEmit` (TypeScript/GUI), then 1 targeted test, and only then full verification.
 - Keep worker prompts clearly scoped to concrete goals and files; use parallel subagents when work genuinely splits across independent domains, and avoid unnecessary recursive fan-out on trivial localized fixes.

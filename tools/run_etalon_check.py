@@ -6,7 +6,7 @@ using `tools/EtalonReplayRunner.java` against `SlimeVR-Server/dist/slimevr.jar` 
 
 Usage examples:
   python tools/run_etalon_check.py --quick
-  python tools/run_etalon_check.py --full --layout both --workers 3 --write-baseline etalon/baseline_f322ccf0.json
+  python tools/run_etalon_check.py --full --layout both --write-baseline etalon/baseline_f322ccf0.json
   python tools/run_etalon_check.py --quick --layout 9 --compare etalon/baseline_f322ccf0.json
 """
 from __future__ import annotations
@@ -46,7 +46,8 @@ DEFAULT_CACHE_DIR = (
 
 QUICK_TAGS = ("105837", "020547", "025130", "031027")
 
-MIN_FREE_RAM_GB = 10.0
+RESERVE_RAM_GB = 6.0
+MIN_FREE_RAM_GB = RESERVE_RAM_GB
 ESTIMATED_RAM_PER_WORKER_GB = 1.0
 
 SAFETY_EXCURSION_CATEGORIES = {
@@ -106,7 +107,13 @@ def get_memory_gb() -> tuple[float | None, float | None]:
                 parts = line.split()
                 if len(parts) >= 2 and parts[1].isdigit():
                     vals[parts[0].rstrip(":")] = int(parts[1])
-            avail_kb = vals.get("MemAvailable", vals.get("MemFree"))
+            avail_kb = vals.get("MemAvailable")
+            if avail_kb is None and "MemFree" in vals:
+                avail_kb = (
+                    vals.get("MemFree", 0)
+                    + vals.get("Buffers", 0)
+                    + vals.get("Cached", 0)
+                )
             total_kb = vals.get("MemTotal")
             if avail_kb is not None and total_kb is not None:
                 return avail_kb / (1024.0 ** 2), total_kb / (1024.0 ** 2)
@@ -363,26 +370,53 @@ def discover_recordings(
     return selected, "quick"
 
 
-def bound_workers(requested: int, n_tasks: int) -> tuple[int, str]:
-    """Bound worker count so >= 10 GB physical RAM (and >= 2 POSIX cores) remain free."""
-    req = max(1, requested)
+def bound_workers(
+    requested: int | None,
+    n_tasks: int,
+    max_speed: bool = False,
+) -> tuple[int, str]:
+    """Resolve worker count via CPU + RAM scaling; explicit requested always overrides.
+
+    Safe default (max_speed=False):
+      - CPU: max(1, cpus - 4) on Windows, max(1, cpus - 2) on Linux/Spark.
+      - RAM: capped to keep >= 6.0 GB physical RAM free.
+    Max-speed (max_speed=True):
+      - CPU: all logical cores on Windows, max(1, cpus - 1) on Linux/Spark.
+      - RAM: no 6.0 GB throttle.
+    """
+    n_tasks_eff = max(1, int(n_tasks))
+    logical_cpus = os.cpu_count() or 1
+    effective_cpus = logical_cpus
+    if os.name != "nt" and hasattr(os, "sched_getaffinity"):
+        try:
+            aff = os.sched_getaffinity(0)
+            if aff:
+                effective_cpus = len(aff)
+        except Exception:
+            pass
+
     free_gb, total_gb = get_memory_gb()
-    cpu_cnt = os.cpu_count() or 4
-    max_cpus = cpu_cnt
-    if os.name != "nt":
-        avail = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else cpu_cnt
-        safe_total = max(1, cpu_cnt - 2) if cpu_cnt > 2 else cpu_cnt
-        max_cpus = min(avail, safe_total)
-    bounded = min(req, max(1, n_tasks), max_cpus)
-    note = ""
+    ram_text = f"free_ram={free_gb:.1f}/{total_gb:.1f} GB" if free_gb is not None else "free_ram=unknown"
+
+    if requested is not None:
+        workers = max(1, min(int(requested), n_tasks_eff))
+        return workers, f"mode=override(requested={int(requested)}), {ram_text}"
+
+    if max_speed:
+        cpu_cap = logical_cpus if os.name == "nt" else max(1, effective_cpus - 1)
+        workers = max(1, min(cpu_cap, n_tasks_eff))
+        return workers, f"mode=max-speed, cpu_cap={cpu_cap}/{effective_cpus}, {ram_text}"
+
+    cpu_cap = max(1, effective_cpus - 4) if os.name == "nt" else max(1, effective_cpus - 2)
+    workers = min(cpu_cap, n_tasks_eff)
     if free_gb is not None:
-        max_by_ram = max(1, int((free_gb - MIN_FREE_RAM_GB) // ESTIMATED_RAM_PER_WORKER_GB))
-        if bounded > max_by_ram:
-            bounded = max_by_ram
-        note = f"free_ram={free_gb:.1f}/{total_gb:.1f} GB, ram_cap={max_by_ram}"
+        usable_ram_gb = max(0.0, float(free_gb) - RESERVE_RAM_GB)
+        ram_cap = max(1, int(usable_ram_gb // ESTIMATED_RAM_PER_WORKER_GB))
+        workers = max(1, min(workers, ram_cap))
+        note = f"mode=safe, cpu_cap={cpu_cap}/{effective_cpus}, {ram_text}, ram_cap={ram_cap}"
     else:
-        note = "free_ram=unknown"
-    return bounded, note
+        note = f"mode=safe, cpu_cap={cpu_cap}/{effective_cpus}, {ram_text}"
+    return workers, note
 
 
 class _ProcessRegistry:
@@ -879,8 +913,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--workers",
         type=int,
-        default=3,
-        help="Max concurrent JVM replay workers, auto-bounded to keep >= 10 GB RAM free (default: 3).",
+        default=None,
+        help=(
+            "Explicit worker override (default: dynamic CPU/RAM guardrail: "
+            "max(1, cpus-4) on Windows or max(1, cpus-2) on Linux, capped to keep >= 6.0 GB RAM free)."
+        ),
+    )
+    parser.add_argument(
+        "--max-speed",
+        action="store_true",
+        help=(
+            "Bypass the 6.0 GB RAM reserve and use all logical cores on Windows "
+            "or max(1, cpus-1) on Linux/Spark."
+        ),
     )
     parser.add_argument(
         "--cache-dir",
@@ -929,6 +974,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.stride < 1:
         print(f"[ERROR] --stride must be >= 1, got {args.stride}", file=sys.stderr)
         return 2
+    if args.workers is not None and args.workers < 1:
+        print(f"[ERROR] --workers must be >= 1, got {args.workers}", file=sys.stderr)
+        return 2
 
     compare_path: Path | None = None
     baseline_data: dict[str, Any] | None = None
@@ -955,7 +1003,11 @@ def main(argv: list[str] | None = None) -> int:
             jobs.append((rec, lay, sz))
     jobs.sort(key=lambda x: (-x[2], x[0].name, -x[1]))
 
-    workers, ram_note = bound_workers(args.workers, len(jobs))
+    workers, ram_note = bound_workers(
+        args.workers,
+        len(jobs),
+        max_speed=bool(args.max_speed),
+    )
     compile_note = "recompiled" if recompiled else "cached"
     print(
         f"[EtalonCheck] mode={mode_name} | captures={len(recordings)} | layouts={layouts} | "

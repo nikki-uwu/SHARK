@@ -1,18 +1,13 @@
-"""Whole-Skeleton Live-vs-Reference Z-Score Anomaly Comparator (Library + CLI).
+"""Whole-Skeleton Live-vs-Reference Z-Score Anomaly & Continuous KPI Comparator (Library + CLI).
 
 Replays the compiled `SlimeVR-Server/dist/slimevr.jar` via `tools/EtalonReplayRunner.java`
 (`--dump-live-pose`) at native rate (`stride=1`), loads or builds the self-consistent full-rate
-offline Reference via `tools/offline_pose_reconstructor.py`, and computes a 6-metric Radar-SNR
-scorecard across all 18 skeleton bones and computed trackers:
-  1. 3D position diff (cm, med / p95 / max)
-  2. Full 3D orientation diff (deg, Total + World-Y Yaw + Bone-axis Tilt/Swing)
-  3. Per-joint local angle diff (deg, root-cause attribution)
-  4. Bone-length stretch (mm, Live vs Ref) & floor penetration (cm)
-  5. Velocity / angular-velocity / step-jump spike diff (cm/s, deg/s, cm/f, deg/f)
-  6. Normalized Z-Score / Radar-NIS + persistence CUSUM gated by Reference green/red SNR mask
-     -> Top-K ranked worst anomaly windows with timestamp, bone, channel, peak Z, cm/deg.
+offline Reference via `tools/offline_pose_reconstructor.py`, and computes both the 6-metric
+Radar-SNR scorecard across all 18 skeleton bones and the continuous Radar/Kalman KPI suite
+(`KPI-1..KPI-9` & structural `KPI-11`) supporting both `SLIMELV1` and `SLIMELV2` binary dumps
+and `.ref.npz` v1/v2 observability masks.
 
-Zero `to_delete/` imports. Pure ASCII.
+Zero scratch-directory imports. Pure ASCII.
 """
 from __future__ import annotations
 
@@ -35,7 +30,7 @@ PROJ_ROOT = TOOLS_DIR.parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from forensic_reconstruct import RAD2DEG, geodesic_deg, project_so3, q_to_mat, wrap_deg, zp_filtfilt_exact  # noqa: E402
+from forensic_reconstruct import EDGES, RAD2DEG, geodesic_deg, project_so3, q_to_mat, rot_y_mat, vertical_yaw_rad, wrap_deg, wrap_rad, zp_filtfilt_exact  # noqa: E402
 from offline_pose_reconstructor import (  # noqa: E402
     BONE_NAMES,
     load_or_build_reference,
@@ -87,8 +82,21 @@ JOINT_SPECS: list[tuple[str, int, int]] = [
 # Key bones printed in summary tables (subset highlighting trackers + computed + extremities)
 SUMMARY_BONE_INDICES: list[int] = [0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17]
 
+SLOT_NAMES: tuple[str, ...] = ("HIP", "WAIST", "CHEST", "L_TH", "R_TH", "L_SH", "R_SH", "L_UA", "R_UA")
+EDGE_NAMES: tuple[str, ...] = tuple(ed[3] for ed in EDGES)
+# (effector_label, bone_idx, imu_slot, computed_leg_idx)
+EFFECTOR_SPECS: tuple[tuple[str, int, int, int], ...] = (
+    ("HIP", 5, 0, 0),
+    ("L_KNEE", 6, 3, 1),
+    ("R_KNEE", 7, 4, 2),
+    ("L_FOOT", 10, 5, 3),
+    ("R_FOOT", 11, 6, 4),
+    ("L_WRIST", 14, 7, -1),
+    ("R_WRIST", 15, 8, -1),
+)
+
 # Per-frame SLIMELV1 binary layout (824 bytes, little-endian)
-_DUMP_DTYPE = np.dtype([
+_DUMP_DTYPE_V1 = np.dtype([
     ("t_s", "<f8"),
     ("frame_idx", "<i4"),
     ("rc", "<i4"),
@@ -100,26 +108,58 @@ _DUMP_DTYPE = np.dtype([
     ("floor_gain", "<f4"),
     ("n_green", "<i4"),
 ])
-assert _DUMP_DTYPE.itemsize == 824
+assert _DUMP_DTYPE_V1.itemsize == 824
+
+# Per-frame SLIMELV2 binary layout (1288 bytes, little-endian)
+_DUMP_DTYPE_V2 = np.dtype(
+    _DUMP_DTYPE_V1.descr + [
+        ("u_hat_live", "<f4", (8, 6)),
+        ("edge_min_eig", "<f4", (9,)),
+        ("online_mount_deg", "<f4", (7,)),
+        ("seated_applied_deg", "<f4", (9,)),
+        ("seated_est_dpm", "<f4", (9,)),
+        ("hd_weight", "<f4", (9,)),
+        ("svf_node_info", "<f4", (9,)),
+        ("computed_leg_pos", "<f4", (5, 3)),
+        ("leg_tweaks_blend", "<f4"),
+    ]
+)
+assert _DUMP_DTYPE_V2.itemsize == 1288
 
 
-def load_live_pose_dump(dump_path: str | Path) -> dict[str, Any]:
-    """Read `SLIMELV1` binary pose dump written by `EtalonReplayRunner --dump-live-pose`."""
+def load_live_pose_bin(dump_path: str | Path) -> dict[str, Any]:
+    """Read `SLIMELV2` (1288 B/f) or legacy `SLIMELV1` (824 B/f) pose dump."""
     p = Path(dump_path)
     raw = p.read_bytes()
     if len(raw) < 32:
         raise ValueError(f"Live pose dump too small: {p} ({len(raw)} B)")
     magic = raw[:8].decode("ascii", errors="replace")
-    if magic != "SLIMELV1":
-        raise ValueError(f"Invalid magic {magic!r} in {p} (expected SLIMELV1)")
-    ver, rec_bytes, n_bones, n_imus, layout, stride = np.frombuffer(raw[8:32], dtype="<i4")
-    if ver != 1 or rec_bytes != 824 or n_bones != 18 or n_imus != 9:
-        raise ValueError(
-            f"Unsupported SLIMELV1 header in {p}: ver={ver} rec={rec_bytes} bones={n_bones} imus={n_imus}"
-        )
-    arr = np.frombuffer(raw[32:], dtype=_DUMP_DTYPE)
+    ver, rec_bytes, n_bones, n_imus, layout, stride = [int(x) for x in np.frombuffer(raw[8:32], dtype="<i4")]
+    if n_bones != 18 or n_imus != 9:
+        raise ValueError(f"Unsupported skeleton dims in {p}: bones={n_bones} imus={n_imus}")
+    if magic == "SLIMELV2":
+        if ver != 2 or rec_bytes != 1288:
+            raise ValueError(f"Unsupported SLIMELV2 header in {p}: ver={ver} rec={rec_bytes}")
+        dtype = _DUMP_DTYPE_V2
+        has_v2 = True
+    elif magic == "SLIMELV1":
+        if ver != 1 or rec_bytes != 824:
+            raise ValueError(f"Unsupported SLIMELV1 header in {p}: ver={ver} rec={rec_bytes}")
+        dtype = _DUMP_DTYPE_V1
+        has_v2 = False
+    else:
+        raise ValueError(f"Invalid magic {magic!r} in {p} (expected SLIMELV2 or SLIMELV1)")
+
+    payload = memoryview(raw)[32:]
+    if len(payload) % rec_bytes != 0:
+        raise ValueError(f"Truncated {magic} payload in {p}: {len(payload)} B not divisible by {rec_bytes}")
+
+    arr = np.frombuffer(payload, dtype=dtype)
     bones = arr["bones"].astype(np.float64)
-    return {
+    out: dict[str, Any] = {
+        "magic": magic,
+        "version": int(ver),
+        "has_v2": bool(has_v2),
         "n_frames": int(len(arr)),
         "layout": int(layout),
         "stride": int(stride),
@@ -135,7 +175,29 @@ def load_live_pose_dump(dump_path: str | Path) -> dict[str, Any]:
         "live_flags": arr["live_flags"].astype(np.int32),
         "floor_gain": arr["floor_gain"].astype(np.float64),
         "n_green": arr["n_green"].astype(np.int32),
+        "u_hat_live": arr["u_hat_live"].astype(np.float64) if has_v2 else None,
+        "edge_min_eig": arr["edge_min_eig"].astype(np.float64) if has_v2 else None,
+        "online_mount_deg": arr["online_mount_deg"].astype(np.float64) if has_v2 else None,
+        "seated_applied_deg": arr["seated_applied_deg"].astype(np.float64) if has_v2 else None,
+        "seated_est_dpm": arr["seated_est_dpm"].astype(np.float64) if has_v2 else None,
+        "hd_weight": arr["hd_weight"].astype(np.float64) if has_v2 else None,
+        "svf_node_info": arr["svf_node_info"].astype(np.float64) if has_v2 else None,
+        "computed_leg_pos": arr["computed_leg_pos"].astype(np.float64) if has_v2 else None,
+        "leg_tweaks_blend": arr["leg_tweaks_blend"].astype(np.float64) if has_v2 else None,
+        "status_json": None,
     }
+    status_path = Path(str(p) + ".status.json")
+    if status_path.is_file():
+        try:
+            out["status_json"] = json.loads(status_path.read_text(encoding="utf-8"))
+        except Exception:
+            out["status_json"] = None
+    return out
+
+
+def load_live_pose_dump(dump_path: str | Path) -> dict[str, Any]:
+    """Backward-compatible alias for `load_live_pose_bin` (reads `SLIMELV2` and `SLIMELV1`)."""
+    return load_live_pose_bin(dump_path)
 
 
 def run_live_jar_replay(
@@ -148,7 +210,7 @@ def run_live_jar_replay(
     class_cache_dir: Path = DEFAULT_JAVA_CLASS_CACHE,
     slimevr_dir: Path = DEFAULT_SLIMEVR_DIR,
 ) -> dict[str, Any]:
-    """Compile EtalonReplayRunner if needed and replay `slimevr.jar` to write `SLIMELV1` dump."""
+    """Compile EtalonReplayRunner if needed and replay `slimevr.jar` to write `SLIMELV2`/`SLIMELV1` dump."""
     if not jar_path.is_file():
         raise FileNotFoundError(f"Compiled jar not found: {jar_path}")
     javac_path, java_path, _ = find_jdk_tools(slimevr_dir)
@@ -179,7 +241,7 @@ def run_live_jar_replay(
         )
     if not dump_out_path.is_file():
         raise FileNotFoundError(f"Expected live pose dump missing: {dump_out_path}")
-    live = load_live_pose_dump(dump_out_path)
+    live = load_live_pose_bin(dump_out_path)
     live["replay_wall_s"] = float(time.perf_counter() - t0)
     live["runner_stdout"] = proc.stdout.strip()
     return live
@@ -207,14 +269,20 @@ def _load_events_for_recording(events_path: Path | None, rec_id: str) -> list[di
     return out
 
 
+def _ref_has(ref: dict[str, Any], key: str) -> bool:
+    return key in ref and ref[key] is not None
+
+
 def compute_bone_snr_masks(ref: dict[str, Any], layout: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Build per-bone (N, 18) continuous green/red observability SNR (`obs_yaw_b`, `obs_pose_b`, `sigma_yaw_b`)."""
     n = int(ref["n_frames"])
-    obs_yaw = np.asarray(ref["obs_yaw"], dtype=np.float64)
-    obs_pose = np.asarray(ref["obs_pose"], dtype=np.float64)
-    sig_yaw = np.asarray(ref["sigma_yaw_deg"], dtype=np.float64)
+    obs_yaw = np.asarray(ref["obs_yaw"], dtype=np.float64) if _ref_has(ref, "obs_yaw") else np.zeros((n, 9), dtype=np.float64)
+    obs_pose = np.asarray(ref["obs_pose"], dtype=np.float64) if _ref_has(ref, "obs_pose") else np.ones((n, 9), dtype=np.float64)
+    sig_yaw = np.asarray(ref["sigma_yaw_deg"], dtype=np.float64) if _ref_has(ref, "sigma_yaw_deg") else np.full((n, 9), 45.0, dtype=np.float64)
     slot_present = np.asarray(ref["slot_present"], dtype=bool)
-    bad_global = np.asarray(ref["bad_global"], dtype=bool)
+    bad_global = np.asarray(ref["bad_global"], dtype=bool) if _ref_has(ref, "bad_global") else np.zeros(n, dtype=bool)
+    if _ref_has(ref, "pause_tracking"):
+        bad_global = bad_global | np.asarray(ref["pause_tracking"], dtype=bool)
     hmd_ok = (~bad_global).astype(np.float64)
     is_6t = (layout == 6) or bool(ref["mode_6t"])
 
@@ -361,15 +429,1255 @@ def _extract_cusum_windows(
 
 
 def _pct_stats(vals: np.ndarray, mask: np.ndarray) -> dict[str, float | None]:
-    if not np.any(mask):
+    m = np.asarray(mask, dtype=bool) & np.isfinite(vals)
+    if not np.any(m):
         return {"n": 0, "med": None, "p95": None, "max": None}
-    v = vals[mask]
+    v = vals[m]
     return {
         "n": int(len(v)),
         "med": float(np.median(v)),
         "p95": float(np.percentile(v, 95)),
         "max": float(np.max(v)),
     }
+
+
+def _err_stats(vals: np.ndarray, mask: np.ndarray, signed: bool = True) -> dict[str, Any]:
+    """Compute (n, mean [signed if signed else mag], sigma, p95 [|e|], max [|e|])."""
+    m = np.asarray(mask, dtype=bool) & np.isfinite(vals)
+    n_ok = int(np.sum(m))
+    if n_ok == 0:
+        return {"n": 0, "mean": None, "sigma": None, "p95": None, "max": None}
+    v = np.asarray(vals[m], dtype=np.float64)
+    av = np.abs(v)
+    mu = float(np.mean(v)) if signed else float(np.mean(av))
+    sig = float(np.std(v))
+    return {
+        "n": n_ok,
+        "mean": round(mu, 4),
+        "sigma": round(sig, 4),
+        "p95": round(float(np.percentile(av, 95)), 4),
+        "max": round(float(np.max(av)), 4),
+    }
+
+
+def _lock_lat_stats(latencies_s: list[float]) -> dict[str, float | None]:
+    if not latencies_s:
+        return {"p50": None, "p95": None, "max": None}
+    a = np.asarray(latencies_s, dtype=np.float64)
+    a = a[np.isfinite(a)]
+    if len(a) == 0:
+        return {"p50": None, "p95": None, "max": None}
+    return {
+        "p50": round(float(np.percentile(a, 50)), 3),
+        "p95": round(float(np.percentile(a, 95)), 3),
+        "max": round(float(np.max(a)), 3),
+    }
+
+
+def _unpack_live_flags(live_flags: np.ndarray) -> dict[str, np.ndarray]:
+    u = np.asarray(live_flags, dtype=np.int64) & 0xFFFFFFFF
+    return {
+        "spine": (u & (1 << 0)) != 0,
+        "all_green": (u & (1 << 1)) != 0,
+        "locked_green": (u & (1 << 2)) != 0,
+        "edge_green": np.stack([((u & (1 << (3 + e))) != 0) for e in range(9)], axis=1),
+        "svf_band_ok": (u & (1 << 12)) != 0,
+        "edge_slip": np.stack([((u & (1 << (13 + e))) != 0) for e in range(9)], axis=1),
+        "recenter_stab": (u & (1 << 22)) != 0,
+        "leg_tweaks_stand": (u & (1 << 23)) != 0,
+        "hmd_lost": (u & (1 << 24)) != 0,
+        "seated": (u & (1 << 25)) != 0,
+        "online_mount_active": (u & (1 << 26)) != 0,
+        "pose_guard": (u & (1 << 27)) != 0,
+        "shift": (u & (1 << 28)) != 0,
+        "swap": (u & (1 << 29)) != 0,
+    }
+
+
+def _find_true_bouts(
+    t_s: np.ndarray,
+    rc: np.ndarray,
+    mask: np.ndarray,
+    min_dur_s: float,
+    max_gap_s: float = 0.35,
+) -> list[tuple[int, int]]:
+    """Return contiguous (i0, i1) inclusive index spans where `mask` holds for >= `min_dur_s`."""
+    idx = np.where(np.asarray(mask, dtype=bool))[0]
+    if len(idx) < 2:
+        return []
+    splits = np.where((np.diff(t_s[idx]) > max_gap_s) | (rc[idx[1:]] != rc[idx[:-1]]))[0] + 1
+    out: list[tuple[int, int]] = []
+    for g in np.split(idx, splits):
+        i0, i1 = int(g[0]), int(g[-1])
+        if float(t_s[i1] - t_s[i0]) >= min_dur_s:
+            out.append((i0, i1))
+    return out
+
+
+def _first_sustained_true(t_seg: np.ndarray, ok_seg: np.ndarray, hold_s: float) -> int | None:
+    """Return earliest local index where `ok_seg` remains continuously True for >= `hold_s`."""
+    n_seg = len(ok_seg)
+    i = 0
+    while i < n_seg:
+        if not ok_seg[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n_seg and ok_seg[j + 1]:
+            j += 1
+        if float(t_seg[j] - t_seg[i]) >= hold_s:
+            return i
+        i = j + 1
+    return None
+
+
+def _hmd_forward_yaw_rad(rot_mat: np.ndarray) -> np.ndarray:
+    """Match IkMath.hmdYawRad / offline_pose_reconstructor._hmd_yaw_rad_array."""
+    fx, fz = -rot_mat[:, 0, 2], -rot_mat[:, 2, 2]
+    hn = np.hypot(fx, fz)
+    ux, uz = rot_mat[:, 0, 1], rot_mat[:, 2, 1]
+    yaw_fwd = np.arctan2(-fx, -fz)
+    yaw_fb = np.arctan2(-ux, -uz)
+    return wrap_rad(np.where(hn >= 0.25, yaw_fwd, yaw_fb))
+
+
+def _load_resets_jsonl(ref: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    candidates: list[Path] = []
+    slimebin_str = ref.get("slimebin_path")
+    if slimebin_str:
+        bp = Path(str(slimebin_str))
+        candidates.append(bp.with_name(bp.stem + "_resets.jsonl"))
+    rec_id = str(ref.get("rec_id", ""))
+    if rec_id:
+        stem = Path(rec_id).stem
+        candidates.append(PROJ_ROOT / "sessions_highrate" / f"{stem}_resets.jsonl")
+    for p in candidates:
+        if p.is_file():
+            out: dict[int, dict[str, Any]] = {}
+            for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                ln_s = ln.strip()
+                if not ln_s:
+                    continue
+                try:
+                    obj = json.loads(ln_s)
+                    if "resetCounter" in obj:
+                        out[int(obj["resetCounter"])] = obj
+                except Exception:
+                    continue
+            return out
+    return {}
+
+
+def _extract_ref_context(ref: dict[str, Any], idx: np.ndarray, layout: int) -> dict[str, Any]:
+    """Extract reference masks & derived context with graceful v1/v2 `.ref.npz` fallback."""
+    n_ref = int(ref["n_frames"])
+    n = len(idx)
+    is_6t = (layout == 6) or bool(ref.get("mode_6t", False))
+    slot_present = np.asarray(ref["slot_present"], dtype=bool)
+    active_slot_mask = slot_present.copy()
+    if is_6t:
+        active_slot_mask[1] = False
+        active_slot_mask[7:9] = False
+
+    active_edge_mask = np.zeros(8, dtype=bool)
+    for ei, (_, pe, ce, _) in enumerate(EDGES[:8]):
+        active_edge_mask[ei] = bool(active_slot_mask[pe] and active_slot_mask[ce])
+
+    active_bone_mask = np.ones(18, dtype=bool)
+    for bi, sk in ((4, 1), (6, 3), (7, 4), (8, 5), (9, 6), (10, 5), (11, 6), (12, 7), (13, 8), (14, 7), (15, 8)):
+        if bi == 4 and is_6t:
+            active_bone_mask[bi] = bool(active_slot_mask[0] and active_slot_mask[2])
+        else:
+            active_bone_mask[bi] = bool(active_slot_mask[sk])
+    active_bone_mask[16] = bool(active_slot_mask[3] and active_slot_mask[5])
+    active_bone_mask[17] = bool(active_slot_mask[4] and active_slot_mask[6])
+    active_joint_mask = np.array([bool(active_bone_mask[p_b] and active_bone_mask[c_b]) for _, c_b, p_b in JOINT_SPECS], dtype=bool)
+
+    fresh = np.asarray(ref["fresh"], dtype=bool)[idx] if _ref_has(ref, "fresh") else np.ones((n, 9), dtype=bool)
+    imu_connected = np.asarray(ref["imu_connected"], dtype=bool)[idx] if _ref_has(ref, "imu_connected") else fresh.copy()
+    imu_age_ms = np.asarray(ref["imu_age_ms"], dtype=np.float64)[idx] if _ref_has(ref, "imu_age_ms") else np.zeros((n, 9), dtype=np.float64)
+
+    bad_global = np.asarray(ref["bad_global"], dtype=bool)[idx] if _ref_has(ref, "bad_global") else np.zeros(n, dtype=bool)
+    pause_tracking = np.asarray(ref["pause_tracking"], dtype=bool)[idx] if _ref_has(ref, "pause_tracking") else np.zeros(n, dtype=bool)
+    native_connected = np.asarray(ref["native_connected"], dtype=bool)[idx] if _ref_has(ref, "native_connected") else np.ones((n, 3), dtype=bool)
+    native_age_ms = np.asarray(ref["native_age_ms"], dtype=np.float64)[idx] if _ref_has(ref, "native_age_ms") else np.zeros((n, 3), dtype=np.float64)
+    hmd_stale = (~native_connected[:, 0]) | (native_age_ms[:, 0] > 50.0)
+    bad_global_eff = bad_global | pause_tracking | hmd_stale
+
+    is_upright = np.asarray(ref["is_upright_obs"], dtype=bool)[idx] if _ref_has(ref, "is_upright_obs") else np.ones(n, dtype=bool)
+    is_sit = np.asarray(ref["is_sit_chair"], dtype=bool)[idx] if _ref_has(ref, "is_sit_chair") else np.zeros(n, dtype=bool)
+    is_kneel = np.asarray(ref["is_kneel"], dtype=bool)[idx] if _ref_has(ref, "is_kneel") else np.zeros(n, dtype=bool)
+    propped_lying = np.asarray(ref["propped_lying_mask"], dtype=bool)[idx] if _ref_has(ref, "propped_lying_mask") else np.zeros(n, dtype=bool)
+    is_lying_raw = np.asarray(ref["is_lying"], dtype=bool)[idx] if _ref_has(ref, "is_lying") else np.zeros(n, dtype=bool)
+    is_lying = is_lying_raw | propped_lying
+
+    obs_yaw = np.asarray(ref["obs_yaw"], dtype=np.float64)[idx] if _ref_has(ref, "obs_yaw") else np.zeros((n, 9), dtype=np.float64)
+    obs_mount = np.asarray(ref["obs_mount"], dtype=np.float64)[idx] if _ref_has(ref, "obs_mount") else np.zeros((n, 9), dtype=np.float64)
+    obs_pose = np.asarray(ref["obs_pose"], dtype=np.float64)[idx] if _ref_has(ref, "obs_pose") else np.ones((n, 9), dtype=np.float64)
+    obs_strap = np.asarray(ref["obs_strap"], dtype=np.float64)[idx] if _ref_has(ref, "obs_strap") else (obs_pose * fresh.astype(np.float64))
+    dcs_w = np.asarray(ref["dcs_w"], dtype=np.float64)[idx] if _ref_has(ref, "dcs_w") else np.ones((n, 9), dtype=np.float64)
+    sigma_yaw_deg = np.asarray(ref["sigma_yaw_deg"], dtype=np.float64)[idx] if _ref_has(ref, "sigma_yaw_deg") else np.full((n, 9), 45.0, dtype=np.float64)
+    yaw_drift_deg = np.asarray(ref["yaw_drift_deg"], dtype=np.float64)[idx] if _ref_has(ref, "yaw_drift_deg") else np.zeros((n, 9), dtype=np.float64)
+
+    has_m_ref = _ref_has(ref, "m_ref_deg")
+    m_ref_deg = np.asarray(ref["m_ref_deg"], dtype=np.float64)[idx] if has_m_ref else np.zeros((n, 9), dtype=np.float64)
+    has_u_hat_ref = _ref_has(ref, "u_hat")
+    u_hat_ref = np.asarray(ref["u_hat"], dtype=np.float64)[idx] if has_u_hat_ref else None
+
+    if _ref_has(ref, "unobservable_mask"):
+        um_raw = np.asarray(ref["unobservable_mask"], dtype=bool)[idx]
+        if um_raw.ndim == 1:
+            unobs_global = um_raw | bad_global_eff
+            unobs_slot = unobs_global[:, None] | (~fresh)
+        else:
+            unobs_slot = um_raw | bad_global_eff[:, None] | (~fresh)
+            unobs_global = (
+                np.all(um_raw[:, active_slot_mask], axis=1) if np.any(active_slot_mask) else np.zeros(n, dtype=bool)
+            ) | bad_global_eff
+    else:
+        unobs_global = is_sit | is_kneel | is_lying | bad_global_eff
+        unobs_slot = unobs_global[:, None] | (~fresh) | (obs_yaw < 0.25)
+
+    # Frame alignment check: exclude xfer_* pre-mount and batch_mount unmounted segments
+    seg_bounds = ref.get("segment_boundaries") or []
+    if seg_bounds:
+        aligned_full = np.zeros(n_ref, dtype=bool)
+        for sb in seg_bounds:
+            s0 = max(0, int(sb.get("s0", 0)))
+            s1 = min(n_ref, int(sb.get("s1", n_ref)))
+            msrc = str(sb.get("mount_src", ""))
+            if msrc.startswith(("explicit_", "post_mount_", "native_prior_")):
+                aligned_full[s0:s1] = True
+        frame_aligned = aligned_full[idx]
+    else:
+        frame_aligned = np.ones(n, dtype=bool)
+
+    # Map slot-level dcs_w and fresh onto the 18 skeleton bones
+    dcs_w_b = np.ones((n, 18), dtype=np.float64)
+    fresh_b = np.ones((n, 18), dtype=bool)
+    hmd_ok = ~bad_global_eff
+    fresh_b[:, 0] = hmd_ok
+    fresh_b[:, 1] = hmd_ok & fresh[:, 2]
+    dcs_w_b[:, 1] = dcs_w[:, 2]
+    for bi in (2, 3):
+        dcs_w_b[:, bi] = dcs_w[:, 2]
+        fresh_b[:, bi] = fresh[:, 2]
+    if is_6t or not slot_present[1]:
+        dcs_w_b[:, 4] = np.minimum(dcs_w[:, 0], dcs_w[:, 2])
+        fresh_b[:, 4] = fresh[:, 0] & fresh[:, 2]
+    else:
+        dcs_w_b[:, 4] = dcs_w[:, 1]
+        fresh_b[:, 4] = fresh[:, 1]
+    dcs_w_b[:, 5] = dcs_w[:, 0]
+    fresh_b[:, 5] = fresh[:, 0]
+    for bi, sk in ((6, 3), (7, 4), (8, 5), (9, 6), (10, 5), (11, 6), (12, 7), (13, 8), (14, 7), (15, 8)):
+        dcs_w_b[:, bi] = dcs_w[:, sk]
+        fresh_b[:, bi] = fresh[:, sk]
+    dcs_w_b[:, 16] = np.minimum(dcs_w[:, 3], dcs_w[:, 5])
+    fresh_b[:, 16] = fresh[:, 3] & fresh[:, 5]
+    dcs_w_b[:, 17] = np.minimum(dcs_w[:, 4], dcs_w[:, 6])
+    fresh_b[:, 17] = fresh[:, 4] & fresh[:, 6]
+
+    # HMD angular velocity, horizontal speed & HMD-vs-Chest gaze offset
+    t_s = np.asarray(ref["t_s"], dtype=np.float64)[idx]
+    ref_omega_0 = np.asarray(ref["bone_ang_vel_deg_s"], dtype=np.float64)[idx, 0]
+    omega_head_deg_s = np.linalg.norm(ref_omega_0, axis=-1)
+
+    if _ref_has(ref, "native_pos"):
+        ph = np.asarray(ref["native_pos"], dtype=np.float64)[idx, 0]
+    else:
+        ph = np.asarray(ref["bone_head_pos"], dtype=np.float64)[idx, 0]
+    dt_med = float(np.median(np.diff(t_s[:min(400, n)]))) if n > 1 else 0.00625
+    h_lag = max(1, int(round(0.20 / max(dt_med, 1e-3))))
+    i0_v = np.maximum(0, np.arange(n) - h_lag)
+    i1_v = np.minimum(n - 1, np.arange(n) + h_lag)
+    dt_v = np.maximum(t_s[i1_v] - t_s[i0_v], 1e-3)
+    hmd_speed_mps = np.where(~bad_global_eff, np.hypot(ph[i1_v, 0] - ph[i0_v, 0], ph[i1_v, 2] - ph[i0_v, 2]) / dt_v, 0.0)
+
+    if _ref_has(ref, "native_rot"):
+        rh = q_to_mat(np.asarray(ref["native_rot"], dtype=np.float64)[idx, 0])
+    else:
+        rh = np.asarray(ref["bone_rot"], dtype=np.float64)[idx, 0]
+    r_ch = np.asarray(ref["bone_rot"], dtype=np.float64)[idx, 3]
+    gaze_diff_deg = np.abs(wrap_deg((_hmd_forward_yaw_rad(rh) - _hmd_forward_yaw_rad(r_ch)) * RAD2DEG))
+
+    return {
+        "is_6t": is_6t,
+        "slot_present": slot_present,
+        "active_slot_mask": active_slot_mask,
+        "active_edge_mask": active_edge_mask,
+        "active_bone_mask": active_bone_mask,
+        "active_joint_mask": active_joint_mask,
+        "fresh": fresh,
+        "fresh_b": fresh_b,
+        "imu_connected": imu_connected,
+        "imu_age_ms": imu_age_ms,
+        "bad_global": bad_global,
+        "bad_global_eff": bad_global_eff,
+        "is_upright": is_upright,
+        "is_sit": is_sit,
+        "is_kneel": is_kneel,
+        "propped_lying": propped_lying,
+        "is_lying": is_lying,
+        "obs_yaw": obs_yaw,
+        "obs_mount": obs_mount,
+        "obs_strap": obs_strap,
+        "obs_pose": obs_pose,
+        "dcs_w": dcs_w,
+        "dcs_w_b": dcs_w_b,
+        "sigma_yaw_deg": sigma_yaw_deg,
+        "yaw_drift_deg": yaw_drift_deg,
+        "has_m_ref": has_m_ref,
+        "m_ref_deg": m_ref_deg,
+        "has_u_hat_ref": has_u_hat_ref,
+        "u_hat_ref": u_hat_ref,
+        "unobs_global": unobs_global,
+        "unobs_slot": unobs_slot,
+        "frame_aligned": frame_aligned,
+        "omega_head_deg_s": omega_head_deg_s,
+        "hmd_speed_mps": hmd_speed_mps,
+        "gaze_diff_deg": gaze_diff_deg,
+    }
+
+
+def _compute_reset_evals(
+    ref: dict[str, Any],
+    live: dict[str, Any],
+    active_slot_mask: np.ndarray,
+) -> dict[str, Any]:
+    """Score hardware reset delta_psi jumps against pre-reset live applied_yaw_deg."""
+    empty = {
+        "n_resets_total": 0,
+        "n_yaw_eval_resets": 0,
+        "stats": {"n": 0, "mean": None, "sigma": None, "p95": None, "max": None},
+        "events": [],
+    }
+    if not (_ref_has(ref, "imu_adj_rot") and _ref_has(ref, "rc")):
+        return empty
+    rc_full = np.asarray(ref["rc"], dtype=np.int32)
+    breaks = np.where(rc_full[1:] != rc_full[:-1])[0] + 1
+    if len(breaks) == 0:
+        return empty
+
+    t_full = np.asarray(ref["t_s"], dtype=np.float64)
+    fresh_full = np.asarray(ref["fresh"], dtype=bool) if _ref_has(ref, "fresh") else np.ones((len(rc_full), 9), dtype=bool)
+    r_adj_q = np.asarray(ref["imu_adj_rot"], dtype=np.float64)
+    has_raw = _ref_has(ref, "imu_raw_rot")
+    r_raw_q = np.asarray(ref["imu_raw_rot"], dtype=np.float64) if has_raw else None
+    rst_map = _load_resets_jsonl(ref)
+
+    live_idx = np.asarray(live["frame_idx"], dtype=np.int64)
+    live_rc = np.asarray(live["rc"], dtype=np.int32)
+    live_app = np.asarray(live["applied_yaw_deg"], dtype=np.float64)
+
+    events_out: list[dict[str, Any]] = []
+    yaw_err_samples: list[float] = []
+    for b in breaks:
+        rc_old = int(rc_full[b - 1])
+        rc_new = int(rc_full[b])
+        i0 = b - 2 if (b >= 2 and rc_full[b - 2] == rc_old) else b - 1
+        i1 = b + 2 if (b + 2 < len(rc_full) and rc_full[b + 2] == rc_new) else b
+
+        pre_live_candidates = np.where((live_idx < b) & (live_rc == rc_old))[0]
+        if len(pre_live_candidates) == 0:
+            continue
+        li_pre = int(pre_live_candidates[-1])
+
+        r_pre = q_to_mat(r_adj_q[i0])
+        r_post = q_to_mat(r_adj_q[i1])
+        dR = np.einsum("kij,klj->kil", r_post, r_pre)
+        dpsi = wrap_deg(vertical_yaw_rad(dR) * RAD2DEG)
+        Rt = np.einsum("kij,kjl->kil", rot_y_mat(-np.radians(dpsi)), dR)
+        tr = np.clip(0.5 * (Rt[:, 0, 0] + Rt[:, 1, 1] + Rt[:, 2, 2] - 1.0), -1.0, 1.0)
+        att_deg = np.degrees(np.arccos(tr))
+        if r_raw_q is not None:
+            raw_step = geodesic_deg(q_to_mat(r_raw_q[i1]), q_to_mat(r_raw_q[i0]))
+        else:
+            raw_step = np.zeros(9, dtype=np.float64)
+
+        r_info = rst_map.get(rc_new, {})
+        r_type = str(r_info.get("type", "unknown")).lower()
+        r_src = str(r_info.get("source", "unknown"))
+
+        valid_slots = (
+            active_slot_mask
+            & fresh_full[i0]
+            & fresh_full[i1]
+            & (att_deg < 1.0)
+            & (raw_step < 3.0)
+            & (r_type != "mounting")
+        )
+        # Prefer pure yaw resets when type is explicitly known; allow clean full resets only if <1 deg tilt
+        is_yaw_eval = bool(np.any(valid_slots)) and (r_type in ("yaw", "unknown"))
+        slot_errs: dict[str, float] = {}
+        pre_app = live_app[li_pre]
+        for k in range(9):
+            if valid_slots[k]:
+                err_k = float(wrap_deg(pre_app[k] - dpsi[k]))
+                slot_errs[SLOT_NAMES[k]] = round(err_k, 3)
+                if is_yaw_eval and np.isfinite(err_k):
+                    yaw_err_samples.append(err_k)
+
+        mae = float(np.mean([abs(v) for v in slot_errs.values()])) if slot_errs else None
+        events_out.append({
+            "t_s": round(float(t_full[b]), 3),
+            "frame_idx": int(b),
+            "rc_old": rc_old,
+            "rc_new": rc_new,
+            "type": r_type,
+            "source": r_src,
+            "is_yaw_eval": is_yaw_eval,
+            "n_valid_slots": int(np.sum(valid_slots)),
+            "mae_deg": round(mae, 3) if mae is not None else None,
+            "delta_psi_deg": {SLOT_NAMES[k]: round(float(dpsi[k]), 2) for k in range(9) if active_slot_mask[k]},
+            "slot_err_deg": slot_errs,
+        })
+
+    arr_e = np.asarray(yaw_err_samples, dtype=np.float64)
+    return {
+        "n_resets_total": int(len(events_out)),
+        "n_yaw_eval_resets": int(sum(1 for ev in events_out if ev["is_yaw_eval"])),
+        "stats": _err_stats(arr_e, np.ones(len(arr_e), dtype=bool), signed=True) if len(arr_e) else _err_stats(np.zeros(0), np.zeros(0, dtype=bool)),
+        "events": events_out,
+    }
+
+
+def _compute_kpis(
+    ref: dict[str, Any],
+    live: dict[str, Any],
+    idx: np.ndarray,
+    layout: int,
+    t_s: np.ndarray,
+    dt: np.ndarray,
+    rc: np.ndarray,
+    live_head: np.ndarray,
+    live_tail: np.ndarray,
+    live_rot: np.ndarray,
+    ref_head: np.ndarray,
+    ref_tail: np.ndarray,
+    ref_rot: np.ndarray,
+    oy_b: np.ndarray,
+    op_b: np.ndarray,
+    local_diff_deg: np.ndarray,
+    live_stretch_mm: np.ndarray,
+    pen_live_cm: np.ndarray,
+    y_floor_m: float,
+    good_step: np.ndarray,
+    step_rot_err_deg: np.ndarray,
+    dR_live_step_deg: np.ndarray,
+    dR_ref_step_deg: np.ndarray,
+    raw_nans: int,
+) -> dict[str, Any]:
+    """Compute continuous Radar/Kalman KPIs covering Pillars A, B, C, and structural D."""
+    n = len(t_s)
+    has_v2 = bool(live.get("has_v2", False))
+    flags = _unpack_live_flags(live["live_flags"])
+    ctx = _extract_ref_context(ref, idx, layout)
+
+    active_slot_mask = ctx["active_slot_mask"]
+    active_edge_mask = ctx["active_edge_mask"]
+    active_bone_mask = ctx["active_bone_mask"]
+    active_joint_mask = ctx["active_joint_mask"]
+    fresh = ctx["fresh"]
+    fresh_b = ctx["fresh_b"]
+    bad_global_eff = ctx["bad_global_eff"]
+    is_upright = ctx["is_upright"]
+    is_sit = ctx["is_sit"]
+    is_kneel = ctx["is_kneel"]
+    is_lying = ctx["is_lying"]
+    obs_yaw = ctx["obs_yaw"]
+    obs_mount = ctx["obs_mount"]
+    obs_strap = ctx["obs_strap"]
+    obs_pose = ctx["obs_pose"]
+    dcs_w = ctx["dcs_w"]
+    dcs_w_b = ctx["dcs_w_b"]
+    sigma_yaw_deg = ctx["sigma_yaw_deg"]
+    yaw_drift_deg = ctx["yaw_drift_deg"]
+    m_ref_deg = ctx["m_ref_deg"]
+    u_hat_ref = ctx["u_hat_ref"]
+    unobs_slot = ctx["unobs_slot"]
+    frame_aligned = ctx["frame_aligned"]
+
+    app_yaw = np.asarray(live["applied_yaw_deg"], dtype=np.float64)
+    tgt_yaw = np.asarray(live["target_yaw_deg"], dtype=np.float64)
+    ah_code = np.asarray(live["ah_state_code"], dtype=np.int32)
+
+    # ------------------------------------------------------------------
+    # Pillar A: Causal Observable Accuracy (mean, sigma, p95, max)
+    # ------------------------------------------------------------------
+    # KPI-1: Heading Yaw Error E_yaw (deg)
+    e_yaw_mat = wrap_deg(app_yaw - yaw_drift_deg)
+    slot_has_yaw_truth = active_slot_mask & (np.any(obs_yaw >= 0.50, axis=0))
+    m_yaw_causal = (
+        frame_aligned[:, None]
+        & (~bad_global_eff[:, None])
+        & (~unobs_slot)
+        & is_upright[:, None]
+        & fresh
+        & (obs_yaw >= 0.70)
+        & (sigma_yaw_deg <= 6.0)
+        & slot_has_yaw_truth[None, :]
+    )
+    m_yaw_upright = (
+        frame_aligned[:, None]
+        & (~bad_global_eff[:, None])
+        & is_upright[:, None]
+        & fresh
+        & slot_has_yaw_truth[None, :]
+        & (sigma_yaw_deg <= 12.0)
+    )
+    m_yaw_high_head = m_yaw_causal & (ctx["omega_head_deg_s"][:, None] > 120.0)
+
+    e_yaw_per_slot = {
+        SLOT_NAMES[k]: _err_stats(e_yaw_mat[:, k], m_yaw_causal[:, k], signed=True)
+        for k in range(9) if active_slot_mask[k]
+    }
+    worst_yaw_slot = None
+    worst_yaw_p95 = -1.0
+    for sname, st in e_yaw_per_slot.items():
+        if st["p95"] is not None and st["p95"] > worst_yaw_p95:
+            worst_yaw_p95 = float(st["p95"])
+            worst_yaw_slot = {"slot": sname, **st}
+
+    reset_evals = _compute_reset_evals(ref, live, active_slot_mask)
+    kpi_e_yaw = {
+        "causal_walk": _err_stats(e_yaw_mat, m_yaw_causal, signed=True),
+        "all_upright": _err_stats(e_yaw_mat, m_yaw_upright, signed=True),
+        "high_omega_head": {
+            "overall": _err_stats(e_yaw_mat, m_yaw_high_head, signed=True),
+            "CHEST": _err_stats(e_yaw_mat[:, 2], m_yaw_high_head[:, 2], signed=True) if active_slot_mask[2] else _err_stats(np.zeros(0), np.zeros(0, dtype=bool)),
+        },
+        "worst_slot": worst_yaw_slot,
+        "per_slot": e_yaw_per_slot,
+        "resets": reset_evals,
+    }
+
+    # KPI-2: Hold Drift-Rate Error E_drift (dpm) on bracketed sit/lie >= 60 s
+    hold_posture = (~bad_global_eff) & (is_sit | is_kneel | is_lying)
+    hold_bouts = _find_true_bouts(t_s, rc, hold_posture, min_dur_s=60.0, max_gap_s=1.0)
+    drift_errs_dpm: list[float] = []
+    bpcb_errs_dpm: list[float] = []
+    drift_bouts_info: list[dict[str, Any]] = []
+    rst_by_rc = {int(ev["rc_old"]): ev for ev in reset_evals["events"] if ev["is_yaw_eval"]}
+    seated_est_dpm = live["seated_est_dpm"] if has_v2 else None
+
+    for i0, i1 in hold_bouts:
+        rc_b = int(rc[i0])
+        if not np.any(frame_aligned[i0:i1 + 1]):
+            continue
+        t_start, t_end = float(t_s[i0]), float(t_s[i1])
+        dt_min = (t_end - t_start) / 60.0
+        if dt_min < 1.0:
+            continue
+        # Search causal SVF anchors within 15s before i0 and 15s after i1 (or yaw reset at rc_b end)
+        pre_win = (t_s >= t_start - 15.0) & (t_s <= t_start + 2.0) & (rc == rc_b) & (~bad_global_eff)
+        post_win = (t_s >= t_end - 2.0) & (t_s <= t_end + 15.0) & (rc == rc_b) & (~bad_global_eff)
+        rst_after = rst_by_rc.get(rc_b)
+        rst_matches = (rst_after is not None) and (abs(rst_after["t_s"] - t_end) <= 15.0)
+
+        for k in range(9):
+            if not slot_has_yaw_truth[k]:
+                continue
+            anc0 = pre_win & fresh[:, k] & (obs_yaw[:, k] >= 0.60) & (sigma_yaw_deg[:, k] <= 8.0)
+            if not np.any(anc0):
+                # Allow start of hold if sigma_yaw_deg is still reasonable from bridged prior
+                if fresh[i0, k] and sigma_yaw_deg[i0, k] <= 8.0:
+                    j0 = i0
+                else:
+                    continue
+            else:
+                j0 = int(np.where(anc0)[0][-1])
+
+            anc1 = post_win & fresh[:, k] & (obs_yaw[:, k] >= 0.60) & (sigma_yaw_deg[:, k] <= 8.0)
+            if np.any(anc1):
+                j1 = int(np.where(anc1)[0][0])
+                yd0, yd1 = float(yaw_drift_deg[j0, k]), float(yaw_drift_deg[j1, k])
+                ap0, ap1 = float(app_yaw[j0, k]), float(app_yaw[j1, k])
+                dt_anc_min = max(1.0, (float(t_s[j1]) - float(t_s[j0])) / 60.0)
+                src_tag = "svf_bracket"
+            elif rst_matches and SLOT_NAMES[k] in rst_after["delta_psi_deg"]:
+                yd0 = float(yaw_drift_deg[j0, k])
+                yd1 = float(rst_after["delta_psi_deg"][SLOT_NAMES[k]])
+                ap0 = float(app_yaw[j0, k])
+                ap1 = float(app_yaw[i1, k])
+                dt_anc_min = max(1.0, (float(rst_after["t_s"]) - float(t_s[j0])) / 60.0)
+                src_tag = "reset_bracket"
+            else:
+                continue
+
+            true_dpm = float(wrap_deg(yd1 - yd0)) / dt_anc_min
+            live_dpm = float(wrap_deg(ap1 - ap0)) / dt_anc_min
+            e_dpm = live_dpm - true_dpm
+            if math.isfinite(e_dpm):
+                drift_errs_dpm.append(e_dpm)
+                rec_d: dict[str, Any] = {
+                    "t0_s": round(t_start, 2),
+                    "t1_s": round(t_end, 2),
+                    "dur_min": round(dt_min, 2),
+                    "slot": SLOT_NAMES[k],
+                    "anchor": src_tag,
+                    "true_dpm": round(true_dpm, 3),
+                    "live_dpm": round(live_dpm, 3),
+                    "err_dpm": round(e_dpm, 3),
+                }
+                if seated_est_dpm is not None:
+                    est_med = float(np.median(seated_est_dpm[i0:i1 + 1, k]))
+                    if math.isfinite(est_med):
+                        b_err = est_med - true_dpm
+                        bpcb_errs_dpm.append(b_err)
+                        rec_d["seated_est_dpm"] = round(est_med, 3)
+                drift_bouts_info.append(rec_d)
+
+    arr_d = np.asarray(drift_errs_dpm, dtype=np.float64)
+    arr_b = np.asarray(bpcb_errs_dpm, dtype=np.float64)
+    kpi_e_drift = {
+        "n_hold_bouts": int(len(hold_bouts)),
+        "slope_err_dpm": _err_stats(arr_d, np.ones(len(arr_d), dtype=bool), signed=True) if len(arr_d) else _err_stats(np.zeros(0), np.zeros(0, dtype=bool)),
+        "b_pcb_err_dpm": _err_stats(arr_b, np.ones(len(arr_b), dtype=bool), signed=True) if len(arr_b) else _err_stats(np.zeros(0), np.zeros(0, dtype=bool)),
+        "bouts": drift_bouts_info[:24],
+    }
+
+    # KPI-3: Mounting Offset Error E_mount (deg vs m_ref_deg)
+    has_m_ref = ctx["has_m_ref"]
+    if has_v2 and has_m_ref:
+        om_deg = np.asarray(live["online_mount_deg"], dtype=np.float64)
+        e_mount_mat = wrap_deg(om_deg - m_ref_deg[:, :7])
+        m_mount_obs = (
+            frame_aligned[:, None]
+            & (~bad_global_eff[:, None])
+            & (~unobs_slot[:, :7])
+            & fresh[:, :7]
+            & (obs_mount[:, :7] >= 0.50)
+            & active_slot_mask[None, :7]
+        )
+        mount_per_slot = {
+            SLOT_NAMES[k]: _err_stats(e_mount_mat[:, k], m_mount_obs[:, k], signed=True)
+            for k in range(7) if active_slot_mask[k]
+        }
+        kpi_e_mount = {
+            "available": True,
+            "overall": _err_stats(e_mount_mat, m_mount_obs, signed=True),
+            "per_slot": mount_per_slot,
+        }
+    else:
+        kpi_e_mount = {
+            "available": False,
+            "reason": "requires_slimelv2_and_m_ref_deg",
+            "overall": _err_stats(np.zeros(0), np.zeros(0, dtype=bool)),
+            "per_slot": {},
+        }
+
+    # KPI-4: Strap Lever-Arm Error E_strap (cm ||u_hat_live - u_hat_ref|| in common r_adj frame)
+    shift_settle = np.zeros(n, dtype=bool)
+    for ev in (ref.get("strap_shift_events") or []):
+        t_sh = float(ev.get("t_s", -1e9))
+        shift_settle |= (np.abs(t_s - t_sh) <= 4.0)
+
+    if has_v2 and ctx["has_u_hat_ref"] and u_hat_ref is not None:
+        u_live = np.asarray(live["u_hat_live"], dtype=np.float64)
+        edge_min_eig = np.asarray(live["edge_min_eig"], dtype=np.float64)
+        u_ref_common = np.asarray(u_hat_ref[:, :8, :], dtype=np.float64).copy()
+        if has_m_ref:
+            m_rad = np.radians(m_ref_deg)
+            for ei, (_, pe, ce, _) in enumerate(EDGES[:8]):
+                if np.any(m_rad[:, pe] != 0.0):
+                    u_ref_common[:, ei, :3] = np.einsum("fij,fj->fi", rot_y_mat(-m_rad[:, pe]), u_ref_common[:, ei, :3])
+                if np.any(m_rad[:, ce] != 0.0):
+                    u_ref_common[:, ei, 3:] = np.einsum("fij,fj->fi", rot_y_mat(-m_rad[:, ce]), u_ref_common[:, ei, 3:])
+        du_vec = (u_live - u_ref_common) * 100.0
+        du_euclid_cm = np.linalg.norm(du_vec, axis=-1)
+        du_axial_cm = np.maximum(np.abs(du_vec[:, :, 1]), np.abs(du_vec[:, :, 4]))
+
+        m_strap_obs = np.zeros((n, 8), dtype=bool)
+        for ei, (_, pe, ce, _) in enumerate(EDGES[:8]):
+            if not active_edge_mask[ei]:
+                continue
+            m_strap_obs[:, ei] = (
+                frame_aligned
+                & (~bad_global_eff)
+                & (~shift_settle)
+                & fresh[:, pe]
+                & fresh[:, ce]
+                & (obs_strap[:, pe] >= 0.60)
+                & (obs_strap[:, ce] >= 0.60)
+                & (edge_min_eig[:, ei] >= 12.0)
+            )
+        strap_per_edge = {
+            EDGE_NAMES[ei]: {
+                "euclid_cm": _err_stats(du_euclid_cm[:, ei], m_strap_obs[:, ei], signed=False),
+                "axial_y_cm": _err_stats(du_axial_cm[:, ei], m_strap_obs[:, ei], signed=False),
+            }
+            for ei in range(8) if active_edge_mask[ei]
+        }
+        kpi_e_strap = {
+            "available": True,
+            "euclid_cm": _err_stats(du_euclid_cm, m_strap_obs, signed=False),
+            "axial_y_cm": _err_stats(du_axial_cm, m_strap_obs, signed=False),
+            "per_edge": strap_per_edge,
+        }
+    else:
+        kpi_e_strap = {
+            "available": False,
+            "reason": "requires_slimelv2_and_u_hat_ref",
+            "euclid_cm": _err_stats(np.zeros(0), np.zeros(0, dtype=bool), signed=False),
+            "axial_y_cm": _err_stats(np.zeros(0), np.zeros(0, dtype=bool), signed=False),
+            "per_edge": {},
+        }
+
+    # KPI-5: Full-Body IK Pose (E_local_rot 17-joint deg + E_end_xyz 7 HMD-frame cm + E_floor cm)
+    m_local_rot = np.zeros((n, len(JOINT_SPECS)), dtype=bool)
+    for ji, (_, c_b, p_b) in enumerate(JOINT_SPECS):
+        if not active_joint_mask[ji]:
+            continue
+        j_op = np.minimum(op_b[:, p_b], op_b[:, c_b])
+        j_oy = np.minimum(oy_b[:, p_b], oy_b[:, c_b])
+        j_dcs = np.minimum(dcs_w_b[:, p_b], dcs_w_b[:, c_b])
+        j_fr = fresh_b[:, p_b] & fresh_b[:, c_b]
+        m_local_rot[:, ji] = (
+            frame_aligned
+            & (~bad_global_eff)
+            & j_fr
+            & (j_op >= 0.60)
+            & (j_dcs >= 0.50)
+            & ((j_oy >= 0.60) | is_sit)
+        )
+    local_per_joint = {
+        JOINT_SPECS[ji][0]: _err_stats(local_diff_deg[:, ji], m_local_rot[:, ji], signed=False)
+        for ji in range(len(JOINT_SPECS)) if active_joint_mask[ji]
+    }
+
+    # 7 distal HMD-centered effectors (using post-LegTweaks computed_leg_pos when SLIMELV2 initialized)
+    eff_names = [sp[0] for sp in EFFECTOR_SPECS]
+    eff_err_cm = np.zeros((n, len(EFFECTOR_SPECS)), dtype=np.float64)
+    eff_mask = np.zeros((n, len(EFFECTOR_SPECS)), dtype=bool)
+    cleg = live["computed_leg_pos"] if has_v2 else None
+    live_hmd_p = live_head[:, 0, :]
+    ref_hmd_p = ref_head[:, 0, :]
+    for ei, (_, bi, sk, c_idx) in enumerate(EFFECTOR_SPECS):
+        if not active_slot_mask[sk]:
+            continue
+        p_live_eff = live_tail[:, bi, :]
+        if cleg is not None and c_idx >= 0:
+            c_pts = cleg[:, c_idx, :]
+            c_ok = np.isfinite(c_pts).all(axis=-1) & (np.linalg.norm(c_pts, axis=-1) > 1e-4)
+            p_live_eff = np.where(c_ok[:, None], c_pts, p_live_eff)
+        eff_err_cm[:, ei] = np.linalg.norm((p_live_eff - live_hmd_p) - (ref_tail[:, bi, :] - ref_hmd_p), axis=-1) * 100.0
+        eff_mask[:, ei] = (
+            frame_aligned
+            & (~bad_global_eff)
+            & fresh[:, sk]
+            & (op_b[:, bi] >= 0.60)
+            & (dcs_w_b[:, bi] >= 0.50)
+            & ((oy_b[:, bi] >= 0.60) | is_sit)
+        )
+    eff_per_node = {
+        eff_names[ei]: _err_stats(eff_err_cm[:, ei], eff_mask[:, ei], signed=False)
+        for ei in range(len(EFFECTOR_SPECS)) if active_slot_mask[EFFECTOR_SPECS[ei][2]]
+    }
+
+    # E_floor (cm): min(L_FOOT_y, R_FOOT_y) - y_floor_m during upright/squat (signed; negative = penetration)
+    l_ft_pos = live_tail[:, 10, :]
+    r_ft_pos = live_tail[:, 11, :]
+    if cleg is not None:
+        cl_ok = np.isfinite(cleg[:, 3, :]).all(axis=-1) & (np.linalg.norm(cleg[:, 3, :], axis=-1) > 1e-4)
+        cr_ok = np.isfinite(cleg[:, 4, :]).all(axis=-1) & (np.linalg.norm(cleg[:, 4, :], axis=-1) > 1e-4)
+        l_ft_pos = np.where(cl_ok[:, None], cleg[:, 3, :], l_ft_pos)
+        r_ft_pos = np.where(cr_ok[:, None], cleg[:, 4, :], r_ft_pos)
+    e_floor_cm = (np.minimum(l_ft_pos[:, 1], r_ft_pos[:, 1]) - y_floor_m) * 100.0
+    m_floor = (~bad_global_eff) & is_upright & fresh[:, 5] & fresh[:, 6]
+    floor_pen_up = np.maximum(0.0, -e_floor_cm)
+    kpi_e_pose = {
+        "E_local_rot_deg": {
+            "overall": _err_stats(local_diff_deg, m_local_rot, signed=False),
+            "per_joint": local_per_joint,
+        },
+        "E_end_xyz_cm": {
+            "overall": _err_stats(eff_err_cm, eff_mask, signed=False),
+            "per_effector": eff_per_node,
+        },
+        "E_floor_cm": {
+            **_err_stats(e_floor_cm, m_floor, signed=True),
+            "penetration_p95_cm": round(float(np.percentile(floor_pen_up[m_floor], 95)), 4) if np.any(m_floor) else None,
+            "penetration_max_cm": round(float(np.max(floor_pen_up[m_floor])), 4) if np.any(m_floor) else None,
+        },
+    }
+
+    # ------------------------------------------------------------------
+    # Pillar B: Causal Observability Acquisition (R_lock %, T_lock s)
+    # ------------------------------------------------------------------
+    # Yaw Walk Windows: contiguous W_yaw^causal >= 12.0 s with |yd_ref| >= 4 deg
+    yaw_total = 0
+    yaw_locked = 0
+    yaw_latencies: list[float] = []
+    yaw_missed: list[dict[str, Any]] = []
+    for k in range(9):
+        if not slot_has_yaw_truth[k]:
+            continue
+        w_mask = (
+            frame_aligned
+            & (~bad_global_eff)
+            & (~unobs_slot[:, k])
+            & is_upright
+            & fresh[:, k]
+            & (obs_yaw[:, k] >= 0.70)
+            & (sigma_yaw_deg[:, k] <= 6.0)
+        )
+        for i0, i1 in _find_true_bouts(t_s, rc, w_mask, min_dur_s=12.0, max_gap_s=0.45):
+            if float(np.max(np.abs(yaw_drift_deg[i0:i1 + 1, k]))) < 4.0 and float(np.max(np.abs(e_yaw_mat[i0:i1 + 1, k]))) < 4.0:
+                continue
+            yaw_total += 1
+            thr = np.maximum(2.5, 0.35 * np.abs(yaw_drift_deg[i0:i1 + 1, k]))
+            ok_seg = np.abs(e_yaw_mat[i0:i1 + 1, k]) <= thr
+            j_lock = _first_sustained_true(t_s[i0:i1 + 1], ok_seg, hold_s=3.0)
+            if j_lock is not None:
+                yaw_locked += 1
+                yaw_latencies.append(float(t_s[i0 + j_lock] - t_s[i0]))
+            else:
+                yaw_missed.append({
+                    "slot": SLOT_NAMES[k],
+                    "t0_s": round(float(t_s[i0]), 2),
+                    "t1_s": round(float(t_s[i1]), 2),
+                    "dur_s": round(float(t_s[i1] - t_s[i0]), 2),
+                })
+
+    # Strap Shift Re-Lock Windows: contiguous obs_strap >= 0.60 (>= 15.0 s) with ||du0|| >= 2.5 cm
+    strap_total = 0
+    strap_locked = 0
+    strap_latencies: list[float] = []
+    strap_missed: list[dict[str, Any]] = []
+    if has_v2 and ctx["has_u_hat_ref"] and u_hat_ref is not None:
+        for ei, (_, pe, ce, ename) in enumerate(EDGES[:8]):
+            if not active_edge_mask[ei]:
+                continue
+            w_mask = (
+                frame_aligned
+                & (~bad_global_eff)
+                & (~shift_settle)
+                & fresh[:, pe]
+                & fresh[:, ce]
+                & (obs_strap[:, pe] >= 0.60)
+                & (obs_strap[:, ce] >= 0.60)
+            )
+            for i0, i1 in _find_true_bouts(t_s, rc, w_mask, min_dur_s=15.0, max_gap_s=0.45):
+                if float(du_euclid_cm[i0, ei]) < 2.5:
+                    continue
+                strap_total += 1
+                ok_seg = du_euclid_cm[i0:i1 + 1, ei] <= 1.5
+                j_lock = _first_sustained_true(t_s[i0:i1 + 1], ok_seg, hold_s=2.0)
+                if j_lock is not None:
+                    strap_locked += 1
+                    strap_latencies.append(float(t_s[i0 + j_lock] - t_s[i0]))
+                else:
+                    strap_missed.append({
+                        "edge": ename,
+                        "t0_s": round(float(t_s[i0]), 2),
+                        "t1_s": round(float(t_s[i1]), 2),
+                        "dur_s": round(float(t_s[i1] - t_s[i0]), 2),
+                    })
+
+    # Mounting Acquisition Windows: contiguous obs_mount >= 0.50 (>= 0.65 s) with |dm0| >= 3.0 deg
+    mount_total = 0
+    mount_locked = 0
+    mount_latencies: list[float] = []
+    mount_missed: list[dict[str, Any]] = []
+    if has_v2 and has_m_ref:
+        om_deg = np.asarray(live["online_mount_deg"], dtype=np.float64)
+        for k in range(7):
+            if not active_slot_mask[k]:
+                continue
+            w_mask = (
+                frame_aligned
+                & (~bad_global_eff)
+                & (~unobs_slot[:, k])
+                & fresh[:, k]
+                & (obs_mount[:, k] >= 0.50)
+            )
+            for i0, i1 in _find_true_bouts(t_s, rc, w_mask, min_dur_s=0.65, max_gap_s=0.25):
+                if abs(float(wrap_deg(om_deg[i0, k] - m_ref_deg[i0, k]))) < 3.0:
+                    continue
+                mount_total += 1
+                thr_m = np.maximum(1.5, 0.50 * np.abs(m_ref_deg[i0:i1 + 1, k]))
+                ok_seg = np.abs(wrap_deg(om_deg[i0:i1 + 1, k] - m_ref_deg[i0:i1 + 1, k])) <= thr_m
+                j_lock = _first_sustained_true(t_s[i0:i1 + 1], ok_seg, hold_s=0.30)
+                if j_lock is not None:
+                    mount_locked += 1
+                    mount_latencies.append(float(t_s[i0 + j_lock] - t_s[i0]))
+                else:
+                    mount_missed.append({
+                        "slot": SLOT_NAMES[k],
+                        "t0_s": round(float(t_s[i0]), 2),
+                        "t1_s": round(float(t_s[i1]), 2),
+                        "dur_s": round(float(t_s[i1] - t_s[i0]), 2),
+                    })
+
+    kpi_pillar_b = {
+        "yaw_walk": {
+            "t_min_s": 12.0,
+            "n_windows": yaw_total,
+            "n_locked": yaw_locked,
+            "r_lock_pct": round(100.0 * yaw_locked / yaw_total, 2) if yaw_total > 0 else None,
+            "t_lock_s": _lock_lat_stats(yaw_latencies),
+            "missed_windows": yaw_missed[:12],
+        },
+        "strap": {
+            "available": bool(has_v2 and ctx["has_u_hat_ref"]),
+            "t_min_s": 15.0,
+            "n_windows": strap_total,
+            "n_locked": strap_locked,
+            "r_lock_pct": round(100.0 * strap_locked / strap_total, 2) if strap_total > 0 else None,
+            "t_lock_s": _lock_lat_stats(strap_latencies),
+            "missed_windows": strap_missed[:12],
+        },
+        "mount": {
+            "available": bool(has_v2 and has_m_ref),
+            "t_min_s": 0.65,
+            "n_windows": mount_total,
+            "n_locked": mount_locked,
+            "r_lock_pct": round(100.0 * mount_locked / mount_total, 2) if mount_total > 0 else None,
+            "t_lock_s": _lock_lat_stats(mount_latencies),
+            "missed_windows": mount_missed[:12],
+        },
+    }
+
+    # ------------------------------------------------------------------
+    # Pillar C: Clutter F_pull, targetZeroBleed, Supervisory FPR, T_rec & D_dropout_freeze
+    # ------------------------------------------------------------------
+    # KPI-7a: targetZeroBleed in CORRECTING
+    corr_mask = (ah_code == 1) & (~bad_global_eff)
+    bleed_frames = 0
+    bleed_events = 0
+    corr_slot_frames = 0
+    bleed_per_slot: dict[str, dict[str, Any]] = {}
+    same_rc_step = np.zeros(n, dtype=bool)
+    same_rc_step[1:] = (rc[1:] == rc[:-1]) & (ah_code[1:] == 1) & (ah_code[:-1] == 1) & (~bad_global_eff[1:])
+    for k in range(9):
+        if not active_slot_mask[k]:
+            continue
+        cm_k = corr_mask & fresh[:, k]
+        n_ck = int(np.sum(cm_k))
+        corr_slot_frames += n_ck
+        bf_k = int(np.sum(cm_k & (np.abs(app_yaw[:, k]) > 2.0) & (np.abs(tgt_yaw[:, k]) < 0.05)))
+        be_k = int(np.sum(same_rc_step[1:] & fresh[1:, k] & (np.abs(app_yaw[:-1, k]) > 2.0) & (np.abs(tgt_yaw[1:, k]) < 0.05) & (np.abs(tgt_yaw[:-1, k]) >= 0.05)))
+        bleed_frames += bf_k
+        bleed_events += be_k
+        bleed_per_slot[SLOT_NAMES[k]] = {
+            "correcting_frames": n_ck,
+            "bleed_frames": bf_k,
+            "bleed_events": be_k,
+            "rate_pct": round(100.0 * bf_k / n_ck, 4) if n_ck > 0 else 0.0,
+        }
+
+    # KPI-7b: Unobservable False-Pull F_pull across sit/lie, quiet_stand, sideways_gaze, poke_clutter
+    ah_only_yaw = wrap_deg(app_yaw - np.asarray(live["seated_applied_deg"], dtype=np.float64)) if has_v2 else app_yaw
+
+    def _eval_yaw_pull_regime(regime_mask: np.ndarray, min_dur_s: float) -> dict[str, Any]:
+        bouts = _find_true_bouts(t_s, rc, regime_mask, min_dur_s=min_dur_s, max_gap_s=0.30)
+        max_dapp = 0.0
+        max_dah = 0.0
+        max_rate_dpm = 0.0
+        for i0, i1 in bouts:
+            dur_min = max(1e-3, float(t_s[i1] - t_s[i0]) / 60.0)
+            for k in range(9):
+                if not active_slot_mask[k]:
+                    continue
+                exc = float(np.max(np.abs(wrap_deg(app_yaw[i0:i1 + 1, k] - app_yaw[i0, k]))))
+                exc_ah = float(np.max(np.abs(wrap_deg(ah_only_yaw[i0:i1 + 1, k] - ah_only_yaw[i0, k]))))
+                if exc > max_dapp:
+                    max_dapp = exc
+                if exc_ah > max_dah:
+                    max_dah = exc_ah
+                rate = exc_ah / dur_min
+                if rate > max_rate_dpm:
+                    max_rate_dpm = rate
+        return {
+            "n_bouts": int(len(bouts)),
+            "max_abs_d_app_deg": round(max_dapp, 3),
+            "max_abs_d_ah_only_deg": round(max_dah, 3),
+            "max_rate_dpm": round(max_rate_dpm, 3),
+        }
+
+    m_nonup_hold = (~bad_global_eff) & (is_sit | is_kneel | is_lying)
+    m_quiet_stand = (~bad_global_eff) & is_upright & (~flags["svf_band_ok"]) & (np.max(np.where(active_slot_mask[None, :], obs_yaw, 0.0), axis=1) < 0.35)
+    m_side_gaze = (~bad_global_eff) & is_upright & (ctx["gaze_diff_deg"] > 25.0)
+
+    # Poke clutter strap pull (cm) when dcs_w < 0.40
+    poke_max_du_cm = 0.0
+    poke_bouts_count = 0
+    if has_v2:
+        u_live = np.asarray(live["u_hat_live"], dtype=np.float64)
+        for ei, (_, pe, ce, _) in enumerate(EDGES[:8]):
+            if not active_edge_mask[ei]:
+                continue
+            m_pk = (~bad_global_eff) & ((dcs_w[:, pe] < 0.40) | (dcs_w[:, ce] < 0.40))
+            for i0, i1 in _find_true_bouts(t_s, rc, m_pk, min_dur_s=0.35, max_gap_s=0.25):
+                poke_bouts_count += 1
+                du_pk = float(np.max(np.linalg.norm(u_live[i0:i1 + 1, ei] - u_live[i0, ei], axis=-1)) * 100.0)
+                if du_pk > poke_max_du_cm:
+                    poke_max_du_cm = du_pk
+
+    # Unobservable mount pull (deg) when obs_mount < 0.25 (e.g. off-axis leans / unobs stand)
+    mount_unobs_max_dm_deg = 0.0
+    if has_v2:
+        om_deg = np.asarray(live["online_mount_deg"], dtype=np.float64)
+        for k in range(7):
+            if not active_slot_mask[k]:
+                continue
+            m_mu = (~bad_global_eff) & fresh[:, k] & (obs_mount[:, k] < 0.25)
+            for i0, i1 in _find_true_bouts(t_s, rc, m_mu, min_dur_s=2.0, max_gap_s=0.30):
+                dm_pk = float(np.max(np.abs(wrap_deg(om_deg[i0:i1 + 1, k] - om_deg[i0, k]))))
+                if dm_pk > mount_unobs_max_dm_deg:
+                    mount_unobs_max_dm_deg = dm_pk
+
+    kpi_f_pull = {
+        "target_zero_bleed": {
+            "correcting_frames": corr_slot_frames,
+            "bleed_frames": bleed_frames,
+            "bleed_events": bleed_events,
+            "rate_pct": round(100.0 * bleed_frames / corr_slot_frames, 4) if corr_slot_frames > 0 else 0.0,
+            "per_slot": bleed_per_slot,
+        },
+        "non_upright_hold": _eval_yaw_pull_regime(m_nonup_hold, min_dur_s=2.0),
+        "quiet_stand": _eval_yaw_pull_regime(m_quiet_stand, min_dur_s=2.0),
+        "sideways_gaze": _eval_yaw_pull_regime(m_side_gaze, min_dur_s=2.0),
+        "poke_strap": {
+            "available": has_v2,
+            "n_bouts": poke_bouts_count,
+            "max_du_cm": round(poke_max_du_cm, 3) if has_v2 else None,
+        },
+        "unobs_mount": {
+            "available": has_v2,
+            "max_dm_deg": round(mount_unobs_max_dm_deg, 3) if has_v2 else None,
+        },
+    }
+
+    # KPI-8: Supervisory Detector Flag Counts (slip, recenter, shift, swap)
+    slip_ev_times = [float(ev["t_s"]) for ev in (ref.get("strap_shift_events") or []) if "t_s" in ev]
+    slip_rising_total = 0
+    slip_matched_true = 0
+    slip_false_est = 0
+    slip_active_frames = 0
+    for e in range(9):
+        if e < 8 and not active_edge_mask[e]:
+            continue
+        if e == 8 and (not ctx["is_6t"] or not (active_slot_mask[0] and active_slot_mask[2])):
+            continue
+        es = flags["edge_slip"][:, e]
+        slip_active_frames += int(np.sum(es))
+        ris = np.where(np.concatenate(([bool(es[0])], es[1:] & (~es[:-1]))))[0]
+        slip_rising_total += int(len(ris))
+        for ri in ris:
+            t_r = float(t_s[ri])
+            if any(abs(t_r - ts_ev) <= 15.0 for ts_ev in slip_ev_times):
+                slip_matched_true += 1
+            else:
+                slip_false_est += 1
+
+    rc_pad_mask = np.zeros(n, dtype=bool)
+    rc_idx_live = np.where(np.concatenate(([False], rc[1:] != rc[:-1])))[0]
+    for ri in rc_idx_live:
+        rc_pad_mask |= (np.abs(t_s - t_s[ri]) <= 1.0)
+
+    rec_stab = flags["recenter_stab"]
+    rec_ris = np.where(np.concatenate(([bool(rec_stab[0])], rec_stab[1:] & (~rec_stab[:-1]))))[0] if n else np.zeros(0, dtype=np.int64)
+    rec_false_clean = int(np.sum((~ctx["bad_global"][rec_ris]) & (~flags["hmd_lost"][rec_ris]) & (~rc_pad_mask[rec_ris]))) if len(rec_ris) else 0
+    hmd_lost_fl = flags["hmd_lost"]
+    hmd_lost_events = int(np.sum(np.concatenate(([bool(hmd_lost_fl[0])], hmd_lost_fl[1:] & (~hmd_lost_fl[:-1]))))) if n else 0
+
+    sh_fl = flags["shift"]
+    sw_fl = flags["swap"]
+    status_j = live.get("status_json") or {}
+    rec_trigs_st = status_j.get("summary", {}).get("recenter_triggers") if isinstance(status_j, dict) else None
+    rec_fp_freeze = int(rec_trigs_st) if rec_trigs_st is not None else rec_false_clean
+    kpi_supervisory = {
+        "slip_rising_triggers": slip_rising_total,
+        "slip_matched_ref_shifts": slip_matched_true,
+        "slip_unmatched_triggers": slip_false_est,
+        "slip_active_frames": slip_active_frames,
+        "recenter_stab_events": int(len(rec_ris)),
+        "recenter_stab_false_clean": rec_false_clean,
+        "recenter_fp_on_freeze": rec_fp_freeze,
+        "recenter_triggers_status": rec_trigs_st,
+        "hmd_lost_events": hmd_lost_events,
+        "shift_ever_flagged": bool(np.any(sh_fl)),
+        "shift_flag_frames": int(np.sum(sh_fl)),
+        "shift_rising_events": int(np.sum(np.concatenate(([bool(sh_fl[0])], sh_fl[1:] & (~sh_fl[:-1]))))) if n else 0,
+        "swap_ever_flagged": bool(np.any(sw_fl)),
+        "swap_flag_frames": int(np.sum(sw_fl)),
+        "swap_rising_events": int(np.sum(np.concatenate(([bool(sw_fl[0])], sw_fl[1:] & (~sw_fl[:-1]))))) if n else 0,
+    }
+
+    # KPI-9: Post-Fault Lockup & Recovery Latency (T_rec s, D_dropout_freeze deg/cm)
+    # (a) D_dropout_freeze during stale RF (imu_age > 50 ms or disconnected) and HMD stall
+    stale_slot_frames = 0
+    stale_bouts = 0
+    stale_peak_pose_deg = 0.0
+    stale_peak_pos_cm = 0.0
+    stale_peak_yank_deg = 0.0
+    stale_peak_yank_cm = 0.0
+    slot_to_bone = {0: 5, 1: 4, 2: 3, 3: 6, 4: 7, 5: 8, 6: 9, 7: 12, 8: 13}
+
+    # Tilt & pos errors already computed vs ref; recompute lightweight slot-level tilt/pos for dropout check
+    for k, bi in slot_to_bone.items():
+        if not active_slot_mask[k]:
+            continue
+        st_k = ((~ctx["imu_connected"][:, k]) | (ctx["imu_age_ms"][:, k] > 50.0)) & (~bad_global_eff)
+        stale_slot_frames += int(np.sum(st_k))
+        for i0, i1 in _find_true_bouts(t_s, rc, st_k, min_dur_s=0.10, max_gap_s=0.20):
+            stale_bouts += 1
+            if frame_aligned[i0]:
+                pe_deg = float(np.max(geodesic_deg(live_rot[i0:i1 + 1, bi], ref_rot[i0:i1 + 1, bi])))
+                pe_cm = float(np.max(np.linalg.norm(live_tail[i0:i1 + 1, bi] - ref_tail[i0:i1 + 1, bi], axis=-1)) * 100.0)
+                stale_peak_pose_deg = max(stale_peak_pose_deg, pe_deg)
+                stale_peak_pos_cm = max(stale_peak_pos_cm, pe_cm)
+            # Reconnect yank within +-0.25s of i1
+            i_y1 = min(n - 1, i1 + max(1, int(round(0.25 / max(float(np.median(dt)), 1e-3)))))
+            yk_mask = good_step[i0:i_y1 + 1]
+            if np.any(yk_mask):
+                yk_deg = float(np.max(step_rot_err_deg[i0:i_y1 + 1, bi][yk_mask]))
+                d_pos = np.linalg.norm((live_tail[1:, bi] - live_tail[:-1, bi]) - (ref_tail[1:, bi] - ref_tail[:-1, bi]), axis=-1) * 100.0
+                yk_cm = float(np.max(np.concatenate(([0.0], d_pos))[i0:i_y1 + 1][yk_mask]))
+                stale_peak_yank_deg = max(stale_peak_yank_deg, yk_deg)
+                stale_peak_yank_cm = max(stale_peak_yank_cm, yk_cm)
+
+    hmd_stall_frames = int(np.sum(flags["hmd_lost"] | ctx["bad_global"]))
+    hmd_stall_peak_step_deg = 0.0
+    if np.any(flags["hmd_lost"]):
+        hl = flags["hmd_lost"]
+        for i0, i1 in _find_true_bouts(t_s, rc, hl, min_dur_s=0.05, max_gap_s=0.20):
+            i_y1 = min(n - 1, i1 + max(1, int(round(0.25 / max(float(np.median(dt)), 1e-3)))))
+            seg_d = dR_live_step_deg[i0:i_y1 + 1][:, active_bone_mask]
+            if seg_d.size:
+                hmd_stall_peak_step_deg = max(hmd_stall_peak_step_deg, float(np.max(seg_d)))
+
+    # (b) T_rec: recovery latency from dcs_w < 0.35 disturbance end until hd_weight >= 0.85 (& tilt <= 2.5 deg)
+    hd_w = live["hd_weight"] if has_v2 else None
+    t_rec_w_list: list[float] = []
+    t_rec_pose_list: list[float] = []
+    n_dist_bouts = 0
+    for k, bi in slot_to_bone.items():
+        if not active_slot_mask[k]:
+            continue
+        dist_k = (dcs_w[:, k] < 0.35) & (~bad_global_eff)
+        # Precompute tilt error for this bone
+        R_wd = np.einsum("fij,fkj->fik", live_rot[:, bi], ref_rot[:, bi])
+        y_dr = np.arctan2(R_wd[:, 0, 2] - R_wd[:, 2, 0], R_wd[:, 0, 0] + R_wd[:, 2, 2])
+        Rt_b = np.einsum("fij,fjk->fik", rot_y_mat(-y_dr), R_wd)
+        tilt_b = np.degrees(np.arccos(np.clip(0.5 * (Rt_b[:, 0, 0] + Rt_b[:, 1, 1] + Rt_b[:, 2, 2] - 1.0), -1.0, 1.0)))
+
+        for _, i1 in _find_true_bouts(t_s, rc, dist_k, min_dur_s=0.25, max_gap_s=0.20):
+            # Look ahead up to 20s within same rc for clean post-disturbance recovery span
+            j_end = i1 + 1
+            while j_end < n and rc[j_end] == rc[i1] and (t_s[j_end] - t_s[i1]) <= 20.0:
+                j_end += 1
+            if j_end <= i1 + 2:
+                continue
+            clean_post = (dcs_w[i1 + 1:j_end, k] > 0.50) & fresh[i1 + 1:j_end, k] & (~bad_global_eff[i1 + 1:j_end])
+            if not np.any(clean_post):
+                continue
+            n_dist_bouts += 1
+            j_clean0 = i1 + 1 + int(np.where(clean_post)[0][0])
+            t_clean0 = float(t_s[j_clean0])
+            if hd_w is not None:
+                ok_w = np.where((hd_w[j_clean0:j_end, k] >= 0.85) & (~bad_global_eff[j_clean0:j_end]))[0]
+                if len(ok_w):
+                    t_rec_w_list.append(float(t_s[j_clean0 + int(ok_w[0])] - t_clean0))
+            if frame_aligned[j_clean0]:
+                cond_p = (tilt_b[j_clean0:j_end] <= 2.5) & (obs_pose[j_clean0:j_end, k] >= 0.50) & (~bad_global_eff[j_clean0:j_end])
+                if hd_w is not None:
+                    cond_p &= (hd_w[j_clean0:j_end, k] >= 0.85)
+                ok_p = np.where(cond_p)[0]
+                if len(ok_p):
+                    t_rec_pose_list.append(float(t_s[j_clean0 + int(ok_p[0])] - t_clean0))
+
+    kpi_recovery = {
+        "D_dropout_freeze": {
+            "n_stale_bouts": stale_bouts,
+            "stale_slot_frames": stale_slot_frames,
+            "peak_pose_err_deg": round(stale_peak_pose_deg, 3),
+            "peak_pos_err_cm": round(stale_peak_pos_cm, 3),
+            "peak_yank_deg": round(stale_peak_yank_deg, 3),
+            "peak_yank_cm": round(stale_peak_yank_cm, 3),
+            "hmd_stall_frames": hmd_stall_frames,
+            "hmd_stall_peak_step_deg": round(hmd_stall_peak_step_deg, 3),
+        },
+        "T_rec": {
+            "n_disturbance_bouts": n_dist_bouts,
+            "n_w_recovered": int(len(t_rec_w_list)),
+            "t_unlock_w_s": _lock_lat_stats(t_rec_w_list),
+            "n_pose_recovered": int(len(t_rec_pose_list)),
+            "t_unlock_pose_s": _lock_lat_stats(t_rec_pose_list),
+        },
+    }
+
+    # ------------------------------------------------------------------
+    # Pillar D: Structural Invariants (KPI-11)
+    # ------------------------------------------------------------------
+    len_live = np.linalg.norm(live_tail[:, :16] - live_head[:, :16], axis=-1)
+    live_internal_stretch_mm = float(np.max(np.ptp(len_live, axis=0)) * 1000.0) if n > 0 else 0.0
+    clean_step = good_step[:, None] & (dcs_w_b >= 0.80) & fresh_b & active_bone_mask[None, :]
+    n_clean_steps = int(np.sum(clean_step))
+    n_c0_live_err10 = int(np.sum(clean_step & (step_rot_err_deg >= 10.0) & (dR_live_step_deg >= 10.0)))
+    n_c0_jump25 = int(np.sum(clean_step & (dR_live_step_deg >= 25.0) & (dR_ref_step_deg < 10.0)))
+    c0_spike_rate_pct = round(100.0 * n_c0_live_err10 / n_clean_steps, 5) if n_clean_steps > 0 else 0.0
+    dq_dt_deg_s = dR_live_step_deg / dt[:, None]
+
+    kpi_pillar_d = {
+        "max_stretch_mm": round(float(np.max(live_stretch_mm)), 6) if live_stretch_mm.size else 0.0,
+        "live_internal_stretch_mm": round(live_internal_stretch_mm, 6),
+        "nans": int(raw_nans),
+        "c0_spike_rate": {
+            "n_clean_bone_steps": n_clean_steps,
+            "n_step_err_ge_10deg": n_c0_live_err10,
+            "n_live_flip_ge_25deg": n_c0_jump25,
+            "rate_pct": c0_spike_rate_pct,
+            "max_clean_step_err_deg": round(float(np.max(step_rot_err_deg[clean_step])), 3) if n_clean_steps > 0 else 0.0,
+            "max_clean_live_step_deg": round(float(np.max(dR_live_step_deg[clean_step])), 3) if n_clean_steps > 0 else 0.0,
+            "max_clean_dq_dt_deg_s": round(float(np.max(dq_dt_deg_s[clean_step])), 1) if n_clean_steps > 0 else 0.0,
+        },
+    }
+
+    return {
+        "meta": {
+            "live_dump_version": int(live.get("version", 1)),
+            "has_v2_telemetry": has_v2,
+            "has_m_ref_deg": bool(has_m_ref),
+            "has_unobservable_mask": bool(_ref_has(ref, "unobservable_mask")),
+            "has_propped_lying_mask": bool(_ref_has(ref, "propped_lying_mask")),
+            "calibrated_frame_frac": round(float(np.mean(frame_aligned)), 4) if n > 0 else 0.0,
+            "unmounted_excluded_frames": int(np.sum(~frame_aligned)),
+            "bad_global_frames": int(np.sum(bad_global_eff)),
+        },
+        "pillar_a": {
+            "E_yaw": kpi_e_yaw,
+            "E_drift": kpi_e_drift,
+            "E_mount": kpi_e_mount,
+            "E_strap": kpi_e_strap,
+            "E_pose": kpi_e_pose,
+        },
+        "pillar_b": kpi_pillar_b,
+        "pillar_c": {
+            "F_pull": kpi_f_pull,
+            "supervisory_fpr": kpi_supervisory,
+            "recovery": kpi_recovery,
+        },
+        "pillar_d": kpi_pillar_d,
+    }
+
+
+def _count_live_nonfinite(live: dict[str, Any]) -> int:
+    bad = 0
+    for key in (
+        "t_s", "head_pos", "tail_pos", "quat_xyzw", "applied_yaw_deg", "target_yaw_deg", "floor_gain",
+        "u_hat_live", "edge_min_eig", "online_mount_deg", "seated_applied_deg", "seated_est_dpm",
+        "hd_weight", "svf_node_info", "computed_leg_pos", "leg_tweaks_blend",
+    ):
+        val = live.get(key)
+        if val is None:
+            continue
+        arr = np.asarray(val)
+        if np.issubdtype(arr.dtype, np.floating):
+            bad += int(np.sum(~np.isfinite(arr)))
+    return bad
 
 
 def compare_live_and_reference(
@@ -391,7 +1699,9 @@ def compare_live_and_reference(
     dt = np.diff(t_s, prepend=t_s[0] - float(np.median(np.diff(t_s[:min(400, n)]))) if n > 1 else 0.00625)
     dt = np.clip(dt, 1e-4, 0.25)
     rc = np.asarray(ref["rc"], dtype=np.int32)[idx]
-    bad_global = np.asarray(ref["bad_global"], dtype=bool)[idx]
+    bad_global = np.asarray(ref["bad_global"], dtype=bool)[idx] if _ref_has(ref, "bad_global") else np.zeros(n, dtype=bool)
+    if _ref_has(ref, "pause_tracking"):
+        bad_global = bad_global | np.asarray(ref["pause_tracking"], dtype=bool)[idx]
 
     ref_head = np.asarray(ref["bone_head_pos"], dtype=np.float64)[idx]
     ref_tail = np.asarray(ref["bone_tail_pos"], dtype=np.float64)[idx]
@@ -401,6 +1711,7 @@ def compare_live_and_reference(
     ref_lens = np.asarray(ref["bone_expected_lens"], dtype=np.float64)
     y_floor_m = float(ref["y_floor_m"])
 
+    raw_nans = _count_live_nonfinite(live)
     live_head = np.asarray(live["head_pos"], dtype=np.float64)
     live_tail = np.asarray(live["tail_pos"], dtype=np.float64)
     live_rot = q_to_mat(np.asarray(live["quat_xyzw"], dtype=np.float64))
@@ -461,21 +1772,29 @@ def compare_live_and_reference(
 
     # 5. Velocity, angular-velocity & step-jump spike diffs
     good_step = np.zeros(n, dtype=bool)
-    good_step[1:] = (dt[1:] < 0.05) & (rc[1:] == rc[:-1]) & (~bad_global[1:]) & (~bad_global[:-1])
+    if n > 1:
+        good_step[1:] = (dt[1:] < 0.05) & (rc[1:] == rc[:-1]) & (~bad_global[1:]) & (~bad_global[:-1])
     # Suppress reset/re-anchor transitions +-0.35 s around rc transitions
-    rc_idx = np.where(np.concatenate(([False], rc[1:] != rc[:-1])))[0]
+    rc_idx = np.where(np.concatenate(([False], rc[1:] != rc[:-1])))[0] if n > 1 else np.zeros(0, dtype=np.int64)
     for r_i in rc_idx:
         t_cut = t_s[r_i]
         good_step[(t_s >= t_cut - 0.35) & (t_s <= t_cut + 0.35)] = False
 
     step_pos_err_cm = np.zeros((n, 18), dtype=np.float64)
     step_rot_err_deg = np.zeros((n, 18), dtype=np.float64)
-    d_pos_live = live_tail[1:] - live_tail[:-1]
-    d_pos_ref = ref_tail[1:] - ref_tail[:-1]
-    step_pos_err_cm[1:] = np.linalg.norm(d_pos_live - d_pos_ref, axis=-1) * 100.0
-    dR_live = np.einsum("fbij,fbkj->fbik", live_rot[1:], live_rot[:-1])
-    dR_ref = np.einsum("fbij,fbkj->fbik", ref_rot[1:], ref_rot[:-1])
-    step_rot_err_deg[1:] = geodesic_deg(dR_live, dR_ref)
+    dR_live_step_deg = np.zeros((n, 18), dtype=np.float64)
+    dR_ref_step_deg = np.zeros((n, 18), dtype=np.float64)
+    if n > 1:
+        d_pos_live = live_tail[1:] - live_tail[:-1]
+        d_pos_ref = ref_tail[1:] - ref_tail[:-1]
+        step_pos_err_cm[1:] = np.linalg.norm(d_pos_live - d_pos_ref, axis=-1) * 100.0
+        dR_live = np.einsum("fbij,fbkj->fbik", live_rot[1:], live_rot[:-1])
+        dR_ref = np.einsum("fbij,fbkj->fbik", ref_rot[1:], ref_rot[:-1])
+        step_rot_err_deg[1:] = geodesic_deg(dR_live, dR_ref)
+        tr_l = np.clip(0.5 * (dR_live[:, :, 0, 0] + dR_live[:, :, 1, 1] + dR_live[:, :, 2, 2] - 1.0), -1.0, 1.0)
+        tr_r = np.clip(0.5 * (dR_ref[:, :, 0, 0] + dR_ref[:, :, 1, 1] + dR_ref[:, :, 2, 2] - 1.0), -1.0, 1.0)
+        dR_live_step_deg[1:] = np.arccos(tr_l) * RAD2DEG
+        dR_ref_step_deg[1:] = np.arccos(tr_r) * RAD2DEG
     step_pos_err_cm[~good_step] = 0.0
     step_rot_err_deg[~good_step] = 0.0
 
@@ -485,8 +1804,8 @@ def compare_live_and_reference(
     t_filt = t_s.copy()
     for r_i in rc_idx:
         t_filt[r_i:] += 1.0
-    live_pos_sm = zp_filtfilt_exact(live_tail.reshape(n, 54), t_filt, tau8, z_but).reshape(n, 18, 3)
-    live_rot_sm = project_so3(zp_filtfilt_exact(live_rot.reshape(n, 162), t_filt, tau8, z_but).reshape(n, 18, 3, 3))
+    live_pos_sm = zp_filtfilt_exact(live_tail.reshape(n, 54), t_filt, tau8, z_but).reshape(n, 18, 3) if n > 2 else live_tail.copy()
+    live_rot_sm = project_so3(zp_filtfilt_exact(live_rot.reshape(n, 162), t_filt, tau8, z_but).reshape(n, 18, 3, 3)) if n > 2 else live_rot.copy()
     live_vel = np.zeros_like(live_tail)
     live_omega = np.zeros_like(live_tail)
     seg_bounds = np.concatenate(([0], rc_idx, [n]))
@@ -540,8 +1859,6 @@ def compare_live_and_reference(
     sig_yaw_mat = np.hypot(3.5, sy_b)
 
     all_windows: list[dict[str, Any]] = []
-    # Core evaluated bones (skip redundant neck/lower-arm duplicates if parent arm already captured cleanly, keep all 18 except HEAD/LOWER_ARM?)
-    # Keep all 18 bones so nothing escapes detection
     for bi, bname in enumerate(BONE_NAMES):
         z_y = np.where(oy_b[:, bi] >= 0.50, (oy_b[:, bi] * yaw_diff_deg[:, bi]) / sig_yaw_mat[:, bi], 0.0)
         z_t = np.where(op_b[:, bi] >= 0.50, (op_b[:, bi] * tilt_diff_deg[:, bi]) / sig_tilt_b[bi], 0.0)
@@ -564,7 +1881,6 @@ def compare_live_and_reference(
         all_windows.extend(_extract_cusum_windows(t_s, dt, z_loc, local_diff_deg[:, ji], joint_obs[:, ji], rc, jname, "LOCAL_DEG", "deg"))
 
     all_windows.sort(key=lambda w: -w["rank_score"])
-    # Deduplicate overlapping windows covering exact same (bone, channel) already ranked, and match events
     ranked_top: list[dict[str, Any]] = []
     ev_list = events or []
     for w in all_windows:
@@ -588,32 +1904,68 @@ def compare_live_and_reference(
                 "obs_yaw_pct": round(100.0 * float(np.mean(oy_b[:, 12 if k == 7 else 13] >= 0.50)), 1),
                 "live_app_min_deg": round(float(np.min(app_k)), 2),
                 "live_app_max_deg": round(float(np.max(app_k)), 2),
-                "live_tgt_zero_drops": int(np.sum((np.abs(app_k[:-1]) > 2.0) & (np.abs(tgt_k[1:]) < 0.05))),
+                "live_tgt_zero_drops": int(np.sum((np.abs(app_k[:-1]) > 2.0) & (np.abs(tgt_k[1:]) < 0.05))) if n > 1 else 0,
             }
+
+    kpis = _compute_kpis(
+        ref=ref,
+        live=live,
+        idx=idx,
+        layout=layout,
+        t_s=t_s,
+        dt=dt,
+        rc=rc,
+        live_head=live_head,
+        live_tail=live_tail,
+        live_rot=live_rot,
+        ref_head=ref_head,
+        ref_tail=ref_tail,
+        ref_rot=ref_rot,
+        oy_b=oy_b,
+        op_b=op_b,
+        local_diff_deg=local_diff_deg,
+        live_stretch_mm=live_stretch_mm,
+        pen_live_cm=pen_live_cm,
+        y_floor_m=y_floor_m,
+        good_step=good_step,
+        step_rot_err_deg=step_rot_err_deg,
+        dR_live_step_deg=dR_live_step_deg,
+        dR_ref_step_deg=dR_ref_step_deg,
+        raw_nans=raw_nans,
+    )
+
+    up_pen_live = pen_live_cm[up_mask & np.isfinite(pen_live_cm)]
+    all_pen_live = pen_live_cm[np.isfinite(pen_live_cm)]
+    up_pen_ref = pen_ref_cm[up_mask & np.isfinite(pen_ref_cm)]
+    all_pen_ref = pen_ref_cm[np.isfinite(pen_ref_cm)]
+    fin_live_str = live_stretch_mm[np.isfinite(live_stretch_mm)]
+    fin_ref_str = ref_stretch_mm[np.isfinite(ref_stretch_mm)]
 
     return {
         "rec_id": ref["rec_id"],
         "layout": layout,
         "stride": int(live["stride"]),
+        "live_dump_version": int(live.get("version", 1)),
         "n_frames": n,
-        "dur_s": float(t_s[-1] - t_s[0]),
+        "dur_s": float(t_s[-1] - t_s[0]) if n > 1 else 0.0,
         "ref_algo_hash": ref["ref_algo_hash"],
         "proportions_source": ref["proportions_source"],
         "replay_wall_s": live.get("replay_wall_s", 0.0),
         "stretch_and_floor": {
-            "live_max_stretch_mm": float(np.max(live_stretch_mm)),
-            "ref_max_stretch_mm": float(np.max(ref_stretch_mm)),
+            "live_max_stretch_mm": float(np.max(fin_live_str)) if fin_live_str.size else 0.0,
+            "ref_max_stretch_mm": float(np.max(fin_ref_str)) if fin_ref_str.size else 0.0,
             "y_floor_m": y_floor_m,
-            "live_floor_pen_upright_p95_cm": float(np.percentile(pen_live_cm[up_mask], 95)) if np.any(up_mask) else 0.0,
-            "live_floor_pen_max_cm": float(np.max(pen_live_cm)),
-            "ref_floor_pen_upright_p95_cm": float(np.percentile(pen_ref_cm[up_mask], 95)) if np.any(up_mask) else 0.0,
-            "ref_floor_pen_max_cm": float(np.max(pen_ref_cm)),
+            "live_floor_pen_upright_p95_cm": float(np.percentile(up_pen_live, 95)) if up_pen_live.size else 0.0,
+            "live_floor_pen_max_cm": float(np.max(all_pen_live)) if all_pen_live.size else 0.0,
+            "ref_floor_pen_upright_p95_cm": float(np.percentile(up_pen_ref, 95)) if up_pen_ref.size else 0.0,
+            "ref_floor_pen_max_cm": float(np.max(all_pen_ref)) if all_pen_ref.size else 0.0,
         },
         "per_bone": per_bone_stats,
         "per_joint": per_joint_stats,
         "top_anomalies": ranked_top,
         "total_anomaly_windows": len(all_windows),
         "raw_arm_diagnostics": raw_arm_diag,
+        "kpis": kpis,
     }
 
 
@@ -623,11 +1975,28 @@ def _fmt_triple(st: dict[str, float | None], fmt: str = "{:.1f}") -> str:
     return f"{fmt.format(st['med']):>5s}/{fmt.format(st['p95']):>5s}/{fmt.format(st['max']):>5s}"
 
 
+def _fmt_kpi_quad(st: dict[str, Any] | None, unit: str = "") -> str:
+    if not st or st.get("n", 0) == 0 or st.get("mean") is None:
+        return f"n=0 (no samples)"
+    u = f" {unit}" if unit else ""
+    return f"n={st['n']} mu={st['mean']:+.2f} sig={st['sigma']:.2f} p95={st['p95']:.2f} max={st['max']:.2f}{u}"
+
+
+def _fmt_lock(blk: dict[str, Any]) -> str:
+    nw = blk.get("n_windows", 0)
+    if nw == 0 or blk.get("r_lock_pct") is None:
+        return f"0/{nw} (no windows)"
+    tl = blk.get("t_lock_s", {})
+    if tl.get("p50") is None:
+        return f"{blk['n_locked']}/{nw} ({blk['r_lock_pct']:.1f}%) T_lock=-/-/-"
+    return f"{blk['n_locked']}/{nw} ({blk['r_lock_pct']:.1f}%) T_lock p50/p95/max={tl.get('p50')}/{tl.get('p95')}/{tl.get('max')}s"
+
+
 def format_comparison_report(res: dict[str, Any]) -> str:
-    """Render concise Radar-SNR scorecard + Top-K ranked anomaly windows."""
+    """Render concise Radar-SNR scorecard + Top-K ranked anomaly windows + Continuous KPIs."""
     sf = res["stretch_and_floor"]
     lines = [
-        f"=== Live-vs-Reference 6-Metric Radar Scorecard: {res['rec_id']} ({res['layout']}T, stride={res['stride']}) ===",
+        f"=== Live-vs-Reference 6-Metric Radar Scorecard: {res['rec_id']} ({res['layout']}T, stride={res['stride']}, SLIMELV{res.get('live_dump_version', 1)}) ===",
         f"Frames={res['n_frames']:,d} | dur={res['dur_s']:.2f}s | props={res['proportions_source']} | "
         f"ref_hash={res['ref_algo_hash'][:12]} | jar_replay={res['replay_wall_s']:.2f}s",
         f"[4] Stretch & Floor: liveMaxStretch={sf['live_max_stretch_mm']:.6f} mm | "
@@ -681,18 +2050,57 @@ def format_comparison_report(res: dict[str, Any]) -> str:
         lines.append("")
         lines.append(f"[Note] Unmasked Arm Telemetry: {arm_str}")
 
+    kpis = res.get("kpis")
+    if kpis:
+        pa, pb, pc, pd = kpis["pillar_a"], kpis["pillar_b"], kpis["pillar_c"], kpis["pillar_d"]
+        km = kpis["meta"]
+        lines.append("")
+        lines.append(
+            f"[KPI] Continuous Radar/Kalman Scorecard (calFrac={km['calibrated_frame_frac']*100:.1f}%, "
+            f"v2={km['has_v2_telemetry']}, m_ref={km['has_m_ref_deg']}):"
+        )
+        lines.append(f"  [A] E_yaw (causalWalk):  {_fmt_kpi_quad(pa['E_yaw']['causal_walk'], 'deg')}")
+        lines.append(f"      E_yaw (allUpright):  {_fmt_kpi_quad(pa['E_yaw']['all_upright'], 'deg')}")
+        lines.append(f"      E_yaw (reset dPsi):  {_fmt_kpi_quad(pa['E_yaw']['resets']['stats'], 'deg')}")
+        lines.append(f"      E_drift (sit/lie):   {_fmt_kpi_quad(pa['E_drift']['slope_err_dpm'], 'dpm')}")
+        lines.append(f"      E_mount:             {_fmt_kpi_quad(pa['E_mount']['overall'], 'deg')}")
+        lines.append(f"      E_strap (euclid):    {_fmt_kpi_quad(pa['E_strap']['euclid_cm'], 'cm')}")
+        lines.append(f"      E_pose (local/xyz):  rot={_fmt_kpi_quad(pa['E_pose']['E_local_rot_deg']['overall'], 'deg')} | xyz={_fmt_kpi_quad(pa['E_pose']['E_end_xyz_cm']['overall'], 'cm')}")
+        lines.append(f"      E_floor:             {_fmt_kpi_quad(pa['E_pose']['E_floor_cm'], 'cm')}")
+        lines.append(f"  [B] R_lock / T_lock:     yaw={_fmt_lock(pb['yaw_walk'])} | strap={_fmt_lock(pb['strap'])} | mount={_fmt_lock(pb['mount'])}")
+        zb = pc["F_pull"]["target_zero_bleed"]
+        sfpr = pc["supervisory_fpr"]
+        rec = pc["recovery"]
+        lines.append(
+            f"  [C] targetZeroBleed={zb['rate_pct']:.3f}% ({zb['bleed_events']} ev) | "
+            f"F_pull(hold/qStand/gaze)={pc['F_pull']['non_upright_hold']['max_abs_d_app_deg']:.2f}/"
+            f"{pc['F_pull']['quiet_stand']['max_abs_d_app_deg']:.2f}/{pc['F_pull']['sideways_gaze']['max_abs_d_app_deg']:.2f} deg | "
+            f"FPR(slip/recFP/sh/sw)={sfpr['slip_unmatched_triggers']}/{sfpr['recenter_fp_on_freeze']}/"
+            f"{sfpr['shift_rising_events']}/{sfpr['swap_rising_events']}"
+        )
+        tw = rec["T_rec"]["t_unlock_w_s"]
+        tw_s = f"{tw['p95']}/{tw['max']}s" if tw.get("p95") is not None else "-/-"
+        lines.append(
+            f"      D_dropout(pose/cm)={rec['D_dropout_freeze']['peak_pose_err_deg']:.1f}deg/"
+            f"{rec['D_dropout_freeze']['peak_pos_err_cm']:.1f}cm | T_rec(w p95/max)={tw_s}"
+        )
+        lines.append(
+            f"  [D] maxStretch={pd['max_stretch_mm']:.6f}mm (internal={pd['live_internal_stretch_mm']:.6f}mm) | "
+            f"nans={pd['nans']} | c0_spike_rate={pd['c0_spike_rate']['rate_pct']:.5f}%"
+        )
+
     return "\n".join(lines)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Whole-Skeleton Live-vs-Reference Z-Score Anomaly Comparator")
+    ap = argparse.ArgumentParser(description="Whole-Skeleton Live-vs-Reference Z-Score Anomaly & Continuous KPI Comparator")
     ap.add_argument("slimebin", help="Path to .slimebin recording")
     ap.add_argument("--layout", default="auto", choices=("auto", "9", "6"), help="Replay tracker layout (default: auto)")
     ap.add_argument("--stride", type=int, default=1, help="Replay frame stride (default: 1)")
     ap.add_argument("--cache-dir", type=Path, default=None, help="Offline reference cache directory")
     ap.add_argument("--force-ref", action="store_true", help="Force offline reference rebuild")
-    ap.add_argument("--live-dump", type=Path, default=None, help="Existing SLIMELV1 binary dump to skip Java replay")
-    ap.add_argument("--save-dump", type=Path, default=None, help="Optional path to persist SLIMELV1 dump")
+    ap.add_argument("--live-dump", "--live-bin", dest="live_dump", type=Path, default=None, help="Existing SLIMELV2/SLIMELV1 binary dump to skip Java replay")
+    ap.add_argument("--save-dump", type=Path, default=None, help="Optional path to persist SLIMELV2/SLIMELV1 dump")
     ap.add_argument("--jar", type=Path, default=DEFAULT_JAR, help="Path to compiled slimevr.jar (default: SlimeVR-Server/dist/slimevr.jar)")
     ap.add_argument("--events", type=Path, default=DEFAULT_EVENTS, help="Optional events.csv for window annotation")
     ap.add_argument("--top-k", type=int, default=12, help="Number of worst anomaly windows to list (default: 12)")
@@ -713,16 +2121,16 @@ def main() -> None:
 
     jar_path = resolve_input_path(args.jar) if args.jar != DEFAULT_JAR else DEFAULT_JAR
     if args.live_dump is not None:
-        live = load_live_pose_dump(resolve_input_path(args.live_dump))
+        live = load_live_pose_bin(resolve_input_path(args.live_dump))
     elif args.save_dump is not None:
         args.save_dump.parent.mkdir(parents=True, exist_ok=True)
         live = run_live_jar_replay(slime_path, args.save_dump, layout=layout, stride=args.stride, jar_path=jar_path)
     else:
-        tmp_parent = None
-        if os.name != "nt":
-            tmp_parent = PROJ_ROOT / "to_delete"
+        env_tmp = os.environ.get("SLIMEVR_TMP_DIR", "").strip()
+        tmp_parent = Path(env_tmp) if env_tmp else None
+        if tmp_parent is not None:
             tmp_parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="slime_live_dump_", dir=tmp_parent) as tmpdir:
+        with tempfile.TemporaryDirectory(prefix="slimevr_live_cmp_", dir=tmp_parent) as tmpdir:
             tmp_bin = Path(tmpdir) / f"{slime_path.stem}_{layout}t.slimepose"
             live = run_live_jar_replay(slime_path, tmp_bin, layout=layout, stride=args.stride, jar_path=jar_path)
 
@@ -734,7 +2142,7 @@ def main() -> None:
 
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(res, indent=2) + "\n", encoding="ascii")
+        args.json_out.write_text(json.dumps(res, indent=2, allow_nan=False) + "\n", encoding="ascii")
         print(f"\nSaved scorecard JSON: {args.json_out}")
 
 

@@ -398,6 +398,7 @@ def solve_batch_mount_offline(
     r_hmd: np.ndarray,
     r_raw: np.ndarray,
     conn_mask: np.ndarray,
+    global_stand_hmd_y: float = 0.0,
 ) -> dict[str, Any]:
     """Offline SmartStand + planar squat/arm-circle mounting solver (mirrors ContinuousMountingCalibrator)."""
     n = len(t)
@@ -447,6 +448,12 @@ def solve_batch_mount_offline(
         if mean_om < 12.0 and score < best_score:
             best_score = score
             best_s = s0
+
+    if (best_score >= 1e18) or (global_stand_hmd_y > 0.80 and hmd_p90 < global_stand_hmd_y - 0.25):
+        return {
+            "psi": np.zeros(9), "L_mount": np.broadcast_to(np.eye(3), (9, 3, 3)).copy(),
+            "conf": np.zeros(9, dtype=bool), "peaks": np.zeros(9), "plans": np.zeros(9),
+        }
 
     hy_full = _hmd_yaw_rad_array(rhs)
     hy_stand = math.atan2(
@@ -664,7 +671,7 @@ def load_calibrated_session(
     r_adj = q_to_mat(d["imu_adj_rot"])
     a_raw = d["imu_lin_acc"].astype(np.float64)
 
-    # Global discontinuity / HMD-freeze detection
+    # Global discontinuity / HMD-freeze / pause / stale-HMD detection
     dp_hmd = np.linalg.norm(np.diff(ph_raw, axis=0, prepend=ph_raw[0:1]), axis=-1)
     dq_hmd = geodesic_deg(rh_raw, np.concatenate([rh_raw[0:1], rh_raw[:-1]], axis=0))
     frozen_step = (dp_hmd < 1e-7) & (dq_hmd < 1e-7)
@@ -674,6 +681,10 @@ def load_calibrated_session(
         hmd_frozen[:-2] |= f3
         hmd_frozen[1:-1] |= f3
         hmd_frozen[2:] |= f3
+    pause_trk = d["pause_tracking"].astype(bool)
+    nat_conn0 = d["native_connected"][:, 0].astype(bool)
+    nat_age0 = d["native_age_ms"][:, 0].astype(np.float64)
+    hmd_stale = pause_trk | (~nat_conn0) | (nat_age0 < -0.5) | (nat_age0 > 50.0)
     hmd_jump = (dp_hmd > 0.25) | (dq_hmd > 30.0)
     gap_jump = np.zeros(n, dtype=bool)
     gap_jump[1:] = np.diff(t) > 0.15
@@ -681,15 +692,16 @@ def load_calibrated_session(
     rc_jump[1:] = rc[1:] != rc[:-1]
 
     discont = gap_jump | rc_jump | hmd_jump
-    bad_global = hmd_frozen.copy()
+    bad_global = hmd_frozen | hmd_stale
     pad_fr = max(1, int(round(0.35 * fs_hz)))
     for b_idx in np.where(discont)[0]:
         bad_global[max(0, b_idx - pad_fr):min(n, b_idx + pad_fr + 1)] = True
 
-    # Clean HMD across frozen segments for continuous FK derivatives (keep ph_raw/rh_raw valid where not frozen)
-    hmd_ok = ~hmd_frozen
+    # Clean HMD across frozen/stale segments for continuous FK derivatives
+    hmd_ok = (~hmd_frozen) & (~hmd_stale)
     ph = interpolate_stale_vec(t, ph_raw, hmd_ok) if not np.all(hmd_ok) else ph_raw.copy()
     rh = slerp_so3_gaps(t, rh_raw, hmd_ok) if not np.all(hmd_ok) else rh_raw.copy()
+    global_stand_hmd_y = float(np.percentile(ph[hmd_ok, 1], 95)) if np.any(hmd_ok) else float(np.percentile(ph[:, 1], 95))
 
     bo, prop_src = _resolve_bone_offsets(d.get("meta"), ph, use_meta_bo_strict=use_meta_bo_strict)
     resets_by_rc = {int(r["resetCounter"]): r for r in d.get("resets", []) if "resetCounter" in r}
@@ -702,6 +714,8 @@ def load_calibrated_session(
     # Inspect mounting validity per rc segment
     seg_meta: list[dict[str, Any]] = []
     explicit_mount_segs: list[int] = []
+    native_prior_segs: list[int] = []
+    n_req_nontrivial = max(3, int(np.sum(slot_present)) - 2)
     for seg_i, (s0, s1) in enumerate(zip(rc_starts, rc_ends)):
         rcv = int(rc[s0])
         rst = resets_by_rc.get(rcv)
@@ -719,10 +733,14 @@ def load_calibrated_session(
             & (ra_s[:, 3, 1, 1] > 0.90)
             & (ra_s[:, 4, 1, 1] > 0.90)
         )
+        up_cnt = int(up_s.sum())
         active_err_max = float(np.max(err_s[slot_present])) if np.any(slot_present) else 0.0
-        is_explicit_mount = (rst_type in ("mounting", "full")) and (int(up_s.sum()) >= 15) and (active_err_max < 3.0)
+        is_explicit_mount = (rst_type in ("mounting", "full")) and (up_cnt >= 15) and (active_err_max < 3.0)
+        is_native_prior = (n_nontrivial_mount >= n_req_nontrivial) and (up_cnt >= 15) and (active_err_max < 3.0)
         if is_explicit_mount:
             explicit_mount_segs.append(seg_i)
+        if is_native_prior:
+            native_prior_segs.append(seg_i)
         seg_meta.append({
             "seg_idx": seg_i,
             "s0": int(s0),
@@ -733,10 +751,32 @@ def load_calibrated_session(
             "psi_native": psi_s,
             "L_native": L_s,
             "fit_err_deg": err_s,
-            "up_count": int(up_s.sum()),
+            "active_err_max": active_err_max,
+            "up_count": up_cnt,
             "n_nontrivial_mount": n_nontrivial_mount,
             "is_explicit_mount": is_explicit_mount,
+            "is_native_prior": is_native_prior,
         })
+
+    def _xfer_mount_from(sm_cur: dict[str, Any], ref_sm: dict[str, Any]) -> None:
+        s0_c, s1_c = sm_cur["s0"], sm_cur["s1"]
+        L_ref = ref_sm["L_native"]
+        psi_xfer = np.zeros(9, dtype=np.float64)
+        st = max(1, (s1_c - s0_c) // 1600)
+        sel = np.arange(s0_c, s1_c, st)
+        for k in range(9):
+            if slot_present[k]:
+                r_mid = r_raw[sel, k] @ L_ref[k]
+                if sm_cur["n_nontrivial_mount"] >= 3:
+                    psi_xfer[k], _, _ = solve_world_heading_fix_psi(r_mid, r_adj[sel, k])
+                else:
+                    hy = _hmd_yaw_rad_array(rh[sel])
+                    ky = vertical_yaw_rad(r_mid)
+                    psi_xfer[k] = float(wrap_rad(np.median(wrap_rad(hy - ky))))
+        sm_cur["L_mount"] = L_ref.copy()
+        sm_cur["psi"] = psi_xfer
+        sm_cur["mount_conf"] = slot_present.copy()
+        sm_cur["mount_src"] = f"xfer_rc{ref_sm['rc']}"
 
     # Assign clean mounting (L_mount / pcbLocalRot) and psi per rc segment
     for seg_i, sm in enumerate(seg_meta):
@@ -747,44 +787,32 @@ def load_calibrated_session(
             sm["mount_conf"] = slot_present.copy()
             sm["mount_src"] = f"explicit_{sm['reset_type']}_rc{sm['rc']}"
         elif explicit_mount_segs:
-            # Transfer from closest explicit mounting/full reset segment in time
             best_j = min(explicit_mount_segs, key=lambda j: abs(seg_meta[j]["t_mid"] - sm["t_mid"]))
-            # If this segment is AFTER an explicit mount (e.g. TapDetection yaw reset), keep its own native L if consistent
-            if sm["rc"] > seg_meta[best_j]["rc"] and sm["up_count"] >= 15 and float(np.max(sm["fit_err_deg"][slot_present])) < 3.0:
+            if sm["rc"] > seg_meta[best_j]["rc"] and sm["up_count"] >= 15 and sm["active_err_max"] < 3.0:
                 sm["L_mount"] = sm["L_native"]
                 sm["psi"] = sm["psi_native"]
                 sm["mount_conf"] = slot_present.copy()
                 sm["mount_src"] = f"post_mount_rc{sm['rc']}"
             else:
-                # Re-align yaw psi_seg via upright frames with transferred L_mount
-                L_ref = seg_meta[best_j]["L_native"]
-                psi_xfer = np.zeros(9, dtype=np.float64)
-                st = max(1, (s1 - s0) // 1600)
-                sel = np.arange(s0, s1, st)
-                for k in range(9):
-                    if slot_present[k]:
-                        # Match world frame of r_raw @ L_ref to r_adj if same world, or HMD yaw on upright frames
-                        r_mid = r_raw[sel, k] @ L_ref[k]
-                        # Check if r_adj in pre-mount rc already has meaningful heading vs unmounted
-                        if sm["n_nontrivial_mount"] >= 3:
-                            psi_xfer[k], _, _ = solve_world_heading_fix_psi(r_mid, r_adj[sel, k])
-                        else:
-                            hy = _hmd_yaw_rad_array(rh[sel])
-                            ky = vertical_yaw_rad(r_mid)
-                            psi_xfer[k] = float(wrap_rad(np.median(wrap_rad(hy - ky))))
-                sm["L_mount"] = L_ref.copy()
-                sm["psi"] = psi_xfer
-                sm["mount_conf"] = slot_present.copy()
-                sm["mount_src"] = f"xfer_rc{seg_meta[best_j]['rc']}"
+                _xfer_mount_from(sm, seg_meta[best_j])
         else:
-            # No mounting/full reset anywhere in file (e.g., 234658 mounted prior to capture, or 034031/095645 unmounted)
-            if sm["n_nontrivial_mount"] >= max(3, int(np.sum(slot_present)) - 2) and sm["up_count"] >= 15:
+            if sm["is_native_prior"] or (
+                (not native_prior_segs)
+                and (sm["n_nontrivial_mount"] >= n_req_nontrivial)
+                and (sm["active_err_max"] < 3.0)
+            ):
                 sm["L_mount"] = sm["L_native"]
                 sm["psi"] = sm["psi_native"]
                 sm["mount_conf"] = slot_present.copy()
                 sm["mount_src"] = f"native_prior_rc{sm['rc']}"
+            elif native_prior_segs and sm["up_count"] < 15:
+                best_j = min(native_prior_segs, key=lambda j: abs(seg_meta[j]["t_mid"] - sm["t_mid"]))
+                _xfer_mount_from(sm, seg_meta[best_j])
             else:
-                mnt = solve_batch_mount_offline(t[s0:s1], ph[s0:s1], rh[s0:s1], r_raw[s0:s1], conn[s0:s1])
+                mnt = solve_batch_mount_offline(
+                    t[s0:s1], ph[s0:s1], rh[s0:s1], r_raw[s0:s1], conn[s0:s1],
+                    global_stand_hmd_y=global_stand_hmd_y,
+                )
                 sm["L_mount"] = mnt["L_mount"]
                 sm["psi"] = mnt["psi"]
                 sm["mount_conf"] = mnt["conf"] & slot_present
@@ -857,6 +885,7 @@ def load_calibrated_session(
         "L_mount": L_mount_arr,
         "psi": psi_arr,
         "mount_conf": mount_conf_arr,
+        "global_stand_hmd_y": global_stand_hmd_y,
         "rc_segments": seg_meta,
     }
 
@@ -997,6 +1026,11 @@ def _detect_strap_shift_splits(
 
     # Exclude 2-joint virtual chord HIP->CHEST (E8) in 9T so spine flexion changes do not masquerade as strap shifts
     core_edges = [2, 3, 4, 5, 8] if mode_6t else [0, 1, 2, 3, 4, 5]
+    if not mode_6t:
+        if slot_present[7]:
+            core_edges.append(6)
+        if slot_present[8]:
+            core_edges.append(7)
 
     lam = 5.0
     I6 = lam * np.eye(6, dtype=np.float64)
@@ -1081,8 +1115,14 @@ def _detect_strap_shift_splits(
             rhs_R = pref_rhs[e][-1] - rhs_L
             u_L = np.linalg.solve(G_L + I6, rhs_L + lam * uf)
             u_R = np.linalg.solve(G_R + I6, rhs_R + lam * uf)
-            du_cm = float(max(np.linalg.norm(u_R[:3] - u_L[:3]), np.linalg.norm(u_R[3:] - u_L[3:])) * 100.0)
-            if du_cm < min_du_cm:
+            if e in (6, 7):
+                # Child-only u_hat diff for arms: u[:3] on CHEST reflects shoulder shrugs (102938 rc=5)
+                du_cm = float(np.linalg.norm(u_R[3:] - u_L[3:]) * 100.0)
+                e_min_du_cm = max(min_du_cm, 5.0)
+            else:
+                du_cm = float(max(np.linalg.norm(u_R[:3] - u_L[:3]), np.linalg.norm(u_R[3:] - u_L[3:])) * 100.0)
+                e_min_du_cm = min_du_cm
+            if du_cm < e_min_du_cm:
                 continue
             mse0 = float(pref_ky2[e][-1] - 2.0 * (uf @ pref_krhs[e][-1]) + uf @ (pref_kG[e][-1] @ uf))
             if mse0 <= 1e-9:
@@ -1163,7 +1203,7 @@ def _detect_strap_shift_splits(
             continue
         n_act_L = int(np.sum(win_active & (t_g >= tc - 30.0) & (t_g < tc)))
         n_act_R = int(np.sum(win_active & (t_g > tc) & (t_g <= tc + 30.0)))
-        if n_act_L < 6 or n_act_R < 6:
+        if n_act_L < 8 or n_act_R < 8:
             continue
         co_nodes = {
             int(o["tracker_idx"])
@@ -2190,25 +2230,26 @@ def _fit_piecewise_mount_track(
     mu_all, mad_all, cost_all = _cauchy_pool_mount_rad(m_obs_rad, sig_obs_rad)
 
     best_split: tuple[int, float, float, float, float] | None = None
-    if detect_twist and ev_tot >= 2.8 and cost_all > 1e-9:
-        min_side_n = max(6, int(round(1.2 / max(obs_win_dt, 1e-3))))
+    if detect_twist and ev_tot >= 6.0 and cost_all > 1e-9:
+        min_side_s = 3.0
+        min_side_n = max(15, int(round(min_side_s / max(obs_win_dt, 1e-3))))
         best_cost_sum = cost_all
 
         def _eval_split(p_cand: int) -> None:
             nonlocal best_cost_sum, best_split
-            if (t_obs[p_cand - 1] - t_obs[0]) < 1.2 or (t_obs[-1] - t_obs[p_cand]) < 1.2:
+            if (t_obs[p_cand - 1] - t_obs[0]) < min_side_s or (t_obs[-1] - t_obs[p_cand]) < min_side_s:
                 return
             mu_l, mad_l, cost_l = _cauchy_pool_mount_rad(m_obs_rad[:p_cand], sig_obs_rad[:p_cand])
             mu_r, mad_r, cost_r = _cauchy_pool_mount_rad(m_obs_rad[p_cand:], sig_obs_rad[p_cand:])
             diff_raw_deg = abs(math.degrees(float(wrap_rad(mu_r - mu_l))))
-            if diff_raw_deg < 8.0 or max(mad_l, mad_r) > 4.5:
+            if diff_raw_deg < 9.0 or max(mad_l, mad_r) > 4.0:
                 return
             c_sum = cost_l + cost_r
             drop = (cost_all - c_sum) / max(cost_all, 1e-9)
-            if drop >= 0.50 and c_sum < best_cost_sum:
+            if drop >= 0.55 and c_sum < best_cost_sum:
                 m_l_db = max(-max_m_rad, min(max_m_rad, _ramp_deadband_rad(mu_l, db_deg, 4.0)))
                 m_r_db = max(-max_m_rad, min(max_m_rad, _ramp_deadband_rad(mu_r, db_deg, 4.0)))
-                if abs(math.degrees(float(wrap_rad(m_r_db - m_l_db)))) >= 5.0:
+                if abs(math.degrees(float(wrap_rad(m_r_db - m_l_db)))) >= 6.0:
                     best_cost_sum = c_sum
                     best_split = (p_cand, m_l_db, m_r_db, diff_raw_deg, drop)
 
@@ -2882,6 +2923,278 @@ def _estimate_span_offline_mounting(
     return m_out, obs_out, mount_shifts
 
 
+def _eval_arm_hand_metrics(
+    v_sh_hand: np.ndarray,
+    p_sh: np.ndarray,
+    p_hf: np.ndarray,
+    R_ua: np.ndarray,
+    l_ua: float,
+    l_la: float,
+    d_nom: float,
+    phi_rad: float,
+    min_bent_samples: int,
+) -> tuple[float, int, float, float, int, float, float, float]:
+    """Evaluate coupled world+local arm sphere and bent-elbow metrics for yaw offset `phi_rad`."""
+    cp, sp = math.cos(phi_rad), math.sin(phi_rad)
+    Rp = np.einsum("ij,fjk->fik", rot_y_mat(phi_rad), R_ua)
+    v = p_hf - (p_sh - l_ua * Rp[:, :, 1])
+    dist = np.linalg.norm(v, axis=-1)
+    keep = dist > 1e-6
+    if not np.any(keep):
+        return float("inf"), 0, 0.0, 9.99, 0, 0.0, 0.0, math.pi
+    dist_k = dist[keep]
+    v_k = v[keep]
+    Rp_k = Rp[keep]
+
+    r_sph = dist_k - d_nom
+    abs_r = np.abs(r_sph)
+    sph_cauchy = (r_sph * r_sph) / (r_sph * r_sph + 0.045 * 0.045)
+    ext_rms = float(np.sqrt(np.mean(np.minimum(0.20, abs_r) ** 2)))
+    sph_inliers = int(np.sum(abs_r <= 0.09))
+    all_med_dist = float(np.median(dist_k))
+
+    cos_fl = np.clip(np.sum((v_k / dist_k[:, None]) * (-Rp_k[:, :, 1]), axis=-1), -1.0, 1.0)
+    flex_rad = np.arccos(cos_fl)
+    flex_deg = np.degrees(flex_rad)
+    # Transform v_k into coupled frame (Rp_k @ R_y(-phi_rad)) = R_y(+phi_rad) @ Rp_k^T @ v_k
+    v_rp = np.einsum("fji,fj->fi", Rp_k, v_k)
+    vlx = cp * v_rp[:, 0] + sp * v_rp[:, 2]
+    vlz = -sp * v_rp[:, 0] + cp * v_rp[:, 2]
+    horiz = np.hypot(vlx, vlz)
+
+    fl_band = (flex_deg >= 70.0) & (flex_deg <= 130.0) & (horiz >= 0.16)
+    in_b = fl_band & (abs_r <= 0.09)
+    bent_cnt = int(np.sum(in_b))
+    bent_med_dist = 0.0
+    bent_score = float("inf")
+    m_hat = 0.0
+    med_abs_r = math.pi
+    min_vd, max_vd = l_la - 0.06, l_la + 0.18
+    if bent_cnt >= min_bent_samples:
+        bent_med_dist = float(np.median(dist_k[in_b]))
+        if min_vd <= bent_med_dist <= max_vd:
+            m_obs = np.arctan2(vlx[in_b], -vlz[in_b])
+            s2 = np.sin(flex_rad[in_b]) ** 2
+            w_rob = s2 / (1.0 + (m_obs / math.radians(15.0)) ** 2)
+            w_sum = float(np.sum(w_rob))
+            l_align = float(np.sum(w_rob * (1.0 - np.cos(m_obs))) / w_sum) if w_sum > 1e-6 else 1.0
+            inlier_frac = float(bent_cnt) / max(1, int(np.sum(fl_band)))
+            bent_score = (
+                0.5 * float(np.mean(sph_cauchy))
+                + 0.5 * float(np.mean(sph_cauchy[in_b]))
+                + 2.0 * l_align
+                + 0.3 * (1.0 - inlier_frac)
+            )
+            m_hat = math.atan2(float(np.sum(s2 * np.sin(m_obs))), float(np.sum(s2 * np.cos(m_obs))))
+            for _ in range(4):
+                res_m = np.abs(wrap_rad(m_obs - m_hat))
+                med_abs_r = float(np.median(res_m))
+                sc_m = max(math.radians(6.0), 2.0 * 1.4826 * med_abs_r)
+                wt_m = s2 / (1.0 + (res_m / sc_m) ** 2)
+                m_hat = math.atan2(float(np.sum(wt_m * np.sin(m_obs))), float(np.sum(wt_m * np.cos(m_obs))))
+            med_abs_r = float(np.median(np.abs(wrap_rad(m_obs - m_hat))))
+
+    return bent_score, bent_cnt, bent_med_dist, ext_rms, sph_inliers, all_med_dist, m_hat, med_abs_r
+
+
+def _estimate_arm_mount_epoch(
+    t_sub: np.ndarray,
+    ph_sub: np.ndarray,
+    rh_sub: np.ndarray,
+    R_sub: np.ndarray,
+    nat_conn_sub: np.ndarray,
+    nat_pos_sub: np.ndarray,
+    fresh_sub: np.ndarray,
+    bad_sub: np.ndarray,
+    pause_sub: np.ndarray,
+    dead_post_sub: np.ndarray,
+    obs_yaw_sub: np.ndarray,
+    slot_present: np.ndarray,
+    bo: dict[str, float],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Solve arm sphere-contrast world yaw / mounting offsets and observability when hands/controllers are active."""
+    n_sub = len(t_sub)
+    m_arm_deg = np.zeros((n_sub, 2), dtype=np.float64)
+    obs_arm = np.zeros((n_sub, 2), dtype=np.float64)
+    psi_arm_rad = np.zeros(2, dtype=np.float64)
+    if n_sub < 50 or not np.any(slot_present[7:9]) or not np.any(nat_conn_sub[:, 1:3]):
+        return m_arm_deg, obs_arm, psi_arm_rad
+
+    tau4 = 1.0 / (2.0 * math.pi * 4.0)
+    z_but = 0.7071067811865476
+    ph4 = zp_filtfilt_exact(ph_sub, t_sub, tau4, z_but, gap_reset_s=0.15)
+    rh4 = project_so3(zp_filtfilt_exact(rh_sub.reshape(n_sub, 9), t_sub, tau4, z_but, gap_reset_s=0.15).reshape(n_sub, 3, 3))
+    R_ch4 = project_so3(zp_filtfilt_exact(R_sub[:, 2].reshape(n_sub, 9), t_sub, tau4, z_but, gap_reset_s=0.15).reshape(n_sub, 3, 3))
+    p_nk = ph4 + bo["headShift"] * rh4[:, :, 2] - bo["neckLength"] * rh4[:, :, 1]
+
+    ws = 0.5 * bo["shouldersWidth"]
+    sd = bo["shouldersDistance"]
+    l_ua = bo["upperArmLength"]
+    l_la = bo["lowerArmLength"]
+    max_neck_reach = max(1.45, ws + sd + l_ua + l_la + 0.40)
+
+    for arm_i, arm_k, nc_i, sgn in ((0, 7, 1, -1.0), (1, 8, 2, +1.0)):
+        if not slot_present[arm_k] or not np.any(nat_conn_sub[:, nc_i]):
+            continue
+        hand_pos = nat_pos_sub[:, nc_i].astype(np.float64)
+        fin_h = np.all(np.isfinite(hand_pos), axis=-1)
+        d_neck = np.linalg.norm(hand_pos - p_nk, axis=-1)
+        ok_h = (
+            nat_conn_sub[:, nc_i].astype(bool)
+            & (~bad_sub)
+            & (~pause_sub)
+            & (~dead_post_sub)
+            & fresh_sub[:, arm_k]
+            & fresh_sub[:, 2]
+            & fin_h
+            & (np.linalg.norm(hand_pos, axis=-1) > 1e-4)
+            & (d_neck <= max_neck_reach)
+        )
+        if int(np.sum(ok_h)) < 35:
+            continue
+
+        idx_h = np.where(ok_h)[0]
+        t_h = t_sub[idx_h]
+        p_hf = zp_filtfilt_exact(hand_pos[idx_h], t_h, tau4, z_but, gap_reset_s=0.15)
+        p_sh = p_nk[idx_h] + np.einsum("fij,j->fi", R_ch4[idx_h], [sgn * ws, -sd, 0.0])
+        R_ua = project_so3(zp_filtfilt_exact(R_sub[idx_h, arm_k].reshape(-1, 9), t_h, tau4, z_but, gap_reset_s=0.15).reshape(-1, 3, 3))
+
+        arm_tilt = np.degrees(np.arccos(np.clip(R_ua[:, 1, 1], -1.0, 1.0)))
+        tilt_p92 = float(np.percentile(arm_tilt, 92))
+        hp_std = float(np.sqrt(np.mean(np.sum((p_hf - np.mean(p_hf, axis=0)) ** 2, axis=-1))))
+        h_rel = p_hf - p_sh
+        rel_std = float(np.sqrt(np.mean(np.sum((h_rel - np.mean(h_rel, axis=0)) ** 2, axis=-1))))
+        if tilt_p92 < 14.0 or hp_std < 0.05 or rel_std < 0.05:
+            continue
+
+        stride = max(1, len(idx_h) // 1200)
+        sl_s = slice(None, None, stride)
+        p_sh_s, p_hf_s, R_ua_s = p_sh[sl_s], p_hf[sl_s], R_ua[sl_s]
+        min_b_s = max(8, (50 + stride - 1) // stride)
+
+        d_ctrl = l_la + 0.11
+        st_l = _eval_arm_hand_metrics(h_rel[sl_s], p_sh_s, p_hf_s, R_ua_s, l_ua, l_la, l_la, 0.0, min_b_s)
+        st_c = _eval_arm_hand_metrics(h_rel[sl_s], p_sh_s, p_hf_s, R_ua_s, l_ua, l_la, d_ctrl, 0.0, min_b_s)
+        if st_c[3] <= 0.075 and st_c[3] < st_l[3] - 0.005:
+            d_cands = (d_ctrl,)
+        else:
+            d_cands = (l_la, d_ctrl)
+
+        min_vd, max_vd = l_la - 0.06, l_la + 0.18
+        best_ext_rms = float("inf")
+        best_ext_phi = 0.0
+        best_d_nom = d_cands[0]
+        worst_ext_rms = 0.0
+        p50_ext_rms = 0.0
+        ext0_for_best = float("inf")
+
+        best_bent_sc = float("inf")
+        best_bent_phi = 0.0
+        best_bent_d = d_cands[0]
+        bent0_for_best = float("inf")
+
+        phis_grid = np.radians(np.arange(-180.0, 180.0, 4.0))
+        for d_nom in d_cands:
+            d_ext_list: list[float] = []
+            d_best_ext = float("inf")
+            d_best_phi = 0.0
+            d_best_bent = float("inf")
+            d_best_bphi = 0.0
+            for ph_r in phis_grid:
+                bsc, _, _, erms, _, _, _, _ = _eval_arm_hand_metrics(
+                    h_rel[sl_s], p_sh_s, p_hf_s, R_ua_s, l_ua, l_la, d_nom, float(ph_r), min_b_s
+                )
+                d_ext_list.append(erms)
+                if erms < d_best_ext:
+                    d_best_ext = erms
+                    d_best_phi = float(ph_r)
+                if math.isfinite(bsc) and bsc < d_best_bent:
+                    d_best_bent = bsc
+                    d_best_bphi = float(ph_r)
+            st_chk = _eval_arm_hand_metrics(h_rel, p_sh, p_hf, R_ua, l_ua, l_la, d_nom, d_best_phi, 50)
+            st_0 = _eval_arm_hand_metrics(h_rel, p_sh, p_hf, R_ua, l_ua, l_la, d_nom, 0.0, 50)
+            if (d_best_ext < best_ext_rms) and (min_vd <= st_chk[5] <= max_vd):
+                best_ext_rms = st_chk[3]
+                best_ext_phi = d_best_phi
+                best_d_nom = d_nom
+                worst_ext_rms = float(max(d_ext_list))
+                p50_ext_rms = float(np.median(d_ext_list))
+                ext0_for_best = st_0[3]
+            if math.isfinite(d_best_bent) and d_best_bent < best_bent_sc:
+                best_bent_sc = d_best_bent
+                best_bent_phi = d_best_bphi
+                best_bent_d = d_nom
+                bent0_for_best = st_0[0]
+
+        if not math.isfinite(best_ext_rms):
+            continue
+
+        # Fine 0.5 deg refinement around best_ext_phi
+        for d_deg in np.arange(-4.0, 4.01, 0.5):
+            cand = float(wrap_rad(best_ext_phi + math.radians(float(d_deg))))
+            st_f = _eval_arm_hand_metrics(h_rel, p_sh, p_hf, R_ua, l_ua, l_la, best_d_nom, cand, 50)
+            if st_f[3] < best_ext_rms and (min_vd <= st_f[5] <= max_vd):
+                best_ext_rms = st_f[3]
+                best_ext_phi = cand
+
+        st_fin = _eval_arm_hand_metrics(h_rel, p_sh, p_hf, R_ua, l_ua, l_la, best_d_nom, best_ext_phi, 50)
+        ext_contrast = worst_ext_rms - st_fin[3]
+        p50_contrast = p50_ext_rms - st_fin[3]
+        sphere_obs_ok = (
+            (st_fin[4] >= 35)
+            and (2 * st_fin[4] >= len(idx_h))
+            and (min_vd <= st_fin[5] <= max_vd)
+            and (st_fin[3] <= 0.065)
+            and (ext_contrast >= 0.025)
+            and (p50_contrast >= 0.012)
+        )
+        if not sphere_obs_ok:
+            continue
+
+        # Mark arm mounting observability [0.55..1.0] on actively elevated / bent frames
+        use_phi_for_obs = best_ext_phi if (ext0_for_best - st_fin[3]) >= 0.008 else 0.0
+        R_obs_ref = np.einsum("ij,fjk->fik", rot_y_mat(use_phi_for_obs), R_ua) if use_phi_for_obs != 0.0 else R_ua
+        v_obs = p_hf - (p_sh - l_ua * R_obs_ref[:, :, 1])
+        d_obs = np.linalg.norm(v_obs, axis=-1)
+        fl_obs = np.degrees(np.arccos(np.clip(np.sum((v_obs / np.maximum(d_obs[:, None], 1e-6)) * (-R_obs_ref[:, :, 1]), axis=-1), -1.0, 1.0)))
+        vl_obs = np.einsum("fji,fj->fi", R_obs_ref, v_obs)
+        hz_obs = np.hypot(vl_obs[:, 0], vl_obs[:, 2])
+        act_arm = (arm_tilt >= 14.0) | ((fl_obs >= 60.0) & (fl_obs <= 130.0) & (hz_obs >= 0.16) & (np.abs(d_obs - best_d_nom) <= 0.09))
+        snr_arm = min(1.0, 0.55 + 0.45 * min(1.0, (ext_contrast - 0.025) / 0.05))
+        obs_arm[idx_h[act_arm], arm_i] = snr_arm
+
+        # Apply yaw/mounting solve ONLY when sphere-contrast improves >= 0.8 cm over 0 (never breaks clean resting holds)
+        if (ext0_for_best - st_fin[3]) >= 0.008 and abs(math.degrees(best_ext_phi)) >= 6.0:
+            has_svf_yaw = bool(np.any(obs_yaw_sub[:, arm_k] >= 0.50))
+            if not has_svf_yaw:
+                # Unrecovered world yaw drift (e.g., 103616 reset_type='start' cal_edge_locked=False)
+                psi_arm_rad[arm_i] = best_ext_phi
+                R_world_corr = np.einsum("ij,fjk->fik", rot_y_mat(best_ext_phi), R_ua)
+                st_post = _eval_arm_hand_metrics(h_rel, p_sh, p_hf, R_world_corr, l_ua, l_la, best_d_nom, 0.0, 50)
+                if (
+                    st_post[1] >= 50
+                    and (min_vd <= st_post[2] <= max_vd)
+                    and st_post[0] <= 0.45
+                    and st_post[7] <= math.radians(25.0)
+                    and abs(math.degrees(st_post[6])) > 15.0
+                ):
+                    m_res = _ramp_deadband_rad(st_post[6], 15.0, 5.0)
+                    m_res = max(-math.radians(45.0), min(math.radians(45.0), m_res))
+                    m_arm_deg[:, arm_i] = math.degrees(m_res)
+            elif (
+                math.isfinite(best_bent_sc)
+                and (best_bent_d == best_d_nom)
+                and (bent0_for_best - best_bent_sc) >= 0.12
+                and best_bent_sc <= 0.48
+                and abs(math.degrees(float(wrap_rad(best_bent_phi - best_ext_phi)))) <= 20.0
+            ):
+                phi_c = max(-math.radians(90.0), min(math.radians(90.0), best_ext_phi))
+                psi_arm_rad[arm_i] = phi_c
+                m_arm_deg[:, arm_i] = math.degrees(phi_c)
+
+    return m_arm_deg, obs_arm, psi_arm_rad
+
+
 def _estimate_offline_mounting(
     sess: dict[str, Any],
     sub_spans: list[dict[str, Any]],
@@ -2894,6 +3207,9 @@ def _estimate_offline_mounting(
     sig_yaw_full: np.ndarray,
     stand_hmd_y: float,
     detect_strap_shifts: bool = True,
+    yaw_drift_deg: np.ndarray | None = None,
+    u_hat_arr: np.ndarray | None = None,
+    post_is_upright: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
     """Solve non-causal clean-window mounting angles & observability masks across mounting epochs."""
     n = int(sess["n"])
@@ -2929,6 +3245,8 @@ def _estimate_offline_mounting(
     m_ref_deg = np.zeros((n, 9), dtype=np.float64)
     obs_mount_clean = np.zeros((n, 9), dtype=np.float64)
     shift_events: list[dict[str, Any]] = []
+    nat_conn_all = sess["raw"]["native_connected"]
+    nat_pos_all = sess["raw"]["native_pos"]
 
     for ep in epochs:
         s0, s1 = ep["s0"], ep["s1"]
@@ -2952,6 +3270,68 @@ def _estimate_offline_mounting(
         )
         m_ref_deg[s0:s1, :7] = m_sub
         obs_mount_clean[s0:s1, :7] = obs_sub
+
+        m_arm_sub, obs_arm_sub, psi_arm_rad = _estimate_arm_mount_epoch(
+            t[s0:s1] - t[s0],
+            ph[s0:s1],
+            rh[s0:s1],
+            R_aligned[s0:s1],
+            nat_conn_all[s0:s1],
+            nat_pos_all[s0:s1],
+            fresh_raw[s0:s1],
+            bad_global[s0:s1],
+            pause_all[s0:s1],
+            dead_post_all[s0:s1],
+            obs_yaw_full[s0:s1],
+            slot_present,
+            sess["bo"],
+        )
+        m_ref_deg[s0:s1, 7:9] = m_arm_sub
+        obs_mount_clean[s0:s1, 7:9] = obs_arm_sub
+
+        for arm_i, arm_k, e_arm in ((0, 7, 6), (1, 8, 7)):
+            psi_a = float(psi_arm_rad[arm_i])
+            if abs(psi_a) < 1e-6:
+                continue
+            Ra_y = rot_y_mat(psi_a)
+            R_aligned[s0:s1, arm_k] = np.einsum("ij,fjk->fik", Ra_y, R_aligned[s0:s1, arm_k])
+            aw_aligned[s0:s1, arm_k] = np.einsum("ij,fj->fi", Ra_y, aw_aligned[s0:s1, arm_k])
+            if yaw_drift_deg is not None:
+                yaw_drift_deg[s0:s1, arm_k] = wrap_deg(yaw_drift_deg[s0:s1, arm_k] + math.degrees(psi_a))
+            if u_hat_arr is not None and abs(math.degrees(psi_a)) >= 8.0:
+                for sp in sub_spans:
+                    sp0, sp1 = max(s0, int(sp["s0"])), min(s1, int(sp["s1"]))
+                    if sp1 - sp0 < 50:
+                        continue
+                    up_sp = (~dead_post_all[sp0:sp1]) if post_is_upright is None else post_is_upright[sp0:sp1]
+                    m_sp = up_sp & (~bad_global[sp0:sp1]) & fresh_raw[sp0:sp1, 2] & fresh_raw[sp0:sp1, arm_k]
+                    if int(np.sum(m_sp)) < 25:
+                        continue
+                    t_sp = t[sp0:sp1] - t[sp0]
+                    st_sp = np.concatenate([
+                        aw_aligned[sp0:sp1, 2], aw_aligned[sp0:sp1, arm_k],
+                        R_aligned[sp0:sp1, 2].reshape(-1, 9), R_aligned[sp0:sp1, arm_k].reshape(-1, 9),
+                    ], axis=-1)
+                    f_sp = zp_svf4(st_sp, t_sp, fc_hz=4.2, gap_reset_s=0.15)
+                    a2_f, aa_f = f_sp[:, 0:3], f_sp[:, 3:6]
+                    k2_f = central_d2_nonuniform(f_sp[:, 6:15].reshape(-1, 3, 3), t_sp, gap_reset_s=0.15)
+                    ka_f = central_d2_nonuniform(f_sp[:, 15:24].reshape(-1, 3, 3), t_sp, gap_reset_s=0.15)
+                    A_e = np.concatenate([k2_f[m_sp], -ka_f[m_sp]], axis=-1)
+                    y_e = aa_f[m_sp] - a2_f[m_sp]
+                    dt_e = sess["dt"][sp0:sp1][m_sp]
+                    u_pr = np.concatenate(NOMINAL_EDGE_U[e_arm])
+                    u_e = u_pr.copy()
+                    lam_e = 20.0
+                    I6_e = lam_e * np.eye(6)
+                    for _ in range(4):
+                        res_e = y_e - np.einsum("mij,j->mi", A_e, u_e)
+                        d_sc = 0.25 + 0.25 * np.sqrt(np.sum(y_e * y_e, axis=-1))
+                        cw_e = dt_e / (1.0 + (np.sum(res_e * res_e, axis=-1) / (d_sc * d_sc)) ** 2)
+                        G_e = np.einsum("m,mri,mrj->ij", cw_e, A_e, A_e) + I6_e
+                        rhs_e = np.einsum("m,mri,mr->i", cw_e, A_e, y_e) + lam_e * u_pr
+                        u_e = np.linalg.solve(G_e, rhs_e)
+                    u_hat_arr[sp0:sp1, e_arm] = u_e[None, :]
+
         for sh in sp_shifts:
             t_ev = float(t[s0] + sh["t_rel_s"])
             idx_ev = int(np.searchsorted(t, t_ev, side="left"))
@@ -3086,7 +3466,8 @@ def reconstruct_reference(
     post_is_sit = np.zeros(n, dtype=bool)
     post_is_kneel = np.zeros(n, dtype=bool)
     post_is_lie = np.zeros(n, dtype=bool)
-    stand_hmd_y = float(np.percentile(ph[:, 1], 92))
+    global_stand_hmd_y = float(sess.get("global_stand_hmd_y", np.percentile(ph[:, 1], 95)))
+    stand_hmd_y = global_stand_hmd_y
 
     for sub_i, sp in enumerate(sub_spans):
         s0, s1 = sp["s0"], sp["s1"]
@@ -3117,13 +3498,31 @@ def reconstruct_reference(
             -rec_s["u_full"][1][5],
         ])[None, :]
 
-        # Posture & continuous green/red observability SNR for yaw & strap
+        # Posture & propped-lying reclassification (floor-offset invariant drop = stand_y - ph_y)
         pst = rec_s["posture"]
-        post_is_upright[s0:s1] = pst["is_upright_obs"]
-        post_is_sit[s0:s1] = pst["is_sit_chair"]
-        post_is_kneel[s0:s1] = pst["is_kneel"]
-        post_is_lie[s0:s1] = pst["is_lying"]
-        if np.any(pst["is_upright_obs"]):
+        r_zp = prep_s["r_zp4"]
+        hp_y = r_zp[:, 0, 1, 1]
+        ch_y = r_zp[:, 2, 1, 1]
+        tl_y = r_zp[:, 3, 1, 1]
+        tr_y = r_zp[:, 4, 1, 1]
+        sh_max = np.maximum(r_zp[:, 5, 1, 1], r_zp[:, 6, 1, 1])
+        ref_sy = float(pst["stand_hmd_y"][0]) if np.any(pst["is_upright_obs"]) else global_stand_hmd_y
+        drop_m = ref_sy - prep_s["ph"][:, 1]
+        hmd_rel_g = prep_s["ph"][:, 1] / max(ref_sy, 0.8)
+        propped_lie = (
+            ((ch_y < 0.45) & (hmd_rel_g < 0.70))
+            | ((drop_m >= 0.85) & (hp_y < 0.45) & ((tl_y < 0.50) | (tr_y < 0.50) | (sh_max < 0.55) | (ch_y < 0.88)))
+        )
+        lie_s = pst["is_lying"] | propped_lie
+        sit_s = pst["is_sit_chair"] & (~lie_s)
+        kneel_s = pst["is_kneel"] & (~lie_s)
+        up_s = pst["is_upright_obs"] & (~lie_s)
+
+        post_is_upright[s0:s1] = up_s
+        post_is_sit[s0:s1] = sit_s
+        post_is_kneel[s0:s1] = kneel_s
+        post_is_lie[s0:s1] = lie_s
+        if np.any(up_s):
             stand_hmd_y = float(pst["stand_hmd_y"][0])
 
         obs_st = rec_s["obs_state"]
@@ -3134,6 +3533,7 @@ def reconstruct_reference(
         use_prev = (np.abs(ts - t_g[m_g_prev]) < np.abs(ts - t_g[m_g]))
         m_near = np.where(use_prev, m_g_prev, m_g)
 
+        dead_post = sit_s | kneel_s | lie_s
         for k in range(9):
             if not slot_present[k]:
                 continue
@@ -3147,11 +3547,10 @@ def reconstruct_reference(
             oy = np.where(is_obs, snr_obs, np.where(is_br, snr_br, 0.0))
             oy *= fresh_raw[s0:s1, k].astype(np.float64) * (~bad_global[s0:s1]).astype(np.float64)
             # Flag motionless sit/lie/kneel dead zones strictly 0.0
-            dead_post = pst["is_sit_chair"] | pst["is_kneel"] | pst["is_lying"]
             oy = np.where(dead_post, 0.0, oy)
             obs_yaw[s0:s1, k] = oy
 
-        # Strap observability SNR: edge minEig confidence * dynamic excitation * cleanliness
+        # Strap observability SNR: edge minEig confidence * dynamic excitation * freshness * global gate
         adj_edges = {k: [e for e, p_e, c_e, _ in EDGES if (p_e == k or c_e == k) and (not mode_6t or e not in (0, 1, 6, 7)) and (mode_6t or e != 8)] for k in range(9)}
         u_eigs = rec_s["u_eigs"]
         k_norm = np.sqrt(np.sum(prep_s["k_f"] ** 2, axis=(-2, -1)))
@@ -3161,7 +3560,7 @@ def reconstruct_reference(
                 continue
             eig_k = max(u_eigs[e] for e in adj_edges[k])
             q_u = min(1.0, eig_k / 40.0)
-            obs_strap[s0:s1, k] = q_u * (0.15 + 0.85 * k_exc[:, k]) * fresh_raw[s0:s1, k].astype(np.float64)
+            obs_strap[s0:s1, k] = q_u * k_exc[:, k] * fresh_raw[s0:s1, k].astype(np.float64) * (~bad_global[s0:s1]).astype(np.float64)
 
         for ev in rec_s.get("slip_events", []):
             ev_copy = dict(ev)
@@ -3207,6 +3606,9 @@ def reconstruct_reference(
         sigma_yaw_deg,
         stand_hmd_y,
         detect_strap_shifts=detect_strap_shifts,
+        yaw_drift_deg=yaw_drift_deg,
+        u_hat_arr=u_hat_arr,
+        post_is_upright=post_is_upright,
     )
     if mount_shift_events:
         strap_shift_events.extend(mount_shift_events)
@@ -3482,23 +3884,25 @@ def reconstruct_reference(
 
     obs_mount = obs_mount_clean.copy()
     obs_mount[in_shift_zone] *= 0.25
+    obs_strap *= np.clip((w_dcs - 0.25) / 0.50, 0.0, 1.0)
 
     for k in range(9):
         if not slot_present[k]:
             continue
-        # Pose observability stays green on fresh, mounted frames (including pokes where DCS substitutes R_body!),
-        # and drops honestly during stale dropouts, HMD freezes, or unmounted channels.
+        # Pose observability stays 0 on stale/frozen/paused frames, and strictly < 0.50 in yaw-unobserved holds
         fresh_k = fresh_raw[:, k].astype(np.float64)
         ok_glob = (~bad_global).astype(np.float64)
-        pose_k = ok_glob * (0.25 + 0.75 * fresh_k) * np.clip(0.30 + 0.70 * mount_base_conf[:, k], 0.0, 1.0)
-        # Mild downweight inside unobservable yaw dead zones for overall 3D pose (tilt remains observable)
-        pose_k *= np.where(post_is_sit | post_is_kneel | post_is_lie, 0.75, 1.0 + 0.0 * obs_yaw[:, k])
+        pose_k = ok_glob * fresh_k * np.clip(0.30 + 0.70 * mount_base_conf[:, k], 0.0, 1.0)
+        unobs_or_dead = post_is_sit | post_is_kneel | post_is_lie | (obs_yaw[:, k] <= 0.0)
+        pose_k *= np.where(unobs_or_dead, 0.30, 1.0)
         obs_pose[:, k] = np.clip(pose_k, 0.0, 1.0)
     if mode_6t:
         obs_yaw[:, 1] = 0.0
         obs_mount[:, 1] = 0.0
         obs_strap[:, 1] = 0.0
         obs_pose[:, 1] = 0.0
+
+    L_mount_ref = np.einsum("nkij,nkjl->nkil", sess["L_mount"], rot_y_mat(-m_apply_rad))
 
     # Floor reference from upright standing/walking foot y
     up_foot = post_is_upright & (~bad_global) & fresh_raw[:, 5] & fresh_raw[:, 6]
@@ -3557,6 +3961,8 @@ def reconstruct_reference(
         "pip_deltas": sess["raw"]["pip_deltas"],
         # Piecewise calibration & IMU outputs
         "pcb_local_rot": sess["L_mount"],
+        "L_mount_ref": L_mount_ref,
+        "mount_conf": mount_base_conf,
         "psi_seg_rad": sess["psi"],
         "m_ref_deg": m_ref_deg,
         "u_hat": u_hat_arr,
@@ -3652,6 +4058,8 @@ _ARRAY_KEYS = (
     "post_pos",
     "pip_deltas",
     "pcb_local_rot",
+    "L_mount_ref",
+    "mount_conf",
     "psi_seg_rad",
     "m_ref_deg",
     "u_hat",

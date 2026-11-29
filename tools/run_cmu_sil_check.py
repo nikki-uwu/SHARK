@@ -19,11 +19,24 @@ Pure ASCII. Keeps RSS well below 4 GB via per-clip streaming + gc.collect().
 """
 from __future__ import annotations
 
+import os
+
+# Keep BLAS/SciPy single-threaded per worker process so ProcessPoolExecutor scales cleanly.
+for _env_key in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "BLIS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+):
+    os.environ.setdefault(_env_key, "1")
+
 import argparse
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import ctypes
 import gc
 import importlib.util
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -934,6 +947,109 @@ def _rss_mb() -> float:
         return -1.0
 
 
+RESERVE_RAM_GB = 6.0
+ESTIMATED_RAM_PER_WORKER_GB = 1.0
+
+
+class _MemoryStatusEx(ctypes.Structure):
+    """Win32 MEMORYSTATUSEX structure for GlobalMemoryStatusEx."""
+
+    _fields_ = [
+        ("dwLength", ctypes.c_uint32),
+        ("dwMemoryLoad", ctypes.c_uint32),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
+def get_memory_gb() -> tuple[float | None, float | None]:
+    """Return (free_gb, total_gb) physical RAM using pure stdlib."""
+    if os.name == "nt":
+        try:
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                gb = 1024.0 ** 3
+                return float(stat.ullAvailPhys) / gb, float(stat.ullTotalPhys) / gb
+        except Exception:
+            return None, None
+        return None, None
+
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        vals: dict[str, int] = {}
+        for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                vals[parts[0].rstrip(":")] = int(parts[1])
+        avail_kb = vals.get("MemAvailable")
+        if avail_kb is None and "MemFree" in vals:
+            avail_kb = (
+                vals.get("MemFree", 0)
+                + vals.get("Buffers", 0)
+                + vals.get("Cached", 0)
+            )
+        total_kb = vals.get("MemTotal")
+        if avail_kb is not None and total_kb is not None:
+            kb_per_gb = 1024.0 ** 2
+            return float(avail_kb) / kb_per_gb, float(total_kb) / kb_per_gb
+    return None, None
+
+
+def compute_safe_worker_cap(
+    requested: int | None = None,
+    n_tasks: int = 1,
+    max_speed: bool = False,
+) -> tuple[int, str]:
+    """Resolve worker count via CPU + RAM scaling; explicit requested always overrides.
+
+    Safe default (max_speed=False):
+      - CPU: max(1, cpus - 4) on Windows, max(1, cpus - 2) on Linux/Spark.
+      - RAM: capped to keep >= 6.0 GB physical RAM free.
+    Max-speed (max_speed=True):
+      - CPU: all logical cores on Windows, max(1, cpus - 1) on Linux/Spark.
+      - RAM: no 6.0 GB throttle.
+    """
+    n_tasks_eff = max(1, int(n_tasks))
+    logical_cpus = os.cpu_count() or 1
+    effective_cpus = logical_cpus
+    if os.name != "nt" and hasattr(os, "sched_getaffinity"):
+        try:
+            aff = os.sched_getaffinity(0)
+            if aff:
+                effective_cpus = len(aff)
+        except Exception:
+            pass
+
+    free_gb, total_gb = get_memory_gb()
+    ram_text = f"free_ram={free_gb:.1f}/{total_gb:.1f} GB" if free_gb is not None else "free_ram=unknown"
+
+    if requested is not None:
+        workers = max(1, min(int(requested), n_tasks_eff))
+        return workers, f"mode=override(requested={int(requested)}), {ram_text}"
+
+    if max_speed:
+        cpu_cap = logical_cpus if os.name == "nt" else max(1, effective_cpus - 1)
+        workers = max(1, min(cpu_cap, n_tasks_eff))
+        return workers, f"mode=max-speed, cpu_cap={cpu_cap}/{effective_cpus}, {ram_text}"
+
+    cpu_cap = max(1, effective_cpus - 4) if os.name == "nt" else max(1, effective_cpus - 2)
+    workers = min(cpu_cap, n_tasks_eff)
+    if free_gb is not None:
+        usable_ram_gb = max(0.0, float(free_gb) - RESERVE_RAM_GB)
+        ram_cap = max(1, int(usable_ram_gb // ESTIMATED_RAM_PER_WORKER_GB))
+        workers = max(1, min(workers, ram_cap))
+        note = f"mode=safe, cpu_cap={cpu_cap}/{effective_cpus}, {ram_text}, ram_cap={ram_cap}"
+    else:
+        note = f"mode=safe, cpu_cap={cpu_cap}/{effective_cpus}, {ram_text}"
+    return workers, note
+
+
 # ---------------------------------------------------------------------------
 # Main Runner & CLI
 # ---------------------------------------------------------------------------
@@ -987,6 +1103,227 @@ def parse_target_spec(target_tokens: list[str]) -> tuple[bool, str, Callable[[di
     )
 
 
+_WORKER_TARGET_CACHE: dict[tuple[str, ...], Callable[[dict[str, Any]], Any]] = {}
+
+
+def _resolve_worker_target(target_tokens: list[str]) -> Callable[[dict[str, Any]], Any]:
+    key = tuple(target_tokens)
+    fn = _WORKER_TARGET_CACHE.get(key)
+    if fn is None:
+        _, _, fn = parse_target_spec(target_tokens)
+        _WORKER_TARGET_CACHE[key] = fn
+    return fn
+
+
+def _evaluate_single_clip(
+    pos_idx: int,
+    cat: str,
+    rel: str,
+    seed_idx: int,
+    desc: str,
+    cmu_data_dir_str: str,
+    target_tokens: list[str],
+    target_fn: Callable[[dict[str, Any]], Any] | None = None,
+) -> tuple[int, dict[str, Any], float]:
+    """Evaluate all 8 SIL regimes on one 120 Hz CMU clip."""
+    fn = target_fn if target_fn is not None else _resolve_worker_target(target_tokens)
+    bvh_path = Path(cmu_data_dir_str) / rel
+    prep = prepare_clean_120hz_clip(bvh_path, lp_bvh_hz=16.0)
+    kin = prep["kin"]
+    n = prep["n"]
+    t = prep["t"]
+    dt = prep["dt"]
+    t_rc = float(min(1.20, 0.50 * t[-1]))
+
+    # Regime A + A_warm + A_rc
+    win_a = {
+        "tag": rel,
+        "t0": 0.0,
+        "t1": float(t[-1]),
+        "tp": t,
+        "t_rel": t.copy(),
+        "mw": np.ones(n, dtype=bool),
+        "rc_p": np.zeros(n, dtype=np.int32),
+        "rc_mid": 0,
+        "fresh": np.ones((n, 9), dtype=bool),
+        "age_ms": np.zeros((n, 9), dtype=np.float64),
+        "ph": prep["nat_p"][:, 0],
+        "rh": prep["nat_R"][:, 0],
+        "R_meas_causal": prep["seg_R"],
+        "R_meas_clean": prep["seg_R"],
+        "aw_causal": prep["aw_clean_64"],
+        "aw_clean": prep["aw_clean_64"],
+        "bo": prep["bo"],
+        "u_dict": prep["u_exact"],
+        "mode_6t": False,
+    }
+    m_a = eval_regime_metrics(invoke_target_checked(fn, win_a), prep["seg_R"], dt)
+    win_aw, mw_w = _make_warm_window(win_a, t)
+    m_aw = eval_regime_metrics(invoke_target_checked(fn, win_aw), prep["seg_R"], dt, mw=mw_w)
+    m_a_rc = _eval_rc_toggle(fn, win_a, prep["seg_R"], dt, t_rc)
+
+    # Shared paired hardware realization for Regimes B and C
+    rng_hw = np.random.default_rng(1000 + seed_idx)
+    dyn_tilt_b = float(rng_hw.uniform(0.5, 1.2))
+    delta_r_dir = rng_hw.normal(0.0, 1.0, size=(9, 3))
+    delta_r_dir /= np.maximum(np.linalg.norm(delta_r_dir, axis=-1, keepdims=True), 1e-12)
+    r_true_bc = SENSOR_OFFSETS_BODY + 0.020 * delta_r_dir
+    skew_plan = sample_skew_plan(n, dt, rng_hw, max_skew_s=0.008, zoh_prob=0.04)
+
+    # Regime B + B_warm + B_rc
+    cfg_b = HardwareCorruptionConfig(
+        name="regime_B",
+        axial_shift_m=0.0,
+        radial_shift_m=0.0,
+        random_azimuth=False,
+        azimuth_jitter_deg=0.0,
+        mount_tilt_deg=0.0,
+        dyn_tilt_deg=dyn_tilt_b,
+        dyn_tilt_tau_s=1.0,
+        wobble_enabled=False,
+        acc_noise_std=0.08,
+        gyro_noise_std=0.0,
+    )
+    sim_b = corrupt_imu_stream(
+        kin,
+        cfg=cfg_b,
+        rng=np.random.default_rng(2000 + seed_idx),
+        drift_mode="zero",
+        r_true_override=r_true_bc,
+    )
+    Rb_s, awb_s, phb_s, rhb_s, ageb_s = apply_skew_plan(
+        project_so3(sim_b["R"].astype(np.float64)),
+        sim_b["a_world"].astype(np.float64),
+        prep["nat_p"][:, 0],
+        prep["nat_R"][:, 0],
+        t,
+        skew_plan,
+    )
+    win_b = {
+        "tag": rel,
+        "t0": 0.0,
+        "t1": float(t[-1]),
+        "tp": t,
+        "t_rel": t.copy(),
+        "mw": np.ones(n, dtype=bool),
+        "rc_p": np.zeros(n, dtype=np.int32),
+        "rc_mid": 0,
+        "fresh": np.ones((n, 9), dtype=bool),
+        "age_ms": ageb_s,
+        "ph": phb_s,
+        "rh": rhb_s,
+        "R_meas_causal": Rb_s,
+        "R_meas_clean": Rb_s,
+        "aw_causal": awb_s,
+        "aw_clean": awb_s,
+        "bo": prep["bo"],
+        "u_dict": prep["u_exact"],
+        "mode_6t": False,
+    }
+    m_b = eval_regime_metrics(invoke_target_checked(fn, win_b), prep["seg_R"], dt)
+    win_bw, _ = _make_warm_window(win_b, t)
+    m_bw = eval_regime_metrics(invoke_target_checked(fn, win_bw), prep["seg_R"], dt, mw=mw_w)
+    m_b_rc = _eval_rc_toggle(fn, win_b, prep["seg_R"], dt, t_rc)
+
+    # Regime C + C_warm (paired hardware + 6-10 Hz soft-tissue wobble ODE)
+    cfg_c = HardwareCorruptionConfig(
+        name="regime_C",
+        axial_shift_m=0.0,
+        radial_shift_m=0.0,
+        random_azimuth=False,
+        azimuth_jitter_deg=0.0,
+        mount_tilt_deg=0.0,
+        dyn_tilt_deg=dyn_tilt_b,
+        dyn_tilt_tau_s=1.0,
+        wobble_enabled=True,
+        wobble_freq_hz=(6.0, 10.0),
+        wobble_zeta=(0.08, 0.20),
+        wobble_accel_gain=0.08,
+        wobble_rot_gain=0.50,
+        wobble_rot_clip_deg=2.5,
+        acc_noise_std=0.08,
+        gyro_noise_std=0.0,
+    )
+    sim_c = corrupt_imu_stream(
+        kin,
+        cfg=cfg_c,
+        rng=np.random.default_rng(3000 + seed_idx),
+        drift_mode="zero",
+        r_true_override=r_true_bc,
+    )
+    Rc_s, awc_s, phc_s, rhc_s, agec_s = apply_skew_plan(
+        project_so3(sim_c["R"].astype(np.float64)),
+        sim_c["a_world"].astype(np.float64),
+        prep["nat_p"][:, 0],
+        prep["nat_R"][:, 0],
+        t,
+        skew_plan,
+    )
+    win_c = {
+        "tag": rel,
+        "t0": 0.0,
+        "t1": float(t[-1]),
+        "tp": t,
+        "t_rel": t.copy(),
+        "mw": np.ones(n, dtype=bool),
+        "rc_p": np.zeros(n, dtype=np.int32),
+        "rc_mid": 0,
+        "fresh": np.ones((n, 9), dtype=bool),
+        "age_ms": agec_s,
+        "ph": phc_s,
+        "rh": rhc_s,
+        "R_meas_causal": Rc_s,
+        "R_meas_clean": Rc_s,
+        "aw_causal": awc_s,
+        "aw_clean": awc_s,
+        "bo": prep["bo"],
+        "u_dict": prep["u_exact"],
+        "mode_6t": False,
+    }
+    m_c = eval_regime_metrics(invoke_target_checked(fn, win_c), prep["seg_R"], dt)
+    win_cw, _ = _make_warm_window(win_c, t)
+    m_cw = eval_regime_metrics(invoke_target_checked(fn, win_cw), prep["seg_R"], dt, mw=mw_w)
+
+    rec = {
+        "cat": cat,
+        "rel": rel,
+        "seed_idx": seed_idx,
+        "desc": desc,
+        "dur_s": float(n * dt),
+        "raw_max_step_dps": prep["raw_max_step_dps"],
+        "A": m_a,
+        "A_warm": m_aw,
+        "A_rc": m_a_rc,
+        "B": m_b,
+        "B_warm": m_bw,
+        "B_rc": m_b_rc,
+        "C": m_c,
+        "C_warm": m_cw,
+    }
+    rss_mb = _rss_mb()
+    del prep, kin, sim_b, sim_c, win_a, win_aw, win_b, win_bw, win_c, win_cw
+    gc.collect()
+    return pos_idx, rec, rss_mb
+
+
+def _evaluate_clip_worker(task: tuple[int, str, str, int, str, str, list[str]]) -> tuple[int, dict[str, Any], float]:
+    return _evaluate_single_clip(*task)
+
+
+def _format_clip_progress(pos_idx: int, n_total: int, rec: dict[str, Any]) -> str:
+    m_a = rec["A"]
+    m_a_rc = rec["A_rc"]
+    m_b = rec["B"]
+    m_b_rc = rec["B_rc"]
+    m_c = rec["C"]
+    return (
+        f"[{pos_idx:2d}/{n_total:2d}] {rec['rel']:14s} ({rec['cat']:11s},{rec['dur_s']:4.1f}s) | "
+        f"A={m_a['max_vs_meas_deg']:5.2f}d(ex={m_a['exact_passthrough_pct']:5.1f}%,rc={m_a_rc['post_rc_1p5s_max_deg']:4.2f}d) | "
+        f"B={m_b['max_vs_meas_deg']:5.2f}d(ex={m_b['exact_passthrough_pct']:5.1f}%,rc={m_b_rc['post_rc_1p5s_max_deg']:4.2f}d) | "
+        f"C={m_c['max_vs_meas_deg']:5.2f}d(ex={m_c['exact_passthrough_pct']:5.1f}%,lagM={m_c['lag_vs_meas_ms']:+.2f}ms)"
+    )
+
+
 def run_sil_check(
     target_tokens: list[str],
     quick: bool = False,
@@ -995,6 +1332,8 @@ def run_sil_check(
     cmu_data_dir: Path = DEFAULT_CMU_DATA_DIR,
     json_out: Path | None = None,
     quiet: bool = False,
+    workers: int | None = None,
+    max_speed: bool = False,
 ) -> int:
     """Execute the 120 Hz CMU MoCap SIL gate and return process exit code (0=PASS, 1=FAIL)."""
     is_raw, target_label, target_fn = parse_target_spec(target_tokens)
@@ -1002,213 +1341,69 @@ def run_sil_check(
     descs = load_cmu_descriptions(DEFAULT_CMU_INDEX_TXT)
 
     t0_all = time.perf_counter()
-    records: list[dict[str, Any]] = []
     n_total = len(manifest)
+    n_workers, worker_note = compute_safe_worker_cap(
+        requested=workers,
+        n_tasks=n_total,
+        max_speed=bool(max_speed),
+    )
 
     if not quiet:
         print(
-            f"=== 120 Hz CMU MoCap SIL Gate | target={target_label} | mode={mode_name} ({n_total} clips) ===",
+            f"=== 120 Hz CMU MoCap SIL Gate | target={target_label} | mode={mode_name} ({n_total} clips) | "
+            f"workers={n_workers} ({worker_note}) ===",
             flush=True,
         )
 
-    for pos_idx, (cat, rel, seed_idx, fallback_desc) in enumerate(manifest, start=1):
-        bvh_path = cmu_data_dir / rel
-        prep = prepare_clean_120hz_clip(bvh_path, lp_bvh_hz=16.0)
-        stem = Path(rel).stem
-        desc = descs.get(stem, fallback_desc)
-        kin = prep["kin"]
-        n = prep["n"]
-        t = prep["t"]
-        dt = prep["dt"]
-        t_rc = float(min(1.20, 0.50 * t[-1]))
-
-        # Regime A + A_warm + A_rc
-        win_a = {
-            "tag": rel,
-            "t0": 0.0,
-            "t1": float(t[-1]),
-            "tp": t,
-            "t_rel": t.copy(),
-            "mw": np.ones(n, dtype=bool),
-            "rc_p": np.zeros(n, dtype=np.int32),
-            "rc_mid": 0,
-            "fresh": np.ones((n, 9), dtype=bool),
-            "age_ms": np.zeros((n, 9), dtype=np.float64),
-            "ph": prep["nat_p"][:, 0],
-            "rh": prep["nat_R"][:, 0],
-            "R_meas_causal": prep["seg_R"],
-            "R_meas_clean": prep["seg_R"],
-            "aw_causal": prep["aw_clean_64"],
-            "aw_clean": prep["aw_clean_64"],
-            "bo": prep["bo"],
-            "u_dict": prep["u_exact"],
-            "mode_6t": False,
-        }
-        m_a = eval_regime_metrics(invoke_target_checked(target_fn, win_a), prep["seg_R"], dt)
-        win_aw, mw_w = _make_warm_window(win_a, t)
-        m_aw = eval_regime_metrics(invoke_target_checked(target_fn, win_aw), prep["seg_R"], dt, mw=mw_w)
-        m_a_rc = _eval_rc_toggle(target_fn, win_a, prep["seg_R"], dt, t_rc)
-
-        # Shared paired hardware realization for Regimes B and C
-        rng_hw = np.random.default_rng(1000 + seed_idx)
-        dyn_tilt_b = float(rng_hw.uniform(0.5, 1.2))
-        delta_r_dir = rng_hw.normal(0.0, 1.0, size=(9, 3))
-        delta_r_dir /= np.maximum(np.linalg.norm(delta_r_dir, axis=-1, keepdims=True), 1e-12)
-        r_true_bc = SENSOR_OFFSETS_BODY + 0.020 * delta_r_dir
-        skew_plan = sample_skew_plan(n, dt, rng_hw, max_skew_s=0.008, zoh_prob=0.04)
-
-        # Regime B + B_warm + B_rc
-        cfg_b = HardwareCorruptionConfig(
-            name="regime_B",
-            axial_shift_m=0.0,
-            radial_shift_m=0.0,
-            random_azimuth=False,
-            azimuth_jitter_deg=0.0,
-            mount_tilt_deg=0.0,
-            dyn_tilt_deg=dyn_tilt_b,
-            dyn_tilt_tau_s=1.0,
-            wobble_enabled=False,
-            acc_noise_std=0.08,
-            gyro_noise_std=0.0,
+    clip_tasks = [
+        (
+            pos_idx,
+            cat,
+            rel,
+            seed_idx,
+            descs.get(Path(rel).stem, fallback_desc),
+            str(cmu_data_dir),
+            list(target_tokens),
         )
-        sim_b = corrupt_imu_stream(
-            kin,
-            cfg=cfg_b,
-            rng=np.random.default_rng(2000 + seed_idx),
-            drift_mode="zero",
-            r_true_override=r_true_bc,
-        )
-        Rb_s, awb_s, phb_s, rhb_s, ageb_s = apply_skew_plan(
-            project_so3(sim_b["R"].astype(np.float64)),
-            sim_b["a_world"].astype(np.float64),
-            prep["nat_p"][:, 0],
-            prep["nat_R"][:, 0],
-            t,
-            skew_plan,
-        )
-        win_b = {
-            "tag": rel,
-            "t0": 0.0,
-            "t1": float(t[-1]),
-            "tp": t,
-            "t_rel": t.copy(),
-            "mw": np.ones(n, dtype=bool),
-            "rc_p": np.zeros(n, dtype=np.int32),
-            "rc_mid": 0,
-            "fresh": np.ones((n, 9), dtype=bool),
-            "age_ms": ageb_s,
-            "ph": phb_s,
-            "rh": rhb_s,
-            "R_meas_causal": Rb_s,
-            "R_meas_clean": Rb_s,
-            "aw_causal": awb_s,
-            "aw_clean": awb_s,
-            "bo": prep["bo"],
-            "u_dict": prep["u_exact"],
-            "mode_6t": False,
-        }
-        m_b = eval_regime_metrics(invoke_target_checked(target_fn, win_b), prep["seg_R"], dt)
-        win_bw, _ = _make_warm_window(win_b, t)
-        m_bw = eval_regime_metrics(invoke_target_checked(target_fn, win_bw), prep["seg_R"], dt, mw=mw_w)
-        m_b_rc = _eval_rc_toggle(target_fn, win_b, prep["seg_R"], dt, t_rc)
+        for pos_idx, (cat, rel, seed_idx, fallback_desc) in enumerate(manifest, start=1)
+    ]
 
-        # Regime C + C_warm (paired hardware + 6-10 Hz soft-tissue wobble ODE)
-        cfg_c = HardwareCorruptionConfig(
-            name="regime_C",
-            axial_shift_m=0.0,
-            radial_shift_m=0.0,
-            random_azimuth=False,
-            azimuth_jitter_deg=0.0,
-            mount_tilt_deg=0.0,
-            dyn_tilt_deg=dyn_tilt_b,
-            dyn_tilt_tau_s=1.0,
-            wobble_enabled=True,
-            wobble_freq_hz=(6.0, 10.0),
-            wobble_zeta=(0.08, 0.20),
-            wobble_accel_gain=0.08,
-            wobble_rot_gain=0.50,
-            wobble_rot_clip_deg=2.5,
-            acc_noise_std=0.08,
-            gyro_noise_std=0.0,
-        )
-        sim_c = corrupt_imu_stream(
-            kin,
-            cfg=cfg_c,
-            rng=np.random.default_rng(3000 + seed_idx),
-            drift_mode="zero",
-            r_true_override=r_true_bc,
-        )
-        Rc_s, awc_s, phc_s, rhc_s, agec_s = apply_skew_plan(
-            project_so3(sim_c["R"].astype(np.float64)),
-            sim_c["a_world"].astype(np.float64),
-            prep["nat_p"][:, 0],
-            prep["nat_R"][:, 0],
-            t,
-            skew_plan,
-        )
-        win_c = {
-            "tag": rel,
-            "t0": 0.0,
-            "t1": float(t[-1]),
-            "tp": t,
-            "t_rel": t.copy(),
-            "mw": np.ones(n, dtype=bool),
-            "rc_p": np.zeros(n, dtype=np.int32),
-            "rc_mid": 0,
-            "fresh": np.ones((n, 9), dtype=bool),
-            "age_ms": agec_s,
-            "ph": phc_s,
-            "rh": rhc_s,
-            "R_meas_causal": Rc_s,
-            "R_meas_clean": Rc_s,
-            "aw_causal": awc_s,
-            "aw_clean": awc_s,
-            "bo": prep["bo"],
-            "u_dict": prep["u_exact"],
-            "mode_6t": False,
-        }
-        m_c = eval_regime_metrics(invoke_target_checked(target_fn, win_c), prep["seg_R"], dt)
-        win_cw, _ = _make_warm_window(win_c, t)
-        m_cw = eval_regime_metrics(invoke_target_checked(target_fn, win_cw), prep["seg_R"], dt, mw=mw_w)
+    records_by_idx: dict[int, dict[str, Any]] = {}
+    rss_samples: list[float] = []
 
-        rec = {
-            "cat": cat,
-            "rel": rel,
-            "seed_idx": seed_idx,
-            "desc": desc,
-            "dur_s": float(n * dt),
-            "raw_max_step_dps": prep["raw_max_step_dps"],
-            "A": m_a,
-            "A_warm": m_aw,
-            "A_rc": m_a_rc,
-            "B": m_b,
-            "B_warm": m_bw,
-            "B_rc": m_b_rc,
-            "C": m_c,
-            "C_warm": m_cw,
-        }
-        records.append(rec)
+    if n_workers <= 1:
+        for task in clip_tasks:
+            pos_idx, rec, w_rss = _evaluate_single_clip(*task, target_fn=target_fn)
+            records_by_idx[pos_idx] = rec
+            rss_samples.append(w_rss)
+            if not quiet:
+                print(_format_clip_progress(pos_idx, n_total, rec), flush=True)
+    else:
+        def _bvh_size(task_item: tuple[int, str, str, int, str, str, list[str]]) -> int:
+            try:
+                return (cmu_data_dir / task_item[2]).stat().st_size
+            except OSError:
+                return 0
 
-        if not quiet:
-            print(
-                f"[{pos_idx:2d}/{n_total:2d}] {rel:14s} ({cat:11s},{n * dt:4.1f}s) | "
-                f"A={m_a['max_vs_meas_deg']:5.2f}d(ex={m_a['exact_passthrough_pct']:5.1f}%,rc={m_a_rc['post_rc_1p5s_max_deg']:4.2f}d) | "
-                f"B={m_b['max_vs_meas_deg']:5.2f}d(ex={m_b['exact_passthrough_pct']:5.1f}%,rc={m_b_rc['post_rc_1p5s_max_deg']:4.2f}d) | "
-                f"C={m_c['max_vs_meas_deg']:5.2f}d(ex={m_c['exact_passthrough_pct']:5.1f}%,lagM={m_c['lag_vs_meas_ms']:+.2f}ms)",
-                flush=True,
-            )
+        ordered_tasks = sorted(clip_tasks, key=_bvh_size, reverse=True)
+        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+            futs = [pool.submit(_evaluate_clip_worker, t) for t in ordered_tasks]
+            for fut in as_completed(futs):
+                pos_idx, rec, w_rss = fut.result()
+                records_by_idx[pos_idx] = rec
+                rss_samples.append(w_rss)
+                if not quiet:
+                    print(_format_clip_progress(pos_idx, n_total, rec), flush=True)
 
-        del prep, kin, sim_b, sim_c, win_a, win_aw, win_b, win_bw, win_c, win_cw
-        gc.collect()
-
+    records = [records_by_idx[i] for i in range(1, n_total + 1)]
     wall_s = float(time.perf_counter() - t0_all)
-    rss_mb = _rss_mb()
+    rss_mb = max([_rss_mb()] + rss_samples)
     summary = {rk: aggregate_regime(records, rk) for rk in REGIME_KEYS}
     gate_res, all_ok = evaluate_gate(summary, is_raw=is_raw)
 
     print(
         f"\n--- 120 Hz CMU SIL Summary | target={target_label} | mode={mode_name} "
-        f"| clips={n_total} ({summary['A']['total_dur_s']:.1f}s) | wall={wall_s:.2f}s | RSS={rss_mb:.1f} MB ---"
+        f"| clips={n_total} ({summary['A']['total_dur_s']:.1f}s) | workers={n_workers} | wall={wall_s:.2f}s | RSS={rss_mb:.1f} MB ---"
     )
     print(format_summary_table(summary, gate_res))
 
@@ -1228,6 +1423,7 @@ def run_sil_check(
             "target": target_label,
             "is_raw": is_raw,
             "mode": mode_name,
+            "workers": n_workers,
             "verdict": verdict,
             "wall_s": wall_s,
             "rss_mb": rss_mb,
@@ -1278,6 +1474,23 @@ def main() -> None:
         help=f"Path to CMU BVH data directory (default: {DEFAULT_CMU_DATA_DIR}).",
     )
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help=(
+            "Explicit worker override (default: dynamic CPU/RAM guardrail: "
+            "max(1, cpus-4) on Windows or max(1, cpus-2) on Linux, capped to keep >= 6.0 GB RAM free)."
+        ),
+    )
+    parser.add_argument(
+        "--max-speed",
+        action="store_true",
+        help=(
+            "Bypass the 6.0 GB RAM reserve and use all logical cores on Windows "
+            "or max(1, cpus-1) on Linux/Spark."
+        ),
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         default=None,
@@ -1290,6 +1503,10 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if args.workers is not None and args.workers < 1:
+        print(f"[ERROR] --workers must be >= 1, got {args.workers}", file=sys.stderr)
+        sys.exit(2)
+
     rc = run_sil_check(
         target_tokens=args.target,
         quick=args.quick,
@@ -1298,6 +1515,8 @@ def main() -> None:
         cmu_data_dir=args.cmu_dir,
         json_out=args.json_out,
         quiet=args.quiet,
+        workers=args.workers,
+        max_speed=bool(args.max_speed),
     )
     sys.exit(rc)
 
