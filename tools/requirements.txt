@@ -1,0 +1,23 @@
+# Python 3.11.15 dependencies for Inverse Kinematic Heading Recovery tools/
+#
+# Recreate clean environment:
+#   python -m venv .venv
+#   .venv\Scripts\python.exe -m pip install -r tools\requirements.txt
+#
+# Note on PyTorch CUDA (RTX 5090 local venv uses torch==2.11.0+cu128):
+#   pip install -r tools\requirements.txt --extra-index-url https://download.pytorch.org/whl/cu128
+
+# Core replay & binary telemetry reader (read_highrate_rec.py, run_replay_check.py)
+numpy==2.4.6
+
+# Retraining & rotation/signal processing (train_auto_heading_cmu_only.py)
+scipy==1.17.1
+torch==2.11.0
+
+# Optional analysis, plotting & IMU verification utilities (matching verified local venv)
+PyYAML==6.0.4
+pandas==3.1.1
+matplotlib==3.11.2
+pillow==13.0.0
+qmt==0.2.4
+vqf==2.1.2

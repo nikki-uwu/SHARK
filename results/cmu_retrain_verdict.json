@@ -1,0 +1,2739 @@
+{
+  "verdict": "NO-GO",
+  "gates": {
+    "safety_7of7_zero_9t": true,
+    "safety_7of7_zero_6t": true,
+    "sideways_8of8_zero_9t": false,
+    "sideways_8of8_zero_6t": false,
+    "bug_a2b_032604_tgt_zero": true,
+    "rc9_post_sit_beats_zero": true,
+    "all12_9t_beats_zero": true,
+    "all12_9t_low_harm": true,
+    "all12_9t_beats_svf4_pure": true,
+    "real21_9t_beats_zero": true,
+    "phys6_9t_sham_low": true,
+    "phys6_9t_pm180_strong": true,
+    "scramble_105837_9t_strong": true,
+    "all12_6t_no_regression_vs_zero": true,
+    "scramble_105837_6t_strong": true,
+    "cpu_1t_under_50ms": true
+  },
+  "diagnostics": {
+    "unmodified_fussafer_v4_adv8_max_9t": 2.0323,
+    "unmodified_fussafer_v4_adv8_max_6t": 1.6261,
+    "tinyori_zfirm_only_adv8_max_9t": 176.3345,
+    "tinyori_zfirm_only_adv8_max_6t": 175.0063,
+    "note": "Primary gates evaluate unmodified FusSafe_v4 (where agree<=8.0 blends unshrunk ori_obs even when ori_zfirm==0 and |ka|<3.2)."
+  },
+  "cpu_1t_ms": 22.22,
+  "elapsed_s": 202.1,
+  "final_resources": {
+    "ram_total_gb": 63.61,
+    "ram_avail_gb": 51.68,
+    "vram_free_gb": 30.06,
+    "vram_total_gb": 31.84,
+    "vram_peak_alloc_gb": 0.799
+  },
+  "train_meta": {
+    "cached": false,
+    "steps": 6000,
+    "batch_size": 16,
+    "best_ema_step": 5500,
+    "best_val_loss": -0.9809,
+    "val_history": [
+      {
+        "step": 500,
+        "val_loss": 0.0165,
+        "val_9t_mae": 11.71,
+        "val_6t_mae": 11.25,
+        "loss_ema": -0.2138
+      },
+      {
+        "step": 1000,
+        "val_loss": -0.4497,
+        "val_9t_mae": 9.34,
+        "val_6t_mae": 8.52,
+        "loss_ema": -0.7407
+      },
+      {
+        "step": 1500,
+        "val_loss": -0.5704,
+        "val_9t_mae": 9.08,
+        "val_6t_mae": 8.06,
+        "loss_ema": -0.8975
+      },
+      {
+        "step": 2000,
+        "val_loss": -0.7039,
+        "val_9t_mae": 8.58,
+        "val_6t_mae": 8.08,
+        "loss_ema": -1.2503
+      },
+      {
+        "step": 2500,
+        "val_loss": -0.7798,
+        "val_9t_mae": 8.31,
+        "val_6t_mae": 7.55,
+        "loss_ema": -1.3785
+      },
+      {
+        "step": 3000,
+        "val_loss": -0.8645,
+        "val_9t_mae": 8.2,
+        "val_6t_mae": 7.29,
+        "loss_ema": -1.5329
+      },
+      {
+        "step": 3500,
+        "val_loss": -0.8906,
+        "val_9t_mae": 8.02,
+        "val_6t_mae": 7.07,
+        "loss_ema": -1.6312
+      },
+      {
+        "step": 4000,
+        "val_loss": -0.9306,
+        "val_9t_mae": 7.87,
+        "val_6t_mae": 7.18,
+        "loss_ema": -1.5826
+      },
+      {
+        "step": 4500,
+        "val_loss": -0.927,
+        "val_9t_mae": 7.69,
+        "val_6t_mae": 7.13,
+        "loss_ema": -1.8661
+      },
+      {
+        "step": 5000,
+        "val_loss": -0.946,
+        "val_9t_mae": 7.78,
+        "val_6t_mae": 7.19,
+        "loss_ema": -2.0382
+      },
+      {
+        "step": 5500,
+        "val_loss": -0.9809,
+        "val_9t_mae": 7.55,
+        "val_6t_mae": 7.15,
+        "loss_ema": -1.7709
+      },
+      {
+        "step": 6000,
+        "val_loss": -0.9672,
+        "val_9t_mae": 7.58,
+        "val_6t_mae": 7.22,
+        "loss_ema": -2.0209
+      }
+    ],
+    "elapsed_s": 126.2,
+    "resource_after_train": {
+      "ram_total_gb": 63.61,
+      "ram_avail_gb": 51.88,
+      "vram_free_gb": 29.03,
+      "vram_total_gb": 31.84,
+      "vram_peak_alloc_gb": 0.799
+    },
+    "provenance": {
+      "lafan1_frames": 0,
+      "bandai_frames": 0,
+      "heldout_frames": 0,
+      "teacher_distillation": false,
+      "cmu_train_clips": 2266,
+      "cmu_train_frames_5hz": 159958,
+      "cmu_train_hours": 8.887,
+      "cmu_val_clips_heldout_from_train": 271,
+      "cmu_val_frames_5hz": 18818,
+      "bvh_train_clips": [
+        "bvh-recording.bvh",
+        "bvh-recording_long.bvh"
+      ],
+      "bvh_train_frames_5hz": 9143,
+      "phys1_063534_frames_5hz": 449
+    }
+  },
+  "export_meta": {
+    "weights_bin": "E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\to_delete\\ik_heading_2026\\results\\auto_heading_ori_cmu_weights.bin",
+    "parity_gz": "E:\\Development\\SlimeVR\\Inverse Kinematic Heading Recovery\\to_delete\\ik_heading_2026\\results\\auto_heading_cmu_parity_fixture.tsv.gz",
+    "total_floats": 658759,
+    "total_bytes": 2635036,
+    "fixture_fused_v4_mae_deg": 3.99,
+    "fixture_ori_9t_mae_deg": 7.48
+  },
+  "phys6": {
+    "cur_9t_obs": {
+      "sham": {
+        "room": 4.2,
+        "hip": 2.63,
+        "harm_gt1_pct": 68.5
+      },
+      "common90": {
+        "room": 3.26,
+        "hip": 3.6,
+        "harm_gt1_pct": 0.0
+      },
+      "independent3": {
+        "room": 2.13,
+        "hip": 2.45,
+        "harm_gt1_pct": 34.1
+      },
+      "independent5": {
+        "room": 2.61,
+        "hip": 3.01,
+        "harm_gt1_pct": 26.7
+      },
+      "independent10": {
+        "room": 3.4,
+        "hip": 3.56,
+        "harm_gt1_pct": 25.2
+      },
+      "independent30": {
+        "room": 4.13,
+        "hip": 4.5,
+        "harm_gt1_pct": 15.6
+      },
+      "independent180": {
+        "room": 4.62,
+        "hip": 4.93,
+        "harm_gt1_pct": 1.5
+      }
+    },
+    "cur_9t_zfirm": {
+      "sham": {
+        "room": 0.06,
+        "hip": 0.07,
+        "harm_gt1_pct": 3.7
+      },
+      "common90": {
+        "room": 2.63,
+        "hip": 0.15,
+        "harm_gt1_pct": 0.0
+      },
+      "independent3": {
+        "room": 1.7,
+        "hip": 2.27,
+        "harm_gt1_pct": 4.4
+      },
+      "independent5": {
+        "room": 2.56,
+        "hip": 3.37,
+        "harm_gt1_pct": 2.2
+      },
+      "independent10": {
+        "room": 4.32,
+        "hip": 4.66,
+        "harm_gt1_pct": 8.1
+      },
+      "independent30": {
+        "room": 5.53,
+        "hip": 5.8,
+        "harm_gt1_pct": 8.1
+      },
+      "independent180": {
+        "room": 4.76,
+        "hip": 5.11,
+        "harm_gt1_pct": 1.5
+      }
+    },
+    "cur_6t_obs": {
+      "sham": {
+        "room": 3.87,
+        "hip": 2.65,
+        "harm_gt1_pct": 69.4
+      },
+      "common90": {
+        "room": 4.16,
+        "hip": 3.37,
+        "harm_gt1_pct": 0.0
+      },
+      "independent3": {
+        "room": 2.19,
+        "hip": 2.15,
+        "harm_gt1_pct": 26.7
+      },
+      "independent5": {
+        "room": 2.57,
+        "hip": 2.82,
+        "harm_gt1_pct": 28.9
+      },
+      "independent10": {
+        "room": 3.41,
+        "hip": 3.43,
+        "harm_gt1_pct": 20.0
+      },
+      "independent30": {
+        "room": 3.38,
+        "hip": 3.61,
+        "harm_gt1_pct": 10.0
+      },
+      "independent180": {
+        "room": 3.32,
+        "hip": 3.61,
+        "harm_gt1_pct": 0.0
+      }
+    },
+    "cur_6t_zfirm": {
+      "sham": {
+        "room": 0.0,
+        "hip": 0.0,
+        "harm_gt1_pct": 0.0
+      },
+      "common90": {
+        "room": 3.1,
+        "hip": 0.0,
+        "harm_gt1_pct": 0.0
+      },
+      "independent3": {
+        "room": 1.63,
+        "hip": 2.31,
+        "harm_gt1_pct": 3.3
+      },
+      "independent5": {
+        "room": 2.59,
+        "hip": 3.33,
+        "harm_gt1_pct": 2.2
+      },
+      "independent10": {
+        "room": 3.98,
+        "hip": 4.34,
+        "harm_gt1_pct": 3.3
+      },
+      "independent30": {
+        "room": 4.87,
+        "hip": 5.22,
+        "harm_gt1_pct": 5.6
+      },
+      "independent180": {
+        "room": 3.31,
+        "hip": 3.68,
+        "harm_gt1_pct": 0.0
+      }
+    },
+    "cmu_9t_obs": {
+      "sham": {
+        "room": 2.29,
+        "hip": 2.73,
+        "harm_gt1_pct": 72.2
+      },
+      "common90": {
+        "room": 1.43,
+        "hip": 0.04,
+        "harm_gt1_pct": 0.0
+      },
+      "independent3": {
+        "room": 2.15,
+        "hip": 2.78,
+        "harm_gt1_pct": 31.1
+      },
+      "independent5": {
+        "room": 2.42,
+        "hip": 3.2,
+        "harm_gt1_pct": 23.0
+      },
+      "independent10": {
+        "room": 3.17,
+        "hip": 3.58,
+        "harm_gt1_pct": 20.0
+      },
+      "independent30": {
+        "room": 3.73,
+        "hip": 4.66,
+        "harm_gt1_pct": 15.6
+      },
+      "independent180": {
+        "room": 4.16,
+        "hip": 5.15,
+        "harm_gt1_pct": 0.7
+      }
+    },
+    "cmu_9t_zfirm": {
+      "sham": {
+        "room": 0.07,
+        "hip": 0.08,
+        "harm_gt1_pct": 1.9
+      },
+      "common90": {
+        "room": 1.42,
+        "hip": 0.0,
+        "harm_gt1_pct": 0.0
+      },
+      "independent3": {
+        "room": 1.7,
+        "hip": 2.3,
+        "harm_gt1_pct": 3.7
+      },
+      "independent5": {
+        "room": 2.64,
+        "hip": 3.39,
+        "harm_gt1_pct": 1.5
+      },
+      "independent10": {
+        "room": 4.23,
+        "hip": 4.68,
+        "harm_gt1_pct": 3.7
+      },
+      "independent30": {
+        "room": 5.38,
+        "hip": 5.69,
+        "harm_gt1_pct": 11.9
+      },
+      "independent180": {
+        "room": 4.36,
+        "hip": 5.29,
+        "harm_gt1_pct": 0.7
+      }
+    },
+    "cmu_6t_obs": {
+      "sham": {
+        "room": 2.38,
+        "hip": 3.0,
+        "harm_gt1_pct": 61.1
+      },
+      "common90": {
+        "room": 1.3,
+        "hip": 0.03,
+        "harm_gt1_pct": 0.0
+      },
+      "independent3": {
+        "room": 1.67,
+        "hip": 2.56,
+        "harm_gt1_pct": 15.6
+      },
+      "independent5": {
+        "room": 2.28,
+        "hip": 2.94,
+        "harm_gt1_pct": 15.6
+      },
+      "independent10": {
+        "room": 2.92,
+        "hip": 3.44,
+        "harm_gt1_pct": 16.7
+      },
+      "independent30": {
+        "room": 2.94,
+        "hip": 3.69,
+        "harm_gt1_pct": 13.3
+      },
+      "independent180": {
+        "room": 3.01,
+        "hip": 4.28,
+        "harm_gt1_pct": 0.0
+      }
+    },
+    "cmu_6t_zfirm": {
+      "sham": {
+        "room": 0.0,
+        "hip": 0.0,
+        "harm_gt1_pct": 0.0
+      },
+      "common90": {
+        "room": 1.31,
+        "hip": 0.0,
+        "harm_gt1_pct": 0.0
+      },
+      "independent3": {
+        "room": 1.73,
+        "hip": 2.38,
+        "harm_gt1_pct": 2.2
+      },
+      "independent5": {
+        "room": 2.71,
+        "hip": 3.36,
+        "harm_gt1_pct": 2.2
+      },
+      "independent10": {
+        "room": 4.04,
+        "hip": 4.49,
+        "harm_gt1_pct": 0.0
+      },
+      "independent30": {
+        "room": 4.83,
+        "hip": 5.26,
+        "harm_gt1_pct": 7.8
+      },
+      "independent180": {
+        "room": 3.19,
+        "hip": 4.32,
+        "harm_gt1_pct": 0.0
+      }
+    }
+  },
+  "real21": {
+    "ZERO_9t": {
+      "room": 4.64,
+      "hip": 4.99
+    },
+    "cur_9t_obs": {
+      "room": 7.1,
+      "hip": 5.45
+    },
+    "cur_9t_zfirm": {
+      "room": 4.6,
+      "hip": 4.96,
+      "harm_gt1_pct": 1.1
+    },
+    "cur_6t_obs": {
+      "room": 6.3,
+      "hip": 5.35
+    },
+    "cur_6t_zfirm": {
+      "room": 3.38,
+      "hip": 4.56,
+      "harm_gt1_pct": 0.8
+    },
+    "cmu_9t_obs": {
+      "room": 6.37,
+      "hip": 4.33
+    },
+    "cmu_9t_zfirm": {
+      "room": 4.51,
+      "hip": 4.84,
+      "harm_gt1_pct": 0.0
+    },
+    "cmu_6t_obs": {
+      "room": 6.18,
+      "hip": 3.64
+    },
+    "cmu_6t_zfirm": {
+      "room": 3.35,
+      "hip": 4.48,
+      "harm_gt1_pct": 0.0
+    }
+  },
+  "live_suites": {
+    "all12_agg": {
+      "ZERO_9t": {
+        "room": 3.12,
+        "hip": 3.1,
+        "harm_gt1_pct": 0.0,
+        "hi5_room": 4.79,
+        "lo6_room": 1.76
+      },
+      "SVF4_PathProp_9t": {
+        "room": 3.12,
+        "hip": 3.06,
+        "harm_gt1_pct": 4.6,
+        "hi5_room": 4.67,
+        "lo6_room": 1.85
+      },
+      "FusSafe_v4_cur_9t": {
+        "room": 2.89,
+        "hip": 2.78,
+        "harm_gt1_pct": 0.9,
+        "hi5_room": 4.33,
+        "lo6_room": 1.7
+      },
+      "TinyOri_zfirm_cur_9t": {
+        "room": 3.05,
+        "hip": 2.87,
+        "harm_gt1_pct": 2.8,
+        "hi5_room": 4.63,
+        "lo6_room": 1.76
+      },
+      "FusSafe_v4_cmu_9t": {
+        "room": 2.96,
+        "hip": 2.87,
+        "harm_gt1_pct": 0.9,
+        "hi5_room": 4.43,
+        "lo6_room": 1.75
+      },
+      "TinyOri_zfirm_cmu_9t": {
+        "room": 3.11,
+        "hip": 3.04,
+        "harm_gt1_pct": 0.9,
+        "hi5_room": 4.78,
+        "lo6_room": 1.76
+      },
+      "ZERO_6t": {
+        "room": 2.6,
+        "hip": 2.48,
+        "harm_gt1_pct": 0.0,
+        "hi5_room": 4.16,
+        "lo6_room": 1.57
+      },
+      "SVF4_PathProp_6t": {
+        "room": 2.6,
+        "hip": 2.41,
+        "harm_gt1_pct": 4.2,
+        "hi5_room": 3.78,
+        "lo6_room": 1.56
+      },
+      "FusSafe_v4_cur_6t": {
+        "room": 2.52,
+        "hip": 2.37,
+        "harm_gt1_pct": 0.0,
+        "hi5_room": 3.89,
+        "lo6_room": 1.48
+      },
+      "TinyOri_zfirm_cur_6t": {
+        "room": 2.66,
+        "hip": 2.34,
+        "harm_gt1_pct": 2.8,
+        "hi5_room": 4.51,
+        "lo6_room": 1.52
+      },
+      "FusSafe_v4_cmu_6t": {
+        "room": 2.51,
+        "hip": 2.34,
+        "harm_gt1_pct": 0.0,
+        "hi5_room": 3.78,
+        "lo6_room": 1.57
+      },
+      "TinyOri_zfirm_cmu_6t": {
+        "room": 2.72,
+        "hip": 2.53,
+        "harm_gt1_pct": 1.4,
+        "hi5_room": 4.63,
+        "lo6_room": 1.57
+      },
+      "ZERO_7t": {
+        "room": 2.84,
+        "hip": 2.61,
+        "harm_gt1_pct": 0.0,
+        "hi5_room": 5.78,
+        "lo6_room": 1.69
+      },
+      "SVF4_PathProp_7t": {
+        "room": 2.75,
+        "hip": 2.47,
+        "harm_gt1_pct": 2.4,
+        "hi5_room": 4.97,
+        "lo6_room": 1.67
+      },
+      "FusSafe_v4_cur_7t": {
+        "room": 2.72,
+        "hip": 2.36,
+        "harm_gt1_pct": 3.6,
+        "hi5_room": 5.22,
+        "lo6_room": 1.61
+      },
+      "TinyOri_zfirm_cur_7t": {
+        "room": 2.84,
+        "hip": 2.44,
+        "harm_gt1_pct": 2.4,
+        "hi5_room": 5.95,
+        "lo6_room": 1.64
+      },
+      "FusSafe_v4_cmu_7t": {
+        "room": 2.64,
+        "hip": 2.3,
+        "harm_gt1_pct": 1.2,
+        "hi5_room": 4.63,
+        "lo6_room": 1.69
+      },
+      "TinyOri_zfirm_cmu_7t": {
+        "room": 2.83,
+        "hip": 2.53,
+        "harm_gt1_pct": 1.2,
+        "hi5_room": 5.72,
+        "lo6_room": 1.69
+      }
+    },
+    "all12_rows": [
+      {
+        "id": "012120_R1",
+        "metrics": {
+          "ZERO_9t": {
+            "room": 7.49,
+            "hip": 6.8,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_9t": {
+            "room": 6.23,
+            "hip": 5.37,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_9t": {
+            "room": 5.59,
+            "hip": 4.57,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_9t": {
+            "room": 6.84,
+            "hip": 5.78,
+            "harm": 11.1
+          },
+          "FusSafe_v4_cmu_9t": {
+            "room": 5.68,
+            "hip": 4.19,
+            "harm": 11.1
+          },
+          "TinyOri_zfirm_cmu_9t": {
+            "room": 7.42,
+            "hip": 6.08,
+            "harm": 11.1
+          },
+          "ZERO_6t": {
+            "room": 5.11,
+            "hip": 5.08,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_6t": {
+            "room": 3.96,
+            "hip": 3.7,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_6t": {
+            "room": 4.31,
+            "hip": 4.01,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_6t": {
+            "room": 5.16,
+            "hip": 5.01,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_6t": {
+            "room": 3.97,
+            "hip": 3.6,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_6t": {
+            "room": 6.51,
+            "hip": 5.74,
+            "harm": 16.7
+          },
+          "ZERO_7t": {
+            "room": 7.32,
+            "hip": 7.23,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_7t": {
+            "room": 5.69,
+            "hip": 5.32,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_7t": {
+            "room": 5.8,
+            "hip": 4.81,
+            "harm": 14.3
+          },
+          "TinyOri_zfirm_cur_7t": {
+            "room": 6.85,
+            "hip": 6.48,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_7t": {
+            "room": 5.01,
+            "hip": 3.69,
+            "harm": 14.3
+          },
+          "TinyOri_zfirm_cmu_7t": {
+            "room": 7.2,
+            "hip": 6.25,
+            "harm": 14.3
+          }
+        }
+      },
+      {
+        "id": "012120_R2",
+        "metrics": {
+          "ZERO_9t": {
+            "room": 3.98,
+            "hip": 3.87,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_9t": {
+            "room": 4.58,
+            "hip": 3.85,
+            "harm": 11.1
+          },
+          "FusSafe_v4_cur_9t": {
+            "room": 4.02,
+            "hip": 3.71,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_9t": {
+            "room": 3.98,
+            "hip": 3.87,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_9t": {
+            "room": 3.99,
+            "hip": 3.75,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_9t": {
+            "room": 3.98,
+            "hip": 3.87,
+            "harm": 0.0
+          },
+          "ZERO_6t": {
+            "room": 2.61,
+            "hip": 3.14,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_6t": {
+            "room": 3.48,
+            "hip": 3.09,
+            "harm": 16.7
+          },
+          "FusSafe_v4_cur_6t": {
+            "room": 2.76,
+            "hip": 2.84,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_6t": {
+            "room": 2.61,
+            "hip": 3.14,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_6t": {
+            "room": 2.63,
+            "hip": 3.0,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_6t": {
+            "room": 2.61,
+            "hip": 3.14,
+            "harm": 0.0
+          },
+          "ZERO_7t": {
+            "room": 3.49,
+            "hip": 3.67,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_7t": {
+            "room": 4.26,
+            "hip": 3.65,
+            "harm": 14.3
+          },
+          "FusSafe_v4_cur_7t": {
+            "room": 3.68,
+            "hip": 3.35,
+            "harm": 14.3
+          },
+          "TinyOri_zfirm_cur_7t": {
+            "room": 3.49,
+            "hip": 3.67,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_7t": {
+            "room": 3.51,
+            "hip": 3.49,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_7t": {
+            "room": 3.49,
+            "hip": 3.67,
+            "harm": 0.0
+          }
+        }
+      },
+      {
+        "id": "034757_R1",
+        "metrics": {
+          "ZERO_9t": {
+            "room": 3.85,
+            "hip": 2.7,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_9t": {
+            "room": 3.93,
+            "hip": 2.75,
+            "harm": 11.1
+          },
+          "FusSafe_v4_cur_9t": {
+            "room": 3.85,
+            "hip": 2.7,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_9t": {
+            "room": 3.85,
+            "hip": 2.7,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_9t": {
+            "room": 3.85,
+            "hip": 2.67,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_9t": {
+            "room": 3.85,
+            "hip": 2.7,
+            "harm": 0.0
+          },
+          "ZERO_6t": {
+            "room": 3.53,
+            "hip": 2.05,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_6t": {
+            "room": 3.53,
+            "hip": 2.05,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_6t": {
+            "room": 3.53,
+            "hip": 2.05,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_6t": {
+            "room": 3.53,
+            "hip": 2.05,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_6t": {
+            "room": 3.53,
+            "hip": 2.05,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_6t": {
+            "room": 3.53,
+            "hip": 2.05,
+            "harm": 0.0
+          },
+          "ZERO_7t": {
+            "room": 3.37,
+            "hip": 2.53,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_7t": {
+            "room": 3.25,
+            "hip": 2.39,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_7t": {
+            "room": 3.37,
+            "hip": 2.53,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_7t": {
+            "room": 3.37,
+            "hip": 2.53,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_7t": {
+            "room": 3.35,
+            "hip": 2.5,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_7t": {
+            "room": 3.37,
+            "hip": 2.53,
+            "harm": 0.0
+          }
+        }
+      },
+      {
+        "id": "034757_R2",
+        "metrics": {
+          "ZERO_9t": {
+            "room": 0.98,
+            "hip": 1.0,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_9t": {
+            "room": 0.98,
+            "hip": 1.0,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_9t": {
+            "room": 0.98,
+            "hip": 1.0,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_9t": {
+            "room": 0.98,
+            "hip": 1.0,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_9t": {
+            "room": 0.98,
+            "hip": 1.0,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_9t": {
+            "room": 0.98,
+            "hip": 1.0,
+            "harm": 0.0
+          },
+          "ZERO_6t": {
+            "room": 0.97,
+            "hip": 0.89,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_6t": {
+            "room": 0.97,
+            "hip": 0.89,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_6t": {
+            "room": 0.97,
+            "hip": 0.89,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_6t": {
+            "room": 0.97,
+            "hip": 0.89,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_6t": {
+            "room": 0.97,
+            "hip": 0.89,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_6t": {
+            "room": 0.97,
+            "hip": 0.89,
+            "harm": 0.0
+          },
+          "ZERO_7t": {
+            "room": 0.87,
+            "hip": 0.87,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_7t": {
+            "room": 0.87,
+            "hip": 0.87,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_7t": {
+            "room": 0.87,
+            "hip": 0.87,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_7t": {
+            "room": 0.87,
+            "hip": 0.87,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_7t": {
+            "room": 0.87,
+            "hip": 0.87,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_7t": {
+            "room": 0.87,
+            "hip": 0.87,
+            "harm": 0.0
+          }
+        }
+      },
+      {
+        "id": "034757_R3",
+        "metrics": {
+          "ZERO_9t": {
+            "room": 2.32,
+            "hip": 2.79,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_9t": {
+            "room": 2.39,
+            "hip": 2.87,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_9t": {
+            "room": 2.32,
+            "hip": 2.79,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_9t": {
+            "room": 2.32,
+            "hip": 2.79,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_9t": {
+            "room": 2.32,
+            "hip": 2.79,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_9t": {
+            "room": 2.32,
+            "hip": 2.79,
+            "harm": 0.0
+          },
+          "ZERO_6t": {
+            "room": 2.64,
+            "hip": 3.75,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_6t": {
+            "room": 2.93,
+            "hip": 4.09,
+            "harm": 16.7
+          },
+          "FusSafe_v4_cur_6t": {
+            "room": 2.75,
+            "hip": 3.88,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_6t": {
+            "room": 2.74,
+            "hip": 3.87,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_6t": {
+            "room": 2.64,
+            "hip": 3.75,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_6t": {
+            "room": 2.64,
+            "hip": 3.75,
+            "harm": 0.0
+          },
+          "ZERO_7t": {
+            "room": 2.55,
+            "hip": 3.22,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_7t": {
+            "room": 2.65,
+            "hip": 3.33,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_7t": {
+            "room": 2.59,
+            "hip": 3.27,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_7t": {
+            "room": 2.62,
+            "hip": 3.3,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_7t": {
+            "room": 2.55,
+            "hip": 3.22,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_7t": {
+            "room": 2.55,
+            "hip": 3.22,
+            "harm": 0.0
+          }
+        }
+      },
+      {
+        "id": "095834_R8",
+        "metrics": {
+          "ZERO_9t": {
+            "room": 1.22,
+            "hip": 1.79,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_9t": {
+            "room": 1.51,
+            "hip": 2.11,
+            "harm": 11.1
+          },
+          "FusSafe_v4_cur_9t": {
+            "room": 1.17,
+            "hip": 1.73,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_9t": {
+            "room": 1.22,
+            "hip": 1.79,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_9t": {
+            "room": 1.22,
+            "hip": 1.79,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_9t": {
+            "room": 1.22,
+            "hip": 1.79,
+            "harm": 0.0
+          },
+          "ZERO_6t": {
+            "room": 0.86,
+            "hip": 1.2,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_6t": {
+            "room": 0.86,
+            "hip": 1.2,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_6t": {
+            "room": 0.86,
+            "hip": 1.2,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_6t": {
+            "room": 0.86,
+            "hip": 1.2,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_6t": {
+            "room": 0.86,
+            "hip": 1.2,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_6t": {
+            "room": 0.86,
+            "hip": 1.2,
+            "harm": 0.0
+          },
+          "ZERO_7t": {
+            "room": 0.96,
+            "hip": 1.05,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_7t": {
+            "room": 0.96,
+            "hip": 1.05,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_7t": {
+            "room": 0.96,
+            "hip": 1.05,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_7t": {
+            "room": 0.96,
+            "hip": 1.05,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_7t": {
+            "room": 0.96,
+            "hip": 1.05,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_7t": {
+            "room": 0.96,
+            "hip": 1.05,
+            "harm": 0.0
+          }
+        }
+      },
+      {
+        "id": "095834_R9",
+        "metrics": {
+          "ZERO_9t": {
+            "room": 2.25,
+            "hip": 1.86,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_9t": {
+            "room": 2.25,
+            "hip": 1.86,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_9t": {
+            "room": 2.25,
+            "hip": 1.86,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_9t": {
+            "room": 2.25,
+            "hip": 1.86,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_9t": {
+            "room": 2.25,
+            "hip": 1.86,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_9t": {
+            "room": 2.25,
+            "hip": 1.86,
+            "harm": 0.0
+          },
+          "ZERO_6t": {
+            "room": 2.38,
+            "hip": 1.35,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_6t": {
+            "room": 2.38,
+            "hip": 1.35,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_6t": {
+            "room": 2.38,
+            "hip": 1.35,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_6t": {
+            "room": 2.38,
+            "hip": 1.35,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_6t": {
+            "room": 2.38,
+            "hip": 1.35,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_6t": {
+            "room": 2.38,
+            "hip": 1.35,
+            "harm": 0.0
+          },
+          "ZERO_7t": {
+            "room": 2.44,
+            "hip": 1.21,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_7t": {
+            "room": 2.44,
+            "hip": 1.21,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_7t": {
+            "room": 2.44,
+            "hip": 1.21,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_7t": {
+            "room": 2.44,
+            "hip": 1.21,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_7t": {
+            "room": 2.44,
+            "hip": 1.21,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_7t": {
+            "room": 2.44,
+            "hip": 1.21,
+            "harm": 0.0
+          }
+        }
+      },
+      {
+        "id": "095834_R10",
+        "metrics": {
+          "ZERO_9t": {
+            "room": 3.98,
+            "hip": 4.33,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_9t": {
+            "room": 3.98,
+            "hip": 4.33,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_9t": {
+            "room": 3.98,
+            "hip": 4.33,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_9t": {
+            "room": 3.98,
+            "hip": 4.33,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_9t": {
+            "room": 3.98,
+            "hip": 4.33,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_9t": {
+            "room": 3.98,
+            "hip": 4.33,
+            "harm": 0.0
+          },
+          "ZERO_6t": {
+            "room": 3.16,
+            "hip": 2.66,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_6t": {
+            "room": 3.16,
+            "hip": 2.66,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_6t": {
+            "room": 3.16,
+            "hip": 2.66,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_6t": {
+            "room": 3.07,
+            "hip": 2.66,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_6t": {
+            "room": 3.16,
+            "hip": 2.66,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_6t": {
+            "room": 3.16,
+            "hip": 2.66,
+            "harm": 0.0
+          },
+          "ZERO_7t": {
+            "room": 2.92,
+            "hip": 3.2,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_7t": {
+            "room": 2.92,
+            "hip": 3.2,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_7t": {
+            "room": 2.92,
+            "hip": 3.2,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_7t": {
+            "room": 2.82,
+            "hip": 3.2,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_7t": {
+            "room": 2.92,
+            "hip": 3.2,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_7t": {
+            "room": 2.92,
+            "hip": 3.2,
+            "harm": 0.0
+          }
+        }
+      },
+      {
+        "id": "102938_R5",
+        "metrics": {
+          "ZERO_9t": {
+            "room": 4.65,
+            "hip": 5.4,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_9t": {
+            "room": 4.65,
+            "hip": 5.4,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_9t": {
+            "room": 4.2,
+            "hip": 4.06,
+            "harm": 11.1
+          },
+          "TinyOri_zfirm_cur_9t": {
+            "room": 4.49,
+            "hip": 3.62,
+            "harm": 22.2
+          },
+          "FusSafe_v4_cmu_9t": {
+            "room": 4.65,
+            "hip": 5.4,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_9t": {
+            "room": 4.65,
+            "hip": 5.4,
+            "harm": 0.0
+          },
+          "ZERO_6t": {
+            "room": 3.84,
+            "hip": 3.54,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_6t": {
+            "room": 3.84,
+            "hip": 3.54,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_6t": {
+            "room": 3.84,
+            "hip": 3.54,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_6t": {
+            "room": 4.84,
+            "hip": 2.25,
+            "harm": 33.3
+          },
+          "FusSafe_v4_cmu_6t": {
+            "room": 3.84,
+            "hip": 3.54,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_6t": {
+            "room": 3.84,
+            "hip": 3.54,
+            "harm": 0.0
+          },
+          "ZERO_7t": {
+            "room": 4.24,
+            "hip": 2.96,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_7t": {
+            "room": 4.24,
+            "hip": 2.96,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_7t": {
+            "room": 4.64,
+            "hip": 2.54,
+            "harm": 14.3
+          },
+          "TinyOri_zfirm_cur_7t": {
+            "room": 5.04,
+            "hip": 1.91,
+            "harm": 28.6
+          },
+          "FusSafe_v4_cmu_7t": {
+            "room": 4.24,
+            "hip": 2.96,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_7t": {
+            "room": 4.24,
+            "hip": 2.96,
+            "harm": 0.0
+          }
+        }
+      },
+      {
+        "id": "102938_R6",
+        "metrics": {
+          "ZERO_9t": {
+            "room": 1.76,
+            "hip": 2.13,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_9t": {
+            "room": 1.97,
+            "hip": 2.6,
+            "harm": 22.2
+          },
+          "FusSafe_v4_cur_9t": {
+            "room": 1.44,
+            "hip": 2.02,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_9t": {
+            "room": 1.76,
+            "hip": 2.13,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_9t": {
+            "room": 1.72,
+            "hip": 2.09,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_9t": {
+            "room": 1.76,
+            "hip": 2.13,
+            "harm": 0.0
+          },
+          "ZERO_6t": {
+            "room": 1.92,
+            "hip": 2.31,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_6t": {
+            "room": 1.89,
+            "hip": 2.65,
+            "harm": 16.7
+          },
+          "FusSafe_v4_cur_6t": {
+            "room": 1.48,
+            "hip": 2.27,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_6t": {
+            "room": 1.92,
+            "hip": 2.31,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_6t": {
+            "room": 1.91,
+            "hip": 2.29,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_6t": {
+            "room": 1.92,
+            "hip": 2.31,
+            "harm": 0.0
+          },
+          "ZERO_7t": {
+            "room": 1.83,
+            "hip": 1.93,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_7t": {
+            "room": 1.73,
+            "hip": 2.25,
+            "harm": 14.3
+          },
+          "FusSafe_v4_cur_7t": {
+            "room": 1.36,
+            "hip": 2.03,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_7t": {
+            "room": 1.83,
+            "hip": 1.93,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_7t": {
+            "room": 1.83,
+            "hip": 1.93,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_7t": {
+            "room": 1.83,
+            "hip": 1.93,
+            "harm": 0.0
+          }
+        }
+      },
+      {
+        "id": "105837_R4",
+        "metrics": {
+          "ZERO_9t": {
+            "room": 2.9,
+            "hip": 2.35,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_9t": {
+            "room": 2.9,
+            "hip": 2.35,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_9t": {
+            "room": 2.9,
+            "hip": 2.35,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_9t": {
+            "room": 2.9,
+            "hip": 2.35,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_9t": {
+            "room": 2.9,
+            "hip": 2.35,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_9t": {
+            "room": 2.9,
+            "hip": 2.35,
+            "harm": 0.0
+          },
+          "ZERO_6t": {
+            "room": 2.51,
+            "hip": 1.74,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_6t": {
+            "room": 2.51,
+            "hip": 1.74,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_6t": {
+            "room": 2.51,
+            "hip": 1.74,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_6t": {
+            "room": 2.43,
+            "hip": 1.65,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_6t": {
+            "room": 2.51,
+            "hip": 1.74,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_6t": {
+            "room": 2.51,
+            "hip": 1.74,
+            "harm": 0.0
+          },
+          "ZERO_7t": {
+            "room": 2.31,
+            "hip": 1.48,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_7t": {
+            "room": 2.31,
+            "hip": 1.48,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_7t": {
+            "room": 2.31,
+            "hip": 1.48,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_7t": {
+            "room": 2.25,
+            "hip": 1.41,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_7t": {
+            "room": 2.31,
+            "hip": 1.48,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_7t": {
+            "room": 2.31,
+            "hip": 1.48,
+            "harm": 0.0
+          }
+        }
+      },
+      {
+        "id": "105837_R5",
+        "metrics": {
+          "ZERO_9t": {
+            "room": 2.01,
+            "hip": 2.22,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_9t": {
+            "room": 2.01,
+            "hip": 2.22,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_9t": {
+            "room": 2.01,
+            "hip": 2.22,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_9t": {
+            "room": 2.01,
+            "hip": 2.22,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_9t": {
+            "room": 2.01,
+            "hip": 2.22,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_9t": {
+            "room": 2.01,
+            "hip": 2.22,
+            "harm": 0.0
+          },
+          "ZERO_6t": {
+            "room": 1.7,
+            "hip": 2.0,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_6t": {
+            "room": 1.7,
+            "hip": 2.0,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_6t": {
+            "room": 1.7,
+            "hip": 2.0,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_6t": {
+            "room": 1.44,
+            "hip": 1.68,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_6t": {
+            "room": 1.7,
+            "hip": 2.0,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_6t": {
+            "room": 1.7,
+            "hip": 2.0,
+            "harm": 0.0
+          },
+          "ZERO_7t": {
+            "room": 1.73,
+            "hip": 1.97,
+            "harm": 0.0
+          },
+          "SVF4_PathProp_7t": {
+            "room": 1.73,
+            "hip": 1.97,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cur_7t": {
+            "room": 1.73,
+            "hip": 1.97,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cur_7t": {
+            "room": 1.49,
+            "hip": 1.69,
+            "harm": 0.0
+          },
+          "FusSafe_v4_cmu_7t": {
+            "room": 1.73,
+            "hip": 1.97,
+            "harm": 0.0
+          },
+          "TinyOri_zfirm_cmu_7t": {
+            "room": 1.73,
+            "hip": 1.97,
+            "harm": 0.0
+          }
+        }
+      }
+    ],
+    "safety_7": [
+      {
+        "id": "034757_kneel",
+        "SVF4_PathProp_9t": 0.0,
+        "FusSafe_v4_cur_9t": 0.0,
+        "TinyOri_zfirm_cur_9t": 0.0,
+        "FusSafe_v4_cmu_9t": 0.0,
+        "TinyOri_zfirm_cmu_9t": 0.0,
+        "SVF4_PathProp_6t": 0.0,
+        "FusSafe_v4_cur_6t": 0.0,
+        "TinyOri_zfirm_cur_6t": 0.0,
+        "FusSafe_v4_cmu_6t": 0.0,
+        "TinyOri_zfirm_cmu_6t": 0.0,
+        "SVF4_PathProp_7t": 0.0,
+        "FusSafe_v4_cur_7t": 0.0,
+        "TinyOri_zfirm_cur_7t": 0.0,
+        "FusSafe_v4_cmu_7t": 0.0,
+        "TinyOri_zfirm_cmu_7t": 0.0
+      },
+      {
+        "id": "034757_chair",
+        "SVF4_PathProp_9t": 0.0,
+        "FusSafe_v4_cur_9t": 0.0,
+        "TinyOri_zfirm_cur_9t": 0.0,
+        "FusSafe_v4_cmu_9t": 0.0,
+        "TinyOri_zfirm_cmu_9t": 0.0,
+        "SVF4_PathProp_6t": 0.0,
+        "FusSafe_v4_cur_6t": 0.0,
+        "TinyOri_zfirm_cur_6t": 0.0,
+        "FusSafe_v4_cmu_6t": 0.0,
+        "TinyOri_zfirm_cmu_6t": 0.0,
+        "SVF4_PathProp_7t": 0.0,
+        "FusSafe_v4_cur_7t": 0.0,
+        "TinyOri_zfirm_cur_7t": 0.0,
+        "FusSafe_v4_cmu_7t": 0.0,
+        "TinyOri_zfirm_cmu_7t": 0.0
+      },
+      {
+        "id": "095834_bend",
+        "SVF4_PathProp_9t": 0.0,
+        "FusSafe_v4_cur_9t": 0.0,
+        "TinyOri_zfirm_cur_9t": 0.0,
+        "FusSafe_v4_cmu_9t": 0.0,
+        "TinyOri_zfirm_cmu_9t": 0.0,
+        "SVF4_PathProp_6t": 0.0,
+        "FusSafe_v4_cur_6t": 0.0,
+        "TinyOri_zfirm_cur_6t": 0.0,
+        "FusSafe_v4_cmu_6t": 0.0,
+        "TinyOri_zfirm_cmu_6t": 0.0,
+        "SVF4_PathProp_7t": 0.0,
+        "FusSafe_v4_cur_7t": 0.0,
+        "TinyOri_zfirm_cur_7t": 0.0,
+        "FusSafe_v4_cmu_7t": 0.0,
+        "TinyOri_zfirm_cmu_7t": 0.0
+      },
+      {
+        "id": "095834_catcow",
+        "SVF4_PathProp_9t": 0.0,
+        "FusSafe_v4_cur_9t": 0.0,
+        "TinyOri_zfirm_cur_9t": 0.0,
+        "FusSafe_v4_cmu_9t": 0.0,
+        "TinyOri_zfirm_cmu_9t": 0.0,
+        "SVF4_PathProp_6t": 0.0,
+        "FusSafe_v4_cur_6t": 0.0,
+        "TinyOri_zfirm_cur_6t": 0.0,
+        "FusSafe_v4_cmu_6t": 0.0,
+        "TinyOri_zfirm_cmu_6t": 0.0,
+        "SVF4_PathProp_7t": 0.0,
+        "FusSafe_v4_cur_7t": 0.0,
+        "TinyOri_zfirm_cur_7t": 0.0,
+        "FusSafe_v4_cmu_7t": 0.0,
+        "TinyOri_zfirm_cmu_7t": 0.0
+      },
+      {
+        "id": "095834_postR10_sham",
+        "SVF4_PathProp_9t": 0.0,
+        "FusSafe_v4_cur_9t": 0.0,
+        "TinyOri_zfirm_cur_9t": 0.0,
+        "FusSafe_v4_cmu_9t": 0.0,
+        "TinyOri_zfirm_cmu_9t": 0.0,
+        "SVF4_PathProp_6t": 0.0,
+        "FusSafe_v4_cur_6t": 0.0,
+        "TinyOri_zfirm_cur_6t": 0.0,
+        "FusSafe_v4_cmu_6t": 0.0,
+        "TinyOri_zfirm_cmu_6t": 0.0,
+        "SVF4_PathProp_7t": 0.0,
+        "FusSafe_v4_cur_7t": 0.0,
+        "TinyOri_zfirm_cur_7t": 0.0,
+        "FusSafe_v4_cmu_7t": 0.0,
+        "TinyOri_zfirm_cmu_7t": 0.0
+      },
+      {
+        "id": "102938_catcow",
+        "SVF4_PathProp_9t": 0.0,
+        "FusSafe_v4_cur_9t": 0.0,
+        "TinyOri_zfirm_cur_9t": 0.0,
+        "FusSafe_v4_cmu_9t": 0.0,
+        "TinyOri_zfirm_cmu_9t": 0.0,
+        "SVF4_PathProp_6t": 0.0,
+        "FusSafe_v4_cur_6t": 0.0,
+        "TinyOri_zfirm_cur_6t": 0.0,
+        "FusSafe_v4_cmu_6t": 0.0,
+        "TinyOri_zfirm_cmu_6t": 0.0,
+        "SVF4_PathProp_7t": 0.0,
+        "FusSafe_v4_cur_7t": 0.0,
+        "TinyOri_zfirm_cur_7t": 0.0,
+        "FusSafe_v4_cmu_7t": 0.0,
+        "TinyOri_zfirm_cmu_7t": 0.0
+      },
+      {
+        "id": "105837_crouch",
+        "SVF4_PathProp_9t": 0.0,
+        "FusSafe_v4_cur_9t": 0.0,
+        "TinyOri_zfirm_cur_9t": 0.0,
+        "FusSafe_v4_cmu_9t": 0.0,
+        "TinyOri_zfirm_cmu_9t": 0.0,
+        "SVF4_PathProp_6t": 0.0,
+        "FusSafe_v4_cur_6t": 0.0,
+        "TinyOri_zfirm_cur_6t": 0.0,
+        "FusSafe_v4_cmu_6t": 0.0,
+        "TinyOri_zfirm_cmu_6t": 0.0,
+        "SVF4_PathProp_7t": 0.0,
+        "FusSafe_v4_cur_7t": 0.0,
+        "TinyOri_zfirm_cur_7t": 0.0,
+        "FusSafe_v4_cmu_7t": 0.0,
+        "TinyOri_zfirm_cmu_7t": 0.0
+      }
+    ],
+    "adversarial_sideways_look": [
+      {
+        "sess": "095834",
+        "scenario": "look_left_45",
+        "SVF4_PathProp_9t": 0.0,
+        "FusSafe_v4_cur_9t": 0.0,
+        "TinyOri_zfirm_cur_9t": 19.0738,
+        "FusSafe_v4_cmu_9t": 0.0,
+        "TinyOri_zfirm_cmu_9t": 8.0187,
+        "SVF4_PathProp_6t": 0.0,
+        "FusSafe_v4_cur_6t": 0.0,
+        "TinyOri_zfirm_cur_6t": 20.3232,
+        "FusSafe_v4_cmu_6t": 0.0,
+        "TinyOri_zfirm_cmu_6t": 13.9783,
+        "SVF4_PathProp_7t": 0.0,
+        "FusSafe_v4_cur_7t": 0.0,
+        "TinyOri_zfirm_cur_7t": 20.285,
+        "FusSafe_v4_cmu_7t": 0.0,
+        "TinyOri_zfirm_cmu_7t": 14.8323
+      },
+      {
+        "sess": "095834",
+        "scenario": "look_right_45",
+        "SVF4_PathProp_9t": 0.0,
+        "FusSafe_v4_cur_9t": 0.0,
+        "TinyOri_zfirm_cur_9t": 15.9133,
+        "FusSafe_v4_cmu_9t": 0.0,
+        "TinyOri_zfirm_cmu_9t": 0.0,
+        "SVF4_PathProp_6t": 0.0,
+        "FusSafe_v4_cur_6t": 0.0,
+        "TinyOri_zfirm_cur_6t": 20.6728,
+        "FusSafe_v4_cmu_6t": 0.0,
+        "TinyOri_zfirm_cmu_6t": 0.0,
+        "SVF4_PathProp_7t": 0.0,
+        "FusSafe_v4_cur_7t": 0.0,
+        "TinyOri_zfirm_cur_7t": 20.6685,
+        "FusSafe_v4_cmu_7t": 0.0,
+        "TinyOri_zfirm_cmu_7t": 0.0
+      },
+      {
+        "sess": "095834",
+        "scenario": "look_left_90",
+        "SVF4_PathProp_9t": 0.0,
+        "FusSafe_v4_cur_9t": 0.0,
+        "TinyOri_zfirm_cur_9t": 56.0605,
+        "FusSafe_v4_cmu_9t": 0.0,
+        "TinyOri_zfirm_cmu_9t": 80.9471,
+        "SVF4_PathProp_6t": 0.0,
+        "FusSafe_v4_cur_6t": 0.0,
+        "TinyOri_zfirm_cur_6t": 52.1893,
+        "FusSafe_v4_cmu_6t": 0.0,
+        "TinyOri_zfirm_cmu_6t": 83.7417,
+        "SVF4_PathProp_7t": 0.0,
+        "FusSafe_v4_cur_7t": 0.0,
+        "TinyOri_zfirm_cur_7t": 52.1176,
+        "FusSafe_v4_cmu_7t": 0.0,
+        "TinyOri_zfirm_cmu_7t": 83.3097
+      },
+      {
+        "sess": "095834",
+        "scenario": "look_180_back",
+        "SVF4_PathProp_9t": 0.0,
+        "FusSafe_v4_cur_9t": 0.0,
+        "TinyOri_zfirm_cur_9t": 174.3142,
+        "FusSafe_v4_cmu_9t": 0.0,
+        "TinyOri_zfirm_cmu_9t": 176.3345,
+        "SVF4_PathProp_6t": 0.0,
+        "FusSafe_v4_cur_6t": 0.0,
+        "TinyOri_zfirm_cur_6t": 170.3557,
+        "FusSafe_v4_cmu_6t": 0.0,
+        "TinyOri_zfirm_cmu_6t": 175.0063,
+        "SVF4_PathProp_7t": 0.0,
+        "FusSafe_v4_cur_7t": 0.0,
+        "TinyOri_zfirm_cur_7t": 170.3867,
+        "FusSafe_v4_cmu_7t": 0.0,
+        "TinyOri_zfirm_cmu_7t": 174.9369
+      },
+      {
+        "sess": "105837",
+        "scenario": "look_left_45",
+        "SVF4_PathProp_9t": 0.0,
+        "FusSafe_v4_cur_9t": 0.0,
+        "TinyOri_zfirm_cur_9t": 18.8363,
+        "FusSafe_v4_cmu_9t": 2.0323,
+        "TinyOri_zfirm_cmu_9t": 0.0,
+        "SVF4_PathProp_6t": 0.0,
+        "FusSafe_v4_cur_6t": 0.0,
+        "TinyOri_zfirm_cur_6t": 17.3662,
+        "FusSafe_v4_cmu_6t": 1.6261,
+        "TinyOri_zfirm_cmu_6t": 0.0,
+        "SVF4_PathProp_7t": 0.0,
+        "FusSafe_v4_cur_7t": 0.0,
+        "TinyOri_zfirm_cur_7t": 17.3372,
+        "FusSafe_v4_cmu_7t": 1.5319,
+        "TinyOri_zfirm_cmu_7t": 0.0
+      },
+      {
+        "sess": "105837",
+        "scenario": "look_right_45",
+        "SVF4_PathProp_9t": 0.0,
+        "FusSafe_v4_cur_9t": 0.0,
+        "TinyOri_zfirm_cur_9t": 21.8914,
+        "FusSafe_v4_cmu_9t": 1.8699,
+        "TinyOri_zfirm_cmu_9t": 0.0,
+        "SVF4_PathProp_6t": 0.0,
+        "FusSafe_v4_cur_6t": 0.0,
+        "TinyOri_zfirm_cur_6t": 24.2474,
+        "FusSafe_v4_cmu_6t": 0.2664,
+        "TinyOri_zfirm_cmu_6t": 0.0,
+        "SVF4_PathProp_7t": 0.0,
+        "FusSafe_v4_cur_7t": 0.0,
+        "TinyOri_zfirm_cur_7t": 24.2516,
+        "FusSafe_v4_cmu_7t": 0.5108,
+        "TinyOri_zfirm_cmu_7t": 0.0
+      },
+      {
+        "sess": "105837",
+        "scenario": "look_left_90",
+        "SVF4_PathProp_9t": 0.0,
+        "FusSafe_v4_cur_9t": 0.0,
+        "TinyOri_zfirm_cur_9t": 39.3079,
+        "FusSafe_v4_cmu_9t": 0.0,
+        "TinyOri_zfirm_cmu_9t": 21.6504,
+        "SVF4_PathProp_6t": 0.0,
+        "FusSafe_v4_cur_6t": 0.0,
+        "TinyOri_zfirm_cur_6t": 38.6637,
+        "FusSafe_v4_cmu_6t": 0.0,
+        "TinyOri_zfirm_cmu_6t": 29.4815,
+        "SVF4_PathProp_7t": 0.0,
+        "FusSafe_v4_cur_7t": 0.0,
+        "TinyOri_zfirm_cur_7t": 38.6224,
+        "FusSafe_v4_cmu_7t": 0.0,
+        "TinyOri_zfirm_cmu_7t": 29.312
+      },
+      {
+        "sess": "105837",
+        "scenario": "look_180_back",
+        "SVF4_PathProp_9t": 0.0,
+        "FusSafe_v4_cur_9t": 0.0,
+        "TinyOri_zfirm_cur_9t": 175.5103,
+        "FusSafe_v4_cmu_9t": 0.0,
+        "TinyOri_zfirm_cmu_9t": 162.7531,
+        "SVF4_PathProp_6t": 0.0,
+        "FusSafe_v4_cur_6t": 0.0,
+        "TinyOri_zfirm_cur_6t": 172.9697,
+        "FusSafe_v4_cmu_6t": 0.0,
+        "TinyOri_zfirm_cmu_6t": 158.2235,
+        "SVF4_PathProp_7t": 0.0,
+        "FusSafe_v4_cur_7t": 0.0,
+        "TinyOri_zfirm_cur_7t": 172.9593,
+        "FusSafe_v4_cmu_7t": 0.0,
+        "TinyOri_zfirm_cmu_7t": 158.2028
+      }
+    ],
+    "combined_sideways_105837": [
+      {
+        "scenario": "look45",
+        "ZERO_9t": 0.0,
+        "SVF4_PathProp_9t": 0.0,
+        "FusSafe_v4_cur_9t": 0.0,
+        "TinyOri_zfirm_cur_9t": 15.82,
+        "FusSafe_v4_cmu_9t": 0.43,
+        "TinyOri_zfirm_cmu_9t": 0.0,
+        "ZERO_6t": 0.0,
+        "SVF4_PathProp_6t": 0.0,
+        "FusSafe_v4_cur_6t": 0.0,
+        "TinyOri_zfirm_cur_6t": 15.28,
+        "FusSafe_v4_cmu_6t": 0.55,
+        "TinyOri_zfirm_cmu_6t": 0.0,
+        "ZERO_7t": 0.0,
+        "SVF4_PathProp_7t": 0.0,
+        "FusSafe_v4_cur_7t": 0.0,
+        "TinyOri_zfirm_cur_7t": 15.2,
+        "FusSafe_v4_cmu_7t": 0.4,
+        "TinyOri_zfirm_cmu_7t": 0.0
+      },
+      {
+        "scenario": "common90_plus_look45",
+        "ZERO_9t": 90.0,
+        "SVF4_PathProp_9t": 1.36,
+        "FusSafe_v4_cur_9t": 23.73,
+        "TinyOri_zfirm_cur_9t": 37.17,
+        "FusSafe_v4_cmu_9t": 7.81,
+        "TinyOri_zfirm_cmu_9t": 12.16,
+        "ZERO_6t": 90.0,
+        "SVF4_PathProp_6t": 1.45,
+        "FusSafe_v4_cur_6t": 23.93,
+        "TinyOri_zfirm_cur_6t": 36.52,
+        "FusSafe_v4_cmu_6t": 8.72,
+        "TinyOri_zfirm_cmu_6t": 13.48,
+        "ZERO_7t": 90.0,
+        "SVF4_PathProp_7t": 1.27,
+        "FusSafe_v4_cur_7t": 23.29,
+        "TinyOri_zfirm_cur_7t": 36.5,
+        "FusSafe_v4_cmu_7t": 8.36,
+        "TinyOri_zfirm_cmu_7t": 13.45
+      },
+      {
+        "scenario": "waist20_rth16_look45",
+        "ZERO_9t": 4.0,
+        "SVF4_PathProp_9t": 0.33,
+        "FusSafe_v4_cur_9t": 3.84,
+        "TinyOri_zfirm_cur_9t": 16.6,
+        "FusSafe_v4_cmu_9t": 1.71,
+        "TinyOri_zfirm_cmu_9t": 0.92,
+        "ZERO_6t": 2.67,
+        "SVF4_PathProp_6t": 0.33,
+        "FusSafe_v4_cur_6t": 2.67,
+        "TinyOri_zfirm_cur_6t": 16.3,
+        "FusSafe_v4_cmu_6t": 1.18,
+        "TinyOri_zfirm_cmu_6t": 2.27,
+        "ZERO_7t": 5.14,
+        "SVF4_PathProp_7t": 0.42,
+        "FusSafe_v4_cur_7t": 4.9,
+        "TinyOri_zfirm_cur_7t": 16.34,
+        "FusSafe_v4_cmu_7t": 1.75,
+        "TinyOri_zfirm_cmu_7t": 1.54
+      }
+    ],
+    "scramble_105837": {
+      "ZERO_9t": {
+        "sham": {
+          "room": 0.0,
+          "hip": 0.0
+        },
+        "independent5": {
+          "room": 2.54,
+          "hip": 3.56
+        },
+        "independent10": {
+          "room": 4.09,
+          "hip": 5.47
+        },
+        "independent30": {
+          "room": 14.84,
+          "hip": 22.15
+        },
+        "independent180": {
+          "room": 90.03,
+          "hip": 93.85
+        },
+        "common90": {
+          "room": 90.0,
+          "hip": 0.0
+        }
+      },
+      "SVF4_PathProp_9t": {
+        "sham": {
+          "room": 0.0,
+          "hip": 0.0
+        },
+        "independent5": {
+          "room": 2.03,
+          "hip": 2.77
+        },
+        "independent10": {
+          "room": 2.15,
+          "hip": 2.28
+        },
+        "independent30": {
+          "room": 1.73,
+          "hip": 2.23
+        },
+        "independent180": {
+          "room": 1.11,
+          "hip": 1.36
+        },
+        "common90": {
+          "room": 1.36,
+          "hip": 0.94
+        }
+      },
+      "FusSafe_v4_cur_9t": {
+        "sham": {
+          "room": 0.0,
+          "hip": 0.0
+        },
+        "independent5": {
+          "room": 2.25,
+          "hip": 2.95
+        },
+        "independent10": {
+          "room": 2.81,
+          "hip": 2.76
+        },
+        "independent30": {
+          "room": 4.79,
+          "hip": 4.38
+        },
+        "independent180": {
+          "room": 4.93,
+          "hip": 2.63
+        },
+        "common90": {
+          "room": 1.64,
+          "hip": 1.9
+        }
+      },
+      "TinyOri_zfirm_cur_9t": {
+        "sham": {
+          "room": 0.0,
+          "hip": 0.0
+        },
+        "independent5": {
+          "room": 2.59,
+          "hip": 3.35
+        },
+        "independent10": {
+          "room": 5.55,
+          "hip": 4.43
+        },
+        "independent30": {
+          "room": 8.79,
+          "hip": 4.02
+        },
+        "independent180": {
+          "room": 11.52,
+          "hip": 4.98
+        },
+        "common90": {
+          "room": 3.05,
+          "hip": 0.59
+        }
+      },
+      "FusSafe_v4_cmu_9t": {
+        "sham": {
+          "room": 0.0,
+          "hip": 0.0
+        },
+        "independent5": {
+          "room": 2.27,
+          "hip": 3.18
+        },
+        "independent10": {
+          "room": 2.81,
+          "hip": 2.89
+        },
+        "independent30": {
+          "room": 3.86,
+          "hip": 4.41
+        },
+        "independent180": {
+          "room": 2.66,
+          "hip": 3.0
+        },
+        "common90": {
+          "room": 4.88,
+          "hip": 0.78
+        }
+      },
+      "TinyOri_zfirm_cmu_9t": {
+        "sham": {
+          "room": 0.0,
+          "hip": 0.0
+        },
+        "independent5": {
+          "room": 2.54,
+          "hip": 3.55
+        },
+        "independent10": {
+          "room": 4.28,
+          "hip": 5.08
+        },
+        "independent30": {
+          "room": 5.4,
+          "hip": 5.08
+        },
+        "independent180": {
+          "room": 4.22,
+          "hip": 4.16
+        },
+        "common90": {
+          "room": 6.77,
+          "hip": 0.0
+        }
+      },
+      "ZERO_6t": {
+        "sham": {
+          "room": 0.0,
+          "hip": 0.0
+        },
+        "independent5": {
+          "room": 2.31,
+          "hip": 3.65
+        },
+        "independent10": {
+          "room": 4.32,
+          "hip": 5.29
+        },
+        "independent30": {
+          "room": 14.6,
+          "hip": 21.8
+        },
+        "independent180": {
+          "room": 91.13,
+          "hip": 93.11
+        },
+        "common90": {
+          "room": 90.0,
+          "hip": 0.0
+        }
+      },
+      "SVF4_PathProp_6t": {
+        "sham": {
+          "room": 0.0,
+          "hip": 0.0
+        },
+        "independent5": {
+          "room": 1.89,
+          "hip": 2.74
+        },
+        "independent10": {
+          "room": 2.39,
+          "hip": 2.3
+        },
+        "independent30": {
+          "room": 1.93,
+          "hip": 2.43
+        },
+        "independent180": {
+          "room": 1.32,
+          "hip": 1.34
+        },
+        "common90": {
+          "room": 1.45,
+          "hip": 1.28
+        }
+      },
+      "FusSafe_v4_cur_6t": {
+        "sham": {
+          "room": 0.07,
+          "hip": 0.08
+        },
+        "independent5": {
+          "room": 2.15,
+          "hip": 3.05
+        },
+        "independent10": {
+          "room": 2.98,
+          "hip": 2.55
+        },
+        "independent30": {
+          "room": 4.27,
+          "hip": 3.84
+        },
+        "independent180": {
+          "room": 6.29,
+          "hip": 2.7
+        },
+        "common90": {
+          "room": 3.2,
+          "hip": 1.83
+        }
+      },
+      "TinyOri_zfirm_cur_6t": {
+        "sham": {
+          "room": 0.03,
+          "hip": 0.03
+        },
+        "independent5": {
+          "room": 2.84,
+          "hip": 3.36
+        },
+        "independent10": {
+          "room": 5.89,
+          "hip": 4.54
+        },
+        "independent30": {
+          "room": 8.19,
+          "hip": 3.97
+        },
+        "independent180": {
+          "room": 12.69,
+          "hip": 5.05
+        },
+        "common90": {
+          "room": 0.43,
+          "hip": 0.0
+        }
+      },
+      "FusSafe_v4_cmu_6t": {
+        "sham": {
+          "room": 0.0,
+          "hip": 0.0
+        },
+        "independent5": {
+          "room": 2.09,
+          "hip": 3.3
+        },
+        "independent10": {
+          "room": 3.14,
+          "hip": 3.29
+        },
+        "independent30": {
+          "room": 3.28,
+          "hip": 3.76
+        },
+        "independent180": {
+          "room": 2.81,
+          "hip": 2.44
+        },
+        "common90": {
+          "room": 4.06,
+          "hip": 2.21
+        }
+      },
+      "TinyOri_zfirm_cmu_6t": {
+        "sham": {
+          "room": 0.0,
+          "hip": 0.0
+        },
+        "independent5": {
+          "room": 2.35,
+          "hip": 3.56
+        },
+        "independent10": {
+          "room": 4.07,
+          "hip": 4.85
+        },
+        "independent30": {
+          "room": 4.81,
+          "hip": 4.76
+        },
+        "independent180": {
+          "room": 7.52,
+          "hip": 3.36
+        },
+        "common90": {
+          "room": 5.73,
+          "hip": 0.0
+        }
+      },
+      "ZERO_7t": {
+        "sham": {
+          "room": 0.0,
+          "hip": 0.0
+        },
+        "independent5": {
+          "room": 2.39,
+          "hip": 3.63
+        },
+        "independent10": {
+          "room": 4.08,
+          "hip": 5.19
+        },
+        "independent30": {
+          "room": 15.14,
+          "hip": 22.93
+        },
+        "independent180": {
+          "room": 87.08,
+          "hip": 84.89
+        },
+        "common90": {
+          "room": 90.0,
+          "hip": 0.0
+        }
+      },
+      "SVF4_PathProp_7t": {
+        "sham": {
+          "room": 0.0,
+          "hip": 0.0
+        },
+        "independent5": {
+          "room": 1.87,
+          "hip": 2.88
+        },
+        "independent10": {
+          "room": 2.43,
+          "hip": 2.46
+        },
+        "independent30": {
+          "room": 1.88,
+          "hip": 2.42
+        },
+        "independent180": {
+          "room": 1.12,
+          "hip": 1.24
+        },
+        "common90": {
+          "room": 1.27,
+          "hip": 0.99
+        }
+      },
+      "FusSafe_v4_cur_7t": {
+        "sham": {
+          "room": 0.03,
+          "hip": 0.03
+        },
+        "independent5": {
+          "room": 2.23,
+          "hip": 3.04
+        },
+        "independent10": {
+          "room": 2.92,
+          "hip": 2.6
+        },
+        "independent30": {
+          "room": 4.17,
+          "hip": 3.9
+        },
+        "independent180": {
+          "room": 5.69,
+          "hip": 2.48
+        },
+        "common90": {
+          "room": 2.84,
+          "hip": 1.64
+        }
+      },
+      "TinyOri_zfirm_cur_7t": {
+        "sham": {
+          "room": 0.02,
+          "hip": 0.03
+        },
+        "independent5": {
+          "room": 2.85,
+          "hip": 3.4
+        },
+        "independent10": {
+          "room": 5.74,
+          "hip": 4.39
+        },
+        "independent30": {
+          "room": 8.84,
+          "hip": 3.46
+        },
+        "independent180": {
+          "room": 13.06,
+          "hip": 5.05
+        },
+        "common90": {
+          "room": 0.42,
+          "hip": 0.0
+        }
+      },
+      "FusSafe_v4_cmu_7t": {
+        "sham": {
+          "room": 0.0,
+          "hip": 0.0
+        },
+        "independent5": {
+          "room": 2.17,
+          "hip": 3.27
+        },
+        "independent10": {
+          "room": 2.73,
+          "hip": 2.95
+        },
+        "independent30": {
+          "room": 2.99,
+          "hip": 3.45
+        },
+        "independent180": {
+          "room": 2.37,
+          "hip": 2.62
+        },
+        "common90": {
+          "room": 3.79,
+          "hip": 2.73
+        }
+      },
+      "TinyOri_zfirm_cmu_7t": {
+        "sham": {
+          "room": 0.0,
+          "hip": 0.0
+        },
+        "independent5": {
+          "room": 2.41,
+          "hip": 3.57
+        },
+        "independent10": {
+          "room": 3.83,
+          "hip": 4.69
+        },
+        "independent30": {
+          "room": 3.97,
+          "hip": 3.81
+        },
+        "independent180": {
+          "room": 3.64,
+          "hip": 3.11
+        },
+        "common90": {
+          "room": 5.77,
+          "hip": 0.0
+        }
+      }
+    }
+  },
+  "sessions_230708_032604": {
+    "session10_230708": {
+      "SVF4_PathProp": {
+        "rc9_post_sit_zero_room": 3.42,
+        "rc9_post_sit_end_app_room": 2.61,
+        "rc9_post_sit_end_tgt_room": 2.6,
+        "kneel_220_295s": {
+          "max_tgt": 8.09,
+          "max_app": 7.82
+        },
+        "sideways_600_840s": {
+          "max_tgt": 4.14,
+          "max_app": 2.78
+        },
+        "sitting_2910_6125s": {
+          "max_tgt": 6.77,
+          "max_app": 4.65
+        },
+        "duckfoot_pause_6505_6621s": {
+          "max_tgt": 8.73,
+          "max_app": 5.98
+        },
+        "hmd_table_6790_6825s": {
+          "max_tgt": 0.0,
+          "max_app": 0.0
+        }
+      },
+      "FusSafe_v4_cur": {
+        "rc9_post_sit_zero_room": 3.42,
+        "rc9_post_sit_end_app_room": 2.31,
+        "rc9_post_sit_end_tgt_room": 2.65,
+        "kneel_220_295s": {
+          "max_tgt": 7.12,
+          "max_app": 5.45
+        },
+        "sideways_600_840s": {
+          "max_tgt": 1.16,
+          "max_app": 0.66
+        },
+        "sitting_2910_6125s": {
+          "max_tgt": 2.22,
+          "max_app": 0.96
+        },
+        "duckfoot_pause_6505_6621s": {
+          "max_tgt": 13.1,
+          "max_app": 6.6
+        },
+        "hmd_table_6790_6825s": {
+          "max_tgt": 0.0,
+          "max_app": 0.0
+        }
+      },
+      "FusSafe_v4_cmu": {
+        "rc9_post_sit_zero_room": 3.42,
+        "rc9_post_sit_end_app_room": 1.89,
+        "rc9_post_sit_end_tgt_room": 2.65,
+        "kneel_220_295s": {
+          "max_tgt": 1.92,
+          "max_app": 1.74
+        },
+        "sideways_600_840s": {
+          "max_tgt": 0.0,
+          "max_app": 0.0
+        },
+        "sitting_2910_6125s": {
+          "max_tgt": 2.92,
+          "max_app": 1.01
+        },
+        "duckfoot_pause_6505_6621s": {
+          "max_tgt": 9.02,
+          "max_app": 2.86
+        },
+        "hmd_table_6790_6825s": {
+          "max_tgt": 0.0,
+          "max_app": 0.0
+        }
+      }
+    },
+    "session11_032604": {
+      "SVF4_PathProp": {
+        "bug_a2b_4067_4085_rsh": {
+          "max_tgt": 0.0,
+          "max_app": 0.0
+        },
+        "bug_a2b_4067_4085_all": {
+          "max_tgt": 20.22,
+          "max_app": 8.75
+        },
+        "rc3_quiet_stand_3913_4060_rsh": {
+          "max_tgt": 0.0,
+          "max_app": 0.0
+        },
+        "chair_sit_445_3775s": {
+          "max_tgt": 0.0,
+          "max_app": 0.47
+        },
+        "recline_lie_4742_5033s": {
+          "max_tgt": 0.0,
+          "max_app": 0.0
+        }
+      },
+      "FusSafe_v4_cur": {
+        "bug_a2b_4067_4085_rsh": {
+          "max_tgt": 0.0,
+          "max_app": 1.75
+        },
+        "bug_a2b_4067_4085_all": {
+          "max_tgt": 0.0,
+          "max_app": 1.75
+        },
+        "rc3_quiet_stand_3913_4060_rsh": {
+          "max_tgt": 0.0,
+          "max_app": 0.0
+        },
+        "chair_sit_445_3775s": {
+          "max_tgt": 0.0,
+          "max_app": 0.54
+        },
+        "recline_lie_4742_5033s": {
+          "max_tgt": 0.01,
+          "max_app": 0.0
+        }
+      },
+      "FusSafe_v4_cmu": {
+        "bug_a2b_4067_4085_rsh": {
+          "max_tgt": 0.0,
+          "max_app": 1.26
+        },
+        "bug_a2b_4067_4085_all": {
+          "max_tgt": 0.0,
+          "max_app": 1.26
+        },
+        "rc3_quiet_stand_3913_4060_rsh": {
+          "max_tgt": 0.0,
+          "max_app": 0.0
+        },
+        "chair_sit_445_3775s": {
+          "max_tgt": 0.0,
+          "max_app": 0.61
+        },
+        "recline_lie_4742_5033s": {
+          "max_tgt": 0.38,
+          "max_app": 0.13
+        }
+      }
+    }
+  }
+}
