@@ -1,6 +1,40 @@
 # SHARK - State-space Heading, Alignment & Rigid Kinematics (`alpha/v1`)
 
-Custom physics-based heading recovery, `0.000000 mm` rigid 3D Cosserat smooth spine IK (`M2c`), coupled seated and lying 3D PCB yaw-drift pre-compensation (`SeatedLyingDriftEstimator`), causal `0 ms` `K9_Final` V2 multi-body `SO(3)` disturbance-observer Kalman filter (`HighDisturbanceTrackerFilter`), coupled causal online mounting adaptation (`OnlineMountingEstimator`), online yaw-aligned 3D tracker position estimator (`OnlineTrackerPositionEstimator` with anatomical cold strap priors, `zpSVF4` warm-start, co-moving torso SNR + causal quiet BCLS noise debiasing), unified `200 Hz` First-Time Setup onboarding (`FirstTimeSetupCalibrator`, `BlindTrackerAutoId`, `LiveSwapMonitor`, `FirstTimeSetupPage.tsx`), active-motion strap-shift detector (`SessionShiftDetector` + `PreviewAlerts`), `LegTweaks` seated knee overshoot guard (`isNonStandingPosture()`), true 3D skin preview offsets (`IkHeadingManager.makeVisual()`), continuous auto mounting reset (`160-200 Hz` zero-phase `filtfilt` + `zpSVF4` + guarded walk, planar thigh fallback, and bent-elbow `p_hand` XYZ arm mounting), zero-prereq Proportions v2, playspace recenter guard, and `~200 Hz` zero-GC recording stack for `SlimeVR-Server` (`alpha/v1 @ 2223b8294`, branched cleanly off `v21.1.0`).
+## Introduction
+
+Hi, meow meow everyone :3
+
+This is my personal, completely open-source project for SlimeVR trackers and SlimeVR Server *(though since it's mostly inverse kinematics and IMU physics, you can adapt it to other IMU setups if you want)* to reduce - or maybe even get rid of - yaw drift during VR sessions.
+
+As a side effect of chasing drift recovery, a whole set of other things ended up getting built or improved along the way:
+- **Much better proportions estimation** (consistent closed-chain calibration)
+- **Automatic tracker placement recognition** (blind auto-ID of which tracker is where, plus live left/right swap detection)
+- **Much better auto-mounting** (plus continuous online mounting alignment)
+- **Real 3D tracker/strap position estimation on your body** (figuring out where each tracker actually sits and how it's turned, feeding that straight into yaw-drift estimation and IK, plus detecting when straps shift on your body)
+- **Rigid smooth spine & seated fixes** (removed floating feet / leg lift on deep bends with zero bone stretch, plus seated knee-overshoot fixes)
+- **Seated and lying drift pre-compensation** (tracks 3D chip-frame drift while sitting or lying still)
+- **High-disturbance tracker filtering** *(for bumps, pokes, and loose-strap wobble - though I still need to see how well it handles extreme moves; breakdancers and hardstyle dancers, I remember about you, I'll get the datasets and try to take care of you!)*
+- **Playspace recenter guard & high-rate Windows timer fix** (keeps recenters and headset glitches from breaking tracker heading)
+
+**Full transparency on AI:** This project is heavily AI-supported, and there are parts of the code I haven't even read myself. If you dislike AI-assisted projects, this is definitely one of them. Still, AI is a tool like any other - it depends on how you use it. I'm bringing over a decade of experience in R&D, radar, and embedded systems processing to push for the best quality I can with the time and energy I have: good runtime, low memory usage, solid compatibility, testing and validation, and real physics underneath.
+
+If you want to see how a project like this actually gets built - with dates, walls I hit, and all the mistakes along the way - feel free to read the progress files (or let an AI summarize them for you). *(Feel free to tell me my diploma should be burned - some early decisions were pretty stupid and don't look like good engineering up front, and I'm not claiming it's great, but keeping the full trail open might still be useful as a reference for anyone trying something similar.)*
+
+*This is just v1 of the intro. Later I'll also add plain-language explanations of the physics behind each block so you can understand why it works in simple terms without digging through formulas.*
+
+**Why I built this:** Before jumping into server-side IK, I spent an insane amount of time squeezing everything I could out of my own custom SmolBrain trackers *(you can find v3 on my GitHub; v4, which I'm using right now, isn't pushed yet because I'm lazy, though the IMU and noise properties are basically the same)* - checking raw accelerometer, gyroscope, and magnetometer data and calibrating them to datasheet limits. Even then, consumer-grade IMUs still accumulate motion-induced drift coming from intrinsic sensor imperfections and the VQF processing sitting on top. Magnetometers didn't help either: even at knee height in a normal room, indoor magnetic field distortions swung by more than `+-5` to `+-10` degrees - worse than what multi-tracker kinematics can estimate without one.
+
+Once I couldn't push a single sensor any further, the next obvious solution was using multiple trackers together - using your own body's physical limits and movement dependencies to recover heading. The idea isn't new (people have talked about it here and there and there are existing works you can find - it's pretty obvious once you think about it). I just didn't try it before because I was trying to stay away from all the coding and processing - I knew it would take an insane amount of time, so I figured I'd put my best effort into the PCBs and squeezing a single sensor. Once I hit that wall and got my vacation, I decided to jump in and try - and it worked *(I'm scared to say it worked because every day I make a recording, find a new bug, and it looks awful, yet at the same time instead of resetting every 15 minutes I now go roughly an hour - sometimes it's still unstable and something stupid happens, so I'm saying it worked, but I'm scared :'3)*.
+
+If you try it and it helps your tracking, I'm super happy. If you have suggestions, want to report a problem, want to work on it, or just want to yap, the easiest way to reach me is on the SlimeVR Discord server - just search for **Nikki**, feel free to ping me or send a message. Again, it's open source, so do whatever you want with it.
+
+---
+
+## Instructions & Technical Overview
+
+Companion server fork: [nikki-uwu/SlimeVR-Server (`alpha/v1`)](https://github.com/nikki-uwu/SlimeVR-Server/tree/alpha/v1)
+
+Custom physics-based heading recovery, `0.000000 mm` rigid 3D Cosserat smooth spine IK (`M2c`), coupled seated and lying 3D PCB yaw-drift pre-compensation (`SeatedLyingDriftEstimator`), causal `0 ms` `K9_Final` V2 multi-body `SO(3)` disturbance-observer Kalman filter (`HighDisturbanceTrackerFilter`), coupled causal online mounting adaptation (`OnlineMountingEstimator`), online yaw-aligned 3D tracker position estimator (`OnlineTrackerPositionEstimator` with anatomical cold strap priors, `zpSVF4` warm-start, co-moving torso SNR + causal quiet BCLS noise debiasing), unified `200 Hz` First-Time Setup onboarding (`FirstTimeSetupCalibrator`, `BlindTrackerAutoId`, `LiveSwapMonitor`, `FirstTimeSetupPage.tsx`), active-motion strap-shift detector (`SessionShiftDetector` + `PreviewAlerts`), `LegTweaks` seated knee overshoot guard (`isNonStandingPosture()`), true 3D skin preview offsets (`IkHeadingManager.makeVisual()`), continuous auto mounting reset (`160-200 Hz` zero-phase `filtfilt` + `zpSVF4` + guarded walk, planar thigh fallback, and bent-elbow `p_hand` XYZ arm mounting), zero-prereq Proportions v2, playspace recenter guard, and `~200 Hz` zero-GC recording stack for `SlimeVR-Server` (`alpha/v1`, branched cleanly off `v21.1.0`).
 
 Stock SlimeVR (`C:\Program Files (x86)\SlimeVR Server\`), `%APPDATA%\dev.slimevr.SlimeVR\vrconfig.yml`, and SolarXR (`ws://localhost:21110`) remain untouched by default; custom UI toggles and learned 3D strap/mounting offsets live in sibling `%APPDATA%\dev.slimevr.SlimeVR\ik_heading_config.yml`.
 
