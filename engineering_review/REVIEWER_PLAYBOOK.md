@@ -1,6 +1,11 @@
 # SlimeVR IK Engineering Reviewer Playbook
 
-Keep the **Builder** fast and unafraid during initial implementation, then run a fresh, independent `pro` **Reviewer** subagent before trusting or merging meaningful changes.
+Keep the **Builder** fast during initial implementation, follow the three mandatory rules below, and run a fresh `Model: "pro"` **Reviewer** subagent before trusting or merging meaningful changes.
+
+> **3 Mandatory Workflow Rules (Every Subagent & Sub-Manager):**
+> 1. **Isolated Builds (Sec 5):** Never run concurrent Gradle commands in `SlimeVR-Server/server/core/build/`. Parallel edit sub-managers use `workspace: "share"` or edit-only (zero Gradle calls); only ONE serialized runner touches `server/core/build/`.
+> 2. **Tests Always Upfront (Sec 2):** `Edit -> Fast <30s Local Pre-Gate -> Heavy Gate -> PR Review -> Re-test if changed`. Runners NEVER silently edit production source files.
+> 3. **Zero Mechanical Retries & Fresh Line Maps (Sec 3):** Refresh `CODE_MAP.md` on commits; use `git grep --untracked` / `Select-String` (never `rg`), `@'...'@ | C:\Users\manok\anaconda3\python.exe -`, exact FQCN `--tests` + XML `tests > 0`, and `sync_to_spark.py --pull` (never `scp`).
 
 ---
 
@@ -15,29 +20,30 @@ Keep the **Builder** fast and unafraid during initial implementation, then run a
 
 ---
 
-## 2. Two-Stage Builder -> Reviewer Workflow
+## 2. Tests Always Upfront (`Edit -> Fast <30s Local Pre-Gate -> Heavy Gate -> PR Review -> Re-test if changed`)
 
-1. **Builder pass (fast):** Implement the feature/fix cleanly, run fast targeted unit tests + formatting (`spotlessCheck` / `pnpm run lint`) during iterative edit loops, and leave a clean `git diff`.
-2. **Reviewer pass (fresh context):** Invoke a fresh `pro` subagent (or 4 parallel `pro` scouts on large diffs, see Section 3) with ONLY the `git diff`, `CHECKLIST.md`, and relevant benchmark/verification commands or reports. The Reviewer reads changed code, audits applicable checklist lenses, and drills the **Top-1 -> Top-2 -> Top-3** runtime and continuous tracking outliers.
-3. **Act on findings & final build gate:** Fix every `FIX NEEDED` item, verify `ACCEPTED` trade-offs have measured numbers, and run the combined final Gradle verification + packaging command once fixes settle (Section 4).
-4. **Mandatory final hunk re-review (`< 4 min`):** Right after applying the last fix and before final sign-off, commit, or merge, invoke a fresh `Model: "pro"` Reviewer scoped strictly to the surgical post-review diff (`git diff [PRE_FIX_REF]..HEAD` plus any new/edited regression tests). A focused hunk re-review finishes in `< 4 min` and catches subtle test flaws (e.g., tautological assertions or window/sign edge mistakes) that full test suites silently pass.
+1. **Fast `<30s` Local Pre-Gate FIRST (before any read-only PR review, `--rerun-tasks`, or Spark `27/27` run):**
+   - Incremental build + targeted JUnit with exact FQCN `--tests` AND asserting XML `tests > 0` (so Gradle cannot fake-pass with 0 tests run); auto-include `PerformanceAndLeakSoakTest` & `Round2AuditFixesTest` on posture/height edits, plus `spotlessCheck` / `pnpm run lint`.
+   - `--calib-eval` vs `baseline_shark_v1_calib.json` + local 2-capture `compare_live_vs_reference.py` (e.g., `043013`, `020547` for elevated-Guardian checks).
+   - **Promote real-bug catchers:** Good local tests that catch real bugs go into permanent JUnit / `--calib-eval` suites.
+   - **Runners never edit prod code:** `zero-read-runner` NEVER silently edits production source files; fail fast and return the failure log so fixes go through `editor -> test -> review`.
+2. **Heavy Gate (Section 4):** Once the `<30s` pre-gate passes, run the required `--rerun-tasks` test/packaging or Spark sweep.
+3. **Pre-Bundled PR Review (`Model: "pro"`):** Supply `CHECKLIST.md`, `git diff -U5`, and automated pre-check output (`javap` boxing check, pure-ASCII check, API 26 check, passing test summary) so Reviewers never trawl 90 steps blindly (shard `> 10k` diffs via Section 3). Reviewers audit checklist lenses and drill **Top-1 -> Top-2 -> Top-3** runtime and tracking outliers.
+4. **Fix, Re-Test & `<4 min` Hunk Re-Review:** Fix every `FIX NEEDED` item, verify `ACCEPTED` trade-offs have measured numbers, re-run tests + Section 4 final gate if code changed, and run a fresh `Model: "pro"` Reviewer on `git diff [PRE_FIX_REF]..HEAD` (+ new/edited regression tests) to catch subtle assertion or sign/window edge flaws.
 
 ---
 
-## 3. Large-Diff Sharding & Windows Tool Hints
+## 3. Zero Mechanical Retries, Fresh Line Maps & Large-Diff Sharding
 
-- **Split L1 & L2 scouts on `> 10k` line diffs:** Bundling Lens 1 (`Coordinate Frames & Geometry`) and Lens 2 (`Signal Processing & Control`) across large IK math diffs (`> 10,000` changed lines) causes single scouts to compact context and stall. Shard large reviews into **4 parallel `Model: "pro"` scouts**:
-  1. `L1 Geometry & Coordinate Frames`
-  2. `L2 Signal Processing & Control`
-  3. `L3/L4 Real-Time 200 Hz Runtime, Memory & Lifecycle`
-  4. `L5 Verification, GUI, API 26 & Build`
-- **Dynamic Full-Speed SIL Execution (No Hardcoded Small Worker Caps):**
-  - All SIL tools (`run_ref_spike_gate.py`, `run_etalon_check.py`, `run_cmu_sil_check.py`) auto-scale dynamically to available CPU/RAM instead of using hardcoded `8-10` caps: safe default keeps `>= 2` physical cores (`4` SMT threads on Windows, `>= 2` cores on Spark) and `>= 6 GB` RAM/VRAM free; pass `--max-speed` to use full power (`os.cpu_count()` on Windows, `19/20` cores on Spark, always leaving `speech-to-text` port `8002` untouched).
-- **Explicit Windows tool hints (never assume `rg` or bare `python`):**
-  - Python interpreter on Windows workstation: `C:\Users\manok\anaconda3\python.exe`
-  - Project JDK 17 on Windows workstation: `JAVA_HOME=E:\Development\SlimeVR\SlimeVR-Server\.tooling\jdk\jdk-17.0.21.1+2` (always set explicitly; never scan disks for `javac.exe`).
-  - Ripgrep (`rg`) is **not installed** on this Windows host; use `git grep`, PowerShell `Select-String`, `findstr`, or Python scripts instead of `rg`.
-  - Always pass the exact `[PARENT_CONVERSATION_ID]` in the subagent prompt so `send_message` never falls back or fails on a typo.
+- **Zero Mechanical Retries & Fresh Line Maps:**
+  - Refresh `CODE_MAP.md` line anchors on commits.
+  - **Search:** Always use `git grep --untracked` or `Select-String` (or `findstr`); `rg` is NOT installed on Windows.
+  - **Inline Python:** Pipe via `@'...'@ | C:\Users\manok\anaconda3\python.exe -` (never inline `pwsh -c` quotes; never assume bare `python`).
+  - **JUnit:** Exact FQCN `--tests` + assert XML `tests > 0`.
+  - **Spark pulls:** Always use `sync_to_spark.py --pull` (never ad-hoc `scp`).
+  - **JDK 17 & Parent ID:** Set `JAVA_HOME=E:\Development\SlimeVR\SlimeVR-Server\.tooling\jdk\jdk-17.0.21.1+2` explicitly (never scan disks for `javac.exe`) and pass exact `[PARENT_CONVERSATION_ID]` to every subagent.
+- **Shard `> 10k` Line Diffs (4 Parallel `Model: "pro"` Scouts):** Split `L1` and `L2` so single scouts do not compact context: (1) `L1 Geometry & Coordinate Frames`, (2) `L2 Signal Processing & Control`, (3) `L3/L4 Real-Time 200 Hz Runtime, Memory & Lifecycle`, (4) `L5 Verification, GUI, API 26 & Build`.
+- **Dynamic Full-Speed SIL Execution:** `run_ref_spike_gate.py`, `run_etalon_check.py`, and `run_cmu_sil_check.py` auto-scale instead of hardcoded `8-10` caps: safe default keeps `>= 2` physical cores (`4` SMT on Windows, `>= 2` on Spark) and `>= 6 GB` RAM/VRAM free; `--max-speed` uses full CPU (`os.cpu_count()` on Windows, `19/20` on Spark, leaving `speech-to-text` port `8002` untouched).
 
 ---
 
@@ -55,31 +61,26 @@ Keep the **Builder** fast and unafraid during initial implementation, then run a
 
 ---
 
-## 5. Sub-Manager vs. Worker Dispatch & Fast-Feedback Discipline
+## 5. Sub-Manager Dispatch, Isolated Builds & Fast-Feedback Contract
 
-- **Manager -> Sub-Manager vs. Worker split (check `CODE_MAP.md` file sizes first; do NOT read large files in parent chat to plan):**
-  - **Worker (`Model: "pro"`):** Use only for a single short, clearly bounded job (e.g., 1 file with exact scope, or 1 build/test/Spark command).
-  - **Sub-Manager (`Model: "pro"`):** Use for any multi-file, multi-step, or large-file task. Assign the **Sub-Manager** role explicitly: learn only the minimal orientation needed, then organize and spawn as many parallel Workers (or child Sub-Managers) as needed rather than doing large reads/edits solo.
-- Use `CODE_MAP.md` or `Select-String` first to jump directly to the relevant functions instead of scanning 3,000-line files end-to-end repeatedly. Always trace callers and downstream consumers of any constant, offset, or interface you touch (e.g., checking where a SlimeVR constant is actually referenced in `HumanSkeleton`) so edits are grounded in real behavior, not assumptions.
-- Run the fast 1-10 s syntax/compile gate FIRST before any multi-minute suite or Spark sweep: `python -m py_compile <script>` (Python), `./gradlew :server:core:compileKotlin :server:core:compileTestKotlin` (Kotlin), `npx tsc --noEmit` (TypeScript/GUI), then 1 targeted test, and only then full verification.
-- Keep worker prompts clearly scoped to concrete goals and files; use parallel subagents when work genuinely splits across independent domains, and avoid unnecessary recursive fan-out on trivial localized fixes.
+- **Isolated Builds (Zero Collisions):** Never run concurrent Gradle commands in the same `SlimeVR-Server/server/core/build/` directory. Parallel edit sub-managers use `workspace: "share"` or run **edit-only with zero Gradle calls**; only **ONE serialized build/test runner** touches `server/core/build/`.
+- **Manager -> Sub-Manager vs. Worker Split (check `CODE_MAP.md` sizes first; do NOT read large files in parent chat to plan):**
+  - **Worker (`Model: "pro"`):** Single short bounded job (1 file scope or 1 serialized build/test/Spark command).
+  - **Sub-Manager (`Model: "pro"`):** Multi-file, multi-step, or large-file task; orient minimally, then dispatch parallel Workers (`workspace: "share"` or edit-only) rather than doing large reads/edits solo.
+- Jump via `CODE_MAP.md`, `git grep --untracked`, or `Select-String` instead of scanning 3,000-line files; trace callers and downstream consumers (e.g., `HumanSkeleton`) before changing constants, offsets, or interfaces.
+- Run the 1-10 s syntax/compile gate first via the serialized runner or inside `workspace: "share"` (`py_compile`, `:server:core:compileKotlin :server:core:compileTestKotlin`, `npx tsc --noEmit`), then the `<30s` pre-gate (Section 2).
 
-### 3-Role `define_subagent` Contract (For Focused Tasks)
+### 3-Role `define_subagent` Contract
 
-- `scout-mapper` (read-only): locates symbols, callers/consumers, and line ranges via `CODE_MAP.md`, `git grep`, or `Select-String`; returns concise `file:start-end` targets and verified usage facts without editing.
-- `surgical-editor` (edit + fast gate): reads the target functions and any callers/consumers needed to verify assumptions, applies clean edits, runs the 1-10 s syntax/compile gate first, and returns a concise summary.
-- `zero-read-runner` (run-only): executes the exact supplied command/test/build without unnecessary source reads; on failure, inspects only the failing lines/logs; returns pass/fail, exit code, and key metrics concisely.
-- Use `self` subagents freely for open-ended reasoning, physics research, multi-part orchestration, or `Model: "pro"` Engineering Reviews (Section 6).
+- `scout-mapper` (read-only): locates symbols, callers/consumers, and `file:start-end` ranges via `CODE_MAP.md`, `git grep --untracked`, or `Select-String`; never edits.
+- `surgical-editor` (edit-only or `workspace: "share"`): reads target functions + callers/consumers and applies clean edits; when running concurrently, performs zero shared-repo Gradle calls (uses `workspace: "share"` if compiling locally).
+- `zero-read-runner` (serialized run-only): the single serialized runner touching `server/core/build/`; executes exact supplied commands without unnecessary source reads and **NEVER silently edits production source files** - on failure, fails fast and returns exit code, key metrics, and failing log lines so fixes follow `editor -> test -> review`.
+- `self` subagents: open-ended reasoning, physics research, multi-part orchestration, or `Model: "pro"` Engineering Reviews (Section 6).
 
-### Clear Stop-on-Pass Gate
+### Clear Stop-on-Pass & Context Hygiene
 
-- Declare a clear pass criterion upfront (e.g., compile gate + targeted test pass). Once it passes, stop and report back rather than running unrequested exploratory probes (such as testing arbitrary lower `-Xmx` limits after `-Xmx128M` already passed).
-- Diagnose further only when a check fails or an assumption is unverified: inspect the relevant code/consumers, apply a targeted fix, and re-run the gate.
-
-### Context Hygiene & Stall Recovery
-
-- Keep subagent replies concise (summary metrics + key findings, redirecting verbose stdout to a log file rather than pasting raw multi-thousand-line dumps into parent context).
-- If a worker gets stuck in a repeat-read loop or stalls after compaction, stop it, narrow the exact file/symbol scope, and continue with a fresh worker instead of letting it loop.
+- Declare pass criteria upfront (e.g., compile + exact FQCN JUnit with XML `tests > 0`); stop on pass rather than running unrequested probes (such as lower `-Xmx` limits after `-Xmx128M` passes). Diagnose further only on failure or unverified assumptions.
+- Keep replies concise: redirect verbose stdout to log files instead of pasting multi-thousand-line dumps. Stop stalled or looping workers, narrow exact `file:symbol` scope, and relaunch fresh.
 
 ---
 
@@ -94,12 +95,12 @@ Review [SCOPE / LENS ASSIGNMENT] for [BRANCH / COMMIT RANGE / PR DESCRIPTION] ag
 - `E:\Development\SlimeVR\Inverse Kinematic Heading Recovery\engineering_review\CHECKLIST.md`
 
 Windows tool notes:
-- Use `C:\Users\manok\anaconda3\python.exe` (do NOT assume bare `python`).
-- `rg` is NOT installed on Windows; use `git grep`, PowerShell `Select-String`, `findstr`, or Python.
+- Pipe inline Python via `@'...'@ | C:\Users\manok\anaconda3\python.exe -` (never inline `pwsh -c` quotes or bare `python`).
+- `rg` is NOT installed on Windows; use `git grep --untracked`, PowerShell `Select-String`, or `findstr`.
 
 Inputs to inspect:
-1. Run `git -C "[REPO_PATH]" diff [BASE_REF]..[HEAD_REF]` (and inspect surrounding context of every modified function/module).
-2. Review any attached test, benchmark (`BenchE1` / `IkHotPathBench` / `PerformanceAndLeakSoakTest`), or continuous-trace (`run_ref_spike_gate` / `run_etalon_check` / `run_cmu_sil_check`) outputs.
+1. Inspect attached `git diff -U5` (or run `git -C "[REPO_PATH]" diff -U5 [BASE_REF]..[HEAD_REF]`) plus surrounding context of modified functions.
+2. Review attached pre-check (`javap` boxing, pure-ASCII, API 26, test summary), benchmark (`BenchE1` / `IkHotPathBench` / `PerformanceAndLeakSoakTest`), and trace (`run_ref_spike_gate` / `run_etalon_check` / `run_cmu_sil_check` / `compare_live_vs_reference`) outputs.
 
 Required workflow:
 1. Audit every applicable question across assigned Lenses (1-5) of `CHECKLIST.md`, assigning one status per lens/item: `PASS`, `N/A`, `ACCEPTED (trade-off + measured cost)`, or `FIX NEEDED`.

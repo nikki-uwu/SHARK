@@ -2294,6 +2294,8 @@ def _estimate_span_offline_mounting(
     mode_6t: bool,
     stand_hmd_fallback: float,
     detect_twist: bool,
+    y_floor_m: float | None = None,
+    expected_body_height_m: float = 1.60,
 ) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
     """Non-causal coupled Cue A (bends) + Cue C (walk torso) + Cue B (indoor walk legs) mounting estimator."""
     n_sub = len(ts_full)
@@ -2444,22 +2446,35 @@ def _estimate_span_offline_mounting(
         if np.any(sust_mask):
             dead_post_50 |= _dilate_mask(sust_mask, half_dead_fr)
     r_y = ri[:, :, 1, 1]
+    has_y_floor = (y_floor_m is not None) and math.isfinite(float(y_floor_m))
+    min_stand_y = (float(y_floor_m) + 0.80) if has_y_floor else 0.80
+    hmd_pos_nz = np.sum(ph_d * ph_d, axis=1) > 1e-6
     strict_up = (
         hmd_ok
         & (~dead_post_50)
         & np.all(tk_ok, axis=1)
         & (np.min(r_y, axis=1) > 0.86)
         & (np.max(om_mag_deg, axis=1) < 60.0)
-        & (ph_d[:, 1] > 0.80)
+        & hmd_pos_nz
+        & (ph_d[:, 1] > min_stand_y)
     )
     if int(np.sum(strict_up)) >= 15:
         y_stand_ref = float(np.median(ph_d[strict_up, 1]))
-    elif stand_hmd_fallback > 0.80:
+        has_stand = True
+    elif math.isfinite(float(stand_hmd_fallback)) and float(stand_hmd_fallback) > min_stand_y:
         y_stand_ref = float(stand_hmd_fallback)
+        has_stand = True
     else:
         y_stand_ref = 0.0
-    has_stand = y_stand_ref > 0.80
-    h_ratio = (ph_d[:, 1] / y_stand_ref) if has_stand else np.zeros(ns, dtype=np.float64)
+        has_stand = False
+    if has_stand:
+        if has_y_floor and (y_stand_ref - float(y_floor_m)) >= 1.00:
+            body_h = min(2.20, max(1.00, y_stand_ref - float(y_floor_m)))
+        else:
+            body_h = min(2.20, max(1.00, float(expected_body_height_m)))
+        h_ratio = 1.0 - (y_stand_ref - ph_d[:, 1]) / body_h
+    else:
+        h_ratio = np.zeros(ns, dtype=np.float64)
 
     # Nearest upright distance (forward + backward) within 5.0 s
     dist_up_s = np.full(ns, 1e9, dtype=np.float64)
@@ -3210,6 +3225,7 @@ def _estimate_offline_mounting(
     yaw_drift_deg: np.ndarray | None = None,
     u_hat_arr: np.ndarray | None = None,
     post_is_upright: np.ndarray | None = None,
+    y_floor_m: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
     """Solve non-causal clean-window mounting angles & observability masks across mounting epochs."""
     n = int(sess["n"])
@@ -3248,6 +3264,14 @@ def _estimate_offline_mounting(
     nat_conn_all = sess["raw"]["native_connected"]
     nat_pos_all = sess["raw"]["native_pos"]
 
+    bo = sess["bo"]
+    exp_body_h = float(np.clip(
+        bo["upperLegLength"] + bo["lowerLegLength"] + bo["hipLength"] + bo["waistLength"]
+        + bo["chestLength"] + bo["upperChestLength"] + bo["neckLength"] + 0.02,
+        1.10,
+        2.20,
+    ))
+
     for ep in epochs:
         s0, s1 = ep["s0"], ep["s1"]
         m_sub, obs_sub, sp_shifts = _estimate_span_offline_mounting(
@@ -3267,6 +3291,8 @@ def _estimate_offline_mounting(
             mode_6t,
             stand_hmd_y,
             detect_twist=detect_strap_shifts,
+            y_floor_m=y_floor_m,
+            expected_body_height_m=exp_body_h,
         )
         m_ref_deg[s0:s1, :7] = m_sub
         obs_mount_clean[s0:s1, :7] = obs_sub
@@ -3593,6 +3619,20 @@ def reconstruct_reference(
             R_aligned[:, k_arm] = R_aligned[:, 2]
             aw_aligned[:, k_arm] = aw_aligned[:, 2]
 
+    # Pre-mounting floor reference from upright standing/walking foot y for floor-invariant h_ratio
+    up_foot_pre = post_is_upright & (~bad_global) & fresh_raw[:, 5] & fresh_raw[:, 6]
+    y_floor_pre: float | None = None
+    if int(np.sum(up_foot_pre)) >= 30:
+        idx_uf = np.where(up_foot_pre)[0]
+        if len(idx_uf) > 6000:
+            idx_uf = idx_uf[::max(1, len(idx_uf) // 6000)]
+        fk_pre = build_full_skeleton_fk(
+            ph[idx_uf], rh[idx_uf], R_aligned[idx_uf], bo, u_hat_arr[idx_uf], r_spine=None
+        )
+        y_floor_pre = float(
+            np.percentile(np.minimum(fk_pre["tail_pos"][:, 10, 1], fk_pre["tail_pos"][:, 11, 1]), 5)
+        )
+
     # Non-causal clean-window mounting estimation + exact SO(3) & u_hat frame rotation (0.000 mm stretch)
     m_ref_deg, obs_mount_clean, mount_shift_events = _estimate_offline_mounting(
         sess,
@@ -3609,6 +3649,7 @@ def reconstruct_reference(
         yaw_drift_deg=yaw_drift_deg,
         u_hat_arr=u_hat_arr,
         post_is_upright=post_is_upright,
+        y_floor_m=y_floor_pre,
     )
     if mount_shift_events:
         strap_shift_events.extend(mount_shift_events)

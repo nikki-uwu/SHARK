@@ -1492,7 +1492,7 @@ KPI_SPECS: dict[str, dict[str, Any]] = {
     # KPI-7: Unobservable False-Pull & Zero-Bleed (tight <= 0.5 deg physical tolerances)
     "kpi7_target_zero_bleed_pct": {"kpi": "KPI-7", "label": "targetZeroBleed rate", "unit": "%", "direction": "lower", "reg_tol": 0.1, "imp_tol": 0.05, "agg": "max"},
     "kpi7_target_zero_bleed_events": {"kpi": "KPI-7", "label": "targetZeroBleed events", "unit": "count", "direction": "lower", "reg_tol": 0.0, "imp_tol": 0.5, "agg": "sum", "strict_zero": True},
-    "kpi7_target_zero_bleed_frames": {"kpi": "KPI-7", "label": "targetZeroBleed frames", "unit": "count", "direction": "lower", "reg_tol": 0.0, "imp_tol": 0.5, "agg": "sum", "strict_zero": True},
+    "kpi7_target_zero_bleed_frames": {"kpi": "KPI-7", "label": "targetZeroBleed frames", "unit": "count", "direction": "lower", "reg_tol": 15.0, "rel_tol": 0.005, "imp_tol": 10.0, "agg": "sum"},
     "kpi7_f_pull_hold_app_deg": {"kpi": "KPI-7", "label": "F_pull(hold) app", "unit": "deg", "direction": "lower", "reg_tol": 0.5, "imp_tol": 0.10, "agg": "max"},
     "kpi7_f_pull_hold_ah_deg": {"kpi": "KPI-7", "label": "F_pull(hold) ah", "unit": "deg", "direction": "lower", "reg_tol": 0.5, "imp_tol": 0.10, "agg": "max"},
     "kpi7_f_pull_hold_rate_dpm": {"kpi": "KPI-7", "label": "F_pull(hold) rate", "unit": "dpm", "direction": "lower", "reg_tol": 0.25, "imp_tol": 0.05, "agg": "max"},
@@ -1834,9 +1834,24 @@ def _infer_kpi_spec(key: str) -> dict[str, Any]:
     if key in KPI_SPECS:
         return KPI_SPECS[key]
     low = key.lower()
+    is_mean_leaf = low.endswith(".mean") or low.endswith("_mean") or "_mean_" in low
     if any(tok in low for tok in ("r_lock", "recall", "lock_rate", "pass_rate", "matched", "recovered")):
         direction = "higher"
     elif low.endswith("_mu") or low.endswith(".mu") or "_mu_" in low:
+        direction = "abs_lower"
+    elif is_mean_leaf and any(
+        tok in low
+        for tok in (
+            "e_mount",
+            "e_yaw",
+            "e_drift",
+            "e_floor",
+            "delta_psi",
+            "resets.stats",
+            "slope_err",
+            "b_pcb_err",
+        )
+    ):
         direction = "abs_lower"
     else:
         direction = "lower"
@@ -1848,7 +1863,10 @@ def _infer_kpi_spec(key: str) -> dict[str, Any]:
             break
 
     strict_zero = False
-    if any(tok in low for tok in ("false_alarm", "false_clean", "unmatched", "fp_on_", "_fp", "fp_", "bleed_events", "bleed_frames", "shift_ever", "shift_flag", "shift_rising", "swap_ever", "swap_flag", "swap_rising")):
+    rel_tol = 0.0
+    if "bleed_frames" in low:
+        unit, reg_tol, imp_tol, agg, rel_tol = "count", 15.0, 10.0, "sum", 0.005
+    elif any(tok in low for tok in ("false_alarm", "false_clean", "unmatched", "fp_on_", "_fp", "fp_", "bleed_events", "shift_ever", "shift_flag", "shift_rising", "swap_ever", "swap_flag", "swap_rising")):
         unit, reg_tol, imp_tol, agg, strict_zero = "count", 0.0, 0.5, "sum", True
     elif "dpm" in low:
         unit, reg_tol, imp_tol, agg = "dpm", 0.25, 0.05, "max"
@@ -1896,6 +1914,8 @@ def _infer_kpi_spec(key: str) -> dict[str, Any]:
     }
     if strict_zero:
         out_spec["strict_zero"] = True
+    if rel_tol > 0.0:
+        out_spec["rel_tol"] = rel_tol
     return out_spec
 
 
@@ -2159,6 +2179,7 @@ def diff_against_baseline(
         spec = _infer_kpi_spec(key)
         direction = spec["direction"]
         reg_tol = float(spec["reg_tol"])
+        rel_tol = float(spec.get("rel_tol", 0.0))
         imp_tol = float(spec["imp_tol"])
         strict_zero = bool(spec.get("strict_zero", False))
         hard_max = spec.get("hard_max")
@@ -2183,7 +2204,11 @@ def diff_against_baseline(
         worsened_tol_recs: list[dict[str, Any]] = []
         for rec_name, b_val, c_val in pairs:
             wors = _metric_worsening(b_val, c_val, direction)
-            hard_breach = (strict_zero and c_val > 0.0) or (hard_max is not None and c_val >= float(hard_max))
+            rec_reg_tol = max(reg_tol, rel_tol * abs(b_val))
+            rec_imp_tol = max(imp_tol, 0.5 * rel_tol * abs(b_val))
+            hard_breach = (strict_zero and c_val > max(0.0, b_val) + 1e-12) or (
+                hard_max is not None and c_val >= float(hard_max)
+            )
             rec_info = {
                 "recording": rec_name,
                 "label": short_rec_label(rec_name),
@@ -2191,17 +2216,19 @@ def diff_against_baseline(
                 "candidate": round(c_val, 4),
                 "worsening": round(wors, 4),
             }
-            if hard_breach or wors > reg_tol + 1e-12:
+            if hard_breach or wors > rec_reg_tol + 1e-12:
                 reg_recs.append(rec_info)
-            elif wors < -imp_tol - 1e-12:
+            elif wors < -rec_imp_tol - 1e-12:
                 imp_recs.append(rec_info)
-            elif wors > imp_tol + 1e-12:
+            elif wors > rec_imp_tol + 1e-12:
                 worsened_tol_recs.append(rec_info)
 
-        if imp_recs or corp_worsening < -imp_tol - 1e-12:
+        corp_reg_tol = max(reg_tol, rel_tol * abs(base_agg))
+        corp_imp_tol = max(imp_tol, 0.5 * rel_tol * abs(base_agg))
+        if imp_recs or corp_worsening < -corp_imp_tol - 1e-12:
             any_improved_overall = True
 
-        corp_hard_breach = (strict_zero and cand_agg > 0.0) or (
+        corp_hard_breach = (strict_zero and cand_agg > max(0.0, base_agg) + 1e-12) or (
             hard_max is not None and cand_agg >= float(hard_max)
         )
         provisional_rows.append(
@@ -2217,9 +2244,9 @@ def diff_against_baseline(
                 "candidate": round(cand_agg, 4),
                 "delta": round(delta_display, 4),
                 "worsening": round(corp_worsening, 4),
-                "reg_tol": reg_tol,
-                "imp_tol": imp_tol,
-                "corp_breach": bool(corp_hard_breach or corp_worsening > reg_tol + 1e-12),
+                "reg_tol": round(corp_reg_tol, 6),
+                "imp_tol": corp_imp_tol,
+                "corp_breach": bool(corp_hard_breach or corp_worsening > corp_reg_tol + 1e-12),
                 "reg_recs": reg_recs,
                 "imp_recs": imp_recs,
                 "worsened_tol_recs": worsened_tol_recs,

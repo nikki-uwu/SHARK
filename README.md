@@ -96,31 +96,37 @@ Each capture saves `rec_YYYY-MM-DD_HHMMSS.slimebin` (`32 B` header + `776 B/fram
 
 ---
 
-## 3. Verification Gates (`2223b8294`), `etalon/` Replay & CMU Suites
+## 3. Verification Gates (`SHARK` Stage 1 SIL Bench), `etalon/` Replay & CMU Suites
 
-Use `tools/run_etalon_check.py`, `tools/run_ref_spike_gate.py`, and `tools/run_cmu_sil_check.py` to verify the `25`-capture (`9.70-hr`, `5,495,696`-frame, `0`-drop) labeled regression suite (`events.csv`: `808` events `E001..E808`; `events_extended.csv`: `1,384` events `E001..E1384`; `timeline_all.csv`: `3,498` continuous segments):
+Use `tools/run_etalon_check.py`, `tools/run_ref_spike_gate.py`, and `tools/run_cmu_sil_check.py` to verify the `27`-capture (`9.81-hr`, `5,561,887`-frame) corpus against frozen `etalon/baseline_shark_v1.json` + `etalon/baseline_shark_v1_calib.json` (`alpha/v1` froze at `1dc83fb63` / `v21.1.0-shark-alpha1`; `SHARK` `main @ c472e58` Stage 1 is complete, while `alpha/v2` Stage 2 is currently uncommitted and NOT FIXED / blocked at the Spark `27/27` 11-KPI diff gate):
 
 ```powershell
 # Fast 4-session flagship smoke replay (9T + 6T, stride=1)
 C:\Users\manok\anaconda3\python.exe tools\run_etalon_check.py --quick
 
-# Full 25-capture Etalon replay (Track 1 ON vs Track 1 OFF isolation toggle)
-C:\Users\manok\anaconda3\python.exe tools\run_etalon_check.py --all --layout both --workers 16
-C:\Users\manok\anaconda3\python.exe tools\run_etalon_check.py --all --layout both --workers 16 --jvm-prop probe.seated=false --jvm-prop probe.anatCold=true --jvm-prop probe.logSeated=false
+# Full Etalon replay (auto-scales CPU/RAM safely by default; add --max-speed when idle)
+C:\Users\manok\anaconda3\python.exe tools\run_etalon_check.py --all --layout both
+C:\Users\manok\anaconda3\python.exe tools\run_etalon_check.py --all --layout both --max-speed
+C:\Users\manok\anaconda3\python.exe tools\run_etalon_check.py --all --layout both --jvm-prop probe.seated=false --jvm-prop probe.anatCold=true --jvm-prop probe.logSeated=false
 
 # Permanent 120 Hz CMU MoCap Software-in-the-Loop (SIL) regression gate (27 clean clips <= 30 rad/s)
 C:\Users\manok\anaconda3\python.exe tools\run_cmu_sil_check.py --quick
 C:\Users\manok\anaconda3\python.exe tools\run_cmu_sil_check.py --full
 
-# Permanent 25/25 (9.70-hr) pre-cached .ref.npz verifier & continuous live-vs-reference spike gate (Spark recommended)
-C:\Users\manok\anaconda3\python.exe tools\run_ref_spike_gate.py --all --layout 9 --workers 10
-# DGX Spark command: taskset -c 1-9,11-19 .venv/bin/python tools/run_ref_spike_gate.py --all --layout 9 --workers 10
+# Permanent 27/27 (9.81-hr) .ref.npz v2 verifier & 11-KPI continuous SIL diff gate (auto-scales CPU/RAM by default; add --max-speed when idle)
+C:\Users\manok\anaconda3\python.exe tools\run_ref_spike_gate.py --all --layout 9
+C:\Users\manok\anaconda3\python.exe tools\run_ref_spike_gate.py --all --layout 9 --max-speed
+# DGX Spark commands (auto-scaled default or --max-speed):
+# .venv/bin/python tools/run_ref_spike_gate.py --all --layout 9 --diff-baseline
+# .venv/bin/python tools/run_ref_spike_gate.py --all --layout 9 --diff-baseline --max-speed
 
 # Render dark-theme 1800x1050 verification dashboards into results/
 C:\Users\manok\anaconda3\python.exe tools\render_verification_dashboard.py --out-dir results
 ```
 
-### Summary Scorecard at `alpha/v1 @ 2223b8294`
+> **Note (`2026-11-29`):** Historical scorecard below reflects `alpha/v1 @ 2223b8294` (`25`-capture run). `alpha/v1` subsequently froze at `1dc83fb63` (`v21.1.0-shark-alpha1`) with `27`-capture `etalon/baseline_shark_v1.json` + `etalon/baseline_shark_v1_calib.json` (`19/19` real, `15/15` synth, `-Xmx128M` PASS).
+
+### Summary Scorecard at `alpha/v1 @ 2223b8294` (Historical)
 
 - **Gradle + JUnit + GUI:** `./gradlew spotlessApply spotlessCheck :server:core:test :server:desktop:test :server:desktop:shadowJar --rerun-tasks --no-daemon --max-workers=1` PASS (`678 / 678` JUnit tests, `0` failures/errors/skips, `0` non-ASCII diff bytes); `dist\slimevr.jar` = `28,675,168` B (`SlimeVR Server 2223b829`, SHA-256 `890969B5FC4D2F2A2DC7391EC2BA6908FABBF338F9A5CB77E3D205C289791A3B`); `pnpm run lint && pnpm run build` PASS (`0` warnings).
 - **50k Tick Soak (`PerformanceAndLeakSoakTest`):** **`24.022 us/tick`** steady (`0.00 MB`) / **`26.124 us/tick`** active-reset (`+0.01 MB`) inside single-JVM `678`-test run; **`21.518 us/tick`** steady (`DisabledShortCircuit = 0.037 us/tick`) / **`25.910 us/tick`** active-reset standalone (`5b1a5f328`), `0.000000 mm` max bone stretch.

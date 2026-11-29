@@ -3553,6 +3553,268 @@ public final class EtalonReplayRunner {
         return out;
     }
 
+    @FunctionalInterface
+    private interface SliceFrameVisitor {
+        void onFrame(long nowNs, double ts, boolean hmdConn, float hpy, double hr11, float[] qImuXyzw);
+    }
+
+    private static final class StandCaptureBuf {
+        double[] tSec = new double[4096];
+        double[] hpy = new double[4096];
+        double[] hr11 = new double[4096];
+        boolean[] hmdConn = new boolean[4096];
+        float[] qImu = new float[4096 * N_IMUS * 4];
+        int size = 0;
+
+        void add(double ts, boolean conn, float y, double r11, float[] qFlat) {
+            if (size >= tSec.length) {
+                int cap = tSec.length * 2;
+                tSec = Arrays.copyOf(tSec, cap);
+                hpy = Arrays.copyOf(hpy, cap);
+                hr11 = Arrays.copyOf(hr11, cap);
+                hmdConn = Arrays.copyOf(hmdConn, cap);
+                qImu = Arrays.copyOf(qImu, cap * N_IMUS * 4);
+            }
+            tSec[size] = ts;
+            hpy[size] = y;
+            hr11[size] = r11;
+            hmdConn[size] = conn;
+            System.arraycopy(qFlat, 0, qImu, size * N_IMUS * 4, N_IMUS * 4);
+            size++;
+        }
+    }
+
+    private static double alignedImuR11(float[] qImuXyzw, int frameBase, int k, Quaternion qStand) {
+        int off = frameBase + k * 4;
+        double ax = qImuXyzw[off + 0];
+        double ay = qImuXyzw[off + 1];
+        double az = qImuXyzw[off + 2];
+        double aw = qImuXyzw[off + 3];
+        double bx = -qStand.getX();
+        double by = -qStand.getY();
+        double bz = -qStand.getZ();
+        double bw = qStand.getW();
+        double rx = aw * bx + ax * bw + ay * bz - az * by;
+        double rz = aw * bz + ax * by - ay * bx + az * bw;
+        return 1.0 - 2.0 * (rx * rx + rz * rz);
+    }
+
+    private static int selectUprightStandYSamples(
+        double[] ySmooth,
+        boolean[] hmdConnArr,
+        double[] hr11Arr,
+        float[] qImuArr,
+        int n,
+        Quaternion[] qStand,
+        boolean[] connected,
+        int[] slots,
+        double minHr11,
+        double minImuR11,
+        double[] outUpY
+    ) {
+        int upCnt = 0;
+        int strideFloats = N_IMUS * 4;
+        for (int i = 0; i < n; i++) {
+            if (!hmdConnArr[i] || !Double.isFinite(ySmooth[i]) || hr11Arr[i] <= minHr11) continue;
+            int frameBase = i * strideFloats;
+            boolean ok = true;
+            for (int slot : slots) {
+                if (connected != null && slot < connected.length && !connected[slot]) continue;
+                if (slot >= qStand.length || qStand[slot] == null) continue;
+                if (alignedImuR11(qImuArr, frameBase, slot, qStand[slot]) <= minImuR11) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                outUpY[upCnt++] = ySmooth[i];
+            }
+        }
+        return upCnt;
+    }
+
+    private static int streamCalibSlice(
+        Path slimebinPath,
+        CalibRig rig,
+        double tStartS,
+        double tEndS,
+        int stride,
+        SliceFrameVisitor visitor
+    ) throws Throwable {
+        long t0Ns;
+        long startNs;
+        long endNs;
+        int nTotal;
+        byte[] tsBuf = new byte[8];
+        ByteBuffer tsBb = ByteBuffer.wrap(tsBuf).order(ByteOrder.LITTLE_ENDIAN);
+        try (RandomAccessFile raf = new RandomAccessFile(slimebinPath.toFile(), "r")) {
+            byte[] hdr = new byte[HEADER_BYTES];
+            raf.readFully(hdr);
+            nTotal = (int) ((raf.length() - HEADER_BYTES) / RECORD_BYTES);
+            raf.seek(HEADER_BYTES);
+            raf.readFully(tsBuf);
+            t0Ns = tsBb.getLong(0);
+            startNs = t0Ns + Math.round(tStartS * 1e9);
+            endNs = t0Ns + Math.round(tEndS * 1e9);
+        }
+
+        int lo = 0, hi = nTotal;
+        try (RandomAccessFile raf = new RandomAccessFile(slimebinPath.toFile(), "r")) {
+            while (lo < hi) {
+                int mid = (lo + hi) >>> 1;
+                raf.seek(HEADER_BYTES + (long) mid * RECORD_BYTES);
+                raf.readFully(tsBuf);
+                if (tsBb.getLong(0) < startNs) lo = mid + 1;
+                else hi = mid;
+            }
+        }
+
+        int fedFrames = 0;
+        double nextTargetS = -1e9;
+        float[] qScratch = new float[4];
+        float[] qImuFlat = new float[N_IMUS * 4];
+        final int chunkFrames = 2048;
+        byte[] chunk = new byte[chunkFrames * RECORD_BYTES];
+        try (BufferedInputStream bis = new BufferedInputStream(new FileInputStream(slimebinPath.toFile()), 1 << 20)) {
+            long toSkip = HEADER_BYTES + (long) lo * RECORD_BYTES;
+            while (toSkip > 0L) {
+                long sk = bis.skip(toSkip);
+                if (sk <= 0L) {
+                    if (bis.read() < 0) break;
+                    toSkip--;
+                } else {
+                    toSkip -= sk;
+                }
+            }
+
+            int fIdx = lo;
+            boolean done = false;
+            while (fIdx < nTotal && !done) {
+                int batch = Math.min(chunkFrames, nTotal - fIdx);
+                int got = readFully(bis, chunk, 0, batch * RECORD_BYTES);
+                int nBat = got / RECORD_BYTES;
+                if (nBat <= 0) break;
+                ByteBuffer bb = ByteBuffer.wrap(chunk, 0, nBat * RECORD_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+                for (int b = 0; b < nBat; b++, fIdx++) {
+                    int base = b * RECORD_BYTES;
+                    long nowNs = bb.getLong(base);
+                    if (nowNs > endNs) {
+                        done = true;
+                        break;
+                    }
+                    double ts = (nowNs - t0Ns) * 1e-9;
+                    if (stride > 1 && ((fIdx - lo) % stride != 0)) continue;
+                    if (stride <= 0) {
+                        // sentinel: 25 Hz decimation mode
+                        if (ts < nextTargetS) continue;
+                        nextTargetS = ts + 0.040 - 1e-6;
+                    }
+
+                    int flags = bb.getInt(base + 16);
+                    boolean hmdConn = (flags & (1 << 12)) != 0;
+                    float hpx = bb.getFloat(base + 24), hpy = bb.getFloat(base + 28), hpz = bb.getFloat(base + 32);
+                    normQuatXyzwInto(bb.getFloat(base + 36), bb.getFloat(base + 40), bb.getFloat(base + 44), bb.getFloat(base + 48), qScratch);
+                    setTrackerPose(rig.head, hpx, hpy, hpz, qScratch[3], qScratch[0], qScratch[1], qScratch[2], hmdConn, bb.getFloat(base + 52), nowNs);
+                    double hr11 = 1.0 - 2.0 * (qScratch[0] * qScratch[0] + qScratch[2] * qScratch[2]);
+
+                    if (rig.lHand != null) {
+                        boolean lc = (flags & (1 << 13)) != 0;
+                        normQuatXyzwInto(bb.getFloat(base + 68), bb.getFloat(base + 72), bb.getFloat(base + 76), bb.getFloat(base + 80), qScratch);
+                        setTrackerPose(rig.lHand, bb.getFloat(base + 56), bb.getFloat(base + 60), bb.getFloat(base + 64),
+                            qScratch[3], qScratch[0], qScratch[1], qScratch[2], lc, bb.getFloat(base + 84), nowNs);
+                    }
+
+                    if (rig.rHand != null) {
+                        boolean rcH = (flags & (1 << 14)) != 0;
+                        normQuatXyzwInto(bb.getFloat(base + 100), bb.getFloat(base + 104), bb.getFloat(base + 108), bb.getFloat(base + 112), qScratch);
+                        setTrackerPose(rig.rHand, bb.getFloat(base + 88), bb.getFloat(base + 92), bb.getFloat(base + 96),
+                            qScratch[3], qScratch[0], qScratch[1], qScratch[2], rcH, bb.getFloat(base + 116), nowNs);
+                    }
+
+                    for (int j = 0; j < N_IMUS; j++) {
+                        int o = base + 120 + j * 48;
+                        boolean ic = (flags & (1 << (15 + j))) != 0;
+                        normQuatXyzwInto(bb.getFloat(o + 0), bb.getFloat(o + 4), bb.getFloat(o + 8), bb.getFloat(o + 12), qScratch);
+                        int qiOff = j * 4;
+                        qImuFlat[qiOff + 0] = qScratch[0];
+                        qImuFlat[qiOff + 1] = qScratch[1];
+                        qImuFlat[qiOff + 2] = qScratch[2];
+                        qImuFlat[qiOff + 3] = qScratch[3];
+                        setImuTracker(rig.imus[j], qScratch[3], qScratch[0], qScratch[1], qScratch[2],
+                            bb.getFloat(o + 32), bb.getFloat(o + 36), bb.getFloat(o + 40), ic, bb.getFloat(o + 44), nowNs);
+                    }
+                    visitor.onFrame(nowNs, ts, hmdConn, hpy, hr11, qImuFlat);
+                    fedFrames++;
+                }
+            }
+        }
+        return fedFrames;
+    }
+
+    /**
+     * Measures the true physical standing HMD height above world Y=0 from upright
+     * frames aligned with {@link ContinuousMountingCalibrator}'s stand-lock pose.
+     * Used whenever a pre-closure floor offset cannot simply be added onto a
+     * post-closure eye height (e.g. SetupSummaryView or floor-mismatch slices).
+     */
+    private static double measureSliceStandingHmdCm(
+        Path slimebinPath,
+        double tStartS,
+        double tEndS,
+        int stride,
+        double fallbackCm
+    ) throws Throwable {
+        CalibRig rig = createCalibRig(rawDefaultOffsets(), false, false, true);
+        try {
+            ContinuousMountingCalibrator mcal = new ContinuousMountingCalibrator();
+            StandCaptureBuf buf = new StandCaptureBuf();
+            boolean[] started = {false};
+            streamCalibSlice(slimebinPath, rig, tStartS, tEndS, stride, (nowNs, ts, hmdConn, hpy, hr11, qImuFlat) -> {
+                if (!started[0]) {
+                    mcal.start(nowNs);
+                    started[0] = true;
+                }
+                mcal.tickFromSkeleton(rig.skel, nowNs);
+                buf.add(ts, hmdConn, hpy, hr11, qImuFlat);
+            });
+            if (buf.size < 3) return fallbackCm;
+
+            ContinuousMountingCalibrator.SolveOutcome out = mcal.stopAndSolve();
+            if (out == null || !out.getStandLocked() || out.getQRawStand() == null) {
+                return fallbackCm;
+            }
+            double[] ySmooth = new double[buf.size];
+            IkMath.INSTANCE.zpFiltFiltExact(
+                buf.hpy, buf.size, 1, buf.tSec,
+                1.0 / (2.0 * Math.PI * 4.0), 0.7071067811865476, 0.15, ySmooth
+            );
+
+            Quaternion[] qStand = out.getQRawStand();
+            boolean[] conn = out.getConnected();
+            double[] upY = new double[buf.size];
+            int[] bodySlots = {0, 2, 3, 4, 5, 6};
+            int[] fallbackSlots = {2, 3, 4};
+
+            int upCnt = selectUprightStandYSamples(
+                ySmooth, buf.hmdConn, buf.hr11, buf.qImu, buf.size, qStand, conn, bodySlots, 0.97, 0.965, upY
+            );
+            if (upCnt < 5) {
+                upCnt = selectUprightStandYSamples(
+                    ySmooth, buf.hmdConn, buf.hr11, buf.qImu, buf.size, qStand, conn, bodySlots, 0.94, 0.94, upY
+                );
+            }
+            if (upCnt < 5) {
+                upCnt = selectUprightStandYSamples(
+                    ySmooth, buf.hmdConn, buf.hr11, buf.qImu, buf.size, qStand, conn, fallbackSlots, -2.0, 0.90, upY
+                );
+            }
+            if (upCnt == 0) return fallbackCm;
+            return IkMath.INSTANCE.medianInPlace(upY, upCnt) * 100.0;
+        } finally {
+            rig.mgr.shutdown();
+        }
+    }
+
     private static Map<String, Object> runRealCalibSlice(Path slimebinPath, CalibSliceSpec spec) throws Throwable {
         Map<SkeletonConfigOffsets, Float> rawDef = rawDefaultOffsets();
         CalibRig rig = createCalibRig(rawDef, true, true, true);
@@ -3560,104 +3822,14 @@ public final class EtalonReplayRunner {
             PhysicsProportionsCalibrator cal = new PhysicsProportionsCalibrator();
             cal.startCapture();
 
-            long t0Ns = -1L;
-            long startNs = 0L;
-            long endNs = 0L;
-            int nTotal;
-            try (RandomAccessFile raf = new RandomAccessFile(slimebinPath.toFile(), "r")) {
-                byte[] hdr = new byte[HEADER_BYTES];
-                raf.readFully(hdr);
-                nTotal = (int) ((raf.length() - HEADER_BYTES) / RECORD_BYTES);
-                byte[] tsBuf = new byte[8];
-                ByteBuffer tsBb = ByteBuffer.wrap(tsBuf).order(ByteOrder.LITTLE_ENDIAN);
-                raf.seek(HEADER_BYTES);
-                raf.readFully(tsBuf);
-                t0Ns = tsBb.getLong(0);
-                startNs = t0Ns + Math.round(spec.tStartS * 1e9);
-                endNs = t0Ns + Math.round(spec.tEndS * 1e9);
-            }
-
-            int lo = 0, hi = nTotal;
-            byte[] tsBuf = new byte[8];
-            ByteBuffer tsBb = ByteBuffer.wrap(tsBuf).order(ByteOrder.LITTLE_ENDIAN);
-            try (RandomAccessFile raf = new RandomAccessFile(slimebinPath.toFile(), "r")) {
-                while (lo < hi) {
-                    int mid = (lo + hi) >>> 1;
-                    raf.seek(HEADER_BYTES + (long) mid * RECORD_BYTES);
-                    raf.readFully(tsBuf);
-                    if (tsBb.getLong(0) < startNs) lo = mid + 1;
-                    else hi = mid;
-                }
-            }
-
-            int fedFrames = 0;
-            double nextTargetS = -1e9;
-            float[] qScratch = new float[4];
-            final int chunkFrames = 2048;
-            byte[] chunk = new byte[chunkFrames * RECORD_BYTES];
-            try (BufferedInputStream bis = new BufferedInputStream(new FileInputStream(slimebinPath.toFile()), 1 << 20)) {
-                long toSkip = HEADER_BYTES + (long) lo * RECORD_BYTES;
-                while (toSkip > 0L) {
-                    long sk = bis.skip(toSkip);
-                    if (sk <= 0L) {
-                        if (bis.read() < 0) break;
-                        toSkip--;
-                    } else {
-                        toSkip -= sk;
-                    }
-                }
-
-                int fIdx = lo;
-                boolean done = false;
-                while (fIdx < nTotal && !done) {
-                    int batch = Math.min(chunkFrames, nTotal - fIdx);
-                    int got = readFully(bis, chunk, 0, batch * RECORD_BYTES);
-                    int nBat = got / RECORD_BYTES;
-                    if (nBat <= 0) break;
-                    ByteBuffer bb = ByteBuffer.wrap(chunk, 0, nBat * RECORD_BYTES).order(ByteOrder.LITTLE_ENDIAN);
-                    for (int b = 0; b < nBat; b++, fIdx++) {
-                        int base = b * RECORD_BYTES;
-                        long nowNs = bb.getLong(base);
-                        if (nowNs > endNs) {
-                            done = true;
-                            break;
-                        }
-                        double ts = (nowNs - t0Ns) * 1e-9;
-                        if (spec.stride > 1 && ((fIdx - lo) % spec.stride != 0)) continue;
-                        if (spec.stride <= 0) {
-                            // sentinel: 25 Hz decimation mode
-                            if (ts < nextTargetS) continue;
-                            nextTargetS = ts + 0.040 - 1e-6;
-                        }
-
-                        int flags = bb.getInt(base + 16);
-                        boolean hmdConn = (flags & (1 << 12)) != 0;
-                        float hpx = bb.getFloat(base + 24), hpy = bb.getFloat(base + 28), hpz = bb.getFloat(base + 32);
-                        normQuatXyzwInto(bb.getFloat(base + 36), bb.getFloat(base + 40), bb.getFloat(base + 44), bb.getFloat(base + 48), qScratch);
-                        setTrackerPose(rig.head, hpx, hpy, hpz, qScratch[3], qScratch[0], qScratch[1], qScratch[2], hmdConn, bb.getFloat(base + 52), nowNs);
-
-                        boolean lc = (flags & (1 << 13)) != 0;
-                        normQuatXyzwInto(bb.getFloat(base + 68), bb.getFloat(base + 72), bb.getFloat(base + 76), bb.getFloat(base + 80), qScratch);
-                        setTrackerPose(rig.lHand, bb.getFloat(base + 56), bb.getFloat(base + 60), bb.getFloat(base + 64),
-                            qScratch[3], qScratch[0], qScratch[1], qScratch[2], lc, bb.getFloat(base + 84), nowNs);
-
-                        boolean rcH = (flags & (1 << 14)) != 0;
-                        normQuatXyzwInto(bb.getFloat(base + 100), bb.getFloat(base + 104), bb.getFloat(base + 108), bb.getFloat(base + 112), qScratch);
-                        setTrackerPose(rig.rHand, bb.getFloat(base + 88), bb.getFloat(base + 92), bb.getFloat(base + 96),
-                            qScratch[3], qScratch[0], qScratch[1], qScratch[2], rcH, bb.getFloat(base + 116), nowNs);
-
-                        for (int j = 0; j < N_IMUS; j++) {
-                            int o = base + 120 + j * 48;
-                            boolean ic = (flags & (1 << (15 + j))) != 0;
-                            normQuatXyzwInto(bb.getFloat(o + 0), bb.getFloat(o + 4), bb.getFloat(o + 8), bb.getFloat(o + 12), qScratch);
-                            setImuTracker(rig.imus[j], qScratch[3], qScratch[0], qScratch[1], qScratch[2],
-                                bb.getFloat(o + 32), bb.getFloat(o + 36), bb.getFloat(o + 40), ic, bb.getFloat(o + 44), nowNs);
-                        }
-                        cal.captureTickFromSkeleton(rig.skel, nowNs);
-                        fedFrames++;
-                    }
-                }
-            }
+            int fedFrames = streamCalibSlice(
+                slimebinPath,
+                rig,
+                spec.tStartS,
+                spec.tEndS,
+                spec.stride,
+                (nowNs, ts, hmdConn, hpy, hr11, qImuFlat) -> cal.captureTickFromSkeleton(rig.skel, nowNs)
+            );
 
             PhysicsProportionsCalibrator.CalibrationProposal res = cal.stopAndSolve(rig.hpm, 0.0, null, false);
             Map<String, Object> recOut = new LinkedHashMap<>();
@@ -3682,8 +3854,12 @@ public final class EtalonReplayRunner {
             if (res.getOk()) {
                 boolean applied = cal.applyLastProposal(rig.skel, false);
                 recOut.put("applied_to_skeleton", applied);
-                double phYStandCm = res.getEyeHeightCm() + res.getEstimatedFloorOffsetCm();
-                Map<String, Object> post = evaluatePostApplyOnRealSkeleton(rig, phYStandCm, res.getEstimatedFloorOffsetCm());
+                double fallbackStandCm = res.getEyeHeightCm() + res.getEstimatedFloorOffsetCm();
+                double phYStandCm = (!res.getFloorMismatchDetected() && res.getHmdHeightCm() > 40.0)
+                    ? res.getHmdHeightCm()
+                    : measureSliceStandingHmdCm(slimebinPath, spec.tStartS, spec.tEndS, spec.stride, fallbackStandCm);
+                double expectedFloorCm = res.getFloorMismatchDetected() ? res.getEstimatedFloorOffsetCm() : 0.0;
+                Map<String, Object> post = evaluatePostApplyOnRealSkeleton(rig, phYStandCm, expectedFloorCm);
                 recOut.putAll(post);
             }
             return recOut;
@@ -4043,50 +4219,14 @@ public final class EtalonReplayRunner {
             FirstTimeSetupCalibrator setup = new FirstTimeSetupCalibrator();
             setup.start(rig.skel);
 
-            byte[] rec = new byte[RECORD_BYTES];
-            ByteBuffer bb = ByteBuffer.wrap(rec).order(ByteOrder.LITTLE_ENDIAN);
-            float[] qSc = new float[4];
-            long t0Ns = -1L;
-            int fed = 0;
-            try (RandomAccessFile raf = new RandomAccessFile(slimebinPath.toFile(), "r")) {
-                raf.seek(HEADER_BYTES);
-                int nTotal = (int) ((raf.length() - HEADER_BYTES) / RECORD_BYTES);
-                for (int f = 0; f < nTotal; f++) {
-                    raf.seek(HEADER_BYTES + (long) f * RECORD_BYTES);
-                    raf.readFully(rec);
-                    long nowNs = bb.getLong(0);
-                    if (t0Ns < 0L) t0Ns = nowNs;
-                    double ts = (nowNs - t0Ns) * 1e-9;
-                    if (ts < 10.9) continue;
-                    if (ts > 87.8) break;
-                    int flags = bb.getInt(16);
-                    boolean hmdConn = (flags & (1 << 12)) != 0;
-                    normQuatXyzwInto(bb.getFloat(36), bb.getFloat(40), bb.getFloat(44), bb.getFloat(48), qSc);
-                    setTrackerPose(rig.head, bb.getFloat(24), bb.getFloat(28), bb.getFloat(32),
-                        qSc[3], qSc[0], qSc[1], qSc[2], hmdConn, bb.getFloat(52), nowNs);
-                    if (rig.lHand != null) {
-                        boolean lc = (flags & (1 << 13)) != 0;
-                        normQuatXyzwInto(bb.getFloat(68), bb.getFloat(72), bb.getFloat(76), bb.getFloat(80), qSc);
-                        setTrackerPose(rig.lHand, bb.getFloat(56), bb.getFloat(60), bb.getFloat(64),
-                            qSc[3], qSc[0], qSc[1], qSc[2], lc, bb.getFloat(84), nowNs);
-                    }
-                    if (rig.rHand != null) {
-                        boolean rcH = (flags & (1 << 14)) != 0;
-                        normQuatXyzwInto(bb.getFloat(100), bb.getFloat(104), bb.getFloat(108), bb.getFloat(112), qSc);
-                        setTrackerPose(rig.rHand, bb.getFloat(88), bb.getFloat(92), bb.getFloat(96),
-                            qSc[3], qSc[0], qSc[1], qSc[2], rcH, bb.getFloat(116), nowNs);
-                    }
-                    for (int j = 0; j < N_IMUS; j++) {
-                        int o = 120 + j * 48;
-                        boolean ic = (flags & (1 << (15 + j))) != 0;
-                        normQuatXyzwInto(bb.getFloat(o + 0), bb.getFloat(o + 4), bb.getFloat(o + 8), bb.getFloat(o + 12), qSc);
-                        setImuTracker(rig.imus[j], qSc[3], qSc[0], qSc[1], qSc[2],
-                            bb.getFloat(o + 32), bb.getFloat(o + 36), bb.getFloat(o + 40), ic, bb.getFloat(o + 44), nowNs);
-                    }
-                    setup.captureTickFromSkeleton(rig.skel, nowNs);
-                    fed++;
-                }
-            }
+            int fed = streamCalibSlice(
+                slimebinPath,
+                rig,
+                10.9,
+                87.8,
+                1,
+                (nowNs, ts, hmdConn, hpy, hr11, qImuFlat) -> setup.captureTickFromSkeleton(rig.skel, nowNs)
+            );
             OnlineTrackerPositionEstimator est = rig.mgr.getTrackerPositionEstimator();
             est.setActiveTopology(true, true, true);
             IkHeadingManager.FirstTimeSetupView view = setup.stopAndSolve(rig.skel, est);
@@ -4108,9 +4248,10 @@ public final class EtalonReplayRunner {
                     },
                     () -> Unit.INSTANCE
                 );
-                Map<String, Object> post = evaluatePostApplyOnRealSkeleton(
-                    rig, sum.getEyeHeightCm() + sum.getEstimatedFloorOffsetCm(), sum.getEstimatedFloorOffsetCm()
-                );
+                double fallbackStandCm = sum.getEyeHeightCm() + sum.getEstimatedFloorOffsetCm();
+                double phYStandCm = measureSliceStandingHmdCm(slimebinPath, 10.9, 87.8, 1, fallbackStandCm);
+                double expectedFloorCm = sum.getFloorMismatchDetected() ? sum.getEstimatedFloorOffsetCm() : 0.0;
+                Map<String, Object> post = evaluatePostApplyOnRealSkeleton(rig, phYStandCm, expectedFloorCm);
                 out.put("eye_height_cm", round3(sum.getEyeHeightCm()));
                 out.put("estimated_full_height_cm", round3(sum.getEstimatedFullHeightCm()));
                 out.put("mounting_applied", sum.getMountingAppliedCount());
