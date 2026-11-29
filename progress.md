@@ -380,3 +380,23 @@ Concise internal engineering log covering the full evolution from initial 25 Hz 
   - Pushed `SlimeVR-Server` `alpha/v1` (41 commits off `v21.1.0`) to fork `https://github.com/nikki-uwu/SlimeVR-Server` (`origin`; `upstream` points to `SlimeVR/SlimeVR-Server` with push disabled).
   - Moved DGX Spark SSH target out of `tools/sync_to_spark.py` and `results/research/SPARK_OFFLOAD_REPORT.md` into the Windows User environment variable **`SPARK_HOST`** (optional override: `SPARK_REMOTE_DIR` or `--host`). Zero hardcoded LAN IPs or secrets remain in tracked files.
   - Completed three read-only architecture audits (`to_delete/` pending promotion): Proportions/Floor observability across 27 real captures + CMU MoCap (floor height required without foot IMUs, `AUC = 1.0000` sus-floor detection at `>= 5 cm`, 6 concrete bugs found in `1dc83fb63`/`IkHeadingManager`), 11-KPI radar/Kalman continuous SIL evaluation design (`15/15` historical bug coverage), and selective `commons-math3`/SoA consolidation audit (`~1,550-2,150` LOC removable while preserving `200 Hz` zero-alloc hot loops).
+
+---
+
+## Active Roadmap - SHARK `alpha/v1` -> `alpha/v2` (Locked 2026-11-29)
+
+Ordered to minimize rework and keep every code change diff-gated against a frozen continuous baseline:
+
+1. **Stage 1 (Parallel - Zero Code Conflict):**
+   - **1A (SIL Bench + `.ref.npz` v2 + Baseline v1):** Build the one-command 11-KPI continuous radar/Kalman SIL diff bench (`EtalonReplayRunner` `SLIMELV2` + `compare_live_vs_reference.py` + `run_ref_spike_gate.py` with automatic Spark & Windows resource caps: `>= 2` CPU cores / `4` threads free, `>= 6 GB` RAM & `>= 6 GB` VRAM always free). Upgrade `offline_pose_reconstructor.py` & rebuild `.ref.npz` v2 on Spark (`~35-42 min`, fixing 3 known artifact spans + adding `044516`/`074153` + `UNOBSERVABLE` masks). Promote both audit reports (`proportions_floor_audit` & `continuous_eval_design`) into permanent `results/research/`, freeze **Baseline v1** on `alpha/v1 @ 1dc83fb63`, and branch `alpha/v2` on `SlimeVR-Server`.
+   - **1B (Read-Only Prep in Parallel):** Run `2020-2026` open-source IMU/INS repo scan (VQF/OpenVINS/ESKF directional forgetting, dual-timescale RLS, SlimeVR PRs) to inform Stage 3-4.
+2. **Stage 2 (Proportions & Floor Fixes - First Diff-Gated Milestone):**
+   - Fix all 6 bugs from `proportions_floor_audit`: `IkHeadingManager.kt:806` stale `floorLevel -> 0.0`, replace `1dc83fb63`'s hard `10 cm` cliff with smooth continuous floor gating + `AUC = 1.0000` (`>= 5 cm`) sus-floor user warning (`ankleOffsetM ~ 0.035*H`, condition-gated), `hAnkM = 0` / `FOOT_SHIFT`, arm fixes (keep `shDist`, height-scaled `shouldersWidth`, protect optical hand tracking), `148 cm` short-user box-clamp stall, and cross-module `-50/+50 cm` floor robustness (`ContinuousMounting`, `BlindAutoId`, `yStand` recovery).
+   - Prove every bone/floor KPI improves cleanly via the Stage 1 SIL diff gate -> rebuild official Windows & Linux portables for friends beta.
+3. **Stage 3 (Clean Foundation || Offline Algorithm Sweeps in Parallel):**
+   - **3A (Code-Shrink Buckets A+B):** Deduplicate math into `IkMath` + unify shared `200 Hz` SoA capture buffer (`CMC`/`PPC`/`FTSC`; `200 Hz` live hot loops & `SLDE` FFT stay untouched), verified at `0.000` KPI delta via SIL diff gate + `-Xmx128M` test.
+   - **3B (Spark Offline Sweeps in Parallel):** Run full-corpus Spark sweeps for both independent `alpha/v2` physics upgrades: **Unified `5x5` Downstream ESKF** (`[theta, b_pcb, d_walk]`, Cao-Schwartz directional forgetting, `10-15 s` Hann + Cauchy IRLS, Brink PSKF, Winsorized CUSUM, output-only Spike-and-Slab) and **Continuous Post-GREEN `u_hat` Strap Adaptation** (`004611` gradual `4-5 cm` slides, `0` false poke resets).
+4. **Stage 4 (Core `alpha/v2` Physics Ports & Optional Bucket C):**
+   - Port & SIL diff-gate **Unified `5x5` ESKF** (`SeatedLyingDriftEstimator` + `AutoHeadingRecovery`), then port & SIL diff-gate **Continuous Post-GREEN `u_hat` Adaptation** (`OnlineTrackerPositionEstimator`), then optional Bucket C batch solver deduplication (`BTAI`/`CMC`/`PPC`).
+5. **Stage 5 (Handbook, Releases & Friends Beta):**
+   - Write plain-language ("on fingers" / red-light turn-signal style) **SHARK Physics Handbook**, refresh `CODE_MAP.md` with a top module-ownership table & env-var test paths (`SLIMEVR_SESSIONS_DIR`), publish GitHub Releases with Windows `.zip` / Linux `.tar.gz`, and ingest blind friends beta (`6T/7T`, `BNO085`/`BMI270`, safe passive-data transcript parser + 1-folder debug bundle).
