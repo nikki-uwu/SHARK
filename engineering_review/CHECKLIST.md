@@ -99,8 +99,9 @@ Answer every relevant item using the 4-status legend and cite `file:line` plus m
 
 ## 5. Verification, Outlier Drilling & Cross-Platform / SlimeVR Fit
 
-1. **Continuous reference metrics & consumer invariants over loose range boxes** `[075537]`
+1. **Continuous reference metrics, regression-vs-unmasking & consumer invariants over loose range boxes** `[075537]`
    - Do unit, calibration, and live-JAR tests measure continuous error distributions (`mean`/bias, `sigma`, `p95`, max outlier) against ground-truth reference (`.ref.npz` or MoCap kinematics) and assert downstream `HumanSkeleton` consumer invariants (`0.000000 mm` stretch, applied skeleton pose/floor contact, `apply_green == apply_active_edges`, `C^0` sit-stand `<= 0.0501 deg`, `0/9` walk FPR, `0.0000 deg` hold/gaze, `EXACT_PARITY` after optimizations) rather than wide pass/fail range windows or display-proxy fields?
+   - When a diff flags a worse KPI, did the reviewer distinguish a **true regression** (degrading a known-good physics/signal region) from an **unmasking / honesty gain** (exposing a previously hidden bug, recording glitch, or unobservable dead zone that should be diagnosed or re-labeled rather than reverted)?
 2. **`27/27` continuous 11-KPI diff gate, Etalon & `120 Hz` CMU SIL + worst spikes #1/#2/#3** `[run_ref_spike_gate]`
    - Have `run_ref_spike_gate.py` (`9.81-hr` `5.56M`-frame scan diffed against `etalon/baseline_shark_v1.json`: `0` NaN, `0` unexplained flips/lockups/top1/spikes, `< 0.01 mm` stretch, `0` KPI regressions), `run_etalon_check.py` (with `-Dprobe.seated=false` isolation toggle), and `run_cmu_sil_check.py` (`27/27` clips `<= 30 rad/s` + reset toggles) passed on DGX Spark (with `.meta.json` + `_resets.jsonl` synced), with continuous spikes #1/#2/#3 inspected?
 3. **Packaged Electron `file://` assets, UI safety & portable isolation** `[5b1a5f32]`

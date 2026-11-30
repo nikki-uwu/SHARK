@@ -22,6 +22,7 @@ Read this card first when starting a delegated task. It is a practical working g
 3. **Jump straight to the owning function:** Use `CODE_MAP.md` or `git grep --untracked` to read only the implicated code and its direct callers/consumers.
 4. **Make the smallest surgical change and test immediately:** Verify on the failing test or 1-2 recordings locally (~10-30 s) before touching anything wider.
 5. **Check for ripple:** If clean, report back. If fixing X breaks Y or reveals deeper coupling, stop and ask your manager whether to widen scope or rethink.
+6. **Separate true regressions from unmasking:** Degrading a known-good signal or clean physics region is a **regression**. Exposing a hidden bug, recording glitch, broken assumption, or admitting unobservability where earlier code guessed silently is a **good discovery**, not a regression - flag it clearly so we fix the real cause instead of reverting an improvement.
 
 ## 4. Practical Execution Habits
 - **Avoid overlapping builds:** Do not run two Gradle builds simultaneously in the same `server/core/build/` folder. Prefer sequential work for coupled code, or give truly independent parallel tasks their own worktree (`workspace: "share"`). Avoid debugging test failures without direct access to run a fast targeted check.
