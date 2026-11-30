@@ -542,3 +542,19 @@ Why can knee and elbow constraints recover heading and mounting effortlessly whi
 72. **Zimmermann, T., Taetz, B., & Bleser, G. (2018).** "IMU-to-Segment Assignment and Orientation Alignment for the Lower Body Using Deep Learning." *Sensors*, 18(1), 302. DOI: `10.3390/s18010302`.
 73. **Zuo, C., Huang, J., Jiang, X., Yao, Y., Shi, X., Cao, R., Yi, X., Xu, F., Guo, S., & Qin, Y. (2025).** "Transformer IMU Calibrator (TIC): Dynamic On-body IMU Calibration for Inertial Motion Capture." *ACM Transactions on Graphics (SIGGRAPH 2025 Best Paper Award)*. `arXiv:2506.10580`, DOI: `10.1145/3730937`.
 74. **Additional Multimodal VR References:** Fusion Poser (`PMC9234850`, https://www.ncbi.nlm.nih.gov/pmc/articles/PMC9234850/); Ultra Inertial Poser / UIP (ETH SIPLab, *ACM SIGGRAPH 2024*, https://github.com/eth-siplab/UltraInertialPoser); EMHI / MEPoser (`arXiv:2408.17168`, https://arxiv.org/abs/2408.17168).
+
+---
+
+## 28-Recording Live Server Experiment & HOLD Verdict (2026-11-30)
+
+`[SHARK VERIFIED]` An online Kotlin prototype of Biomech #1 (live knee-hinge leg mounting inside `OnlineMountingEstimator.kt`) was tested against the `SlimeVR-Server` `alpha/v1 @ f0112dd44` baseline and called **HOLD** (reverted from `SlimeVR-Server` so `alpha/v1 @ f0112dd44` remains clean):
+
+- **Unit, Soak, and Single-Clip (`065729`) Checks Passed:** `34/34` `OnlineMountingEstimatorTest` JUnit cases passed, `PerformanceAndLeakSoakTest` ran at `23.85 us/tick`, and single-clip `065729` leg mounting improved from `9.70 -> 3.56 deg` RMSE with `0.000 deg` drift across sitting, kneeling, lying, and oblique kicks.
+- **Full `28/28` Spark Live-Server Gate Failed (`HOLD`):** Across the `28`-recording (`10.55 hr`, `5,992,214`-frame) Spark corpus, the live closed-loop run scored **`IMPROVED=27 / UNCHANGED=278 / TRADE-OFF=14 / REGRESSED=65`**, showing real live overshoots, wrong-sign pulls, and upstream torso yaw cascades:
+  - `031059`: live shin overshoots to `-17.3 / -19.65 deg` with `10.03 s` recovery lag.
+  - `214714`: clean `R_SH` pulled to `-6.15 deg`.
+  - `004611`: `L_TH` pulled wrong sign to `-3.3 deg`.
+  - `025130`: `R_SH` pulled to `18.98 deg`.
+  - `023041`: `R_SH->R_FT` degraded `12.2 -> 32.1 deg` and `d_freeze` degraded `21.1 -> 28.3 deg`.
+  - Upstream torso cascade across the corpus: `unexplained_causal_yaw` rose `1257 -> 2122` (`+865`).
+- **Scope Boundary & Parking Status:** The underlying cause of the live-vs-offline divergence was **not** further investigated once `HOLD` was called. Biomech #1 is parked as a possible future improvement pending offline Reference v3 and closed-loop decoupling analysis.
