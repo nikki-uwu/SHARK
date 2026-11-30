@@ -1,11 +1,12 @@
 # SlimeVR IK Engineering Reviewer Playbook
 
-Start every delegated sub-manager or worker with [AGENT_BRIEF.md](AGENT_BRIEF.md) (our short shared team/role guide paired with 3 concrete lines: role, exact file/recording scope + done condition, and check-in window). Keep the **Builder** fast during initial implementation, follow the workflow practices below, and run a fresh `Model: "pro"` **Reviewer** subagent before trusting or merging meaningful changes.
+Start every delegated worker (or Sub-Manager when a task is genuinely multi-part) with [AGENT_BRIEF.md](AGENT_BRIEF.md) (our short shared team/role guide paired with 3 concrete lines: role, exact file/recording scope + done condition, and monitoring window). Keep the **Builder** fast during initial implementation, follow the workflow practices below, and run a fresh `Model: "pro"` **Reviewer** subagent before trusting or merging meaningful changes.
 
-> **Core Workflow Practices (Every Subagent & Sub-Manager - see also [AGENT_BRIEF.md](AGENT_BRIEF.md)):**
-> 1. **No Overlapping Builds (Sec 5):** Do not run concurrent Gradle commands in the same `SlimeVR-Server/server/core/build/`. Prefer sequential runs for coupled work, or give truly independent parallel tasks their own worktree (`workspace: "share"`); avoid blind test debugging without direct access to a fast check.
-> 2. **Tests Always Upfront (Sec 2):** `Edit -> Fast <30s Local Pre-Gate -> PR Review (per-file diffs) -> Fix/Hunk Re-Review -> Single Heavy Gate`. Dedicated runners report failures instead of silently editing production source files.
-> 3. **Zero Mechanical Retries & Fresh Line Maps (Sec 3):** Refresh `CODE_MAP.md` on commits; use `git grep --untracked` / `Select-String` (not `rg`), `@'...'@ | C:\Users\manok\anaconda3\python.exe -`, exact FQCN `--tests` + XML `tests > 0`, and `sync_to_spark.py --pull` (not ad-hoc `scp`).
+> **Core Workflow Practices (Every Subagent & Manager - see also [AGENT_BRIEF.md](AGENT_BRIEF.md)):**
+> 1. **Strict Scope, Summary-Only Managers & Proactive Handoffs (Sec 5):** Execute only the exact task asked; match delegation to scope (1 direct worker for bounded tasks; Sub-Manager only for genuinely multi-part work); Main Managers and Sub-Managers read concise worker summaries only (never raw logs/reports/diffs/source files directly, except files Nikki points them to); monitor worker context proactively and require a concise verified handoff before transferring a tight-context worker.
+> 2. **No Overlapping Builds (Sec 5):** Do not run concurrent Gradle commands in the same `SlimeVR-Server/server/core/build/`. Prefer sequential runs for coupled work, or give truly independent parallel tasks their own worktree (`workspace: "share"`); avoid blind test debugging without direct access to a fast check.
+> 3. **Tests Always Upfront (Sec 2):** `Edit -> Fast <30s Local Pre-Gate -> PR Review (per-file diffs) -> Fix/Hunk Re-Review -> Single Heavy Gate`. Dedicated runners report failures instead of silently editing production source files.
+> 4. **Zero Mechanical Retries & Fresh Line Maps (Sec 3):** Refresh `CODE_MAP.md` on commits; use `git grep --untracked` / `Select-String` (not `rg`), `@'...'@ | C:\Users\manok\anaconda3\python.exe -`, exact FQCN `--tests` + XML `tests > 0`, and `sync_to_spark.py --pull` (not ad-hoc `scp`).
 
 ---
 
@@ -66,12 +67,13 @@ Start every delegated sub-manager or worker with [AGENT_BRIEF.md](AGENT_BRIEF.md
 
 ## 5. Sub-Manager Dispatch, Isolated Builds & Fast-Feedback Contract
 
-- **Attach `AGENT_BRIEF.md` on Every Delegation:** Point every sub-manager and worker to `engineering_review/AGENT_BRIEF.md`, paired with 3 lines: (1) exact role, (2) exact file/recording scope and done condition, and (3) 10-15 min check-in / watchdog window.
+- **Attach `AGENT_BRIEF.md` on Every Delegation:** Point every worker (and Sub-Manager for genuinely multi-part work) to `engineering_review/AGENT_BRIEF.md`, paired with 3 lines: (1) exact role, (2) exact file/recording scope and done condition, and (3) 10-15 min monitoring / check-in window.
+- **Strict Task Scope & Summary-Only Managers:** Execute ONLY the exact task asked (no unrequested side audits or extra sweeps; mention optional follow-ups in 1 line after delivering). Main Managers and Sub-Managers do NOT read raw logs, reports, diffs, or source files directly (except files Nikki explicitly points them to); delegate reads to workers and work only from the concise summaries workers return.
+- **Match Delegation to Task Scope (Do NOT Force Sub-Managers or Parallel Workers):**
+  - **Direct Worker:** Default for bounded tasks (single file/doc set, targeted bug/audit, or 1 serialized build/test/Spark command). Do NOT add a Sub-Manager layer or parallel workers when 1 focused worker owns the job cleanly.
+  - **Sub-Manager:** Use ONLY for genuinely multi-file, multi-step, or multi-stage work; orient from concise worker summaries, coordinate scoped workers (`workspace: "share"` or `EDIT-ONLY` only when tasks are truly independent), and keep builds serialized.
 - **No Overlapping Builds:** Do not run concurrent Gradle commands in the same `SlimeVR-Server/server/core/build/` directory. Prefer sequential builds for coupled changes, or give truly independent parallel tasks their own isolated worktree (`workspace: "share"`). Only use edit-only delegation for known pre-located edits in parallel within one folder - never debug failing tests or runtime behavior blind.
-- **Manager -> Sub-Manager vs. Worker Split (check `CODE_MAP.md` sizes first; do NOT read large files in parent chat to plan):**
-  - **Worker (`Model: "pro"`):** Single short bounded job (1 file scope or 1 serialized build/test/Spark command).
-  - **Sub-Manager (`Model: "pro"`):** Multi-file, multi-step, or large-file task; orient minimally, then dispatch parallel Workers (`workspace: "share"` or `EDIT-ONLY`) rather than doing large reads/edits solo.
-- Jump via `CODE_MAP.md`, `git grep --untracked`, or `Select-String` instead of scanning 3,000-line files; trace callers and downstream consumers (e.g., `HumanSkeleton`) before changing constants, offsets, or interfaces.
+- Workers jump via `CODE_MAP.md`, `git grep --untracked`, or `Select-String` instead of scanning 3,000-line files; trace callers and downstream consumers (e.g., `HumanSkeleton`) before changing constants, offsets, or interfaces.
 - Run the 1-10 s syntax/compile gate first via the serialized runner or inside `workspace: "share"` (`py_compile`, `:server:core:compileKotlin :server:core:compileTestKotlin`, `npx tsc --noEmit`), then the `<30s` pre-gate (Section 2).
 
 ### 3-Role `define_subagent` Contract
@@ -81,11 +83,10 @@ Start every delegated sub-manager or worker with [AGENT_BRIEF.md](AGENT_BRIEF.md
 - `zero-read-runner` (serialized run-only): the single serialized runner touching `server/core/build/`; executes exact supplied commands without unnecessary source reads and **NEVER silently edits production source files** - on failure, fails fast and returns exit code, key metrics, and failing log lines so fixes follow `editor -> test -> review`.
 - `self` subagents: open-ended reasoning, physics research, multi-part orchestration, or `Model: "pro"` Engineering Reviews (Section 6).
 
-### Clear Stop-on-Pass, Compaction Return & Watchdogs
+### Clear Stop-on-Pass & Proactive Context Monitoring
 
 - **Stop on pass & keep replies concise:** Declare pass criteria upfront (e.g., compile + exact FQCN JUnit with XML `tests > 0`); stop on pass rather than running unrequested probes (such as lower `-Xmx` limits after `-Xmx128M` passes). Diagnose further only on failure or unverified assumptions, and redirect verbose stdout to log files.
-- **1-Compaction Return:** Any worker that compacts mid-task without being right at the finish line must stop, summarize verified state (files touched, checks run, exact failure/next step), and return to its manager.
-- **15-20 Min Watchdog:** Managers set a 15-20 min check on bounded edit/debug turns so no worker churns silently for hours; stop stalled or looping workers, narrow exact `file:symbol` scope, and relaunch fresh.
+- **Proactive Context Monitoring & Verified Handoff (Do NOT Blindly Kill Workers):** Managers actively monitor worker progress and context before stalls or runaway compaction hit (e.g., 10-15 min check-ins). If a worker's context gets tight or approaches compaction, the manager decides whether it can finish cleanly or should transfer the task to a fresh worker. Before transferring, the manager ensures the current worker writes a concise verified handoff (exact findings, files/lines already checked, files touched, checks run, and exact remaining step) so the next worker continues directly instead of re-reading the same files and compacting in a loop.
 
 ---
 
