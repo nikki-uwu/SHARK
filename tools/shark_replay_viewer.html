@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SHARK Interactive Replay &amp; Divergence Viewer</title>
+<link rel="icon" href="data:,">
+<script type="importmap">{"imports":{"three":"/vendor/three.module.min.js"}}</script>
 <style>
 :root {
   --bg: #eef2f6;
@@ -512,32 +514,112 @@ select.sel {
   border-bottom: 1px solid #2d3748;
   padding: 5px 8px;
   display: flex;
-  align-items: center;
-  flex-wrap: wrap;
+  flex-direction: column;
   gap: 5px;
   color: #e2e8f0;
   flex-shrink: 0;
 }
+.v3-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.v3-sep {
+  width: 1px;
+  height: 16px;
+  background: #334155;
+  margin: 0 2px;
+}
+.v3-seg {
+  display: inline-flex;
+  border: 1px solid #3b475e;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #151b26;
+}
+.v3-seg-btn {
+  padding: 2px 8px;
+  border: none;
+  border-right: 1px solid #3b475e;
+  background: transparent;
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.v3-seg-btn:last-child { border-right: none; }
+.v3-seg-btn:hover:not(:disabled):not(.active) { background: #263245; color: #f8fafc; }
+.v3-seg-btn.active {
+  background: #2563eb;
+  color: #ffffff;
+  font-weight: 600;
+}
+.v3-seg-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.v3-split-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.v3-slider {
+  width: 78px;
+  height: 14px;
+  accent-color: #38a0e8;
+  cursor: pointer;
+  margin: 0;
+}
+.v3-readout {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: #93c5fd;
+  min-width: 38px;
+  text-align: right;
+}
+.v3-avatar-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 9px;
+  background: #242e40;
+  border: 1px solid #3b475e;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+.v3-avatar-pill.ready {
+  background: rgba(22, 163, 74, 0.18);
+  border-color: rgba(74, 222, 128, 0.4);
+  color: #86efac;
+}
+.v3-avatar-pill.fallback {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(251, 191, 36, 0.4);
+  color: #fde68a;
+}
 .v3-btn {
-  padding: 2px 7px;
+  padding: 2px 6px;
   border-radius: 3px;
   border: 1px solid #3b475e;
   background: #242e40;
   color: #e2e8f0;
-  font-size: 11px;
+  font-size: 10.5px;
   cursor: pointer;
 }
 .v3-btn:hover { background: #334155; }
 .v3-chk {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  font-size: 11px;
+  gap: 3px;
+  font-size: 10.5px;
   cursor: pointer;
-  padding: 2px 5px;
+  padding: 2px 4px;
   border-radius: 3px;
   background: #242e40;
   border: 1px solid #3b475e;
+  white-space: nowrap;
 }
 .v3-chk input { margin: 0; cursor: pointer; }
 .v3-canvas-wrap {
@@ -590,9 +672,9 @@ select.sel {
   grid-template-columns: repeat(3, minmax(84px, 1fr));
   gap: 2px 10px;
 }
-.hud-tag-ref { color: #38bdf8; font-weight: 700; }
-.hud-tag-on { color: #fb923c; font-weight: 700; }
-.hud-tag-lk { color: #fde047; font-weight: 700; }
+.hud-tag-ref { color: #38a0e8; font-weight: 700; }
+.hud-tag-on { color: #f26b21; font-weight: 700; }
+.hud-tag-lk { color: #facc15; font-weight: 700; }
 .ah-badge {
   display: inline-block;
   padding: 1px 6px;
@@ -778,22 +860,44 @@ select.sel {
   <!-- RIGHT COLUMN: 3D WEBGL PREVIEW -->
   <section class="view3d-col">
     <div class="v3-bar">
-      <button class="v3-btn" data-cam="34">3/4</button>
-      <button class="v3-btn" data-cam="front">Front</button>
-      <button class="v3-btn" data-cam="side">Side</button>
-      <button class="v3-btn" data-cam="top">Top</button>
-      <button class="v3-btn" data-cam="reset">Reset Cam</button>
-      <span style="flex:1"></span>
-      <label class="v3-chk"><input type="checkbox" id="chkFollowHips" checked>Follow Hips X/Z</label>
-      <label class="v3-chk" style="color:#38bdf8;"><input type="checkbox" id="chkShowRef" checked>Ref</label>
-      <label class="v3-chk" style="color:#fb923c;"><input type="checkbox" id="chkShowOn" checked>Online</label>
+      <div class="v3-row">
+        <div class="v3-seg" role="group" aria-label="3D View Mode">
+          <button class="v3-seg-btn" id="btnModeAvatar" data-mode="avatar" disabled title="Checking local avatar...">Avatar</button>
+          <button class="v3-seg-btn active" id="btnModeRig" data-mode="rig">SlimeVR Rig</button>
+        </div>
+        <span class="v3-sep"></span>
+        <div class="v3-split-wrap">
+          <div class="v3-seg" role="group" aria-label="Side-by-Side Split">
+            <button class="v3-seg-btn active" id="btnSplit0" data-split="0" title="Overlay Ref and Online at 0.00 m">Overlay 0m</button>
+            <button class="v3-seg-btn" id="btnSplit1" data-split="1" title="Shift Online +1.00 m along +X for clean side-by-side comparison">Split 1.0m</button>
+          </div>
+          <input type="range" id="splitSlider" class="v3-slider" min="0" max="1.5" step="0.05" value="0.0" title="Online +X side-by-side offset (0.00..1.50 m)">
+          <span id="splitReadout" class="v3-readout">0.00m</span>
+        </div>
+        <span style="flex:1"></span>
+        <span id="avatarStatusBadge" class="v3-avatar-pill">3D Init...</span>
+      </div>
+      <div class="v3-row">
+        <button class="v3-btn" data-cam="34">3/4</button>
+        <button class="v3-btn" data-cam="front">Front</button>
+        <button class="v3-btn" data-cam="side">Side</button>
+        <button class="v3-btn" data-cam="top">Top</button>
+        <button class="v3-btn" data-cam="reset">Reset</button>
+        <span style="flex:1"></span>
+        <label class="v3-chk"><input type="checkbox" id="chkFollowHips" checked>Follow Hips</label>
+        <label class="v3-chk" style="color:#38a0e8;"><input type="checkbox" id="chkShowRef" checked>Ref</label>
+        <label class="v3-chk" style="color:#f26b21;"><input type="checkbox" id="chkShowOn" checked>Online</label>
+        <label class="v3-chk" style="color:#cbd5e1;"><input type="checkbox" id="chkShowAxes" checked>Axes</label>
+        <label class="v3-chk" style="color:#cbd5e1;"><input type="checkbox" id="chkShowStraps" checked>Straps</label>
+        <label class="v3-chk" style="color:#cbd5e1;"><input type="checkbox" id="chkShowHands" checked>Hands</label>
+      </div>
     </div>
     <div class="v3-canvas-wrap">
       <canvas id="glCanvas"></canvas>
       <div class="hud-top">
         <div class="hud-card" id="hudTopLeft">
-          <div><span class="hud-tag-ref">REF</span> Cyan &nbsp;|&nbsp; <span class="hud-tag-on">ONLINE</span> Orange &nbsp;|&nbsp; <span class="hud-tag-lk">L_KNEE</span> Link</div>
-          <div id="hudTimeLine">t = -- s | Floor Y locked (0.95 m)</div>
+          <div><span class="hud-tag-ref">REF</span> Blue &nbsp;|&nbsp; <span class="hud-tag-on">ONLINE</span> Orange &nbsp;|&nbsp; <span class="hud-tag-lk">Joint Diff</span> Yellow</div>
+          <div id="hudTimeLine">t = -- s | Floor Y=0</div>
           <div id="hudKneeLine">L_KNEE 3D: -- cm | Lat: -- cm | L_TH Elev: -- deg</div>
         </div>
         <div class="hud-card" id="hudTopRight" style="text-align:right;">
@@ -803,7 +907,7 @@ select.sel {
       </div>
       <div class="hud-bottom">
         <div class="hud-card" style="width:100%;">
-          <div style="font-size:10px;color:#94a3b8;margin-bottom:3px;">Signed Yaw Error (Online - Ref, deg) &nbsp;|&nbsp; Drag: Orbit &nbsp;|&nbsp; Wheel: Manual Zoom &nbsp;|&nbsp; Right-Drag: XZ Pan</div>
+          <div style="font-size:10px;color:#94a3b8;margin-bottom:3px;">Signed Yaw Error (Online - Ref, deg) &nbsp;|&nbsp; Drag: Orbit &nbsp;|&nbsp; Wheel: Zoom &nbsp;|&nbsp; Right-Drag: XZ Pan</div>
           <div class="hud-err-grid" id="hudErrGrid"></div>
         </div>
       </div>
@@ -843,7 +947,7 @@ select.sel {
 // ---------------------------------------------------------------------------
 // Constants & Formatting Helpers
 // ---------------------------------------------------------------------------
-const LEFT_PAD = 116;
+const LEFT_PAD = 132;
 const RIGHT_PAD = 42;
 const TOP_ERR_PAD = 10;
 const BOT_ERR_PAD = 32; // Explicit space for s + mm:ss labels under top plot
@@ -949,16 +1053,19 @@ const state = {
   hmLayout: null,
   hmDirty: true,
 
-  // 3D Camera (Floor-locked targetY = 0.95 m!)
-  camYaw: 0.62,
-  camPitch: 0.24,
-  camDist: 3.1,
-  roomPanX: 0.0,
-  roomPanZ: 0.0,
+  // 3D Viewport State (Three.js r170 engine)
+  viewMode: "rig",       // "avatar" | "rig" (switches to "avatar" when GLB available)
+  splitOffset: 0.0,      // Online +X side-by-side offset in meters (0.00..1.50)
+  avatarAvailable: false,
+  avatarLoaded: false,
   followHips: true,
   showRef: true,
   showOn: true,
+  showAxes: true,
+  showStraps: true,
+  showHands: true,
 };
+window.__sharkState = state;
 
 // DOM references
 const elSidebar = document.getElementById("sidebar");
@@ -1255,6 +1362,9 @@ function applyLoadedSession(sessionKey, meta, views, isOriginal, resetWindow) {
   state.hmDirty = true;
   updateModePill();
   syncSliderToCursor();
+  if (resetWindow && window.Shark3D && window.Shark3D.onSessionLoaded) {
+    window.Shark3D.onSessionLoaded(state);
+  }
   renderAll();
 }
 
@@ -1782,17 +1892,23 @@ function getHeatmapSpecs() {
   const eNames = state.meta.edges;
   return [
     { section: "REFERENCE USABILITY STRIPS (Offline Ref Observability, 0 = dark blue -> 1 = red)", sectionColor: "#1e3a8a" },
-    { id: "ref_obs_yaw",    title: "1. Ref Heading", sub: "obs_yaw",      arr: state.data.ref_obs_yaw,    rows: 9, labels: tNames, mode: "unit" },
-    { id: "ref_obs_strap",  title: "2. Ref Offset",  sub: "obs_strap",    arr: state.data.ref_obs_strap,  rows: 9, labels: tNames, mode: "unit" },
-    { id: "ref_obs_mount",  title: "3. Ref Mount",   sub: "obs_mount",    arr: state.data.ref_obs_mount,  rows: 9, labels: tNames, mode: "unit" },
-    { id: "ref_obs_pose",   title: "4. Ref Pose",    sub: "obs_pose",     arr: state.data.ref_obs_pose,   rows: 9, labels: tNames, mode: "unit" },
+    { id: "ref_obs_yaw",      title: "1. Ref Heading",      sub: "obs_yaw",      arr: state.data.ref_obs_yaw,      rows: 9, labels: tNames, mode: "unit" },
+    { id: "ref_obs_strap",    title: "2. Ref Offset",       sub: "obs_strap",    arr: state.data.ref_obs_strap,    rows: 9, labels: tNames, mode: "unit" },
+    { id: "ref_obs_mount",    title: "3. Ref Mount",        sub: "obs_mount",    arr: state.data.ref_obs_mount,    rows: 9, labels: tNames, mode: "unit" },
+    { id: "ref_obs_pose",     title: "4. Ref Pose",         sub: "obs_pose",     arr: state.data.ref_obs_pose,     rows: 9, labels: tNames, mode: "unit" },
     { section: "ONLINE USABILITY & GATE STRIPS (Production SlimeVR Stack, 0 = dark blue -> 1 = red)", sectionColor: "#7c2d12" },
-    { id: "on_svf_info",    title: "5. On Heading",  sub: "svf/180",      arr: state.data.on_svf_info,    rows: 9, labels: tNames, mode: "unit" },
-    { id: "on_edge_eig",    title: "6. On Offset",   sub: "eig/12",       arr: state.data.on_edge_eig,    rows: 9, labels: eNames, mode: "unit" },
-    { id: "on_mount_gate",  title: "7. On Mount",    sub: "active 0..6",  arr: state.data.on_mount_gate,  rows: 9, labels: tNames, mode: "unit" },
-    { id: "on_seated_gate", title: "8. On Seated",   sub: "drift gate",   arr: state.data.on_seated_gate, rows: 9, labels: tNames, mode: "unit" },
-    { id: "on_hd_weight",   title: "9. On Disturb",  sub: "hd_weight",    arr: state.data.on_hd_weight,   rows: 9, labels: tNames, mode: "unit" },
-    { id: "on_global_gate", title: "10. Global Gate",sub: "band / ah",    arr: state.data.on_global_gate, rows: 2, labels: ["svf_band", "ah_state"], mode: "global" },
+    { id: "on_heading_learn", title: "5. On Heading Learn", sub: "live gate",    arr: state.data.on_heading_learn, rows: 9, labels: tNames, mode: "unit",
+      tipNote: "0=blocked (band_ok=0 or paused/warming) | >0=gated svf/180*hd_w" },
+    { id: "on_offset_learn",  title: "6. On Offset Learn",  sub: "live gate",    arr: state.data.on_offset_learn,  rows: 9, labels: eNames, mode: "unit",
+      tipNote: "0=posture/disturb closed | ~0.35=gate open | 1.0=active d(eig)/dt flow" },
+    { id: "on_mount_learn",   title: "7. On Mount Learn",   sub: "live gate",    arr: state.data.on_mount_learn,   rows: 9, labels: tNames, mode: "unit",
+      tipNote: "0=rejected (arms always 0) | ~0.5=gate open | 0.9-1.0=admitted/update" },
+    { id: "on_svf_info",      title: "8. On Heading Raw",   sub: "svf/180",      arr: state.data.on_svf_info,      rows: 9, labels: tNames, mode: "unit" },
+    { id: "on_edge_eig",      title: "9. On Offset Cum",    sub: "eig/12",       arr: state.data.on_edge_eig,      rows: 9, labels: eNames, mode: "unit" },
+    { id: "on_mount_gate",    title: "10. On Mount Latch",  sub: "active 0..6",  arr: state.data.on_mount_gate,    rows: 9, labels: tNames, mode: "unit" },
+    { id: "on_seated_gate",   title: "11. On Seated",       sub: "drift gate",   arr: state.data.on_seated_gate,   rows: 9, labels: tNames, mode: "unit" },
+    { id: "on_hd_weight",     title: "12. On Disturb",      sub: "hd_weight",    arr: state.data.on_hd_weight,     rows: 9, labels: tNames, mode: "unit" },
+    { id: "on_global_gate",   title: "13. Global Gate",     sub: "band / ah",    arr: state.data.on_global_gate,   rows: 2, labels: ["svf_band", "ah_state"], mode: "global" },
   ];
 }
 
@@ -1803,11 +1919,11 @@ function computeHeatmapLayout(availW, availH) {
   const botAxisH = 34;
   const topPad = 4;
 
-  // Smartly fit row height to available pane height, minimum 5px per row so 9-row strips stay legible
+  // Smartly fit row height to available pane height, minimum 4.8px per row so 13 strips stay legible
   const nSections = 2;
-  const totalDataRows = 9 * 9 + 2; // 83 rows
-  const fixedH = topPad + nSections * sectionH + 10 * gap + botAxisH + 8;
-  const rowH = Math.max(5.5, Math.min(8.0, (availH - fixedH) / totalDataRows));
+  const totalDataRows = 12 * 9 + 2; // 110 rows across 13 strips
+  const fixedH = topPad + nSections * sectionH + 13 * gap + botAxisH + 8;
+  const rowH = Math.max(4.8, Math.min(7.5, (availH - fixedH) / totalDataRows));
 
   const items = [];
   let y = topPad;
@@ -2244,10 +2360,12 @@ function bindPlotInteractions(canvas, isHeatmap) {
       if (sp.mode === "global" && r === 1) {
         valTxt = `${AH_STATE_LABELS[Math.round(val)] || Math.round(val)} (code ${Math.round(val)})`;
       }
-      elHoverTip.textContent = `${sp.title} | ${sp.labels[r]}\nt = ${tHover.toFixed(2)}s (${fmtMMSS(tHover)})\nval = ${valTxt}`;
+      const extra = sp.tipNote ? `\n${sp.tipNote}` : "";
+      elHoverTip.textContent = `${sp.title} | ${sp.labels[r]}\nt = ${tHover.toFixed(2)}s (${fmtMMSS(tHover)})\nval = ${valTxt}${extra}`;
     }
     elHoverTip.style.display = "block";
-    const tx = Math.min(window.innerWidth - 220, e.clientX + 14);
+    const tipW = elHoverTip.offsetWidth || 260;
+    const tx = Math.max(6, Math.min(window.innerWidth - tipW - 10, e.clientX + 14));
     const ty = Math.min(window.innerHeight - 160, e.clientY + 12);
     elHoverTip.style.left = tx + "px";
     elHoverTip.style.top = ty + "px";
@@ -2289,433 +2407,69 @@ function bindPlotInteractions(canvas, isHeatmap) {
 })();
 
 // ---------------------------------------------------------------------------
-// Raw WebGL 3D Skeleton Preview (Zero External Libraries, Floor-Locked Y!)
+// 3D Viewport Bridge (Delegated to Three.js r170 ES Module: window.Shark3D)
 // ---------------------------------------------------------------------------
-const glState = {
-  gl: null,
-  litProg: null,
-  lineProg: null,
-  litBuf: null,
-  lineBuf: null,
-  litVerts: new Float32Array(240000),  // 10 floats/vert: pos3, norm3, rgba4
-  lineVerts: new Float32Array(12000),  // 7 floats/vert: pos3, rgba4
-};
+function sync3DToolbarUI() {
+  const btnAv = document.getElementById("btnModeAvatar");
+  const btnRig = document.getElementById("btnModeRig");
+  const btnS0 = document.getElementById("btnSplit0");
+  const btnS1 = document.getElementById("btnSplit1");
+  const slider = document.getElementById("splitSlider");
+  const readout = document.getElementById("splitReadout");
 
-function initWebGL() {
-  const gl = elGlCanvas.getContext("webgl", { antialias: true, alpha: false });
-  if (!gl) return;
-  glState.gl = gl;
-
-  function compile(type, src) {
-    const sh = gl.createShader(type);
-    gl.shaderSource(sh, src);
-    gl.compileShader(sh);
-    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-      console.error(gl.getShaderInfoLog(sh));
-    }
-    return sh;
+  if (btnAv && btnRig) {
+    btnAv.disabled = !state.avatarAvailable;
+    btnAv.classList.toggle("active", state.viewMode === "avatar" && state.avatarAvailable);
+    btnRig.classList.toggle("active", state.viewMode !== "avatar" || !state.avatarAvailable);
   }
-  function link(vs, fs) {
-    const p = gl.createProgram();
-    gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
-    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
-    gl.linkProgram(p);
-    return p;
+  if (slider) slider.value = state.splitOffset.toFixed(2);
+  if (readout) readout.textContent = state.splitOffset.toFixed(2) + "m";
+  if (btnS0) btnS0.classList.toggle("active", state.splitOffset < 0.025);
+  if (btnS1) btnS1.classList.toggle("active", Math.abs(state.splitOffset - 1.0) < 0.025);
+}
+
+function setViewMode(mode) {
+  if (mode === "avatar" && !state.avatarAvailable) {
+    mode = "rig";
   }
-
-  // Lit 3D mesh shader (tapered bone prisms + octahedral joints)
-  const litVS = `
-    attribute vec3 aPos;
-    attribute vec3 aNorm;
-    attribute vec4 aCol;
-    uniform mat4 uMVP;
-    varying vec3 vNorm;
-    varying vec4 vCol;
-    void main() {
-      gl_Position = uMVP * vec4(aPos, 1.0);
-      vNorm = aNorm;
-      vCol = aCol;
-    }`;
-  const litFS = `
-    precision mediump float;
-    varying vec3 vNorm;
-    varying vec4 vCol;
-    void main() {
-      vec3 n = normalize(vNorm);
-      vec3 l1 = normalize(vec3(0.45, 0.85, 0.55));
-      vec3 l2 = normalize(vec3(-0.6, 0.3, -0.5));
-      float d = 0.42 + 0.48 * max(dot(n, l1), 0.0) + 0.18 * max(dot(n, l2), 0.0);
-      gl_FragColor = vec4(vCol.rgb * min(d, 1.15), vCol.a);
-    }`;
-  const litP = link(litVS, litFS);
-  glState.litProg = {
-    p: litP,
-    aPos: gl.getAttribLocation(litP, "aPos"),
-    aNorm: gl.getAttribLocation(litP, "aNorm"),
-    aCol: gl.getAttribLocation(litP, "aCol"),
-    uMVP: gl.getUniformLocation(litP, "uMVP"),
-  };
-
-  // Unlit line shader (floor grid + axes + yellow L_KNEE connector)
-  const lineVS = `
-    attribute vec3 aPos;
-    attribute vec4 aCol;
-    uniform mat4 uMVP;
-    varying vec4 vCol;
-    void main() {
-      gl_Position = uMVP * vec4(aPos, 1.0);
-      vCol = aCol;
-    }`;
-  const lineFS = `
-    precision mediump float;
-    varying vec4 vCol;
-    void main() {
-      gl_FragColor = vCol;
-    }`;
-  const lineP = link(lineVS, lineFS);
-  glState.lineProg = {
-    p: lineP,
-    aPos: gl.getAttribLocation(lineP, "aPos"),
-    aCol: gl.getAttribLocation(lineP, "aCol"),
-    uMVP: gl.getUniformLocation(lineP, "uMVP"),
-  };
-
-  glState.litBuf = gl.createBuffer();
-  glState.lineBuf = gl.createBuffer();
-  gl.enable(gl.DEPTH_TEST);
-  gl.enable(gl.BLEND);
-  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  state.viewMode = (mode === "avatar") ? "avatar" : "rig";
+  sync3DToolbarUI();
+  update3DHud();
+  render3D();
 }
 
-// Column-major 4x4 matrix math
-function mat4Mul(a, b) {
-  const out = new Float32Array(16);
-  for (let c = 0; c < 4; c++) {
-    for (let r = 0; r < 4; r++) {
-      out[c * 4 + r] =
-        a[0 * 4 + r] * b[c * 4 + 0] +
-        a[1 * 4 + r] * b[c * 4 + 1] +
-        a[2 * 4 + r] * b[c * 4 + 2] +
-        a[3 * 4 + r] * b[c * 4 + 3];
-    }
-  }
-  return out;
-}
-
-function mat4Perspective(fovyRad, aspect, near, far) {
-  const f = 1.0 / Math.tan(fovyRad * 0.5);
-  const nf = 1.0 / (near - far);
-  const out = new Float32Array(16);
-  out[0] = f / aspect;
-  out[5] = f;
-  out[10] = (far + near) * nf;
-  out[11] = -1.0;
-  out[14] = 2.0 * far * near * nf;
-  return out;
-}
-
-function mat4LookAt(eye, tgt, up) {
-  let zx = eye[0] - tgt[0], zy = eye[1] - tgt[1], zz = eye[2] - tgt[2];
-  let zl = Math.hypot(zx, zy, zz) || 1;
-  zx /= zl; zy /= zl; zz /= zl;
-  let xx = up[1] * zz - up[2] * zy;
-  let xy = up[2] * zx - up[0] * zz;
-  let xz = up[0] * zy - up[1] * zx;
-  let xl = Math.hypot(xx, xy, xz) || 1;
-  xx /= xl; xy /= xl; xz /= xl;
-  const yx = zy * xz - zz * xy;
-  const yy = zz * xx - zx * xz;
-  const yz = zx * xy - zy * xx;
-  const out = new Float32Array(16);
-  out[0] = xx; out[4] = xy; out[8]  = xz; out[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
-  out[1] = yx; out[5] = yy; out[9]  = yz; out[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
-  out[2] = zx; out[6] = zy; out[10] = zz; out[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
-  out[3] = 0;  out[7] = 0;  out[11] = 0;  out[15] = 1;
-  return out;
-}
-
-function pushTri(buf, ptr, ax, ay, az, bx, by, bz, cx, cy, cz, r, g, b, a) {
-  const ux = bx - ax, uy = by - ay, uz = bz - az;
-  const vx = cx - ax, vy = cy - ay, vz = cz - az;
-  let nx = uy * vz - uz * vy;
-  let ny = uz * vx - ux * vz;
-  let nz = ux * vy - uy * vx;
-  const nl = Math.hypot(nx, ny, nz) || 1;
-  nx /= nl; ny /= nl; nz /= nl;
-
-  buf[ptr++] = ax; buf[ptr++] = ay; buf[ptr++] = az; buf[ptr++] = nx; buf[ptr++] = ny; buf[ptr++] = nz; buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b; buf[ptr++] = a;
-  buf[ptr++] = bx; buf[ptr++] = by; buf[ptr++] = bz; buf[ptr++] = nx; buf[ptr++] = ny; buf[ptr++] = nz; buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b; buf[ptr++] = a;
-  buf[ptr++] = cx; buf[ptr++] = cy; buf[ptr++] = cz; buf[ptr++] = nx; buf[ptr++] = ny; buf[ptr++] = nz; buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b; buf[ptr++] = a;
-  return ptr;
-}
-
-function pushOctahedron(buf, ptr, cx, cy, cz, rad, col) {
-  const [r, g, b, a] = col;
-  const px = cx + rad, mx = cx - rad;
-  const py = cy + rad, my = cy - rad;
-  const pz = cz + rad, mz = cz - rad;
-  // Top 4 faces
-  ptr = pushTri(buf, ptr, cx, py, cz, px, cy, cz, cx, cy, pz, r, g, b, a);
-  ptr = pushTri(buf, ptr, cx, py, cz, cx, cy, pz, mx, cy, cz, r, g, b, a);
-  ptr = pushTri(buf, ptr, cx, py, cz, mx, cy, cz, cx, cy, mz, r, g, b, a);
-  ptr = pushTri(buf, ptr, cx, py, cz, cx, cy, mz, px, cy, cz, r, g, b, a);
-  // Bottom 4 faces
-  ptr = pushTri(buf, ptr, cx, my, cz, cx, cy, pz, px, cy, cz, r, g, b, a);
-  ptr = pushTri(buf, ptr, cx, my, cz, mx, cy, cz, cx, cy, pz, r, g, b, a);
-  ptr = pushTri(buf, ptr, cx, my, cz, cx, cy, mz, mx, cy, cz, r, g, b, a);
-  ptr = pushTri(buf, ptr, cx, my, cz, px, cy, cz, cx, cy, mz, r, g, b, a);
-  return ptr;
-}
-
-function pushBoneRod(buf, ptr, x0, y0, z0, x1, y1, z1, r0, r1, col) {
-  const dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
-  const len = Math.hypot(dx, dy, dz);
-  if (len < 0.008) return ptr;
-  const ax = dx / len, ay = dy / len, az = dz / len;
-  // Orthonormal basis (u, v) perpendicular to bone axis a
-  let ux, uy, uz;
-  if (Math.abs(ay) < 0.9) { ux = -az; uy = 0; uz = ax; }
-  else { ux = 1; uy = 0; uz = 0; }
-  const ul = Math.hypot(ux, uy, uz) || 1;
-  ux /= ul; uy /= ul; uz /= ul;
-  const vx = ay * uz - az * uy;
-  const vy = az * ux - ax * uz;
-  const vz = ax * uy - ay * ux;
-
-  const [cr, cg, cb, ca] = col;
-  const N = 6; // Hexagonal tapered bone prism (crisp 3D shading!)
-  for (let i = 0; i < N; i++) {
-    const a0 = (i / N) * Math.PI * 2;
-    const a1 = ((i + 1) / N) * Math.PI * 2;
-    const c0 = Math.cos(a0), s0 = Math.sin(a0);
-    const c1 = Math.cos(a1), s1 = Math.sin(a1);
-    const d0x = ux * c0 + vx * s0, d0y = uy * c0 + vy * s0, d0z = uz * c0 + vz * s0;
-    const d1x = ux * c1 + vx * s1, d1y = uy * c1 + vy * s1, d1z = uz * c1 + vz * s1;
-
-    const p00x = x0 + d0x * r0, p00y = y0 + d0y * r0, p00z = z0 + d0z * r0;
-    const p01x = x0 + d1x * r0, p01y = y0 + d1y * r0, p01z = z0 + d1z * r0;
-    const p10x = x1 + d0x * r1, p10y = y1 + d0y * r1, p10z = z1 + d0z * r1;
-    const p11x = x1 + d1x * r1, p11y = y1 + d1y * r1, p11z = z1 + d1z * r1;
-
-    ptr = pushTri(buf, ptr, p00x, p00y, p00z, p01x, p01y, p01z, p11x, p11y, p11z, cr, cg, cb, ca);
-    ptr = pushTri(buf, ptr, p00x, p00y, p00z, p11x, p11y, p11z, p10x, p10y, p10z, cr, cg, cb, ca);
-  }
-  return ptr;
-}
-
-function pushLine(buf, ptr, x0, y0, z0, x1, y1, z1, r, g, b, a) {
-  buf[ptr++] = x0; buf[ptr++] = y0; buf[ptr++] = z0; buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b; buf[ptr++] = a;
-  buf[ptr++] = x1; buf[ptr++] = y1; buf[ptr++] = z1; buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b; buf[ptr++] = a;
-  return ptr;
+function setSplitOffset(val) {
+  const v = clamp(Number(val) || 0.0, 0.0, 1.5);
+  state.splitOffset = Math.round(v * 20) / 20;
+  sync3DToolbarUI();
+  update3DHud();
+  render3D();
 }
 
 function render3D() {
-  const gl = glState.gl;
-  if (!gl) return;
-  const dpr = window.devicePixelRatio || 1;
-  const w = elGlCanvas.clientWidth;
-  const h = elGlCanvas.clientHeight;
-  if (w < 20 || h < 20) return;
-  const rw = Math.round(w * dpr);
-  const rh = Math.round(h * dpr);
-  if (elGlCanvas.width !== rw || elGlCanvas.height !== rh) {
-    elGlCanvas.width = rw;
-    elGlCanvas.height = rh;
-  }
-  gl.viewport(0, 0, rw, rh);
-  gl.clearColor(0.071, 0.086, 0.122, 1.0);
-  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-
-  const yFloor = state.meta ? state.meta.y_floor_m : 0.0;
-  const idx = state.curIdx;
-  const hasData = !!(state.data && state.meta);
-
-  // Determine floor-locked camera target: targetY STRICTLY locked at 0.95 m above floor!
-  let tgtX = state.roomPanX;
-  const tgtY = 0.95; // STRICTLY LOCKED floor-relative height (never auto-centers on crouching hips!)
-  let tgtZ = state.roomPanZ;
-
-  if (hasData && state.followHips) {
-    const srcBones = state.showRef ? state.data.ref_bones : state.data.on_bones;
-    const hipOff = (idx * 18 + 5) * 6; // bone 5 = HIP
-    tgtX = srcBones[hipOff + 0];
-    tgtZ = srcBones[hipOff + 2];
-  }
-
-  const cp = Math.cos(state.camPitch);
-  const sp = Math.sin(state.camPitch);
-  const cy = Math.cos(state.camYaw);
-  const sy = Math.sin(state.camYaw);
-  const eye = [
-    tgtX + state.camDist * cp * sy,
-    tgtY + state.camDist * sp,
-    tgtZ + state.camDist * cp * cy,
-  ];
-  const proj = mat4Perspective(44 * Math.PI / 180, rw / rh, 0.05, 60.0);
-  const view = mat4LookAt(eye, [tgtX, tgtY, tgtZ], [0, 1, 0]);
-  const mvp = mat4Mul(proj, view);
-
-  // 1) Build lines: world-anchored Floor Grid strictly at y = 0.0 + axes + yellow L_KNEE connector
-  let lPtr = 0;
-  const lb = glState.lineVerts;
-  const gxCenter = Math.round(tgtX);
-  const gzCenter = Math.round(tgtZ);
-  const halfGrid = 6;
-  for (let i = -halfGrid * 2; i <= halfGrid * 2; i++) {
-    const d = i * 0.5;
-    const isMajor = (i % 2 === 0);
-    const col = isMajor ? 0.28 : 0.17;
-    // Lines parallel to Z
-    const xLine = gxCenter + d;
-    lPtr = pushLine(lb, lPtr, xLine, 0, gzCenter - halfGrid, xLine, 0, gzCenter + halfGrid, col, col + 0.03, col + 0.08, 1.0);
-    // Lines parallel to X
-    const zLine = gzCenter + d;
-    lPtr = pushLine(lb, lPtr, gxCenter - halfGrid, 0, zLine, gxCenter + halfGrid, 0, zLine, col, col + 0.03, col + 0.08, 1.0);
-  }
-  // Subtle room origin axes & forward -Z arrow on floor y = 0.002
-  lPtr = pushLine(lb, lPtr, 0, 0.003, 0, 0.7, 0.003, 0, 0.85, 0.25, 0.25, 0.9);   // +X red
-  lPtr = pushLine(lb, lPtr, 0, 0.003, 0, 0, 0.003, -0.9, 0.25, 0.78, 0.95, 0.95); // -Z fwd cyan-blue
-  lPtr = pushLine(lb, lPtr, 0, 0.003, -0.9, -0.10, 0.003, -0.75, 0.25, 0.78, 0.95, 0.95);
-  lPtr = pushLine(lb, lPtr, 0, 0.003, -0.9,  0.10, 0.003, -0.75, 0.25, 0.78, 0.95, 0.95);
-
-  // 2) Build 3D skeletons (Ref cyan + Online orange + highlighted L_THIGH/L_SHIN/L_KNEE)
-  let mPtr = 0;
-  const mb = glState.litVerts;
-
-  function addSkeleton(bonesArr, boneCol, jointCol, highlightLeftLeg) {
-    const frameOff = idx * 18 * 6;
-    for (let b = 0; b < 18; b++) {
-      const bo = frameOff + b * 6;
-      const hx = bonesArr[bo + 0];
-      const hy = bonesArr[bo + 1] - yFloor;
-      const hz = bonesArr[bo + 2];
-      const tx = bonesArr[bo + 3];
-      const ty = bonesArr[bo + 4] - yFloor;
-      const tz = bonesArr[bo + 5];
-
-      const isHiBone = highlightLeftLeg && (b === 6 || b === 8); // L_THIGH, L_SHIN
-      const isHiKnee = highlightLeftLeg && (b === 16);           // L_KNEE
-      const bCol = isHiBone ? [1.0, 0.28, 0.06, 1.0] : boneCol;
-      const jCol = isHiKnee ? [0.99, 0.88, 0.28, 1.0] : (isHiBone ? [1.0, 0.65, 0.2, 1.0] : jointCol);
-
-      if (b === 16 || b === 17) {
-        // Point joint marker (L_KNEE, R_KNEE)
-        mPtr = pushOctahedron(mb, mPtr, hx, hy, hz, isHiKnee ? 0.044 : 0.028, jCol);
-      } else {
-        const rad0 = (b === 0) ? 0.055 : (isHiBone ? 0.032 : 0.021);
-        const rad1 = (b === 0) ? 0.028 : (isHiBone ? 0.022 : 0.014);
-        mPtr = pushBoneRod(mb, mPtr, hx, hy, hz, tx, ty, tz, rad0, rad1, bCol);
-        mPtr = pushOctahedron(mb, mPtr, hx, hy, hz, (b === 0) ? 0.062 : (isHiBone ? 0.030 : 0.022), jCol);
-      }
-    }
-  }
-
-  if (hasData) {
-    if (state.showRef) {
-      addSkeleton(state.data.ref_bones, [0.133, 0.651, 0.949, 0.95], [0.490, 0.827, 0.988, 1.0], false);
-    }
-    if (state.showOn) {
-      addSkeleton(state.data.on_bones, [1.0, 0.420, 0.208, 0.96], [0.992, 0.729, 0.455, 1.0], true);
-    }
-    // Bright yellow L_KNEE connector rod + line between Ref L_KNEE (16) and Online L_KNEE (16)
-    if (state.showRef && state.showOn) {
-      const ro = (idx * 18 + 16) * 6;
-      const rx = state.data.ref_bones[ro + 0], ry = state.data.ref_bones[ro + 1] - yFloor, rz = state.data.ref_bones[ro + 2];
-      const ox = state.data.on_bones[ro + 0],  oy = state.data.on_bones[ro + 1] - yFloor,  oz = state.data.on_bones[ro + 2];
-      lPtr = pushLine(lb, lPtr, rx, ry, rz, ox, oy, oz, 0.99, 0.88, 0.28, 1.0);
-      mPtr = pushBoneRod(mb, mPtr, rx, ry, rz, ox, oy, oz, 0.011, 0.011, [0.99, 0.88, 0.28, 1.0]);
-    }
-  }
-
-  // Draw lines
-  const lp = glState.lineProg;
-  gl.useProgram(lp.p);
-  gl.uniformMatrix4fv(lp.uMVP, false, mvp);
-  gl.bindBuffer(gl.ARRAY_BUFFER, glState.lineBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, lb.subarray(0, lPtr), gl.DYNAMIC_DRAW);
-  gl.enableVertexAttribArray(lp.aPos);
-  gl.vertexAttribPointer(lp.aPos, 3, gl.FLOAT, false, 7 * 4, 0);
-  gl.enableVertexAttribArray(lp.aCol);
-  gl.vertexAttribPointer(lp.aCol, 4, gl.FLOAT, false, 7 * 4, 3 * 4);
-  gl.drawArrays(gl.LINES, 0, lPtr / 7);
-
-  // Draw lit 3D bones & joints
-  if (mPtr > 0) {
-    const mp = glState.litProg;
-    gl.useProgram(mp.p);
-    gl.uniformMatrix4fv(mp.uMVP, false, mvp);
-    gl.bindBuffer(gl.ARRAY_BUFFER, glState.litBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, mb.subarray(0, mPtr), gl.DYNAMIC_DRAW);
-    gl.enableVertexAttribArray(mp.aPos);
-    gl.vertexAttribPointer(mp.aPos, 3, gl.FLOAT, false, 10 * 4, 0);
-    gl.enableVertexAttribArray(mp.aNorm);
-    gl.vertexAttribPointer(mp.aNorm, 3, gl.FLOAT, false, 10 * 4, 3 * 4);
-    gl.enableVertexAttribArray(mp.aCol);
-    gl.vertexAttribPointer(mp.aCol, 4, gl.FLOAT, false, 10 * 4, 6 * 4);
-    gl.drawArrays(gl.TRIANGLES, 0, mPtr / 10);
+  if (window.Shark3D && window.Shark3D.ready) {
+    window.Shark3D.render(state);
   }
 }
-
-// 3D Orbit & Manual Zoom Controls (NEVER auto-zooms, NEVER shifts targetY!)
-(function bind3DControls() {
-  let mode = null; // "orbit" | "pan"
-  let lx = 0, ly = 0;
-  elGlCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
-  elGlCanvas.addEventListener("mousedown", (e) => {
-    mode = (e.button === 2 || e.button === 1 || e.shiftKey) ? "pan" : "orbit";
-    lx = e.clientX;
-    ly = e.clientY;
-  });
-  window.addEventListener("mousemove", (e) => {
-    if (!mode) return;
-    const dx = e.clientX - lx;
-    const dy = e.clientY - ly;
-    lx = e.clientX;
-    ly = e.clientY;
-    if (mode === "orbit") {
-      state.camYaw -= dx * 0.008;
-      state.camPitch = clamp(state.camPitch + dy * 0.008, -1.42, 1.42);
-    } else if (mode === "pan") {
-      // XZ pan only (for Fixed Room Origin mode); targetY stays strictly locked at 0.95 m
-      if (state.followHips) {
-        state.followHips = false;
-        document.getElementById("chkFollowHips").checked = false;
-      }
-      const scale = state.camDist * 0.0018;
-      const cy = Math.cos(state.camYaw), sy = Math.sin(state.camYaw);
-      state.roomPanX += (-dx * cy - dy * sy) * scale;
-      state.roomPanZ += ( dx * sy - dy * cy) * scale;
-    }
-    render3D();
-  });
-  window.addEventListener("mouseup", () => { mode = null; });
-  elGlCanvas.addEventListener("wheel", (e) => {
-    e.preventDefault();
-    const factor = e.deltaY > 0 ? 1.12 : 0.89;
-    state.camDist = clamp(state.camDist * factor, 0.8, 12.0);
-    render3D();
-  }, { passive: false });
-})();
 
 function setCameraPreset(preset) {
-  if (preset === "34" || preset === "reset") {
-    state.camYaw = 0.62;
-    state.camPitch = 0.24;
-    state.camDist = 3.1;
-    state.roomPanX = 0.0;
-    state.roomPanZ = 0.0;
-  } else if (preset === "front") {
-    state.camYaw = 0.0;
-    state.camPitch = 0.14;
-  } else if (preset === "side") {
-    state.camYaw = Math.PI * 0.5;
-    state.camPitch = 0.14;
-  } else if (preset === "top") {
-    state.camYaw = 0.0;
-    state.camPitch = 1.38;
+  if (window.Shark3D && window.Shark3D.ready) {
+    window.Shark3D.setCameraPreset(preset, state);
   }
-  render3D();
 }
+
+window.__sharkApp = {
+  state,
+  loadRecording,
+  setCursorTime,
+  setViewWindow,
+  setViewMode,
+  setSplitOffset,
+  setCameraPreset,
+  sync3DToolbarUI,
+  render3D,
+  update3DHud,
+};
 
 function update3DHud() {
   if (!state.data || !state.meta) return;
@@ -2724,8 +2478,10 @@ function update3DHud() {
   const gg = state.data.on_global_gate;
   const err = state.data.signed_err_deg;
 
+  const modeLbl = (state.viewMode === "avatar" && state.avatarAvailable) ? "Avatar" : "Rig";
+  const splitLbl = state.splitOffset >= 0.025 ? `Split +${state.splitOffset.toFixed(2)}m` : "Overlay 0m";
   document.getElementById("hudTimeLine").textContent =
-    `t = ${state.curT.toFixed(2)} s (${fmtMMSS(state.curT)}) | Floor Y=0 (cam tgt 0.95m)`;
+    `t = ${state.curT.toFixed(2)} s (${fmtMMSS(state.curT)}) | ${modeLbl} | ${splitLbl}`;
   document.getElementById("hudKneeLine").textContent =
     `L_KNEE 3D: ${km[idx * 3].toFixed(1)} cm | Lat: ${km[idx * 3 + 1].toFixed(1)} cm | L_TH Elev: ${km[idx * 3 + 2].toFixed(1)} deg`;
 
@@ -2850,12 +2606,21 @@ elTimeSlider.oninput = () => {
   setCursorTime(state.viewT0 + frac * (state.viewT1 - state.viewT0));
 };
 
+document.getElementById("btnModeAvatar").onclick = () => setViewMode("avatar");
+document.getElementById("btnModeRig").onclick = () => setViewMode("rig");
+document.getElementById("btnSplit0").onclick = () => setSplitOffset(0.0);
+document.getElementById("btnSplit1").onclick = () => setSplitOffset(1.0);
+document.getElementById("splitSlider").oninput = (e) => setSplitOffset(e.target.value);
+
 document.querySelectorAll("[data-cam]").forEach((btn) => {
   btn.onclick = () => setCameraPreset(btn.getAttribute("data-cam"));
 });
 document.getElementById("chkFollowHips").onchange = (e) => { state.followHips = e.target.checked; render3D(); };
 document.getElementById("chkShowRef").onchange = (e) => { state.showRef = e.target.checked; render3D(); };
 document.getElementById("chkShowOn").onchange = (e) => { state.showOn = e.target.checked; render3D(); };
+document.getElementById("chkShowAxes").onchange = (e) => { state.showAxes = e.target.checked; render3D(); };
+document.getElementById("chkShowStraps").onchange = (e) => { state.showStraps = e.target.checked; render3D(); };
+document.getElementById("chkShowHands").onchange = (e) => { state.showHands = e.target.checked; render3D(); };
 
 // Comment Modal
 const elCommentModal = document.getElementById("commentModal");
@@ -2913,6 +2678,7 @@ window.addEventListener("resize", () => {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
     state.hmDirty = true;
+    if (window.Shark3D && window.Shark3D.resize) window.Shark3D.resize();
     renderAll();
   }, 60);
 });
@@ -2920,11 +2686,1763 @@ window.addEventListener("resize", () => {
 // Boot
 bindPlotInteractions(elErrCanvas, false);
 bindPlotInteractions(elHmCanvas, true);
-initWebGL();
+sync3DToolbarUI();
 requestAnimationFrame(rafLoop);
 refreshRecordings(true).catch((err) => {
   showEmptyState("Failed to connect to local server", err.message, false);
 });
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from '/vendor/loaders/GLTFLoader.js';
+import { OrbitControls } from '/vendor/controls/OrbitControls.js';
+
+const SLOT_TO_BONE_9 = [5, 4, 3, 6, 7, 8, 9, 12, 13];
+const R_180Y = new THREE.Quaternion(0, 1, 0, 0);
+const ROT_Z_P90 = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.PI * 0.5);
+const ROT_Z_M90 = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -Math.PI * 0.5);
+const UP_Y = new THREE.Vector3(0, 1, 0);
+
+const REF_BLUE_HEX = 0x0072bd;
+const ON_ORANGE_HEX = 0xd95319;
+const DIFF_YELLOW_HEX = 0xfacc15;
+
+// Reusable scratch math objects (zero per-frame allocations)
+const _v0 = new THREE.Vector3();
+const _v1 = new THREE.Vector3();
+const _v2 = new THREE.Vector3();
+const _v3 = new THREE.Vector3();
+const _v4 = new THREE.Vector3();
+const _v5 = new THREE.Vector3();
+const _v6 = new THREE.Vector3();
+const _v7 = new THREE.Vector3();
+const _v8 = new THREE.Vector3();
+const _q0 = new THREE.Quaternion();
+const _q1 = new THREE.Quaternion();
+const _q2 = new THREE.Quaternion();
+const _q3 = new THREE.Quaternion();
+const _m4 = new THREE.Matrix4();
+
+function clampVal(v, lo, hi) {
+  return v < lo ? lo : (v > hi ? hi : v);
+}
+
+function smoothstep(edge0, edge1, x) {
+  const t = clampVal((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+// ---------------------------------------------------------------------------
+// Scene, Renderer, Camera & OrbitControls Setup
+// ---------------------------------------------------------------------------
+const canvas = document.getElementById('glCanvas');
+const badgeEl = document.getElementById('avatarStatusBadge');
+const btnModeAvatar = document.getElementById('btnModeAvatar');
+
+const renderer = new THREE.WebGLRenderer({
+  canvas,
+  antialias: true,
+  alpha: false,
+  powerPreference: 'high-performance',
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.NoToneMapping;
+renderer.toneMappingExposure = 1.0;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0f131c);
+
+const camera = new THREE.PerspectiveCamera(40, 1.0, 0.05, 60.0);
+camera.position.set(1.4, 1.55, -2.55);
+
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.dampingFactor = 0.14;
+controls.minDistance = 0.65;
+controls.maxDistance = 12.0;
+controls.maxPolarAngle = Math.PI * 0.85;
+controls.screenSpacePanning = false;
+controls.target.set(0, 0.95, 0);
+controls.update();
+
+// Studio 3-point lighting (lights SlimeVR Rig, visor, straps, controllers; unlit avatar uses MeshBasicMaterial!)
+const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 1.05);
+scene.add(hemiLight);
+const keyLight = new THREE.DirectionalLight(0xffffff, 1.35);
+keyLight.position.set(3.2, 5.8, 3.6);
+scene.add(keyLight);
+const rimLight = new THREE.DirectionalLight(0x93c5fd, 0.70);
+rimLight.position.set(-3.8, 2.6, -3.2);
+scene.add(rimLight);
+const ambLight = new THREE.AmbientLight(0xffffff, 0.22);
+scene.add(ambLight);
+
+// ---------------------------------------------------------------------------
+// Clean Dark Studio Floor Grid (Anti-Aliased Shader with Smooth Radial Fade)
+// ---------------------------------------------------------------------------
+const floorGridUniforms = {
+  uCenter: { value: new THREE.Vector2(0, 0) },
+};
+const floorGridMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  side: THREE.DoubleSide,
+  uniforms: floorGridUniforms,
+  vertexShader: `
+    varying vec3 vWorldPos;
+    void main() {
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vWorldPos = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform vec2 uCenter;
+    varying vec3 vWorldPos;
+    float gridFactor(vec2 coord, float lineWidth) {
+      vec2 d = abs(fract(coord - 0.5) - 0.5) / max(fwidth(coord), vec2(0.0015));
+      float line = min(d.x, d.y);
+      return 1.0 - clamp(line / lineWidth, 0.0, 1.0);
+    }
+    void main() {
+      vec2 p = vWorldPos.xz;
+      float minor = gridFactor(p * 2.0, 1.15); // 0.5 m cells
+      float major = gridFactor(p * 1.0, 1.45); // 1.0 m cells
+      vec2 rel = p - uCenter;
+      float r2 = dot(rel, rel);
+      float fade = exp(-r2 / 14.5) * smoothstep(9.0, 4.5, length(rel));
+      vec3 minorCol = vec3(0.18, 0.23, 0.31);
+      vec3 majorCol = vec3(0.30, 0.37, 0.48);
+      float aMinor = minor * 0.42 * fade;
+      float aMajor = major * 0.78 * fade;
+      float alpha = max(aMinor, aMajor);
+      if (alpha < 0.01) discard;
+      vec3 col = mix(minorCol, majorCol, clamp(aMajor / max(alpha, 0.0001), 0.0, 1.0));
+      gl_FragColor = vec4(col, alpha);
+    }
+  `,
+});
+const floorGridMesh = new THREE.Mesh(new THREE.PlaneGeometry(18, 18), floorGridMat);
+floorGridMesh.rotation.x = -Math.PI * 0.5;
+floorGridMesh.position.set(0, 0.0, 0);
+floorGridMesh.frustumCulled = false;
+scene.add(floorGridMesh);
+
+// ---------------------------------------------------------------------------
+// Floor Rings & Floating Pill Tag Sprites (REF Blue / ONLINE Orange)
+// ---------------------------------------------------------------------------
+function createFloorRing(hexColor) {
+  const grp = new THREE.Group();
+  const ringGeo = new THREE.RingGeometry(0.24, 0.278, 48);
+  const ringMat = new THREE.MeshBasicMaterial({
+    color: hexColor,
+    transparent: true,
+    opacity: 0.88,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const ring = new THREE.Mesh(ringGeo, ringMat);
+  ring.rotation.x = -Math.PI * 0.5;
+  grp.add(ring);
+
+  const discGeo = new THREE.CircleGeometry(0.24, 48);
+  const discMat = new THREE.MeshBasicMaterial({
+    color: hexColor,
+    transparent: true,
+    opacity: 0.11,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const disc = new THREE.Mesh(discGeo, discMat);
+  disc.rotation.x = -Math.PI * 0.5;
+  grp.add(disc);
+  grp.position.y = 0.003;
+  grp.visible = false;
+  scene.add(grp);
+  return grp;
+}
+
+function createPillSprite(label, borderHex, textHex) {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 80;
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, c.width, c.height);
+
+  // Rounded dark pill
+  const x = 12, y = 12, w = 232, h = 56, r = 28;
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+  ctx.fill();
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = borderHex;
+  ctx.stroke();
+
+  // Status dot
+  ctx.beginPath();
+  ctx.arc(46, 40, 10, 0, Math.PI * 2);
+  ctx.fillStyle = borderHex;
+  ctx.fill();
+
+  // Crisp text
+  ctx.font = 'bold 30px "Segoe UI", system-ui, sans-serif';
+  ctx.fillStyle = textHex;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, 142, 41);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+
+  const mat = new THREE.SpriteMaterial({
+    map: tex,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+  });
+  const sp = new THREE.Sprite(mat);
+  sp.scale.set(0.32, 0.10, 1);
+  sp.renderOrder = 960;
+  sp.visible = false;
+  scene.add(sp);
+  return sp;
+}
+
+const refFloorRing = createFloorRing(REF_BLUE_HEX);
+const onFloorRing = createFloorRing(ON_ORANGE_HEX);
+const refTagSprite = createPillSprite('REF', '#0072BD', '#7dd3fc');
+const onTagSprite = createPillSprite('ONLINE', '#D95319', '#fdba74');
+
+// ---------------------------------------------------------------------------
+// Authentic SlimeVR-Style Octahedral Rig Mode
+// ---------------------------------------------------------------------------
+function createOctahedronBoneGeometry() {
+  // Unit diamond bone: base (0,0,0), widest square waist at y=0.22 (r=0.11), sharp tip at (0,1,0)
+  const wy = 0.22;
+  const r = 0.11;
+  const b = [0, 0, 0];
+  const t = [0, 1, 0];
+  const w0 = [ r, wy,  0];
+  const w1 = [ 0, wy,  r];
+  const w2 = [-r, wy,  0];
+  const w3 = [ 0, wy, -r];
+
+  const verts = [];
+  function pushTri(p0, p1, p2) {
+    verts.push(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2]);
+  }
+  // 4 lower facets (CCW outward)
+  pushTri(b, w0, w1);
+  pushTri(b, w1, w2);
+  pushTri(b, w2, w3);
+  pushTri(b, w3, w0);
+  // 4 upper facets (CCW outward)
+  pushTri(t, w1, w0);
+  pushTri(t, w2, w1);
+  pushTri(t, w3, w2);
+  pushTri(t, w0, w3);
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+const OCTA_BONE_GEO = createOctahedronBoneGeometry();
+const JOINT_SPHERE_GEO = new THREE.SphereGeometry(1, 14, 10);
+const VISOR_BOX_GEO = new THREE.BoxGeometry(0.142, 0.066, 0.072);
+const DIFF_PIN_GEO = new THREE.CylinderGeometry(0.0055, 0.0055, 1.0, 8);
+
+function createSlimeRigVisual(baseHex, bridgeHex, jointHex, headHex, isOnline) {
+  const root = new THREE.Group();
+  root.visible = false;
+  scene.add(root);
+
+  const boneMat = new THREE.MeshStandardMaterial({
+    color: baseHex,
+    roughness: 0.36,
+    metalness: 0.14,
+    flatShading: true,
+    transparent: false,
+    opacity: 1.0,
+  });
+  const bridgeMat = new THREE.MeshStandardMaterial({
+    color: bridgeHex,
+    roughness: 0.42,
+    metalness: 0.12,
+    flatShading: true,
+    transparent: false,
+    opacity: 1.0,
+  });
+  const jointMat = new THREE.MeshStandardMaterial({
+    color: jointHex,
+    roughness: 0.30,
+    metalness: 0.18,
+    transparent: false,
+    opacity: 1.0,
+  });
+  const headMat = new THREE.MeshStandardMaterial({
+    color: headHex,
+    roughness: 0.38,
+    metalness: 0.12,
+  });
+  const visorMat = new THREE.MeshStandardMaterial({
+    color: 0x1e293b,
+    roughness: 0.25,
+    metalness: 0.55,
+  });
+
+  // 15 anatomical bones + 5 pelvis/clavicle connector bridges = 20 octahedral meshes
+  const boneMeshes = [];
+  for (let i = 0; i < 15; i++) {
+    const m = new THREE.Mesh(OCTA_BONE_GEO, boneMat);
+    m.frustumCulled = false;
+    root.add(m);
+    boneMeshes.push(m);
+  }
+  const bridgeMeshes = [];
+  for (let i = 0; i < 5; i++) {
+    const m = new THREE.Mesh(OCTA_BONE_GEO, bridgeMat);
+    m.frustumCulled = false;
+    root.add(m);
+    bridgeMeshes.push(m);
+  }
+  const jointMeshes = [];
+  for (let i = 0; i < 15; i++) {
+    const m = new THREE.Mesh(JOINT_SPHERE_GEO, jointMat);
+    m.frustumCulled = false;
+    root.add(m);
+    jointMeshes.push(m);
+  }
+
+  // Head cranium + VR HMD visor + cyan visor rim
+  const headGroup = new THREE.Group();
+  const cranium = new THREE.Mesh(JOINT_SPHERE_GEO, headMat);
+  cranium.scale.setScalar(0.076);
+  cranium.position.set(0, 0.015, 0.055);
+  headGroup.add(cranium);
+
+  const visor = new THREE.Mesh(VISOR_BOX_GEO, visorMat);
+  visor.position.set(0, 0.002, -0.022);
+  headGroup.add(visor);
+
+  const rimPts = [
+    new THREE.Vector3(-0.064, -0.026, -0.060),
+    new THREE.Vector3( 0.064, -0.026, -0.060),
+    new THREE.Vector3( 0.064,  0.030, -0.060),
+    new THREE.Vector3(-0.064,  0.030, -0.060),
+    new THREE.Vector3(-0.064, -0.026, -0.060),
+  ];
+  const rimLine = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints(rimPts),
+    new THREE.LineBasicMaterial({ color: isOnline ? 0xfb923c : 0x38bdf8 })
+  );
+  headGroup.add(rimLine);
+  root.add(headGroup);
+
+  return {
+    root,
+    boneMat,
+    bridgeMat,
+    jointMat,
+    boneMeshes,
+    bridgeMeshes,
+    jointMeshes,
+    headGroup,
+    isTranslucent: false,
+  };
+}
+
+const refSlimeRig = createSlimeRigVisual(REF_BLUE_HEX, 0x0f5c94, 0x38a0e8, 0x2674a8, false);
+const onSlimeRig = createSlimeRigVisual(ON_ORANGE_HEX, 0xb24212, 0xfb923c, 0xc2541d, true);
+
+// Yellow joint-diff connector lines + 2 solid knee diff pins (shown ONLY in Overlay mode)
+const MAX_DIFF_VERTS = 40;
+const diffLinePos = new Float32Array(MAX_DIFF_VERTS * 3);
+const diffLineGeo = new THREE.BufferGeometry();
+diffLineGeo.setAttribute('position', new THREE.BufferAttribute(diffLinePos, 3));
+const diffLineMesh = new THREE.LineSegments(
+  diffLineGeo,
+  new THREE.LineBasicMaterial({
+    color: DIFF_YELLOW_HEX,
+    transparent: true,
+    opacity: 0.96,
+    depthTest: false,
+    depthWrite: false,
+  })
+);
+diffLineMesh.renderOrder = 970;
+diffLineMesh.frustumCulled = false;
+diffLineMesh.visible = false;
+scene.add(diffLineMesh);
+
+const diffPinMat = new THREE.MeshBasicMaterial({ color: DIFF_YELLOW_HEX });
+const kneeDiffPins = [
+  new THREE.Mesh(DIFF_PIN_GEO, diffPinMat),
+  new THREE.Mesh(DIFF_PIN_GEO, diffPinMat),
+];
+for (const p of kneeDiffPins) {
+  p.visible = false;
+  p.frustumCulled = false;
+  scene.add(p);
+}
+
+// ---------------------------------------------------------------------------
+// Always-On-Top 3D Orientation Crosses (Lines + Crisp Forward Arrowhead Tips)
+// ---------------------------------------------------------------------------
+const MAX_CROSS_SEGS = 220; // 5 segments per cross * up to 44 crosses
+const crossPosArr = new Float32Array(MAX_CROSS_SEGS * 2 * 3);
+const crossColArr = new Float32Array(MAX_CROSS_SEGS * 2 * 3);
+const crossGeo = new THREE.BufferGeometry();
+crossGeo.setAttribute('position', new THREE.BufferAttribute(crossPosArr, 3));
+crossGeo.setAttribute('color', new THREE.BufferAttribute(crossColArr, 3));
+const crossLines = new THREE.LineSegments(
+  crossGeo,
+  new THREE.LineBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.98,
+    depthTest: false,
+    depthWrite: false,
+  })
+);
+crossLines.renderOrder = 999;
+crossLines.frustumCulled = false;
+scene.add(crossLines);
+
+// Crisp tiny always-on-top forward cones on every -Z heading needle
+const ARROW_TIP_GEO = new THREE.ConeGeometry(0.0085, 0.026, 6);
+const refArrowMat = new THREE.MeshBasicMaterial({ color: 0x0095ff, depthTest: false, depthWrite: false });
+const onArrowMat = new THREE.MeshBasicMaterial({ color: 0xff4800, depthTest: false, depthWrite: false });
+const handArrowMat = new THREE.MeshBasicMaterial({ color: 0xdbeafe, depthTest: false, depthWrite: false });
+
+const arrowTipPool = [];
+for (let i = 0; i < 24; i++) {
+  const m = new THREE.Mesh(ARROW_TIP_GEO, refArrowMat);
+  m.renderOrder = 1000;
+  m.frustumCulled = false;
+  m.visible = false;
+  scene.add(m);
+  arrowTipPool.push(m);
+}
+
+// ---------------------------------------------------------------------------
+// Straps (Tracker Pucks + Tether Lines) & VR Controllers
+// ---------------------------------------------------------------------------
+const PUCK_BODY_GEO = new THREE.BoxGeometry(0.044, 0.032, 0.018);
+const PUCK_LED_GEO = new THREE.BoxGeometry(0.032, 0.009, 0.004);
+const puckDarkMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.45 });
+const puckRefLedMat = new THREE.MeshBasicMaterial({ color: 0x00a8ff });
+const puckOnLedMat = new THREE.MeshBasicMaterial({ color: 0xff6a1a });
+
+function createPuckPool(ledMat) {
+  const arr = [];
+  for (let i = 0; i < 9; i++) {
+    const g = new THREE.Group();
+    const body = new THREE.Mesh(PUCK_BODY_GEO, puckDarkMat);
+    const led = new THREE.Mesh(PUCK_LED_GEO, ledMat);
+    led.position.set(0, 0, -0.0095);
+    g.add(body);
+    g.add(led);
+    g.visible = false;
+    g.frustumCulled = false;
+    scene.add(g);
+    arr.push(g);
+  }
+  return arr;
+}
+const refPucks = createPuckPool(puckRefLedMat);
+const onPucks = createPuckPool(puckOnLedMat);
+
+const tetherPosArr = new Float32Array(20 * 2 * 3);
+const tetherColArr = new Float32Array(20 * 2 * 3);
+const tetherGeo = new THREE.BufferGeometry();
+tetherGeo.setAttribute('position', new THREE.BufferAttribute(tetherPosArr, 3));
+tetherGeo.setAttribute('color', new THREE.BufferAttribute(tetherColArr, 3));
+const tetherLines = new THREE.LineSegments(
+  tetherGeo,
+  new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.65 })
+);
+tetherLines.frustumCulled = false;
+scene.add(tetherLines);
+
+// VR Controllers (2 Ref + 2 Online for Split mode)
+const CTRL_GRIP_GEO = new THREE.BoxGeometry(0.028, 0.084, 0.032);
+const CTRL_RING_GEO = new THREE.TorusGeometry(0.032, 0.006, 8, 20);
+const CTRL_DOT_GEO = new THREE.SphereGeometry(0.014, 10, 8);
+const ctrlGripMat = new THREE.MeshStandardMaterial({ color: 0x263142, roughness: 0.4, metalness: 0.35 });
+const ctrlRingMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.35, metalness: 0.4 });
+const ctrlRefDotMat = new THREE.MeshBasicMaterial({ color: 0x7dd3fc });
+const ctrlOnDotMat = new THREE.MeshBasicMaterial({ color: 0xfdba74 });
+
+function createControllerVisual(dotMat) {
+  const g = new THREE.Group();
+  const grip = new THREE.Mesh(CTRL_GRIP_GEO, ctrlGripMat);
+  grip.position.set(0, -0.018, 0);
+  g.add(grip);
+  const ring = new THREE.Mesh(CTRL_RING_GEO, ctrlRingMat);
+  ring.position.set(0, 0.024, -0.016);
+  ring.rotation.x = Math.PI * 0.42;
+  g.add(ring);
+  const dot = new THREE.Mesh(CTRL_DOT_GEO, dotMat);
+  g.add(dot);
+  g.visible = false;
+  g.frustumCulled = false;
+  scene.add(g);
+  return g;
+}
+const ctrlVisuals = [
+  createControllerVisual(ctrlRefDotMat), // Ref L
+  createControllerVisual(ctrlRefDotMat), // Ref R
+  createControllerVisual(ctrlOnDotMat),  // Online L (Split / Solo)
+  createControllerVisual(ctrlOnDotMat),  // Online R (Split / Solo)
+];
+
+// ---------------------------------------------------------------------------
+// Avatar GLB Loader, Rest Pose Metadata, & Independent Skeleton Rebinding
+// ---------------------------------------------------------------------------
+const avatarState = {
+  available: false,
+  loaded: false,
+  loadMs: 0,
+  eyeHeightM: 1.19295,
+  minYM: -0.00028,
+  restWorldQuats: new Map(),
+  restWorldPos: new Map(),
+  restLocalQuats: new Map(),
+  restUpperArmLen: [0.197, 0.197],
+  restForearmLen: [0.203, 0.203],
+  soleOffsetUnscaled: 0.0524,
+  toeSoleOffsetUnscaled: 0.018,
+  ref: null, // { group, root, bones: Map, materials: [], isGhost }
+  on: null,
+};
+
+function normBoneKey(name) {
+  return String(name || '').replace(/[\.\s:\/]/g, '');
+}
+
+function getRigBone(rig, name) {
+  if (!rig) return null;
+  return rig.bones.get(normBoneKey(name)) || null;
+}
+
+function cloneSkinnedAvatar(sourceScene) {
+  const srcNodes = [];
+  sourceScene.traverse((n) => srcNodes.push(n));
+
+  const clonedRoot = sourceScene.clone(true);
+  const dstNodes = [];
+  clonedRoot.traverse((n) => dstNodes.push(n));
+
+  const nodeMap = new Map();
+  for (let i = 0; i < srcNodes.length; i++) {
+    nodeMap.set(srcNodes[i], dstNodes[i]);
+  }
+
+  const skelMap = new Map();
+  const matMap = new Map();
+  const materials = [];
+  const skinnedMeshes = [];
+  const bones = new Map();
+
+  for (let i = 0; i < dstNodes.length; i++) {
+    const dst = dstNodes[i];
+    if (dst.isBone && dst.name) {
+      bones.set(normBoneKey(dst.name), dst);
+    }
+  }
+
+  for (let i = 0; i < srcNodes.length; i++) {
+    const src = srcNodes[i];
+    const dst = dstNodes[i];
+    if (src.isSkinnedMesh && src.skeleton) {
+      let newSkel = skelMap.get(src.skeleton);
+      if (!newSkel) {
+        const newBones = src.skeleton.bones.map((b) => {
+          const nb = nodeMap.get(b);
+          if (nb && nb.name) bones.set(normBoneKey(nb.name), nb);
+          return nb;
+        });
+        const newInverses = src.skeleton.boneInverses.map((m) => m.clone());
+        newSkel = new THREE.Skeleton(newBones, newInverses);
+        skelMap.set(src.skeleton, newSkel);
+      }
+      dst.bind(newSkel, src.bindMatrix.clone());
+      dst.frustumCulled = false;
+
+      const cloneMat = (m) => {
+        if (!matMap.has(m)) {
+          const cm = m.clone();
+          cm.userData = {
+            origOpacity: cm.opacity,
+            origTransparent: cm.transparent,
+            origDepthWrite: cm.depthWrite,
+          };
+          matMap.set(m, cm);
+          materials.push(cm);
+        }
+        return matMap.get(m);
+      };
+      if (Array.isArray(dst.material)) {
+        dst.material = dst.material.map(cloneMat);
+      } else if (dst.material) {
+        dst.material = cloneMat(dst.material);
+      }
+      skinnedMeshes.push(dst);
+    }
+  }
+
+  const group = new THREE.Group();
+  group.add(clonedRoot);
+  group.visible = false;
+  scene.add(group);
+  return { group, root: clonedRoot, bones, materials, skinnedMeshes, isGhost: false };
+}
+
+function captureRestPose(sourceScene, minYM) {
+  sourceScene.updateMatrixWorld(true);
+  sourceScene.traverse((n) => {
+    if (n.isBone && n.name) {
+      const key = normBoneKey(n.name);
+      const wq = new THREE.Quaternion();
+      const wp = new THREE.Vector3();
+      n.getWorldQuaternion(wq);
+      n.getWorldPosition(wp);
+      avatarState.restWorldQuats.set(key, wq);
+      avatarState.restWorldPos.set(key, wp);
+      avatarState.restLocalQuats.set(key, n.quaternion.clone());
+    }
+  });
+  const wp = (nm) => avatarState.restWorldPos.get(normBoneKey(nm));
+  if (wp('upper_arm.L') && wp('forearm.L') && wp('hand.L')) {
+    avatarState.restUpperArmLen[0] = wp('upper_arm.L').distanceTo(wp('forearm.L'));
+    avatarState.restForearmLen[0] = wp('forearm.L').distanceTo(wp('hand.L'));
+  }
+  if (wp('upper_arm.R') && wp('forearm.R') && wp('hand.R')) {
+    avatarState.restUpperArmLen[1] = wp('upper_arm.R').distanceTo(wp('forearm.R'));
+    avatarState.restForearmLen[1] = wp('forearm.R').distanceTo(wp('hand.R'));
+  }
+  if (wp('foot.L')) {
+    avatarState.soleOffsetUnscaled = Math.max(0.01, wp('foot.L').y - minYM);
+  }
+  if (wp('toeroot.L')) {
+    avatarState.toeSoleOffsetUnscaled = Math.max(0.005, wp('toeroot.L').y - minYM);
+  } else {
+    avatarState.toeSoleOffsetUnscaled = avatarState.soleOffsetUnscaled * 0.4;
+  }
+}
+
+function setAvatarGhost(rig, ghostOn) {
+  if (!rig || rig.isGhost === ghostOn) return;
+  rig.isGhost = ghostOn;
+  for (const m of rig.materials) {
+    const ud = m.userData;
+    if (ghostOn) {
+      m.opacity = ud.origOpacity * 0.55;
+      m.transparent = true;
+      m.depthWrite = false;
+    } else {
+      m.opacity = ud.origOpacity;
+      m.transparent = ud.origTransparent;
+      m.depthWrite = ud.origDepthWrite;
+    }
+    m.needsUpdate = true;
+  }
+}
+
+async function initAvatarAssets() {
+  const app = window.__sharkApp;
+  const st = window.__sharkState;
+  try {
+    const res = await fetch('/api/avatar_info');
+    if (!res.ok) throw new Error('avatar_info HTTP ' + res.status);
+    const info = await res.json();
+    if (!info || !info.available) {
+      avatarState.available = false;
+      st.avatarAvailable = false;
+      st.avatarLoaded = false;
+      st.viewMode = 'rig';
+      if (btnModeAvatar) {
+        btnModeAvatar.disabled = true;
+        btnModeAvatar.title = 'Avatar GLB unavailable (to_delete/viewer_cache/avatar/nikki_momoko.glb missing) - using SlimeVR Rig mode';
+      }
+      if (badgeEl) {
+        badgeEl.textContent = 'Rig Mode (No GLB)';
+        badgeEl.className = 'v3-avatar-pill fallback';
+      }
+      if (app) {
+        app.sync3DToolbarUI();
+        app.update3DHud();
+      }
+      renderScene(st);
+      return;
+    }
+
+    avatarState.available = true;
+    avatarState.eyeHeightM = Number(info.eye_height_m) || 1.19295;
+    avatarState.minYM = (typeof info.min_y_m === 'number') ? info.min_y_m : -0.00028;
+    st.avatarAvailable = true;
+    st.viewMode = 'avatar';
+    st.splitOffset = 1.0;
+    if (btnModeAvatar) {
+      btnModeAvatar.disabled = false;
+      btnModeAvatar.title = 'Flat/unlit Nikki Momoko avatar (nikki_momoko.glb)';
+    }
+    if (badgeEl) {
+      badgeEl.textContent = 'Loading GLB...';
+      badgeEl.className = 'v3-avatar-pill';
+    }
+    if (app) {
+      app.sync3DToolbarUI();
+      app.update3DHud();
+    }
+
+    const t0 = performance.now();
+    const loader = new GLTFLoader();
+    const gltf = await loader.loadAsync(info.url || '/api/avatar.glb');
+    avatarState.loadMs = Math.round(performance.now() - t0);
+
+    captureRestPose(gltf.scene, avatarState.minYM);
+    avatarState.ref = cloneSkinnedAvatar(gltf.scene);
+    avatarState.on = cloneSkinnedAvatar(gltf.scene);
+    avatarState.loaded = true;
+    st.avatarLoaded = true;
+
+    if (badgeEl) {
+      badgeEl.textContent = `Avatar ${avatarState.loadMs}ms`;
+      badgeEl.className = 'v3-avatar-pill ready';
+    }
+    if (app) {
+      app.sync3DToolbarUI();
+      app.update3DHud();
+    }
+    if (st.data && !cameraInitializedForSession) {
+      applyCameraPreset('34', st);
+    } else {
+      renderScene(st);
+    }
+  } catch (_) {
+    // Graceful silent fallback to SlimeVR Rig mode
+    avatarState.available = false;
+    avatarState.loaded = false;
+    st.avatarAvailable = false;
+    st.avatarLoaded = false;
+    st.viewMode = 'rig';
+    if (btnModeAvatar) {
+      btnModeAvatar.disabled = true;
+      btnModeAvatar.title = 'Avatar GLB unavailable - using SlimeVR Rig mode';
+    }
+    if (badgeEl) {
+      badgeEl.textContent = 'Rig Mode';
+      badgeEl.className = 'v3-avatar-pill fallback';
+    }
+    if (app) {
+      app.sync3DToolbarUI();
+      app.update3DHud();
+    }
+    renderScene(st);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Data Extraction Helpers
+// ---------------------------------------------------------------------------
+function readBoneEndpoints(bonesArr, idx, b, yFloor, xShift, outHead, outTail) {
+  const o = (idx * 18 + b) * 6;
+  outHead.set(bonesArr[o + 0] + xShift, bonesArr[o + 1] - yFloor, bonesArr[o + 2]);
+  outTail.set(bonesArr[o + 3] + xShift, bonesArr[o + 4] - yFloor, bonesArr[o + 5]);
+}
+
+function readQuat(quatsArr, idx, b, outQ) {
+  if (!quatsArr) return outQ.identity();
+  const o = (idx * 18 + b) * 4;
+  const x = quatsArr[o + 0], y = quatsArr[o + 1], z = quatsArr[o + 2], w = quatsArr[o + 3];
+  const n = Math.hypot(x, y, z, w);
+  if (n < 1e-6 || !Number.isFinite(n)) return outQ.identity();
+  return outQ.set(x / n, y / n, z / n, w / n);
+}
+
+function readHands(handsArr, idx, yFloor) {
+  const out = [null, null];
+  if (!handsArr) return out;
+  for (let side = 0; side < 2; side++) {
+    const o = (idx * 2 + side) * 8;
+    if (handsArr[o + 7] > 0.5) {
+      const px = handsArr[o + 0], py = handsArr[o + 1] - yFloor, pz = handsArr[o + 2];
+      const qx = handsArr[o + 3], qy = handsArr[o + 4], qz = handsArr[o + 5], qw = handsArr[o + 6];
+      const qn = Math.hypot(qx, qy, qz, qw) || 1;
+      if (Number.isFinite(px) && Number.isFinite(py) && Number.isFinite(pz)) {
+        out[side] = {
+          pos: new THREE.Vector3(px, py, pz),
+          quat: new THREE.Quaternion(qx / qn, qy / qn, qz / qn, qw / qn),
+        };
+      }
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Avatar Retargeting + Floor Lock + 2-Bone Analytical Arm IK
+// ---------------------------------------------------------------------------
+function setBoneWorldQuat(bone, targetWorldQ) {
+  if (!bone || !bone.parent) return;
+  bone.parent.updateMatrixWorld(false);
+  bone.parent.getWorldQuaternion(_q3);
+  bone.quaternion.copy(_q3).invert().multiply(targetWorldQ).normalize();
+  bone.updateMatrix();
+  bone.updateMatrixWorld(false);
+}
+
+function applySlimeBoneQuat(rig, boneName, slimeQ) {
+  const key = normBoneKey(boneName);
+  const bone = rig.bones.get(key);
+  const restW = avatarState.restWorldQuats.get(key);
+  if (!bone || !restW) return;
+  // Target world quat = slimeQ * R_180Y * restWorldQuat
+  _q2.copy(slimeQ).multiply(R_180Y).multiply(restW).normalize();
+  setBoneWorldQuat(bone, _q2);
+}
+
+function solveTwoBoneArmIK(rig, side, scale, bonesArr, quatsArr, idx, yFloor, xShift, handInfo, chestQ) {
+  const sfx = side === 0 ? '.L' : '.R';
+  const shBone = getRigBone(rig, 'shoulder' + sfx);
+  const uaBone = getRigBone(rig, 'upper_arm' + sfx);
+  const faBone = getRigBone(rig, 'forearm' + sfx);
+  const hdBone = getRigBone(rig, 'hand' + sfx);
+  if (!uaBone || !faBone) return;
+
+  // Keep clavicle/shoulder at clean rest local rotation
+  if (shBone) {
+    const rq = avatarState.restLocalQuats.get(normBoneKey('shoulder' + sfx));
+    if (rq) shBone.quaternion.copy(rq);
+    shBone.updateMatrixWorld(true);
+  }
+
+  const slimeUAIdx = 12 + side;
+  const slimeLAIdx = 14 + side;
+
+  let useIK = false;
+  if (handInfo) {
+    uaBone.getWorldPosition(_v0); // S = shoulder world pos
+    _v1.copy(handInfo.pos);
+    _v1.x += xShift;              // T = hand controller world pos
+    const rawDist = _v0.distanceTo(_v1);
+    if (rawDist > 0.03 && rawDist < 1.85) {
+      useIK = true;
+    }
+  }
+
+  if (useIK) {
+    const S = _v0;
+    const T = _v1;
+    const L1 = avatarState.restUpperArmLen[side] * scale;
+    const L2 = avatarState.restForearmLen[side] * scale;
+
+    const ST = _v2.subVectors(T, S);
+    const dRaw = ST.length();
+    const minD = 0.05 * (L1 + L2);
+    const maxD = 0.999 * (L1 + L2);
+    const d = clampVal(dRaw, minD, maxD);
+    const u = _v3.copy(ST).multiplyScalar(1.0 / Math.max(dRaw, 1e-5));
+
+    // Elbow pole from recorded SlimeVR upper arm tail + gentle anatomical bias
+    readBoneEndpoints(bonesArr, idx, slimeUAIdx, yFloor, xShift, _v4, _v5); // _v5 = SlimeVR elbow
+    const rawPole = _v4.subVectors(_v5, S);
+
+    // Anatomical fallback pole: backward (+Z of chest) + outward (-X for L, +X for R) + slightly down
+    const chestBack = _v6.set(0, 0, 1).applyQuaternion(chestQ);
+    const chestOut = _v7.set(side === 0 ? -1 : 1, 0, 0).applyQuaternion(chestQ);
+    const fbPole = _v8.copy(chestBack).multiplyScalar(0.75)
+      .addScaledVector(chestOut, 0.50)
+      .addScaledVector(UP_Y, -0.35);
+    if (fbPole.lengthSq() < 1e-5) fbPole.set(side === 0 ? -0.5 : 0.5, -0.3, 0.8);
+    fbPole.normalize();
+
+    // Project rawPole perpendicular to u
+    rawPole.addScaledVector(u, -rawPole.dot(u));
+    let pole;
+    if (rawPole.lengthSq() > 1e-4) {
+      rawPole.normalize().addScaledVector(fbPole, 0.14);
+      rawPole.addScaledVector(u, -rawPole.dot(u));
+      if (rawPole.lengthSq() > 1e-5) {
+        pole = rawPole.normalize();
+      } else {
+        pole = fbPole.addScaledVector(u, -fbPole.dot(u)).normalize();
+      }
+    } else {
+      fbPole.addScaledVector(u, -fbPole.dot(u));
+      if (fbPole.lengthSq() < 1e-5) {
+        fbPole.set(0, 0, 1).addScaledVector(u, -u.z);
+        if (fbPole.lengthSq() < 1e-5) fbPole.set(1, 0, 0);
+      }
+      pole = fbPole.normalize();
+    }
+
+    // Exact Law of Cosines for elbow position E
+    const cosA = clampVal((L1 * L1 + d * d - L2 * L2) / (2.0 * L1 * d), -1.0, 1.0);
+    const sinA = Math.sqrt(Math.max(0.0, 1.0 - cosA * cosA));
+    const E = _v5.copy(S).addScaledVector(u, L1 * cosA).addScaledVector(pole, L1 * sinA);
+    const T_clamped = _v6.copy(S).addScaledVector(u, d);
+
+    // Direction vectors d1 (shoulder->elbow) and d2 (elbow->wrist)
+    const d1 = _v7.subVectors(E, S).normalize();
+    const d2 = _v8.subVectors(T_clamped, E).normalize();
+
+    // Outward elbow direction perpendicular to d1
+    const elbowOut = new THREE.Vector3().copy(pole).addScaledVector(d1, -pole.dot(d1));
+    if (elbowOut.lengthSq() < 1e-6) {
+      elbowOut.copy(pole);
+    } else {
+      elbowOut.normalize();
+    }
+
+    // Exact verified orthonormal bases matching nikki_momoko.glb rest bone axes:
+    // Left arm:  +Y along bone, -X = elbowOut (+X = inner bend), +Z = eX x eY
+    // Right arm: +Y along bone, +X = elbowOut,                   +Z = eX x eY
+    const eX1 = new THREE.Vector3().copy(elbowOut).multiplyScalar(side === 0 ? -1.0 : 1.0);
+    const eY1 = d1;
+    const eZ1 = new THREE.Vector3().crossVectors(eX1, eY1).normalize();
+    eX1.crossVectors(eY1, eZ1).normalize();
+    _m4.makeBasis(eX1, eY1, eZ1);
+    _q2.setFromRotationMatrix(_m4);
+    setBoneWorldQuat(uaBone, _q2);
+
+    // Forearm stays coplanar with upper arm bend normal eZ1 (zero wrist twist!)
+    const eY2 = d2;
+    const eZ2 = eZ1;
+    const eX2 = new THREE.Vector3().crossVectors(eY2, eZ2).normalize();
+    const eZ2Ortho = new THREE.Vector3().crossVectors(eX2, eY2).normalize();
+    _m4.makeBasis(eX2, eY2, eZ2Ortho);
+    _q2.setFromRotationMatrix(_m4);
+    setBoneWorldQuat(faBone, _q2);
+
+    if (hdBone) {
+      const rq = avatarState.restLocalQuats.get(normBoneKey('hand' + sfx));
+      if (rq) hdBone.quaternion.copy(rq);
+      hdBone.updateMatrixWorld(false);
+    }
+  } else {
+    // Clean fallback to SlimeVR upper/lower arm quaternions (I-pose <-> T-pose offset)
+    const armOff = side === 0 ? ROT_Z_P90 : ROT_Z_M90;
+    readQuat(quatsArr, idx, slimeUAIdx, _q0);
+    const restUA = avatarState.restWorldQuats.get(normBoneKey('upper_arm' + sfx));
+    if (restUA) {
+      _q2.copy(_q0).multiply(armOff).multiply(R_180Y).multiply(restUA).normalize();
+      setBoneWorldQuat(uaBone, _q2);
+    }
+    readQuat(quatsArr, idx, slimeLAIdx, _q0);
+    const restFA = avatarState.restWorldQuats.get(normBoneKey('forearm' + sfx));
+    if (restFA) {
+      _q2.copy(_q0).multiply(armOff).multiply(R_180Y).multiply(restFA).normalize();
+      setBoneWorldQuat(faBone, _q2);
+    }
+    if (hdBone) {
+      const rq = avatarState.restLocalQuats.get(normBoneKey('hand' + sfx));
+      if (rq) hdBone.quaternion.copy(rq);
+      hdBone.updateMatrixWorld(false);
+    }
+  }
+}
+
+function updateAvatarPose(rig, bonesArr, quatsArr, handsData, idx, meta, xShift) {
+  const yFloor = meta.y_floor_m || 0.0;
+  const standEyeH = Math.max(0.85, (meta.stand_hmd_y || 1.65) - yFloor);
+  const scale = clampVal(standEyeH / avatarState.eyeHeightM, 0.7, 2.0);
+
+  rig.group.scale.setScalar(scale);
+  rig.group.position.set(0, 0, 0);
+  rig.group.updateMatrixWorld(false);
+
+  const hipsBone = getRigBone(rig, 'hips');
+  if (!hipsBone) return { dy: 0, scale };
+
+  // 1. Place hips at SlimeVR HIP head position
+  readBoneEndpoints(bonesArr, idx, 5, yFloor, xShift, _v0, _v1);
+  hipsBone.position.set(_v0.x / scale, _v0.y / scale, _v0.z / scale);
+
+  // 2. Retarget torso & head strictly parent -> child
+  const qHip = new THREE.Quaternion();
+  const qWaist = new THREE.Quaternion();
+  const qChest = new THREE.Quaternion();
+  const qHead = new THREE.Quaternion();
+  readQuat(quatsArr, idx, 5, qHip);
+  readQuat(quatsArr, idx, 4, qWaist);
+  readQuat(quatsArr, idx, 3, qChest);
+  readQuat(quatsArr, idx, 0, qHead);
+
+  applySlimeBoneQuat(rig, 'hips', qHip);
+  applySlimeBoneQuat(rig, 'spine', qWaist);
+  applySlimeBoneQuat(rig, 'chest', qChest);
+
+  // Smooth natural neck split between chest and head
+  _q1.copy(qChest).slerp(qHead, 0.5);
+  applySlimeBoneQuat(rig, 'neck', _q1);
+  applySlimeBoneQuat(rig, 'head', qHead);
+
+  // 3. Retarget legs strictly parent -> child
+  readQuat(quatsArr, idx, 6, _q0); applySlimeBoneQuat(rig, 'thigh.L', _q0);
+  readQuat(quatsArr, idx, 8, _q0); applySlimeBoneQuat(rig, 'shin.L', _q0);
+  readQuat(quatsArr, idx, 10, _q0); applySlimeBoneQuat(rig, 'foot.L', _q0);
+  const toeL = getRigBone(rig, 'toeroot.L');
+  if (toeL && avatarState.restLocalQuats.has(normBoneKey('toeroot.L'))) {
+    toeL.quaternion.copy(avatarState.restLocalQuats.get(normBoneKey('toeroot.L')));
+  }
+
+  readQuat(quatsArr, idx, 7, _q0); applySlimeBoneQuat(rig, 'thigh.R', _q0);
+  readQuat(quatsArr, idx, 9, _q0); applySlimeBoneQuat(rig, 'shin.R', _q0);
+  readQuat(quatsArr, idx, 11, _q0); applySlimeBoneQuat(rig, 'foot.R', _q0);
+  const toeR = getRigBone(rig, 'toeroot.R');
+  if (toeR && avatarState.restLocalQuats.has(normBoneKey('toeroot.R'))) {
+    toeR.quaternion.copy(avatarState.restLocalQuats.get(normBoneKey('toeroot.R')));
+  }
+
+  // 4. Clean floor lock & sole-height alignment (feet flush on Y=0 when standing, never underground!)
+  rig.group.updateMatrixWorld(true);
+  const footL = getRigBone(rig, 'foot.L');
+  const footR = getRigBone(rig, 'foot.R');
+  let dy = 0.0;
+  let finalFootMinY = 0.0;
+  if (footL && footR) {
+    footL.getWorldPosition(_v0);
+    footR.getWorldPosition(_v1);
+    let avatarMinSoleY = Math.min(_v0.y, _v1.y) - avatarState.soleOffsetUnscaled * scale;
+    if (toeL && toeR) {
+      toeL.getWorldPosition(_v2);
+      toeR.getWorldPosition(_v3);
+      const toeSoleY = Math.min(_v2.y, _v3.y) - avatarState.toeSoleOffsetUnscaled * scale;
+      avatarMinSoleY = Math.min(avatarMinSoleY, toeSoleY);
+    }
+
+    readBoneEndpoints(bonesArr, idx, 10, yFloor, xShift, _v2, _v3);
+    readBoneEndpoints(bonesArr, idx, 11, yFloor, xShift, _v4, _v5);
+    const rawSlimeFootY = Math.min(_v2.y, _v3.y, _v4.y, _v5.y);
+    const slimeFootClearance = Math.max(0.0, rawSlimeFootY - 0.026);
+
+    const alignW = 1.0 - smoothstep(0.08, 0.28, slimeFootClearance);
+    dy = alignW * clampVal(slimeFootClearance - avatarMinSoleY, -0.18, 0.25);
+    if (avatarMinSoleY + dy < 0.0) {
+      dy = -avatarMinSoleY;
+    }
+    hipsBone.position.y += dy / scale;
+    rig.group.updateMatrixWorld(true);
+    finalFootMinY = avatarMinSoleY + dy;
+  }
+
+  // 5. 2-Bone Analytical Arm IK (using finalized post-floor-lock shoulder world positions!)
+  solveTwoBoneArmIK(rig, 0, scale, bonesArr, quatsArr, idx, yFloor, xShift, handsData[0], qChest);
+  solveTwoBoneArmIK(rig, 1, scale, bonesArr, quatsArr, idx, yFloor, xShift, handsData[1], qChest);
+  rig.group.updateMatrixWorld(true);
+
+  return { dy, scale, footMinY: finalFootMinY };
+}
+
+// ---------------------------------------------------------------------------
+// SlimeVR Octahedral Rig Updater
+// ---------------------------------------------------------------------------
+function placeOctaBone(mesh, p0, p1, widthMult, alignQuat) {
+  _v0.subVectors(p1, p0);
+  const len = _v0.length();
+  if (len < 0.005) {
+    mesh.visible = false;
+    return;
+  }
+  mesh.visible = true;
+  mesh.position.copy(p0);
+  const dir = _v1.copy(_v0).multiplyScalar(1.0 / len);
+
+  if (alignQuat) {
+    // Orient diamond roll cleanly to bone quaternion forward while keeping +Y strictly along (p1 - p0)
+    const refFwd = _v2.set(0, 0, -1).applyQuaternion(alignQuat);
+    refFwd.addScaledVector(dir, -refFwd.dot(dir));
+    if (refFwd.lengthSq() > 1e-4) {
+      const eZ = refFwd.normalize().negate();
+      const eX = _v3.crossVectors(dir, eZ).normalize();
+      eZ.crossVectors(eX, dir).normalize();
+      _m4.makeBasis(eX, dir, eZ);
+      mesh.quaternion.setFromRotationMatrix(_m4);
+    } else {
+      mesh.quaternion.setFromUnitVectors(UP_Y, dir);
+    }
+  } else {
+    mesh.quaternion.setFromUnitVectors(UP_Y, dir);
+  }
+
+  const rad = clampVal(len * 0.095, 0.013, 0.036) * widthMult;
+  const xzScale = rad / 0.11;
+  mesh.scale.set(xzScale, len, xzScale);
+}
+
+function updateSlimeRig(rig, bonesArr, quatsArr, handsData, idx, yFloor, xShift, showHands, translucentOverlay, showHead) {
+  rig.root.visible = true;
+  const wMult = translucentOverlay ? 1.12 : 1.0;
+
+  if (rig.isTranslucent !== translucentOverlay) {
+    rig.isTranslucent = translucentOverlay;
+    const alpha = translucentOverlay ? 0.78 : 1.0;
+    for (const m of [rig.boneMat, rig.bridgeMat, rig.jointMat]) {
+      m.transparent = translucentOverlay;
+      m.opacity = alpha;
+      m.depthWrite = !translucentOverlay;
+      m.needsUpdate = true;
+    }
+  }
+
+  // Cache all 18 bone head/tail endpoints
+  const H = new Array(18);
+  const T = new Array(18);
+  for (let b = 0; b < 18; b++) {
+    H[b] = new THREE.Vector3();
+    T[b] = new THREE.Vector3();
+    readBoneEndpoints(bonesArr, idx, b, yFloor, xShift, H[b], T[b]);
+  }
+
+  // Head + HMD visor
+  rig.headGroup.visible = showHead;
+  if (showHead) {
+    rig.headGroup.position.copy(H[0]);
+    readQuat(quatsArr, idx, 0, rig.headGroup.quaternion);
+  }
+
+  // 15 anatomical bones (1..15)
+  for (let b = 1; b <= 15; b++) {
+    const p0 = H[b];
+    let p1 = T[b];
+    if ((b === 14 || b === 15) && showHands) {
+      const side = b - 14;
+      const h = handsData[side];
+      if (h) {
+        const elbow = T[12 + side];
+        const targetH = _v6.copy(h.pos);
+        targetH.x += xShift;
+        const dH = elbow.distanceTo(targetH);
+        if (dH >= 0.04 && dH <= 0.75) {
+          p0.copy(elbow);
+          p1 = targetH;
+        }
+      }
+    }
+    readQuat(quatsArr, idx, b, _q0);
+    placeOctaBone(rig.boneMeshes[b - 1], p0, p1, wMult, _q0);
+  }
+
+  // 5 pelvis & clavicle connector diamonds
+  const collar = _v7.copy(H[2]).multiplyScalar(0.65).addScaledVector(T[2], 0.35);
+  placeOctaBone(rig.bridgeMeshes[0], T[5], H[6], wMult * 0.85, null);
+  placeOctaBone(rig.bridgeMeshes[1], T[5], H[7], wMult * 0.85, null);
+  placeOctaBone(rig.bridgeMeshes[2], H[6], H[7], wMult * 0.65, null);
+  placeOctaBone(rig.bridgeMeshes[3], collar, H[12], wMult * 0.78, null);
+  placeOctaBone(rig.bridgeMeshes[4], collar, H[13], wMult * 0.78, null);
+
+  // 15 sleek joint spheres
+  const jointSpecs = [
+    [H[1], 0.015], [collar, 0.019], [H[3], 0.021], [H[4], 0.019], [H[5], 0.021],
+    [H[6], 0.018], [H[7], 0.018], [H[16], 0.019], [H[17], 0.019],
+    [T[8], 0.014], [T[9], 0.014], [H[12], 0.016], [H[13], 0.016], [T[12], 0.014], [T[13], 0.014],
+  ];
+  for (let i = 0; i < jointSpecs.length; i++) {
+    const jm = rig.jointMeshes[i];
+    jm.position.copy(jointSpecs[i][0]);
+    jm.scale.setScalar(jointSpecs[i][1] * wMult);
+    jm.visible = true;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Always-On-Top 3D Cross Builder
+// ---------------------------------------------------------------------------
+let crossSegPtr = 0;
+let arrowTipPtr = 0;
+
+function resetCrosses() {
+  crossSegPtr = 0;
+  arrowTipPtr = 0;
+}
+
+function pushCrossLine(p0, p1, c) {
+  if (crossSegPtr >= MAX_CROSS_SEGS) return;
+  const i = crossSegPtr * 6;
+  crossPosArr[i + 0] = p0.x; crossPosArr[i + 1] = p0.y; crossPosArr[i + 2] = p0.z;
+  crossPosArr[i + 3] = p1.x; crossPosArr[i + 4] = p1.y; crossPosArr[i + 5] = p1.z;
+  crossColArr[i + 0] = c[0]; crossColArr[i + 1] = c[1]; crossColArr[i + 2] = c[2];
+  crossColArr[i + 3] = c[0]; crossColArr[i + 4] = c[1]; crossColArr[i + 5] = c[2];
+  crossSegPtr++;
+}
+
+function push3DOrientationCross(pos, quat, armLen, fwdLen, xCol, yCol, fCol, tipMat) {
+  const rx = _v0.set(1, 0, 0).applyQuaternion(quat);
+  const ry = _v1.set(0, 1, 0).applyQuaternion(quat);
+  const rf = _v2.set(0, 0, -1).applyQuaternion(quat); // SlimeVR forward = -Z
+
+  // +X and +Y thin orthogonal cross arms (centered slightly through origin for crispness)
+  _v3.copy(pos).addScaledVector(rx, armLen);
+  pushCrossLine(pos, _v3, xCol);
+  _v3.copy(pos).addScaledVector(ry, armLen);
+  pushCrossLine(pos, _v3, yCol);
+
+  // Longer bright -Z forward needle + chevron wings
+  const tip = _v3.copy(pos).addScaledVector(rf, fwdLen);
+  pushCrossLine(pos, tip, fCol);
+
+  const bk = fwdLen * 0.22;
+  const wd = fwdLen * 0.11;
+  _v4.copy(tip).addScaledVector(rf, -bk);
+  _v5.copy(_v4).addScaledVector(rx, wd);
+  pushCrossLine(tip, _v5, fCol);
+  _v5.copy(_v4).addScaledVector(rx, -wd);
+  pushCrossLine(tip, _v5, fCol);
+
+  // Tiny solid always-on-top forward cone tip so heading pops over any texture
+  if (tipMat && arrowTipPtr < arrowTipPool.length) {
+    const cone = arrowTipPool[arrowTipPtr++];
+    cone.material = tipMat;
+    cone.position.copy(tip);
+    cone.quaternion.setFromUnitVectors(UP_Y, rf);
+    cone.visible = true;
+  }
+}
+
+function addActorCrosses(bonesArr, quatsArr, idx, yFloor, xShift, avatarRig, isOnline) {
+  const xCol = isOnline ? [0.95, 0.45, 0.12] : [0.04, 0.56, 0.96];
+  const yCol = isOnline ? [0.96, 0.70, 0.10] : [0.06, 0.74, 0.76];
+  const fCol = isOnline ? [1.00, 0.28, 0.00] : [0.00, 0.66, 1.00];
+  const tipMat = isOnline ? onArrowMat : refArrowMat;
+
+  function jointPos(boneName, slimeIdx, useTail, useMid) {
+    const b = getRigBone(avatarRig, boneName);
+    if (b) {
+      const p = new THREE.Vector3();
+      b.getWorldPosition(p);
+      return p;
+    }
+    const h = new THREE.Vector3(), t = new THREE.Vector3();
+    readBoneEndpoints(bonesArr, idx, slimeIdx, yFloor, xShift, h, t);
+    if (useMid) return h.add(t).multiplyScalar(0.5);
+    return useTail ? t : h;
+  }
+
+  const specs = [
+    { p: jointPos('shin.L',    16, false, false), bq: 6,  arm: 0.068, fwd: 0.165 }, // L_KNEE
+    { p: jointPos('shin.R',    17, false, false), bq: 7,  arm: 0.068, fwd: 0.165 }, // R_KNEE
+    { p: jointPos('chest',      3, false, true),  bq: 3,  arm: 0.064, fwd: 0.160 }, // CHEST
+    { p: jointPos('spine',      4, false, true),  bq: 4,  arm: 0.056, fwd: 0.135 }, // WAIST
+    { p: jointPos('hips',       5, false, false), bq: 5,  arm: 0.064, fwd: 0.155 }, // HIP
+    { p: jointPos('foot.L',     8, true,  false), bq: 8,  arm: 0.048, fwd: 0.120 }, // L_ANKLE
+    { p: jointPos('foot.R',     9, true,  false), bq: 9,  arm: 0.048, fwd: 0.120 }, // R_ANKLE
+    { p: jointPos('forearm.L', 12, true,  false), bq: 12, arm: 0.044, fwd: 0.105 }, // L_ELBOW
+    { p: jointPos('forearm.R', 13, true,  false), bq: 13, arm: 0.044, fwd: 0.105 }, // R_ELBOW
+  ];
+
+  for (const s of specs) {
+    readQuat(quatsArr, idx, s.bq, _q0);
+    push3DOrientationCross(s.p, _q0, s.arm, s.fwd, xCol, yCol, fCol, tipMat);
+  }
+}
+
+function finalizeCrosses() {
+  crossGeo.attributes.position.needsUpdate = true;
+  crossGeo.attributes.color.needsUpdate = true;
+  crossGeo.setDrawRange(0, crossSegPtr * 2);
+  crossLines.visible = crossSegPtr > 0;
+  for (let i = arrowTipPtr; i < arrowTipPool.length; i++) {
+    arrowTipPool[i].visible = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Camera Follow Hips + Presets
+// ---------------------------------------------------------------------------
+let cameraInitializedForSession = false;
+let lastFollowX = 0;
+let lastFollowZ = 0;
+let hasLastFollow = false;
+let suppressControlsChange = false;
+let isRendering = false;
+
+function computeFocusXZ(st) {
+  if (!st || !st.data || !st.meta) return { x: 0, z: 0 };
+  const idx = st.curIdx;
+  const split = st.splitOffset || 0;
+  if (st.showRef && st.showOn) {
+    const o = (idx * 18 + 5) * 6;
+    const rx = st.data.ref_bones[o + 0];
+    const rz = st.data.ref_bones[o + 2];
+    const ox = st.data.on_bones[o + 0] + split;
+    const oz = st.data.on_bones[o + 2];
+    return { x: 0.5 * (rx + ox), z: 0.5 * (rz + oz) };
+  }
+  const src = st.showRef ? st.data.ref_bones : st.data.on_bones;
+  const o = (idx * 18 + 5) * 6;
+  return {
+    x: src[o + 0] + (!st.showRef && st.showOn ? split : 0),
+    z: src[o + 2],
+  };
+}
+
+function computeActorFacingYaw(st) {
+  if (!st || !st.data || !st.data.ref_quats) return Math.PI;
+  const srcQ = st.showRef ? st.data.ref_quats : st.data.on_quats;
+  readQuat(srcQ, st.curIdx, 5, _q0);
+  _v0.set(0, 0, -1).applyQuaternion(_q0);
+  const h = Math.hypot(_v0.x, _v0.z);
+  if (h < 1e-3) return Math.PI;
+  return Math.atan2(_v0.x, _v0.z);
+}
+
+function applyCameraPreset(preset, st) {
+  resizeRenderer();
+  const focus = computeFocusXZ(st);
+  const split = (st && st.showRef && st.showOn) ? (st.splitOffset || 0) : 0;
+  const faceYaw = computeActorFacingYaw(st);
+
+  // Aspect-aware studio framing so both avatars + floor rings + tags clear top/bottom HUD cleanly
+  const aspect = Math.max(0.5, camera.aspect || 0.75);
+  const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
+  const distV = 1.24 / tanHalfFov; // ~3.40 m vertical clearance for full standing avatar + HUD margins
+  const neededW = split > 0.05 ? (1.10 + split * 1.12) : 1.05;
+  const distH = (neededW * 0.5) / (tanHalfFov * aspect);
+  const baseDist = clampVal(Math.max(distV, distH), 3.15, 5.4);
+
+  let yaw = faceYaw + 0.44;
+  let pitch = 0.19;
+  let dist = baseDist;
+
+  if (preset === 'front') {
+    yaw = faceYaw;
+    pitch = 0.13;
+    dist = baseDist;
+  } else if (preset === 'side') {
+    yaw = faceYaw + Math.PI * 0.5;
+    pitch = 0.13;
+    dist = clampVal(distV * 0.96, 2.85, 4.2);
+  } else if (preset === 'top') {
+    yaw = faceYaw;
+    pitch = 1.38;
+    dist = baseDist * 1.02;
+  } else if (preset === 'reset' || preset === '34') {
+    yaw = faceYaw + 0.44;
+    pitch = 0.19;
+    dist = baseDist;
+    if (st) {
+      st.followHips = true;
+      const chk = document.getElementById('chkFollowHips');
+      if (chk) chk.checked = true;
+    }
+  }
+
+  const tgtY = 0.88;
+  controls.target.set(focus.x, tgtY, focus.z);
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  camera.position.set(
+    focus.x + dist * cp * Math.sin(yaw),
+    tgtY + dist * sp,
+    focus.z + dist * cp * Math.cos(yaw)
+  );
+  lastFollowX = focus.x;
+  lastFollowZ = focus.z;
+  hasLastFollow = true;
+  cameraInitializedForSession = true;
+  suppressControlsChange = true;
+  controls.update();
+  suppressControlsChange = false;
+  renderScene(st);
+}
+
+// ---------------------------------------------------------------------------
+// Main 3D Render Pipeline
+// ---------------------------------------------------------------------------
+function resizeRenderer() {
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  if (w < 20 || h < 20) return false;
+  const needResize = (
+    Math.abs(renderer.domElement.width - Math.round(w * renderer.getPixelRatio())) > 1 ||
+    Math.abs(renderer.domElement.height - Math.round(h * renderer.getPixelRatio())) > 1
+  );
+  if (needResize) {
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+  }
+  return true;
+}
+
+const debugSnapshot = {
+  ready: false,
+  avatarAvailable: false,
+  avatarLoaded: false,
+  avatarLoadMs: 0,
+  viewMode: 'rig',
+  splitOffset: 0,
+  refHipsWorld: null,
+  onHipsWorld: null,
+  refKneeWorld: null,
+  onKneeWorld: null,
+  refFootMinY: null,
+  onFootMinY: null,
+  lastRenderMs: 0,
+};
+window.__shark3dDebug = debugSnapshot;
+
+function renderScene(st) {
+  if (isRendering) return;
+  isRendering = true;
+  try {
+    renderSceneInner(st);
+  } finally {
+    isRendering = false;
+  }
+}
+
+function renderSceneInner(st) {
+  const tStart = performance.now();
+  if (!resizeRenderer()) return;
+
+  const hasData = !!(st && st.data && st.meta);
+  const idx = hasData ? st.curIdx : 0;
+  const yFloor = hasData ? (st.meta.y_floor_m || 0.0) : 0.0;
+  const split = st ? (st.splitOffset || 0.0) : 0.0;
+  const useAvatar = !!(st && st.viewMode === 'avatar' && avatarState.available && avatarState.loaded);
+
+  // Follow hips tracking (smooth delta shift so OrbitControls never fights user!)
+  if (hasData && st.followHips) {
+    const focus = computeFocusXZ(st);
+    if (!cameraInitializedForSession) {
+      isRendering = false;
+      applyCameraPreset('34', st);
+      return;
+    }
+    if (hasLastFollow) {
+      const dx = focus.x - lastFollowX;
+      const dz = focus.z - lastFollowZ;
+      if (Math.abs(dx) > 1e-6 || Math.abs(dz) > 1e-6) {
+        controls.target.x += dx;
+        controls.target.z += dz;
+        camera.position.x += dx;
+        camera.position.z += dz;
+      }
+    }
+    controls.target.y = 0.88;
+    lastFollowX = focus.x;
+    lastFollowZ = focus.z;
+    hasLastFollow = true;
+  }
+
+  suppressControlsChange = true;
+  controls.update();
+  suppressControlsChange = false;
+
+  // Keep studio floor grid centered smoothly under camera target XZ
+  floorGridMesh.position.set(controls.target.x, 0, controls.target.z);
+  floorGridUniforms.uCenter.value.set(controls.target.x, controls.target.z);
+
+  // Hide everything by default
+  if (avatarState.ref) avatarState.ref.group.visible = false;
+  if (avatarState.on) avatarState.on.group.visible = false;
+  refSlimeRig.root.visible = false;
+  onSlimeRig.root.visible = false;
+  refFloorRing.visible = false;
+  onFloorRing.visible = false;
+  refTagSprite.visible = false;
+  onTagSprite.visible = false;
+  diffLineMesh.visible = false;
+  kneeDiffPins[0].visible = false;
+  kneeDiffPins[1].visible = false;
+  for (const p of refPucks) p.visible = false;
+  for (const p of onPucks) p.visible = false;
+  for (const c of ctrlVisuals) c.visible = false;
+  tetherLines.visible = false;
+  resetCrosses();
+
+  if (hasData) {
+    const handsData = readHands(st.data.hands, idx, yFloor);
+    const isOverlay = (split < 0.05 && st.showRef && st.showOn);
+    const showMarkers = useAvatar || (split >= 0.05 && st.showRef && st.showOn);
+    let refDy = 0.0;
+    let onDy = 0.0;
+
+    if (useAvatar) {
+      if (st.showRef && avatarState.ref) {
+        avatarState.ref.group.visible = true;
+        setAvatarGhost(avatarState.ref, false);
+        const res = updateAvatarPose(avatarState.ref, st.data.ref_bones, st.data.ref_quats, handsData, idx, st.meta, 0.0);
+        refDy = res.dy;
+        debugSnapshot.refFootMinY = res.footMinY;
+      }
+      if (st.showOn && avatarState.on) {
+        avatarState.on.group.visible = true;
+        setAvatarGhost(avatarState.on, isOverlay);
+        const res = updateAvatarPose(avatarState.on, st.data.on_bones, st.data.on_quats, handsData, idx, st.meta, split);
+        onDy = res.dy;
+        debugSnapshot.onFootMinY = res.footMinY;
+      }
+    } else {
+      if (st.showRef) {
+        updateSlimeRig(refSlimeRig, st.data.ref_bones, st.data.ref_quats, handsData, idx, yFloor, 0.0, st.showHands, false, true);
+      }
+      if (st.showOn) {
+        const showOnHead = (!st.showRef || split >= 0.05);
+        updateSlimeRig(onSlimeRig, st.data.on_bones, st.data.on_quats, handsData, idx, yFloor, split, st.showHands, isOverlay, showOnHead);
+      }
+
+      // Yellow joint-diff connector lines & knee diff pins in Overlay mode ONLY
+      if (isOverlay) {
+        const diffJoints = [
+          { b: 3, tail: false, pin: -1 }, { b: 4, tail: false, pin: -1 }, { b: 5, tail: false, pin: -1 },
+          { b: 16, tail: false, pin: 0 }, { b: 17, tail: false, pin: 1 },
+          { b: 8, tail: true, pin: -1 },  { b: 9, tail: true, pin: -1 },
+          { b: 10, tail: true, pin: -1 }, { b: 11, tail: true, pin: -1 },
+          { b: 12, tail: true, pin: -1 }, { b: 13, tail: true, pin: -1 },
+        ];
+        let dp = 0;
+        for (const dj of diffJoints) {
+          readBoneEndpoints(st.data.ref_bones, idx, dj.b, yFloor, 0.0, _v0, _v1);
+          readBoneEndpoints(st.data.on_bones, idx, dj.b, yFloor, 0.0, _v2, _v3);
+          const rp = dj.tail ? _v1 : _v0;
+          const op = dj.tail ? _v3 : _v2;
+          const sep = rp.distanceTo(op);
+          if (sep > 0.005 && dp + 2 <= MAX_DIFF_VERTS) {
+            diffLinePos[dp * 3 + 0] = rp.x; diffLinePos[dp * 3 + 1] = rp.y; diffLinePos[dp * 3 + 2] = rp.z; dp++;
+            diffLinePos[dp * 3 + 0] = op.x; diffLinePos[dp * 3 + 1] = op.y; diffLinePos[dp * 3 + 2] = op.z; dp++;
+            if (dj.pin >= 0 && sep > 0.015) {
+              const pin = kneeDiffPins[dj.pin];
+              pin.visible = true;
+              pin.position.copy(rp).add(op).multiplyScalar(0.5);
+              _v4.subVectors(op, rp).normalize();
+              pin.quaternion.setFromUnitVectors(UP_Y, _v4);
+              pin.scale.set(1, sep, 1);
+            }
+          }
+        }
+        diffLineGeo.attributes.position.needsUpdate = true;
+        diffLineGeo.setDrawRange(0, dp);
+        diffLineMesh.visible = dp > 0;
+      }
+    }
+
+    // Floor rings + floating REF/ONLINE pills
+    if (showMarkers) {
+      if (st.showRef) {
+        const refHips = useAvatar ? getRigBone(avatarState.ref, 'hips') : null;
+        const refHead = useAvatar ? getRigBone(avatarState.ref, 'head') : null;
+        if (refHips && refHead) {
+          refHips.getWorldPosition(_v0);
+          refHead.getWorldPosition(_v1);
+        } else {
+          readBoneEndpoints(st.data.ref_bones, idx, 5, yFloor, 0.0, _v0, _v2);
+          readBoneEndpoints(st.data.ref_bones, idx, 0, yFloor, 0.0, _v1, _v2);
+        }
+        refFloorRing.position.set(_v0.x, 0.003, _v0.z);
+        refFloorRing.visible = true;
+        refTagSprite.position.set(_v1.x, _v1.y + (useAvatar ? 0.36 : 0.24), _v1.z);
+        refTagSprite.visible = true;
+      }
+      if (st.showOn) {
+        const onHips = useAvatar ? getRigBone(avatarState.on, 'hips') : null;
+        const onHead = useAvatar ? getRigBone(avatarState.on, 'head') : null;
+        if (onHips && onHead) {
+          onHips.getWorldPosition(_v0);
+          onHead.getWorldPosition(_v1);
+        } else {
+          readBoneEndpoints(st.data.on_bones, idx, 5, yFloor, split, _v0, _v2);
+          readBoneEndpoints(st.data.on_bones, idx, 0, yFloor, split, _v1, _v2);
+        }
+        onFloorRing.position.set(_v0.x, 0.003, _v0.z);
+        onFloorRing.visible = true;
+        onTagSprite.position.set(_v1.x, _v1.y + (useAvatar ? 0.36 : 0.24), _v1.z);
+        // Slightly offset tag when overlaid at 0m so REF and ONLINE tags never cover each other
+        if (isOverlay && st.showRef) {
+          onTagSprite.position.y += 0.11;
+        }
+        onTagSprite.visible = true;
+      }
+    }
+
+    // Always-on-top 3D Orientation Crosses
+    if (st.showAxes) {
+      if (st.showRef) {
+        addActorCrosses(st.data.ref_bones, st.data.ref_quats, idx, yFloor, 0.0, useAvatar ? avatarState.ref : null, false);
+      }
+      if (st.showOn) {
+        addActorCrosses(st.data.on_bones, st.data.on_quats, idx, yFloor, split, useAvatar ? avatarState.on : null, true);
+      }
+    }
+
+    // VR Controllers (at Ref +0 and at Online +split when split >= 0.05 or Ref hidden)
+    if (st.showHands) {
+      const showRefHands = st.showRef;
+      const showOnHands = st.showOn && (split >= 0.05 || !st.showRef);
+      for (let side = 0; side < 2; side++) {
+        const h = handsData[side];
+        if (!h) continue;
+        if (showRefHands) {
+          const cv = ctrlVisuals[side];
+          cv.position.copy(h.pos);
+          cv.quaternion.copy(h.quat);
+          cv.visible = true;
+          if (st.showAxes) {
+            push3DOrientationCross(h.pos, h.quat, 0.036, 0.068, [0.75, 0.84, 0.92], [0.75, 0.84, 0.92], [0.85, 0.95, 1.0], handArrowMat);
+          }
+        }
+        if (showOnHands) {
+          const cv = ctrlVisuals[2 + side];
+          cv.position.copy(h.pos);
+          cv.position.x += split;
+          cv.quaternion.copy(h.quat);
+          cv.visible = true;
+          if (st.showAxes) {
+            _v6.copy(h.pos); _v6.x += split;
+            push3DOrientationCross(_v6, h.quat, 0.036, 0.068, [0.92, 0.82, 0.72], [0.92, 0.82, 0.72], [1.0, 0.88, 0.75], handArrowMat);
+          }
+        }
+      }
+    }
+
+    // Physical Tracker Straps + Tethers
+    if (st.showStraps) {
+      const mode6t = !!(st.meta && st.meta.mode_6t);
+      let tPtr = 0;
+      function updateStrapsFor(pucks, imuArr, bonesArr, quatsArr, xShift, yShift, colRGB) {
+        if (!imuArr) return;
+        for (let k = 0; k < 9; k++) {
+          if (mode6t && (k === 1 || k === 7 || k === 8)) continue;
+          const io = (idx * 9 + k) * 3;
+          const px = imuArr[io + 0] + xShift;
+          const py = imuArr[io + 1] - yFloor + yShift;
+          const pz = imuArr[io + 2];
+          if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz)) continue;
+          const bi = SLOT_TO_BONE_9[k];
+          const pk = pucks[k];
+          pk.position.set(px, py, pz);
+          readQuat(quatsArr, idx, bi, pk.quaternion);
+          pk.visible = true;
+
+          readBoneEndpoints(bonesArr, idx, bi, yFloor, xShift, _v0, _v1);
+          const mx = 0.5 * (_v0.x + _v1.x);
+          const my = 0.5 * (_v0.y + _v1.y) + yShift;
+          const mz = 0.5 * (_v0.z + _v1.z);
+          if (tPtr < 20) {
+            const o = tPtr * 6;
+            tetherPosArr[o + 0] = mx; tetherPosArr[o + 1] = my; tetherPosArr[o + 2] = mz;
+            tetherPosArr[o + 3] = px; tetherPosArr[o + 4] = py; tetherPosArr[o + 5] = pz;
+            tetherColArr[o + 0] = colRGB[0]; tetherColArr[o + 1] = colRGB[1]; tetherColArr[o + 2] = colRGB[2];
+            tetherColArr[o + 3] = colRGB[0]; tetherColArr[o + 4] = colRGB[1]; tetherColArr[o + 5] = colRGB[2];
+            tPtr++;
+          }
+        }
+      }
+      if (st.showRef) {
+        updateStrapsFor(refPucks, st.data.ref_imu_pos, st.data.ref_bones, st.data.ref_quats, 0.0, useAvatar ? refDy : 0.0, [0.22, 0.65, 0.95]);
+      }
+      if (st.showOn) {
+        updateStrapsFor(onPucks, st.data.on_imu_pos, st.data.on_bones, st.data.on_quats, split, useAvatar ? onDy : 0.0, [0.96, 0.52, 0.22]);
+      }
+      tetherGeo.attributes.position.needsUpdate = true;
+      tetherGeo.attributes.color.needsUpdate = true;
+      tetherGeo.setDrawRange(0, tPtr * 2);
+      tetherLines.visible = tPtr > 0;
+    }
+
+    // Update debug telemetry
+    if (useAvatar && avatarState.ref && avatarState.on) {
+      const rp = new THREE.Vector3(), op = new THREE.Vector3();
+      const rk = new THREE.Vector3(), ok = new THREE.Vector3();
+      const rh = getRigBone(avatarState.ref, 'hips');
+      const oh = getRigBone(avatarState.on, 'hips');
+      const rkn = getRigBone(avatarState.ref, 'shin.L');
+      const okn = getRigBone(avatarState.on, 'shin.L');
+      if (rh) { rh.getWorldPosition(rp); debugSnapshot.refHipsWorld = [rp.x, rp.y, rp.z]; }
+      if (oh) { oh.getWorldPosition(op); debugSnapshot.onHipsWorld = [op.x, op.y, op.z]; }
+      if (rkn) { rkn.getWorldPosition(rk); debugSnapshot.refKneeWorld = [rk.x, rk.y, rk.z]; }
+      if (okn) { okn.getWorldPosition(ok); debugSnapshot.onKneeWorld = [ok.x, ok.y, ok.z]; }
+      const reqBones = ['hips','spine','chest','neck','head','thigh.L','shin.L','foot.L','thigh.R','shin.R','foot.R','shoulder.L','upper_arm.L','forearm.L','hand.L','shoulder.R','upper_arm.R','forearm.R','hand.R'];
+      debugSnapshot.matchedHumanoidBones = reqBones.filter((bn) => !!getRigBone(avatarState.ref, bn)).length + '/' + reqBones.length;
+    }
+  }
+
+  finalizeCrosses();
+  renderer.render(scene, camera);
+
+  debugSnapshot.ready = true;
+  debugSnapshot.avatarAvailable = avatarState.available;
+  debugSnapshot.avatarLoaded = avatarState.loaded;
+  debugSnapshot.avatarLoadMs = avatarState.loadMs;
+  debugSnapshot.viewMode = st ? st.viewMode : 'rig';
+  debugSnapshot.splitOffset = split;
+  debugSnapshot.lastRenderMs = Math.round((performance.now() - tStart) * 100) / 100;
+}
+
+// Smooth OrbitControls interaction loop
+let orbitAnimating = false;
+controls.addEventListener('start', () => { orbitAnimating = true; });
+controls.addEventListener('end', () => {
+  setTimeout(() => { orbitAnimating = false; }, 350);
+});
+controls.addEventListener('change', () => {
+  if (suppressControlsChange) return;
+  // Detect manual right-drag XZ pan and auto-disable Follow Hips cleanly
+  const st = window.__sharkState;
+  if (st && st.followHips && hasLastFollow) {
+    const panDist = Math.hypot(controls.target.x - lastFollowX, controls.target.z - lastFollowZ);
+    if (panDist > 0.08) {
+      st.followHips = false;
+      const chk = document.getElementById('chkFollowHips');
+      if (chk) chk.checked = false;
+    }
+  }
+  if (!st || !st.playing) {
+    renderScene(st);
+  }
+});
+
+function dampingLoop() {
+  if (orbitAnimating) {
+    controls.update();
+    renderScene(window.__sharkState);
+  }
+  requestAnimationFrame(dampingLoop);
+}
+requestAnimationFrame(dampingLoop);
+
+// Expose clean Shark3D API to the main viewer script
+window.Shark3D = {
+  ready: true,
+  render: (st) => renderScene(st),
+  resize: () => {
+    resizeRenderer();
+    renderScene(window.__sharkState);
+  },
+  setCameraPreset: (preset, st) => applyCameraPreset(preset, st || window.__sharkState),
+  onSessionLoaded: (st) => {
+    cameraInitializedForSession = false;
+    hasLastFollow = false;
+    applyCameraPreset('34', st || window.__sharkState);
+  },
+  getDebug: () => debugSnapshot,
+};
+
+// Boot Three.js viewport & probe optional local avatar GLB
+resizeRenderer();
+initAvatarAssets();
+if (window.__sharkState && window.__sharkState.data) {
+  applyCameraPreset('34', window.__sharkState);
+} else {
+  renderScene(window.__sharkState);
+}
 </script>
 </body>
 </html>

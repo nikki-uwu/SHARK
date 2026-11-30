@@ -466,3 +466,15 @@ Ordered to minimize rework and keep every code change diff-gated against a froze
   - **CMU `120 Hz` SIL (`run_cmu_sil_check.py --full`):** **`27/27` PASS** (`100.00%` exact passthrough, `0.000 deg` RMSE, `0.000 ms` lag, `0.000 mm` stretch).
   - **Research & Lessons Promoted:** Full `023041` audit, Offline Ref continuity / `+20.5 deg` static `R_SH` twist findings, active-wear grounded-shin ZARU `NO-GO`, and tools independence audit documented in [023041_HEADING_AND_STILLNESS_AUDIT_20261130.md](results/research/023041_HEADING_AND_STILLNESS_AUDIT_20261130.md) and [LESSONS_LEARNED.md](LESSONS_LEARNED.md).
   - **Staged Artifacts:** `dist\slimevr.jar` (both repos: **`28,717,248` B**, SHA-256 `A524F0AD5A7525CF8A4843FE91A7F453C5331C3E6F6363E1F6B19C03A19DFC37`), `SlimeVR_Custom_Portable_86f57c0e.zip` (**`49,289,874` B** / `47.01 MiB`, SHA-256 `E1C49FF159CF17A66B37D1EA876F6A3BAB62F9D71AF7463D209234EFDD506772`), and `SlimeVR_Custom_Portable_Linux_x64_86f57c0e.tar.gz` (**`164,260,474` B** / `156.65 MiB`, SHA-256 `ABA17345962D699EBF059EC2AE92E5136FA724500B4E0A9CDBAE7E9D222A9FF8`). Pushed `SlimeVR-Server` `alpha/v1 @ 86f57c0e3` and `SHARK` `main` to `origin` and synced to DGX Spark.
+
+---
+
+## Replay Viewer Upgrade, 74-Citation Biomechanics Survey & Prior-Art Attribution (2026-11-30 CET)
+
+- **SHARK Replay Viewer Upgrade (`tools/shark_replay_viewer.py` `2222 L`, `tools/shark_replay_viewer.html` `4448 L`, offline MIT `tools/vendor/` Three.js r170):**
+  - Added 3 live online learning-gate strips (`On Heading Learn`, `On Offset Learn`, `On Mount Learn`) synced with replay playback and divergence inspection.
+  - Added authentic SlimeVR octahedral rig mode, optional local-only unlit `.glb` avatar mode with 2-bone VR controller arm IK, a `0..1.5 m` side-by-side split slider, and always-on-top 3D joint orientation crosses.
+  - Bundled offline MIT Three.js r170 modules under `tools/vendor/` (`three.module.min.js`, `controls/OrbitControls.js`, `loaders/GLTFLoader.js`, `utils/BufferGeometryUtils.js`, `LICENSE`); strictly zero personal avatar assets in git, with clean automatic fallback to the SlimeVR octahedral rig when no local `.glb` is present.
+- **Biomechanics Prior-Art Survey, Physical-Limits Attribution & `alpha/v2` Queue (`1b63120`, `33062ad`):**
+  - Completed and pushed the 74-citation magnetometer-free biomechanics & knee-hinge mounting survey in [KNEE_HINGE_MOUNTING_AND_BIOMECHANICS_SURVEY_20261130.md](results/research/KNEE_HINGE_MOUNTING_AND_BIOMECHANICS_SURVEY_20261130.md) (`544 L`, `106,446 B`), plus updated [LESSONS_LEARNED.md](LESSONS_LEARNED.md) and [README.md](README.md) with 3-DOF torso physical-wall bounds and biomechanics prior-art attribution (`1b63120`, `33062ad`).
+  - Parked sequential anchor-to-anchor 3D PCB gyro-bias learning (Allan-SNR deadbanded) and die-temperature feedforward in [HANDOFF.md](HANDOFF.md) under the `alpha/v2` queue.

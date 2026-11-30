@@ -50,8 +50,9 @@ from compare_live_vs_reference import (  # noqa: E402
     _unpack_live_flags,
     load_live_pose_bin,
 )
-from forensic_reconstruct import wrap_deg  # noqa: E402
+from forensic_reconstruct import q_to_mat, wrap_deg  # noqa: E402
 from offline_pose_reconstructor import BONE_NAMES, BONE_TO_IMU  # noqa: E402
+from read_highrate_rec import HEADER_BYTES as SLIMEBIN_REC_HEADER_BYTES, REC_DTYPE as SLIMEBIN_REC_DTYPE  # noqa: E402
 from plot_ref_seeded_divergence import (  # noqa: E402
     EDGE_NAMES_9,
     EDGE_SHORT_LABELS,
@@ -73,6 +74,11 @@ BUNDLES_CACHE_DIR = VIEWER_CACHE_DIR / "bundles"
 EQUALIZE_CACHE_DIR = VIEWER_CACHE_DIR / "equalize"
 ANNOTATIONS_PATH = VIEWER_CACHE_DIR / "annotations.json"
 
+VENDOR_DIR = TOOLS_DIR / "vendor"
+AVATAR_DIR = VIEWER_CACHE_DIR / "avatar"
+AVATAR_GLB_PATH = AVATAR_DIR / "nikki_momoko.glb"
+AVATAR_INFO_PATH = AVATAR_DIR / "glb_info.json"
+
 DEFAULT_JDK_DIR = Path(r"E:\Development\SlimeVR\SlimeVR-Server\.tooling\jdk\jdk-17.0.21.1+2")
 DEFAULT_JAR = PROJ_ROOT / "dist" / "slimevr.jar"
 ETALON_RUNNER_JAVA = TOOLS_DIR / "EtalonReplayRunner.java"
@@ -83,7 +89,7 @@ VIEWER_HTML_PATH = TOOLS_DIR / "shark_replay_viewer.html"
 SLIMEBIN_MAGIC = b"SLIMEHR1"
 SLIMEBIN_HEADER_BYTES = 32
 SLIMEBIN_RECORD_BYTES = 776
-BUNDLE_SCHEMA_VERSION = 2
+BUNDLE_SCHEMA_VERSION = 4
 
 SAFE_REC_RE = re.compile(r"^[A-Za-z0-9_\-\.]+$")
 
@@ -607,6 +613,9 @@ BINARY_ARRAY_ORDER: tuple[tuple[str, tuple[int, ...]], ...] = (
     ("ref_obs_strap", (9,)),
     ("ref_obs_mount", (9,)),
     ("ref_obs_pose", (9,)),
+    ("on_heading_learn", (9,)),
+    ("on_offset_learn", (9,)),
+    ("on_mount_learn", (9,)),
     ("on_svf_info", (9,)),
     ("on_edge_eig", (9,)),
     ("on_mount_gate", (9,)),
@@ -615,6 +624,11 @@ BINARY_ARRAY_ORDER: tuple[tuple[str, tuple[int, ...]], ...] = (
     ("on_global_gate", (2,)),
     ("ref_bones", (18, 6)),
     ("on_bones", (18, 6)),
+    ("ref_quats", (18, 4)),
+    ("on_quats", (18, 4)),
+    ("hands", (2, 8)),
+    ("ref_imu_pos", (9, 3)),
+    ("on_imu_pos", (9, 3)),
     ("knee_metrics", (3,)),
 )
 
@@ -654,11 +668,607 @@ def _compute_knee_metrics(ref_bones: np.ndarray, on_bones: np.ndarray) -> np.nda
     return out
 
 
+_EDGE_PAIRS_9: tuple[tuple[int, int], ...] = (
+    (0, 1),  # E0 HIP->WAIST
+    (1, 2),  # E1 WAIST->CHEST
+    (0, 3),  # E2 HIP->L_TH
+    (0, 4),  # E3 HIP->R_TH
+    (3, 5),  # E4 L_TH->L_SH
+    (4, 6),  # E5 R_TH->R_SH
+    (2, 7),  # E6 CH->L_UA
+    (2, 8),  # E7 CH->R_UA
+    (0, 2),  # E8 HIP->CHEST
+)
+
+
+def _boxcar_mean(x: np.ndarray, win: int) -> np.ndarray:
+    """Fast O(N) centered boxcar moving average along axis 0."""
+    n = x.shape[0]
+    if win <= 1 or n == 0:
+        return x.astype(np.float64, copy=False)
+    pad_l = win // 2
+    pad_r = win - 1 - pad_l
+    if x.ndim == 1:
+        xp = np.pad(x.astype(np.float64, copy=False), (pad_l, pad_r), mode="edge")
+        cs = np.empty(len(xp) + 1, dtype=np.float64)
+        cs[0] = 0.0
+        np.cumsum(xp, out=cs[1:])
+        return (cs[win:] - cs[:-win]) / float(win)
+    xp = np.pad(x.astype(np.float64, copy=False), ((pad_l, pad_r), (0, 0)), mode="edge")
+    cs = np.zeros((xp.shape[0] + 1, xp.shape[1]), dtype=np.float64)
+    np.cumsum(xp, axis=0, out=cs[1:])
+    return (cs[win:] - cs[:-win]) / float(win)
+
+
+def _boxcar_max_bool(mask: np.ndarray, win: int) -> np.ndarray:
+    """Fast O(N) centered dilation of boolean/float mask along axis 0."""
+    if win <= 1 or mask.shape[0] == 0:
+        return mask.astype(bool, copy=False)
+    return _boxcar_mean(mask.astype(np.float64), win) > (0.5 / float(win))
+
+
+def _wrap_rad_np(a: np.ndarray) -> np.ndarray:
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def _compute_online_learning_gates(
+    live: dict[str, Any],
+    live_idx: np.ndarray,
+    slimebin_path: Path | None,
+    stand_hmd_y: float = 1.60,
+    mode_6t: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute the 3 live Online Learning-Gate strips (0..1, float32) at `live_idx`:
+      - on_heading_learn: (N_sub, 9) gated heading learning quality
+      - on_offset_learn:  (N_sub, 9) live strap-offset posture gate + active info flow (E0..E8)
+      - on_mount_learn:   (N_sub, 9) live mounting admission/trigger gate (0..6, arms 7..8 = 0)
+    """
+    n_sub = len(live_idx)
+    n_live = int(live["n_frames"])
+    if n_sub == 0 or n_live == 0:
+        z = np.zeros((n_sub, 9), dtype=np.float32)
+        return z, z.copy(), z.copy()
+
+    has_v2 = bool(live.get("has_v2", False))
+    flags_sub = _unpack_live_flags(live["live_flags"][live_idx])
+    ah_code_sub = live["ah_state_code"][live_idx]
+    if has_v2 and live.get("svf_node_info") is not None:
+        svf_raw_sub = np.clip(live["svf_node_info"][live_idx] / 180.0, 0.0, 1.0)
+    else:
+        svf_raw_sub = np.zeros((n_sub, 9), dtype=np.float64)
+    if has_v2 and live.get("hd_weight") is not None:
+        hd_w_sub = np.clip(live["hd_weight"][live_idx], 0.0, 1.0)
+    else:
+        hd_w_sub = np.ones((n_sub, 9), dtype=np.float64)
+
+    # 1. On Heading Learn: 0 whenever svf_band_ok == 0 or ah_state not active (CORRECTING=1 / MONITORING=2)
+    ah_active_sub = (ah_code_sub == 1) | (ah_code_sub == 2)
+    head_allowed_sub = flags_sub["svf_band_ok"] & ah_active_sub
+    on_heading_learn = np.where(head_allowed_sub[:, None], svf_raw_sub * hd_w_sub, 0.0).astype(np.float32)
+
+    # Build ~50 Hz uniform-ish grid across the full `live` span for faithful causal gates
+    live_t = live["t_s"]
+    live_f = live["frame_idx"]
+    dur_s = float(live_t[-1] - live_t[0]) if n_live > 1 else 0.0
+    hz_src = (n_live - 1) / dur_s if dur_s > 1e-3 else 160.0
+    grid_step = max(1, int(round(hz_src / 50.0)))
+    grid_live = np.arange(0, n_live, grid_step, dtype=np.int64)
+    if grid_live[-1] != n_live - 1:
+        grid_live = np.append(grid_live, n_live - 1)
+    m = len(grid_live)
+    t_g = live_t[grid_live].astype(np.float64)
+    dt_g = np.diff(t_g, prepend=t_g[0] - 0.02)
+    dt_g = np.clip(dt_g, 1e-3, 0.25)
+    dt_med = float(np.median(dt_g)) if m > 1 else 0.02
+    fs_g = 1.0 / max(dt_med, 1e-3)
+    rc_g = live["rc"][grid_live]
+    rc_jump = np.zeros(m, dtype=bool)
+    if m > 1:
+        rc_jump[1:] = rc_g[1:] != rc_g[:-1]
+
+    flags_g = _unpack_live_flags(live["live_flags"][grid_live])
+    ah_code_g = live["ah_state_code"][grid_live]
+    app_yaw_g = live["applied_yaw_deg"][grid_live]
+    if has_v2 and live.get("hd_weight") is not None:
+        hd_w_g = np.clip(live["hd_weight"][grid_live], 0.0, 1.0)
+    else:
+        hd_w_g = np.ones((m, 9), dtype=np.float64)
+    if has_v2 and live.get("svf_node_info") is not None:
+        svf_info_g = live["svf_node_info"][grid_live]
+    else:
+        svf_info_g = np.zeros((m, 9), dtype=np.float64)
+
+    # Load pre-heading kinematics from .slimebin via memmap (fallback to live bone quats if unavailable)
+    use_slimebin = False
+    if slimebin_path is not None and slimebin_path.is_file():
+        sz = slimebin_path.stat().st_size
+        n_sb = max(0, (sz - SLIMEBIN_REC_HEADER_BYTES) // SLIMEBIN_REC_DTYPE.itemsize)
+        if n_sb > 0:
+            sb_idx = np.clip(live_f[grid_live], 0, n_sb - 1)
+            mm = np.memmap(
+                slimebin_path,
+                dtype=SLIMEBIN_REC_DTYPE,
+                mode="r",
+                offset=SLIMEBIN_REC_HEADER_BYTES,
+                shape=(n_sb,),
+            )
+            ph = np.array(mm["native"]["pos"][sb_idx, 0], dtype=np.float64)
+            hr = np.array(mm["native"]["rot"][sb_idx, 0], dtype=np.float64)
+            h_age = np.array(mm["native"]["age_ms"][sb_idx, 0], dtype=np.float64)
+            ir = np.array(mm["imu"]["adj_rot"][sb_idx], dtype=np.float64)
+            ia = np.array(mm["imu"]["lin_acc"][sb_idx], dtype=np.float64)
+            i_age = np.array(mm["imu"]["age_ms"][sb_idx], dtype=np.float64)
+            del mm
+            use_slimebin = True
+
+    if not use_slimebin:
+        # Fallback directly from SLIMELV2 skeleton bones
+        ph = live["head_pos"][grid_live, 0, :].astype(np.float64)
+        hr = live["quat_xyzw"][grid_live, 0, :].astype(np.float64)
+        h_age = np.zeros(m, dtype=np.float64)
+        bone_slots = [5, 4, 3, 6, 7, 8, 9, 12, 13]
+        ir = live["quat_xyzw"][grid_live][:, bone_slots, :].astype(np.float64)
+        ia = np.zeros((m, 9, 3), dtype=np.float64)
+        i_age = np.zeros((m, 9), dtype=np.float64)
+
+    # Rotation matrices for HMD and 9 IMUs
+    R_h = q_to_mat(hr)              # (M, 3, 3)
+    R_i = q_to_mat(ir)              # (M, 9, 3, 3)
+    ry = R_i[:, :, 1, 1]            # (M, 9) local-Y world verticality
+    ux_w = R_i[:, :, 0, 1]
+    uz_w = R_i[:, :, 2, 1]
+    oy = np.arctan2(R_i[:, :, 0, 2] - R_i[:, :, 2, 0], R_i[:, :, 0, 0] + R_i[:, :, 2, 2])
+
+    # HMD yaw matching OnlineMountingEstimator.hmdYawRadFromMat3
+    fx_h = -R_h[:, 0, 2]
+    fz_h = -R_h[:, 2, 2]
+    hn_h = np.hypot(fx_h, fz_h)
+    yf_h = np.arctan2(-fx_h, -fz_h)
+    yb_h = np.where(-R_h[:, 1, 2] > 0.0, np.arctan2(R_h[:, 0, 1], R_h[:, 2, 1]), np.arctan2(-R_h[:, 0, 1], -R_h[:, 2, 1]))
+    hy = _wrap_rad_np(np.where(hn_h >= 0.25, yf_h, yb_h))
+
+    # Local & world angular velocities (rad/s) for all 9 IMUs from consecutive R_i
+    om_loc = np.zeros((m, 9, 3), dtype=np.float64)
+    if m > 1:
+        dR = np.einsum("mkji,mkjl->mkil", R_i[:-1], R_i[1:])
+        inv_dt = (1.0 / dt_g[1:])[:, None]
+        om_loc[1:, :, 0] = 0.5 * (dR[:, :, 2, 1] - dR[:, :, 1, 2]) * inv_dt
+        om_loc[1:, :, 1] = 0.5 * (dR[:, :, 0, 2] - dR[:, :, 2, 0]) * inv_dt
+        om_loc[1:, :, 2] = 0.5 * (dR[:, :, 1, 0] - dR[:, :, 0, 1]) * inv_dt
+        om_loc[rc_jump] = 0.0
+    om_mag_deg = np.linalg.norm(om_loc, axis=2) * (180.0 / math.pi)
+
+    # Lowpass smooth omega (~0.18 s) and angular accel alpha for ||K||_F = sqrt(2*||alpha||^2 + 2*||omega||^4)
+    w_om = max(1, int(round(0.18 * fs_g)))
+    om_sm = np.empty_like(om_loc)
+    for ax in range(3):
+        om_sm[:, :, ax] = _boxcar_mean(om_loc[:, :, ax], w_om)
+    alpha_sm = np.zeros_like(om_sm)
+    if m > 1:
+        alpha_raw = np.diff(om_sm, axis=0, prepend=om_sm[:1]) / dt_g[:, None, None]
+        alpha_raw[rc_jump] = 0.0
+        for ax in range(3):
+            alpha_sm[:, :, ax] = _boxcar_mean(alpha_raw[:, :, ax], max(1, int(round(0.12 * fs_g))))
+    om_sq = np.sum(om_sm * om_sm, axis=2)
+    al_sq = np.sum(alpha_sm * alpha_sm, axis=2)
+    k_frob = np.sqrt(np.maximum(0.0, 2.0 * al_sq + 2.0 * om_sq * om_sq))  # (M, 9) exact ||[a]_x + [w]_x^2||_F
+
+    # HMD 0.20 s motion check (OnlineTrackerPositionEstimator.kt:2406-2423)
+    lag20 = max(1, int(round(0.20 * fs_g)))
+    hmd_spd20 = np.zeros(m, dtype=np.float64)
+    hmd_rot20 = np.zeros(m, dtype=np.float64)
+    if m > lag20:
+        dt20 = np.maximum(1e-3, t_g[lag20:] - t_g[:-lag20])
+        hmd_spd20[lag20:] = np.linalg.norm(ph[lag20:] - ph[:-lag20], axis=1) / dt20
+        tr20 = np.einsum("mij,mij->m", R_h[:-lag20], R_h[lag20:])
+        ang20 = np.degrees(np.arccos(np.clip(0.5 * (tr20 - 1.0), -1.0, 1.0)))
+        hmd_rot20[lag20:] = ang20 / dt20
+    hmd_pos_ok = np.all(np.isfinite(ph), axis=1) & (np.sum(ph * ph, axis=1) > 1e-6)
+    hmd_live = (
+        hmd_pos_ok
+        & (h_age <= 50.0)
+        & ((hmd_rot20 > 0.8) | (hmd_spd20 > 0.015))
+        & (~flags_g["hmd_lost"])
+        & (~flags_g["recenter_stab"])
+    )
+
+    # Protected standing height reference y_stand_ref (OnlineTrackerPositionEstimator.kt:2429-2475)
+    expected_eye_h = float(stand_hmd_y) if (math.isfinite(stand_hmd_y) and stand_hmd_y >= 0.8) else 1.60
+    very_upright = (
+        (ry[:, 0] > 0.92) & (ry[:, 2] > 0.92)
+        & (ry[:, 3] > 0.92) & (ry[:, 4] > 0.92)
+        & (ry[:, 5] > 0.85) & (ry[:, 6] > 0.85)
+    )
+    y_stand_ref = np.full(m, expected_eye_h, dtype=np.float64)
+    y_ref = expected_eye_h
+    y_ref_n = 0
+    ph_y_list = ph[:, 1].tolist()
+    vu_list = (very_upright & hmd_live).tolist()
+    dt_list = dt_g.tolist()
+    for i in range(m):
+        py = ph_y_list[i]
+        if vu_list[i] and math.isfinite(py) and py > 0.25:
+            if y_ref_n < 50:
+                y_ref = py if y_ref_n == 0 else (0.9 * y_ref + 0.1 * py)
+                y_ref_n += 1
+            elif py >= y_ref - 0.12 * expected_eye_h:
+                a_y = min(0.05, max(0.0, 1.0 - math.exp(-dt_list[i] / 15.0)))
+                y_ref += a_y * (py - y_ref)
+        y_stand_ref[i] = y_ref if y_ref_n >= 5 else expected_eye_h
+
+    # --- 2. On Offset Learn (E0..E8) ---
+    height_ok = ph[:, 1] >= (y_stand_ref - 0.16 * expected_eye_h)
+    min_upper_up = np.minimum(np.minimum(ry[:, 0], ry[:, 2]), np.minimum(ry[:, 3], ry[:, 4]))
+    max_shin_up = np.maximum(ry[:, 5], ry[:, 6])
+    posture_ok_off = hmd_live & height_ok & (min_upper_up >= 0.65) & (max_shin_up >= 0.45)
+
+    # Live d(edge_min_eig)/dt from SLIMELV2 (smoothed ~1.5 s)
+    if has_v2 and live.get("edge_min_eig") is not None:
+        eig_g = live["edge_min_eig"][grid_live].astype(np.float64)
+        deig = np.maximum(0.0, np.diff(eig_g, axis=0, prepend=eig_g[:1]))
+        deig[rc_jump] = 0.0
+        w_eig = max(1, int(round(1.5 * fs_g)))
+        eig_rate = _boxcar_mean(deig / dt_g[:, None], w_eig)
+    else:
+        eig_rate = np.zeros((m, 9), dtype=np.float64)
+
+    w_kin = max(1, int(round(0.45 * fs_g)))
+    edge_slip_g = flags_g["edge_slip"]
+    on_offset_g = np.zeros((m, 9), dtype=np.float64)
+    for e_idx, (p_slot, c_slot) in enumerate(_EDGE_PAIRS_9):
+        if mode_6t and e_idx in (0, 1):
+            continue
+        kp = k_frob[:, p_slot]
+        kc = k_frob[:, c_slot]
+        k_max = np.maximum(kp, kc)
+        k_min = np.minimum(kp, kc)
+        if e_idx in (0, 1, 8):
+            # Torso edge admission (OnlineTrackerPositionEstimator.kt:2533-2536)
+            u_ramp = np.clip((k_max - 1.2) / (2.8 - 1.2), 0.0, 1.0)
+            kin_raw = np.where((k_min >= 0.85) & (k_max >= 1.2), u_ramp * u_ramp, 0.0)
+            eig_drive = np.clip(eig_rate[:, e_idx] / 0.55, 0.0, 1.0)
+        else:
+            # Limb edge admission (OnlineTrackerPositionEstimator.kt:2538-2542)
+            leg_c_ok = (kc >= 4.0) if e_idx in (2, 3, 4, 5) else True
+            kin_raw = np.where((k_max >= 4.0) & leg_c_ok, np.clip((k_max - 4.0) / 14.0, 0.0, 1.0), 0.0)
+            eig_drive = np.clip(eig_rate[:, e_idx] / 2.5, 0.0, 1.0)
+        kin_sm = _boxcar_mean(kin_raw, w_kin)
+        hd_edge = np.minimum(hd_w_g[:, p_slot], hd_w_g[:, c_slot])
+        gate_open = posture_ok_off & (hd_edge >= 0.25) & (~edge_slip_g[:, e_idx])
+        flow = np.clip(np.maximum(eig_drive, 0.80 * kin_sm), 0.0, 1.0)
+        val_e = np.where(gate_open, 0.35 * hd_edge + 0.65 * flow, 0.0)
+        # Preserve real live Hessian increments if posture_ok was right on a boundary
+        live_inc = (eig_drive > 0.05) & (hd_edge >= 0.25) & (~edge_slip_g[:, e_idx])
+        val_e = np.where(live_inc, np.maximum(val_e, 0.35 + 0.65 * eig_drive), val_e)
+        on_offset_g[:, e_idx] = np.clip(val_e, 0.0, 1.0)
+
+    # --- 3. On Mount Learn (slots 0..6, arms 7..8 = 0) ---
+    # Matching OnlineMountingEstimator.kt Zones 1A (Torso Bend), 1B (Torso Walk), 2&3 (Leg Walk)
+    ph_sm = np.empty_like(ph)
+    w_ph = max(1, int(round(0.12 * fs_g)))
+    for ax in range(3):
+        ph_sm[:, ax] = _boxcar_mean(ph[:, ax], w_ph)
+    lag40 = max(1, int(round(0.40 * fs_g)))
+    vx = np.zeros(m, dtype=np.float64)
+    vy_h = np.zeros(m, dtype=np.float64)
+    vz = np.zeros(m, dtype=np.float64)
+    w_hy_deg = np.zeros(m, dtype=np.float64)
+    w_hp_deg = np.zeros(m, dtype=np.float64)
+    if m > lag40:
+        dt40 = np.maximum(1e-3, t_g[lag40:] - t_g[:-lag40])
+        vx[lag40:] = (ph_sm[lag40:, 0] - ph_sm[:-lag40, 0]) / dt40
+        vy_h[lag40:] = (ph_sm[lag40:, 1] - ph_sm[:-lag40, 1]) / dt40
+        vz[lag40:] = (ph_sm[lag40:, 2] - ph_sm[:-lag40, 2]) / dt40
+        w_hy_deg[lag40:] = np.degrees(_wrap_rad_np(hy[lag40:] - hy[:-lag40])) / dt40
+        w_hp_deg[lag40:] = np.degrees(_wrap_rad_np(oy[lag40:, 0] - oy[:-lag40, 0])) / dt40
+    spd = np.hypot(vx, vz)
+    wdir = np.arctan2(-vx, -vz)
+    wh_abs = np.abs(w_hy_deg)
+    whp_abs = np.abs(w_hp_deg)
+    h_ratio = 1.0 - (y_stand_ref - ph[:, 1]) / expected_eye_h
+
+    # Recently upright (within 5.0 s of min_ry_all > 0.86 & max_om_all < 60)
+    core_slots = [0, 2, 3, 4, 5, 6] if mode_6t else [0, 1, 2, 3, 4, 5, 6]
+    min_ry_core = np.min(ry[:, core_slots], axis=1)
+    max_om_core = np.max(om_mag_deg[:, core_slots], axis=1)
+    upright_tick = hmd_pos_ok & (min_ry_core > 0.86) & (max_om_core < 60.0) & (ph[:, 1] >= y_stand_ref - 0.18 * expected_eye_h)
+    recently_upright = np.zeros(m, dtype=bool)
+    last_up_t = -1e9
+    t_g_list = t_g.tolist()
+    up_list = upright_tick.tolist()
+    for i in range(m):
+        if up_list[i]:
+            last_up_t = t_g_list[i]
+        recently_upright[i] = (t_g_list[i] - last_up_t) <= 5.0
+
+    # Reset cooldown (0.8 s after rc jump)
+    rc_cool = np.zeros(m, dtype=bool)
+    cool_rem = 0.0
+    rcj_list = rc_jump.tolist()
+    for i in range(m):
+        if rcj_list[i]:
+            cool_rem = 0.8
+        elif cool_rem > 0.0:
+            cool_rem = max(0.0, cool_rem - dt_list[i])
+        rc_cool[i] = cool_rem > 0.0
+
+    tk_ok = (i_age[:, :7] >= -0.5) & (i_age[:, :7] <= 50.0) & (hd_w_g[:, :7] >= 0.45)
+    ah_paused = (ah_code_g == 3) | (ah_code_g == 0) | (ah_code_g == 4)
+    hmd_ok_m = hmd_pos_ok & (h_age <= 50.0) & (~flags_g["hmd_lost"]) & (~rc_cool)
+
+    on_mount_g = np.zeros((m, 9), dtype=np.float64)
+
+    # Zone 1A: Strict Torso Forward Bend (slots 0, 1, 2)
+    cos_hip_bend = math.cos(math.radians(28.0))
+    cos_wa_bend = math.cos(math.radians(25.0))
+    cos_ch_bend = math.cos(math.radians(25.0))
+    cos_82 = math.cos(math.radians(82.0))
+    sh_upright = (ry[:, 5] > 0.84) & (ry[:, 6] > 0.84)
+    th_not_seated = (ry[:, 3] > 0.45) & (ry[:, 4] > 0.45)
+    torso_ok_1a = (
+        hmd_ok_m
+        & recently_upright
+        & sh_upright
+        & th_not_seated
+        & (wh_abs <= 30.0)
+        & (whp_abs <= 35.0)
+        & (h_ratio >= 0.52)
+        & (h_ratio <= 0.87)
+        & tk_ok[:, 0]
+        & tk_ok[:, 2]
+    )
+    strict_bent = (
+        (ry[:, 0] < cos_hip_bend)
+        & (True if mode_6t else (tk_ok[:, 1] & (ry[:, 1] < cos_wa_bend)))
+        & (ry[:, 2] < cos_ch_bend)
+    )
+    z1a_open = torso_ok_1a & strict_bent
+    az_ch = _wrap_rad_np(np.arctan2(-ux_w[:, 2], -uz_w[:, 2]) + np.radians(app_yaw_g[:, 2]))
+    az_hp = _wrap_rad_np(np.arctan2(-ux_w[:, 0], -uz_w[:, 0]) + np.radians(app_yaw_g[:, 0]))
+    az_pair_ok = (
+        (np.abs(np.degrees(_wrap_rad_np(az_ch - az_hp))) <= 12.0)
+        & (np.abs(np.degrees(_wrap_rad_np(az_ch - hy))) <= 12.0)
+        & (np.abs(np.degrees(_wrap_rad_np(az_hp - hy))) <= 12.0)
+    )
+    for k, cos_th, az_lim in ((0, cos_hip_bend, 12.0), (1, cos_wa_bend, 20.0), (2, cos_ch_bend, 12.0)):
+        if mode_6t and k == 1:
+            continue
+        az_k = _wrap_rad_np(np.arctan2(-ux_w[:, k], -uz_w[:, k]) + np.radians(app_yaw_g[:, k]))
+        slot_admit = (
+            z1a_open
+            & az_pair_ok
+            & tk_ok[:, k]
+            & (om_mag_deg[:, k] <= 150.0)
+            & (ry[:, k] > cos_82)
+            & (ry[:, k] < cos_th)
+            & (np.abs(np.degrees(_wrap_rad_np(az_k - hy))) <= az_lim)
+        )
+        on_mount_g[:, k] = np.maximum(on_mount_g[:, k], np.where(slot_admit, 0.95, np.where(z1a_open & tk_ok[:, k], 0.50, 0.0)))
+
+    # Zone 1B: Coupled Continuous Walking Torso Alignment (slots 0, 1, 2)
+    dw_fwd = np.abs(np.degrees(_wrap_rad_np(wdir - hy)))
+    dw_bwd = np.abs(np.degrees(_wrap_rad_np(wdir - (hy + math.pi))))
+    dw_walk_min = np.minimum(dw_fwd, dw_bwd)
+    walk_torso_base = (
+        hmd_ok_m
+        & (~ah_paused)
+        & (h_ratio >= 0.82)
+        & (vy_h >= -0.15)
+        & (vy_h <= 0.20)
+        & (spd >= 0.30)
+        & (dw_walk_min <= 18.0)
+        & (wh_abs <= 30.0)
+        & (whp_abs <= 30.0)
+        & tk_ok[:, 0]
+        & tk_ok[:, 2]
+        & (ry[:, 0] >= 0.86)
+        & (ry[:, 2] >= 0.86)
+        & (True if mode_6t else (tk_ok[:, 1] & (ry[:, 1] >= 0.86)))
+    )
+    tw_streak = np.zeros(m, dtype=np.float64)
+    wtb_list = walk_torso_base.tolist()
+    s_tw = 0.0
+    for i in range(m):
+        if wtb_list[i]:
+            s_tw += dt_list[i]
+        elif s_tw > 0.0:
+            s_tw = max(0.0, s_tw - 2.0 * dt_list[i])
+        tw_streak[i] = s_tw
+
+    svf_band_g = flags_g["svf_band_ok"]
+    for k in (0, 1, 2):
+        if mode_6t and k == 1:
+            continue
+        min_info = 20.0 if k == 2 else 40.0
+        svf_ok_k = svf_band_g & (svf_info_g[:, k] >= min_info)
+        z1b_open = walk_torso_base & svf_ok_k & tk_ok[:, k]
+        z1b_admit = z1b_open & (tw_streak >= 0.45)
+        on_mount_g[:, k] = np.maximum(on_mount_g[:, k], np.where(z1b_admit, 0.90, np.where(z1b_open, 0.50, 0.0)))
+
+    # Zones 2 & 3: Decoupled Normal Indoor Walk Leg Pairs (slots 3,5 left; 4,6 right)
+    if use_slimebin:
+        ch_acc = ia[:, 2, :]
+        w_ac = max(1, int(round(0.10 * fs_g)))
+        ch_acc_f = np.stack([_boxcar_mean(ch_acc[:, ax], w_ac) for ax in range(3)], axis=1)
+        ac_xz_ema = _boxcar_mean(np.hypot(ch_acc_f[:, 0], ch_acc_f[:, 2]), max(1, int(round(0.50 * fs_g))))
+        ac_y_abs = np.abs(ch_acc_f[:, 1])
+        ac_mag = np.linalg.norm(ch_acc_f, axis=1)
+        svf_band_ch = (ac_xz_ema >= 0.12) & (ac_xz_ema <= 1.35) & (ac_y_abs <= 2.8) & (ac_mag <= 3.5)
+    else:
+        svf_band_ch = np.ones(m, dtype=bool)
+
+    shared_walk_ok = (
+        hmd_ok_m
+        & (~ah_paused)
+        & (h_ratio >= 0.80)
+        & (vy_h >= -0.12)
+        & (vy_h <= 0.20)
+        & svf_band_ch
+        & tk_ok[:, 0]
+        & tk_ok[:, 2]
+        & (ry[:, 0] >= 0.82)
+        & (ry[:, 2] >= 0.80)
+        & (spd >= 0.48)
+        & (dw_fwd <= 16.0)
+        & (wh_abs <= 24.0)
+        & (whp_abs <= 28.0)
+    )
+    near_walk = (wh_abs <= 26.0) & (dw_fwd <= 18.0) & (spd >= 0.36)
+    w_leg_rms = max(1, int(round(0.80 * fs_g)))
+    for th_k, sh_k in ((3, 5), (4, 6)):
+        th_ok_step = shared_walk_ok & tk_ok[:, th_k] & (ry[:, th_k] >= 0.58)
+        streak_leg = np.zeros(m, dtype=np.float64)
+        tok_list = th_ok_step.tolist()
+        nw_list = near_walk.tolist()
+        s_leg = 0.0
+        for i in range(m):
+            if tok_list[i]:
+                s_leg += dt_list[i]
+            elif nw_list[i] and s_leg > 0.0:
+                s_leg = max(0.0, s_leg - 2.0 * dt_list[i])
+            else:
+                s_leg = 0.0
+            streak_leg[i] = s_leg
+
+        for k, min_l1, is_shin in ((th_k, 1.00, False), (sh_k, 1.35, True)):
+            leg_clean = th_ok_step & tk_ok[:, k] & (ry[:, k] >= 0.65 if is_shin else True)
+            om_xz_rms = np.sqrt(np.maximum(0.0, _boxcar_mean(om_loc[:, k, 0] ** 2 + om_loc[:, k, 2] ** 2, w_leg_rms)))
+            leg_admit = leg_clean & (streak_leg >= 0.58) & (om_xz_rms >= min_l1)
+            on_mount_g[:, k] = np.maximum(on_mount_g[:, k], np.where(leg_admit, 0.90, np.where(leg_clean, 0.50, 0.0)))
+
+    # Overlay actual live online_mount_deg update pulses at 1.0 (bright red) so every real mHat change is unmistakable
+    if has_v2 and live.get("online_mount_deg") is not None:
+        om_g = live["online_mount_deg"][grid_live].astype(np.float64)
+        dom = np.abs(np.diff(om_g, axis=0, prepend=om_g[:1]))
+        dom[rc_jump] = 0.0
+        w_pulse = max(1, int(round(1.0 * fs_g)))
+        for k in range(7):
+            if np.any(dom[:, k] > 1e-4):
+                pulse = _boxcar_max_bool(dom[:, k] > 1e-4, w_pulse)
+                on_mount_g[:, k] = np.where(pulse, 1.0, on_mount_g[:, k])
+
+    # Arms 7..8 are strictly untouched by OnlineMountingEstimator
+    on_mount_g[:, 7:9] = 0.0
+
+    # Map ~50 Hz grid onto requested `live_idx` using local bin max so brief triggers stay crisp at 10 Hz
+    g_pos = np.searchsorted(grid_live, live_idx, side="left")
+    g_pos = np.clip(g_pos, 0, m - 1)
+    if n_sub > 1:
+        half_bin = max(1, int(round(0.5 * float(np.median(np.diff(g_pos))))))
+    else:
+        half_bin = 1
+    if half_bin <= 1:
+        on_offset_learn = on_offset_g[g_pos].astype(np.float32)
+        on_mount_learn = on_mount_g[g_pos].astype(np.float32)
+    else:
+        # Fast strided/windowed pooling via pad + sliding max over small half_bin (~2..3 samples)
+        on_offset_learn = np.empty((n_sub, 9), dtype=np.float32)
+        on_mount_learn = np.empty((n_sub, 9), dtype=np.float32)
+        lo = np.maximum(0, g_pos - half_bin)
+        hi = np.minimum(m - 1, g_pos + half_bin)
+        # Vectorized max over offsets -half_bin .. +half_bin (typically 5 offsets at 10 Hz!)
+        off_acc = on_offset_g[g_pos].copy()
+        mnt_acc = on_mount_g[g_pos].copy()
+        for d in range(-half_bin, half_bin + 1):
+            if d == 0:
+                continue
+            ii = np.clip(g_pos + d, lo, hi)
+            np.maximum(off_acc, on_offset_g[ii], out=off_acc)
+            np.maximum(mnt_acc, on_mount_g[ii], out=mnt_acc)
+        on_offset_learn[:] = off_acc.astype(np.float32)
+        on_mount_learn[:] = mnt_acc.astype(np.float32)
+
+    return on_heading_learn, on_offset_learn, on_mount_learn
+
+
+_SLOT_TO_BONE_9: tuple[int, ...] = (5, 4, 3, 6, 7, 8, 9, 12, 13)
+
+
+def _mat3_to_quat_xyzw(R: np.ndarray) -> np.ndarray:
+    """Vectorized singularity-free SO(3) (..., 3, 3) -> unit quaternion (..., 4) [x, y, z, w]."""
+    R = np.asarray(R, dtype=np.float64)
+    shape = R.shape[:-2]
+    M = R.reshape(-1, 3, 3)
+    n = M.shape[0]
+    q = np.empty((n, 4), dtype=np.float64)
+    m00, m11, m22 = M[:, 0, 0], M[:, 1, 1], M[:, 2, 2]
+    tr = m00 + m11 + m22
+
+    c0 = tr > 0.0
+    c1 = (~c0) & (m00 >= m11) & (m00 >= m22)
+    c2 = (~c0) & (~c1) & (m11 >= m22)
+    c3 = (~c0) & (~c1) & (~c2)
+
+    if np.any(c0):
+        s = np.sqrt(np.maximum(1e-12, tr[c0] + 1.0)) * 2.0
+        q[c0, 3] = 0.25 * s
+        q[c0, 0] = (M[c0, 2, 1] - M[c0, 1, 2]) / s
+        q[c0, 1] = (M[c0, 0, 2] - M[c0, 2, 0]) / s
+        q[c0, 2] = (M[c0, 1, 0] - M[c0, 0, 1]) / s
+    if np.any(c1):
+        s = np.sqrt(np.maximum(1e-12, 1.0 + m00[c1] - m11[c1] - m22[c1])) * 2.0
+        q[c1, 3] = (M[c1, 2, 1] - M[c1, 1, 2]) / s
+        q[c1, 0] = 0.25 * s
+        q[c1, 1] = (M[c1, 0, 1] + M[c1, 1, 0]) / s
+        q[c1, 2] = (M[c1, 0, 2] + M[c1, 2, 0]) / s
+    if np.any(c2):
+        s = np.sqrt(np.maximum(1e-12, 1.0 + m11[c2] - m00[c2] - m22[c2])) * 2.0
+        q[c2, 3] = (M[c2, 0, 2] - M[c2, 2, 0]) / s
+        q[c2, 0] = (M[c2, 0, 1] + M[c2, 1, 0]) / s
+        q[c2, 1] = 0.25 * s
+        q[c2, 2] = (M[c2, 1, 2] + M[c2, 2, 1]) / s
+    if np.any(c3):
+        s = np.sqrt(np.maximum(1e-12, 1.0 + m22[c3] - m00[c3] - m11[c3])) * 2.0
+        q[c3, 3] = (M[c3, 1, 0] - M[c3, 0, 1]) / s
+        q[c3, 0] = (M[c3, 0, 2] + M[c3, 2, 0]) / s
+        q[c3, 1] = (M[c3, 1, 2] + M[c3, 2, 1]) / s
+        q[c3, 2] = 0.25 * s
+
+    nrm = np.linalg.norm(q, axis=-1, keepdims=True)
+    bad = (~np.isfinite(nrm[:, 0])) | (nrm[:, 0] < 1e-8)
+    q = np.where(bad[:, None], np.array([0.0, 0.0, 0.0, 1.0]), q / np.maximum(nrm, 1e-12))
+    return q.reshape(shape + (4,)).astype(np.float32)
+
+
+def _compute_online_imu_pos(
+    ref_bones: np.ndarray,
+    ref_quats: np.ndarray | None,
+    ref_imu_pos: np.ndarray | None,
+    on_bones: np.ndarray,
+    on_quats: np.ndarray,
+) -> np.ndarray:
+    """Place the 9 Online strap/tracker markers on each Online bone at the physical strap offset."""
+    n = on_bones.shape[0]
+    out = np.zeros((n, 9, 3), dtype=np.float32)
+    if n == 0:
+        return out
+    if ref_quats is None or ref_imu_pos is None:
+        for k, b in enumerate(_SLOT_TO_BONE_9):
+            out[:, k, :] = 0.5 * (on_bones[:, b, 0:3] + on_bones[:, b, 3:6])
+        return out
+    for k, b in enumerate(_SLOT_TO_BONE_9):
+        ref_mid = 0.5 * (ref_bones[:, b, 0:3].astype(np.float64) + ref_bones[:, b, 3:6].astype(np.float64))
+        on_mid = 0.5 * (on_bones[:, b, 0:3].astype(np.float64) + on_bones[:, b, 3:6].astype(np.float64))
+        d_ref = ref_imu_pos[:, k, :].astype(np.float64) - ref_mid
+        R_ref = q_to_mat(ref_quats[:, b, :])
+        R_on = q_to_mat(on_quats[:, b, :])
+        d_local = np.einsum("nji,nj->ni", R_ref, d_ref)
+        p_on = on_mid + np.einsum("nij,nj->ni", R_on, d_local)
+        finite = np.all(np.isfinite(p_on), axis=1)
+        out[:, k, :] = np.where(finite[:, None], p_on, on_mid).astype(np.float32)
+    return out
+
+
 def _extract_online_arrays_at_indices(
     live: dict[str, Any],
     ref_yaw_at_samples: np.ndarray,
     ref_bones_at_samples: np.ndarray,
     live_idx: np.ndarray,
+    slimebin_path: Path | None = None,
+    stand_hmd_y: float = 1.60,
+    mode_6t: bool = False,
+    ref_quats_at_samples: np.ndarray | None = None,
+    ref_imu_pos_at_samples: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     n = len(live_idx)
     app_yaw = live["applied_yaw_deg"][live_idx]
@@ -666,6 +1276,14 @@ def _extract_online_arrays_at_indices(
 
     flags = _unpack_live_flags(live["live_flags"][live_idx])
     has_v2 = bool(live.get("has_v2", False))
+
+    on_heading_learn, on_offset_learn, on_mount_learn = _compute_online_learning_gates(
+        live,
+        live_idx,
+        slimebin_path=slimebin_path,
+        stand_hmd_y=stand_hmd_y,
+        mode_6t=mode_6t,
+    )
 
     if has_v2 and live.get("svf_node_info") is not None:
         on_svf = np.clip(live["svf_node_info"][live_idx] / 180.0, 0.0, 1.0).astype(np.float32)
@@ -698,10 +1316,26 @@ def _extract_online_arrays_at_indices(
         axis=2,
     ).astype(np.float32)
 
+    on_quats = live["quat_xyzw"][live_idx].astype(np.float32)
+    q_nrm = np.linalg.norm(on_quats, axis=-1, keepdims=True)
+    bad_q = (~np.isfinite(q_nrm[..., 0])) | (q_nrm[..., 0] < 1e-6)
+    on_quats = np.where(bad_q[..., None], np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), on_quats / np.maximum(q_nrm, 1e-6))
+
+    on_imu_pos = _compute_online_imu_pos(
+        ref_bones_at_samples,
+        ref_quats_at_samples,
+        ref_imu_pos_at_samples,
+        on_bones,
+        on_quats,
+    )
+
     knee_metrics = _compute_knee_metrics(ref_bones_at_samples, on_bones)
 
     return {
         "signed_err_deg": signed_err,
+        "on_heading_learn": on_heading_learn,
+        "on_offset_learn": on_offset_learn,
+        "on_mount_learn": on_mount_learn,
         "on_svf_info": on_svf,
         "on_edge_eig": on_eig,
         "on_mount_gate": on_mount,
@@ -709,6 +1343,8 @@ def _extract_online_arrays_at_indices(
         "on_hd_weight": on_hd,
         "on_global_gate": on_global,
         "on_bones": on_bones,
+        "on_quats": on_quats,
+        "on_imu_pos": on_imu_pos,
         "knee_metrics": knee_metrics,
     }
 
@@ -856,6 +1492,11 @@ def _build_or_load_original_bundle(rec: str, max_hz: float) -> dict[str, Any]:
         ref_obs_pose_all = np.asarray(ref_z["obs_pose"], dtype=np.float32)
         ref_bhead_all = np.asarray(ref_z["bone_head_pos"], dtype=np.float32)
         ref_btail_all = np.asarray(ref_z["bone_tail_pos"], dtype=np.float32)
+        ref_brot_all = np.asarray(ref_z["bone_rot"], dtype=np.float32) if "bone_rot" in ref_z.files else None
+        ref_nat_pos_all = np.asarray(ref_z["native_pos"], dtype=np.float32) if "native_pos" in ref_z.files else None
+        ref_nat_rot_all = np.asarray(ref_z["native_rot"], dtype=np.float32) if "native_rot" in ref_z.files else None
+        ref_nat_conn_all = np.asarray(ref_z["native_connected"], dtype=bool) if "native_connected" in ref_z.files else None
+        ref_p_imu_all = np.asarray(ref_z["p_imu_ref"], dtype=np.float32) if "p_imu_ref" in ref_z.files else None
 
     live = load_live_pose_bin(live_path)
     n_live = int(live["n_frames"])
@@ -879,7 +1520,54 @@ def _build_or_load_original_bundle(rec: str, max_hz: float) -> dict[str, Any]:
         axis=2,
     ).astype(np.float32)
 
-    on_dict = _extract_online_arrays_at_indices(live, ref_yaw_sub, ref_bones, idx_sub)
+    if ref_brot_all is not None:
+        ref_quats = _mat3_to_quat_xyzw(ref_brot_all[ref_f_idx])
+    else:
+        ref_quats = np.zeros((len(ref_f_idx), 18, 4), dtype=np.float32)
+        ref_quats[:, :, 3] = 1.0
+
+    # Pack Left/Right VR controller poses [px, py, pz, qx, qy, qz, qw, valid]
+    hands = np.zeros((len(ref_f_idx), 2, 8), dtype=np.float32)
+    hands[:, :, 6] = 1.0
+    if ref_nat_pos_all is not None and ref_nat_rot_all is not None and ref_nat_pos_all.shape[1] >= 3:
+        h_pos = ref_nat_pos_all[ref_f_idx, 1:3, :]
+        h_rot = ref_nat_rot_all[ref_f_idx, 1:3, :]
+        p_ok = np.all(np.isfinite(h_pos), axis=-1) & (np.linalg.norm(h_pos, axis=-1) > 1e-4)
+        q_nrm = np.linalg.norm(h_rot, axis=-1, keepdims=True)
+        q_ok = np.all(np.isfinite(h_rot), axis=-1) & (q_nrm[..., 0] > 1e-4)
+        h_rot_u = np.where(q_ok[..., None], h_rot / np.maximum(q_nrm, 1e-6), np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32))
+        if ref_nat_conn_all is not None and ref_nat_conn_all.shape[1] >= 3:
+            c_ok = ref_nat_conn_all[ref_f_idx, 1:3]
+        else:
+            c_ok = np.ones_like(p_ok, dtype=bool)
+        valid_h = p_ok & q_ok & c_ok
+        hands[:, :, 0:3] = np.where(valid_h[..., None], h_pos, 0.0)
+        hands[:, :, 3:7] = h_rot_u
+        hands[:, :, 7] = valid_h.astype(np.float32)
+
+    if ref_p_imu_all is not None:
+        ref_imu_pos = ref_p_imu_all[ref_f_idx].astype(np.float32)
+        for k, b in enumerate(_SLOT_TO_BONE_9):
+            mid_b = 0.5 * (ref_bones[:, b, 0:3] + ref_bones[:, b, 3:6])
+            bad_p = ~np.all(np.isfinite(ref_imu_pos[:, k, :]), axis=1)
+            if np.any(bad_p):
+                ref_imu_pos[bad_p, k, :] = mid_b[bad_p]
+    else:
+        ref_imu_pos = np.zeros((len(ref_f_idx), 9, 3), dtype=np.float32)
+        for k, b in enumerate(_SLOT_TO_BONE_9):
+            ref_imu_pos[:, k, :] = 0.5 * (ref_bones[:, b, 0:3] + ref_bones[:, b, 3:6])
+
+    on_dict = _extract_online_arrays_at_indices(
+        live,
+        ref_yaw_sub,
+        ref_bones,
+        idx_sub,
+        slimebin_path=slimebin_path,
+        stand_hmd_y=float(ref_meta.get("stand_hmd_y", 1.70)),
+        mode_6t=bool(ref_meta.get("mode_6t", False)),
+        ref_quats_at_samples=ref_quats,
+        ref_imu_pos_at_samples=ref_imu_pos,
+    )
 
     arrays: dict[str, np.ndarray] = {
         "t_s": t_sub,
@@ -888,6 +1576,9 @@ def _build_or_load_original_bundle(rec: str, max_hz: float) -> dict[str, Any]:
         "ref_obs_mount": np.clip(ref_obs_mount_all[ref_f_idx], 0.0, 1.0).astype(np.float32),
         "ref_obs_pose": np.clip(ref_obs_pose_all[ref_f_idx], 0.0, 1.0).astype(np.float32),
         "ref_bones": ref_bones,
+        "ref_quats": ref_quats,
+        "hands": hands,
+        "ref_imu_pos": ref_imu_pos,
     }
     arrays.update(on_dict)
 
@@ -1028,7 +1719,19 @@ def run_equalize_for_recording(
 
         ref_yaw_patch = ref_yaw_all[np.clip(eq_f[eq_idx], 0, len(ref_yaw_all) - 1)]
         ref_bones_patch = patched["ref_bones"][patch_indices]
-        on_patch = _extract_online_arrays_at_indices(eq_live, ref_yaw_patch, ref_bones_patch, eq_idx)
+        ref_quats_patch = patched["ref_quats"][patch_indices]
+        ref_imu_patch = patched["ref_imu_pos"][patch_indices]
+        on_patch = _extract_online_arrays_at_indices(
+            eq_live,
+            ref_yaw_patch,
+            ref_bones_patch,
+            eq_idx,
+            slimebin_path=slimebin_path,
+            stand_hmd_y=float(base_entry["meta"].get("stand_hmd_y", 1.70)),
+            mode_6t=bool(base_entry["meta"].get("mode_6t", False)),
+            ref_quats_at_samples=ref_quats_patch,
+            ref_imu_pos_at_samples=ref_imu_patch,
+        )
         for k, arr in on_patch.items():
             patched[k][patch_indices] = arr
 
@@ -1068,6 +1771,78 @@ def run_equalize_for_recording(
 
 
 # ---------------------------------------------------------------------------
+# Vendor Static Assets & Optional Local Avatar Helpers (Zero to_delete/ Hard Deps)
+# ---------------------------------------------------------------------------
+_VENDOR_MIME_MAP: dict[str, str] = {
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".wasm": "application/wasm",
+    ".txt": "text/plain; charset=utf-8",
+    "": "text/plain; charset=utf-8",
+}
+
+
+def _resolve_vendor_file(subpath: str) -> Path | None:
+    if not subpath or "\x00" in subpath or "\\" in subpath or subpath.startswith("/"):
+        return None
+    parts = [p for p in subpath.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return None
+    try:
+        vendor_root = VENDOR_DIR.resolve(strict=True)
+        candidate = (vendor_root.joinpath(*parts)).resolve(strict=True)
+        candidate.relative_to(vendor_root)
+    except Exception:
+        return None
+    if not candidate.is_file():
+        return None
+    return candidate
+
+
+def _get_avatar_info() -> dict[str, Any]:
+    eye_h = 1.19295
+    head_h = 1.13574
+    min_y = -0.00028
+    if AVATAR_INFO_PATH.is_file():
+        try:
+            info = json.loads(AVATAR_INFO_PATH.read_text(encoding="utf-8"))
+            sh = info.get("standing_height_m", {}) if isinstance(info, dict) else {}
+            if isinstance(sh, dict):
+                if sh.get("feet_to_eye") is not None:
+                    eye_h = float(sh["feet_to_eye"])
+                if sh.get("feet_to_head_bone") is not None:
+                    head_h = float(sh["feet_to_head_bone"])
+                if sh.get("min_y") is not None:
+                    min_y = float(sh["min_y"])
+        except Exception:
+            pass
+
+    if not AVATAR_GLB_PATH.is_file():
+        return {
+            "available": False,
+            "filename": AVATAR_GLB_PATH.name,
+            "size_bytes": 0,
+            "eye_height_m": round(eye_h, 5),
+            "head_bone_height_m": round(head_h, 5),
+            "min_y_m": round(min_y, 5),
+            "url": None,
+        }
+
+    size_bytes = int(AVATAR_GLB_PATH.stat().st_size)
+    return {
+        "available": True,
+        "filename": AVATAR_GLB_PATH.name,
+        "size_bytes": size_bytes,
+        "eye_height_m": round(eye_h, 5),
+        "head_bone_height_m": round(head_h, 5),
+        "min_y_m": round(min_y, 5),
+        "url": "/api/avatar.glb",
+    }
+
+
+# ---------------------------------------------------------------------------
 # HTTP Request Handler
 # ---------------------------------------------------------------------------
 class ViewerHandler(BaseHTTPRequestHandler):
@@ -1079,11 +1854,17 @@ class ViewerHandler(BaseHTTPRequestHandler):
             return
         return
 
-    def _send_bytes(self, status: int, body: bytes, content_type: str) -> None:
+    def _send_bytes(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        cache_control: str = "no-store",
+    ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.end_headers()
         self.wfile.write(body)
 
@@ -1117,6 +1898,38 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     return
                 html = VIEWER_HTML_PATH.read_bytes()
                 self._send_bytes(HTTPStatus.OK, html, "text/html; charset=utf-8")
+                return
+
+            if path == "/favicon.ico":
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            if path.startswith("/vendor/"):
+                subpath = urllib.parse.unquote(path[len("/vendor/"):])
+                fpath = _resolve_vendor_file(subpath)
+                if fpath is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Vendor asset not found: {subpath}"})
+                    return
+                ctype = _VENDOR_MIME_MAP.get(fpath.suffix.lower(), "application/octet-stream")
+                self._send_bytes(HTTPStatus.OK, fpath.read_bytes(), ctype, cache_control="public, max-age=3600")
+                return
+
+            if path == "/api/avatar_info":
+                self._send_json(HTTPStatus.OK, _get_avatar_info())
+                return
+
+            if path == "/api/avatar.glb":
+                if not AVATAR_GLB_PATH.is_file():
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Avatar GLB not available"})
+                    return
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    AVATAR_GLB_PATH.read_bytes(),
+                    "model/gltf-binary",
+                    cache_control="max-age=60",
+                )
                 return
 
             if path == "/api/health":
