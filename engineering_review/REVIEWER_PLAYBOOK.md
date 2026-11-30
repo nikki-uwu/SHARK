@@ -1,11 +1,11 @@
 # SlimeVR IK Engineering Reviewer Playbook
 
-Keep the **Builder** fast during initial implementation, follow the three mandatory rules below, and run a fresh `Model: "pro"` **Reviewer** subagent before trusting or merging meaningful changes.
+Start every delegated sub-manager or worker with [AGENT_BRIEF.md](AGENT_BRIEF.md) (our short shared team/role guide paired with 3 concrete lines: role, exact file/recording scope + done condition, and check-in window). Keep the **Builder** fast during initial implementation, follow the workflow practices below, and run a fresh `Model: "pro"` **Reviewer** subagent before trusting or merging meaningful changes.
 
-> **3 Mandatory Workflow Rules (Every Subagent & Sub-Manager):**
-> 1. **Isolated Builds (Sec 5):** Never run concurrent Gradle commands in `SlimeVR-Server/server/core/build/`. Parallel edit sub-managers use `workspace: "share"` or `EDIT-ONLY` (known pre-located edits only; never debug tests in `EDIT-ONLY`); only ONE serialized runner touches `server/core/build/`.
-> 2. **Tests Always Upfront (Sec 2):** `Edit -> Fast <30s Local Pre-Gate -> PR Review (per-file diffs) -> Fix/Hunk Re-Review -> Single Heavy Gate`. Runners NEVER silently edit production source files.
-> 3. **Zero Mechanical Retries & Fresh Line Maps (Sec 3):** Refresh `CODE_MAP.md` on commits; use `git grep --untracked` / `Select-String` (never `rg`), `@'...'@ | C:\Users\manok\anaconda3\python.exe -`, exact FQCN `--tests` + XML `tests > 0`, and `sync_to_spark.py --pull` (never `scp`).
+> **Core Workflow Practices (Every Subagent & Sub-Manager - see also [AGENT_BRIEF.md](AGENT_BRIEF.md)):**
+> 1. **No Overlapping Builds (Sec 5):** Do not run concurrent Gradle commands in the same `SlimeVR-Server/server/core/build/`. Prefer sequential runs for coupled work, or give truly independent parallel tasks their own worktree (`workspace: "share"`); avoid blind test debugging without direct access to a fast check.
+> 2. **Tests Always Upfront (Sec 2):** `Edit -> Fast <30s Local Pre-Gate -> PR Review (per-file diffs) -> Fix/Hunk Re-Review -> Single Heavy Gate`. Dedicated runners report failures instead of silently editing production source files.
+> 3. **Zero Mechanical Retries & Fresh Line Maps (Sec 3):** Refresh `CODE_MAP.md` on commits; use `git grep --untracked` / `Select-String` (not `rg`), `@'...'@ | C:\Users\manok\anaconda3\python.exe -`, exact FQCN `--tests` + XML `tests > 0`, and `sync_to_spark.py --pull` (not ad-hoc `scp`).
 
 ---
 
@@ -66,8 +66,8 @@ Keep the **Builder** fast during initial implementation, follow the three mandat
 
 ## 5. Sub-Manager Dispatch, Isolated Builds & Fast-Feedback Contract
 
-- **Isolated Builds (Zero Collisions):** Never run concurrent Gradle commands in the same `SlimeVR-Server/server/core/build/` directory. Parallel edit sub-managers use `workspace: "share"` or **`EDIT-ONLY` with zero Gradle calls**; only **ONE serialized build/test runner** touches `server/core/build/`.
-- **Never Debug Test Failures in `EDIT-ONLY` Mode:** `EDIT-ONLY` is strictly for applying known pre-located edits. Whenever a task requires debugging a failing test or runtime behavior, give the worker an isolated test loop (`workspace: "share"` or serialized runner access) or exact failing values upfront.
+- **Attach `AGENT_BRIEF.md` on Every Delegation:** Point every sub-manager and worker to `engineering_review/AGENT_BRIEF.md`, paired with 3 lines: (1) exact role, (2) exact file/recording scope and done condition, and (3) 10-15 min check-in / watchdog window.
+- **No Overlapping Builds:** Do not run concurrent Gradle commands in the same `SlimeVR-Server/server/core/build/` directory. Prefer sequential builds for coupled changes, or give truly independent parallel tasks their own isolated worktree (`workspace: "share"`). Only use edit-only delegation for known pre-located edits in parallel within one folder - never debug failing tests or runtime behavior blind.
 - **Manager -> Sub-Manager vs. Worker Split (check `CODE_MAP.md` sizes first; do NOT read large files in parent chat to plan):**
   - **Worker (`Model: "pro"`):** Single short bounded job (1 file scope or 1 serialized build/test/Spark command).
   - **Sub-Manager (`Model: "pro"`):** Multi-file, multi-step, or large-file task; orient minimally, then dispatch parallel Workers (`workspace: "share"` or `EDIT-ONLY`) rather than doing large reads/edits solo.
