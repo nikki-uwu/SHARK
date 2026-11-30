@@ -3,8 +3,8 @@
 Keep the **Builder** fast during initial implementation, follow the three mandatory rules below, and run a fresh `Model: "pro"` **Reviewer** subagent before trusting or merging meaningful changes.
 
 > **3 Mandatory Workflow Rules (Every Subagent & Sub-Manager):**
-> 1. **Isolated Builds (Sec 5):** Never run concurrent Gradle commands in `SlimeVR-Server/server/core/build/`. Parallel edit sub-managers use `workspace: "share"` or edit-only (zero Gradle calls); only ONE serialized runner touches `server/core/build/`.
-> 2. **Tests Always Upfront (Sec 2):** `Edit -> Fast <30s Local Pre-Gate -> Heavy Gate -> PR Review -> Re-test if changed`. Runners NEVER silently edit production source files.
+> 1. **Isolated Builds (Sec 5):** Never run concurrent Gradle commands in `SlimeVR-Server/server/core/build/`. Parallel edit sub-managers use `workspace: "share"` or `EDIT-ONLY` (known pre-located edits only; never debug tests in `EDIT-ONLY`); only ONE serialized runner touches `server/core/build/`.
+> 2. **Tests Always Upfront (Sec 2):** `Edit -> Fast <30s Local Pre-Gate -> PR Review (per-file diffs) -> Fix/Hunk Re-Review -> Single Heavy Gate`. Runners NEVER silently edit production source files.
 > 3. **Zero Mechanical Retries & Fresh Line Maps (Sec 3):** Refresh `CODE_MAP.md` on commits; use `git grep --untracked` / `Select-String` (never `rg`), `@'...'@ | C:\Users\manok\anaconda3\python.exe -`, exact FQCN `--tests` + XML `tests > 0`, and `sync_to_spark.py --pull` (never `scp`).
 
 ---
@@ -20,16 +20,16 @@ Keep the **Builder** fast during initial implementation, follow the three mandat
 
 ---
 
-## 2. Tests Always Upfront (`Edit -> Fast <30s Local Pre-Gate -> Heavy Gate -> PR Review -> Re-test if changed`)
+## 2. Tests Always Upfront (`Edit -> Fast <30s Local Pre-Gate -> PR Review -> Fix/Hunk Re-Review -> Single Heavy Gate`)
 
 1. **Fast `<30s` Local Pre-Gate FIRST (before any read-only PR review, `--rerun-tasks`, or Spark `27/27` run):**
    - Incremental build + targeted JUnit with exact FQCN `--tests` AND asserting XML `tests > 0` (so Gradle cannot fake-pass with 0 tests run); auto-include `PerformanceAndLeakSoakTest` & `Round2AuditFixesTest` on posture/height edits, plus `spotlessCheck` / `pnpm run lint`.
    - `--calib-eval` vs `baseline_shark_v1_calib.json` + local 2-capture `compare_live_vs_reference.py` (e.g., `043013`, `020547` for elevated-Guardian checks).
    - **Promote real-bug catchers:** Good local tests that catch real bugs go into permanent JUnit / `--calib-eval` suites.
    - **Runners never edit prod code:** `zero-read-runner` NEVER silently edits production source files; fail fast and return the failure log so fixes go through `editor -> test -> review`.
-2. **Heavy Gate (Section 4):** Once the `<30s` pre-gate passes, run the required `--rerun-tasks` test/packaging or Spark sweep.
-3. **Pre-Bundled PR Review (`Model: "pro"`):** Supply `CHECKLIST.md`, `git diff -U5`, and automated pre-check output (`javap` boxing check, pure-ASCII check, API 26 check, passing test summary) so Reviewers never trawl 90 steps blindly (shard `> 10k` diffs via Section 3). Reviewers audit checklist lenses and drill **Top-1 -> Top-2 -> Top-3** runtime and tracking outliers.
-4. **Fix, Re-Test & `<4 min` Hunk Re-Review:** Fix every `FIX NEEDED` item, verify `ACCEPTED` trade-offs have measured numbers, re-run tests + Section 4 final gate if code changed, and run a fresh `Model: "pro"` Reviewer on `git diff [PRE_FIX_REF]..HEAD` (+ new/edited regression tests) to catch subtle assertion or sign/window edge flaws.
+2. **Pre-Bundled PR Review (`Model: "pro"`) Right After Pre-Gate:** Run independent `pro` PR review before `--rerun-tasks --max-workers=1` (so the heavy gate runs only once unless review requires fixes). Supply `CHECKLIST.md`, **per-file `git diff -U5`** (avoid whole-PR diffs that truncate), pre-check output (`javap` boxing, pure-ASCII, API 26, test summary), and upfront style notes (`.editorconfig` `max_line_length` is overridden to `off` in `server/build.gradle.kts`; repo uses CRLF/tabs). Shard `> 10k` diffs via Section 3; Reviewers drill **Top-1 -> Top-2 -> Top-3** runtime and tracking outliers.
+3. **Fix, Pre-Gate & `<4 min` Hunk Re-Review:** Fix every `FIX NEEDED` item, verify `ACCEPTED` trade-offs have measured numbers, re-run the fast `<30s` pre-gate, and run a fresh `Model: "pro"` Reviewer on per-file `git diff [PRE_FIX_REF]..HEAD` (+ new/edited regression tests) to catch subtle assertion or sign/window edge flaws.
+4. **Single Heavy Gate (Section 4):** Once pre-gate and review fixes pass, run the single `--rerun-tasks --max-workers=1` test/packaging run (plus any required Spark sweep); re-run only if code changes afterwards.
 
 ---
 
@@ -42,6 +42,8 @@ Keep the **Builder** fast during initial implementation, follow the three mandat
   - **JUnit:** Exact FQCN `--tests` + assert XML `tests > 0`.
   - **Spark pulls:** Always use `sync_to_spark.py --pull` (never ad-hoc `scp`).
   - **JDK 17 & Parent ID:** Set `JAVA_HOME=E:\Development\SlimeVR\SlimeVR-Server\.tooling\jdk\jdk-17.0.21.1+2` explicitly (never scan disks for `javac.exe`) and pass exact `[PARENT_CONVERSATION_ID]` to every subagent.
+  - **Per-File Diffs & Style Notes:** Pass per-file `git diff -U5` to avoid truncation, and note upfront that `.editorconfig` `max_line_length` is overridden to `off` in `server/build.gradle.kts` (CRLF/tabs).
+  - **JAR Identity:** Verify `dist\slimevr.jar` by SHA-256 (not `GIT_COMMIT_HASH`) when comparing against a frozen baseline JAR (Section 4).
 - **Shard `> 10k` Line Diffs (4 Parallel `Model: "pro"` Scouts):** Split `L1` and `L2` so single scouts do not compact context: (1) `L1 Geometry & Coordinate Frames`, (2) `L2 Signal Processing & Control`, (3) `L3/L4 Real-Time 200 Hz Runtime, Memory & Lifecycle`, (4) `L5 Verification, GUI, API 26 & Build`.
 - **Dynamic Full-Speed SIL Execution:** `run_ref_spike_gate.py`, `run_etalon_check.py`, and `run_cmu_sil_check.py` auto-scale instead of hardcoded `8-10` caps: safe default keeps `>= 2` physical cores (`4` SMT on Windows, `>= 2` on Spark) and `>= 6 GB` RAM/VRAM free; `--max-speed` uses full CPU (`os.cpu_count()` on Windows, `19/20` on Spark, leaving `speech-to-text` port `8002` untouched).
 
@@ -49,11 +51,12 @@ Keep the **Builder** fast during initial implementation, follow the three mandat
 
 ## 4. Gradle Build, Packaging & Soak Verification Speedups
 
-- **Combine `--rerun-tasks` test + `shadowJar` run:** Once fixes are complete, combine formatting, JUnit tests, and fat-JAR packaging into a single Gradle invocation instead of running separate clean builds:
+- **Combine `--rerun-tasks` test + `shadowJar` run (once after PR review):** Once pre-gate and PR review fixes pass, combine formatting, JUnit tests, and fat-JAR packaging into a single Gradle invocation instead of running separate clean builds:
   ```powershell
   ./gradlew spotlessApply spotlessCheck :server:core:test :server:desktop:test :server:desktop:shadowJar --rerun-tasks --no-daemon --max-workers=1
   ```
   This saves a full Gradle daemon startup + compilation cycle and bypasses incremental `generateBuildConfig` caching (`server/desktop/build.gradle.kts` does not track `.git/HEAD`, so incremental `shadowJar` can embed a stale `GIT_COMMIT_HASH`).
+- **Verify `dist\slimevr.jar` by SHA-256 (not `GIT_COMMIT_HASH`):** Incremental `generateBuildConfig` can leave stale commit hashes on dirty JARs; always check SHA-256 (`Get-FileHash`) when comparing against a frozen baseline JAR.
 - **Run `PerformanceAndLeakSoakTest` standalone when isolating timing:** Inside a long multi-hundred-test `--rerun-tasks` worker, `PerformanceAndLeakSoakTest`'s `30.0 us/tick` active-reset wall-clock gate can transiently spike due to JVM warmup and OS scheduling noise. Keep fast targeted test classes in edit loops, and whenever a full-suite run hits borderline soak jitter, re-run `PerformanceAndLeakSoakTest` standalone on an otherwise quiet workstation:
   ```powershell
   ./gradlew :server:core:test --tests "*PerformanceAndLeakSoakTest" --rerun-tasks --no-daemon
@@ -63,24 +66,26 @@ Keep the **Builder** fast during initial implementation, follow the three mandat
 
 ## 5. Sub-Manager Dispatch, Isolated Builds & Fast-Feedback Contract
 
-- **Isolated Builds (Zero Collisions):** Never run concurrent Gradle commands in the same `SlimeVR-Server/server/core/build/` directory. Parallel edit sub-managers use `workspace: "share"` or run **edit-only with zero Gradle calls**; only **ONE serialized build/test runner** touches `server/core/build/`.
+- **Isolated Builds (Zero Collisions):** Never run concurrent Gradle commands in the same `SlimeVR-Server/server/core/build/` directory. Parallel edit sub-managers use `workspace: "share"` or **`EDIT-ONLY` with zero Gradle calls**; only **ONE serialized build/test runner** touches `server/core/build/`.
+- **Never Debug Test Failures in `EDIT-ONLY` Mode:** `EDIT-ONLY` is strictly for applying known pre-located edits. Whenever a task requires debugging a failing test or runtime behavior, give the worker an isolated test loop (`workspace: "share"` or serialized runner access) or exact failing values upfront.
 - **Manager -> Sub-Manager vs. Worker Split (check `CODE_MAP.md` sizes first; do NOT read large files in parent chat to plan):**
   - **Worker (`Model: "pro"`):** Single short bounded job (1 file scope or 1 serialized build/test/Spark command).
-  - **Sub-Manager (`Model: "pro"`):** Multi-file, multi-step, or large-file task; orient minimally, then dispatch parallel Workers (`workspace: "share"` or edit-only) rather than doing large reads/edits solo.
+  - **Sub-Manager (`Model: "pro"`):** Multi-file, multi-step, or large-file task; orient minimally, then dispatch parallel Workers (`workspace: "share"` or `EDIT-ONLY`) rather than doing large reads/edits solo.
 - Jump via `CODE_MAP.md`, `git grep --untracked`, or `Select-String` instead of scanning 3,000-line files; trace callers and downstream consumers (e.g., `HumanSkeleton`) before changing constants, offsets, or interfaces.
 - Run the 1-10 s syntax/compile gate first via the serialized runner or inside `workspace: "share"` (`py_compile`, `:server:core:compileKotlin :server:core:compileTestKotlin`, `npx tsc --noEmit`), then the `<30s` pre-gate (Section 2).
 
 ### 3-Role `define_subagent` Contract
 
 - `scout-mapper` (read-only): locates symbols, callers/consumers, and `file:start-end` ranges via `CODE_MAP.md`, `git grep --untracked`, or `Select-String`; never edits.
-- `surgical-editor` (edit-only or `workspace: "share"`): reads target functions + callers/consumers and applies clean edits; when running concurrently, performs zero shared-repo Gradle calls (uses `workspace: "share"` if compiling locally).
+- `surgical-editor` (`EDIT-ONLY` or `workspace: "share"`): reads target functions + callers/consumers and applies clean edits; `EDIT-ONLY` applies only known pre-located edits with zero Gradle calls (use `workspace: "share"` for compile/debug loops).
 - `zero-read-runner` (serialized run-only): the single serialized runner touching `server/core/build/`; executes exact supplied commands without unnecessary source reads and **NEVER silently edits production source files** - on failure, fails fast and returns exit code, key metrics, and failing log lines so fixes follow `editor -> test -> review`.
 - `self` subagents: open-ended reasoning, physics research, multi-part orchestration, or `Model: "pro"` Engineering Reviews (Section 6).
 
-### Clear Stop-on-Pass & Context Hygiene
+### Clear Stop-on-Pass, Compaction Return & Watchdogs
 
-- Declare pass criteria upfront (e.g., compile + exact FQCN JUnit with XML `tests > 0`); stop on pass rather than running unrequested probes (such as lower `-Xmx` limits after `-Xmx128M` passes). Diagnose further only on failure or unverified assumptions.
-- Keep replies concise: redirect verbose stdout to log files instead of pasting multi-thousand-line dumps. Stop stalled or looping workers, narrow exact `file:symbol` scope, and relaunch fresh.
+- **Stop on pass & keep replies concise:** Declare pass criteria upfront (e.g., compile + exact FQCN JUnit with XML `tests > 0`); stop on pass rather than running unrequested probes (such as lower `-Xmx` limits after `-Xmx128M` passes). Diagnose further only on failure or unverified assumptions, and redirect verbose stdout to log files.
+- **1-Compaction Return:** Any worker that compacts mid-task without being right at the finish line must stop, summarize verified state (files touched, checks run, exact failure/next step), and return to its manager.
+- **15-20 Min Watchdog:** Managers set a 15-20 min check on bounded edit/debug turns so no worker churns silently for hours; stop stalled or looping workers, narrow exact `file:symbol` scope, and relaunch fresh.
 
 ---
 
@@ -94,12 +99,13 @@ Parent caller conversationId for `send_message`: `[PARENT_CONVERSATION_ID]`.
 Review [SCOPE / LENS ASSIGNMENT] for [BRANCH / COMMIT RANGE / PR DESCRIPTION] against:
 - `E:\Development\SlimeVR\Inverse Kinematic Heading Recovery\engineering_review\CHECKLIST.md`
 
-Windows tool notes:
+Windows & style notes:
 - Pipe inline Python via `@'...'@ | C:\Users\manok\anaconda3\python.exe -` (never inline `pwsh -c` quotes or bare `python`).
 - `rg` is NOT installed on Windows; use `git grep --untracked`, PowerShell `Select-String`, or `findstr`.
+- `.editorconfig` `max_line_length` is overridden to `off` in `server/build.gradle.kts` (repo uses CRLF and tabs); do not flag long lines or CRLF/tabs.
 
 Inputs to inspect:
-1. Inspect attached `git diff -U5` (or run `git -C "[REPO_PATH]" diff -U5 [BASE_REF]..[HEAD_REF]`) plus surrounding context of modified functions.
+1. Inspect attached per-file `git diff -U5` (or run `git -C "[REPO_PATH]" diff -U5 [BASE_REF]..[HEAD_REF] -- <file>`) plus surrounding context of modified functions (pass per-file diffs to avoid truncation).
 2. Review attached pre-check (`javap` boxing, pure-ASCII, API 26, test summary), benchmark (`BenchE1` / `IkHotPathBench` / `PerformanceAndLeakSoakTest`), and trace (`run_ref_spike_gate` / `run_etalon_check` / `run_cmu_sil_check` / `compare_live_vs_reference`) outputs.
 
 Required workflow:

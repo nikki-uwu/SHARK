@@ -415,3 +415,15 @@ Ordered to minimize rework and keep every code change diff-gated against a froze
   - Three obligatory workflow rules are now locked in `engineering_review/REVIEWER_PLAYBOOK.md`: (1) isolated single-runner Gradle builds (`workspace: "share"` or edit-only for parallel editors), (2) fast `<30s` local pre-gate + tests always upfront before heavy gates & PR review (runners never silently edit production files), and (3) zero mechanical retries with fresh `CODE_MAP.md`.
   - Zero commits made on `alpha/v2`, zero `alpha/v2` portables built; all active work halted on Nikki's STOP order.
 - **Stage 3A & 3B Pre-Plans:** Read-only blueprints prepared locally in scratch storage (ready once Stage 2 is fixed, reviewed, and committed).
+
+---
+
+## Pushed `alpha/v1 @ c99685053` Checkpoint (2026-11-30)
+
+- **`SlimeVR-Server` (`alpha/v1 @ c99685053`, pushed to `origin`, `4` commits atop `1dc83fb63`):**
+  - `1b5ab76de` (Stage 2 floor & proportions physics - full `697/697` JUnit, PR review + hunk re-review, `--calib-eval`, `27/27` CMU SIL, Spark `27/27` `0` real regressions).
+  - `fbe730047` (Stage 3A code-shrink `-534` net LOC / `-629` net prod LOC - full `697/697` JUnit, PR review 5/5 PASS, bit-exact `0.000` parity).
+  - `03927d204` (2 surgical patch-audit cleanups: `clampEdgeAnatomical` `boneLCh` unification + unreachable `bendsOnly` removal; targeted JUnit PASS, pending standalone Spark `27/27` verification).
+  - `c99685053` (Fast JUnit cleanup `-27.3 s` via `SlimebinTestCache` + clock/timeout hooks + `HumanSkeleton.kt:570` `!pauseTracking` constraint guard; targeted JUnit + PR review PASS, pending standalone Spark `27/27` verification).
+- **Stage 3B Verdict (`NO-GO`, Dropped):** Monolithic `5x5` ESKF, continuous post-GREEN `u_hat`, and the isolated `quietStandDriftApply` / arm post-sit tweaks all regressed on Spark and were dropped; documented permanently in [STAGE3B_ESKF_AND_UHAT_VERDICT_20261129.md](results/research/STAGE3B_ESKF_AND_UHAT_VERDICT_20261129.md) and [LESSONS_LEARNED.md](LESSONS_LEARNED.md).
+- **`SHARK` (`main`, pushed to `origin`):** Fixed `run_ref_spike_gate.py`, `offline_pose_reconstructor.py` floor-relative `h_ratio` (rebuilt `27/27` `.ref.npz` & pristine `1dc83fb63` `baseline_shark_v1.json` on Spark), `EtalonReplayRunner --calib-eval`, and `engineering_review/REVIEWER_PLAYBOOK.md`.
