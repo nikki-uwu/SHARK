@@ -503,3 +503,22 @@ Ordered to minimize rework and keep every code change diff-gated against a froze
   1. **50 Hz / 5-min / 5-15 s-Lag Background Reference Smoother (`STRONG GO`):** `-41%` to `-68%` heading p95, `-75%` `HIP->WAIST`, `0.000 deg` false mount pulls, `~6.5 MB` streaming RAM, `1.1-1.8%` of 1 desktop core.
   2. **Flat-Load Background Compute Stack:** `0.35 ms` micro-slicing + Windows EcoQoS / Linux `SCHED_IDLE` / Android `LOWEST` priority + zero-GC arenas.
   3. **Cross-Module Audit Findings:** Reference v3 bundle + Startup Leg Mounting + `SessionShiftDetector` improvements queued for the next phase.
+
+---
+
+## Phase 29: Offline Reference v3 (`ref_v3` Fix A + Fix B) & Re-Frozen `28/28` Baseline (`f0112dd44`, 2026-11-30 CET)
+
+- **Code Changes (`SHARK` `main`, `SlimeVR-Server` untouched at `f0112dd44`):**
+  - **`tools/forensic_reconstruct.py` (`1949 L`):** Added shared `WIDE_RESET_PRIOR_SIGMA_DEG = [6.0, 6.0, 6.0, 15.0, 15.0, 15.0, 15.0, 20.0, 20.0]` deg, optional `start_prior_sigma_deg` argument on `reconstruct_span()`, and exposed `theta_loc_rad`, `L_loc`, `Q_adapt`, and `cal_arm_ok`.
+  - **`tools/offline_pose_reconstructor.py` (`5198 L`):** Bumped **`REF_ALGO_VERSION = "ref_v3"`**, **`ref_algo_hash = 5242be8aeee43286d14b6cde4ba2a06c3b7b3a9aea4f54e4be7754c648cf2918`** (auto-invalidating stale `ref_v2` `1831a94dcea2` caches):
+    - **Fix A (Clean Unified Yaw-Reset Gauge):** Replaced tight `1.5 deg` pull-to-zero `anchor_start` and mismatched `rc=0`/`rc=1` `cal_debias` with unified `use_cal_debias=False`, wide per-body-part reset priors `[6, 15, 20] deg` (`120 deg` on `"start"`/`"post_strap_shift"`), and circular `S^1` forward-backward smoothing (`_group_yaw_reset_chains`, `_smooth_yaw_reset_chain`, `_compute_robust_continuity_Q`) across pure `"yaw"` resets using exact `Delta_hw` (`sigma_cont=0.25 deg`, `cauchy_scale=3.0 deg`, Bayesian strap-slip break `sigma_slip=35 deg`, `p_slip=0.04`), while retaining hard splits on `"full"`/`"mounting"`/`"post_strap_shift"` or `L_mount` change `>= 5 deg`.
+    - **Fix B (Per-Reset 6-DOF VR Controller Arm Closure):** Fixed `18/18` `rc=0` start-span arm drop via per-reset-span forearm-sphere closure (`_eval_arm_sphere_grid`, `_smooth_1d_arm_chain`, `_solve_arm_controller_yaw_chains`), preserving controller-validity, table-rest, straight-arm contrast, unimodality anti-mirror, `phi=0` controller-grip `d_ctrl` lock, 2-pass Cauchy IRLS, and pure-yaw `Delta_hw` continuity.
+- **3-Clip Sanity Gate (`f0112dd44` `dist/slimevr.jar`):**
+  - `023041`: Reset #1 `CHEST` 0..15 s fake ramp cut `-1.94 -> -0.72 deg` (`< 0.8 deg` PASS); `rc=0` arms `L_UA` `sigma_yaw 72.55 -> 4.81 deg` (`obsYaw 0.0% -> 83.0%` at `>= 0.70`, `93.49%` `> 0%`), `R_UA` `72.55 -> 4.82 deg` (`0.0% -> 90.2%`, `96.39%` `> 0%`); `R_SH` shin gauge unified across `rc=0 -> rc=1` (`-34.38 -> Delta_hw -19.13 -> -15.22 deg`, `0.03 deg` continuity).
+  - `065729`: `rc=0` arms `L_UA` `sigma_yaw 73.47 -> 14.49 deg`, `R_UA` `73.47 -> 14.91 deg`, `0` NaNs.
+  - `105837` (no controllers): `rc=0` arms stay honestly unobservable (`0.0%`, `sigma_yaw = 72.04 deg`), `E_yaw_causal max 19.02 -> 13.75 deg`, `E_pose_xyz max 12.50 -> 10.69 cm`, `0` NaNs.
+- **Re-Frozen `28/28` Baseline (`f0112dd44` + `ref_v3`) & Parity Verification:**
+  - `etalon/baseline_shark_v1.json`: **`1,423,707` B**, SHA-256 **`9E6C368B8DD9B54F6F30D1CAADC2A98F5823ACA3203F426D6345DD170564BD7D`** (frozen on official stable `f0112dd44` `dist/slimevr.jar` SHA-256 `F18AB11553F3E5182D5F610C785BB668B95640B1265827939AD0EF7B466C2BAC`, exact Windows <-> Spark SHA-256 parity).
+  - `etalon/baseline_shark_v1_calib.json`: unchanged, **`29,596` B**, SHA-256 **`F68699F7EBE6939B30231FF8607A17907E4CAE7127836EC78FADB7A0073C0976`**.
+  - **Self-Diff & Gates:** `UNCHANGED` self-diff (`384 UNCHANGED / 0 IMPROVED / 0 TRADE-OFF / 0 REGRESSED`, `has_regression = false`, `28/28` cache HITs in `2.62 s`); Windows JDK 17 `--calib-eval --heap-ballast-check` PASS (`19/19` real slices `0` FA/FR, `15/15` synthetic statures, `-Xmx128M` w/ `45.00 MB` ballast `retainedDelta = 0.83 MB < 6.0 MB`, `ALL_128M_BATCH_STAGES_PASSED`); corpus `5,992,214` frames (`10.5545 hr`), `0` live/ref NaNs, `maxRefStretch = 0.000000 mm`, `maxLiveStretch = 0.000534 mm`; `17/18` active-controller `rc=0` spans (`18/19` all frames) recover `obsYaw > 0%`.
+  - **Reference Cache Parity:** All `28/28` `ref_v3` `.ref.npz` reference caches (`31.777 GiB`, `34,120,481,856 B`) verified byte-exact SHA-256 parity across both DGX Spark and Windows, with stale viewer bundle cache clean and user annotations/avatar untouched.

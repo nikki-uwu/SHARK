@@ -48,10 +48,13 @@ from forensic_reconstruct import (  # noqa: E402
     NOMINAL_EDGE_U,
     RAD2DEG,
     SHORT_NAMES,
+    WIDE_RESET_PRIOR_SIGMA_DEG,
+    _assimilate_info_linear,
     _normalize_vec,
     _smoothstep_np,
     _so3_interp_batch,
     _vec_from_to_rot,
+    _woodbury_info_predict,
     central_d2_nonuniform,
     classify_posture,
     compute_seg_psi,
@@ -70,6 +73,7 @@ from forensic_reconstruct import (  # noqa: E402
     zp_svf4,
 )
 
+REF_ALGO_VERSION = "ref_v3"
 DEFAULT_CACHE_DIR = PROJ_ROOT / "to_delete" / "ref_cache"
 
 # Full 18-bone/tracker output schema (zero SteamVR)
@@ -189,8 +193,10 @@ DEFAULT_DCS_PARAMS: dict[str, float] = {
 
 
 def compute_ref_algo_hash() -> str:
-    """Compute SHA-256 of permanent reference pipeline source files for cache versioning."""
+    """Compute SHA-256 of REF_ALGO_VERSION + permanent reference pipeline source files for cache versioning."""
     h = hashlib.sha256()
+    h.update(REF_ALGO_VERSION.encode("ascii"))
+    h.update(b"\0")
     for fname in ("offline_pose_reconstructor.py", "forensic_reconstruct.py", "read_highrate_rec.py"):
         fpath = TOOLS_DIR / fname
         if fpath.is_file():
@@ -3377,6 +3383,835 @@ def _estimate_offline_mounting(
 
 
 # ---------------------------------------------------------------------------
+# Reference v3 Fix A: Unified Continuous Circular S^1 Yaw-Reset Smoother
+# ---------------------------------------------------------------------------
+
+_I_RESET_PRIOR = np.diag(1.0 / ((WIDE_RESET_PRIOR_SIGMA_DEG * DEG2RAD) ** 2))
+_I_WEAK_START = np.eye(9, dtype=np.float64) / ((120.0 * DEG2RAD) ** 2)
+_I_SIGMA_REG = np.eye(9, dtype=np.float64) / ((90.0 * DEG2RAD) ** 2)
+
+_YAW_CONT_SIGMA_DEG = 0.25
+_YAW_CONT_CAUCHY_SCALE_DEG = 3.0
+_YAW_CONT_SLIP_SIGMA_DEG = 35.0
+_YAW_CONT_P_SLIP = 0.04
+_YAW_Q_ACT_VAR = (0.70 * DEG2RAD) ** 2
+_YAW_Q_DEAD_VAR = (1.50 * DEG2RAD) ** 2
+
+
+def _marginal_info_and_var(L: np.ndarray, eps: float = 1e-6) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact Schur-complement marginal information (rad^-2) and variance (rad^2)."""
+    P = np.linalg.inv(L + eps * np.eye(9, dtype=np.float64))
+    var = np.maximum(1e-12, np.diag(P))
+    info = np.maximum(0.0, (1.0 / var) - eps)
+    return info, var
+
+
+def _compute_robust_continuity_Q(
+    mu_pre_rad: np.ndarray,
+    L_pre: np.ndarray,
+    mu_post_rad: np.ndarray,
+    L_post: np.ndarray,
+    delta_hw_rad: np.ndarray,
+    dt_gap_s: float,
+    step_active: bool,
+    l_mount_diff_deg: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute diagonal Cauchy + Bayesian-mixture continuity covariance across a pure yaw reset."""
+    qv = _YAW_Q_ACT_VAR if step_active else _YAW_Q_DEAD_VAR
+    dt_clamped = min(300.0, max(0.0, float(dt_gap_s)))
+    q_in_var = (_YAW_CONT_SIGMA_DEG * DEG2RAD) ** 2 + qv * dt_clamped
+    c_rad = _YAW_CONT_CAUCHY_SCALE_DEG * DEG2RAD
+    slip_var = (_YAW_CONT_SLIP_SIGMA_DEG * DEG2RAD) ** 2
+
+    I_pre, v_pre = _marginal_info_and_var(L_pre)
+    I_post, v_post = _marginal_info_and_var(L_post)
+
+    pred_post = wrap_rad(mu_pre_rad - delta_hw_rad)
+    e_rad = wrap_rad(pred_post - mu_post_rad)
+    both_obs = (I_pre >= 10.0) & (I_post >= 10.0)
+    q_diag = np.full(9, q_in_var, dtype=np.float64)
+
+    for k in range(9):
+        if l_mount_diff_deg is not None and float(l_mount_diff_deg[k]) >= 5.0:
+            q_diag[k] = slip_var
+            continue
+        if not both_obs[k]:
+            continue
+        ek = float(e_rad[k])
+        v_comb = float(v_pre[k] + v_post[k] + q_in_var)
+        z_k = abs(ek) / math.sqrt(max(v_comb, 1e-12))
+
+        u = ek / c_rad
+        wc = 1.0 / (1.0 + u * u)
+        log_odds_slip = (
+            math.log(_YAW_CONT_P_SLIP / (1.0 - _YAW_CONT_P_SLIP))
+            + 0.5 * math.log(v_comb / (v_comb + slip_var))
+            + 0.5 * (ek * ek) * (1.0 / v_comb - 1.0 / (v_comb + slip_var))
+        )
+        log_odds_slip = max(-50.0, min(50.0, log_odds_slip))
+        pin = 1.0 / (1.0 + math.exp(log_odds_slip))
+
+        w_eff = (wc * wc) if z_k > 2.2 else wc
+        I_rob = pin * (w_eff / q_in_var) + (1.0 - pin) * (1.0 / slip_var)
+        q_diag[k] = 1.0 / max(I_rob, 1.0 / slip_var)
+
+    return np.diag(q_diag)
+
+
+def _fuse_fb_smooth_chain(
+    mu_fwd: np.ndarray,
+    L_fwd: np.ndarray,
+    mu_bwd_pred: np.ndarray,
+    L_bwd_pred: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fuse forward posterior and backward predictive wrapped Gaussians on S^1."""
+    M = len(mu_fwd)
+    th_sm = np.zeros((M, 9), dtype=np.float64)
+    sig_sm = np.zeros((M, 9), dtype=np.float64)
+    I9_eps = 1e-4 * np.eye(9, dtype=np.float64)
+    for m in range(M):
+        Ls = L_fwd[m] + L_bwd_pred[m]
+        L_inv = np.linalg.inv(Ls + I9_eps)
+        if float(np.trace(L_fwd[m])) >= float(np.trace(L_bwd_pred[m])):
+            base = mu_fwd[m]
+            rhs = L_bwd_pred[m] @ wrap_rad(mu_bwd_pred[m] - base)
+        else:
+            base = mu_bwd_pred[m]
+            rhs = L_fwd[m] @ wrap_rad(mu_fwd[m] - base)
+        th_sm[m] = wrap_rad(base + L_inv @ rhs)
+        P_m = np.linalg.inv(Ls + _I_SIGMA_REG)
+        sig_sm[m] = np.sqrt(np.maximum(0.0, np.diag(P_m))) * RAD2DEG
+    return th_sm, sig_sm
+
+
+def _group_yaw_reset_chains(sub_spans: list[dict[str, Any]]) -> list[list[int]]:
+    """Group contiguous sub-spans across pure yaw resets; hard-split on full/mounting/strap_shift."""
+    chains: list[list[int]] = []
+    for i, sp in enumerate(sub_spans):
+        is_yaw_cont = (
+            bool(chains)
+            and (sp["reset_type"] == "yaw")
+            and (sp["split_kind"] != "post_strap_shift")
+            and (int(sp["s0"]) == int(sub_spans[chains[-1][-1]]["s1"]))
+        )
+        if is_yaw_cont:
+            chains[-1].append(i)
+        else:
+            chains.append([i])
+    return chains
+
+
+def _recompute_obs_state_from_sigma(rec_s: dict[str, Any]) -> np.ndarray:
+    """Rebuild discrete OBSERVED / BRIDGED / UNOBSERVABLE labels from updated sigma_smooth_deg."""
+    t_g = rec_s["t_g"]
+    M = len(t_g)
+    obs_local = rec_s["obs_local"]
+    sig_sm = rec_s["sigma_smooth_deg"]
+    sit_g = rec_s["sit_frac_g"]
+    lie_g = rec_s["lie_frac_g"]
+    kneel_g = rec_s["kneel_frac_g"]
+    obs_state = np.full((M, 9), "UNOBSERVABLE", dtype=object)
+    for k in range(9):
+        obs_idx = np.where(obs_local[:, k])[0]
+        if len(obs_idx) == 0:
+            continue
+        for m in range(M):
+            if obs_local[m, k]:
+                obs_state[m, k] = "OBSERVED"
+            else:
+                d_sec = float(np.min(np.abs(t_g[obs_idx] - t_g[m])))
+                if d_sec <= 10.0 and sig_sm[m, k] <= 6.0 and sit_g[m] < 0.45 and lie_g[m] < 0.25 and kneel_g[m] < 0.45:
+                    obs_state[m, k] = "BRIDGED"
+                else:
+                    obs_state[m, k] = "UNOBSERVABLE"
+    return obs_state
+
+
+def _smooth_yaw_reset_chain(
+    chain_spans: list[dict[str, Any]],
+    sess: dict[str, Any],
+) -> None:
+    """Run Variant B continuous circular S^1 FB smoothing across pure yaw resets in-place."""
+    S = len(chain_spans)
+    if S < 2:
+        return
+
+    t_glob = sess["t"]
+    psi_arr = sess["psi"]
+    L_arr = sess["L_mount"]
+
+    seg_data: list[dict[str, Any]] = []
+    for sp in chain_spans:
+        rec = sp["rec"]
+        s0 = int(sp["s0"])
+        seg_data.append({
+            "t_g": rec["t_g"],
+            "t_glob_g": float(t_glob[s0]) + rec["t_g"],
+            "theta_loc": rec["theta_loc_rad"],
+            "L_loc": rec["L_loc"],
+            "win_act": rec["win_active"],
+            "Q_adapt": rec["Q_adapt"],
+        })
+
+    delta_hw_list: list[np.ndarray] = []
+    l_diff_list: list[np.ndarray] = []
+    for r in range(S - 1):
+        b_pre = int(chain_spans[r]["s1"]) - 1
+        b_post = int(chain_spans[r + 1]["s0"])
+        delta_hw_list.append(wrap_rad(psi_arr[b_post] - psi_arr[b_pre]))
+        l_diff_list.append(np.array(
+            [float(geodesic_deg(L_arr[b_pre, k], L_arr[b_post, k])) for k in range(9)],
+            dtype=np.float64,
+        ))
+
+    first_is_reset = (
+        chain_spans[0]["reset_type"] in ("mounting", "full")
+        and chain_spans[0]["split_kind"] != "post_strap_shift"
+    )
+    L_first_prior = _I_RESET_PRIOR if first_is_reset else _I_WEAK_START
+
+    def _run_unified_fb(Q_robs: list[np.ndarray], use_reset_prior: bool):
+        mu_f_all: list[np.ndarray] = []
+        L_f_all: list[np.ndarray] = []
+        L_rst_use = _I_RESET_PRIOR if use_reset_prior else np.zeros((9, 9), dtype=np.float64)
+        L_s0_use = L_first_prior if use_reset_prior else np.zeros((9, 9), dtype=np.float64)
+
+        for s in range(S):
+            so = seg_data[s]
+            M = len(so["t_g"])
+            Qa = so["Q_adapt"]
+            mu_f = np.zeros((M, 9), dtype=np.float64)
+            L_f = np.zeros((M, 9, 9), dtype=np.float64)
+
+            if s == 0:
+                cur_mu = np.zeros(9, dtype=np.float64)
+                cur_L = L_s0_use.copy()
+            else:
+                r = s - 1
+                mu_pre = wrap_rad(mu_f_all[s - 1][-1] - delta_hw_list[r])
+                L_pre = _woodbury_info_predict(L_f_all[s - 1][-1], Q_robs[r])
+                cur_mu, cur_L = _assimilate_info_linear(mu_pre, L_pre, np.zeros(9, dtype=np.float64), L_rst_use)
+
+            for m in range(M):
+                if m > 0:
+                    cur_L = _woodbury_info_predict(cur_L, Qa[m - 1])
+                if so["win_act"][m]:
+                    cur_mu, cur_L = _assimilate_info_linear(cur_mu, cur_L, so["theta_loc"][m], so["L_loc"][m])
+                mu_f[m] = cur_mu
+                L_f[m] = cur_L
+
+            mu_f_all.append(mu_f)
+            L_f_all.append(L_f)
+
+        mu_b_all: list[np.ndarray] = [np.empty(0)] * S
+        L_b_all: list[np.ndarray] = [np.empty(0)] * S
+        mu_bp_all: list[np.ndarray] = [np.empty(0)] * S
+        L_bp_all: list[np.ndarray] = [np.empty(0)] * S
+        post_pure_at_reset: list[tuple[np.ndarray, np.ndarray]] = [(np.empty(0), np.empty(0))] * (S - 1)
+
+        for s in range(S - 1, -1, -1):
+            so = seg_data[s]
+            M = len(so["t_g"])
+            Qa = so["Q_adapt"]
+            mu_b = np.zeros((M, 9), dtype=np.float64)
+            L_b = np.zeros((M, 9, 9), dtype=np.float64)
+            mu_bp = np.zeros((M, 9), dtype=np.float64)
+            L_bp = np.zeros((M, 9, 9), dtype=np.float64)
+
+            if s == S - 1:
+                cur_mu = np.zeros(9, dtype=np.float64)
+                cur_L = np.zeros((9, 9), dtype=np.float64)
+            else:
+                r = s
+                nxt_mu_wp, nxt_L_wp = _assimilate_info_linear(
+                    mu_b_all[s + 1][0], L_b_all[s + 1][0], np.zeros(9, dtype=np.float64), L_rst_use
+                )
+                cur_mu = wrap_rad(nxt_mu_wp + delta_hw_list[r])
+                cur_L = _woodbury_info_predict(nxt_L_wp, Q_robs[r])
+
+            for m in range(M - 1, -1, -1):
+                if m < M - 1:
+                    cur_L = _woodbury_info_predict(cur_L, Qa[m])
+                mu_bp[m] = cur_mu
+                L_bp[m] = cur_L
+                if so["win_act"][m]:
+                    cur_mu, cur_L = _assimilate_info_linear(cur_mu, cur_L, so["theta_loc"][m], so["L_loc"][m])
+                mu_b[m] = cur_mu
+                L_b[m] = cur_L
+
+            mu_b_all[s] = mu_b
+            L_b_all[s] = L_b
+            mu_bp_all[s] = mu_bp
+            L_bp_all[s] = L_bp
+            if s > 0:
+                post_pure_at_reset[s - 1] = (mu_b[0].copy(), L_b[0].copy())
+
+        return mu_f_all, L_f_all, mu_bp_all, L_bp_all, post_pure_at_reset
+
+    # Initial Q_rob from disjoint independent pure-kinematic segment ends
+    Q_init_zero = [np.eye(9, dtype=np.float64) * ((_YAW_CONT_SLIP_SIGMA_DEG * DEG2RAD) ** 2) for _ in range(S - 1)]
+    mu_fk0, L_fk0, _, _, post_kin0 = _run_unified_fb(Q_init_zero, use_reset_prior=False)
+    Q_rob_1: list[np.ndarray] = []
+    for r in range(S - 1):
+        dt_gap = float(seg_data[r + 1]["t_glob_g"][0] - seg_data[r]["t_glob_g"][-1])
+        act_b = bool(seg_data[r]["win_act"][-1] or seg_data[r + 1]["win_act"][0])
+        Q_rob_1.append(_compute_robust_continuity_Q(
+            mu_fk0[r][-1], L_fk0[r][-1],
+            post_kin0[r][0], post_kin0[r][1],
+            delta_hw_list[r], dt_gap, act_b, l_diff_list[r],
+        ))
+
+    # Pass 2 chained pure-kinematic Q_rob refinement across multi-reset sessions
+    mu_fk1, L_fk1, _, _, post_kin1 = _run_unified_fb(Q_rob_1, use_reset_prior=False)
+    Q_rob_2: list[np.ndarray] = []
+    for r in range(S - 1):
+        dt_gap = float(seg_data[r + 1]["t_glob_g"][0] - seg_data[r]["t_glob_g"][-1])
+        act_b = bool(seg_data[r]["win_act"][-1] or seg_data[r + 1]["win_act"][0])
+        Q_rob_2.append(_compute_robust_continuity_Q(
+            mu_fk1[r][-1], L_fk1[r][-1],
+            post_kin1[r][0], post_kin1[r][1],
+            delta_hw_list[r], dt_gap, act_b, l_diff_list[r],
+        ))
+
+    mu_f_all, L_f_all, mu_bp_all, L_bp_all, _ = _run_unified_fb(Q_rob_2, use_reset_prior=True)
+    for s, sp in enumerate(chain_spans):
+        th_sm, sig_sm = _fuse_fb_smooth_chain(mu_f_all[s], L_f_all[s], mu_bp_all[s], L_bp_all[s])
+        sp["rec"]["theta_smooth_deg"] = wrap_deg(th_sm * RAD2DEG)
+        sp["rec"]["sigma_smooth_deg"] = sig_sm
+        sp["rec"]["obs_state"] = _recompute_obs_state_from_sigma(sp["rec"])
+
+
+# ---------------------------------------------------------------------------
+# Reference v3 Fix B: Per-Reset-Span 6-DOF VR Controller Arm Yaw Closure
+# ---------------------------------------------------------------------------
+
+def _eval_arm_sphere_grid(
+    A: np.ndarray,
+    B: np.ndarray,
+    C: np.ndarray,
+    l_ua: float,
+    d_nom: float,
+    phis_grid: np.ndarray,
+    cos_g: np.ndarray,
+    sin_g: np.ndarray,
+) -> tuple[float, float, float, float, float, float, float, float]:
+    """Vectorized forearm-sphere closure evaluation over world-yaw angles `phis_grid`."""
+    dist_g = np.sqrt(
+        np.maximum(1e-12, C[:, None] - (2.0 * l_ua) * (A[:, None] * cos_g[None, :] + B[:, None] * sin_g[None, :]))
+    )
+    abs_r_g = np.abs(dist_g - d_nom)
+    rms_g = np.sqrt(np.mean(np.minimum(0.20, abs_r_g) ** 2, axis=0))
+    gi = int(np.argmin(rms_g))
+    coarse_phi = float(phis_grid[gi])
+    worst_rms = float(np.max(rms_g))
+    p50_rms = float(np.median(rms_g))
+
+    # Fine 0.5 deg refinement around coarse_phi
+    fine_phis = wrap_rad(coarse_phi + np.radians(np.arange(-4.0, 4.01, 0.5)))
+    cf, sf = np.cos(fine_phis), np.sin(fine_phis)
+    dist_f = np.sqrt(
+        np.maximum(1e-12, C[:, None] - (2.0 * l_ua) * (A[:, None] * cf[None, :] + B[:, None] * sf[None, :]))
+    )
+    abs_r_f = np.abs(dist_f - d_nom)
+    rms_f = np.sqrt(np.mean(np.minimum(0.20, abs_r_f) ** 2, axis=0))
+    fi = int(np.argmin(rms_f))
+    best_phi = float(fine_phis[fi])
+    best_rms = float(rms_f[fi])
+    inlier_frac = float(np.mean(abs_r_f[:, fi] <= 0.09))
+    med_dist = float(np.median(dist_f[:, fi]))
+
+    # Unimodality check against symmetric mirror ambiguity (>= 35 deg away)
+    far_mask = np.abs(wrap_deg(np.degrees(phis_grid - best_phi))) >= 35.0
+    far_gap = float(np.min(rms_g[far_mask]) - best_rms) if np.any(far_mask) else 0.0
+
+    # Local curvature at +-10 deg for physically grounded uncertainty sigma
+    pm_phis = np.array([wrap_rad(best_phi - math.radians(10.0)), wrap_rad(best_phi + math.radians(10.0))])
+    cp_m, sp_m = np.cos(pm_phis), np.sin(pm_phis)
+    dist_pm = np.sqrt(
+        np.maximum(1e-12, C[:, None] - (2.0 * l_ua) * (A[:, None] * cp_m[None, :] + B[:, None] * sp_m[None, :]))
+    )
+    rms_pm = np.sqrt(np.mean(np.minimum(0.20, np.abs(dist_pm - d_nom)) ** 2, axis=0))
+    d_curv = max(0.002, 0.5 * float(rms_pm[0] + rms_pm[1]) - best_rms)
+
+    return best_phi, best_rms, worst_rms - best_rms, p50_rms - best_rms, inlier_frac, med_dist, far_gap, d_curv
+
+
+def _smooth_1d_arm_chain(
+    seg_obs_list: list[dict[str, Any]],
+    delta_hw_list: list[float],
+    l_diff_list: list[float],
+    first_is_reset: bool,
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Run exact 1D circular S^1 continuous robust FB smoother for one upper-arm across a yaw-reset chain."""
+    S = len(seg_obs_list)
+    L_rst = 1.0 / ((float(WIDE_RESET_PRIOR_SIGMA_DEG[7]) * DEG2RAD) ** 2)
+    L_weak = 1.0 / ((120.0 * DEG2RAD) ** 2)
+    L_s0 = L_rst if first_is_reset else L_weak
+    L_sig_reg = 1.0 / ((90.0 * DEG2RAD) ** 2)
+    c_rad = _YAW_CONT_CAUCHY_SCALE_DEG * DEG2RAD
+    slip_var = (_YAW_CONT_SLIP_SIGMA_DEG * DEG2RAD) ** 2
+
+    def _s1_assimilate(mu_a: float, la: float, mu_b: float, lb: float) -> tuple[float, float]:
+        lp = la + lb
+        if lb < 1e-12:
+            return mu_a, lp
+        if la >= lb:
+            return float(wrap_rad(mu_a + (lb / max(lp, 1e-12)) * float(wrap_rad(mu_b - mu_a)))), lp
+        return float(wrap_rad(mu_b + (la / max(lp, 1e-12)) * float(wrap_rad(mu_a - mu_b)))), lp
+
+    def _s1_pred(la: float, qv: float) -> float:
+        if la < 1e-12:
+            return 0.0
+        return la / (1.0 + qv * la)
+
+    def _q_rob_1d(mu_pre: float, l_pre: float, mu_post: float, l_post: float, dhw: float, dt_g: float, act: bool, ld: float) -> float:
+        if ld >= 5.0:
+            return slip_var
+        qv = _YAW_Q_ACT_VAR if act else _YAW_Q_DEAD_VAR
+        q_in = (_YAW_CONT_SIGMA_DEG * DEG2RAD) ** 2 + qv * min(300.0, max(0.0, dt_g))
+        if l_pre < 10.0 or l_post < 10.0:
+            return q_in
+        ek = float(wrap_rad(float(wrap_rad(mu_pre - dhw)) - mu_post))
+        v_comb = (1.0 / l_pre) + (1.0 / l_post) + q_in
+        z_k = abs(ek) / math.sqrt(max(v_comb, 1e-12))
+        u = ek / c_rad
+        wc = 1.0 / (1.0 + u * u)
+        log_odds = (
+            math.log(_YAW_CONT_P_SLIP / (1.0 - _YAW_CONT_P_SLIP))
+            + 0.5 * math.log(v_comb / (v_comb + slip_var))
+            + 0.5 * (ek * ek) * (1.0 / v_comb - 1.0 / (v_comb + slip_var))
+        )
+        pin = 1.0 / (1.0 + math.exp(max(-50.0, min(50.0, log_odds))))
+        w_eff = (wc * wc) if z_k > 2.2 else wc
+        I_rob = pin * (w_eff / q_in) + (1.0 - pin) * (1.0 / slip_var)
+        return 1.0 / max(I_rob, 1.0 / slip_var)
+
+    def _run_fb_1d(L_obs_use: list[np.ndarray], q_robs: list[float], use_prior: bool):
+        mf_all, lf_all = [], []
+        lr_u = L_rst if use_prior else 0.0
+        ls0_u = L_s0 if use_prior else 0.0
+        for s in range(S):
+            so = seg_obs_list[s]
+            t_g = so["t_g"]
+            th_o = so["th_obs"]
+            l_o = L_obs_use[s]
+            M = len(t_g)
+            mf = np.zeros(M, dtype=np.float64)
+            lf = np.zeros(M, dtype=np.float64)
+            if s == 0:
+                cm, cl = 0.0, ls0_u
+            else:
+                r = s - 1
+                m_pre = float(wrap_rad(mf_all[s - 1][-1] - delta_hw_list[r]))
+                l_pre = _s1_pred(lf_all[s - 1][-1], q_robs[r])
+                cm, cl = _s1_assimilate(m_pre, l_pre, 0.0, lr_u)
+            for m in range(M):
+                if m > 0:
+                    dt_m = float(t_g[m] - t_g[m - 1])
+                    qv = _YAW_Q_ACT_VAR if (l_o[m - 1] > 0.0 or l_o[m] > 0.0) else _YAW_Q_DEAD_VAR
+                    cl = _s1_pred(cl, qv * dt_m)
+                if l_o[m] > 0.0:
+                    cm, cl = _s1_assimilate(cm, cl, float(th_o[m]), float(l_o[m]))
+                mf[m] = cm
+                lf[m] = cl
+            mf_all.append(mf)
+            lf_all.append(lf)
+
+        mb_all: list[np.ndarray] = [np.empty(0)] * S
+        lb_all: list[np.ndarray] = [np.empty(0)] * S
+        mbp_all: list[np.ndarray] = [np.empty(0)] * S
+        lbp_all: list[np.ndarray] = [np.empty(0)] * S
+        for s in range(S - 1, -1, -1):
+            so = seg_obs_list[s]
+            t_g = so["t_g"]
+            th_o = so["th_obs"]
+            l_o = L_obs_use[s]
+            M = len(t_g)
+            mb = np.zeros(M, dtype=np.float64)
+            lb = np.zeros(M, dtype=np.float64)
+            mbp = np.zeros(M, dtype=np.float64)
+            lbp = np.zeros(M, dtype=np.float64)
+            if s == S - 1:
+                cm, cl = 0.0, 0.0
+            else:
+                r = s
+                nm, nl = _s1_assimilate(float(mb_all[s + 1][0]), float(lb_all[s + 1][0]), 0.0, lr_u)
+                cm = float(wrap_rad(nm + delta_hw_list[r]))
+                cl = _s1_pred(nl, q_robs[r])
+            for m in range(M - 1, -1, -1):
+                if m < M - 1:
+                    dt_m = float(t_g[m + 1] - t_g[m])
+                    qv = _YAW_Q_ACT_VAR if (l_o[m] > 0.0 or l_o[m + 1] > 0.0) else _YAW_Q_DEAD_VAR
+                    cl = _s1_pred(cl, qv * dt_m)
+                mbp[m] = cm
+                lbp[m] = cl
+                if l_o[m] > 0.0:
+                    cm, cl = _s1_assimilate(cm, cl, float(th_o[m]), float(l_o[m]))
+                mb[m] = cm
+                lb[m] = cl
+            mb_all[s] = mb
+            lb_all[s] = lb
+            mbp_all[s] = mbp
+            lbp_all[s] = lbp
+        return mf_all, lf_all, mb_all, lb_all, mbp_all, lbp_all
+
+    def _fuse_1d(mf_all, lf_all, mbp_all, lbp_all):
+        out_th, out_sig = [], []
+        for s in range(S):
+            M = len(mf_all[s])
+            th_s = np.zeros(M, dtype=np.float64)
+            sig_s = np.zeros(M, dtype=np.float64)
+            for m in range(M):
+                cm, cl = _s1_assimilate(float(mf_all[s][m]), float(lf_all[s][m]), float(mbp_all[s][m]), float(lbp_all[s][m]))
+                th_s[m] = cm
+                sig_s[m] = (1.0 / math.sqrt(max(cl + L_sig_reg, 1e-12))) * RAD2DEG
+            out_th.append(th_s)
+            out_sig.append(sig_s)
+        return out_th, out_sig
+
+    L_raw = [so["L_obs"].copy() for so in seg_obs_list]
+    q_robs = [slip_var for _ in range(S - 1)]
+    if S >= 2:
+        mf0, lf0, mb0, lb0, _, _ = _run_fb_1d(L_raw, q_robs, use_prior=False)
+        q_robs = [
+            _q_rob_1d(
+                float(mf0[r][-1]), float(lf0[r][-1]),
+                float(mb0[r + 1][0]), float(lb0[r + 1][0]),
+                delta_hw_list[r],
+                float(seg_obs_list[r + 1]["t_glob_g"][0] - seg_obs_list[r]["t_glob_g"][-1]),
+                bool(L_raw[r][-1] > 0.0 or L_raw[r + 1][0] > 0.0),
+                l_diff_list[r],
+            )
+            for r in range(S - 1)
+        ]
+
+    # Pass 1 smooth + Cauchy IRLS outlier damping against momentary controller tracking glitches
+    mf1, lf1, _, _, mbp1, lbp1 = _run_fb_1d(L_raw, q_robs, use_prior=True)
+    th1_list, _ = _fuse_1d(mf1, lf1, mbp1, lbp1)
+    L_rob = []
+    for s in range(S):
+        res_s = wrap_rad(seg_obs_list[s]["th_obs"] - th1_list[s])
+        wc_s = 1.0 / (1.0 + (res_s / (15.0 * DEG2RAD)) ** 2)
+        L_rob.append(L_raw[s] * wc_s)
+
+    if S >= 2:
+        mfk, lfk, mbk, lbk, _, _ = _run_fb_1d(L_rob, q_robs, use_prior=False)
+        q_robs = [
+            _q_rob_1d(
+                float(mfk[r][-1]), float(lfk[r][-1]),
+                float(mbk[r + 1][0]), float(lbk[r + 1][0]),
+                delta_hw_list[r],
+                float(seg_obs_list[r + 1]["t_glob_g"][0] - seg_obs_list[r]["t_glob_g"][-1]),
+                bool(L_rob[r][-1] > 0.0 or L_rob[r + 1][0] > 0.0),
+                l_diff_list[r],
+            )
+            for r in range(S - 1)
+        ]
+
+    mf2, lf2, _, _, mbp2, lbp2 = _run_fb_1d(L_rob, q_robs, use_prior=True)
+    th2_list, sig2_list = _fuse_1d(mf2, lf2, mbp2, lbp2)
+    return [(th2_list[s], sig2_list[s], seg_obs_list[s]["obs_local"]) for s in range(S)]
+
+
+def _solve_arm_controller_yaw_chains(
+    sess: dict[str, Any],
+    sub_spans: list[dict[str, Any]],
+    chains: list[list[int]],
+    R_aligned: np.ndarray,
+    aw_aligned: np.ndarray,
+    yaw_drift_deg: np.ndarray,
+    sigma_yaw_deg: np.ndarray,
+    obs_yaw: np.ndarray,
+    u_hat_arr: np.ndarray,
+    post_is_upright: np.ndarray,
+    post_is_sit: np.ndarray,
+    post_is_kneel: np.ndarray,
+    post_is_lie: np.ndarray,
+) -> None:
+    """Fix B: Solve per-reset-span 6-DOF VR controller arm closure (including rc=0) with existing guards."""
+    slot_present = sess["slot_present"]
+    nat_conn_all = sess["raw"]["native_connected"]
+    nat_pos_all = sess["raw"]["native_pos"]
+    if not np.any(slot_present[7:9]) or not np.any(nat_conn_all[:, 1:3]):
+        return
+
+    t_all = sess["t"]
+    dt_all = sess["dt"]
+    ph_all = sess["ph"]
+    rh_all = sess["rh"]
+    fresh_raw = sess["fresh_raw"]
+    bad_global = sess["bad_global"]
+    pause_all = sess["raw"]["pause_tracking"].astype(bool)
+    dead_post_all = post_is_sit | post_is_kneel | post_is_lie
+    bo = sess["bo"]
+
+    ws = 0.5 * bo["shouldersWidth"]
+    sd = bo["shouldersDistance"]
+    l_ua = bo["upperArmLength"]
+    l_la = bo["lowerArmLength"]
+    d_ctrl = l_la + 0.11
+    min_vd, max_vd = l_la - 0.06, l_la + 0.18
+    max_neck_reach = max(1.45, ws + sd + l_ua + l_la + 0.40)
+
+    tau4 = 1.0 / (2.0 * math.pi * 4.0)
+    z_but = 0.7071067811865476
+    phis_grid = np.radians(np.arange(-180.0, 180.0, 4.0))
+    cos_g = np.cos(phis_grid)
+    sin_g = np.sin(phis_grid)
+    win_s = 12.0
+    half_w = 0.5 * win_s
+    step_eval_s = 2.0
+    overlap_div = win_s / step_eval_s
+
+    for arm_i, arm_k, nc_i, sgn, e_arm in ((0, 7, 1, -1.0, 6), (1, 8, 2, +1.0, 7)):
+        if not slot_present[arm_k] or not np.any(nat_conn_all[:, nc_i]):
+            continue
+
+        for chain_idxs in chains:
+            chain_sps = [sub_spans[idx] for idx in chain_idxs]
+            S = len(chain_sps)
+            seg_obs_list: list[dict[str, Any]] = []
+            any_obs_in_chain = False
+
+            for sp in chain_sps:
+                s0, s1 = int(sp["s0"]), int(sp["s1"])
+                t_g = sp["rec"]["t_g"]
+                M = len(t_g)
+                th_obs = np.zeros(M, dtype=np.float64)
+                L_obs = np.zeros(M, dtype=np.float64)
+                obs_loc = np.zeros(M, dtype=bool)
+                n_sub = s1 - s0
+                t_sub = t_all[s0:s1] - t_all[s0]
+
+                if n_sub >= 50 and np.any(nat_conn_all[s0:s1, nc_i]):
+                    ph4 = zp_filtfilt_exact(ph_all[s0:s1], t_sub, tau4, z_but, gap_reset_s=0.15)
+                    rh4 = project_so3(
+                        zp_filtfilt_exact(rh_all[s0:s1].reshape(n_sub, 9), t_sub, tau4, z_but, gap_reset_s=0.15).reshape(n_sub, 3, 3)
+                    )
+                    R_ch4 = project_so3(
+                        zp_filtfilt_exact(R_aligned[s0:s1, 2].reshape(n_sub, 9), t_sub, tau4, z_but, gap_reset_s=0.15).reshape(n_sub, 3, 3)
+                    )
+                    p_nk = ph4 + bo["headShift"] * rh4[:, :, 2] - bo["neckLength"] * rh4[:, :, 1]
+
+                    hand_pos = nat_pos_all[s0:s1, nc_i].astype(np.float64)
+                    fin_h = np.all(np.isfinite(hand_pos), axis=-1)
+                    d_neck = np.linalg.norm(hand_pos - p_nk, axis=-1)
+                    ok_h = (
+                        nat_conn_all[s0:s1, nc_i].astype(bool)
+                        & (~bad_global[s0:s1])
+                        & (~pause_all[s0:s1])
+                        & (~dead_post_all[s0:s1])
+                        & fresh_raw[s0:s1, arm_k]
+                        & fresh_raw[s0:s1, 2]
+                        & fin_h
+                        & (np.linalg.norm(hand_pos, axis=-1) > 1e-4)
+                        & (d_neck <= max_neck_reach)
+                    )
+                    idx_h = np.where(ok_h)[0]
+                    if len(idx_h) >= 35:
+                        t_h = t_sub[idx_h]
+                        p_hf = zp_filtfilt_exact(hand_pos[idx_h], t_h, tau4, z_but, gap_reset_s=0.15)
+                        p_sh = p_nk[idx_h] + np.einsum("fij,j->fi", R_ch4[idx_h], [sgn * ws, -sd, 0.0])
+                        R_ua = project_so3(
+                            zp_filtfilt_exact(
+                                sess["R_meas_0"][s0:s1, arm_k][idx_h].reshape(-1, 9), t_h, tau4, z_but, gap_reset_s=0.15
+                            ).reshape(-1, 3, 3)
+                        )
+                        arm_tilt = np.degrees(np.arccos(np.clip(R_ua[:, 1, 1], -1.0, 1.0)))
+                        tilt_p92 = float(np.percentile(arm_tilt, 92))
+                        hp_std = float(np.sqrt(np.mean(np.sum((p_hf - np.mean(p_hf, axis=0)) ** 2, axis=-1))))
+                        h_rel = p_hf - p_sh
+                        rel_std = float(np.sqrt(np.mean(np.sum((h_rel - np.mean(h_rel, axis=0)) ** 2, axis=-1))))
+
+                        if tilt_p92 >= 14.0 and hp_std >= 0.05 and rel_std >= 0.05:
+                            u_arm = -R_ua[:, :, 1]
+                            A_all = h_rel[:, 0] * u_arm[:, 0] + h_rel[:, 2] * u_arm[:, 2]
+                            B_all = h_rel[:, 0] * u_arm[:, 2] - h_rel[:, 2] * u_arm[:, 0]
+                            C_all = np.sum(h_rel * h_rel, axis=-1) + (l_ua * l_ua) - (2.0 * l_ua) * (h_rel[:, 1] * u_arm[:, 1])
+
+                            # Select forearm vs controller grip length d_nom once per span (matching _estimate_arm_mount_epoch phi=0 guard)
+                            stride_s = max(1, len(idx_h) // 1200)
+                            sl_s = slice(None, None, stride_s)
+                            dist_0 = np.sqrt(np.maximum(1e-12, C_all[sl_s] - (2.0 * l_ua) * A_all[sl_s]))
+                            rms_l0 = float(np.sqrt(np.mean(np.minimum(0.20, np.abs(dist_0 - l_la)) ** 2)))
+                            rms_c0 = float(np.sqrt(np.mean(np.minimum(0.20, np.abs(dist_0 - d_ctrl)) ** 2)))
+                            ev_c = _eval_arm_sphere_grid(A_all[sl_s], B_all[sl_s], C_all[sl_s], l_ua, d_ctrl, phis_grid, cos_g, sin_g)
+                            if rms_c0 <= 0.075 and rms_c0 < rms_l0 - 0.005:
+                                d_nom = d_ctrl
+                                ev_span = ev_c
+                            else:
+                                ev_l = _eval_arm_sphere_grid(A_all[sl_s], B_all[sl_s], C_all[sl_s], l_ua, l_la, phis_grid, cos_g, sin_g)
+                                c_ok = (min_vd <= ev_c[5] <= max_vd)
+                                l_ok = (min_vd <= ev_l[5] <= max_vd)
+                                if c_ok and ((not l_ok) or (ev_c[1] <= ev_l[1] + 0.008)):
+                                    d_nom = d_ctrl
+                                    ev_span = ev_c
+                                else:
+                                    d_nom = l_la
+                                    ev_span = ev_l
+
+                            # Per-window sliding sphere-closure observations (step ~ 2.0 s on t_g)
+                            step_m = max(1, int(round(step_eval_s / max(float(t_g[1] - t_g[0]) if M > 1 else 0.5, 0.1))))
+                            n_win_pass = 0
+                            for m in range(0, M, step_m):
+                                tc = float(t_g[m])
+                                w0 = int(np.searchsorted(t_h, tc - half_w, side="left"))
+                                w1 = int(np.searchsorted(t_h, tc + half_w, side="right"))
+                                if w1 - w0 < 25:
+                                    continue
+                                if float(t_h[w1 - 1] - t_h[w0]) < 1.50:
+                                    continue
+                                if float(np.percentile(arm_tilt[w0:w1], 85)) < 14.0:
+                                    continue
+                                p_hw = p_hf[w0:w1]
+                                h_rw = h_rel[w0:w1]
+                                if float(np.sqrt(np.mean(np.sum((p_hw - np.mean(p_hw, axis=0)) ** 2, axis=-1)))) < 0.04:
+                                    continue
+                                if float(np.sqrt(np.mean(np.sum((h_rw - np.mean(h_rw, axis=0)) ** 2, axis=-1)))) < 0.04:
+                                    continue
+
+                                st_w = max(1, (w1 - w0) // 90)
+                                sl_w = slice(w0, w1, st_w)
+                                phi_w, rms_w, c_ext, c_p50, inl_w, med_w, far_gap, d_curv = _eval_arm_sphere_grid(
+                                    A_all[sl_w], B_all[sl_w], C_all[sl_w], l_ua, d_nom, phis_grid, cos_g, sin_g
+                                )
+                                if (
+                                    rms_w <= 0.065
+                                    and inl_w >= 0.55
+                                    and (min_vd <= med_w <= max_vd)
+                                    and c_ext >= 0.025
+                                    and c_p50 >= 0.012
+                                    and far_gap >= 0.006
+                                ):
+                                    sig_w_deg = float(np.clip(3.0 * math.sqrt(max(rms_w, 0.015) / d_curv), 4.0, 15.0))
+                                    var_w = ((sig_w_deg * DEG2RAD) ** 2) * overlap_div
+                                    th_obs[m] = phi_w
+                                    L_obs[m] = 1.0 / var_w
+                                    obs_loc[m] = True
+                                    n_win_pass += 1
+
+                            # Fallback to span-level sphere closure if slow motion only closes across the full span
+                            if n_win_pass == 0 and float(t_h[-1] - t_h[0]) >= 3.0:
+                                phi_sp, rms_sp, c_ext_sp, c_p50_sp, inl_sp, med_sp, far_gap_sp, d_curv_sp = ev_span
+                                if (
+                                    int(round(inl_sp * len(idx_h))) >= 35
+                                    and inl_sp >= 0.50
+                                    and (min_vd <= med_sp <= max_vd)
+                                    and rms_sp <= 0.065
+                                    and c_ext_sp >= 0.025
+                                    and c_p50_sp >= 0.012
+                                    and far_gap_sp >= 0.006
+                                ):
+                                    act_t = t_h[arm_tilt >= 14.0]
+                                    if len(act_t) >= 10:
+                                        m_act = np.unique(np.clip(np.searchsorted(t_g, act_t, side="left"), 0, M - 1))
+                                        sig_sp_deg = float(np.clip(3.5 * math.sqrt(max(rms_sp, 0.015) / d_curv_sp), 5.0, 15.0))
+                                        # Split span-level info across active grid indices so total span precision matches sig_sp_deg
+                                        l_per_m = (1.0 / ((sig_sp_deg * DEG2RAD) ** 2)) / max(1, len(m_act))
+                                        th_obs[m_act] = phi_sp
+                                        L_obs[m_act] = l_per_m
+                                        obs_loc[m_act] = True
+                                        n_win_pass = len(m_act)
+
+                            if n_win_pass > 0:
+                                any_obs_in_chain = True
+
+                seg_obs_list.append({
+                    "t_g": t_g,
+                    "t_glob_g": float(t_all[s0]) + t_g,
+                    "th_obs": th_obs,
+                    "L_obs": L_obs,
+                    "obs_local": obs_loc,
+                })
+
+            if not any_obs_in_chain:
+                continue
+
+            delta_hw_arm: list[float] = []
+            l_diff_arm: list[float] = []
+            for r in range(S - 1):
+                b_pre = int(chain_sps[r]["s1"]) - 1
+                b_post = int(chain_sps[r + 1]["s0"])
+                delta_hw_arm.append(float(wrap_rad(sess["psi"][b_post, arm_k] - sess["psi"][b_pre, arm_k])))
+                l_diff_arm.append(float(geodesic_deg(sess["L_mount"][b_pre, arm_k], sess["L_mount"][b_post, arm_k])))
+
+            first_is_reset = (
+                chain_sps[0]["reset_type"] in ("mounting", "full")
+                and chain_sps[0]["split_kind"] != "post_strap_shift"
+            )
+            sm_list = _smooth_1d_arm_chain(seg_obs_list, delta_hw_arm, l_diff_arm, first_is_reset)
+
+            for s, sp in enumerate(chain_sps):
+                s0, s1 = int(sp["s0"]), int(sp["s1"])
+                t_g = sp["rec"]["t_g"]
+                ts = sp["prep"]["t"]
+                th_sm, sig_sm, obs_loc = sm_list[s]
+                th_unw = np.unwrap(th_sm)
+                th_full = wrap_rad(np.interp(ts, t_g, th_unw))
+                sig_full = np.interp(ts, t_g, sig_sm)
+
+                yaw_drift_deg[s0:s1, arm_k] = wrap_deg(th_full * RAD2DEG)
+                sigma_yaw_deg[s0:s1, arm_k] = sig_full
+                Ra_y = rot_y_mat(th_full)
+                R_aligned[s0:s1, arm_k] = np.einsum("fij,fjk->fik", Ra_y, sess["R_meas_0"][s0:s1, arm_k])
+                aw_aligned[s0:s1, arm_k] = np.einsum("fij,fj->fi", Ra_y, sess["a_w_0"][s0:s1, arm_k])
+
+                # Map observed / bridged controller arm windows to continuous obs_yaw [0, 1]
+                obs_idx = np.where(obs_loc)[0]
+                if len(obs_idx) > 0:
+                    M_g = len(t_g)
+                    sit_g = sp["rec"]["sit_frac_g"]
+                    lie_g = sp["rec"]["lie_frac_g"]
+                    kneel_g = sp["rec"]["kneel_frac_g"]
+                    is_obs_g = np.zeros(M_g, dtype=bool)
+                    is_br_g = np.zeros(M_g, dtype=bool)
+                    for m in range(M_g):
+                        d_sec = float(np.min(np.abs(t_g[obs_idx] - t_g[m])))
+                        if obs_loc[m] or (d_sec <= half_w and sig_sm[m] <= 8.0 and sit_g[m] < 0.45 and lie_g[m] < 0.25 and kneel_g[m] < 0.45):
+                            is_obs_g[m] = True
+                        elif d_sec <= 15.0 and sig_sm[m] <= 9.0 and sit_g[m] < 0.45 and lie_g[m] < 0.25 and kneel_g[m] < 0.45:
+                            is_br_g[m] = True
+                    m_g = np.clip(np.searchsorted(t_g, ts, side="left"), 0, M_g - 1)
+                    m_prev = np.maximum(0, m_g - 1)
+                    m_near = np.where(np.abs(ts - t_g[m_prev]) < np.abs(ts - t_g[m_g]), m_prev, m_g)
+                    snr_obs = np.clip(1.0 - (sig_full / 14.0) ** 2, 0.55, 1.0)
+                    snr_br = np.clip(0.80 * (1.0 - sig_full / 12.0), 0.30, 0.78)
+                    oy = np.where(is_obs_g[m_near], snr_obs, np.where(is_br_g[m_near], snr_br, 0.0))
+                    oy *= fresh_raw[s0:s1, arm_k].astype(np.float64) * (~bad_global[s0:s1]).astype(np.float64)
+                    oy = np.where(dead_post_all[s0:s1], 0.0, oy)
+                    obs_yaw[s0:s1, arm_k] = oy
+
+                # Re-solve drift-aligned CH->UA lever arm u_hat on aligned arm frames
+                if s1 - s0 >= 50:
+                    m_sp = post_is_upright[s0:s1] & (~bad_global[s0:s1]) & fresh_raw[s0:s1, 2] & fresh_raw[s0:s1, arm_k]
+                    if int(np.sum(m_sp)) >= 25:
+                        t_sp = t_all[s0:s1] - t_all[s0]
+                        st_sp = np.concatenate([
+                            aw_aligned[s0:s1, 2], aw_aligned[s0:s1, arm_k],
+                            R_aligned[s0:s1, 2].reshape(-1, 9), R_aligned[s0:s1, arm_k].reshape(-1, 9),
+                        ], axis=-1)
+                        f_sp = zp_svf4(st_sp, t_sp, fc_hz=4.2, gap_reset_s=0.15)
+                        a2_f, aa_f = f_sp[:, 0:3], f_sp[:, 3:6]
+                        k2_f = central_d2_nonuniform(f_sp[:, 6:15].reshape(-1, 3, 3), t_sp, gap_reset_s=0.15)
+                        ka_f = central_d2_nonuniform(f_sp[:, 15:24].reshape(-1, 3, 3), t_sp, gap_reset_s=0.15)
+                        A_e = np.concatenate([k2_f[m_sp], -ka_f[m_sp]], axis=-1)
+                        y_e = aa_f[m_sp] - a2_f[m_sp]
+                        dt_e = dt_all[s0:s1][m_sp]
+                        u_pr = np.concatenate(NOMINAL_EDGE_U[e_arm])
+                        u_e = u_pr.copy()
+                        lam_e = 20.0
+                        I6_e = lam_e * np.eye(6, dtype=np.float64)
+                        for _ in range(4):
+                            res_e = y_e - np.einsum("mij,j->mi", A_e, u_e)
+                            d_sc = 0.25 + 0.25 * np.sqrt(np.sum(y_e * y_e, axis=-1))
+                            cw_e = dt_e / (1.0 + (np.sum(res_e * res_e, axis=-1) / (d_sc * d_sc)) ** 2)
+                            G_e = np.einsum("m,mri,mrj->ij", cw_e, A_e, A_e) + I6_e
+                            rhs_e = np.einsum("m,mri,mr->i", cw_e, A_e, y_e) + lam_e * u_pr
+                            u_e = np.linalg.solve(G_e, rhs_e)
+                        u_hat_arr[s0:s1, e_arm] = u_e[None, :]
+
+
+# ---------------------------------------------------------------------------
 # Full-Recording Unified Reconstructor (`reconstruct_reference`)
 # ---------------------------------------------------------------------------
 
@@ -3421,11 +4256,13 @@ def reconstruct_reference(
     for rcm in sess["rc_segments"]:
         s0, s1 = rcm["s0"], rcm["s1"]
         is_reset_anchor = rcm["reset_type"] in ("mounting", "full", "yaw")
+        start_sig_rc = WIDE_RESET_PRIOR_SIGMA_DEG if is_reset_anchor else 120.0
         prep_rc = _build_prep_slice(sess, s0, s1)
         rec_rc = reconstruct_span(
             prep_rc,
             anchor_start=is_reset_anchor,
-            use_cal_debias=is_reset_anchor,
+            use_cal_debias=False,
+            start_prior_sigma_deg=start_sig_rc,
         )
         splits = (
             _detect_strap_shift_splits(prep_rc, rec_rc, slot_present, mode_6t)
@@ -3459,11 +4296,13 @@ def reconstruct_reference(
                 if b_glob - a_glob < 30:
                     continue
                 is_first_sub = (j == 0) and is_reset_anchor
+                start_sig_sub = WIDE_RESET_PRIOR_SIGMA_DEG if is_first_sub else 120.0
                 prep_sub = _build_prep_slice(sess, a_glob, b_glob)
                 rec_sub = reconstruct_span(
                     prep_sub,
                     anchor_start=is_first_sub,
-                    use_cal_debias=is_first_sub,
+                    use_cal_debias=False,
+                    start_prior_sigma_deg=start_sig_sub,
                 )
                 sub_spans.append({
                     "s0": a_glob,
@@ -3475,6 +4314,12 @@ def reconstruct_reference(
                     "prep": prep_sub,
                     "rec": rec_sub,
                 })
+
+    # Fix A: Smooth contiguous pure-yaw-reset chains with wide per-part priors & robust Delta_hw continuity
+    yaw_reset_chains = _group_yaw_reset_chains(sub_spans)
+    for chain_idxs in yaw_reset_chains:
+        if len(chain_idxs) >= 2:
+            _smooth_yaw_reset_chain([sub_spans[idx] for idx in chain_idxs], sess)
 
     # Stitch sub-span yaw-corrected fields, u_hat(t), seg_id(t), and continuous obs_yaw / obs_strap
     R_aligned = np.zeros((n, 9, 3, 3), dtype=np.float64)
@@ -3609,6 +4454,23 @@ def reconstruct_reference(
             "mount_src": sp["mount_src"],
             "u_min_eig": {EDGES[e][3]: round(float(rec_s["u_eigs"][e]), 2) for e in range(9)},
         })
+
+    # Fix B: Per-reset-span 6-DOF VR controller arm yaw closure (including rc=0)
+    _solve_arm_controller_yaw_chains(
+        sess,
+        sub_spans,
+        yaw_reset_chains,
+        R_aligned,
+        aw_aligned,
+        yaw_drift_deg,
+        sigma_yaw_deg,
+        obs_yaw,
+        u_hat_arr,
+        post_is_upright,
+        post_is_sit,
+        post_is_kneel,
+        post_is_lie,
+    )
 
     # Re-mirror 6T WAIST after yaw alignment and keep absent arms synced cleanly to CHEST
     if mode_6t:
@@ -3961,6 +4823,7 @@ def reconstruct_reference(
         )
 
     return {
+        "ref_algo_version": REF_ALGO_VERSION,
         "ref_algo_hash": compute_ref_algo_hash(),
         "slimebin_path": sess["path"],
         "rec_id": sess["rec_id"],
@@ -4056,6 +4919,7 @@ def reconstruct_reference(
 # ---------------------------------------------------------------------------
 
 _JSON_META_KEYS = (
+    "ref_algo_version",
     "ref_algo_hash",
     "slimebin_path",
     "rec_id",
@@ -4253,6 +5117,7 @@ def format_reference_summary(ref: dict[str, Any]) -> str:
         f"=== Unified Full-Skeleton Offline Reference: {ref['rec_id']} ===",
         f"Frames={ref['n_frames']:,d} | dur={ref['dur_s']:.2f} s | fs={ref['fs_hz']:.1f} Hz | "
         f"layout={'6T' if ref['mode_6t'] else '9T'} | props={ref['proportions_source']}",
+        f"ref_algo_version={ref.get('ref_algo_version', REF_ALGO_VERSION)} | "
         f"ref_algo_hash={ref['ref_algo_hash'][:16]} | max_bone_stretch={ref['max_bone_stretch_mm']:.6f} mm | "
         f"y_floor={ref['y_floor_m']:.3f} m | stand_hmd_y={ref['stand_hmd_y']:.3f} m",
         f"Sub-spans ({len(ref['segment_boundaries'])}), strap_shifts={len(ref['strap_shift_events'])}, "

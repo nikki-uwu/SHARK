@@ -1327,6 +1327,12 @@ def _assimilate_info_linear(
     return mu_post, 0.5 * (L_post + L_post.T)
 
 
+WIDE_RESET_PRIOR_SIGMA_DEG = np.array(
+    [6.0, 6.0, 6.0, 15.0, 15.0, 15.0, 15.0, 20.0, 20.0],
+    dtype=np.float64,
+)
+
+
 def reconstruct_span(
     prep: dict[str, Any],
     anchor_start: bool = True,
@@ -1338,6 +1344,7 @@ def reconstruct_span(
     q_active_deg_sqrt_s: float = 0.70,
     q_dead_deg_sqrt_s: float = 1.50,
     min_edge_info: float = 35.0,
+    start_prior_sigma_deg: np.ndarray | float | None = None,
 ) -> dict[str, Any]:
     """Run full non-causal 2-pass Forward-Backward reconstruction + residuals on a prepared span."""
     t = prep["t"]
@@ -1479,7 +1486,11 @@ def reconstruct_span(
         L_fp = np.zeros((M, 9, 9), dtype=np.float64)
 
         cur_mu = np.zeros(9, dtype=np.float64)
-        cur_L = np.eye(9, dtype=np.float64) / (((1.5 if anchor_start else 120.0) * DEG2RAD) ** 2)
+        if start_prior_sigma_deg is not None:
+            sig_arr = np.broadcast_to(np.asarray(start_prior_sigma_deg, dtype=np.float64), (9,))
+            cur_L = np.diag(1.0 / ((sig_arr * DEG2RAD) ** 2))
+        else:
+            cur_L = np.eye(9, dtype=np.float64) / (((1.5 if anchor_start else 120.0) * DEG2RAD) ** 2)
         for m in range(M):
             if m > 0:
                 cur_L = _woodbury_info_predict(cur_L, Q_steps[m - 1])
@@ -1803,6 +1814,10 @@ def reconstruct_span(
         "t_g": t_g,
         "t_abs_g": prep["t_abs"][0] + t_g,
         "theta_loc_deg": wrap_deg(theta_loc_g * RAD2DEG),
+        "theta_loc_rad": theta_loc_g,
+        "L_loc": L_loc_g,
+        "Q_adapt": Q_adapt,
+        "cal_arm_ok": cal_arm_ok,
         "theta_fwd_deg": wrap_deg(mu_f2 * RAD2DEG),
         "theta_bwd_deg": wrap_deg(mu_b * RAD2DEG),
         "theta_fwd_pred_deg": wrap_deg(mu_fp * RAD2DEG),
