@@ -38,6 +38,8 @@ Custom physics-based heading recovery, `0.000000 mm` rigid 3D Cosserat smooth sp
 
 Stock SlimeVR (`C:\Program Files (x86)\SlimeVR Server\`), `%APPDATA%\dev.slimevr.SlimeVR\vrconfig.yml`, and SolarXR (`ws://localhost:21110`) remain untouched by default; custom UI toggles and learned 3D strap/mounting offsets live in sibling `%APPDATA%\dev.slimevr.SlimeVR\ik_heading_config.yml`.
 
+> **Confirmed Physical Limits & Biomechanics Prior Art ([LESSONS_LEARNED.md](LESSONS_LEARNED.md) | [74-Citation Survey](results/research/KNEE_HINGE_MOUNTING_AND_BIOMECHANICS_SURVEY_20261130.md)):** Pure-IMU kinematics hit a **hard 3-DOF torso/spine observability wall** - zero instantaneous rotational equality constraints exist across `HIP -> WAIST -> CHEST`, so diagonal torso leans vs. mounting twist, dead-still sitting/lying, and pure vertical-axis turning in place (`w || g`) remain unobservable without an external anchor (HMD neck-pivot/CoM translation or low-observability `HOLD`). SHARK's magnetometer-free kinematic leads build directly on foundational TU Berlin and biomechanics literature by **Seel, Schauer & Raisch (2012/2014)**, **Laidig et al. (2017/2019/2021/2022)**, **Nowka, Kok & Seel (2019)**, **Olsson et al. (2020)**, **Weygers et al. (2021)**, **Muller et al. (2017)**, **Lehmann, Laidig, Deimel & Seel (2020)**, **Ancillao et al. (2021)**, and **McGrath & Stirling (2020/2022)**.
+
 ---
 
 ## Folder Layout
@@ -164,6 +166,7 @@ python -m venv .venv
   - [viz_track2_onboarding_shift.png](results/viz_track2_onboarding_shift.png) - `SessionShiftDetector` convergence limit + Track 2 scorecard
   - [viz_corpus_spike_gate.png](results/viz_corpus_spike_gate.png) - Continuous live-vs-reference spike gate comparison
 - **Permanent `results/research/` Archive:**
+  - [KNEE_HINGE_MOUNTING_AND_BIOMECHANICS_SURVEY_20261130.md](results/research/KNEE_HINGE_MOUNTING_AND_BIOMECHANICS_SURVEY_20261130.md) - `74`-citation magnetometer-free biomechanics survey & `065729` knee-hinge mounting proof: documents the confirmed **3-DOF torso/spine observability wall**, upright `20-50 deg` twist-gated knee-hinge mounting, and prior-art attribution to **Seel, Laidig, Nowka, Olsson, Weygers, Muller, Lehmann, Ancillao, and McGrath & Stirling** (summarized in [LESSONS_LEARNED.md](LESSONS_LEARNED.md)).
   - [STAGE3B_ESKF_AND_UHAT_VERDICT_20261129.md](results/research/STAGE3B_ESKF_AND_UHAT_VERDICT_20261129.md) - Honest `NO-GO` verdict for monolithic `5x5` ESKF, continuous post-GREEN `u_hat` adaptation, & isolated Stage 3B tweaks (live Spark addendum + reusable `0 B`-alloc `6x6` cyclic Jacobi kernel).
   - [PROPORTIONS_FLOOR_OBSERVABILITY_AUDIT_20261129.md](results/research/PROPORTIONS_FLOOR_OBSERVABILITY_AUDIT_20261129.md) - Proportions v2 `1dc83fb63` Jacobian SVD nullspace proof, `27`-capture Guardian floor forensics, `1,495`-run corpus sweep, `503`-case CMU `148..198 cm` audit, and Sus-Floor ROC design.
   - [CONTINUOUS_KALMAN_KPI_EVAL_DESIGN_20261129.md](results/research/CONTINUOUS_KALMAN_KPI_EVAL_DESIGN_20261129.md) - `11`-KPI continuous Radar/Kalman evaluation & frozen-baseline diff gate blueprint (`SLIMELV2` + `IkHeadingManager` parity + `.ref.npz` v2 fixes).
