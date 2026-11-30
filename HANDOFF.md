@@ -1,30 +1,30 @@
-# Master Handoff - SHARK `alpha/v1` (`c99685053` / Promoted Stable Release)
+# Master Handoff - SHARK `alpha/v1` (`86f57c0e3` / Promoted Shot-4 AutoHeading Release)
 
 **Date:** `2026-11-30 CET` | **Workspace:** `E:\Development\SlimeVR\` (`SlimeVR-Server` + `Inverse Kinematic Heading Recovery\`)
-Read this file + [CODE_MAP.md](CODE_MAP.md) + [engineering_review/AGENT_BRIEF.md](engineering_review/AGENT_BRIEF.md) to orient fast. Full phase history (`Phase 0-26`) and falsified experiments live in [progress.md](progress.md) and [LESSONS_LEARNED.md](LESSONS_LEARNED.md).
+Read this file + [CODE_MAP.md](CODE_MAP.md) + [engineering_review/AGENT_BRIEF.md](engineering_review/AGENT_BRIEF.md) to orient fast. Full phase history (`Phase 0-27`) and falsified experiments live in [progress.md](progress.md) and [LESSONS_LEARNED.md](LESSONS_LEARNED.md).
 
 ---
 
-## 1. Executive Snapshot (`alpha/v1 @ c99685053`)
+## 1. Executive Snapshot (`alpha/v1 @ 86f57c0e3`)
 
 - **Repositories:**
-  - `SlimeVR-Server`: `alpha/v1 @ c99685053` (`4` commits atop `v21.1.0-shark-alpha1 @ 1dc83fb63`, `45` off `v21.1.0 @ c11dc54ed`, pushed to `origin` `https://github.com/nikki-uwu/SlimeVR-Server`, `upstream` push disabled; `feat/unified-slimevr-v1 @ 57b4022cb` untouched). Includes Stage 2 (`1b5ab76de`: `C^1` continuous floor-closure proportions, sus-floor `>= 5 cm` detection, `LegTweaks` lowest-foot floor-jump recovery + `Double atan2` guard), Stage 3A (`fbe730047` + `03927d204`: `IkMath`/`IkCaptureBuffer` dedup, legacy v1 retired, `-534` net LOC), and fast JUnit + `!pauseTracking` constraint guard (`c99685053`, `-27.3 s`).
-  - `SHARK` (`main`): `28` curated `.slimebin` captures in `sessions_highrate/` (including newly promoted Capture #28 `rec_2026-11-30_023041.slimebin`); frozen `etalon/baseline_shark_v1.json` stays at `27` captures (`9.81 hr` / `5,561,887` frames) until re-frozen.
-- **Staged Artifacts (`SlimeVR Server c9968505`):**
-  - Fat JAR (`SlimeVR-Server\dist\slimevr.jar` & `Inverse Kinematic Heading Recovery\dist\slimevr.jar`): **`28,714,675` B**, SHA-256 `3A7CAA99844757EAE87F9834193F109A1ED32196D107CFA82A8C22ACECB20436`.
-  - Windows Portable (`SlimeVR-Server\dist\SlimeVR_Custom_Portable_c9968505.zip`): **`49,287,225` B** (`47.00 MiB`), SHA-256 `51AE29839A31D906D3CA91933A04CEC9E3DC0C5C7653AEE97ABD7D9ADA122D4D`.
-  - Linux `x64` Portable (`SlimeVR-Server\dist\SlimeVR_Custom_Portable_Linux_x64_c9968505.tar.gz`): **`164,260,428` B** (`156.65 MiB`), SHA-256 `79D709FD85DC4D1D182E3ACD62328CE251523AD6E2ADCA05C8AEB7342DB78FD1`.
+  - `SlimeVR-Server`: `alpha/v1 @ 86f57c0e3` (`5` commits atop `v21.1.0-shark-alpha1 @ 1dc83fb63`, `46` off `v21.1.0 @ c11dc54ed`, `1` local commit ahead of `origin/alpha/v1` `https://github.com/nikki-uwu/SlimeVR-Server`, `upstream` push disabled; `feat/unified-slimevr-v1 @ 57b4022cb` untouched). Includes Stage 2 (`1b5ab76de`), Stage 3A (`fbe730047` + `03927d204`), fast JUnit + `!pauseTracking` guard (`c99685053`), and Shot-4 `AutoHeadingRecovery` fixes (`86f57c0e3`: sagittal shin `eFwd` gate with compact 2-thigh `ringFwd25`, strap-locked `TinyOri` guard, and `CHEST` oppose/unwind fixes).
+  - `SHARK` (`main`): `28` curated `.slimebin` captures in `sessions_highrate/` (including Capture #28 `rec_2026-11-30_023041.slimebin`) plus the interactive replay/divergence viewer (`tools/shark_replay_viewer.{py,html}`, `tools/Launch_SHARK_Replay_Viewer.cmd`) and reference-seeded runner (`tools/RefSeededReplayRunner.java`, `tools/plot_ref_seeded_divergence.py`); frozen `etalon/baseline_shark_v1.json` stays at `27` captures (`9.81 hr` / `5,561,887` frames) until re-frozen.
+- **Staged Artifacts (`SlimeVR Server 86f57c0e`):**
+  - Fat JAR (`SlimeVR-Server\dist\slimevr.jar` & `Inverse Kinematic Heading Recovery\dist\slimevr.jar`): **`28,717,248` B**, SHA-256 `A524F0AD5A7525CF8A4843FE91A7F453C5331C3E6F6363E1F6B19C03A19DFC37`.
+  - Windows Portable (`SlimeVR-Server\dist\SlimeVR_Custom_Portable_86f57c0e.zip`): **`49,289,874` B** (`47.01 MiB`), SHA-256 `E1C49FF159CF17A66B37D1EA876F6A3BAB62F9D71AF7463D209234EFDD506772`.
+  - Linux `x64` Portable (`SlimeVR-Server\dist\SlimeVR_Custom_Portable_Linux_x64_86f57c0e.tar.gz`): **`164,260,474` B** (`156.65 MiB`), SHA-256 `ABA17345962D699EBF059EC2AE92E5136FA724500B4E0A9CDBAE7E9D222A9FF8`.
   - Unpacked `SlimeVR_Custom_Portable\resources\app.asar`: **`44,994,818` B**, SHA-256 `3E77DAD6618022798DA519EF54E986CF3D7AC073E917BA51C057BE713A3C1BCB` (`first_time_setup_robot.gif` `7,983,771` B).
   - Bundled weights [auto_heading_ori_weights.bin](../SlimeVR-Server/server/core/src/main/resources/ik/auto_heading_ori_weights.bin): **`2,635,036` B**, SHA-256 `7F73D3C10910FF61B97E266098A5AC1F5FA90E8003F12958F5C0BAA0CD62E674` (CMU-only, 100% MIT/Apache-2.0 clean).
 - **Frozen Reference Baselines (`etalon/`, Exact Windows <-> Spark Parity):**
-  - `etalon/baseline_shark_v1.json`: **`1,369,462` B**, SHA-256 `433A2F383A5DDC2DD2631A840C14D79AA23EEBA7A4A0C6BAC9BF34F2F602BBFD` (`27/27` captures, `5,561,887` frames, `9.81 hr`, `ref_algo_hash = 1831a94dcea2`, self-diff `UNCHANGED`: `384/0/0/0`).
+  - `etalon/baseline_shark_v1.json`: **`1,369,462` B**, SHA-256 `433A2F383A5DDC2DD2631A840C14D79AA23EEBA7A4A0C6BAC9BF34F2F602BBFD` (`27/27` captures, `5,561,887` frames, `9.81 hr`, `ref_algo_hash = 1831a94dcea2`, frozen on `c99685053`).
   - `etalon/baseline_shark_v1_calib.json`: **`29,596` B**, SHA-256 `F68699F7EBE6939B30231FF8607A17907E4CAE7127836EC78FADB7A0073C0976`.
-- **Verified Gates (`c99685053`):**
-  - **Gradle & JUnit (`--rerun-tasks --no-daemon --max-workers=1`):** **`694/694` PASS** (`685` `:server:core` / `30` suites + `9` `:server:desktop` / `2` suites, `spotlessCheck` PASS, `0` non-ASCII, Android API 26 clean, `0` new `:server:core` deps).
-  - **`PerformanceAndLeakSoakTest`:** **`22.40 us/tick`** steady (`DisabledShortCircuit = 0.029 us/tick`, `0.00 MB` heap delta) / **`22.70 us/tick`** active-reset (`p95 = 29.400 us`, `p99 = 37.000 us`, `0.00 MB` heap delta), **`0.000000 mm`** max bone stretch.
-  - **`--calib-eval` & `-Xmx128M`:** **`19/19`** real slices PASS (`0` FA/FR), **`15/15`** synthetic statures (`1.50..2.00 m`, `-0.15/+0.00/+0.15 m` floor shifts, max `synth_foot_closure_cm = 2.645 cm`, `arm_ctrl_vs_optical = 0.002 cm`), and `-Xmx128M` child JVM w/ `45.00 MB` live ballast PASS (`retainedDelta = 0.82 MB < 6.0 MB`).
+- **Verified Gates (`86f57c0e3`):**
+  - **Gradle & JUnit (`--rerun-tasks --no-daemon --max-workers=1`):** **`698/698` PASS** (`689` `:server:core` / `30` suites + `9` `:server:desktop` / `2` suites, `spotlessCheck` PASS, `0` fail, `0` skip, `0` non-ASCII, Android API 26 clean, `0` new `:server:core` deps).
+  - **`PerformanceAndLeakSoakTest`:** **`25.41 us/tick`** steady (`DisabledShortCircuit = 0.045 us/tick`, `0.00 MB` heap delta) / **`29.54 us/tick`** active-reset (`p95 = 37.000 us`, `p99 = 57.400 us`, `0.00 MB` heap delta), **`0.000000 mm`** max bone stretch. Bit-exact `SLIMELV2` replay parity (`bin_exact = True`, `0.000000 deg` max diff) vs verified `slimevr_shot4.jar` on `105837` and `023041 Eq 1500`.
+  - **`--calib-eval` & `-Xmx128M` (inherited unchanged from `c99685053`):** **`19/19`** real slices PASS (`0` FA/FR), **`15/15`** synthetic statures (`1.50..2.00 m`, `-0.15/+0.00/+0.15 m` floor shifts, max `synth_foot_closure_cm = 2.645 cm`, `arm_ctrl_vs_optical = 0.002 cm`), and `-Xmx128M` child JVM w/ `45.00 MB` live ballast PASS (`retainedDelta = 0.82 MB < 6.0 MB`).
   - **CMU `120 Hz` SIL:** **`27/27` PASS** (`100.00%` exact passthrough, `0.000 deg` RMSE, `0.000 ms` lag, `0.000 mm` stretch).
-  - **Spark `27/27` 11-KPI Continuous Diff (`ref_algo_hash = 1831a94dcea2`):** `0` NaNs, `0` unexplained lockups, `0.000536 mm` max live stretch (`0.000000 mm` ref). Diff vs `1dc83fb63` (`18 IMPROVED / 338 UNCHANGED / 13 TRADE-OFF / 15 REGRESSED` / `384` KPIs): zero KPI-1/2/3/4/6/7/8/9/11 regressions; `14` `E_end_xyz` (`L/R_KNEE`, `L/R_FOOT`) deltas are an **unmasking** of stock `162 Hz` `LegTweaksBuffer` foot-sticking once `c99685053` matched replay `stepDtOverrideS` to live VR (`0.0000 mm` pre-`LegTweaks` diff vs Stage 3A), plus `1` benign Stage 2 `095834 HIP.max` shift (`1.549 -> 2.0549 cm`).
+  - **Spark `27/27` 11-KPI Shot-4 Diff (`ref_algo_hash = 1831a94dcea2`, bit-exact to `86f57c0e3`):** `55 IMPROVED / 245 UNCHANGED / 29 TRADE-OFF / 55 REGRESSED` across `384` KPIs (`23/55` are `120851` CHEST-recovery unmasking and `230708` benign upstream `Constraint.kt` wrap verified); on Capture #28 `023041` full replay, `CHEST` error dropped **`19.27 -> 10.86 deg`**.
 
 ---
 
@@ -101,7 +101,7 @@ Single heavy Gradle gate (inside `E:\Development\SlimeVR\SlimeVR-Server\`):
 
 ## 6. Active Open Items (`alpha/v2` Queue)
 
-1. **`023041` live `AutoHeadingRecovery` divergence:** Diagnose live wear divergence in newly promoted Capture #28 (`sessions_highrate/rec_2026-11-30_023041.slimebin`).
+1. ~~**`023041` live `AutoHeadingRecovery` divergence:**~~ **RESOLVED in `86f57c0e3`** (sagittal shin `eFwd` gate, strap-locked `TinyOri` guard, and `CHEST` oppose/unwind fixes; `023041` full `CHEST` `19.27 -> 10.86 deg`; added interactive replay viewer `tools/shark_replay_viewer.{py,html}`, `tools/Launch_SHARK_Replay_Viewer.cmd`, and reference-seeded tools `tools/RefSeededReplayRunner.java`, `tools/plot_ref_seeded_divergence.py`).
 2. **Stock `162 Hz` `LegTweaksBuffer` foot-sticking (unmasked by `c99685053`):** Fix upstream `SKATING_VELOCITY_THRESHOLD = 2.4f` / `FLOOR_DISTANCE_CUTOFF = 0.065f` pinning slow-stepping or uncalibrated feet `10-24 cm` at real-time VR `dt` (`103616`, `095834`, `060149`, `004611`).
 3. **Optional `0 B`-alloc `6x6` cyclic Jacobi (`2.138 us/tick` ARM64 JDK 17) & `commons-math3` cleanup:** Remove `commons-math3` allocations in `OnlineTrackerPositionEstimator` and consolidate batch decompositions.
 4. **Pre-existing baseline edge audits:** Inspect `074153` `f=25657` unmounted `Constraint.kt` follow-on flip + `6` `.ref.npz` smoothing boundary jumps, plus minor polish (`generateBuildConfig` `.git/HEAD` tracking, `PAUSED_POSTURE` Etalon policy for Track 1, CMU `13_04`/`142_01` shift diagnostics).
@@ -112,7 +112,7 @@ Single heavy Gradle gate (inside `E:\Development\SlimeVR\SlimeVR-Server\`):
 ## 7. Archive File Map
 
 - [CODE_MAP.md](CODE_MAP.md) - Exact `:server:core`, `:server:desktop`, `gui/`, and `tools/` symbol & line map
-- [progress.md](progress.md) - Full chronological engineering log (`Phase 0-26`)
+- [progress.md](progress.md) - Full chronological engineering log (`Phase 0-27`)
 - [LESSONS_LEARNED.md](LESSONS_LEARNED.md) - Hard physics laws, falsified experiments, and proven pillars
 - [README.md](README.md) - Launch, recording, Etalon / CMU SIL / spike-gate commands, and Python setup
 - [DEVELOPMENT_STORY.md](DEVELOPMENT_STORY.md) - Plain-English narrative of architecture pivots and live fixes

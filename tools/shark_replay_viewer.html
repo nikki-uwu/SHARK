@@ -1,0 +1,2930 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SHARK Interactive Replay &amp; Divergence Viewer</title>
+<style>
+:root {
+  --bg: #eef2f6;
+  --panel: #ffffff;
+  --panel-alt: #f8fafc;
+  --border: #cbd5e1;
+  --border-soft: #e2e8f0;
+  --text: #0f172a;
+  --text-muted: #475569;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --danger: #dc2626;
+  --danger-hover: #b91c1c;
+  --warn-bg: #fef3c7;
+  --warn-fg: #92400e;
+  --warn-bd: #f59e0b;
+  --ok-bg: #dcfce7;
+  --ok-fg: #166534;
+  --ok-bd: #22c55e;
+  --font-sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, "Courier New", monospace;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  user-select: none;
+}
+.app {
+  display: flex;
+  width: 100%;
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* --- Left Sidebar --- */
+.sidebar {
+  width: 232px;
+  min-width: 232px;
+  background: var(--panel-alt);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition: width 0.12s ease, min-width 0.12s ease;
+}
+.sidebar.collapsed {
+  width: 34px;
+  min-width: 34px;
+}
+.sidebar.collapsed .sb-body { display: none; }
+.sb-header {
+  height: 36px;
+  padding: 0 8px;
+  background: #e2e8f0;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.sb-title {
+  font-weight: 700;
+  font-size: 12.5px;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sidebar.collapsed .sb-title { display: none; }
+.sb-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.sb-section-head {
+  padding: 6px 8px 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-top: 1px solid var(--border-soft);
+}
+.sb-section-head:first-child { border-top: none; }
+.sb-search {
+  margin: 0 8px 6px;
+  padding: 4px 7px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 11.5px;
+  font-family: var(--font-sans);
+  background: #fff;
+  color: var(--text);
+  outline: none;
+}
+.sb-search:focus { border-color: var(--accent); }
+.rec-list {
+  flex: 1 1 56%;
+  overflow-y: auto;
+  padding: 0 6px 6px;
+  min-height: 120px;
+}
+.rec-item {
+  padding: 5px 7px;
+  margin-bottom: 3px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  background: #fff;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.rec-item:hover { border-color: #94a3b8; background: #f8fafc; }
+.rec-item.active {
+  border-color: var(--accent);
+  background: #eff6ff;
+}
+.rec-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.rec-name {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rec-dots {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.dot.ref-on { background: #16a34a; }
+.dot.ref-off { background: #cbd5e1; }
+.dot.live-on { background: #2563eb; }
+.dot.live-off { background: #e2e8f0; border: 1px solid #cbd5e1; }
+.rec-meta {
+  font-size: 10px;
+  color: var(--text-muted);
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+}
+
+.ann-panel {
+  flex: 1 1 44%;
+  min-height: 110px;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+  background: #f8fafc;
+  overflow: hidden;
+}
+.ann-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 4px 6px;
+}
+.ann-empty {
+  padding: 10px 6px;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-align: center;
+}
+.ann-item {
+  background: #fff;
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  padding: 5px 6px;
+  margin-bottom: 4px;
+  cursor: pointer;
+}
+.ann-item:hover { border-color: var(--accent); }
+.ann-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-bottom: 2px;
+}
+.ann-ts {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--accent);
+}
+.ann-del {
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  padding: 0 3px;
+}
+.ann-del:hover { color: var(--danger); }
+.ann-text {
+  font-size: 11px;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+.ann-footer {
+  padding: 6px 8px;
+  border-top: 1px solid var(--border-soft);
+  display: flex;
+  gap: 6px;
+}
+
+/* --- Center Column --- */
+.center-col {
+  flex: 1 1 auto;
+  min-width: 460px;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  overflow: hidden;
+}
+.toolbar {
+  background: var(--panel-alt);
+  border-bottom: 1px solid var(--border);
+  padding: 5px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.tb-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.tb-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--border);
+  margin: 0 2px;
+}
+.tb-spacer { flex: 1; }
+.btn {
+  padding: 3px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: #fff;
+  color: var(--text);
+  font-size: 11.5px;
+  font-family: var(--font-sans);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  line-height: 1.35;
+}
+.btn:hover:not(:disabled) { background: #f1f5f9; border-color: #94a3b8; }
+.btn:disabled { opacity: 0.45; cursor: default; }
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
+.btn.danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+  font-weight: 600;
+}
+.btn.danger:hover:not(:disabled) { background: var(--danger-hover); }
+.btn.active-btn {
+  background: #dbeafe;
+  border-color: var(--accent);
+  color: #1e40af;
+  font-weight: 600;
+}
+.btn.sm { padding: 2px 6px; font-size: 11px; }
+.btn.reset-btn {
+  background: #f5f3ff;
+  border-color: #c4b5fd;
+  color: #5b21b6;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+.btn.reset-btn:hover { background: #ede9fe; }
+select.sel {
+  padding: 2px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: #fff;
+  color: var(--text);
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+.status-pill {
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  border: 1px solid var(--ok-bd);
+  background: var(--ok-bg);
+  color: var(--ok-fg);
+  white-space: nowrap;
+}
+.status-pill.equalized {
+  border-color: var(--warn-bd);
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+}
+.status-pill.busy {
+  border-color: #60a5fa;
+  background: #dbeafe;
+  color: #1e3a8a;
+}
+.job-banner {
+  display: none;
+  padding: 4px 8px;
+  background: #eff6ff;
+  border-bottom: 1px solid #93c5fd;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: #1e3a8a;
+  flex-shrink: 0;
+}
+.job-banner.show { display: flex; }
+
+/* --- Plots Stack --- */
+.plots-area {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: #ffffff;
+  overflow: hidden;
+  position: relative;
+}
+.err-panel {
+  flex: 0 0 34%;
+  min-height: 175px;
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--border);
+  background: #ffffff;
+  position: relative;
+}
+.legend-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  background: #f8fafc;
+  border-bottom: 1px solid var(--border-soft);
+  flex-shrink: 0;
+}
+.leg-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  border: 1px solid var(--border-soft);
+  background: #fff;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  cursor: pointer;
+}
+.leg-chip.off { opacity: 0.35; text-decoration: line-through; }
+.leg-swatch {
+  width: 12px;
+  height: 3px;
+  border-radius: 1px;
+  display: inline-block;
+}
+.err-canvas-wrap {
+  flex: 1 1 auto;
+  min-height: 120px;
+  position: relative;
+  overflow: hidden;
+}
+#errCanvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+}
+.hm-scroll {
+  flex: 1 1 66%;
+  min-height: 180px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background: #ffffff;
+  position: relative;
+}
+#hmCanvas {
+  display: block;
+  width: 100%;
+  cursor: crosshair;
+}
+.hover-tip {
+  position: fixed;
+  pointer-events: none;
+  z-index: 40;
+  background: rgba(15, 23, 42, 0.93);
+  color: #f8fafc;
+  padding: 4px 7px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  white-space: pre;
+  display: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+}
+
+/* --- Bottom Transport Bar --- */
+.transport {
+  background: var(--panel-alt);
+  border-top: 1px solid var(--border);
+  padding: 5px 8px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.overview-wrap {
+  width: 100%;
+  height: 22px;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  overflow: hidden;
+  position: relative;
+}
+#overviewCanvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+}
+.tr-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#timeSlider {
+  flex: 1 1 auto;
+  min-width: 120px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.time-readout {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text);
+  white-space: nowrap;
+  background: #fff;
+  border: 1px solid var(--border-soft);
+  padding: 2px 7px;
+  border-radius: 3px;
+}
+
+/* --- Right Column (3D WebGL Viewport) --- */
+.view3d-col {
+  width: 40%;
+  min-width: 340px;
+  max-width: 52%;
+  background: #12161f;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+.v3-bar {
+  background: #1b2230;
+  border-bottom: 1px solid #2d3748;
+  padding: 5px 8px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  color: #e2e8f0;
+  flex-shrink: 0;
+}
+.v3-btn {
+  padding: 2px 7px;
+  border-radius: 3px;
+  border: 1px solid #3b475e;
+  background: #242e40;
+  color: #e2e8f0;
+  font-size: 11px;
+  cursor: pointer;
+}
+.v3-btn:hover { background: #334155; }
+.v3-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 2px 5px;
+  border-radius: 3px;
+  background: #242e40;
+  border: 1px solid #3b475e;
+}
+.v3-chk input { margin: 0; cursor: pointer; }
+.v3-canvas-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+}
+#glCanvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+}
+#glCanvas:active { cursor: grabbing; }
+.hud-top {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  right: 8px;
+  pointer-events: none;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+.hud-card {
+  background: rgba(15, 23, 42, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 5px;
+  padding: 6px 8px;
+  color: #f1f5f9;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+}
+.hud-bottom {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  right: 8px;
+  pointer-events: none;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 8px;
+}
+.hud-err-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(84px, 1fr));
+  gap: 2px 10px;
+}
+.hud-tag-ref { color: #38bdf8; font-weight: 700; }
+.hud-tag-on { color: #fb923c; font-weight: 700; }
+.hud-tag-lk { color: #fde047; font-weight: 700; }
+.ah-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-weight: 700;
+  font-size: 10.5px;
+}
+
+/* --- Modals & Overlays --- */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.45);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  z-index: 60;
+}
+.modal-backdrop.show { display: flex; }
+.modal-box {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 14px;
+  width: 380px;
+  max-width: 92vw;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.modal-title { font-size: 13.5px; font-weight: 700; }
+.modal-field { display: flex; flex-direction: column; gap: 4px; }
+.modal-field textarea, .modal-field input[type="text"] {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  resize: vertical;
+}
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.empty-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(255, 255, 255, 0.92);
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  z-index: 25;
+  text-align: center;
+  padding: 20px;
+}
+.empty-overlay.show { display: flex; }
+.quit-screen {
+  position: fixed;
+  inset: 0;
+  background: #0f172a;
+  color: #f8fafc;
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  z-index: 99;
+  font-size: 15px;
+}
+.quit-screen.show { display: flex; }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- LEFT SIDEBAR -->
+  <aside class="sidebar" id="sidebar">
+    <div class="sb-header">
+      <span class="sb-title">SHARK Replay Viewer</span>
+      <button class="btn sm" id="btnToggleSidebar" title="Collapse/Expand sidebar">&lt;</button>
+    </div>
+    <div class="sb-body">
+      <div class="sb-section-head">
+        <span>Recordings</span>
+        <span id="recCountBadge">0</span>
+      </div>
+      <input class="sb-search" id="recFilter" type="text" placeholder="Filter recordings...">
+      <div class="rec-list" id="recList"></div>
+
+      <div class="ann-panel">
+        <div class="sb-section-head">
+          <span>Comments / Bookmarks</span>
+          <span id="annCountBadge">0</span>
+        </div>
+        <div class="ann-list" id="annList"></div>
+        <div class="ann-footer">
+          <button class="btn sm" id="btnCopyAgent" style="flex:1" title="Copy recording state, window, cursor metrics, and comments for an AI agent">Copy for Agent</button>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- CENTER COLUMN -->
+  <main class="center-col">
+    <div class="toolbar">
+      <div class="tb-row">
+        <button class="btn sm" data-zoom="full">Full</button>
+        <button class="btn sm" data-zoom="300">5m</button>
+        <button class="btn sm" data-zoom="180">3m</button>
+        <button class="btn sm" data-zoom="60">1m</button>
+        <button class="btn sm" data-zoom="30">30s</button>
+        <span class="tb-sep"></span>
+        <div id="resetBtns" style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;"></div>
+        <span class="tb-spacer"></span>
+        <label style="font-size:11px;color:var(--text-muted);">Rate:
+          <select class="sel" id="selHz">
+            <option value="10" selected>10 Hz</option>
+            <option value="30">30 Hz</option>
+          </select>
+        </label>
+        <button class="btn sm danger" id="btnQuit" title="Stop local server immediately">Quit App</button>
+      </div>
+      <div class="tb-row">
+        <button class="btn sm primary" id="btnEqWin" disabled title="Seed Online stack from exact Ref state at zoomed window start (Ref untouched)">Equalize @ Window Start</button>
+        <button class="btn sm" id="btnEqCur" disabled title="Seed Online stack from exact Ref state at dashed cursor forward">Equalize @ Cursor</button>
+        <button class="btn sm" id="btnResetOrig" disabled title="Restore original un-equalized online replay">Reset to Original</button>
+        <span class="tb-sep"></span>
+        <button class="btn sm" id="btnResimRef" disabled title="Rebuild offline Reference (.ref.npz) for current recording">Resimulate Ref</button>
+        <button class="btn sm" id="btnAddComment" disabled title="Add timestamped bookmark/comment at cursor">+ Comment</button>
+        <span class="tb-spacer"></span>
+        <span class="status-pill" id="statusPill">IDLE</span>
+      </div>
+    </div>
+
+    <div class="job-banner" id="jobBanner">
+      <span id="jobText">Running...</span>
+      <button class="btn sm danger" id="btnCancelJob">Cancel</button>
+    </div>
+
+    <div class="plots-area">
+      <div class="err-panel">
+        <div class="legend-bar" id="legendBar"></div>
+        <div class="err-canvas-wrap">
+          <canvas id="errCanvas"></canvas>
+        </div>
+      </div>
+
+      <div class="hm-scroll" id="hmScroll">
+        <canvas id="hmCanvas"></canvas>
+      </div>
+
+      <div class="empty-overlay show" id="emptyOverlay">
+        <div id="emptyTitle" style="font-size:14px;font-weight:700;">Loading recordings...</div>
+        <div id="emptyMsg" style="font-size:12px;color:var(--text-muted);max-width:440px;">Select a capture from the left sidebar to inspect signed yaw divergence, observability heatmaps, and 3D skeleton alignment.</div>
+        <button class="btn primary" id="btnBuildMissingRef" style="display:none;">Build Offline Reference Now</button>
+      </div>
+    </div>
+
+    <div class="transport">
+      <div class="overview-wrap">
+        <canvas id="overviewCanvas"></canvas>
+      </div>
+      <div class="tr-controls">
+        <button class="btn sm" id="btnPlay" title="Play / Pause (Space)">Play</button>
+        <button class="btn sm" id="btnStepBack" title="Step -0.1s (Left)">-0.1s</button>
+        <button class="btn sm" id="btnStepFwd" title="Step +0.1s (Right)">+0.1s</button>
+        <select class="sel" id="selSpeed" title="Playback speed">
+          <option value="0.25">0.25x</option>
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1x</option>
+          <option value="2">2x</option>
+          <option value="5">5x</option>
+        </select>
+        <input type="range" id="timeSlider" min="0" max="1000" value="0" step="1">
+        <span class="time-readout" id="timeReadout">t = 0.00 s | 00:00.0</span>
+      </div>
+    </div>
+  </main>
+
+  <!-- RIGHT COLUMN: 3D WEBGL PREVIEW -->
+  <section class="view3d-col">
+    <div class="v3-bar">
+      <button class="v3-btn" data-cam="34">3/4</button>
+      <button class="v3-btn" data-cam="front">Front</button>
+      <button class="v3-btn" data-cam="side">Side</button>
+      <button class="v3-btn" data-cam="top">Top</button>
+      <button class="v3-btn" data-cam="reset">Reset Cam</button>
+      <span style="flex:1"></span>
+      <label class="v3-chk"><input type="checkbox" id="chkFollowHips" checked>Follow Hips X/Z</label>
+      <label class="v3-chk" style="color:#38bdf8;"><input type="checkbox" id="chkShowRef" checked>Ref</label>
+      <label class="v3-chk" style="color:#fb923c;"><input type="checkbox" id="chkShowOn" checked>Online</label>
+    </div>
+    <div class="v3-canvas-wrap">
+      <canvas id="glCanvas"></canvas>
+      <div class="hud-top">
+        <div class="hud-card" id="hudTopLeft">
+          <div><span class="hud-tag-ref">REF</span> Cyan &nbsp;|&nbsp; <span class="hud-tag-on">ONLINE</span> Orange &nbsp;|&nbsp; <span class="hud-tag-lk">L_KNEE</span> Link</div>
+          <div id="hudTimeLine">t = -- s | Floor Y locked (0.95 m)</div>
+          <div id="hudKneeLine">L_KNEE 3D: -- cm | Lat: -- cm | L_TH Elev: -- deg</div>
+        </div>
+        <div class="hud-card" id="hudTopRight" style="text-align:right;">
+          <div id="hudAhState"><span class="ah-badge" style="background:#334155;color:#e2e8f0;">--</span></div>
+          <div id="hudBandLine">svf_band: --</div>
+        </div>
+      </div>
+      <div class="hud-bottom">
+        <div class="hud-card" style="width:100%;">
+          <div style="font-size:10px;color:#94a3b8;margin-bottom:3px;">Signed Yaw Error (Online - Ref, deg) &nbsp;|&nbsp; Drag: Orbit &nbsp;|&nbsp; Wheel: Manual Zoom &nbsp;|&nbsp; Right-Drag: XZ Pan</div>
+          <div class="hud-err-grid" id="hudErrGrid"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- COMMENT MODAL -->
+<div class="modal-backdrop" id="commentModal">
+  <div class="modal-box">
+    <div class="modal-title">Add Timestamp Comment</div>
+    <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--accent);" id="commentTsLabel">t = 0.00 s</div>
+    <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;cursor:pointer;">
+      <input type="checkbox" id="chkCommentSpan"> Attach current zoomed window end timestamp
+    </label>
+    <div class="modal-field">
+      <label for="commentText" style="font-size:11.5px;font-weight:600;">Note / Observation</label>
+      <textarea id="commentText" rows="3" placeholder="e.g. L_THIGH drifts +9 deg while sitting and svf_band_ok drops..."></textarea>
+    </div>
+    <div class="modal-actions">
+      <button class="btn" id="btnCancelComment">Cancel</button>
+      <button class="btn primary" id="btnSaveComment">Save Comment</button>
+    </div>
+  </div>
+</div>
+
+<div class="hover-tip" id="hoverTip"></div>
+
+<div class="quit-screen" id="quitScreen">
+  <div style="font-size:18px;font-weight:700;">SHARK Replay Viewer Stopped</div>
+  <div style="font-size:13px;color:#94a3b8;">The local server and all worker processes have exited cleanly. You can close this tab.</div>
+</div>
+
+<script>
+"use strict";
+
+// ---------------------------------------------------------------------------
+// Constants & Formatting Helpers
+// ---------------------------------------------------------------------------
+const LEFT_PAD = 116;
+const RIGHT_PAD = 42;
+const TOP_ERR_PAD = 10;
+const BOT_ERR_PAD = 32; // Explicit space for s + mm:ss labels under top plot
+
+const TRACKER_STYLES = [
+  { color: "#1E40AF", dash: [],          lw: 1.9 }, // HIP
+  { color: "#0284C7", dash: [6, 3],      lw: 1.7 }, // WAIST
+  { color: "#0F766E", dash: [],          lw: 1.9 }, // CHEST
+  { color: "#DC2626", dash: [],          lw: 2.1 }, // L_TH
+  { color: "#EA580C", dash: [6, 3],      lw: 1.8 }, // R_TH
+  { color: "#9333EA", dash: [],          lw: 1.8 }, // L_SH
+  { color: "#DB2777", dash: [6, 2, 2, 2],lw: 1.8 }, // R_SH
+  { color: "#16A34A", dash: [2, 3],      lw: 1.9 }, // L_UA
+  { color: "#A16207", dash: [6, 2, 2, 2],lw: 1.7 }, // R_UA
+];
+
+const AH_STATE_LABELS = {
+  0: "WARMING",
+  1: "CORRECTING",
+  2: "MONITORING",
+  3: "PAUSED_POSTURE",
+  4: "RESET",
+};
+
+const AH_STATE_BADGE_COLORS = {
+  0: { bg: "#1e3a8a", fg: "#dbeafe" },
+  1: { bg: "#991b1b", fg: "#fee2e2" },
+  2: { bg: "#92400e", fg: "#fef3c7" },
+  3: { bg: "#0e7490", fg: "#cffafe" },
+  4: { bg: "#475569", fg: "#f1f5f9" },
+};
+
+function encodeAhUnit(code) {
+  const c = Math.round(code);
+  if (c === 0) return 0.00;
+  if (c === 3) return 0.35;
+  if (c === 2) return 0.68;
+  if (c === 1) return 1.00;
+  return 0.15;
+}
+
+function fmtMMSS(sec) {
+  const s = Math.max(0, sec);
+  const m = Math.floor(s / 60);
+  const rem = s - m * 60;
+  return String(m).padStart(2, "0") + ":" + rem.toFixed(1).padStart(4, "0");
+}
+
+function fmtMMSSInt(sec) {
+  const s = Math.max(0, Math.round(sec));
+  const m = Math.floor(s / 60);
+  const rem = s - m * 60;
+  return String(m).padStart(2, "0") + ":" + String(rem).padStart(2, "0");
+}
+
+function clamp(v, lo, hi) {
+  return v < lo ? lo : (v > hi ? hi : v);
+}
+
+// Precompute 256-entry matplotlib-style jet LUT (Uint8Array [r,g,b,...])
+const JET_LUT = new Uint8Array(256 * 3);
+(function buildJetLut() {
+  for (let i = 0; i < 256; i++) {
+    const x = i / 255.0;
+    const r = clamp(1.5 - Math.abs(4.0 * x - 3.0), 0.0, 1.0);
+    const g = clamp(1.5 - Math.abs(4.0 * x - 2.0), 0.0, 1.0);
+    const b = clamp(1.5 - Math.abs(4.0 * x - 1.0), 0.0, 1.0);
+    JET_LUT[i * 3 + 0] = Math.round(r * 255);
+    JET_LUT[i * 3 + 1] = Math.round(g * 255);
+    JET_LUT[i * 3 + 2] = Math.round(b * 255);
+  }
+})();
+
+// ---------------------------------------------------------------------------
+// Application State
+// ---------------------------------------------------------------------------
+const state = {
+  recordings: [],
+  activeRec: null,
+  maxHz: 10.0,
+  meta: null,
+  data: null,           // Object of Float32Array views
+  originalCache: null,  // { meta, data, sessionKey } for instant Reset to Original
+  sessionKey: null,
+  annotations: [],
+
+  viewT0: 0,
+  viewT1: 100,
+  curT: 0,
+  curIdx: 0,
+
+  playing: false,
+  playSpeed: 1.0,
+  lastRafTs: 0,
+
+  visibleTrackers: [true, true, true, true, true, true, true, true, true],
+  busy: false,
+  activeJobId: null,
+  isQuit: false,
+
+  // Cached heatmap offscreen canvas for 60 fps cursor scrubbing
+  hmOffscreen: document.createElement("canvas"),
+  hmLayout: null,
+  hmDirty: true,
+
+  // 3D Camera (Floor-locked targetY = 0.95 m!)
+  camYaw: 0.62,
+  camPitch: 0.24,
+  camDist: 3.1,
+  roomPanX: 0.0,
+  roomPanZ: 0.0,
+  followHips: true,
+  showRef: true,
+  showOn: true,
+};
+
+// DOM references
+const elSidebar = document.getElementById("sidebar");
+const elRecFilter = document.getElementById("recFilter");
+const elRecList = document.getElementById("recList");
+const elRecCount = document.getElementById("recCountBadge");
+const elAnnList = document.getElementById("annList");
+const elAnnCount = document.getElementById("annCountBadge");
+const elResetBtns = document.getElementById("resetBtns");
+const elStatusPill = document.getElementById("statusPill");
+const elJobBanner = document.getElementById("jobBanner");
+const elJobText = document.getElementById("jobText");
+const elLegendBar = document.getElementById("legendBar");
+const elErrCanvas = document.getElementById("errCanvas");
+const elHmScroll = document.getElementById("hmScroll");
+const elHmCanvas = document.getElementById("hmCanvas");
+const elOverviewCanvas = document.getElementById("overviewCanvas");
+const elTimeSlider = document.getElementById("timeSlider");
+const elTimeReadout = document.getElementById("timeReadout");
+const elHoverTip = document.getElementById("hoverTip");
+const elEmptyOverlay = document.getElementById("emptyOverlay");
+const elEmptyTitle = document.getElementById("emptyTitle");
+const elEmptyMsg = document.getElementById("emptyMsg");
+const elBtnBuildMissingRef = document.getElementById("btnBuildMissingRef");
+const elGlCanvas = document.getElementById("glCanvas");
+
+// ---------------------------------------------------------------------------
+// Heartbeat & Clean Tab-Close Auto-Shutdown
+// ---------------------------------------------------------------------------
+let hbTimer = setInterval(() => {
+  if (state.isQuit) return;
+  fetch("/api/heartbeat", { method: "POST" }).catch(() => {});
+}, 2000);
+
+function sendTabCloseBeacon() {
+  if (state.isQuit) return;
+  try {
+    navigator.sendBeacon("/api/shutdown", "{}");
+  } catch (_) {}
+}
+window.addEventListener("pagehide", sendTabCloseBeacon);
+window.addEventListener("beforeunload", sendTabCloseBeacon);
+
+async function quitAppImmediately() {
+  if (state.isQuit) return;
+  state.isQuit = true;
+  clearInterval(hbTimer);
+  try {
+    await fetch("/api/shutdown?immediate=1", { method: "POST" });
+  } catch (_) {}
+  document.getElementById("quitScreen").classList.add("show");
+}
+
+// ---------------------------------------------------------------------------
+// API Helpers
+// ---------------------------------------------------------------------------
+async function apiJson(url, opts) {
+  const res = await fetch(url, opts);
+  const txt = await res.text();
+  let obj = {};
+  try { obj = JSON.parse(txt); } catch (_) { obj = { error: txt }; }
+  if (!res.ok && res.status !== 202) {
+    throw new Error(obj.error || ("HTTP " + res.status));
+  }
+  return obj;
+}
+
+async function fetchBinaryBundle(dataUrl, manifest, totalBytes) {
+  const res = await fetch(dataUrl);
+  if (!res.ok) throw new Error("Failed to fetch binary bundle: HTTP " + res.status);
+  const buf = await res.arrayBuffer();
+  if (totalBytes && buf.byteLength !== totalBytes) {
+    throw new Error("Binary length mismatch: got " + buf.byteLength + ", expected " + totalBytes);
+  }
+  const views = {};
+  for (const [name, info] of Object.entries(manifest)) {
+    views[name] = new Float32Array(buf, info.offset, info.count);
+  }
+  return views;
+}
+
+function findIndexForTime(tArr, targetT) {
+  const n = tArr.length;
+  if (n <= 1) return 0;
+  let lo = 0, hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (tArr[mid] < targetT) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo > 0 && Math.abs(tArr[lo - 1] - targetT) < Math.abs(tArr[lo] - targetT)) {
+    return lo - 1;
+  }
+  return lo;
+}
+
+// ---------------------------------------------------------------------------
+// Recordings List & Loading Flow
+// ---------------------------------------------------------------------------
+async function refreshRecordings(autoSelectFirst) {
+  const res = await apiJson("/api/recordings");
+  state.recordings = res.recordings || [];
+  renderRecordingsList();
+  if (autoSelectFirst && state.recordings.length > 0 && !state.activeRec) {
+    const pref =
+      state.recordings.find(r => r.rec === "rec_2026-11-30_023041") ||
+      state.recordings.find(r => r.has_ref && r.has_live) ||
+      state.recordings.find(r => r.has_ref) ||
+      state.recordings[0];
+    if (pref) loadRecording(pref.rec);
+  }
+}
+
+function renderRecordingsList() {
+  const q = elRecFilter.value.trim().toLowerCase();
+  const filtered = state.recordings.filter(r => !q || r.rec.toLowerCase().includes(q));
+  elRecCount.textContent = filtered.length + "/" + state.recordings.length;
+  elRecList.innerHTML = "";
+  for (const r of filtered) {
+    const div = document.createElement("div");
+    div.className = "rec-item" + (r.rec === state.activeRec ? " active" : "");
+    div.title = `${r.rec}\nDuration: ${fmtMMSSInt(r.duration_s)} (${r.duration_s}s @ ${r.hz} Hz)\nResets: ${r.n_resets} | Ref: ${r.has_ref ? "cached" : "missing"} | Live: ${r.has_live ? "cached" : "will run"}`;
+    const shortName = r.rec.replace(/^rec_20\d\d-/, "");
+    div.innerHTML =
+      `<div class="rec-top">` +
+        `<span class="rec-name">${shortName}</span>` +
+        `<span class="rec-dots">` +
+          `<span class="dot ${r.has_ref ? "ref-on" : "ref-off"}" title="Offline Ref (.ref.npz)"></span>` +
+          `<span class="dot ${r.has_live ? "live-on" : "live-off"}" title="Full Live Replay (SLIMELV2)"></span>` +
+        `</span>` +
+      `</div>` +
+      `<div class="rec-meta">` +
+        `<span>${fmtMMSSInt(r.duration_s)} (${r.hz}Hz)</span>` +
+        `<span>${r.n_resets}R</span>` +
+      `</div>`;
+    div.onclick = () => loadRecording(r.rec);
+    elRecList.appendChild(div);
+  }
+}
+
+function setBusy(isBusy, label) {
+  state.busy = isBusy;
+  const hasData = !!state.data;
+  document.getElementById("btnEqWin").disabled = isBusy || !hasData;
+  document.getElementById("btnEqCur").disabled = isBusy || !hasData;
+  document.getElementById("btnResimRef").disabled = isBusy || !state.activeRec;
+  document.getElementById("btnAddComment").disabled = isBusy || !hasData;
+  document.getElementById("btnResetOrig").disabled = isBusy || !hasData || !(state.meta && state.meta.mode === "equalized");
+  if (isBusy) {
+    elStatusPill.className = "status-pill busy";
+    elStatusPill.textContent = label || "WORKING...";
+  } else {
+    updateModePill();
+  }
+}
+
+function updateModePill() {
+  if (!state.meta) {
+    elStatusPill.className = "status-pill";
+    elStatusPill.textContent = "IDLE";
+    return;
+  }
+  if (state.meta.mode === "equalized" && state.meta.eq_info) {
+    const ei = state.meta.eq_info;
+    elStatusPill.className = "status-pill equalized";
+    elStatusPill.textContent = `EQUALIZED @ ${ei.t_start_s.toFixed(1)}s (init ${ei.max_init_err_deg.toFixed(3)} deg)`;
+  } else {
+    elStatusPill.className = "status-pill";
+    elStatusPill.textContent = `ORIGINAL (${state.meta.hz_view} Hz)`;
+  }
+  document.getElementById("btnResetOrig").disabled = state.busy || state.meta.mode !== "equalized";
+}
+
+function showEmptyState(title, msg, showBuildRefBtn) {
+  elEmptyTitle.textContent = title;
+  elEmptyMsg.textContent = msg;
+  elBtnBuildMissingRef.style.display = showBuildRefBtn ? "inline-block" : "none";
+  elEmptyOverlay.classList.add("show");
+}
+
+function hideEmptyState() {
+  elEmptyOverlay.classList.remove("show");
+}
+
+async function pollJobUntilDone(jobId, onDone) {
+  state.activeJobId = jobId;
+  elJobBanner.classList.add("show");
+  while (state.activeJobId === jobId) {
+    try {
+      const snap = await apiJson("/api/job/" + encodeURIComponent(jobId));
+      elJobText.textContent = `[${snap.kind}] ${snap.elapsed_s.toFixed(1)}s | ${snap.progress_line}`;
+      if (snap.status === "done") {
+        state.activeJobId = null;
+        elJobBanner.classList.remove("show");
+        await onDone();
+        return;
+      }
+      if (snap.status === "error" || snap.status === "cancelled") {
+        state.activeJobId = null;
+        elJobBanner.classList.remove("show");
+        setBusy(false);
+        if (snap.status === "error") {
+          alert("Job failed: " + (snap.error || "Unknown error"));
+        }
+        return;
+      }
+    } catch (err) {
+      state.activeJobId = null;
+      elJobBanner.classList.remove("show");
+      setBusy(false);
+      alert("Job polling error: " + err.message);
+      return;
+    }
+    await new Promise(r => setTimeout(r, 600));
+  }
+}
+
+async function loadRecording(rec, opts = {}) {
+  state.playing = false;
+  updatePlayButton();
+  state.activeRec = rec;
+  renderRecordingsList();
+  setBusy(true, "LOADING " + rec + "...");
+  showEmptyState("Loading " + rec + "...", "Preparing downsampled binary bundle...", false);
+
+  try {
+    const resp = await apiJson("/api/load", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        rec,
+        max_hz: state.maxHz,
+        auto_ref: !!opts.autoRef,
+        async_live: true,
+      }),
+    });
+
+    if (resp.status === "missing_ref") {
+      state.meta = null;
+      state.data = null;
+      state.originalCache = null;
+      setBusy(false);
+      showEmptyState(
+        "Offline Reference Missing for " + rec,
+        resp.message || "No cached .ref.npz exists yet. Build the offline reference now to inspect this capture.",
+        true
+      );
+      await loadAnnotations(rec);
+      return;
+    }
+
+    if (resp.status === "building_ref" || resp.status === "building_live") {
+      const what = resp.status === "building_ref" ? "offline Reference" : "production SLIMELV2 replay";
+      showEmptyState("Building " + what + " for " + rec + "...", "Running in tracked background worker (see top progress bar).", false);
+      setBusy(true, resp.status === "building_ref" ? "BUILDING REF..." : "REPLAYING LIVE...");
+      await pollJobUntilDone(resp.job_id, async () => {
+        await refreshRecordings(false);
+        await loadRecording(rec);
+      });
+      return;
+    }
+
+    const views = await fetchBinaryBundle(resp.data_url, resp.manifest, resp.total_bytes);
+    applyLoadedSession(resp.session_key, resp.meta, views, true, !opts.preserveWindow);
+    await loadAnnotations(rec);
+    hideEmptyState();
+    setBusy(false);
+  } catch (err) {
+    setBusy(false);
+    showEmptyState("Load Failed", err.message, false);
+  }
+}
+
+function applyLoadedSession(sessionKey, meta, views, isOriginal, resetWindow) {
+  state.sessionKey = sessionKey;
+  state.meta = meta;
+  state.data = views;
+  if (isOriginal) {
+    state.originalCache = { sessionKey, meta, data: views };
+  }
+  const dur = meta.duration_s || (views.t_s.length ? views.t_s[views.t_s.length - 1] : 1);
+  if (resetWindow) {
+    state.viewT0 = 0;
+    state.viewT1 = dur;
+    state.curT = 0;
+  } else {
+    state.viewT0 = clamp(state.viewT0, 0, Math.max(0, dur - 1));
+    state.viewT1 = clamp(state.viewT1, state.viewT0 + 0.5, dur);
+    state.curT = clamp(state.curT, 0, dur);
+  }
+  state.curIdx = findIndexForTime(views.t_s, state.curT);
+  buildResetButtons();
+  buildLegendBar();
+  state.hmDirty = true;
+  updateModePill();
+  syncSliderToCursor();
+  renderAll();
+}
+
+async function runEqualize(tStart, durationS) {
+  if (!state.activeRec || !state.data || state.busy) return;
+  state.playing = false;
+  updatePlayButton();
+  setBusy(true, "EQUALIZING @ " + tStart.toFixed(1) + "s...");
+  try {
+    const resp = await apiJson("/api/equalize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        rec: state.activeRec,
+        t_start: tStart,
+        duration_s: durationS,
+        max_hz: state.maxHz,
+      }),
+    });
+    const views = await fetchBinaryBundle(resp.data_url, resp.manifest, resp.total_bytes);
+    applyLoadedSession(resp.session_key, resp.meta, views, false, false);
+    setBusy(false);
+  } catch (err) {
+    setBusy(false);
+    alert("Equalize failed: " + err.message);
+  }
+}
+
+function restoreOriginal() {
+  if (!state.originalCache || state.busy) return;
+  applyLoadedSession(
+    state.originalCache.sessionKey,
+    state.originalCache.meta,
+    state.originalCache.data,
+    true,
+    false
+  );
+}
+
+async function startResimulateRef(forceFlag) {
+  if (!state.activeRec || state.busy) return;
+  if (forceFlag) {
+    const ok = confirm("Resimulate offline Reference (.ref.npz) for " + state.activeRec + "?\nThis runs offline_pose_reconstructor.py --force.");
+    if (!ok) return;
+  }
+  setBusy(true, "RESIMULATING REF...");
+  try {
+    const resp = await apiJson("/api/resimulate_ref", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rec: state.activeRec, force: !!forceFlag }),
+    });
+    await pollJobUntilDone(resp.job_id, async () => {
+      await refreshRecordings(false);
+      await loadRecording(state.activeRec, { preserveWindow: true });
+    });
+  } catch (err) {
+    setBusy(false);
+    alert("Resimulate Ref failed: " + err.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Annotations / Comments
+// ---------------------------------------------------------------------------
+async function loadAnnotations(rec) {
+  if (!rec) { state.annotations = []; renderAnnotationsList(); return; }
+  try {
+    const resp = await apiJson("/api/annotations?rec=" + encodeURIComponent(rec));
+    state.annotations = resp.annotations || [];
+    renderAnnotationsList();
+    drawErrPlot();
+    drawOverview();
+  } catch (_) {}
+}
+
+function renderAnnotationsList() {
+  elAnnCount.textContent = String(state.annotations.length);
+  elAnnList.innerHTML = "";
+  if (state.annotations.length === 0) {
+    elAnnList.innerHTML = `<div class="ann-empty">No comments for this recording yet. Click "+ Comment" to bookmark the current timestamp.</div>`;
+    return;
+  }
+  for (const a of state.annotations) {
+    const div = document.createElement("div");
+    div.className = "ann-item";
+    const spanTxt = a.t_end != null ? ` .. ${fmtMMSS(a.t_end)}` : "";
+    div.innerHTML =
+      `<div class="ann-row">` +
+        `<span class="ann-ts">[${fmtMMSS(a.t_s)}${spanTxt}] (${a.t_s.toFixed(1)}s)</span>` +
+        `<button class="ann-del" title="Delete comment">&times;</button>` +
+      `</div>` +
+      `<div class="ann-text"></div>`;
+    div.querySelector(".ann-text").textContent = a.text;
+    div.querySelector(".ann-del").onclick = async (ev) => {
+      ev.stopPropagation();
+      await apiJson("/api/annotations/" + encodeURIComponent(a.id), { method: "DELETE" });
+      await loadAnnotations(state.activeRec);
+    };
+    div.onclick = () => jumpToTimestamp(a.t_s, a.t_end);
+    elAnnList.appendChild(div);
+  }
+}
+
+function jumpToTimestamp(tS, tEnd) {
+  if (!state.data || !state.meta) return;
+  const dur = state.meta.duration_s;
+  if (tEnd != null && tEnd > tS + 1.0) {
+    setViewWindow(Math.max(0, tS - 5), Math.min(dur, tEnd + 5));
+  } else if (tS < state.viewT0 || tS > state.viewT1) {
+    const span = Math.max(30, state.viewT1 - state.viewT0);
+    let a = clamp(tS - span * 0.25, 0, Math.max(0, dur - span));
+    setViewWindow(a, Math.min(dur, a + span));
+  }
+  setCursorTime(tS);
+}
+
+function copyContextForAgent() {
+  if (!state.activeRec || !state.meta || !state.data) return;
+  const m = state.meta;
+  const idx = state.curIdx;
+  const errArr = state.data.signed_err_deg;
+  const km = state.data.knee_metrics;
+  const gg = state.data.on_global_gate;
+  const modeStr = (m.mode === "equalized" && m.eq_info)
+    ? `EQUALIZED @ t=${m.eq_info.t_start_s}s..${m.eq_info.t_end_s}s (init max|err|=${m.eq_info.max_init_err_deg} deg)`
+    : "ORIGINAL";
+  const errParts = m.trackers.map((nm, k) => `${nm}=${errArr[idx * 9 + k] >= 0 ? "+" : ""}${errArr[idx * 9 + k].toFixed(1)}`);
+  const ahName = AH_STATE_LABELS[Math.round(gg[idx * 2 + 1])] || "OTHER";
+  const lines = [
+    `Recording: ${state.activeRec} (dur=${m.duration_s}s, view=${m.hz_view}Hz)`,
+    `Mode: ${modeStr}`,
+    `Window: [${state.viewT0.toFixed(2)}s .. ${state.viewT1.toFixed(2)}s] (${fmtMMSS(state.viewT0)} .. ${fmtMMSS(state.viewT1)})`,
+    `Cursor: t=${state.curT.toFixed(3)}s (${fmtMMSS(state.curT)}) | ah=${ahName} | svf_band=${gg[idx * 2] > 0.5 ? 1 : 0}`,
+    `L_KNEE: 3D=${km[idx * 3].toFixed(1)}cm, Lat=${km[idx * 3 + 1].toFixed(1)}cm, L_TH_Elev=${km[idx * 3 + 2].toFixed(1)}deg`,
+    `Signed Yaw Err (Online - Ref, deg): ${errParts.join(", ")}`,
+  ];
+  if (state.annotations.length > 0) {
+    lines.push("Comments:");
+    for (const a of state.annotations) {
+      const sp = a.t_end != null ? `..${a.t_end.toFixed(1)}s` : "";
+      lines.push(`- [${a.t_s.toFixed(2)}s${sp} / ${fmtMMSS(a.t_s)}] ${a.text}`);
+    }
+  }
+  const text = lines.join("\n");
+  navigator.clipboard.writeText(text).then(() => {
+    const b = document.getElementById("btnCopyAgent");
+    const old = b.textContent;
+    b.textContent = "Copied!";
+    setTimeout(() => { b.textContent = old; }, 1200);
+  }).catch(() => {
+    prompt("Copy context for agent:", text);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Toolbar Helpers (Resets, Legend, Window Zoom)
+// ---------------------------------------------------------------------------
+function buildResetButtons() {
+  elResetBtns.innerHTML = "";
+  if (!state.meta || !state.meta.resets || state.meta.resets.length === 0) return;
+  for (const r of state.meta.resets) {
+    const btn = document.createElement("button");
+    btn.className = "btn sm reset-btn";
+    btn.textContent = `Reset #${r.rc} (${fmtMMSSInt(r.t_s)})`;
+    btn.title = `Jump to Reset #${r.rc} (${r.type}) at t=${r.t_s.toFixed(3)}s, 5m window`;
+    btn.onclick = () => {
+      const dur = state.meta.duration_s;
+      const t0 = clamp(r.t_s, 0, Math.max(0, dur - 5));
+      const t1 = Math.min(dur, t0 + 300.0);
+      setViewWindow(t0, t1);
+      setCursorTime(r.t_s);
+    };
+    elResetBtns.appendChild(btn);
+  }
+}
+
+function buildLegendBar() {
+  elLegendBar.innerHTML = "";
+  if (!state.meta) return;
+  state.meta.trackers.forEach((name, k) => {
+    const chip = document.createElement("span");
+    chip.className = "leg-chip" + (state.visibleTrackers[k] ? "" : " off");
+    chip.title = "Click: toggle | Shift-Click or Double-Click: solo/all";
+    const st = TRACKER_STYLES[k];
+    chip.innerHTML = `<span class="leg-swatch" style="background:${st.color};"></span><span>${name}</span><span class="leg-val" id="legVal${k}" style="color:#475569;"></span>`;
+    chip.onclick = (ev) => {
+      if (ev.shiftKey) {
+        soloTracker(k);
+      } else {
+        state.visibleTrackers[k] = !state.visibleTrackers[k];
+        if (!state.visibleTrackers.some(Boolean)) state.visibleTrackers.fill(true);
+        buildLegendBar();
+        drawErrPlot();
+      }
+    };
+    chip.ondblclick = () => soloTracker(k);
+    elLegendBar.appendChild(chip);
+  });
+  updateLegendValues();
+}
+
+function soloTracker(k) {
+  const onlyThis = state.visibleTrackers.every((v, idx) => (idx === k ? v : !v));
+  if (onlyThis) {
+    state.visibleTrackers.fill(true);
+  } else {
+    state.visibleTrackers.fill(false);
+    state.visibleTrackers[k] = true;
+  }
+  buildLegendBar();
+  drawErrPlot();
+}
+
+function updateLegendValues() {
+  if (!state.data || !state.meta) return;
+  const idx = state.curIdx;
+  const err = state.data.signed_err_deg;
+  for (let k = 0; k < 9; k++) {
+    const el = document.getElementById("legVal" + k);
+    if (!el) continue;
+    const v = err[idx * 9 + k];
+    el.textContent = (v >= 0 ? "+" : "") + v.toFixed(1);
+  }
+}
+
+function setViewWindow(t0, t1) {
+  if (!state.meta) return;
+  const dur = Math.max(1.0, state.meta.duration_s);
+  const minSpan = Math.min(2.0, dur);
+  let a = clamp(t0, 0, Math.max(0, dur - minSpan));
+  let b = clamp(t1, a + minSpan, dur);
+  if (b - a < minSpan) a = Math.max(0, b - minSpan);
+  state.viewT0 = a;
+  state.viewT1 = b;
+  state.hmDirty = true;
+  if (state.curT < a || state.curT > b) {
+    state.curT = clamp(state.curT, a, b);
+    if (state.data) state.curIdx = findIndexForTime(state.data.t_s, state.curT);
+  }
+  syncSliderToCursor();
+  renderAll();
+}
+
+function zoomPreset(kind) {
+  if (!state.meta) return;
+  const dur = state.meta.duration_s;
+  if (kind === "full") {
+    setViewWindow(0, dur);
+    return;
+  }
+  const span = Math.min(dur, Number(kind));
+  const anchor = clamp(state.curT, 0, dur);
+  let a = anchor - span * 0.25;
+  if (a < 0) a = 0;
+  if (a + span > dur) a = Math.max(0, dur - span);
+  setViewWindow(a, a + span);
+}
+
+function setCursorTime(tSec) {
+  if (!state.data || !state.meta) return;
+  const dur = state.meta.duration_s;
+  state.curT = clamp(tSec, 0, dur);
+  state.curIdx = findIndexForTime(state.data.t_s, state.curT);
+  syncSliderToCursor();
+  renderDynamicFrame();
+}
+
+function syncSliderToCursor() {
+  const span = Math.max(1e-6, state.viewT1 - state.viewT0);
+  const frac = clamp((state.curT - state.viewT0) / span, 0, 1);
+  elTimeSlider.value = String(Math.round(frac * 1000));
+  elTimeReadout.textContent =
+    `t = ${state.curT.toFixed(2)} s | ${fmtMMSS(state.curT)} | Win: ${state.viewT0.toFixed(1)}..${state.viewT1.toFixed(1)} s (${(state.viewT1 - state.viewT0).toFixed(1)}s)`;
+}
+
+function chooseNiceStep(span, targetTicks) {
+  const raw = span / Math.max(2, targetTicks);
+  const steps = [0.5, 1, 2, 5, 10, 15, 20, 30, 60, 120, 180, 300, 600];
+  for (const s of steps) {
+    if (s >= raw) return s;
+  }
+  return Math.ceil(raw / 600) * 600;
+}
+
+function chooseNiceYStep(span, targetTicks) {
+  const raw = span / Math.max(2, targetTicks);
+  const pow = Math.pow(10, Math.floor(Math.log10(Math.max(1e-6, raw))));
+  for (const m of [1, 2, 2.5, 5, 10]) {
+    if (m * pow >= raw) return m * pow;
+  }
+  return 10 * pow;
+}
+
+// ---------------------------------------------------------------------------
+// Top Plot: 9 Signed Yaw Error Lines + Explicit Time Axis + Dashed Cursor
+// ---------------------------------------------------------------------------
+function drawErrPlot() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = elErrCanvas.clientWidth;
+  const h = elErrCanvas.clientHeight;
+  if (w < 20 || h < 20) return;
+  if (elErrCanvas.width !== Math.round(w * dpr) || elErrCanvas.height !== Math.round(h * dpr)) {
+    elErrCanvas.width = Math.round(w * dpr);
+    elErrCanvas.height = Math.round(h * dpr);
+  }
+  const ctx = elErrCanvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, w, h);
+
+  const plotW = Math.max(40, w - LEFT_PAD - RIGHT_PAD);
+  const plotH = Math.max(40, h - TOP_ERR_PAD - BOT_ERR_PAD);
+  const x0 = LEFT_PAD;
+  const y0 = TOP_ERR_PAD;
+
+  if (!state.data || !state.meta) return;
+
+  const tArr = state.data.t_s;
+  const errArr = state.data.signed_err_deg;
+  const t0 = state.viewT0;
+  const t1 = state.viewT1;
+  const spanT = Math.max(1e-6, t1 - t0);
+
+  const iStart = Math.max(0, findIndexForTime(tArr, t0) - 1);
+  const iEnd = Math.min(tArr.length - 1, findIndexForTime(tArr, t1) + 1);
+
+  // Auto-scale Y across visible trackers in current window
+  let yMin = -4.0;
+  let yMax = 4.0;
+  for (let i = iStart; i <= iEnd; i++) {
+    const base = i * 9;
+    for (let k = 0; k < 9; k++) {
+      if (!state.visibleTrackers[k]) continue;
+      const v = errArr[base + k];
+      if (v < yMin) yMin = v;
+      if (v > yMax) yMax = v;
+    }
+  }
+  const padY = Math.max(1.2, (yMax - yMin) * 0.08);
+  yMin -= padY;
+  yMax += padY;
+  const spanY = Math.max(1e-3, yMax - yMin);
+
+  const tx = (t) => x0 + ((t - t0) / spanT) * plotW;
+  const ty = (y) => y0 + (1.0 - (y - yMin) / spanY) * plotH;
+
+  // Highlight equalized range subtly
+  if (state.meta.mode === "equalized" && state.meta.eq_info) {
+    const eq0 = clamp(tx(state.meta.eq_info.t_start_s), x0, x0 + plotW);
+    const eq1 = clamp(tx(state.meta.eq_info.t_end_s), x0, x0 + plotW);
+    if (eq1 > eq0) {
+      ctx.fillStyle = "rgba(254, 243, 199, 0.35)";
+      ctx.fillRect(eq0, y0, eq1 - eq0, plotH);
+    }
+  }
+
+  // Horizontal Y grid & labels
+  const yStep = chooseNiceYStep(spanY, Math.max(3, Math.floor(plotH / 34)));
+  const firstY = Math.ceil(yMin / yStep) * yStep;
+  ctx.font = "10px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  for (let yv = firstY; yv <= yMax + 1e-6; yv += yStep) {
+    const py = ty(yv);
+    if (py < y0 - 1 || py > y0 + plotH + 1) continue;
+    ctx.strokeStyle = Math.abs(yv) < 1e-6 ? "#64748b" : "#e2e8f0";
+    ctx.lineWidth = Math.abs(yv) < 1e-6 ? 1.1 : 1.0;
+    ctx.setLineDash(Math.abs(yv) < 1e-6 ? [5, 3] : []);
+    ctx.beginPath();
+    ctx.moveTo(x0, py);
+    ctx.lineTo(x0 + plotW, py);
+    ctx.stroke();
+    ctx.fillStyle = "#334155";
+    ctx.fillText((yv > 0 ? "+" : "") + yv.toFixed(yStep < 1 ? 1 : 0), x0 - 6, py);
+  }
+  ctx.setLineDash([]);
+
+  // Left Y-axis title
+  ctx.save();
+  ctx.translate(16, y0 + plotH / 2);
+  ctx.rotate(-Math.PI / 2);
+  ctx.fillStyle = "#0f172a";
+  ctx.font = "bold 10.5px " + getComputedStyle(document.body).getPropertyValue("--font-sans");
+  ctx.textAlign = "center";
+  ctx.fillText("Signed Yaw Err (deg)", 0, 0);
+  ctx.restore();
+
+  // Vertical X grid + Explicit s and mm:ss axis labels underneath main plot
+  const tStep = chooseNiceStep(spanT, Math.max(4, Math.floor(plotW / 90)));
+  const firstT = Math.ceil(t0 / tStep) * tStep;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  for (let tv = firstT; tv <= t1 + 1e-6; tv += tStep) {
+    const px = tx(tv);
+    ctx.strokeStyle = "#f1f5f9";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(px, y0);
+    ctx.lineTo(px, y0 + plotH);
+    ctx.stroke();
+
+    ctx.strokeStyle = "#64748b";
+    ctx.beginPath();
+    ctx.moveTo(px, y0 + plotH);
+    ctx.lineTo(px, y0 + plotH + 4);
+    ctx.stroke();
+
+    ctx.fillStyle = "#0f172a";
+    ctx.font = "10px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
+    ctx.fillText(tv.toFixed(tStep < 1 ? 1 : 0) + "s", px, y0 + plotH + 5);
+    ctx.fillStyle = "#475569";
+    ctx.font = "9.5px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
+    ctx.fillText(fmtMMSSInt(tv), px, y0 + plotH + 17);
+  }
+
+  // Clip plot curves to chart frame
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x0, y0, plotW, plotH);
+  ctx.clip();
+
+  // Reset markers
+  if (state.meta.resets) {
+    for (const r of state.meta.resets) {
+      if (r.t_s < t0 || r.t_s > t1) continue;
+      const rx = tx(r.t_s);
+      ctx.strokeStyle = "#7c3aed";
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(rx, y0);
+      ctx.lineTo(rx, y0 + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#5b21b6";
+      ctx.font = "bold 9.5px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
+      ctx.textAlign = "left";
+      ctx.fillText("R" + r.rc, rx + 3, y0 + 3);
+    }
+  }
+
+  // Equalize start marker
+  if (state.meta.mode === "equalized" && state.meta.eq_info) {
+    const eqT = state.meta.eq_info.t_start_s;
+    if (eqT >= t0 && eqT <= t1) {
+      const ex = tx(eqT);
+      ctx.strokeStyle = "#d97706";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(ex, y0);
+      ctx.lineTo(ex, y0 + plotH);
+      ctx.stroke();
+      ctx.fillStyle = "#92400e";
+      ctx.font = "bold 9.5px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
+      ctx.textAlign = "left";
+      ctx.fillText("EQ", ex + 3, y0 + 14);
+    }
+  }
+
+  // Annotation pins
+  for (const a of state.annotations) {
+    if (a.t_s < t0 || a.t_s > t1) continue;
+    const ax = tx(a.t_s);
+    ctx.fillStyle = "#2563eb";
+    ctx.beginPath();
+    ctx.moveTo(ax, y0 + 8);
+    ctx.lineTo(ax - 4, y0 + 1);
+    ctx.lineTo(ax + 4, y0 + 1);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Draw 9 signed yaw error curves (decimated smoothly if dense)
+  const nVis = iEnd - iStart + 1;
+  const stride = Math.max(1, Math.floor(nVis / Math.max(400, plotW * 1.5)));
+  for (let k = 0; k < 9; k++) {
+    if (!state.visibleTrackers[k]) continue;
+    const st = TRACKER_STYLES[k];
+    ctx.strokeStyle = st.color;
+    ctx.lineWidth = st.lw;
+    ctx.setLineDash(st.dash);
+    ctx.beginPath();
+    let started = false;
+    for (let i = iStart; i <= iEnd; i += stride) {
+      const px = tx(tArr[i]);
+      const py = ty(errArr[i * 9 + k]);
+      if (!started) { ctx.moveTo(px, py); started = true; }
+      else ctx.lineTo(px, py);
+    }
+    if ((iEnd - iStart) % stride !== 0) {
+      ctx.lineTo(tx(tArr[iEnd]), ty(errArr[iEnd * 9 + k]));
+    }
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  ctx.restore();
+
+  // Plot frame border
+  ctx.strokeStyle = "#475569";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x0 + 0.5, y0 + 0.5, plotW - 1, plotH - 1);
+
+  // Synchronized thin vertical black dashed cursor
+  if (state.curT >= t0 && state.curT <= t1) {
+    const cx = tx(state.curT);
+    ctx.save();
+    ctx.strokeStyle = "#000000";
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(cx, y0);
+    ctx.lineTo(cx, y0 + plotH);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Stacked Jet Heatmaps (Cached Offscreen Raster + 60 FPS Black Dashed Cursor)
+// ---------------------------------------------------------------------------
+function getHeatmapSpecs() {
+  if (!state.data || !state.meta) return [];
+  const tNames = state.meta.trackers;
+  const eNames = state.meta.edges;
+  return [
+    { section: "REFERENCE USABILITY STRIPS (Offline Ref Observability, 0 = dark blue -> 1 = red)", sectionColor: "#1e3a8a" },
+    { id: "ref_obs_yaw",    title: "1. Ref Heading", sub: "obs_yaw",      arr: state.data.ref_obs_yaw,    rows: 9, labels: tNames, mode: "unit" },
+    { id: "ref_obs_strap",  title: "2. Ref Offset",  sub: "obs_strap",    arr: state.data.ref_obs_strap,  rows: 9, labels: tNames, mode: "unit" },
+    { id: "ref_obs_mount",  title: "3. Ref Mount",   sub: "obs_mount",    arr: state.data.ref_obs_mount,  rows: 9, labels: tNames, mode: "unit" },
+    { id: "ref_obs_pose",   title: "4. Ref Pose",    sub: "obs_pose",     arr: state.data.ref_obs_pose,   rows: 9, labels: tNames, mode: "unit" },
+    { section: "ONLINE USABILITY & GATE STRIPS (Production SlimeVR Stack, 0 = dark blue -> 1 = red)", sectionColor: "#7c2d12" },
+    { id: "on_svf_info",    title: "5. On Heading",  sub: "svf/180",      arr: state.data.on_svf_info,    rows: 9, labels: tNames, mode: "unit" },
+    { id: "on_edge_eig",    title: "6. On Offset",   sub: "eig/12",       arr: state.data.on_edge_eig,    rows: 9, labels: eNames, mode: "unit" },
+    { id: "on_mount_gate",  title: "7. On Mount",    sub: "active 0..6",  arr: state.data.on_mount_gate,  rows: 9, labels: tNames, mode: "unit" },
+    { id: "on_seated_gate", title: "8. On Seated",   sub: "drift gate",   arr: state.data.on_seated_gate, rows: 9, labels: tNames, mode: "unit" },
+    { id: "on_hd_weight",   title: "9. On Disturb",  sub: "hd_weight",    arr: state.data.on_hd_weight,   rows: 9, labels: tNames, mode: "unit" },
+    { id: "on_global_gate", title: "10. Global Gate",sub: "band / ah",    arr: state.data.on_global_gate, rows: 2, labels: ["svf_band", "ah_state"], mode: "global" },
+  ];
+}
+
+function computeHeatmapLayout(availW, availH) {
+  const specs = getHeatmapSpecs();
+  const sectionH = 18;
+  const gap = 5;
+  const botAxisH = 34;
+  const topPad = 4;
+
+  // Smartly fit row height to available pane height, minimum 5px per row so 9-row strips stay legible
+  const nSections = 2;
+  const totalDataRows = 9 * 9 + 2; // 83 rows
+  const fixedH = topPad + nSections * sectionH + 10 * gap + botAxisH + 8;
+  const rowH = Math.max(5.5, Math.min(8.0, (availH - fixedH) / totalDataRows));
+
+  const items = [];
+  let y = topPad;
+  for (const sp of specs) {
+    if (sp.section) {
+      items.push({ kind: "section", y, h: sectionH, text: sp.section, color: sp.sectionColor });
+      y += sectionH;
+    } else {
+      const h = Math.round(sp.rows * (sp.rows === 2 ? Math.max(11, rowH * 1.6) : rowH));
+      items.push({ kind: "strip", y, h, spec: sp });
+      y += h + gap;
+    }
+  }
+  const totalH = Math.ceil(y + botAxisH);
+  const plotW = Math.max(40, availW - LEFT_PAD - RIGHT_PAD);
+  return { items, totalH, plotW, x0: LEFT_PAD, axisY: y };
+}
+
+function rebuildHeatmapCache() {
+  if (!state.data || !state.meta) return;
+  const w = elHmScroll.clientWidth;
+  const availH = elHmScroll.clientHeight;
+  if (w < 40) return;
+
+  const layout = computeHeatmapLayout(w, availH);
+  state.hmLayout = layout;
+  const dpr = window.devicePixelRatio || 1;
+  const off = state.hmOffscreen;
+  off.width = Math.round(w * dpr);
+  off.height = Math.round(layout.totalH * dpr);
+
+  const ctx = off.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, w, layout.totalH);
+
+  const tArr = state.data.t_s;
+  const nTot = tArr.length;
+  const t0 = state.viewT0;
+  const t1 = state.viewT1;
+  const spanT = Math.max(1e-6, t1 - t0);
+  const plotW = Math.round(layout.plotW);
+  const x0 = layout.x0;
+
+  // Precompute sample index for each integer pixel column [0..plotW-1]
+  const colIdx = new Int32Array(plotW);
+  for (let px = 0; px < plotW; px++) {
+    const tt = t0 + ((px + 0.5) / plotW) * spanT;
+    colIdx[px] = findIndexForTime(tArr, tt);
+  }
+
+  let firstStripY = null;
+  let lastStripBottom = null;
+
+  for (const item of layout.items) {
+    if (item.kind === "section") {
+      ctx.fillStyle = item.color;
+      ctx.font = "bold 9.5px " + getComputedStyle(document.body).getPropertyValue("--font-sans");
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(item.text, x0, item.y + item.h * 0.55);
+      continue;
+    }
+
+    const sp = item.spec;
+    const stripY = item.y;
+    const stripH = item.h;
+    if (firstStripY === null) firstStripY = stripY;
+    lastStripBottom = stripY + stripH;
+
+    // Rasterize heatmap at 1x CSS pixel width x sp.rows height, then draw scaled crisply
+    const tmpCanvas = document.createElement("canvas");
+    tmpCanvas.width = plotW;
+    tmpCanvas.height = sp.rows;
+    const tctx = tmpCanvas.getContext("2d");
+    const img = tctx.createImageData(plotW, sp.rows);
+    const pix = img.data;
+    const arr = sp.arr;
+    const nRows = sp.rows;
+
+    for (let r = 0; r < nRows; r++) {
+      const rowOff = r * plotW * 4;
+      for (let px = 0; px < plotW; px++) {
+        const si = colIdx[px];
+        let v = arr[si * nRows + r];
+        if (sp.mode === "global" && r === 1) {
+          v = encodeAhUnit(v);
+        }
+        const ci = clamp(Math.round(v * 255), 0, 255) * 3;
+        const p = rowOff + px * 4;
+        pix[p + 0] = JET_LUT[ci + 0];
+        pix[p + 1] = JET_LUT[ci + 1];
+        pix[p + 2] = JET_LUT[ci + 2];
+        pix[p + 3] = 255;
+      }
+    }
+    tctx.putImageData(img, 0, 0);
+
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(tmpCanvas, x0, stripY, plotW, stripH);
+
+    // Strip border
+    ctx.strokeStyle = "#475569";
+    ctx.lineWidth = 0.8;
+    ctx.strokeRect(x0 + 0.5, stripY + 0.5, plotW - 1, stripH - 1);
+
+    // Left strip title + mini row ticks
+    ctx.fillStyle = "#0f172a";
+    ctx.font = "bold 9.5px " + getComputedStyle(document.body).getPropertyValue("--font-sans");
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    if (sp.rows === 2) {
+      ctx.fillText(sp.title, x0 - 44, stripY + stripH * 0.5);
+      ctx.font = "8.5px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
+      ctx.fillStyle = "#334155";
+      ctx.fillText("band", x0 - 4, stripY + stripH * 0.25);
+      ctx.fillText("ah",   x0 - 4, stripY + stripH * 0.75);
+    } else {
+      ctx.fillText(sp.title, x0 - 34, stripY + stripH * 0.36);
+      ctx.fillStyle = "#64748b";
+      ctx.font = "8.5px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
+      ctx.fillText(sp.sub, x0 - 34, stripY + stripH * 0.68);
+      // Show top/mid/bottom row abbreviations on right of left gutter for fast orientation
+      ctx.fillStyle = "#334155";
+      ctx.font = "7.5px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
+      const rStep = stripH / sp.rows;
+      const showRows = sp.rows === 9 ? [0, 3, 5, 8] : [0, sp.rows - 1];
+      for (const rr of showRows) {
+        const lbl = sp.labels[rr].length > 5 ? sp.labels[rr].slice(0, 5) : sp.labels[rr];
+        ctx.fillText(lbl, x0 - 3, stripY + (rr + 0.5) * rStep);
+      }
+    }
+
+    // Reset hairline markers across heatmap strip
+    if (state.meta.resets) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(255,255,255,0.75)";
+      ctx.lineWidth = 1.0;
+      ctx.setLineDash([2, 2]);
+      for (const r of state.meta.resets) {
+        if (r.t_s < t0 || r.t_s > t1) continue;
+        const rx = x0 + ((r.t_s - t0) / spanT) * plotW;
+        ctx.beginPath();
+        ctx.moveTo(rx, stripY);
+        ctx.lineTo(rx, stripY + stripH);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  // Shared 0..1 jet colorbar in RIGHT_PAD
+  if (firstStripY !== null && lastStripBottom !== null) {
+    const cbX = x0 + plotW + 8;
+    const cbW = 10;
+    const cbH = Math.max(40, lastStripBottom - firstStripY);
+    const cbCanvas = document.createElement("canvas");
+    cbCanvas.width = 1;
+    cbCanvas.height = 256;
+    const cctx = cbCanvas.getContext("2d");
+    const cimg = cctx.createImageData(1, 256);
+    for (let y = 0; y < 256; y++) {
+      const ci = (255 - y) * 3;
+      cimg.data[y * 4 + 0] = JET_LUT[ci + 0];
+      cimg.data[y * 4 + 1] = JET_LUT[ci + 1];
+      cimg.data[y * 4 + 2] = JET_LUT[ci + 2];
+      cimg.data[y * 4 + 3] = 255;
+    }
+    cctx.putImageData(cimg, 0, 0);
+    ctx.drawImage(cbCanvas, cbX, firstStripY, cbW, cbH);
+    ctx.strokeStyle = "#475569";
+    ctx.lineWidth = 0.8;
+    ctx.strokeRect(cbX + 0.5, firstStripY + 0.5, cbW - 1, cbH - 1);
+
+    ctx.fillStyle = "#334155";
+    ctx.font = "9px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText("1.0", cbX + cbW + 3, firstStripY + 4);
+    ctx.fillText("0.5", cbX + cbW + 3, firstStripY + cbH * 0.5);
+    ctx.fillText("0.0", cbX + cbW + 3, firstStripY + cbH - 4);
+  }
+
+  // Bottom time axis (s + mm:ss) under final heatmap strip
+  const axisY = layout.axisY - 2;
+  const tStep = chooseNiceStep(spanT, Math.max(4, Math.floor(plotW / 90)));
+  const firstT = Math.ceil(t0 / tStep) * tStep;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  for (let tv = firstT; tv <= t1 + 1e-6; tv += tStep) {
+    const px = x0 + ((tv - t0) / spanT) * plotW;
+    ctx.strokeStyle = "#64748b";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(px, axisY);
+    ctx.lineTo(px, axisY + 4);
+    ctx.stroke();
+
+    ctx.fillStyle = "#0f172a";
+    ctx.font = "10px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
+    ctx.fillText(tv.toFixed(tStep < 1 ? 1 : 0) + "s", px, axisY + 5);
+    ctx.fillStyle = "#475569";
+    ctx.font = "9.5px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
+    ctx.fillText(fmtMMSSInt(tv), px, axisY + 17);
+  }
+
+  state.hmDirty = false;
+}
+
+function drawHeatmaps() {
+  if (!state.data || !state.meta) return;
+  const w = elHmScroll.clientWidth;
+  if (w < 40) return;
+  if (state.hmDirty || !state.hmLayout) {
+    rebuildHeatmapCache();
+  }
+  const layout = state.hmLayout;
+  if (!layout) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  elHmCanvas.style.height = layout.totalH + "px";
+  const targetW = Math.round(w * dpr);
+  const targetH = Math.round(layout.totalH * dpr);
+  if (elHmCanvas.width !== targetW || elHmCanvas.height !== targetH) {
+    elHmCanvas.width = targetW;
+    elHmCanvas.height = targetH;
+  }
+
+  const ctx = elHmCanvas.getContext("2d");
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(state.hmOffscreen, 0, 0);
+
+  // Overlay synchronized thin vertical black dashed cursor across all heatmaps
+  const t0 = state.viewT0;
+  const t1 = state.viewT1;
+  if (state.curT >= t0 && state.curT <= t1) {
+    const spanT = Math.max(1e-6, t1 - t0);
+    const cx = layout.x0 + ((state.curT - t0) / spanT) * layout.plotW;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.save();
+    ctx.strokeStyle = "#000000";
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(cx, 0);
+    ctx.lineTo(cx, layout.axisY);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mini Full-Session Overview Strip (Interactive Pan & Window Bracket)
+// ---------------------------------------------------------------------------
+function drawOverview() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = elOverviewCanvas.clientWidth;
+  const h = elOverviewCanvas.clientHeight;
+  if (w < 20 || h < 8) return;
+  if (elOverviewCanvas.width !== Math.round(w * dpr) || elOverviewCanvas.height !== Math.round(h * dpr)) {
+    elOverviewCanvas.width = Math.round(w * dpr);
+    elOverviewCanvas.height = Math.round(h * dpr);
+  }
+  const ctx = elOverviewCanvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = "#f8fafc";
+  ctx.fillRect(0, 0, w, h);
+
+  if (!state.data || !state.meta) return;
+  const dur = Math.max(1e-3, state.meta.duration_s);
+  const tArr = state.data.t_s;
+  const err = state.data.signed_err_deg;
+
+  // Envelope of max |err| across 9 trackers
+  ctx.fillStyle = "#cbd5e1";
+  const bins = Math.min(Math.floor(w), 400);
+  const bw = w / bins;
+  for (let b = 0; b < bins; b++) {
+    const i = Math.min(tArr.length - 1, Math.floor((b / bins) * tArr.length));
+    let mx = 0;
+    for (let k = 0; k < 9; k++) {
+      const a = Math.abs(err[i * 9 + k]);
+      if (a > mx) mx = a;
+    }
+    const bh = clamp(mx / 25.0, 0.05, 1.0) * (h - 4);
+    ctx.fillRect(b * bw, h - bh, Math.max(1, bw), bh);
+  }
+
+  // Equalized span highlight
+  if (state.meta.mode === "equalized" && state.meta.eq_info) {
+    const ex0 = (state.meta.eq_info.t_start_s / dur) * w;
+    const ex1 = (state.meta.eq_info.t_end_s / dur) * w;
+    ctx.fillStyle = "rgba(245, 158, 11, 0.40)";
+    ctx.fillRect(ex0, 0, Math.max(2, ex1 - ex0), h);
+  }
+
+  // Reset markers
+  if (state.meta.resets) {
+    ctx.strokeStyle = "#7c3aed";
+    ctx.lineWidth = 1.2;
+    for (const r of state.meta.resets) {
+      const rx = (r.t_s / dur) * w;
+      ctx.beginPath();
+      ctx.moveTo(rx, 0);
+      ctx.lineTo(rx, h);
+      ctx.stroke();
+    }
+  }
+
+  // Active zoomed window bracket
+  const wx0 = (state.viewT0 / dur) * w;
+  const wx1 = (state.viewT1 / dur) * w;
+  ctx.fillStyle = "rgba(37, 99, 235, 0.16)";
+  ctx.fillRect(wx0, 0, Math.max(4, wx1 - wx0), h);
+  ctx.strokeStyle = "#2563eb";
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(wx0 + 0.5, 0.5, Math.max(3, wx1 - wx0 - 1), h - 1);
+
+  // Cursor line
+  const cx = (state.curT / dur) * w;
+  ctx.strokeStyle = "#000000";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(cx, 0);
+  ctx.lineTo(cx, h);
+  ctx.stroke();
+}
+
+// ---------------------------------------------------------------------------
+// Interactive Plot Scrubbing, Zooming, Panning, & Tooltips
+// ---------------------------------------------------------------------------
+function bindPlotInteractions(canvas, isHeatmap) {
+  let dragMode = null; // "scrub" | "pan"
+  let panStartX = 0;
+  let panInitT0 = 0;
+  let panInitT1 = 0;
+
+  function clientXToTime(clientX) {
+    const rect = canvas.getBoundingClientRect();
+    const plotW = Math.max(40, rect.width - LEFT_PAD - RIGHT_PAD);
+    const frac = clamp((clientX - rect.left - LEFT_PAD) / plotW, 0, 1);
+    return state.viewT0 + frac * (state.viewT1 - state.viewT0);
+  }
+
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+  canvas.addEventListener("mousedown", (e) => {
+    if (!state.data || !state.meta) return;
+    const rect = canvas.getBoundingClientRect();
+    if (e.clientX - rect.left < LEFT_PAD || e.clientX - rect.left > rect.width - RIGHT_PAD) return;
+    if (e.button === 2 || e.button === 1 || e.altKey) {
+      dragMode = "pan";
+      panStartX = e.clientX;
+      panInitT0 = state.viewT0;
+      panInitT1 = state.viewT1;
+    } else if (e.button === 0) {
+      dragMode = "scrub";
+      state.playing = false;
+      updatePlayButton();
+      setCursorTime(clientXToTime(e.clientX));
+    }
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (!dragMode) return;
+    if (dragMode === "scrub") {
+      setCursorTime(clientXToTime(e.clientX));
+    } else if (dragMode === "pan" && state.meta) {
+      const rect = canvas.getBoundingClientRect();
+      const plotW = Math.max(40, rect.width - LEFT_PAD - RIGHT_PAD);
+      const dx = e.clientX - panStartX;
+      const span = panInitT1 - panInitT0;
+      const dt = -(dx / plotW) * span;
+      const dur = state.meta.duration_s;
+      let a = clamp(panInitT0 + dt, 0, Math.max(0, dur - span));
+      setViewWindow(a, a + span);
+    }
+  });
+
+  window.addEventListener("mouseup", () => { dragMode = null; });
+
+  canvas.addEventListener("wheel", (e) => {
+    if (!state.data || !state.meta) return;
+    const rect = canvas.getBoundingClientRect();
+    if (e.clientX - rect.left < LEFT_PAD || e.clientX - rect.left > rect.width - RIGHT_PAD) return;
+    e.preventDefault();
+    const plotW = Math.max(40, rect.width - LEFT_PAD - RIGHT_PAD);
+    const frac = clamp((e.clientX - rect.left - LEFT_PAD) / plotW, 0, 1);
+    const anchorT = state.viewT0 + frac * (state.viewT1 - state.viewT0);
+    const factor = e.deltaY > 0 ? 1.32 : 0.75;
+    const dur = state.meta.duration_s;
+    const newSpan = clamp((state.viewT1 - state.viewT0) * factor, Math.min(2.0, dur), dur);
+    let a = anchorT - frac * newSpan;
+    if (a < 0) a = 0;
+    if (a + newSpan > dur) a = Math.max(0, dur - newSpan);
+    setViewWindow(a, a + newSpan);
+  }, { passive: false });
+
+  canvas.addEventListener("mousemove", (e) => {
+    if (dragMode || !state.data || !state.meta) { elHoverTip.style.display = "none"; return; }
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const plotW = Math.max(40, rect.width - LEFT_PAD - RIGHT_PAD);
+    if (mx < LEFT_PAD || mx > LEFT_PAD + plotW) {
+      elHoverTip.style.display = "none";
+      return;
+    }
+    const tHover = state.viewT0 + ((mx - LEFT_PAD) / plotW) * (state.viewT1 - state.viewT0);
+    const idx = findIndexForTime(state.data.t_s, tHover);
+
+    if (!isHeatmap) {
+      const err = state.data.signed_err_deg;
+      const lines = [`t = ${tHover.toFixed(2)}s (${fmtMMSS(tHover)})`];
+      for (let k = 0; k < 9; k++) {
+        if (!state.visibleTrackers[k]) continue;
+        const v = err[idx * 9 + k];
+        lines.push(`${state.meta.trackers[k].padEnd(5)} ${(v >= 0 ? "+" : "") + v.toFixed(2)} deg`);
+      }
+      elHoverTip.textContent = lines.join("\n");
+    } else if (state.hmLayout) {
+      let hit = null;
+      for (const item of state.hmLayout.items) {
+        if (item.kind === "strip" && my >= item.y && my <= item.y + item.h) {
+          hit = item;
+          break;
+        }
+      }
+      if (!hit) { elHoverTip.style.display = "none"; return; }
+      const sp = hit.spec;
+      const r = clamp(Math.floor(((my - hit.y) / hit.h) * sp.rows), 0, sp.rows - 1);
+      const val = sp.arr[idx * sp.rows + r];
+      let valTxt = val.toFixed(3);
+      if (sp.mode === "global" && r === 1) {
+        valTxt = `${AH_STATE_LABELS[Math.round(val)] || Math.round(val)} (code ${Math.round(val)})`;
+      }
+      elHoverTip.textContent = `${sp.title} | ${sp.labels[r]}\nt = ${tHover.toFixed(2)}s (${fmtMMSS(tHover)})\nval = ${valTxt}`;
+    }
+    elHoverTip.style.display = "block";
+    const tx = Math.min(window.innerWidth - 220, e.clientX + 14);
+    const ty = Math.min(window.innerHeight - 160, e.clientY + 12);
+    elHoverTip.style.left = tx + "px";
+    elHoverTip.style.top = ty + "px";
+  });
+
+  canvas.addEventListener("mouseleave", () => { elHoverTip.style.display = "none"; });
+}
+
+// Overview bar dragging to pan zoomed window
+(function bindOverviewDrag() {
+  let dragging = false;
+  let startX = 0;
+  let initT0 = 0;
+  let span = 0;
+
+  elOverviewCanvas.addEventListener("mousedown", (e) => {
+    if (!state.meta) return;
+    const rect = elOverviewCanvas.getBoundingClientRect();
+    const dur = state.meta.duration_s;
+    const clickT = clamp((e.clientX - rect.left) / rect.width, 0, 1) * dur;
+    span = state.viewT1 - state.viewT0;
+    if (clickT < state.viewT0 || clickT > state.viewT1) {
+      let a = clamp(clickT - span * 0.5, 0, Math.max(0, dur - span));
+      setViewWindow(a, a + span);
+    }
+    dragging = true;
+    startX = e.clientX;
+    initT0 = state.viewT0;
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging || !state.meta) return;
+    const rect = elOverviewCanvas.getBoundingClientRect();
+    const dur = state.meta.duration_s;
+    const dt = ((e.clientX - startX) / Math.max(1, rect.width)) * dur;
+    const a = clamp(initT0 + dt, 0, Math.max(0, dur - span));
+    setViewWindow(a, a + span);
+  });
+  window.addEventListener("mouseup", () => { dragging = false; });
+})();
+
+// ---------------------------------------------------------------------------
+// Raw WebGL 3D Skeleton Preview (Zero External Libraries, Floor-Locked Y!)
+// ---------------------------------------------------------------------------
+const glState = {
+  gl: null,
+  litProg: null,
+  lineProg: null,
+  litBuf: null,
+  lineBuf: null,
+  litVerts: new Float32Array(240000),  // 10 floats/vert: pos3, norm3, rgba4
+  lineVerts: new Float32Array(12000),  // 7 floats/vert: pos3, rgba4
+};
+
+function initWebGL() {
+  const gl = elGlCanvas.getContext("webgl", { antialias: true, alpha: false });
+  if (!gl) return;
+  glState.gl = gl;
+
+  function compile(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      console.error(gl.getShaderInfoLog(sh));
+    }
+    return sh;
+  }
+  function link(vs, fs) {
+    const p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(p);
+    return p;
+  }
+
+  // Lit 3D mesh shader (tapered bone prisms + octahedral joints)
+  const litVS = `
+    attribute vec3 aPos;
+    attribute vec3 aNorm;
+    attribute vec4 aCol;
+    uniform mat4 uMVP;
+    varying vec3 vNorm;
+    varying vec4 vCol;
+    void main() {
+      gl_Position = uMVP * vec4(aPos, 1.0);
+      vNorm = aNorm;
+      vCol = aCol;
+    }`;
+  const litFS = `
+    precision mediump float;
+    varying vec3 vNorm;
+    varying vec4 vCol;
+    void main() {
+      vec3 n = normalize(vNorm);
+      vec3 l1 = normalize(vec3(0.45, 0.85, 0.55));
+      vec3 l2 = normalize(vec3(-0.6, 0.3, -0.5));
+      float d = 0.42 + 0.48 * max(dot(n, l1), 0.0) + 0.18 * max(dot(n, l2), 0.0);
+      gl_FragColor = vec4(vCol.rgb * min(d, 1.15), vCol.a);
+    }`;
+  const litP = link(litVS, litFS);
+  glState.litProg = {
+    p: litP,
+    aPos: gl.getAttribLocation(litP, "aPos"),
+    aNorm: gl.getAttribLocation(litP, "aNorm"),
+    aCol: gl.getAttribLocation(litP, "aCol"),
+    uMVP: gl.getUniformLocation(litP, "uMVP"),
+  };
+
+  // Unlit line shader (floor grid + axes + yellow L_KNEE connector)
+  const lineVS = `
+    attribute vec3 aPos;
+    attribute vec4 aCol;
+    uniform mat4 uMVP;
+    varying vec4 vCol;
+    void main() {
+      gl_Position = uMVP * vec4(aPos, 1.0);
+      vCol = aCol;
+    }`;
+  const lineFS = `
+    precision mediump float;
+    varying vec4 vCol;
+    void main() {
+      gl_FragColor = vCol;
+    }`;
+  const lineP = link(lineVS, lineFS);
+  glState.lineProg = {
+    p: lineP,
+    aPos: gl.getAttribLocation(lineP, "aPos"),
+    aCol: gl.getAttribLocation(lineP, "aCol"),
+    uMVP: gl.getUniformLocation(lineP, "uMVP"),
+  };
+
+  glState.litBuf = gl.createBuffer();
+  glState.lineBuf = gl.createBuffer();
+  gl.enable(gl.DEPTH_TEST);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+}
+
+// Column-major 4x4 matrix math
+function mat4Mul(a, b) {
+  const out = new Float32Array(16);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      out[c * 4 + r] =
+        a[0 * 4 + r] * b[c * 4 + 0] +
+        a[1 * 4 + r] * b[c * 4 + 1] +
+        a[2 * 4 + r] * b[c * 4 + 2] +
+        a[3 * 4 + r] * b[c * 4 + 3];
+    }
+  }
+  return out;
+}
+
+function mat4Perspective(fovyRad, aspect, near, far) {
+  const f = 1.0 / Math.tan(fovyRad * 0.5);
+  const nf = 1.0 / (near - far);
+  const out = new Float32Array(16);
+  out[0] = f / aspect;
+  out[5] = f;
+  out[10] = (far + near) * nf;
+  out[11] = -1.0;
+  out[14] = 2.0 * far * near * nf;
+  return out;
+}
+
+function mat4LookAt(eye, tgt, up) {
+  let zx = eye[0] - tgt[0], zy = eye[1] - tgt[1], zz = eye[2] - tgt[2];
+  let zl = Math.hypot(zx, zy, zz) || 1;
+  zx /= zl; zy /= zl; zz /= zl;
+  let xx = up[1] * zz - up[2] * zy;
+  let xy = up[2] * zx - up[0] * zz;
+  let xz = up[0] * zy - up[1] * zx;
+  let xl = Math.hypot(xx, xy, xz) || 1;
+  xx /= xl; xy /= xl; xz /= xl;
+  const yx = zy * xz - zz * xy;
+  const yy = zz * xx - zx * xz;
+  const yz = zx * xy - zy * xx;
+  const out = new Float32Array(16);
+  out[0] = xx; out[4] = xy; out[8]  = xz; out[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+  out[1] = yx; out[5] = yy; out[9]  = yz; out[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+  out[2] = zx; out[6] = zy; out[10] = zz; out[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+  out[3] = 0;  out[7] = 0;  out[11] = 0;  out[15] = 1;
+  return out;
+}
+
+function pushTri(buf, ptr, ax, ay, az, bx, by, bz, cx, cy, cz, r, g, b, a) {
+  const ux = bx - ax, uy = by - ay, uz = bz - az;
+  const vx = cx - ax, vy = cy - ay, vz = cz - az;
+  let nx = uy * vz - uz * vy;
+  let ny = uz * vx - ux * vz;
+  let nz = ux * vy - uy * vx;
+  const nl = Math.hypot(nx, ny, nz) || 1;
+  nx /= nl; ny /= nl; nz /= nl;
+
+  buf[ptr++] = ax; buf[ptr++] = ay; buf[ptr++] = az; buf[ptr++] = nx; buf[ptr++] = ny; buf[ptr++] = nz; buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b; buf[ptr++] = a;
+  buf[ptr++] = bx; buf[ptr++] = by; buf[ptr++] = bz; buf[ptr++] = nx; buf[ptr++] = ny; buf[ptr++] = nz; buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b; buf[ptr++] = a;
+  buf[ptr++] = cx; buf[ptr++] = cy; buf[ptr++] = cz; buf[ptr++] = nx; buf[ptr++] = ny; buf[ptr++] = nz; buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b; buf[ptr++] = a;
+  return ptr;
+}
+
+function pushOctahedron(buf, ptr, cx, cy, cz, rad, col) {
+  const [r, g, b, a] = col;
+  const px = cx + rad, mx = cx - rad;
+  const py = cy + rad, my = cy - rad;
+  const pz = cz + rad, mz = cz - rad;
+  // Top 4 faces
+  ptr = pushTri(buf, ptr, cx, py, cz, px, cy, cz, cx, cy, pz, r, g, b, a);
+  ptr = pushTri(buf, ptr, cx, py, cz, cx, cy, pz, mx, cy, cz, r, g, b, a);
+  ptr = pushTri(buf, ptr, cx, py, cz, mx, cy, cz, cx, cy, mz, r, g, b, a);
+  ptr = pushTri(buf, ptr, cx, py, cz, cx, cy, mz, px, cy, cz, r, g, b, a);
+  // Bottom 4 faces
+  ptr = pushTri(buf, ptr, cx, my, cz, cx, cy, pz, px, cy, cz, r, g, b, a);
+  ptr = pushTri(buf, ptr, cx, my, cz, mx, cy, cz, cx, cy, pz, r, g, b, a);
+  ptr = pushTri(buf, ptr, cx, my, cz, cx, cy, mz, mx, cy, cz, r, g, b, a);
+  ptr = pushTri(buf, ptr, cx, my, cz, px, cy, cz, cx, cy, mz, r, g, b, a);
+  return ptr;
+}
+
+function pushBoneRod(buf, ptr, x0, y0, z0, x1, y1, z1, r0, r1, col) {
+  const dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
+  const len = Math.hypot(dx, dy, dz);
+  if (len < 0.008) return ptr;
+  const ax = dx / len, ay = dy / len, az = dz / len;
+  // Orthonormal basis (u, v) perpendicular to bone axis a
+  let ux, uy, uz;
+  if (Math.abs(ay) < 0.9) { ux = -az; uy = 0; uz = ax; }
+  else { ux = 1; uy = 0; uz = 0; }
+  const ul = Math.hypot(ux, uy, uz) || 1;
+  ux /= ul; uy /= ul; uz /= ul;
+  const vx = ay * uz - az * uy;
+  const vy = az * ux - ax * uz;
+  const vz = ax * uy - ay * ux;
+
+  const [cr, cg, cb, ca] = col;
+  const N = 6; // Hexagonal tapered bone prism (crisp 3D shading!)
+  for (let i = 0; i < N; i++) {
+    const a0 = (i / N) * Math.PI * 2;
+    const a1 = ((i + 1) / N) * Math.PI * 2;
+    const c0 = Math.cos(a0), s0 = Math.sin(a0);
+    const c1 = Math.cos(a1), s1 = Math.sin(a1);
+    const d0x = ux * c0 + vx * s0, d0y = uy * c0 + vy * s0, d0z = uz * c0 + vz * s0;
+    const d1x = ux * c1 + vx * s1, d1y = uy * c1 + vy * s1, d1z = uz * c1 + vz * s1;
+
+    const p00x = x0 + d0x * r0, p00y = y0 + d0y * r0, p00z = z0 + d0z * r0;
+    const p01x = x0 + d1x * r0, p01y = y0 + d1y * r0, p01z = z0 + d1z * r0;
+    const p10x = x1 + d0x * r1, p10y = y1 + d0y * r1, p10z = z1 + d0z * r1;
+    const p11x = x1 + d1x * r1, p11y = y1 + d1y * r1, p11z = z1 + d1z * r1;
+
+    ptr = pushTri(buf, ptr, p00x, p00y, p00z, p01x, p01y, p01z, p11x, p11y, p11z, cr, cg, cb, ca);
+    ptr = pushTri(buf, ptr, p00x, p00y, p00z, p11x, p11y, p11z, p10x, p10y, p10z, cr, cg, cb, ca);
+  }
+  return ptr;
+}
+
+function pushLine(buf, ptr, x0, y0, z0, x1, y1, z1, r, g, b, a) {
+  buf[ptr++] = x0; buf[ptr++] = y0; buf[ptr++] = z0; buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b; buf[ptr++] = a;
+  buf[ptr++] = x1; buf[ptr++] = y1; buf[ptr++] = z1; buf[ptr++] = r; buf[ptr++] = g; buf[ptr++] = b; buf[ptr++] = a;
+  return ptr;
+}
+
+function render3D() {
+  const gl = glState.gl;
+  if (!gl) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = elGlCanvas.clientWidth;
+  const h = elGlCanvas.clientHeight;
+  if (w < 20 || h < 20) return;
+  const rw = Math.round(w * dpr);
+  const rh = Math.round(h * dpr);
+  if (elGlCanvas.width !== rw || elGlCanvas.height !== rh) {
+    elGlCanvas.width = rw;
+    elGlCanvas.height = rh;
+  }
+  gl.viewport(0, 0, rw, rh);
+  gl.clearColor(0.071, 0.086, 0.122, 1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  const yFloor = state.meta ? state.meta.y_floor_m : 0.0;
+  const idx = state.curIdx;
+  const hasData = !!(state.data && state.meta);
+
+  // Determine floor-locked camera target: targetY STRICTLY locked at 0.95 m above floor!
+  let tgtX = state.roomPanX;
+  const tgtY = 0.95; // STRICTLY LOCKED floor-relative height (never auto-centers on crouching hips!)
+  let tgtZ = state.roomPanZ;
+
+  if (hasData && state.followHips) {
+    const srcBones = state.showRef ? state.data.ref_bones : state.data.on_bones;
+    const hipOff = (idx * 18 + 5) * 6; // bone 5 = HIP
+    tgtX = srcBones[hipOff + 0];
+    tgtZ = srcBones[hipOff + 2];
+  }
+
+  const cp = Math.cos(state.camPitch);
+  const sp = Math.sin(state.camPitch);
+  const cy = Math.cos(state.camYaw);
+  const sy = Math.sin(state.camYaw);
+  const eye = [
+    tgtX + state.camDist * cp * sy,
+    tgtY + state.camDist * sp,
+    tgtZ + state.camDist * cp * cy,
+  ];
+  const proj = mat4Perspective(44 * Math.PI / 180, rw / rh, 0.05, 60.0);
+  const view = mat4LookAt(eye, [tgtX, tgtY, tgtZ], [0, 1, 0]);
+  const mvp = mat4Mul(proj, view);
+
+  // 1) Build lines: world-anchored Floor Grid strictly at y = 0.0 + axes + yellow L_KNEE connector
+  let lPtr = 0;
+  const lb = glState.lineVerts;
+  const gxCenter = Math.round(tgtX);
+  const gzCenter = Math.round(tgtZ);
+  const halfGrid = 6;
+  for (let i = -halfGrid * 2; i <= halfGrid * 2; i++) {
+    const d = i * 0.5;
+    const isMajor = (i % 2 === 0);
+    const col = isMajor ? 0.28 : 0.17;
+    // Lines parallel to Z
+    const xLine = gxCenter + d;
+    lPtr = pushLine(lb, lPtr, xLine, 0, gzCenter - halfGrid, xLine, 0, gzCenter + halfGrid, col, col + 0.03, col + 0.08, 1.0);
+    // Lines parallel to X
+    const zLine = gzCenter + d;
+    lPtr = pushLine(lb, lPtr, gxCenter - halfGrid, 0, zLine, gxCenter + halfGrid, 0, zLine, col, col + 0.03, col + 0.08, 1.0);
+  }
+  // Subtle room origin axes & forward -Z arrow on floor y = 0.002
+  lPtr = pushLine(lb, lPtr, 0, 0.003, 0, 0.7, 0.003, 0, 0.85, 0.25, 0.25, 0.9);   // +X red
+  lPtr = pushLine(lb, lPtr, 0, 0.003, 0, 0, 0.003, -0.9, 0.25, 0.78, 0.95, 0.95); // -Z fwd cyan-blue
+  lPtr = pushLine(lb, lPtr, 0, 0.003, -0.9, -0.10, 0.003, -0.75, 0.25, 0.78, 0.95, 0.95);
+  lPtr = pushLine(lb, lPtr, 0, 0.003, -0.9,  0.10, 0.003, -0.75, 0.25, 0.78, 0.95, 0.95);
+
+  // 2) Build 3D skeletons (Ref cyan + Online orange + highlighted L_THIGH/L_SHIN/L_KNEE)
+  let mPtr = 0;
+  const mb = glState.litVerts;
+
+  function addSkeleton(bonesArr, boneCol, jointCol, highlightLeftLeg) {
+    const frameOff = idx * 18 * 6;
+    for (let b = 0; b < 18; b++) {
+      const bo = frameOff + b * 6;
+      const hx = bonesArr[bo + 0];
+      const hy = bonesArr[bo + 1] - yFloor;
+      const hz = bonesArr[bo + 2];
+      const tx = bonesArr[bo + 3];
+      const ty = bonesArr[bo + 4] - yFloor;
+      const tz = bonesArr[bo + 5];
+
+      const isHiBone = highlightLeftLeg && (b === 6 || b === 8); // L_THIGH, L_SHIN
+      const isHiKnee = highlightLeftLeg && (b === 16);           // L_KNEE
+      const bCol = isHiBone ? [1.0, 0.28, 0.06, 1.0] : boneCol;
+      const jCol = isHiKnee ? [0.99, 0.88, 0.28, 1.0] : (isHiBone ? [1.0, 0.65, 0.2, 1.0] : jointCol);
+
+      if (b === 16 || b === 17) {
+        // Point joint marker (L_KNEE, R_KNEE)
+        mPtr = pushOctahedron(mb, mPtr, hx, hy, hz, isHiKnee ? 0.044 : 0.028, jCol);
+      } else {
+        const rad0 = (b === 0) ? 0.055 : (isHiBone ? 0.032 : 0.021);
+        const rad1 = (b === 0) ? 0.028 : (isHiBone ? 0.022 : 0.014);
+        mPtr = pushBoneRod(mb, mPtr, hx, hy, hz, tx, ty, tz, rad0, rad1, bCol);
+        mPtr = pushOctahedron(mb, mPtr, hx, hy, hz, (b === 0) ? 0.062 : (isHiBone ? 0.030 : 0.022), jCol);
+      }
+    }
+  }
+
+  if (hasData) {
+    if (state.showRef) {
+      addSkeleton(state.data.ref_bones, [0.133, 0.651, 0.949, 0.95], [0.490, 0.827, 0.988, 1.0], false);
+    }
+    if (state.showOn) {
+      addSkeleton(state.data.on_bones, [1.0, 0.420, 0.208, 0.96], [0.992, 0.729, 0.455, 1.0], true);
+    }
+    // Bright yellow L_KNEE connector rod + line between Ref L_KNEE (16) and Online L_KNEE (16)
+    if (state.showRef && state.showOn) {
+      const ro = (idx * 18 + 16) * 6;
+      const rx = state.data.ref_bones[ro + 0], ry = state.data.ref_bones[ro + 1] - yFloor, rz = state.data.ref_bones[ro + 2];
+      const ox = state.data.on_bones[ro + 0],  oy = state.data.on_bones[ro + 1] - yFloor,  oz = state.data.on_bones[ro + 2];
+      lPtr = pushLine(lb, lPtr, rx, ry, rz, ox, oy, oz, 0.99, 0.88, 0.28, 1.0);
+      mPtr = pushBoneRod(mb, mPtr, rx, ry, rz, ox, oy, oz, 0.011, 0.011, [0.99, 0.88, 0.28, 1.0]);
+    }
+  }
+
+  // Draw lines
+  const lp = glState.lineProg;
+  gl.useProgram(lp.p);
+  gl.uniformMatrix4fv(lp.uMVP, false, mvp);
+  gl.bindBuffer(gl.ARRAY_BUFFER, glState.lineBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, lb.subarray(0, lPtr), gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(lp.aPos);
+  gl.vertexAttribPointer(lp.aPos, 3, gl.FLOAT, false, 7 * 4, 0);
+  gl.enableVertexAttribArray(lp.aCol);
+  gl.vertexAttribPointer(lp.aCol, 4, gl.FLOAT, false, 7 * 4, 3 * 4);
+  gl.drawArrays(gl.LINES, 0, lPtr / 7);
+
+  // Draw lit 3D bones & joints
+  if (mPtr > 0) {
+    const mp = glState.litProg;
+    gl.useProgram(mp.p);
+    gl.uniformMatrix4fv(mp.uMVP, false, mvp);
+    gl.bindBuffer(gl.ARRAY_BUFFER, glState.litBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, mb.subarray(0, mPtr), gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(mp.aPos);
+    gl.vertexAttribPointer(mp.aPos, 3, gl.FLOAT, false, 10 * 4, 0);
+    gl.enableVertexAttribArray(mp.aNorm);
+    gl.vertexAttribPointer(mp.aNorm, 3, gl.FLOAT, false, 10 * 4, 3 * 4);
+    gl.enableVertexAttribArray(mp.aCol);
+    gl.vertexAttribPointer(mp.aCol, 4, gl.FLOAT, false, 10 * 4, 6 * 4);
+    gl.drawArrays(gl.TRIANGLES, 0, mPtr / 10);
+  }
+}
+
+// 3D Orbit & Manual Zoom Controls (NEVER auto-zooms, NEVER shifts targetY!)
+(function bind3DControls() {
+  let mode = null; // "orbit" | "pan"
+  let lx = 0, ly = 0;
+  elGlCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  elGlCanvas.addEventListener("mousedown", (e) => {
+    mode = (e.button === 2 || e.button === 1 || e.shiftKey) ? "pan" : "orbit";
+    lx = e.clientX;
+    ly = e.clientY;
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!mode) return;
+    const dx = e.clientX - lx;
+    const dy = e.clientY - ly;
+    lx = e.clientX;
+    ly = e.clientY;
+    if (mode === "orbit") {
+      state.camYaw -= dx * 0.008;
+      state.camPitch = clamp(state.camPitch + dy * 0.008, -1.42, 1.42);
+    } else if (mode === "pan") {
+      // XZ pan only (for Fixed Room Origin mode); targetY stays strictly locked at 0.95 m
+      if (state.followHips) {
+        state.followHips = false;
+        document.getElementById("chkFollowHips").checked = false;
+      }
+      const scale = state.camDist * 0.0018;
+      const cy = Math.cos(state.camYaw), sy = Math.sin(state.camYaw);
+      state.roomPanX += (-dx * cy - dy * sy) * scale;
+      state.roomPanZ += ( dx * sy - dy * cy) * scale;
+    }
+    render3D();
+  });
+  window.addEventListener("mouseup", () => { mode = null; });
+  elGlCanvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const factor = e.deltaY > 0 ? 1.12 : 0.89;
+    state.camDist = clamp(state.camDist * factor, 0.8, 12.0);
+    render3D();
+  }, { passive: false });
+})();
+
+function setCameraPreset(preset) {
+  if (preset === "34" || preset === "reset") {
+    state.camYaw = 0.62;
+    state.camPitch = 0.24;
+    state.camDist = 3.1;
+    state.roomPanX = 0.0;
+    state.roomPanZ = 0.0;
+  } else if (preset === "front") {
+    state.camYaw = 0.0;
+    state.camPitch = 0.14;
+  } else if (preset === "side") {
+    state.camYaw = Math.PI * 0.5;
+    state.camPitch = 0.14;
+  } else if (preset === "top") {
+    state.camYaw = 0.0;
+    state.camPitch = 1.38;
+  }
+  render3D();
+}
+
+function update3DHud() {
+  if (!state.data || !state.meta) return;
+  const idx = state.curIdx;
+  const km = state.data.knee_metrics;
+  const gg = state.data.on_global_gate;
+  const err = state.data.signed_err_deg;
+
+  document.getElementById("hudTimeLine").textContent =
+    `t = ${state.curT.toFixed(2)} s (${fmtMMSS(state.curT)}) | Floor Y=0 (cam tgt 0.95m)`;
+  document.getElementById("hudKneeLine").textContent =
+    `L_KNEE 3D: ${km[idx * 3].toFixed(1)} cm | Lat: ${km[idx * 3 + 1].toFixed(1)} cm | L_TH Elev: ${km[idx * 3 + 2].toFixed(1)} deg`;
+
+  const ahCode = Math.round(gg[idx * 2 + 1]);
+  const ahName = AH_STATE_LABELS[ahCode] || ("CODE_" + ahCode);
+  const badgeCol = AH_STATE_BADGE_COLORS[ahCode] || { bg: "#334155", fg: "#f1f5f9" };
+  document.getElementById("hudAhState").innerHTML =
+    `<span class="ah-badge" style="background:${badgeCol.bg};color:${badgeCol.fg};">${ahName}</span>`;
+  const bandOk = gg[idx * 2] > 0.5;
+  document.getElementById("hudBandLine").innerHTML =
+    `svf_band: <span style="color:${bandOk ? "#4ade80" : "#f87171"};font-weight:700;">${bandOk ? "OK" : "DARK"}</span>`;
+
+  const grid = document.getElementById("hudErrGrid");
+  let html = "";
+  for (let k = 0; k < 9; k++) {
+    const v = err[idx * 9 + k];
+    const av = Math.abs(v);
+    const col = av >= 8.0 ? "#f87171" : (av >= 3.0 ? "#fbbf24" : "#cbd5e1");
+    html += `<div><span style="color:#94a3b8;">${state.meta.trackers[k].padEnd(5)}</span> <span style="color:${col};font-weight:700;">${(v >= 0 ? "+" : "") + v.toFixed(1)}</span></div>`;
+  }
+  grid.innerHTML = html;
+}
+
+// ---------------------------------------------------------------------------
+// Unified Render & Playback Loop
+// ---------------------------------------------------------------------------
+function renderAll() {
+  drawErrPlot();
+  drawHeatmaps();
+  drawOverview();
+  updateLegendValues();
+  update3DHud();
+  render3D();
+}
+
+function renderDynamicFrame() {
+  drawErrPlot();
+  drawHeatmaps(); // Fast blit from offscreen cache + thin dashed cursor!
+  drawOverview();
+  updateLegendValues();
+  update3DHud();
+  render3D();
+}
+
+function updatePlayButton() {
+  const b = document.getElementById("btnPlay");
+  b.textContent = state.playing ? "Pause" : "Play";
+  b.classList.toggle("active-btn", state.playing);
+}
+
+function rafLoop(ts) {
+  if (state.playing && state.data && state.meta) {
+    if (state.lastRafTs > 0) {
+      const dt = Math.min(0.1, (ts - state.lastRafTs) * 0.001) * state.playSpeed;
+      let nextT = state.curT + dt;
+      if (nextT >= state.viewT1) {
+        nextT = state.viewT1;
+        state.playing = false;
+        updatePlayButton();
+      }
+      setCursorTime(nextT);
+    }
+    state.lastRafTs = ts;
+  } else {
+    state.lastRafTs = 0;
+  }
+  requestAnimationFrame(rafLoop);
+}
+
+// ---------------------------------------------------------------------------
+// Wire UI Events
+// ---------------------------------------------------------------------------
+document.getElementById("btnToggleSidebar").onclick = () => {
+  elSidebar.classList.toggle("collapsed");
+  document.getElementById("btnToggleSidebar").textContent = elSidebar.classList.contains("collapsed") ? ">" : "<";
+  state.hmDirty = true;
+  setTimeout(renderAll, 140);
+};
+
+elRecFilter.oninput = renderRecordingsList;
+document.getElementById("btnQuit").onclick = quitAppImmediately;
+document.getElementById("btnCopyAgent").onclick = copyContextForAgent;
+document.getElementById("btnBuildMissingRef").onclick = () => startResimulateRef(false);
+document.getElementById("btnResimRef").onclick = () => startResimulateRef(true);
+document.getElementById("btnResetOrig").onclick = restoreOriginal;
+
+document.getElementById("btnEqWin").onclick = () => {
+  const dur = Math.max(5.0, state.viewT1 - state.viewT0);
+  runEqualize(state.viewT0, dur);
+};
+document.getElementById("btnEqCur").onclick = () => {
+  const rem = Math.max(5.0, state.viewT1 - state.curT);
+  runEqualize(state.curT, rem);
+};
+
+document.getElementById("btnCancelJob").onclick = async () => {
+  if (!state.activeJobId) return;
+  await fetch("/api/job/" + encodeURIComponent(state.activeJobId) + "/cancel", { method: "POST" }).catch(() => {});
+};
+
+document.querySelectorAll("[data-zoom]").forEach((btn) => {
+  btn.onclick = () => zoomPreset(btn.getAttribute("data-zoom"));
+});
+
+document.getElementById("selHz").onchange = (e) => {
+  state.maxHz = Number(e.target.value) || 10.0;
+  if (state.activeRec) loadRecording(state.activeRec, { preserveWindow: true });
+};
+
+document.getElementById("btnPlay").onclick = () => {
+  if (!state.data) return;
+  if (state.curT >= state.viewT1 - 0.05) setCursorTime(state.viewT0);
+  state.playing = !state.playing;
+  updatePlayButton();
+};
+document.getElementById("btnStepBack").onclick = () => setCursorTime(state.curT - 0.1);
+document.getElementById("btnStepFwd").onclick = () => setCursorTime(state.curT + 0.1);
+document.getElementById("selSpeed").onchange = (e) => { state.playSpeed = Number(e.target.value) || 1.0; };
+
+elTimeSlider.oninput = () => {
+  const frac = Number(elTimeSlider.value) / 1000.0;
+  setCursorTime(state.viewT0 + frac * (state.viewT1 - state.viewT0));
+};
+
+document.querySelectorAll("[data-cam]").forEach((btn) => {
+  btn.onclick = () => setCameraPreset(btn.getAttribute("data-cam"));
+});
+document.getElementById("chkFollowHips").onchange = (e) => { state.followHips = e.target.checked; render3D(); };
+document.getElementById("chkShowRef").onchange = (e) => { state.showRef = e.target.checked; render3D(); };
+document.getElementById("chkShowOn").onchange = (e) => { state.showOn = e.target.checked; render3D(); };
+
+// Comment Modal
+const elCommentModal = document.getElementById("commentModal");
+const elCommentText = document.getElementById("commentText");
+const elChkSpan = document.getElementById("chkCommentSpan");
+
+document.getElementById("btnAddComment").onclick = () => {
+  if (!state.activeRec || !state.data) return;
+  document.getElementById("commentTsLabel").textContent =
+    `Recording: ${state.activeRec} | Cursor t = ${state.curT.toFixed(2)} s (${fmtMMSS(state.curT)})`;
+  elChkSpan.checked = false;
+  elCommentText.value = "";
+  elCommentModal.classList.add("show");
+  setTimeout(() => elCommentText.focus(), 40);
+};
+document.getElementById("btnCancelComment").onclick = () => elCommentModal.classList.remove("show");
+document.getElementById("btnSaveComment").onclick = async () => {
+  const txt = elCommentText.value.trim();
+  if (!txt || !state.activeRec) return;
+  await apiJson("/api/annotations", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      rec: state.activeRec,
+      t_s: state.curT,
+      t_end: elChkSpan.checked ? state.viewT1 : null,
+      text: txt,
+    }),
+  });
+  elCommentModal.classList.remove("show");
+  await loadAnnotations(state.activeRec);
+};
+
+// Keyboard shortcuts (ignore when typing in input/textarea)
+window.addEventListener("keydown", (e) => {
+  const tag = document.activeElement ? document.activeElement.tagName : "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+    if (e.key === "Escape") elCommentModal.classList.remove("show");
+    return;
+  }
+  if (e.code === "Space") {
+    e.preventDefault();
+    document.getElementById("btnPlay").click();
+  } else if (e.code === "ArrowLeft") {
+    e.preventDefault();
+    setCursorTime(state.curT - (e.shiftKey ? 1.0 : 0.1));
+  } else if (e.code === "ArrowRight") {
+    e.preventDefault();
+    setCursorTime(state.curT + (e.shiftKey ? 1.0 : 0.1));
+  }
+});
+
+let resizeTimer = null;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    state.hmDirty = true;
+    renderAll();
+  }, 60);
+});
+
+// Boot
+bindPlotInteractions(elErrCanvas, false);
+bindPlotInteractions(elHmCanvas, true);
+initWebGL();
+requestAnimationFrame(rafLoop);
+refreshRecordings(true).catch((err) => {
+  showEmptyState("Failed to connect to local server", err.message, false);
+});
+</script>
+</body>
+</html>
