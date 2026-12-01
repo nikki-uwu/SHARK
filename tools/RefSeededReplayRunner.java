@@ -269,6 +269,56 @@ public final class RefSeededReplayRunner {
         out[0] = x * inv; out[1] = y * inv; out[2] = z * inv; out[3] = w * inv;
     }
 
+    private static void mulQuatXyzw3Into(
+        double[] qL, float rx, float ry, float rz, float rw, double[] qR, float[] out
+    ) {
+        double lx = qL[0], ly = qL[1], lz = qL[2], lw = qL[3];
+        double tx = lw * rx + lx * rw + ly * rz - lz * ry;
+        double ty = lw * ry - lx * rz + ly * rw + lz * rx;
+        double tz = lw * rz + lx * ry - ly * rx + lz * rw;
+        double tw = lw * rw - lx * rx - ly * ry - lz * rz;
+
+        double rrx = qR[0], rry = qR[1], rrz = qR[2], rrw = qR[3];
+        double px = tw * rrx + tx * rrw + ty * rrz - tz * rry;
+        double py = tw * rry - tx * rrz + ty * rrw + tz * rrx;
+        double pz = tw * rrz + tx * rry - ty * rrx + tz * rrw;
+        double pw = tw * rrw - tx * rrx - ty * rry - tz * rrz;
+
+        double n2 = px * px + py * py + pz * pz + pw * pw;
+        if (n2 <= 1e-12 || !Double.isFinite(n2)) {
+            out[0] = 0f; out[1] = 0f; out[2] = 0f; out[3] = 1f;
+            return;
+        }
+        double inv = 1.0 / Math.sqrt(n2);
+        out[0] = (float) (px * inv);
+        out[1] = (float) (py * inv);
+        out[2] = (float) (pz * inv);
+        out[3] = (float) (pw * inv);
+    }
+
+    private static double[][] readQuatArrayXyzw(JsonNode node, int nSlots) {
+        double[][] out = new double[nSlots][4];
+        for (int j = 0; j < nSlots; j++) {
+            out[j][3] = 1.0;
+            if (node != null && node.isArray() && j < node.size() && node.get(j).isArray() && node.get(j).size() >= 4) {
+                JsonNode qn = node.get(j);
+                double x = qn.get(0).asDouble(0.0);
+                double y = qn.get(1).asDouble(0.0);
+                double z = qn.get(2).asDouble(0.0);
+                double w = qn.get(3).asDouble(1.0);
+                double n2 = x * x + y * y + z * z + w * w;
+                if (n2 > 1e-12 && Double.isFinite(n2)) {
+                    double inv = 1.0 / Math.sqrt(n2);
+                    out[j][0] = x * inv;
+                    out[j][1] = y * inv;
+                    out[j][2] = z * inv;
+                    out[j][3] = w * inv;
+                }
+            }
+        }
+        return out;
+    }
+
     private static int encodeAhState(String state) {
         if (state == null) return -1;
         return switch (state) {
@@ -296,6 +346,7 @@ public final class RefSeededReplayRunner {
         OnlineTrackerPositionEstimator strap,
         OnlineMountingEstimator onlineMounting,
         AutoHeadingRecovery ah,
+        AnalyticalSmoothSpine spine,
         boolean isSixTracker,
         double[] yawDriftDeg,
         double[][] uHatRef9x6,
@@ -303,7 +354,9 @@ public final class RefSeededReplayRunner {
         double[] uChVec3,
         double[] mRefDeg9,
         double standHmdY,
-        boolean isUprightStart
+        boolean isUprightStart,
+        double spineWSm,
+        double spineFloorGain
     ) throws Exception {
         // 1. OnlineTrackerPositionEstimator: nominal priors + warmStart + converged locked-GREEN Gram/RHS
         strap.setNominalPriorsFromSkeleton(skel);
@@ -425,6 +478,21 @@ public final class RefSeededReplayRunner {
         Arrays.fill(calEdgeLocked, true);
         getField(AutoHeadingRecovery.class, "lastUprightFrac").setDouble(ah, isUprightStart ? 1.0 : 0.0);
         ah.refreshSnapshot();
+
+        // 4. AnalyticalSmoothSpine: seed standing HMD height + steady-state 1st-order EMA state at t_0
+        //    so Frame 0 starts warm without cold-start lag or crouched standingHmdY corruption.
+        if (Double.isFinite(standHmdY) && standHmdY > 0.25) {
+            getField(AnalyticalSmoothSpine.class, "standingHmdY").setFloat(spine, (float) standHmdY);
+            getField(AnalyticalSmoothSpine.class, "standingHmdYSamples").setInt(spine, 40);
+        }
+        if (Double.isFinite(spineWSm)) {
+            double clampedW = Math.max(0.0, Math.min(1.0, spineWSm));
+            getField(AnalyticalSmoothSpine.class, "wSm").setDouble(spine, clampedW);
+        }
+        if (Double.isFinite(spineFloorGain)) {
+            float clampedG = (float) Math.max(0.25, Math.min(1.0, spineFloorGain));
+            getField(AnalyticalSmoothSpine.class, "floorTransitionGain").setFloat(spine, clampedG);
+        }
     }
 
     public static void main(String[] args) throws Throwable {
@@ -456,6 +524,12 @@ public final class RefSeededReplayRunner {
         boolean isSixTracker = (layout == 6);
         double standHmdY = seedNode.path("stand_hmd_y").asDouble(1.70);
         boolean isUprightStart = seedNode.path("is_upright_start").asBoolean(true);
+        double spineWSm = seedNode.path("spine_w_sm").asDouble(0.0);
+        double spineFloorGain = seedNode.path("spine_floor_gain").asDouble(1.0);
+        boolean useRawMountOverride = seedNode.path("use_raw_mount_override").asBoolean(false);
+        int rawMountOverrideRc = seedNode.path("raw_mount_override_rc").asInt(seedNode.path("rc_start").asInt(-1));
+        double[][] rawMountLeftXyzw = readQuatArrayXyzw(seedNode.get("raw_mount_left_xyzw"), N_IMUS);
+        double[][] rawMountRightXyzw = readQuatArrayXyzw(seedNode.get("raw_mount_right_xyzw"), N_IMUS);
 
         double[] yawDriftDeg = readDoubleArray(seedNode.get("yaw_drift_deg"), N_IMUS, 0.0);
         double[] uMinEig9 = readDoubleArray(seedNode.get("u_min_eig"), TOTAL_EDGE_SLOTS, 60.0);
@@ -568,9 +642,9 @@ public final class RefSeededReplayRunner {
 
         // Seed exact Reference state BEFORE first frame (NO onYawReset wipe!)
         seedOnlineFromReference(
-            skel, strap, onlineMounting, ah, isSixTracker,
+            skel, strap, onlineMounting, ah, spine, isSixTracker,
             yawDriftDeg, uHatRef9x6, uMinEig9, uChVec3, mRefDeg9,
-            standHmdY, isUprightStart
+            standHmdY, isUprightStart, spineWSm, spineFloorGain
         );
 
         Bone[] dumpBones = new Bone[]{
@@ -728,6 +802,7 @@ public final class RefSeededReplayRunner {
                     }
 
                     // 9 IMUs
+                    boolean rawMountOverrideNow = useRawMountOverride && (rc == rawMountOverrideRc);
                     for (int j = 0; j < N_IMUS; j++) {
                         int o = base + 120 + j * 48;
                         float qrx = bb.getFloat(o + 0), qry = bb.getFloat(o + 4), qrz = bb.getFloat(o + 8), qrw = bb.getFloat(o + 12);
@@ -745,7 +820,16 @@ public final class RefSeededReplayRunner {
                         aWorld[j * 3 + 1] = awy;
                         aWorld[j * 3 + 2] = awz;
 
-                        normQuatXyzwInto(qax, qay, qaz, qaw, qScratch);
+                        normQuatXyzwInto(qrx, qry, qrz, qrw, qScratch);
+                        float rnx = qScratch[0], rny = qScratch[1], rnz = qScratch[2], rnw = qScratch[3];
+
+                        if (rawMountOverrideNow) {
+                            // Reconstruct exact Reference R_meas_0 = Ry(psi_seg) * R_raw * L_mount
+                            // for xfer_rc* / batch_mount segments (reverts to imu_adj_rot after any real reset).
+                            mulQuatXyzw3Into(rawMountLeftXyzw[j], rnx, rny, rnz, rnw, rawMountRightXyzw[j], qScratch);
+                        } else {
+                            normQuatXyzwInto(qax, qay, qaz, qaw, qScratch);
+                        }
                         float anx = qScratch[0], any = qScratch[1], anz = qScratch[2], anw = qScratch[3];
                         IkMath.INSTANCE.quatToMat3(anx, any, anz, anw, rAdj, j * 9);
 
@@ -756,8 +840,7 @@ public final class RefSeededReplayRunner {
                         setImuTracker(imuSkel[j], anw, anx, any, anz,
                             (float) awx, (float) awy, (float) awz, iConn, iAge, nowNs);
 
-                        normQuatXyzwInto(qrx, qry, qrz, qrw, qScratch);
-                        setImuTracker(imuRaw[j], qScratch[3], qScratch[0], qScratch[1], qScratch[2],
+                        setImuTracker(imuRaw[j], rnw, rnx, rny, rnz,
                             ax, ay, az, iConn, iAge, nowNs);
                     }
 
@@ -1012,6 +1095,8 @@ public final class RefSeededReplayRunner {
         statusSidecar.put("f_end", fLast);
         statusSidecar.put("n_frames_replayed", nFramesOut);
         statusSidecar.put("t0_max_err_deg", round4(firstFrameMaxErr));
+        statusSidecar.put("raw_mount_override", useRawMountOverride);
+        statusSidecar.put("raw_mount_override_rc", rawMountOverrideRc);
         statusSidecar.put("server_version", jarGitHash);
         statusSidecar.put("capture_server_version", captureVer);
         statusSidecar.put("background_reference", bgRefObj);

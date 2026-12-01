@@ -971,8 +971,8 @@ const TRACKER_DISPLAY = [
   { key: "CHEST", short: "Chest",   full: "Chest (Torso)" },
   { key: "L_TH",  short: "L_Thigh", full: "Left Thigh (Upper Leg)" },
   { key: "R_TH",  short: "R_Thigh", full: "Right Thigh (Upper Leg)" },
-  { key: "L_SH",  short: "L_Shin",  full: "Left Shin (Lower Leg)" },
-  { key: "R_SH",  short: "R_Shin",  full: "Right Shin (Lower Leg)" },
+  { key: "L_SH",  short: "L_Shin",  full: "Left Shin (Lower Leg / Ankle)" },
+  { key: "R_SH",  short: "R_Shin",  full: "Right Shin (Lower Leg / Ankle)" },
   { key: "L_UA",  short: "L_Arm",   full: "Left Upper Arm" },
   { key: "R_UA",  short: "R_Arm",   full: "Right Upper Arm" },
 ];
@@ -982,8 +982,8 @@ const EDGE_DISPLAY = [
   { short: "E1 Waist-Chest",   mini: "E1 W-C",  full: "E1: Waist -> Chest" },
   { short: "E2 Hip-L_Thigh",   mini: "E2 LThi", full: "E2: Hip -> Left Thigh" },
   { short: "E3 Hip-R_Thigh",   mini: "E3 RThi", full: "E3: Hip -> Right Thigh" },
-  { short: "E4 L_Thigh-L_Shin",mini: "E4 LShn", full: "E4: Left Thigh -> Left Shin" },
-  { short: "E5 R_Thigh-R_Shin",mini: "E5 RShn", full: "E5: Right Thigh -> Right Shin" },
+  { short: "E4 L_Thigh-L_Shin",mini: "E4 LShn", full: "E4: Left Thigh -> Left Shin (Lower Leg / Ankle)" },
+  { short: "E5 R_Thigh-R_Shin",mini: "E5 RShn", full: "E5: Right Thigh -> Right Shin (Lower Leg / Ankle)" },
   { short: "E6 Chest-L_Arm",   mini: "E6 LArm", full: "E6: Chest -> Left Upper Arm" },
   { short: "E7 Chest-R_Arm",   mini: "E7 RArm", full: "E7: Chest -> Right Upper Arm" },
   { short: "E8 Hip-Chest",     mini: "E8 H-C",  full: "E8: Hip -> Chest (Direct)" },
@@ -2771,6 +2771,7 @@ const _v5 = new THREE.Vector3();
 const _v6 = new THREE.Vector3();
 const _v7 = new THREE.Vector3();
 const _v8 = new THREE.Vector3();
+const _v9 = new THREE.Vector3();
 const _q0 = new THREE.Quaternion();
 const _q1 = new THREE.Quaternion();
 const _q2 = new THREE.Quaternion();
@@ -3272,6 +3273,7 @@ const avatarState = {
   loaded: false,
   loadMs: 0,
   eyeHeightM: 1.19295,
+  headBoneHeightM: 1.13574,
   minYM: -0.00028,
   restWorldQuats: new Map(),
   restWorldPos: new Map(),
@@ -3284,6 +3286,8 @@ const avatarState = {
   on: null,
 };
 
+const UPPER_CHEST_ALIASES = ['upper_chest', 'upperChest', 'upperchest', 'UpperChest', 'Upper_Chest'];
+
 function normBoneKey(name) {
   return String(name || '').replace(/[\.\s:\/]/g, '');
 }
@@ -3291,6 +3295,15 @@ function normBoneKey(name) {
 function getRigBone(rig, name) {
   if (!rig) return null;
   return rig.bones.get(normBoneKey(name)) || null;
+}
+
+function findRigBoneAlias(rig, aliases) {
+  if (!rig) return null;
+  for (let i = 0; i < aliases.length; i++) {
+    const key = normBoneKey(aliases[i]);
+    if (rig.bones.has(key)) return aliases[i];
+  }
+  return null;
 }
 
 function cloneSkinnedAvatar(sourceScene) {
@@ -3447,6 +3460,7 @@ async function initAvatarAssets() {
 
     avatarState.available = true;
     avatarState.eyeHeightM = Number(info.eye_height_m) || 1.19295;
+    avatarState.headBoneHeightM = Number(info.head_bone_height_m) || 1.13574;
     avatarState.minYM = (typeof info.min_y_m === 'number') ? info.min_y_m : -0.00028;
     st.avatarAvailable = true;
     st.viewMode = 'avatar';
@@ -3571,7 +3585,7 @@ function applySlimeBoneQuat(rig, boneName, slimeQ) {
   setBoneWorldQuat(bone, _q2);
 }
 
-function solveTwoBoneArmIK(rig, side, scale, bonesArr, quatsArr, idx, yFloor, xShift, handInfo, chestQ) {
+function solveTwoBoneArmIK(rig, side, scale, bonesArr, quatsArr, idx, yFloor, xShift, yShift, handInfo, chestQ) {
   const sfx = side === 0 ? '.L' : '.R';
   const shBone = getRigBone(rig, 'shoulder' + sfx);
   const uaBone = getRigBone(rig, 'upper_arm' + sfx);
@@ -3588,12 +3602,14 @@ function solveTwoBoneArmIK(rig, side, scale, bonesArr, quatsArr, idx, yFloor, xS
 
   const slimeUAIdx = 12 + side;
   const slimeLAIdx = 14 + side;
+  const dyShift = (typeof yShift === 'number' && Number.isFinite(yShift)) ? yShift : 0.0;
 
   let useIK = false;
   if (handInfo) {
-    uaBone.getWorldPosition(_v0); // S = shoulder world pos
+    uaBone.getWorldPosition(_v0); // S = shoulder world pos (post-HMD-root + sharedDy)
     _v1.copy(handInfo.pos);
-    _v1.x += xShift;              // T = hand controller world pos
+    _v1.x += xShift;              // T = hand controller world pos shifted with avatar
+    _v1.y += dyShift;
     const rawDist = _v0.distanceTo(_v1);
     if (rawDist > 0.03 && rawDist < 1.85) {
       useIK = true;
@@ -3613,9 +3629,11 @@ function solveTwoBoneArmIK(rig, side, scale, bonesArr, quatsArr, idx, yFloor, xS
     const d = clampVal(dRaw, minD, maxD);
     const u = _v3.copy(ST).multiplyScalar(1.0 / Math.max(dRaw, 1e-5));
 
-    // Elbow pole from recorded SlimeVR upper arm tail + gentle anatomical bias
-    readBoneEndpoints(bonesArr, idx, slimeUAIdx, yFloor, xShift, _v4, _v5); // _v5 = SlimeVR elbow
-    const rawPole = _v4.subVectors(_v5, S);
+    // Elbow pole from recorded SlimeVR upper arm direction (elbow - shoulder) in sharedDy frame
+    readBoneEndpoints(bonesArr, idx, slimeUAIdx, yFloor, xShift, _v4, _v5); // _v4 = SlimeVR shoulder, _v5 = SlimeVR elbow
+    _v4.y += dyShift;
+    _v5.y += dyShift;
+    const rawPole = _v4.subVectors(_v5, _v4);
 
     // Anatomical fallback pole: backward (+Z of chest) + outward (-X for L, +X for R) + slightly down
     const chestBack = _v6.set(0, 0, 1).applyQuaternion(chestQ);
@@ -3635,7 +3653,12 @@ function solveTwoBoneArmIK(rig, side, scale, bonesArr, quatsArr, idx, yFloor, xS
       if (rawPole.lengthSq() > 1e-5) {
         pole = rawPole.normalize();
       } else {
-        pole = fbPole.addScaledVector(u, -fbPole.dot(u)).normalize();
+        fbPole.addScaledVector(u, -fbPole.dot(u));
+        if (fbPole.lengthSq() < 1e-5) {
+          fbPole.set(0, 0, 1).addScaledVector(u, -u.z);
+          if (fbPole.lengthSq() < 1e-5) fbPole.set(1, 0, 0);
+        }
+        pole = fbPole.normalize();
       }
     } else {
       fbPole.addScaledVector(u, -fbPole.dot(u));
@@ -3654,7 +3677,7 @@ function solveTwoBoneArmIK(rig, side, scale, bonesArr, quatsArr, idx, yFloor, xS
 
     // Direction vectors d1 (shoulder->elbow) and d2 (elbow->wrist)
     const d1 = _v7.subVectors(E, S).normalize();
-    const d2 = _v8.subVectors(T_clamped, E).normalize();
+    const d2 = _v9.subVectors(T_clamped, E).normalize();
 
     // Outward elbow direction perpendicular to d1
     const elbowOut = new THREE.Vector3().copy(pole).addScaledVector(d1, -pole.dot(d1));
@@ -3712,7 +3735,7 @@ function solveTwoBoneArmIK(rig, side, scale, bonesArr, quatsArr, idx, yFloor, xS
   }
 }
 
-function updateAvatarPose(rig, bonesArr, quatsArr, handsData, idx, meta, xShift) {
+function updateAvatarPose(rig, bonesArr, quatsArr, handsData, idx, meta, xShift, overrideDy = null) {
   const yFloor = meta.y_floor_m || 0.0;
   const standEyeH = Math.max(0.85, (meta.stand_hmd_y || 1.65) - yFloor);
   const scale = clampVal(standEyeH / avatarState.eyeHeightM, 0.7, 2.0);
@@ -3722,32 +3745,41 @@ function updateAvatarPose(rig, bonesArr, quatsArr, handsData, idx, meta, xShift)
   rig.group.updateMatrixWorld(false);
 
   const hipsBone = getRigBone(rig, 'hips');
-  if (!hipsBone) return { dy: 0, scale };
+  if (!hipsBone) return { dy: 0, scale, footMinY: 0 };
 
-  // 1. Place hips at SlimeVR HIP head position
-  readBoneEndpoints(bonesArr, idx, 5, yFloor, xShift, _v0, _v1);
-  hipsBone.position.set(_v0.x / scale, _v0.y / scale, _v0.z / scale);
-
-  // 2. Retarget torso & head strictly parent -> child
-  const qHip = new THREE.Quaternion();
-  const qWaist = new THREE.Quaternion();
-  const qChest = new THREE.Quaternion();
+  // 1. Retarget torso & head strictly parent -> child (including UPPER_CHEST bone 2 & NECK bone 1)
   const qHead = new THREE.Quaternion();
-  readQuat(quatsArr, idx, 5, qHip);
-  readQuat(quatsArr, idx, 4, qWaist);
-  readQuat(quatsArr, idx, 3, qChest);
+  const qNeck = new THREE.Quaternion();
+  const qUpperChest = new THREE.Quaternion();
+  const qChest = new THREE.Quaternion();
+  const qWaist = new THREE.Quaternion();
+  const qHip = new THREE.Quaternion();
   readQuat(quatsArr, idx, 0, qHead);
+  readQuat(quatsArr, idx, 1, qNeck);
+  readQuat(quatsArr, idx, 2, qUpperChest);
+  readQuat(quatsArr, idx, 3, qChest);
+  readQuat(quatsArr, idx, 4, qWaist);
+  readQuat(quatsArr, idx, 5, qHip);
 
   applySlimeBoneQuat(rig, 'hips', qHip);
   applySlimeBoneQuat(rig, 'spine', qWaist);
-  applySlimeBoneQuat(rig, 'chest', qChest);
 
-  // Smooth natural neck split between chest and head
-  _q1.copy(qChest).slerp(qHead, 0.5);
+  const upperChestName = findRigBoneAlias(rig, UPPER_CHEST_ALIASES);
+  if (upperChestName) {
+    applySlimeBoneQuat(rig, 'chest', qChest);
+    applySlimeBoneQuat(rig, upperChestName, qUpperChest);
+  } else {
+    // Single-chest humanoid rig (e.g. nikki_momoko.glb): blend CHEST (3) & UPPER_CHEST (2)
+    _q0.copy(qChest).slerp(qUpperChest, 0.5);
+    applySlimeBoneQuat(rig, 'chest', _q0);
+  }
+
+  // Smooth natural neck split between UPPER_CHEST (2) and NECK (1)
+  _q1.copy(qUpperChest).slerp(qNeck, 0.5);
   applySlimeBoneQuat(rig, 'neck', _q1);
   applySlimeBoneQuat(rig, 'head', qHead);
 
-  // 3. Retarget legs strictly parent -> child
+  // 2. Retarget legs strictly parent -> child
   readQuat(quatsArr, idx, 6, _q0); applySlimeBoneQuat(rig, 'thigh.L', _q0);
   readQuat(quatsArr, idx, 8, _q0); applySlimeBoneQuat(rig, 'shin.L', _q0);
   readQuat(quatsArr, idx, 10, _q0); applySlimeBoneQuat(rig, 'foot.L', _q0);
@@ -3764,11 +3796,40 @@ function updateAvatarPose(rig, bonesArr, quatsArr, handsData, idx, meta, xShift)
     toeR.quaternion.copy(avatarState.restLocalQuats.get(normBoneKey('toeroot.R')));
   }
 
-  // 4. Clean floor lock & sole-height alignment (feet flush on Y=0 when standing, never underground!)
+  // 3. Root avatar cleanly to the 6-DoF HMD / HEAD cervical pivot (bone 0 tail p1):
+  //    guarantees 0.00 cm Ref-vs-Online head separation (plus exact +xShift when split).
   rig.group.updateMatrixWorld(true);
+  readBoneEndpoints(bonesArr, idx, 0, yFloor, xShift, _v0, _v1); // _v1 = HEAD tail (cervical eye-level pivot)
+  const eyeL = getRigBone(rig, 'eye.L');
+  const eyeR = getRigBone(rig, 'eye.R');
+  const headBone = getRigBone(rig, 'head');
+  let hasHeadAnchor = false;
+  if (eyeL && eyeR) {
+    eyeL.getWorldPosition(_v2);
+    eyeR.getWorldPosition(_v3);
+    _v2.add(_v3).multiplyScalar(0.5);
+    hasHeadAnchor = true;
+  } else if (headBone) {
+    headBone.getWorldPosition(_v2);
+    const eyeOff = Math.max(0.0, avatarState.eyeHeightM - avatarState.headBoneHeightM) * scale;
+    _v3.set(0, eyeOff, 0).applyQuaternion(qHead);
+    _v2.add(_v3);
+    hasHeadAnchor = true;
+  }
+  if (hasHeadAnchor) {
+    rig.group.position.set(_v1.x - _v2.x, _v1.y - _v2.y, _v1.z - _v2.z);
+  } else {
+    // Graceful fallback if an exotic GLB lacks both eye and head bones
+    readBoneEndpoints(bonesArr, idx, 5, yFloor, xShift, _v0, _v1);
+    hipsBone.getWorldPosition(_v2);
+    rig.group.position.set(_v0.x - _v2.x, _v0.y - _v2.y, _v0.z - _v2.z);
+  }
+  rig.group.updateMatrixWorld(true);
+
+  // 4. Shared floor lock & sole-height alignment (computed once from Ref, applied identically to Ref & Online)
   const footL = getRigBone(rig, 'foot.L');
   const footR = getRigBone(rig, 'foot.R');
-  let dy = 0.0;
+  let dy = (typeof overrideDy === 'number' && Number.isFinite(overrideDy)) ? overrideDy : 0.0;
   let finalFootMinY = 0.0;
   if (footL && footR) {
     footL.getWorldPosition(_v0);
@@ -3781,24 +3842,29 @@ function updateAvatarPose(rig, bonesArr, quatsArr, handsData, idx, meta, xShift)
       avatarMinSoleY = Math.min(avatarMinSoleY, toeSoleY);
     }
 
-    readBoneEndpoints(bonesArr, idx, 10, yFloor, xShift, _v2, _v3);
-    readBoneEndpoints(bonesArr, idx, 11, yFloor, xShift, _v4, _v5);
-    const rawSlimeFootY = Math.min(_v2.y, _v3.y, _v4.y, _v5.y);
-    const slimeFootClearance = Math.max(0.0, rawSlimeFootY - 0.026);
+    if (typeof overrideDy !== 'number' || !Number.isFinite(overrideDy)) {
+      readBoneEndpoints(bonesArr, idx, 10, yFloor, xShift, _v2, _v3);
+      readBoneEndpoints(bonesArr, idx, 11, yFloor, xShift, _v4, _v5);
+      const rawSlimeFootY = Math.min(_v2.y, _v3.y, _v4.y, _v5.y);
+      const slimeFootClearance = Math.max(0.0, rawSlimeFootY - 0.026);
 
-    const alignW = 1.0 - smoothstep(0.08, 0.28, slimeFootClearance);
-    dy = alignW * clampVal(slimeFootClearance - avatarMinSoleY, -0.18, 0.25);
-    if (avatarMinSoleY + dy < 0.0) {
-      dy = -avatarMinSoleY;
+      const alignW = 1.0 - smoothstep(0.08, 0.28, slimeFootClearance);
+      dy = alignW * clampVal(slimeFootClearance - avatarMinSoleY, -0.18, 0.25);
+      if (avatarMinSoleY + dy < 0.0) {
+        dy = -avatarMinSoleY;
+      }
     }
-    hipsBone.position.y += dy / scale;
+    rig.group.position.y += dy;
     rig.group.updateMatrixWorld(true);
     finalFootMinY = avatarMinSoleY + dy;
+  } else if (dy !== 0.0) {
+    rig.group.position.y += dy;
+    rig.group.updateMatrixWorld(true);
   }
 
-  // 5. 2-Bone Analytical Arm IK (using finalized post-floor-lock shoulder world positions!)
-  solveTwoBoneArmIK(rig, 0, scale, bonesArr, quatsArr, idx, yFloor, xShift, handsData[0], qChest);
-  solveTwoBoneArmIK(rig, 1, scale, bonesArr, quatsArr, idx, yFloor, xShift, handsData[1], qChest);
+  // 5. 2-Bone Analytical Arm IK (shoulders, hands, and elbow poles all share the exact same sharedDy frame)
+  solveTwoBoneArmIK(rig, 0, scale, bonesArr, quatsArr, idx, yFloor, xShift, dy, handsData[0], qUpperChest);
+  solveTwoBoneArmIK(rig, 1, scale, bonesArr, quatsArr, idx, yFloor, xShift, dy, handsData[1], qUpperChest);
   rig.group.updateMatrixWorld(true);
 
   return { dy, scale, footMinY: finalFootMinY };
@@ -4141,6 +4207,9 @@ const debugSnapshot = {
   avatarLoadMs: 0,
   viewMode: 'rig',
   splitOffset: 0,
+  sharedDy: 0,
+  refHeadWorld: null,
+  onHeadWorld: null,
   refHipsWorld: null,
   onHipsWorld: null,
   refKneeWorld: null,
@@ -4225,23 +4294,27 @@ function renderSceneInner(st) {
     const handsData = readHands(st.data.hands, idx, yFloor);
     const isOverlay = (split < 0.05 && st.showRef && st.showOn);
     const showMarkers = useAvatar || (split >= 0.05 && st.showRef && st.showOn);
-    let refDy = 0.0;
-    let onDy = 0.0;
+    let sharedDy = null;
 
     if (useAvatar) {
-      if (st.showRef && avatarState.ref) {
-        avatarState.ref.group.visible = true;
-        setAvatarGhost(avatarState.ref, false);
-        const res = updateAvatarPose(avatarState.ref, st.data.ref_bones, st.data.ref_quats, handsData, idx, st.meta, 0.0);
-        refDy = res.dy;
-        debugSnapshot.refFootMinY = res.footMinY;
+      // Compute ONE shared floor-lock dy from Reference's HMD-rooted pose (even if Ref mesh is hidden)
+      if (avatarState.ref && st.data.ref_bones) {
+        const refRes = updateAvatarPose(avatarState.ref, st.data.ref_bones, st.data.ref_quats, handsData, idx, st.meta, 0.0, null);
+        sharedDy = refRes.dy;
+        debugSnapshot.refFootMinY = refRes.footMinY;
+        avatarState.ref.group.visible = !!st.showRef;
+        if (st.showRef) {
+          setAvatarGhost(avatarState.ref, false);
+        }
       }
-      if (st.showOn && avatarState.on) {
+      if (st.showOn && avatarState.on && st.data.on_bones) {
         avatarState.on.group.visible = true;
         setAvatarGhost(avatarState.on, isOverlay);
-        const res = updateAvatarPose(avatarState.on, st.data.on_bones, st.data.on_quats, handsData, idx, st.meta, split);
-        onDy = res.dy;
-        debugSnapshot.onFootMinY = res.footMinY;
+        const onRes = updateAvatarPose(avatarState.on, st.data.on_bones, st.data.on_quats, handsData, idx, st.meta, split, sharedDy);
+        if (sharedDy === null) {
+          sharedDy = onRes.dy;
+        }
+        debugSnapshot.onFootMinY = onRes.footMinY;
       }
     } else {
       if (st.showRef) {
@@ -4335,7 +4408,10 @@ function renderSceneInner(st) {
       }
     }
 
-    // VR Controllers (at Ref +0 and at Online +split when split >= 0.05 or Ref hidden)
+    const activeAvatarDy = (useAvatar && typeof sharedDy === 'number' && Number.isFinite(sharedDy)) ? sharedDy : 0.0;
+    debugSnapshot.sharedDy = activeAvatarDy;
+
+    // VR Controllers (at Ref +0 and at Online +split when split >= 0.05 or Ref hidden; shifted by sharedDy in Avatar mode)
     if (st.showHands) {
       const showRefHands = st.showRef;
       const showOnHands = st.showOn && (split >= 0.05 || !st.showRef);
@@ -4345,20 +4421,23 @@ function renderSceneInner(st) {
         if (showRefHands) {
           const cv = ctrlVisuals[side];
           cv.position.copy(h.pos);
+          cv.position.y += activeAvatarDy;
           cv.quaternion.copy(h.quat);
           cv.visible = true;
           if (st.showAxes) {
-            push3DOrientationCross(h.pos, h.quat, 0.036, 0.068, [0.75, 0.84, 0.92], [0.75, 0.84, 0.92], [0.85, 0.95, 1.0], handArrowMat);
+            _v6.copy(h.pos); _v6.y += activeAvatarDy;
+            push3DOrientationCross(_v6, h.quat, 0.036, 0.068, [0.75, 0.84, 0.92], [0.75, 0.84, 0.92], [0.85, 0.95, 1.0], handArrowMat);
           }
         }
         if (showOnHands) {
           const cv = ctrlVisuals[2 + side];
           cv.position.copy(h.pos);
           cv.position.x += split;
+          cv.position.y += activeAvatarDy;
           cv.quaternion.copy(h.quat);
           cv.visible = true;
           if (st.showAxes) {
-            _v6.copy(h.pos); _v6.x += split;
+            _v6.copy(h.pos); _v6.x += split; _v6.y += activeAvatarDy;
             push3DOrientationCross(_v6, h.quat, 0.036, 0.068, [0.92, 0.82, 0.72], [0.92, 0.82, 0.72], [1.0, 0.88, 0.75], handArrowMat);
           }
         }
@@ -4399,10 +4478,10 @@ function renderSceneInner(st) {
         }
       }
       if (st.showRef) {
-        updateStrapsFor(refPucks, st.data.ref_imu_pos, st.data.ref_bones, st.data.ref_quats, 0.0, useAvatar ? refDy : 0.0, [0.22, 0.65, 0.95]);
+        updateStrapsFor(refPucks, st.data.ref_imu_pos, st.data.ref_bones, st.data.ref_quats, 0.0, activeAvatarDy, [0.22, 0.65, 0.95]);
       }
       if (st.showOn) {
-        updateStrapsFor(onPucks, st.data.on_imu_pos, st.data.on_bones, st.data.on_quats, split, useAvatar ? onDy : 0.0, [0.96, 0.52, 0.22]);
+        updateStrapsFor(onPucks, st.data.on_imu_pos, st.data.on_bones, st.data.on_quats, split, activeAvatarDy, [0.96, 0.52, 0.22]);
       }
       tetherGeo.attributes.position.needsUpdate = true;
       tetherGeo.attributes.color.needsUpdate = true;
@@ -4414,10 +4493,15 @@ function renderSceneInner(st) {
     if (useAvatar && avatarState.ref && avatarState.on) {
       const rp = new THREE.Vector3(), op = new THREE.Vector3();
       const rk = new THREE.Vector3(), ok = new THREE.Vector3();
+      const rhd = new THREE.Vector3(), ohd = new THREE.Vector3();
       const rh = getRigBone(avatarState.ref, 'hips');
       const oh = getRigBone(avatarState.on, 'hips');
       const rkn = getRigBone(avatarState.ref, 'shin.L');
       const okn = getRigBone(avatarState.on, 'shin.L');
+      const rhead = getRigBone(avatarState.ref, 'head');
+      const ohead = getRigBone(avatarState.on, 'head');
+      if (rhead) { rhead.getWorldPosition(rhd); debugSnapshot.refHeadWorld = [rhd.x, rhd.y, rhd.z]; }
+      if (ohead) { ohead.getWorldPosition(ohd); debugSnapshot.onHeadWorld = [ohd.x, ohd.y, ohd.z]; }
       if (rh) { rh.getWorldPosition(rp); debugSnapshot.refHipsWorld = [rp.x, rp.y, rp.z]; }
       if (oh) { oh.getWorldPosition(op); debugSnapshot.onHipsWorld = [op.x, op.y, op.z]; }
       if (rkn) { rkn.getWorldPosition(rk); debugSnapshot.refKneeWorld = [rk.x, rk.y, rk.z]; }
