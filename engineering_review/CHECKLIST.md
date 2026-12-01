@@ -50,6 +50,8 @@ Answer every relevant item using the 4-status legend and cite `file:line` plus m
    - On `64-165 Hz` ZOH streams (`7-25%` repeats), does the design avoid 2nd/3rd derivatives (`SG4`/`FD4` amplifying ZOH steps and heel strikes) and `>= 6-10 Hz` `64 Hz` aliasing in favor of 1st-deriv velocity bands (`14/8 Hz` + `3 Hz SVF4`) with common-mode `min` norm?
 8. **Node-index `HIP=0` vs `CHEST=2` & `MIN_EDGE_INFO` ramp alignment** `[234953]`
    - Do observability, consensus, veto, burst, and `zeroPriorW` gates index `HIP` (`0`) against `svfNodeInfo[0]` rather than room-anchor `chInfo` (`CHEST = 2`) while guarding corroborated `HMD->CHEST` from conflicting `0.80` zero bias, and do limb `svfConf` ramps start smoothly at `MIN_EDGE_INFO` (`180.0`) with extreme-opposition `svfConf >= 0.99` and cubic arm damping?
+9. **Sagittal shin `eFwd` gating, `strapAllGreen` prior tempering & ZARU/torso walls** `[86f57c0e]`
+   - Do shin SVF4 gates use parent-thigh sagittal forward-swing share (`eFwd = S_zz / (S_xx + S_zz)` over `[0.10, 0.26]`) rather than 2D circular isotropy (which starves straight walking), do strap-locked nodes (`strapAllGreen`) temper `TinyOri` priors and guard `CHEST` against uncorroborated oppose/unwind, and does the design avoid active-wear grounded-shin ZARU (shuffles/pivots bury gyro drift `8-50x`) and unobservable pure-IMU 3-DOF torso assumptions (diagonal lean vs mounting twist, pure `w || g` turns)?
 
 ---
 
@@ -69,6 +71,8 @@ Answer every relevant item using the 4-status legend and cite `file:line` plus m
    - Do `200 Hz` hot paths reuse flat primitive SoA buffers (`medianInPlace`, `solveSpdCholeskyInPlace`), pass calibrated `0 B/tick` `ThreadMXBean.getThreadAllocatedBytes` assertions (avoiding `@JvmInline` boxing in Java harnesses), and hold `< 30 us/tick` active (`< 0.25 us` disabled)?
 7. **Simple concurrency/decimation over black magic** `[run_ref_spike_gate]`
    - Have single-threaded vs multi-threaded / decimation trade-offs (e.g. cooperative pacing on pose workers; `OMP=1` + LPT ordering + `max_tasks_per_child=1` RAM bounds in replay pools) been measured and verified bit-exact?
+8. **Flat-load background pacing & OS low-impact scheduling** `[e6c547d7]`
+   - Do background compute loops pace work via `CooperativePacer` (`0 B`/slice hot-path alloc, sub-ms budget `~0.35 ms` + `12 ms` zero-catch-up `LockSupport.parkNanos`, epoch/interrupt abort, bit-exact parity) and register `IkThreadSchedulerHook.ThreadRole.BACKGROUND_SMOOTHER` (Windows one-shot EcoQoS + `THREAD_PRIORITY_IDLE -15` + non-V-Cache/E-core affinity; Linux `SCHED_IDLE` with `nice(19)` fallback) while leaving pose and caller/JUnit threads untouched?
 
 ---
 
@@ -102,11 +106,13 @@ Answer every relevant item using the 4-status legend and cite `file:line` plus m
 1. **Continuous reference metrics, regression-vs-unmasking & consumer invariants over loose range boxes** `[075537]`
    - Do unit, calibration, and live-JAR tests measure continuous error distributions (`mean`/bias, `sigma`, `p95`, max outlier) against ground-truth reference (`.ref.npz` or MoCap kinematics) and assert downstream `HumanSkeleton` consumer invariants (`0.000000 mm` stretch, applied skeleton pose/floor contact, `apply_green == apply_active_edges`, `C^0` sit-stand `<= 0.0501 deg`, `0/9` walk FPR, `0.0000 deg` hold/gaze, `EXACT_PARITY` after optimizations) rather than wide pass/fail range windows or display-proxy fields?
    - When a diff flags a worse KPI, did the reviewer distinguish a **true regression** (degrading a known-good physics/signal region) from an **unmasking / honesty gain** (exposing a previously hidden bug, recording glitch, or unobservable dead zone that should be diagnosed or re-labeled rather than reverted)?
-2. **`27/27` continuous 11-KPI diff gate, Etalon & `120 Hz` CMU SIL + worst spikes #1/#2/#3** `[run_ref_spike_gate]`
-   - Have `run_ref_spike_gate.py` (`9.81-hr` `5.56M`-frame scan diffed against `etalon/baseline_shark_v1.json`: `0` NaN, `0` unexplained flips/lockups/top1/spikes, `< 0.01 mm` stretch, `0` KPI regressions), `run_etalon_check.py` (with `-Dprobe.seated=false` isolation toggle), and `run_cmu_sil_check.py` (`27/27` clips `<= 30 rad/s` + reset toggles) passed on DGX Spark (with `.meta.json` + `_resets.jsonl` synced), with continuous spikes #1/#2/#3 inspected?
+2. **`28/28` continuous 11-KPI diff gate (`ref_v3`), Etalon & `120 Hz` CMU SIL + worst spikes #1/#2/#3** `[528c3bf]`
+   - Have `run_ref_spike_gate.py` (`28/28` `10.5545-hr` `5.99M`-frame `ref_v3` scan diffed against `etalon/baseline_shark_v1.json` frozen on `f0112dd44`: `0` NaN, `0` unexplained flips/lockups/top1/spikes, `< 0.01 mm` stretch, `0` unaccepted KPI regressions, never promoting on single-clip offline wins alone), `run_etalon_check.py` (with `-Dprobe.seated=false` isolation toggle), and `run_cmu_sil_check.py` (`27/27` clips `<= 30 rad/s` + reset toggles) passed on DGX Spark (with `.meta.json` + `_resets.jsonl` synced), with continuous spikes #1/#2/#3 inspected?
 3. **Packaged Electron `file://` assets, UI safety & portable isolation** `[5b1a5f32]`
    - Do GUI assets use relative `./` paths (never `/images/...`), guard `window.electronAPI`, `mountedRef`, `AbortController`, and `Number.isFinite` (`fmtNum`), keep overlays non-blocking (`PreviewAlerts` scroll, `Sidebar` `inert`/`aria-hidden`/`invisible`, `393 px` mobile width), isolate `%APPDATA%` via `portable.mjs` + `SLIMEVR_RECORDER_DIR`, and unpack zero extra native `.node`/`.dll` files?
 4. **`:server:core` Android API 26 & interop safety** `[f322ccf0]`
    - Does `:server:core` have `0` desktop/AWT/Swing/JNA/HTTP/`InputStream.readAllBytes`/`java.util.stream` imports, `0` new Gradle deps, R8-safe code, `@JvmOverloads` on default-arg Kotlin APIs used from Java, and `ProtobufBridge` velocity presence guards?
 5. **Cross-platform paths, Win11 timer, Spotless & pure ASCII** `[1eb6241e]`
    - Are scripts/paths safe on Linux `x64` and Windows (`.cmd`/`.ps1` CRLF vs `.sh` LF, `WindowsHighResTimer` `PROCESS_POWER_THROTTLING` opt-out), do `./gradlew spotlessApply spotlessCheck` and `--rerun-tasks` full JUnit pass, and are all changed/new files pure ASCII (`0` bytes > 127)?
+6. **Attribution, commercial-safe licensing & verified external links** `[1d0402f]`
+   - Are shipped runtime dependencies, datasets, and weights commercial-safe (zero proprietary code or `NC`/`NC-ND` assets), are newly adopted papers/repos attributed cleanly in `references/REFERENCES.md` (separating prior art from original SHARK designs), and is every external link or citation live-verified rather than guessed?

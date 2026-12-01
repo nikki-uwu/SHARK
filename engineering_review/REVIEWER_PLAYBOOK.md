@@ -23,7 +23,7 @@ Start every delegated worker (or Sub-Manager when a task is genuinely multi-part
 
 ## 2. Tests Always Upfront (`Edit -> Fast <30s Local Pre-Gate -> PR Review -> Fix/Hunk Re-Review -> Single Heavy Gate`)
 
-1. **Fast `<30s` Local Pre-Gate FIRST (before any read-only PR review, `--rerun-tasks`, or Spark `27/27` run):**
+1. **Fast `<30s` Local Pre-Gate FIRST (before any read-only PR review, `--rerun-tasks`, or Spark `28/28` run):**
    - Incremental build + targeted JUnit with exact FQCN `--tests` AND asserting XML `tests > 0` (so Gradle cannot fake-pass with 0 tests run); auto-include `PerformanceAndLeakSoakTest` & `Round2AuditFixesTest` on posture/height edits, plus `spotlessCheck` / `pnpm run lint`.
    - `--calib-eval` vs `baseline_shark_v1_calib.json` + local 2-capture `compare_live_vs_reference.py` (e.g., `043013`, `020547` for elevated-Guardian checks).
    - **Promote real-bug catchers:** Good local tests that catch real bugs go into permanent JUnit / `--calib-eval` suites.
@@ -67,7 +67,7 @@ Start every delegated worker (or Sub-Manager when a task is genuinely multi-part
 
 ## 5. Sub-Manager Dispatch, Isolated Builds & Fast-Feedback Contract
 
-- **Attach `AGENT_BRIEF.md` on Every Delegation:** Point every worker (and Sub-Manager for genuinely multi-part work) to `engineering_review/AGENT_BRIEF.md`, paired with 3 lines: (1) exact role, (2) exact file/recording scope and done condition, and (3) 10-15 min monitoring / check-in window.
+- **Attach `AGENT_BRIEF.md` on Every Delegation:** Point every worker (and Sub-Manager for genuinely multi-part work) to `engineering_review/AGENT_BRIEF.md`, paired with 3 lines: (1) exact role, (2) exact file/recording scope and done condition, and (3) 5-min watchdog / check-in window.
 - **Strict Task Scope & Summary-Only Managers:** Execute ONLY the exact task asked (no unrequested side audits or extra sweeps; mention optional follow-ups in 1 line after delivering). Main Managers and Sub-Managers do NOT read raw logs, reports, diffs, or source files directly (except files Nikki explicitly points them to); delegate reads to workers and work only from the concise summaries workers return.
 - **Match Delegation to Task Scope (Do NOT Force Sub-Managers or Parallel Workers):**
   - **Direct Worker:** Default for bounded tasks (single file/doc set, targeted bug/audit, or 1 serialized build/test/Spark command). Do NOT add a Sub-Manager layer or parallel workers when 1 focused worker owns the job cleanly.
@@ -86,7 +86,7 @@ Start every delegated worker (or Sub-Manager when a task is genuinely multi-part
 ### Clear Stop-on-Pass & Proactive Context Monitoring
 
 - **Stop on pass & keep replies concise:** Declare pass criteria upfront (e.g., compile + exact FQCN JUnit with XML `tests > 0`); stop on pass rather than running unrequested probes (such as lower `-Xmx` limits after `-Xmx128M` passes). Diagnose further only on failure or unverified assumptions, and redirect verbose stdout to log files.
-- **Proactive Context Monitoring & Verified Handoff (Do NOT Blindly Kill Workers):** Managers actively monitor worker progress and context before stalls or runaway compaction hit (e.g., 10-15 min check-ins). If a worker's context gets tight or approaches compaction, the manager decides whether it can finish cleanly or should transfer the task to a fresh worker. Before transferring, the manager ensures the current worker writes a concise verified handoff (exact findings, files/lines already checked, files touched, checks run, and exact remaining step) so the next worker continues directly instead of re-reading the same files and compacting in a loop.
+- **Proactive Context Monitoring & Verified Handoff (Do NOT Blindly Kill Workers):** Managers run concrete 5-min worker watchdogs to check progress and transcript size before stalls or compaction hit, rotating proactively before ~50% context (~350-400 KB) so zero workers compact. If a worker approaches that ceiling, decide whether it can finish cleanly right now or transfer the task to a fresh worker; before transferring, require a concise verified handoff (exact findings, files/lines already checked, files touched, checks run, and exact remaining step) so the next worker continues directly instead of re-reading the same files and compacting in a loop.
 
 ---
 
@@ -112,7 +112,7 @@ Inputs to inspect:
 Required workflow:
 1. Audit every applicable question across assigned Lenses (1-5) of `CHECKLIST.md`, assigning one status per lens/item: `PASS`, `N/A`, `ACCEPTED (trade-off + measured cost)`, or `FIX NEEDED`.
 2. Drill the Top-1 -> Top-2 -> Top-3 runtime latency/allocation outliers AND Top-1 -> Top-2 -> Top-3 continuous tracking spikes/anomalies individually to verify whether each is a fixable bug or accepted physics/hardware behavior.
-3. Verify zero non-ASCII bytes in changed lines, zero temporary-scratch directory links in permanent docs, and `:server:core` Android API 26 / Spotless / Electron `file://` compliance where touched.
+3. Verify zero non-ASCII bytes in changed lines, zero temporary-scratch directory links in permanent docs, clean attribution with zero unverified external links/citations (and zero `NC`/`NC-ND` assets), and `:server:core` Android API 26 / Spotless / Electron `file://` compliance where touched.
 
 Return to `[PARENT_CONVERSATION_ID]` via `send_message` a concise report (keep parent context slim):
 - **Lens Status Table:** Assigned lens overall status + 1-line rationale each.
