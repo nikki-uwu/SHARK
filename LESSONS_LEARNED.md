@@ -1,6 +1,6 @@
 # Engineering Lessons Learned (IK, Heading Recovery & High-Rate SlimeVR)
 
-A concise, scannable reference of the physical principles, failed ideas, physical limits, and working pillars discovered through `alpha/v1` (`SlimeVR-Server alpha/v1 @ 5705f9bab`, `ref_v3`).
+A concise, scannable reference of the physical principles, failed ideas, physical limits, and working pillars discovered through `alpha/v1` (`SlimeVR-Server alpha/v1 @ 5f7581c44`, `ref_v3_1`).
 
 ---
 
@@ -263,7 +263,20 @@ Full trade-off analysis, plain-English mechanics, and `28/28` parity verificatio
 
 ---
 
-## 18. Parked Ideas & Retained Future Experiments (Not Shipped in `alpha/v1`)
+## 18. Reference v3.1 Circular-HMM Arm Fix, Downstream Shoulder Sync & Cross-Codebase Audit Rule (`5f7581c44`, `ref_v3_1`, 2026-12-01)
+
+1. **Offline `Reference v3.1` (`ref_v3_1`) Physical Circular-HMM Arm Closure (`tools/offline_pose_reconstructor.py`):**
+   - `ref_v3` produced `20-85 deg` fake arm yaw waves across real VR captures from five compounding defects: (a) `step_m = 4` `_YAW_Q_DEAD_VAR` injected `~9.1 dpm` of unphysical random-walk drift (~30x real IMU drift); (b) binary per-span `d_nom` switching between controller grip and optical hand offsets caused abrupt jumps on `234953` and `004611`; (c) unimodal point estimates collapsed bimodal circle-sphere forearm mirror roots; (d) straight-arm `phi_align` updates leaked yaw when elbow bend carried near-zero observability; and (e) shoulder closure evaluated pre-mount `R_ch4` instead of post-mount `CHEST` orientation (`R_aligned[:, 2]`).
+   - `ref_v3_1` (`REF_ALGO_VERSION = "ref_v3_1"`, `ref_algo_hash = b3afdd300501d641771fc5c8a630e696695a3fcc966b86e4aa7e60be5f0d51ac`) replaces that heuristic with continuous chain-level `d_eff` estimation (`_estimate_arm_chain_d_eff`), post-mount `CHEST` shoulder geometry (`_prepare_arm_span_geometry`), bent-elbow and reachability gating (`_build_arm_bin_logliks`), exact log-space 1D circular `S^1` Forward-Backward HMM smoothing (`_run_arm_hmm_chain_1d` using a MAP-centered `+-30 deg` local circular mean so opposite mirror modes never average together), and physical arm drift noise (`q_arm = 0.30 deg/sqrt(s)`). Across all `28/28` captures, wild arm waves vanished (`max r60 = 2.22 dpm`, `023041 rc1_L +9.43 vs +9.54 deg` R2 ground truth) with exact `0.000000 deg` invariance across torso/leg slots `0..6`, `0` NaN/Inf, and `0.000000 mm` stretch.
+2. **Downstream Shoulder-Bone Sync & Two-Pass Arm Double-Clamp Prevention (`5f7581c44`):**
+   - Rotating `upperChestBone` downstream inside `AutoHeadingRecovery`, `OnlineMountingEstimator`, `HighDisturbanceTrackerFilter`, and `AnalyticalSmoothSpine` left `upperChest`-derived shoulder/arm bones (`left/rightUpperShoulderBone`, untracked `left/rightShoulderBone`, and 6T/7T untracked arm bones) stale at pre-IK rotations; simultaneously, running a second `headBone.updateWithConstraints(false)` pass after `applySpineIk()` asymmetrically double-clamped tracked arm bones across `Constraint.kt` branch cuts.
+   - Centralizing idempotent `HumanSkeleton.syncUpperChestDerivedArmBonesFromUpperChest(restorePreConstraintArms)` (preserving physical shoulder trackers, controller-tracked arms, and dual-chest isolation) plus zero-allocation `preConstraintArmLocalRots` save/restore around `applySpineIk()` closed both defects cleanly (`7/7` new tests in `ShoulderBoneDownstreamSyncTest.kt`).
+3. **MANDATORY Standing Cross-Codebase Audit Rule:**
+   - **When a real bug class is uncovered in one bone or module (such as downstream mutations leaving derived shoulder bones un-synced, or two-pass `updateWithConstraints(false)` asymmetrically double-clamping arms), do not stop at the single symptom site - systematically sweep the rest of the codebase for the same pattern, and periodically re-audit every module against all recorded mistake classes in `LESSONS_LEARNED.md` so known failure modes do not linger or creep back into untouched corners.**
+
+---
+
+## 19. Parked Ideas & Retained Future Experiments (Not Shipped in `alpha/v1`)
 
 - **Box of Ideas - Sequential Anchor-to-Anchor 3D PCB Gyro-Bias Learning (Allan-SNR Deadbanded) & Die-Temp Feedforward:** Pool sequential high-confidence walking-to-walking `SVF4` anchors in 3D PCB coordinates (without needing motionless `blk5` blocks) to cut `5-10 deg/min` cold/`BMI270` quiet-gap drift by `76-79%` (`7.8 -> 1.6 deg`, propped `R_SH` lying MAE `-69%`), while an Allan-SNR deadband (`SNR > 2.5..4.0`, rate floor `~2.2 deg/min`) holds warm calibrated `ICM-45686` (`-0.04` gap-to-gap correlation past the Allan bathtub) at `0.00 deg`. Carry-forward rules when resuming: (a) gate span ingestion per-tracker (own strap locked + no slip), not global `strapAllGreen`; (b) compute directional `snrDir` with exact null-hypothesis variance (`P - invPrior * P^2`) so unmeasured flat-lying axes stay `0.00 deg` without choking propped postures; (c) run multi-span clean-control zero-pull stress tests on `065729`, `023041`, and `072652` before any merge; (d) pair with IMU die-temperature feedforward for cold startup warmup drift.
 - **Unimplemented Treadmill & Pole-Swing Hardening Hypotheses ([TREADMILL_AND_POLE_SWING_RESEARCH_20261201.md](results/research/TREADMILL_AND_POLE_SWING_RESEARCH_20261201.md) Sec 5.1):** VR-treadmill preset (auto-disabling `skatingCorrection`) / stock `162 Hz` `LegTweaksBuffer` foot-sticking fix; guarding Case C upward `floorLevel` shifts and allowing downward `yStand` recovery during active floor walking; adding `Cauchy-4`, lateral bounds, and high-G gating to pre-lock `uChHat`; decoupling `SeatedLyingDriftEstimator.inSeatedMode` from high-G `PAUSED_POSTURE`; and rate-normalizing `HmdRecenterGuard` `maxImuRotDeg` across `20-39 ms` hitches.

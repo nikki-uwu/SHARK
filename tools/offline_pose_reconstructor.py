@@ -73,7 +73,7 @@ from forensic_reconstruct import (  # noqa: E402
     zp_svf4,
 )
 
-REF_ALGO_VERSION = "ref_v3"
+REF_ALGO_VERSION = "ref_v3_1"
 DEFAULT_CACHE_DIR = PROJ_ROOT / "to_delete" / "ref_cache"
 
 # Full 18-bone/tracker output schema (zero SteamVR)
@@ -2944,278 +2944,6 @@ def _estimate_span_offline_mounting(
     return m_out, obs_out, mount_shifts
 
 
-def _eval_arm_hand_metrics(
-    v_sh_hand: np.ndarray,
-    p_sh: np.ndarray,
-    p_hf: np.ndarray,
-    R_ua: np.ndarray,
-    l_ua: float,
-    l_la: float,
-    d_nom: float,
-    phi_rad: float,
-    min_bent_samples: int,
-) -> tuple[float, int, float, float, int, float, float, float]:
-    """Evaluate coupled world+local arm sphere and bent-elbow metrics for yaw offset `phi_rad`."""
-    cp, sp = math.cos(phi_rad), math.sin(phi_rad)
-    Rp = np.einsum("ij,fjk->fik", rot_y_mat(phi_rad), R_ua)
-    v = p_hf - (p_sh - l_ua * Rp[:, :, 1])
-    dist = np.linalg.norm(v, axis=-1)
-    keep = dist > 1e-6
-    if not np.any(keep):
-        return float("inf"), 0, 0.0, 9.99, 0, 0.0, 0.0, math.pi
-    dist_k = dist[keep]
-    v_k = v[keep]
-    Rp_k = Rp[keep]
-
-    r_sph = dist_k - d_nom
-    abs_r = np.abs(r_sph)
-    sph_cauchy = (r_sph * r_sph) / (r_sph * r_sph + 0.045 * 0.045)
-    ext_rms = float(np.sqrt(np.mean(np.minimum(0.20, abs_r) ** 2)))
-    sph_inliers = int(np.sum(abs_r <= 0.09))
-    all_med_dist = float(np.median(dist_k))
-
-    cos_fl = np.clip(np.sum((v_k / dist_k[:, None]) * (-Rp_k[:, :, 1]), axis=-1), -1.0, 1.0)
-    flex_rad = np.arccos(cos_fl)
-    flex_deg = np.degrees(flex_rad)
-    # Transform v_k into coupled frame (Rp_k @ R_y(-phi_rad)) = R_y(+phi_rad) @ Rp_k^T @ v_k
-    v_rp = np.einsum("fji,fj->fi", Rp_k, v_k)
-    vlx = cp * v_rp[:, 0] + sp * v_rp[:, 2]
-    vlz = -sp * v_rp[:, 0] + cp * v_rp[:, 2]
-    horiz = np.hypot(vlx, vlz)
-
-    fl_band = (flex_deg >= 70.0) & (flex_deg <= 130.0) & (horiz >= 0.16)
-    in_b = fl_band & (abs_r <= 0.09)
-    bent_cnt = int(np.sum(in_b))
-    bent_med_dist = 0.0
-    bent_score = float("inf")
-    m_hat = 0.0
-    med_abs_r = math.pi
-    min_vd, max_vd = l_la - 0.06, l_la + 0.18
-    if bent_cnt >= min_bent_samples:
-        bent_med_dist = float(np.median(dist_k[in_b]))
-        if min_vd <= bent_med_dist <= max_vd:
-            m_obs = np.arctan2(vlx[in_b], -vlz[in_b])
-            s2 = np.sin(flex_rad[in_b]) ** 2
-            w_rob = s2 / (1.0 + (m_obs / math.radians(15.0)) ** 2)
-            w_sum = float(np.sum(w_rob))
-            l_align = float(np.sum(w_rob * (1.0 - np.cos(m_obs))) / w_sum) if w_sum > 1e-6 else 1.0
-            inlier_frac = float(bent_cnt) / max(1, int(np.sum(fl_band)))
-            bent_score = (
-                0.5 * float(np.mean(sph_cauchy))
-                + 0.5 * float(np.mean(sph_cauchy[in_b]))
-                + 2.0 * l_align
-                + 0.3 * (1.0 - inlier_frac)
-            )
-            m_hat = math.atan2(float(np.sum(s2 * np.sin(m_obs))), float(np.sum(s2 * np.cos(m_obs))))
-            for _ in range(4):
-                res_m = np.abs(wrap_rad(m_obs - m_hat))
-                med_abs_r = float(np.median(res_m))
-                sc_m = max(math.radians(6.0), 2.0 * 1.4826 * med_abs_r)
-                wt_m = s2 / (1.0 + (res_m / sc_m) ** 2)
-                m_hat = math.atan2(float(np.sum(wt_m * np.sin(m_obs))), float(np.sum(wt_m * np.cos(m_obs))))
-            med_abs_r = float(np.median(np.abs(wrap_rad(m_obs - m_hat))))
-
-    return bent_score, bent_cnt, bent_med_dist, ext_rms, sph_inliers, all_med_dist, m_hat, med_abs_r
-
-
-def _estimate_arm_mount_epoch(
-    t_sub: np.ndarray,
-    ph_sub: np.ndarray,
-    rh_sub: np.ndarray,
-    R_sub: np.ndarray,
-    nat_conn_sub: np.ndarray,
-    nat_pos_sub: np.ndarray,
-    fresh_sub: np.ndarray,
-    bad_sub: np.ndarray,
-    pause_sub: np.ndarray,
-    dead_post_sub: np.ndarray,
-    obs_yaw_sub: np.ndarray,
-    slot_present: np.ndarray,
-    bo: dict[str, float],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Solve arm sphere-contrast world yaw / mounting offsets and observability when hands/controllers are active."""
-    n_sub = len(t_sub)
-    m_arm_deg = np.zeros((n_sub, 2), dtype=np.float64)
-    obs_arm = np.zeros((n_sub, 2), dtype=np.float64)
-    psi_arm_rad = np.zeros(2, dtype=np.float64)
-    if n_sub < 50 or not np.any(slot_present[7:9]) or not np.any(nat_conn_sub[:, 1:3]):
-        return m_arm_deg, obs_arm, psi_arm_rad
-
-    tau4 = 1.0 / (2.0 * math.pi * 4.0)
-    z_but = 0.7071067811865476
-    ph4 = zp_filtfilt_exact(ph_sub, t_sub, tau4, z_but, gap_reset_s=0.15)
-    rh4 = project_so3(zp_filtfilt_exact(rh_sub.reshape(n_sub, 9), t_sub, tau4, z_but, gap_reset_s=0.15).reshape(n_sub, 3, 3))
-    R_ch4 = project_so3(zp_filtfilt_exact(R_sub[:, 2].reshape(n_sub, 9), t_sub, tau4, z_but, gap_reset_s=0.15).reshape(n_sub, 3, 3))
-    p_nk = ph4 + bo["headShift"] * rh4[:, :, 2] - bo["neckLength"] * rh4[:, :, 1]
-
-    ws = 0.5 * bo["shouldersWidth"]
-    sd = bo["shouldersDistance"]
-    l_ua = bo["upperArmLength"]
-    l_la = bo["lowerArmLength"]
-    max_neck_reach = max(1.45, ws + sd + l_ua + l_la + 0.40)
-
-    for arm_i, arm_k, nc_i, sgn in ((0, 7, 1, -1.0), (1, 8, 2, +1.0)):
-        if not slot_present[arm_k] or not np.any(nat_conn_sub[:, nc_i]):
-            continue
-        hand_pos = nat_pos_sub[:, nc_i].astype(np.float64)
-        fin_h = np.all(np.isfinite(hand_pos), axis=-1)
-        d_neck = np.linalg.norm(hand_pos - p_nk, axis=-1)
-        ok_h = (
-            nat_conn_sub[:, nc_i].astype(bool)
-            & (~bad_sub)
-            & (~pause_sub)
-            & (~dead_post_sub)
-            & fresh_sub[:, arm_k]
-            & fresh_sub[:, 2]
-            & fin_h
-            & (np.linalg.norm(hand_pos, axis=-1) > 1e-4)
-            & (d_neck <= max_neck_reach)
-        )
-        if int(np.sum(ok_h)) < 35:
-            continue
-
-        idx_h = np.where(ok_h)[0]
-        t_h = t_sub[idx_h]
-        p_hf = zp_filtfilt_exact(hand_pos[idx_h], t_h, tau4, z_but, gap_reset_s=0.15)
-        p_sh = p_nk[idx_h] + np.einsum("fij,j->fi", R_ch4[idx_h], [sgn * ws, -sd, 0.0])
-        R_ua = project_so3(zp_filtfilt_exact(R_sub[idx_h, arm_k].reshape(-1, 9), t_h, tau4, z_but, gap_reset_s=0.15).reshape(-1, 3, 3))
-
-        arm_tilt = np.degrees(np.arccos(np.clip(R_ua[:, 1, 1], -1.0, 1.0)))
-        tilt_p92 = float(np.percentile(arm_tilt, 92))
-        hp_std = float(np.sqrt(np.mean(np.sum((p_hf - np.mean(p_hf, axis=0)) ** 2, axis=-1))))
-        h_rel = p_hf - p_sh
-        rel_std = float(np.sqrt(np.mean(np.sum((h_rel - np.mean(h_rel, axis=0)) ** 2, axis=-1))))
-        if tilt_p92 < 14.0 or hp_std < 0.05 or rel_std < 0.05:
-            continue
-
-        stride = max(1, len(idx_h) // 1200)
-        sl_s = slice(None, None, stride)
-        p_sh_s, p_hf_s, R_ua_s = p_sh[sl_s], p_hf[sl_s], R_ua[sl_s]
-        min_b_s = max(8, (50 + stride - 1) // stride)
-
-        d_ctrl = l_la + 0.11
-        st_l = _eval_arm_hand_metrics(h_rel[sl_s], p_sh_s, p_hf_s, R_ua_s, l_ua, l_la, l_la, 0.0, min_b_s)
-        st_c = _eval_arm_hand_metrics(h_rel[sl_s], p_sh_s, p_hf_s, R_ua_s, l_ua, l_la, d_ctrl, 0.0, min_b_s)
-        if st_c[3] <= 0.075 and st_c[3] < st_l[3] - 0.005:
-            d_cands = (d_ctrl,)
-        else:
-            d_cands = (l_la, d_ctrl)
-
-        min_vd, max_vd = l_la - 0.06, l_la + 0.18
-        best_ext_rms = float("inf")
-        best_ext_phi = 0.0
-        best_d_nom = d_cands[0]
-        worst_ext_rms = 0.0
-        p50_ext_rms = 0.0
-        ext0_for_best = float("inf")
-
-        best_bent_sc = float("inf")
-        best_bent_phi = 0.0
-        best_bent_d = d_cands[0]
-        bent0_for_best = float("inf")
-
-        phis_grid = np.radians(np.arange(-180.0, 180.0, 4.0))
-        for d_nom in d_cands:
-            d_ext_list: list[float] = []
-            d_best_ext = float("inf")
-            d_best_phi = 0.0
-            d_best_bent = float("inf")
-            d_best_bphi = 0.0
-            for ph_r in phis_grid:
-                bsc, _, _, erms, _, _, _, _ = _eval_arm_hand_metrics(
-                    h_rel[sl_s], p_sh_s, p_hf_s, R_ua_s, l_ua, l_la, d_nom, float(ph_r), min_b_s
-                )
-                d_ext_list.append(erms)
-                if erms < d_best_ext:
-                    d_best_ext = erms
-                    d_best_phi = float(ph_r)
-                if math.isfinite(bsc) and bsc < d_best_bent:
-                    d_best_bent = bsc
-                    d_best_bphi = float(ph_r)
-            st_chk = _eval_arm_hand_metrics(h_rel, p_sh, p_hf, R_ua, l_ua, l_la, d_nom, d_best_phi, 50)
-            st_0 = _eval_arm_hand_metrics(h_rel, p_sh, p_hf, R_ua, l_ua, l_la, d_nom, 0.0, 50)
-            if (d_best_ext < best_ext_rms) and (min_vd <= st_chk[5] <= max_vd):
-                best_ext_rms = st_chk[3]
-                best_ext_phi = d_best_phi
-                best_d_nom = d_nom
-                worst_ext_rms = float(max(d_ext_list))
-                p50_ext_rms = float(np.median(d_ext_list))
-                ext0_for_best = st_0[3]
-            if math.isfinite(d_best_bent) and d_best_bent < best_bent_sc:
-                best_bent_sc = d_best_bent
-                best_bent_phi = d_best_bphi
-                best_bent_d = d_nom
-                bent0_for_best = st_0[0]
-
-        if not math.isfinite(best_ext_rms):
-            continue
-
-        # Fine 0.5 deg refinement around best_ext_phi
-        for d_deg in np.arange(-4.0, 4.01, 0.5):
-            cand = float(wrap_rad(best_ext_phi + math.radians(float(d_deg))))
-            st_f = _eval_arm_hand_metrics(h_rel, p_sh, p_hf, R_ua, l_ua, l_la, best_d_nom, cand, 50)
-            if st_f[3] < best_ext_rms and (min_vd <= st_f[5] <= max_vd):
-                best_ext_rms = st_f[3]
-                best_ext_phi = cand
-
-        st_fin = _eval_arm_hand_metrics(h_rel, p_sh, p_hf, R_ua, l_ua, l_la, best_d_nom, best_ext_phi, 50)
-        ext_contrast = worst_ext_rms - st_fin[3]
-        p50_contrast = p50_ext_rms - st_fin[3]
-        sphere_obs_ok = (
-            (st_fin[4] >= 35)
-            and (2 * st_fin[4] >= len(idx_h))
-            and (min_vd <= st_fin[5] <= max_vd)
-            and (st_fin[3] <= 0.065)
-            and (ext_contrast >= 0.025)
-            and (p50_contrast >= 0.012)
-        )
-        if not sphere_obs_ok:
-            continue
-
-        # Mark arm mounting observability [0.55..1.0] on actively elevated / bent frames
-        use_phi_for_obs = best_ext_phi if (ext0_for_best - st_fin[3]) >= 0.008 else 0.0
-        R_obs_ref = np.einsum("ij,fjk->fik", rot_y_mat(use_phi_for_obs), R_ua) if use_phi_for_obs != 0.0 else R_ua
-        v_obs = p_hf - (p_sh - l_ua * R_obs_ref[:, :, 1])
-        d_obs = np.linalg.norm(v_obs, axis=-1)
-        fl_obs = np.degrees(np.arccos(np.clip(np.sum((v_obs / np.maximum(d_obs[:, None], 1e-6)) * (-R_obs_ref[:, :, 1]), axis=-1), -1.0, 1.0)))
-        vl_obs = np.einsum("fji,fj->fi", R_obs_ref, v_obs)
-        hz_obs = np.hypot(vl_obs[:, 0], vl_obs[:, 2])
-        act_arm = (arm_tilt >= 14.0) | ((fl_obs >= 60.0) & (fl_obs <= 130.0) & (hz_obs >= 0.16) & (np.abs(d_obs - best_d_nom) <= 0.09))
-        snr_arm = min(1.0, 0.55 + 0.45 * min(1.0, (ext_contrast - 0.025) / 0.05))
-        obs_arm[idx_h[act_arm], arm_i] = snr_arm
-
-        # Apply yaw/mounting solve ONLY when sphere-contrast improves >= 0.8 cm over 0 (never breaks clean resting holds)
-        if (ext0_for_best - st_fin[3]) >= 0.008 and abs(math.degrees(best_ext_phi)) >= 6.0:
-            has_svf_yaw = bool(np.any(obs_yaw_sub[:, arm_k] >= 0.50))
-            if not has_svf_yaw:
-                # Unrecovered world yaw drift (e.g., 103616 reset_type='start' cal_edge_locked=False)
-                psi_arm_rad[arm_i] = best_ext_phi
-                R_world_corr = np.einsum("ij,fjk->fik", rot_y_mat(best_ext_phi), R_ua)
-                st_post = _eval_arm_hand_metrics(h_rel, p_sh, p_hf, R_world_corr, l_ua, l_la, best_d_nom, 0.0, 50)
-                if (
-                    st_post[1] >= 50
-                    and (min_vd <= st_post[2] <= max_vd)
-                    and st_post[0] <= 0.45
-                    and st_post[7] <= math.radians(25.0)
-                    and abs(math.degrees(st_post[6])) > 15.0
-                ):
-                    m_res = _ramp_deadband_rad(st_post[6], 15.0, 5.0)
-                    m_res = max(-math.radians(45.0), min(math.radians(45.0), m_res))
-                    m_arm_deg[:, arm_i] = math.degrees(m_res)
-            elif (
-                math.isfinite(best_bent_sc)
-                and (best_bent_d == best_d_nom)
-                and (bent0_for_best - best_bent_sc) >= 0.12
-                and best_bent_sc <= 0.48
-                and abs(math.degrees(float(wrap_rad(best_bent_phi - best_ext_phi)))) <= 20.0
-            ):
-                phi_c = max(-math.radians(90.0), min(math.radians(90.0), best_ext_phi))
-                psi_arm_rad[arm_i] = phi_c
-                m_arm_deg[:, arm_i] = math.degrees(phi_c)
-
-    return m_arm_deg, obs_arm, psi_arm_rad
-
-
 def _estimate_offline_mounting(
     sess: dict[str, Any],
     sub_spans: list[dict[str, Any]],
@@ -3228,12 +2956,9 @@ def _estimate_offline_mounting(
     sig_yaw_full: np.ndarray,
     stand_hmd_y: float,
     detect_strap_shifts: bool = True,
-    yaw_drift_deg: np.ndarray | None = None,
-    u_hat_arr: np.ndarray | None = None,
-    post_is_upright: np.ndarray | None = None,
     y_floor_m: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
-    """Solve non-causal clean-window mounting angles & observability masks across mounting epochs."""
+    """Solve non-causal clean-window mounting angles & observability masks for torso/legs (0..6) across mounting epochs."""
     n = int(sess["n"])
     t = sess["t"]
     ph = sess["ph"]
@@ -3267,8 +2992,6 @@ def _estimate_offline_mounting(
     m_ref_deg = np.zeros((n, 9), dtype=np.float64)
     obs_mount_clean = np.zeros((n, 9), dtype=np.float64)
     shift_events: list[dict[str, Any]] = []
-    nat_conn_all = sess["raw"]["native_connected"]
-    nat_pos_all = sess["raw"]["native_pos"]
 
     bo = sess["bo"]
     exp_body_h = float(np.clip(
@@ -3302,67 +3025,6 @@ def _estimate_offline_mounting(
         )
         m_ref_deg[s0:s1, :7] = m_sub
         obs_mount_clean[s0:s1, :7] = obs_sub
-
-        m_arm_sub, obs_arm_sub, psi_arm_rad = _estimate_arm_mount_epoch(
-            t[s0:s1] - t[s0],
-            ph[s0:s1],
-            rh[s0:s1],
-            R_aligned[s0:s1],
-            nat_conn_all[s0:s1],
-            nat_pos_all[s0:s1],
-            fresh_raw[s0:s1],
-            bad_global[s0:s1],
-            pause_all[s0:s1],
-            dead_post_all[s0:s1],
-            obs_yaw_full[s0:s1],
-            slot_present,
-            sess["bo"],
-        )
-        m_ref_deg[s0:s1, 7:9] = m_arm_sub
-        obs_mount_clean[s0:s1, 7:9] = obs_arm_sub
-
-        for arm_i, arm_k, e_arm in ((0, 7, 6), (1, 8, 7)):
-            psi_a = float(psi_arm_rad[arm_i])
-            if abs(psi_a) < 1e-6:
-                continue
-            Ra_y = rot_y_mat(psi_a)
-            R_aligned[s0:s1, arm_k] = np.einsum("ij,fjk->fik", Ra_y, R_aligned[s0:s1, arm_k])
-            aw_aligned[s0:s1, arm_k] = np.einsum("ij,fj->fi", Ra_y, aw_aligned[s0:s1, arm_k])
-            if yaw_drift_deg is not None:
-                yaw_drift_deg[s0:s1, arm_k] = wrap_deg(yaw_drift_deg[s0:s1, arm_k] + math.degrees(psi_a))
-            if u_hat_arr is not None and abs(math.degrees(psi_a)) >= 8.0:
-                for sp in sub_spans:
-                    sp0, sp1 = max(s0, int(sp["s0"])), min(s1, int(sp["s1"]))
-                    if sp1 - sp0 < 50:
-                        continue
-                    up_sp = (~dead_post_all[sp0:sp1]) if post_is_upright is None else post_is_upright[sp0:sp1]
-                    m_sp = up_sp & (~bad_global[sp0:sp1]) & fresh_raw[sp0:sp1, 2] & fresh_raw[sp0:sp1, arm_k]
-                    if int(np.sum(m_sp)) < 25:
-                        continue
-                    t_sp = t[sp0:sp1] - t[sp0]
-                    st_sp = np.concatenate([
-                        aw_aligned[sp0:sp1, 2], aw_aligned[sp0:sp1, arm_k],
-                        R_aligned[sp0:sp1, 2].reshape(-1, 9), R_aligned[sp0:sp1, arm_k].reshape(-1, 9),
-                    ], axis=-1)
-                    f_sp = zp_svf4(st_sp, t_sp, fc_hz=4.2, gap_reset_s=0.15)
-                    a2_f, aa_f = f_sp[:, 0:3], f_sp[:, 3:6]
-                    k2_f = central_d2_nonuniform(f_sp[:, 6:15].reshape(-1, 3, 3), t_sp, gap_reset_s=0.15)
-                    ka_f = central_d2_nonuniform(f_sp[:, 15:24].reshape(-1, 3, 3), t_sp, gap_reset_s=0.15)
-                    A_e = np.concatenate([k2_f[m_sp], -ka_f[m_sp]], axis=-1)
-                    y_e = aa_f[m_sp] - a2_f[m_sp]
-                    dt_e = sess["dt"][sp0:sp1][m_sp]
-                    u_pr = np.concatenate(NOMINAL_EDGE_U[e_arm])
-                    u_e = u_pr.copy()
-                    lam_e = 20.0
-                    I6_e = lam_e * np.eye(6)
-                    for _ in range(4):
-                        res_e = y_e - np.einsum("mij,j->mi", A_e, u_e)
-                        d_sc = 0.25 + 0.25 * np.sqrt(np.sum(y_e * y_e, axis=-1))
-                        cw_e = dt_e / (1.0 + (np.sum(res_e * res_e, axis=-1) / (d_sc * d_sc)) ** 2)
-                        G_e = np.einsum("m,mri,mrj->ij", cw_e, A_e, A_e) + I6_e
-                        rhs_e = np.einsum("m,mri,mr->i", cw_e, A_e, y_e) + lam_e * u_pr
-                        u_e = np.linalg.solve(G_e, rhs_e)
-                    u_hat_arr[sp0:sp1, e_arm] = u_e[None, :]
 
         for sh in sp_shifts:
             t_ev = float(t[s0] + sh["t_rel_s"])
@@ -3682,235 +3344,469 @@ def _smooth_yaw_reset_chain(
 
 
 # ---------------------------------------------------------------------------
-# Reference v3 Fix B: Per-Reset-Span 6-DOF VR Controller Arm Yaw Closure
+# Reference v3.1 Fix B: 1D Circular Multimodal HMM Arm Yaw Smoother on S^1
 # ---------------------------------------------------------------------------
 
-def _eval_arm_sphere_grid(
-    A: np.ndarray,
-    B: np.ndarray,
-    C: np.ndarray,
+_ARM_HMM_K_GRID = 360                # 1.0 deg circular grid on S^1 (sub-deg continuous mean)
+_ARM_HMM_DT_BIN_S = 8.0              # non-overlapping bin matching shoulder-pose correlation time (s)
+_ARM_HMM_TILT_MIN_DEG = 22.0         # min upper-arm tilt from vertical (horizontal lever guard)
+_ARM_HMM_BEND_MIN_DEG = 40.0         # min triangle elbow flexion angle (reject straight-arm pin)
+_ARM_HMM_D_SPAN_MIN_M = 0.08         # min d_max - d_min radial yaw modulation (m)
+_ARM_HMM_D_REACH_MARGIN_M = 0.03     # max allowable reach overshoot/undershoot vs d_eff (m)
+_ARM_HMM_CAUCHY_DELTA_M = 0.055      # per-frame robust Cauchy residual scale (m)
+_ARM_HMM_SIGMA_GEOM_M = 0.040        # scapular protraction + shoulder FK modeling std (m)
+_ARM_HMM_TAU_CORR_S = 8.0            # shoulder-posture correlation time (s) -> w_max_bin = 1.0
+_ARM_HMM_Q_DEG_RT_S = 0.30           # uniform IMU yaw random walk (deg/sqrt(s))
+_ARM_HMM_RST_CONT_SIG_DEG = 0.50     # reset boundary continuity std (deg)
+_ARM_HMM_RST_P_SLIP = 0.005          # rare physical slip-mixture weight across yaw resets
+_ARM_HMM_RST_SLIP_SIG_DEG = 45.0     # slip std (deg)
+_ARM_HMM_RST_PRIOR_SIG_DEG = 35.0    # wide reset prior (deg)
+_ARM_HMM_GRIP_CTRL_M = 0.095         # controller grip center offset past wrist (m)
+_ARM_HMM_GRIP_CTRL_SIG_M = 0.025     # controller grip prior std (m)
+_ARM_HMM_GRIP_HAND_M = 0.015         # optical hand tracking offset past wrist (m)
+_ARM_HMM_GRIP_HAND_SIG_M = 0.025     # optical hand prior std (m)
+_ARM_HMM_MAX_HAND_SPD_MS = 4.5       # controller teleport rejection speed threshold (m/s)
+_ARM_HMM_SIG_MIN_DEG = 2.5           # posterior circular std floor (deg)
+_ARM_HMM_SIG_MAX_DEG = 45.0          # posterior circular std ceiling (deg)
+
+
+def _logsumexp_1d(a: np.ndarray) -> float:
+    """Numerically stable 1D log-sum-exp."""
+    m = float(np.max(a))
+    if not math.isfinite(m):
+        return -math.inf
+    return m + math.log(max(float(np.sum(np.exp(a - m))), 1e-300))
+
+
+def _circular_convolve_log(log_p: np.ndarray, kernel: np.ndarray) -> np.ndarray:
+    """Exact circular convolution of normalized distribution exp(log_p) with kernel (sum=1) in log domain."""
+    m = float(np.max(log_p))
+    if not math.isfinite(m):
+        return np.full_like(log_p, -math.log(len(log_p)))
+    p = np.exp(log_p - m)
+    conv = np.fft.irfft(np.fft.rfft(p) * np.fft.rfft(kernel), n=len(p))
+    conv = np.maximum(conv, 1e-300)
+    out = np.log(conv) + m
+    return out - _logsumexp_1d(out)
+
+
+def _make_wrapped_gaussian_kernel(
+    K: int,
+    shift_rad: float,
+    sigma_rad: float,
+    p_slip: float = 0.0,
+    slip_sig_rad: float = 0.785,
+) -> np.ndarray:
+    """Wrapped Gaussian (plus optional slip-mixture) kernel on S^1 centered at shift_rad."""
+    dphi = 2.0 * math.pi / K
+    ang = np.arange(K, dtype=np.float64) * dphi
+    d1 = wrap_rad(ang - shift_rad)
+    s2 = max(sigma_rad, 0.25 * dphi) ** 2
+    g = (
+        np.exp(-0.5 * (d1 * d1) / s2)
+        + np.exp(-0.5 * ((d1 + 2.0 * math.pi) ** 2) / s2)
+        + np.exp(-0.5 * ((d1 - 2.0 * math.pi) ** 2) / s2)
+    )
+    g /= max(float(np.sum(g)), 1e-300)
+    if p_slip > 0.0:
+        ss2 = max(slip_sig_rad, dphi) ** 2
+        gs = (
+            np.exp(-0.5 * (d1 * d1) / ss2)
+            + np.exp(-0.5 * ((d1 + 2.0 * math.pi) ** 2) / ss2)
+            + np.exp(-0.5 * ((d1 - 2.0 * math.pi) ** 2) / ss2)
+        )
+        gs /= max(float(np.sum(gs)), 1e-300)
+        g = (1.0 - p_slip) * g + p_slip * gs
+        g /= max(float(np.sum(g)), 1e-300)
+    return g
+
+
+def _prepare_arm_span_geometry(
+    sess: dict[str, Any],
+    sp: dict[str, Any],
+    R_ch_span: np.ndarray,
+    pause_all: np.ndarray,
+    dead_post_all: np.ndarray,
+    bo: dict[str, float],
+    ws: float,
+    sd: float,
     l_ua: float,
-    d_nom: float,
-    phis_grid: np.ndarray,
+    max_neck_reach: float,
+) -> dict[str, Any]:
+    """Compute filtered HMD neck, post-mount CHEST shoulder frames, and per-arm raw geometry for one span."""
+    s0, s1 = int(sp["s0"]), int(sp["s1"])
+    n_sub = s1 - s0
+    t_all = sess["t"]
+    t_sub = t_all[s0:s1] - t_all[s0]
+    slot_present = sess["slot_present"]
+    nat_conn_all = sess["raw"]["native_connected"]
+    nat_pos_all = sess["raw"]["native_pos"]
+    fresh_raw = sess["fresh_raw"]
+    bad_global = sess["bad_global"]
+
+    arms: dict[int, dict[str, Any]] = {
+        7: {"valid": False, "t_sub": t_sub},
+        8: {"valid": False, "t_sub": t_sub},
+    }
+    has_arm_ctrl = (
+        (bool(slot_present[7]) and bool(np.any(nat_conn_all[s0:s1, 1])))
+        or (bool(slot_present[8]) and bool(np.any(nat_conn_all[s0:s1, 2])))
+    )
+    if n_sub < 50 or not has_arm_ctrl:
+        return {"s0": s0, "s1": s1, "t_sub": t_sub, "arms": arms}
+
+    tau4 = 1.0 / (2.0 * math.pi * 4.0)
+    z_but = 0.7071067811865476
+    ph4 = zp_filtfilt_exact(sess["ph"][s0:s1], t_sub, tau4, z_but, gap_reset_s=0.15)
+    rh4 = project_so3(
+        zp_filtfilt_exact(sess["rh"][s0:s1].reshape(n_sub, 9), t_sub, tau4, z_but, gap_reset_s=0.15).reshape(n_sub, 3, 3)
+    )
+    R_ch4 = project_so3(
+        zp_filtfilt_exact(R_ch_span.reshape(n_sub, 9), t_sub, tau4, z_but, gap_reset_s=0.15).reshape(n_sub, 3, 3)
+    )
+    p_nk = ph4 + bo["headShift"] * rh4[:, :, 2] - bo["neckLength"] * rh4[:, :, 1]
+
+    for arm_k, nc_i, sgn in ((7, 1, -1.0), (8, 2, +1.0)):
+        if not slot_present[arm_k] or not np.any(nat_conn_all[s0:s1, nc_i]):
+            continue
+        hand_pos = nat_pos_all[s0:s1, nc_i].astype(np.float64)
+        fin_h = np.all(np.isfinite(hand_pos), axis=-1)
+        d_neck = np.linalg.norm(hand_pos - p_nk, axis=-1)
+        ok_h = (
+            nat_conn_all[s0:s1, nc_i].astype(bool)
+            & (~bad_global[s0:s1])
+            & (~pause_all[s0:s1])
+            & (~dead_post_all[s0:s1])
+            & fresh_raw[s0:s1, arm_k]
+            & fresh_raw[s0:s1, 2]
+            & fin_h
+            & (np.linalg.norm(hand_pos, axis=-1) > 1e-4)
+            & (d_neck <= max_neck_reach)
+        )
+        idx_h = np.where(ok_h)[0]
+        if len(idx_h) < 35:
+            continue
+
+        t_h = t_sub[idx_h]
+        p_hf = zp_filtfilt_exact(hand_pos[idx_h], t_h, tau4, z_but, gap_reset_s=0.15)
+        p_sh = p_nk[idx_h] + np.einsum("fij,j->fi", R_ch4[idx_h], [sgn * ws, -sd, 0.0])
+        R_ua = project_so3(
+            zp_filtfilt_exact(
+                sess["R_meas_0"][s0:s1, arm_k][idx_h].reshape(-1, 9), t_h, tau4, z_but, gap_reset_s=0.15
+            ).reshape(-1, 3, 3)
+        )
+        u_arm = -R_ua[:, :, 1]
+        tilt = np.degrees(np.arccos(np.clip(R_ua[:, 1, 1], -1.0, 1.0)))
+        h_rel = p_hf - p_sh
+        d_shH = np.linalg.norm(h_rel, axis=-1)
+
+        # Reject teleporting controller spikes
+        dt_h = np.maximum(np.diff(t_h, prepend=t_h[0] - 0.01), 1e-3)
+        h_spd = np.linalg.norm(np.diff(p_hf, axis=0, prepend=p_hf[:1]), axis=-1) / dt_h
+        ok_spd = (h_spd <= _ARM_HMM_MAX_HAND_SPD_MS)
+
+        A = h_rel[:, 0] * u_arm[:, 0] + h_rel[:, 2] * u_arm[:, 2]
+        B = h_rel[:, 0] * u_arm[:, 2] - h_rel[:, 2] * u_arm[:, 0]
+        C = np.sum(h_rel * h_rel, axis=-1) + (l_ua * l_ua) - (2.0 * l_ua) * (h_rel[:, 1] * u_arm[:, 1])
+        R_amp = np.hypot(A, B)
+        d_min = np.sqrt(np.maximum(1e-12, C - 2.0 * l_ua * R_amp))
+        d_max = np.sqrt(np.maximum(1e-12, C + 2.0 * l_ua * R_amp))
+
+        arms[arm_k] = {
+            "valid": True,
+            "t_sub": t_sub,
+            "idx_h": idx_h,
+            "t_h": t_h,
+            "tilt": tilt,
+            "d_shH": d_shH,
+            "ok_spd": ok_spd,
+            "A": A,
+            "B": B,
+            "C": C,
+            "d_min": d_min,
+            "d_max": d_max,
+        }
+
+    return {"s0": s0, "s1": s1, "t_sub": t_sub, "arms": arms}
+
+
+def _estimate_arm_chain_d_eff(
+    chain_geoms: list[dict[str, Any]],
+    l_ua: float,
+    l_la: float,
+) -> float:
+    """Estimate one continuous physical d_eff jointly across L_UA + R_UA and all spans in a yaw-reset chain."""
+    d_ref = l_la + _ARM_HMM_GRIP_CTRL_M
+    d_grid = np.arange(max(0.05, l_la - 0.02), l_la + 0.145, 0.01)
+    phis_c = np.radians(np.arange(-180.0, 180.0, 4.0))
+    cg, sg = np.cos(phis_c), np.sin(phis_c)
+    delta = _ARM_HMM_CAUCHY_DELTA_M
+    inv_d2 = 1.0 / (delta * delta)
+
+    # Fixed neutral bent-arm mask independent of candidate d_c (avoids selection bias)
+    d_max_fixed = math.sqrt(
+        l_ua * l_ua + d_ref * d_ref + 2.0 * l_ua * d_ref * math.cos(math.radians(_ARM_HMM_BEND_MIN_DEG))
+    )
+    d_min_fixed = max(0.12, abs(l_ua - l_la) + 0.06)
+
+    subsets: list[tuple[np.ndarray, np.ndarray, np.ndarray, float]] = []
+    for g in chain_geoms:
+        for arm_k in (7, 8):
+            ad = g["arms"][arm_k]
+            if not ad["valid"]:
+                continue
+            ok_f = (
+                ad["ok_spd"]
+                & (ad["tilt"] >= _ARM_HMM_TILT_MIN_DEG)
+                & (ad["d_shH"] <= d_max_fixed)
+                & (ad["d_shH"] >= d_min_fixed)
+                & ((ad["d_max"] - ad["d_min"]) >= _ARM_HMM_D_SPAN_MIN_M)
+            )
+            idx = np.where(ok_f)[0]
+            if len(idx) < 30:
+                continue
+            st = max(1, len(idx) // 300)
+            idx_s = idx[::st]
+            dur_eff = min(120.0, float(ad["t_h"][idx[-1]] - ad["t_h"][idx[0]]))
+            subsets.append((ad["A"][idx_s], ad["B"][idx_s], ad["C"][idx_s], max(1.0, dur_eff / 10.0)))
+
+    if not subsets:
+        return d_ref
+
+    sig_g = _ARM_HMM_SIGMA_GEOM_M
+    scores = np.empty(len(d_grid), dtype=np.float64)
+    for di, d_c in enumerate(d_grid):
+        data_cost = 0.0
+        w_sum = 0.0
+        for A_s, B_s, C_s, w_s in subsets:
+            dist = np.sqrt(
+                np.maximum(1e-12, C_s[:, None] - (2.0 * l_ua) * (A_s[:, None] * cg[None, :] + B_s[:, None] * sg[None, :]))
+            )
+            r = dist - d_c
+            rho = (delta * delta) * np.log1p((r * r) * inv_d2)
+            e_phi = np.mean(rho, axis=0)
+            data_cost += w_s * float(np.min(e_phi))
+            w_sum += w_s
+        mean_loss = data_cost / max(w_sum, 1e-6)
+        g_off = float(d_c) - l_la
+        prior_ctrl = 0.5 * ((g_off - _ARM_HMM_GRIP_CTRL_M) / _ARM_HMM_GRIP_CTRL_SIG_M) ** 2
+        prior_hand = 0.5 * ((g_off - _ARM_HMM_GRIP_HAND_M) / _ARM_HMM_GRIP_HAND_SIG_M) ** 2 + 2.5
+        prior_pen = min(prior_ctrl, prior_hand) * (2.0 * (sig_g * sig_g) / max(w_sum, 1.0))
+        scores[di] = mean_loss + prior_pen
+
+    bi = int(np.argmin(scores))
+    d_best = float(d_grid[bi])
+    if 0 < bi < len(d_grid) - 1:
+        y0, y1, y2 = float(scores[bi - 1]), float(scores[bi]), float(scores[bi + 1])
+        denom = y0 - 2.0 * y1 + y2
+        if denom > 1e-12:
+            d_best += float(np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5)) * 0.01
+    return d_best
+
+
+def _build_arm_bin_logliks(
+    arm_data: dict[str, Any],
+    l_ua: float,
+    d_eff: float,
     cos_g: np.ndarray,
     sin_g: np.ndarray,
-) -> tuple[float, float, float, float, float, float, float, float]:
-    """Vectorized forearm-sphere closure evaluation over world-yaw angles `phis_grid`."""
-    dist_g = np.sqrt(
-        np.maximum(1e-12, C[:, None] - (2.0 * l_ua) * (A[:, None] * cos_g[None, :] + B[:, None] * sin_g[None, :]))
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build non-overlapping dt_bin Cauchy log-likelihood matrix (M_b, K) with physical bent-elbow gating."""
+    t_sub = arm_data["t_sub"]
+    dur = float(t_sub[-1] - t_sub[0]) if len(t_sub) >= 2 else 0.0
+    dt_bin = _ARM_HMM_DT_BIN_S
+    n_bins = max(1, int(math.ceil(max(dur, dt_bin) / dt_bin)))
+    t_edges = np.linspace(0.0, max(dur, 1e-6), n_bins + 1)
+    t_b = 0.5 * (t_edges[:-1] + t_edges[1:])
+    K = len(cos_g)
+    ll = np.zeros((n_bins, K), dtype=np.float64)
+    w_eff = np.zeros(n_bins, dtype=np.float64)
+    n_valid_b = np.zeros(n_bins, dtype=np.int32)
+    idx_valid = np.empty(0, dtype=np.int64)
+
+    if not arm_data["valid"]:
+        return t_b, ll, w_eff, n_valid_b, idx_valid
+
+    t_h = arm_data["t_h"]
+    bend_rad = math.radians(_ARM_HMM_BEND_MIN_DEG)
+    d_max_bend = math.sqrt(l_ua * l_ua + d_eff * d_eff + 2.0 * l_ua * d_eff * math.cos(bend_rad))
+    d_min_bend = max(0.10, abs(l_ua - d_eff) + 0.04)
+
+    ok_geom = (
+        arm_data["ok_spd"]
+        & (arm_data["tilt"] >= _ARM_HMM_TILT_MIN_DEG)
+        & (arm_data["d_shH"] <= d_max_bend)
+        & (arm_data["d_shH"] >= d_min_bend)
+        & ((arm_data["d_max"] - arm_data["d_min"]) >= _ARM_HMM_D_SPAN_MIN_M)
+        & (arm_data["d_min"] <= d_eff + _ARM_HMM_D_REACH_MARGIN_M)
+        & (arm_data["d_max"] >= d_eff - _ARM_HMM_D_REACH_MARGIN_M)
     )
-    abs_r_g = np.abs(dist_g - d_nom)
-    rms_g = np.sqrt(np.mean(np.minimum(0.20, abs_r_g) ** 2, axis=0))
-    gi = int(np.argmin(rms_g))
-    coarse_phi = float(phis_grid[gi])
-    worst_rms = float(np.max(rms_g))
-    p50_rms = float(np.median(rms_g))
 
-    # Fine 0.5 deg refinement around coarse_phi
-    fine_phis = wrap_rad(coarse_phi + np.radians(np.arange(-4.0, 4.01, 0.5)))
-    cf, sf = np.cos(fine_phis), np.sin(fine_phis)
-    dist_f = np.sqrt(
-        np.maximum(1e-12, C[:, None] - (2.0 * l_ua) * (A[:, None] * cf[None, :] + B[:, None] * sf[None, :]))
-    )
-    abs_r_f = np.abs(dist_f - d_nom)
-    rms_f = np.sqrt(np.mean(np.minimum(0.20, abs_r_f) ** 2, axis=0))
-    fi = int(np.argmin(rms_f))
-    best_phi = float(fine_phis[fi])
-    best_rms = float(rms_f[fi])
-    inlier_frac = float(np.mean(abs_r_f[:, fi] <= 0.09))
-    med_dist = float(np.median(dist_f[:, fi]))
+    idx_g = np.where(ok_geom)[0]
+    if len(idx_g) == 0:
+        return t_b, ll, w_eff, n_valid_b, idx_valid
 
-    # Unimodality check against symmetric mirror ambiguity (>= 35 deg away)
-    far_mask = np.abs(wrap_deg(np.degrees(phis_grid - best_phi))) >= 35.0
-    far_gap = float(np.min(rms_g[far_mask]) - best_rms) if np.any(far_mask) else 0.0
+    idx_valid = arm_data["idx_h"][idx_g]
+    t_g = t_h[idx_g]
+    A_g = arm_data["A"][idx_g]
+    B_g = arm_data["B"][idx_g]
+    C_g = arm_data["C"][idx_g]
 
-    # Local curvature at +-10 deg for physically grounded uncertainty sigma
-    pm_phis = np.array([wrap_rad(best_phi - math.radians(10.0)), wrap_rad(best_phi + math.radians(10.0))])
-    cp_m, sp_m = np.cos(pm_phis), np.sin(pm_phis)
-    dist_pm = np.sqrt(
-        np.maximum(1e-12, C[:, None] - (2.0 * l_ua) * (A[:, None] * cp_m[None, :] + B[:, None] * sp_m[None, :]))
-    )
-    rms_pm = np.sqrt(np.mean(np.minimum(0.20, np.abs(dist_pm - d_nom)) ** 2, axis=0))
-    d_curv = max(0.002, 0.5 * float(rms_pm[0] + rms_pm[1]) - best_rms)
+    delta = _ARM_HMM_CAUCHY_DELTA_M
+    inv_d2 = 1.0 / (delta * delta)
+    inv_2sig2 = 0.5 / (_ARM_HMM_SIGMA_GEOM_M ** 2)
+    w_max_bin = dt_bin / _ARM_HMM_TAU_CORR_S
 
-    return best_phi, best_rms, worst_rms - best_rms, p50_rms - best_rms, inlier_frac, med_dist, far_gap, d_curv
+    b_ids = np.clip(np.searchsorted(t_edges, t_g, side="right") - 1, 0, n_bins - 1)
+    fs_est = max(20.0, len(t_sub) / max(dur, 1.0))
+    n_full_bin = max(10.0, 0.35 * dt_bin * fs_est)
+
+    starts = np.searchsorted(b_ids, np.arange(n_bins), side="left")
+    ends = np.searchsorted(b_ids, np.arange(n_bins), side="right")
+    for b in range(n_bins):
+        i0, i1 = int(starts[b]), int(ends[b])
+        cnt = i1 - i0
+        if cnt < 5:
+            continue
+        st = max(1, cnt // 60)
+        sl = slice(i0, i1, st)
+        dist = np.sqrt(
+            np.maximum(1e-12, C_g[sl, None] - (2.0 * l_ua) * (A_g[sl, None] * cos_g[None, :] + B_g[sl, None] * sin_g[None, :]))
+        )
+        r = dist - d_eff
+        rho = (delta * delta) * np.log1p((r * r) * inv_d2)
+        e_b = np.mean(rho, axis=0)
+        wb = w_max_bin * min(1.0, cnt / n_full_bin)
+        ll_b = -wb * inv_2sig2 * e_b
+        ll_b -= float(np.max(ll_b))
+        ll[b] = ll_b
+        w_eff[b] = wb
+        n_valid_b[b] = cnt
+
+    return t_b, ll, w_eff, n_valid_b, idx_valid
 
 
-def _smooth_1d_arm_chain(
-    seg_obs_list: list[dict[str, Any]],
+def _run_arm_hmm_chain_1d(
+    seg_bins: list[dict[str, Any]],
     delta_hw_list: list[float],
     l_diff_list: list[float],
     first_is_reset: bool,
-) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    """Run exact 1D circular S^1 continuous robust FB smoother for one upper-arm across a yaw-reset chain."""
-    S = len(seg_obs_list)
-    L_rst = 1.0 / ((float(WIDE_RESET_PRIOR_SIGMA_DEG[7]) * DEG2RAD) ** 2)
-    L_weak = 1.0 / ((120.0 * DEG2RAD) ** 2)
-    L_s0 = L_rst if first_is_reset else L_weak
-    L_sig_reg = 1.0 / ((90.0 * DEG2RAD) ** 2)
-    c_rad = _YAW_CONT_CAUCHY_SCALE_DEG * DEG2RAD
-    slip_var = (_YAW_CONT_SLIP_SIGMA_DEG * DEG2RAD) ** 2
+    phis: np.ndarray,
+) -> list[dict[str, np.ndarray]]:
+    """Exact log-space 1D circular Forward-Backward HMM smoother on S^1 across a yaw-reset chain."""
+    S = len(seg_bins)
+    K = len(phis)
+    q_rad = _ARM_HMM_Q_DEG_RT_S * DEG2RAD
+    dt_bin = _ARM_HMM_DT_BIN_S
+    k_step = _make_wrapped_gaussian_kernel(K, 0.0, q_rad * math.sqrt(dt_bin))
 
-    def _s1_assimilate(mu_a: float, la: float, mu_b: float, lb: float) -> tuple[float, float]:
-        lp = la + lb
-        if lb < 1e-12:
-            return mu_a, lp
-        if la >= lb:
-            return float(wrap_rad(mu_a + (lb / max(lp, 1e-12)) * float(wrap_rad(mu_b - mu_a)))), lp
-        return float(wrap_rad(mu_b + (la / max(lp, 1e-12)) * float(wrap_rad(mu_a - mu_b)))), lp
+    sig_rst = _ARM_HMM_RST_PRIOR_SIG_DEG * DEG2RAD
+    lp_rst = -0.5 * (phis / sig_rst) ** 2
+    lp_rst -= _logsumexp_1d(lp_rst)
+    lp_unif = np.full(K, -math.log(K), dtype=np.float64)
 
-    def _s1_pred(la: float, qv: float) -> float:
-        if la < 1e-12:
-            return 0.0
-        return la / (1.0 + qv * la)
-
-    def _q_rob_1d(mu_pre: float, l_pre: float, mu_post: float, l_post: float, dhw: float, dt_g: float, act: bool, ld: float) -> float:
-        if ld >= 5.0:
-            return slip_var
-        qv = _YAW_Q_ACT_VAR if act else _YAW_Q_DEAD_VAR
-        q_in = (_YAW_CONT_SIGMA_DEG * DEG2RAD) ** 2 + qv * min(300.0, max(0.0, dt_g))
-        if l_pre < 10.0 or l_post < 10.0:
-            return q_in
-        ek = float(wrap_rad(float(wrap_rad(mu_pre - dhw)) - mu_post))
-        v_comb = (1.0 / l_pre) + (1.0 / l_post) + q_in
-        z_k = abs(ek) / math.sqrt(max(v_comb, 1e-12))
-        u = ek / c_rad
-        wc = 1.0 / (1.0 + u * u)
-        log_odds = (
-            math.log(_YAW_CONT_P_SLIP / (1.0 - _YAW_CONT_P_SLIP))
-            + 0.5 * math.log(v_comb / (v_comb + slip_var))
-            + 0.5 * (ek * ek) * (1.0 / v_comb - 1.0 / (v_comb + slip_var))
-        )
-        pin = 1.0 / (1.0 + math.exp(max(-50.0, min(50.0, log_odds))))
-        w_eff = (wc * wc) if z_k > 2.2 else wc
-        I_rob = pin * (w_eff / q_in) + (1.0 - pin) * (1.0 / slip_var)
-        return 1.0 / max(I_rob, 1.0 / slip_var)
-
-    def _run_fb_1d(L_obs_use: list[np.ndarray], q_robs: list[float], use_prior: bool):
-        mf_all, lf_all = [], []
-        lr_u = L_rst if use_prior else 0.0
-        ls0_u = L_s0 if use_prior else 0.0
-        for s in range(S):
-            so = seg_obs_list[s]
-            t_g = so["t_g"]
-            th_o = so["th_obs"]
-            l_o = L_obs_use[s]
-            M = len(t_g)
-            mf = np.zeros(M, dtype=np.float64)
-            lf = np.zeros(M, dtype=np.float64)
-            if s == 0:
-                cm, cl = 0.0, ls0_u
-            else:
-                r = s - 1
-                m_pre = float(wrap_rad(mf_all[s - 1][-1] - delta_hw_list[r]))
-                l_pre = _s1_pred(lf_all[s - 1][-1], q_robs[r])
-                cm, cl = _s1_assimilate(m_pre, l_pre, 0.0, lr_u)
-            for m in range(M):
-                if m > 0:
-                    dt_m = float(t_g[m] - t_g[m - 1])
-                    qv = _YAW_Q_ACT_VAR if (l_o[m - 1] > 0.0 or l_o[m] > 0.0) else _YAW_Q_DEAD_VAR
-                    cl = _s1_pred(cl, qv * dt_m)
-                if l_o[m] > 0.0:
-                    cm, cl = _s1_assimilate(cm, cl, float(th_o[m]), float(l_o[m]))
-                mf[m] = cm
-                lf[m] = cl
-            mf_all.append(mf)
-            lf_all.append(lf)
-
-        mb_all: list[np.ndarray] = [np.empty(0)] * S
-        lb_all: list[np.ndarray] = [np.empty(0)] * S
-        mbp_all: list[np.ndarray] = [np.empty(0)] * S
-        lbp_all: list[np.ndarray] = [np.empty(0)] * S
-        for s in range(S - 1, -1, -1):
-            so = seg_obs_list[s]
-            t_g = so["t_g"]
-            th_o = so["th_obs"]
-            l_o = L_obs_use[s]
-            M = len(t_g)
-            mb = np.zeros(M, dtype=np.float64)
-            lb = np.zeros(M, dtype=np.float64)
-            mbp = np.zeros(M, dtype=np.float64)
-            lbp = np.zeros(M, dtype=np.float64)
-            if s == S - 1:
-                cm, cl = 0.0, 0.0
-            else:
-                r = s
-                nm, nl = _s1_assimilate(float(mb_all[s + 1][0]), float(lb_all[s + 1][0]), 0.0, lr_u)
-                cm = float(wrap_rad(nm + delta_hw_list[r]))
-                cl = _s1_pred(nl, q_robs[r])
-            for m in range(M - 1, -1, -1):
-                if m < M - 1:
-                    dt_m = float(t_g[m + 1] - t_g[m])
-                    qv = _YAW_Q_ACT_VAR if (l_o[m] > 0.0 or l_o[m + 1] > 0.0) else _YAW_Q_DEAD_VAR
-                    cl = _s1_pred(cl, qv * dt_m)
-                mbp[m] = cm
-                lbp[m] = cl
-                if l_o[m] > 0.0:
-                    cm, cl = _s1_assimilate(cm, cl, float(th_o[m]), float(l_o[m]))
-                mb[m] = cm
-                lb[m] = cl
-            mb_all[s] = mb
-            lb_all[s] = lb
-            mbp_all[s] = mbp
-            lbp_all[s] = lbp
-        return mf_all, lf_all, mb_all, lb_all, mbp_all, lbp_all
-
-    def _fuse_1d(mf_all, lf_all, mbp_all, lbp_all):
-        out_th, out_sig = [], []
-        for s in range(S):
-            M = len(mf_all[s])
-            th_s = np.zeros(M, dtype=np.float64)
-            sig_s = np.zeros(M, dtype=np.float64)
-            for m in range(M):
-                cm, cl = _s1_assimilate(float(mf_all[s][m]), float(lf_all[s][m]), float(mbp_all[s][m]), float(lbp_all[s][m]))
-                th_s[m] = cm
-                sig_s[m] = (1.0 / math.sqrt(max(cl + L_sig_reg, 1e-12))) * RAD2DEG
-            out_th.append(th_s)
-            out_sig.append(sig_s)
-        return out_th, out_sig
-
-    L_raw = [so["L_obs"].copy() for so in seg_obs_list]
-    q_robs = [slip_var for _ in range(S - 1)]
-    if S >= 2:
-        mf0, lf0, mb0, lb0, _, _ = _run_fb_1d(L_raw, q_robs, use_prior=False)
-        q_robs = [
-            _q_rob_1d(
-                float(mf0[r][-1]), float(lf0[r][-1]),
-                float(mb0[r + 1][0]), float(lb0[r + 1][0]),
-                delta_hw_list[r],
-                float(seg_obs_list[r + 1]["t_glob_g"][0] - seg_obs_list[r]["t_glob_g"][-1]),
-                bool(L_raw[r][-1] > 0.0 or L_raw[r + 1][0] > 0.0),
-                l_diff_list[r],
+    k_rst_fwd: list[np.ndarray] = []
+    k_rst_bwd: list[np.ndarray] = []
+    for r in range(S - 1):
+        dt_gap = max(0.0, float(seg_bins[r + 1]["t_glob_b"][0] - seg_bins[r]["t_glob_b"][-1]))
+        sig_c = math.hypot(_ARM_HMM_RST_CONT_SIG_DEG * DEG2RAD, q_rad * math.sqrt(min(300.0, dt_gap)))
+        slip_sig_r = _ARM_HMM_RST_SLIP_SIG_DEG * DEG2RAD
+        if l_diff_list[r] >= 5.0:
+            kf = _make_wrapped_gaussian_kernel(K, -delta_hw_list[r], slip_sig_r)
+            kb = _make_wrapped_gaussian_kernel(K, +delta_hw_list[r], slip_sig_r)
+        else:
+            kf = _make_wrapped_gaussian_kernel(
+                K, -delta_hw_list[r], sig_c, p_slip=_ARM_HMM_RST_P_SLIP, slip_sig_rad=slip_sig_r
             )
-            for r in range(S - 1)
-        ]
+            kb = _make_wrapped_gaussian_kernel(
+                K, +delta_hw_list[r], sig_c, p_slip=_ARM_HMM_RST_P_SLIP, slip_sig_rad=slip_sig_r
+            )
+        k_rst_fwd.append(kf)
+        k_rst_bwd.append(kb)
 
-    # Pass 1 smooth + Cauchy IRLS outlier damping against momentary controller tracking glitches
-    mf1, lf1, _, _, mbp1, lbp1 = _run_fb_1d(L_raw, q_robs, use_prior=True)
-    th1_list, _ = _fuse_1d(mf1, lf1, mbp1, lbp1)
-    L_rob = []
+    log_alpha_all: list[np.ndarray] = []
     for s in range(S):
-        res_s = wrap_rad(seg_obs_list[s]["th_obs"] - th1_list[s])
-        wc_s = 1.0 / (1.0 + (res_s / (15.0 * DEG2RAD)) ** 2)
-        L_rob.append(L_raw[s] * wc_s)
+        ll = seg_bins[s]["ll"]
+        M = len(ll)
+        la = np.zeros((M, K), dtype=np.float64)
+        for m in range(M):
+            if m == 0:
+                if s == 0:
+                    pred = lp_rst if first_is_reset else lp_unif
+                else:
+                    pred = _circular_convolve_log(log_alpha_all[s - 1][-1], k_rst_fwd[s - 1])
+                    pred = pred + lp_rst
+                    pred -= _logsumexp_1d(pred)
+            else:
+                dt_m = float(seg_bins[s]["t_b"][m] - seg_bins[s]["t_b"][m - 1])
+                km = (
+                    k_step
+                    if abs(dt_m - dt_bin) < 0.05
+                    else _make_wrapped_gaussian_kernel(K, 0.0, q_rad * math.sqrt(max(dt_m, 0.1)))
+                )
+                pred = _circular_convolve_log(la[m - 1], km)
+            cur = pred + ll[m]
+            la[m] = cur - _logsumexp_1d(cur)
+        log_alpha_all.append(la)
 
-    if S >= 2:
-        mfk, lfk, mbk, lbk, _, _ = _run_fb_1d(L_rob, q_robs, use_prior=False)
-        q_robs = [
-            _q_rob_1d(
-                float(mfk[r][-1]), float(lfk[r][-1]),
-                float(mbk[r + 1][0]), float(lbk[r + 1][0]),
-                delta_hw_list[r],
-                float(seg_obs_list[r + 1]["t_glob_g"][0] - seg_obs_list[r]["t_glob_g"][-1]),
-                bool(L_rob[r][-1] > 0.0 or L_rob[r + 1][0] > 0.0),
-                l_diff_list[r],
+    log_beta_all: list[np.ndarray] = [np.empty(0)] * S
+    for s in range(S - 1, -1, -1):
+        ll = seg_bins[s]["ll"]
+        M = len(ll)
+        lb = np.zeros((M, K), dtype=np.float64)
+        if s == S - 1:
+            lb[M - 1] = 0.0
+        else:
+            nxt = log_beta_all[s + 1][0] + seg_bins[s + 1]["ll"][0] + lp_rst
+            nxt -= _logsumexp_1d(nxt)
+            lb[M - 1] = _circular_convolve_log(nxt, k_rst_bwd[s])
+        for m in range(M - 2, -1, -1):
+            dt_m = float(seg_bins[s]["t_b"][m + 1] - seg_bins[s]["t_b"][m])
+            km = (
+                k_step
+                if abs(dt_m - dt_bin) < 0.05
+                else _make_wrapped_gaussian_kernel(K, 0.0, q_rad * math.sqrt(max(dt_m, 0.1)))
             )
-            for r in range(S - 1)
-        ]
+            nxt = lb[m + 1] + ll[m + 1]
+            nxt -= _logsumexp_1d(nxt)
+            lb[m] = _circular_convolve_log(nxt, km)
+        log_beta_all[s] = lb
 
-    mf2, lf2, _, _, mbp2, lbp2 = _run_fb_1d(L_rob, q_robs, use_prior=True)
-    th2_list, sig2_list = _fuse_1d(mf2, lf2, mbp2, lbp2)
-    return [(th2_list[s], sig2_list[s], seg_obs_list[s]["obs_local"]) for s in range(S)]
+    results: list[dict[str, np.ndarray]] = []
+    cos_p, sin_p = np.cos(phis), np.sin(phis)
+    for s in range(S):
+        M = len(seg_bins[s]["t_b"])
+        th_sm = np.zeros(M, dtype=np.float64)
+        sig_sm = np.zeros(M, dtype=np.float64)
+        for m in range(M):
+            lp = log_alpha_all[s][m] + log_beta_all[s][m]
+            lp -= _logsumexp_1d(lp)
+            p = np.exp(lp)
+            cx = float(np.sum(p * cos_p))
+            sx = float(np.sum(p * sin_p))
+            R_len = max(1e-12, min(1.0 - 1e-12, math.hypot(cx, sx)))
+            sig_circ = math.sqrt(max(0.0, -2.0 * math.log(R_len))) * RAD2DEG
+
+            # MAP-centered local circular mean (+-30 deg) avoids averaging opposite mirror modes
+            k_map = int(np.argmax(lp))
+            phi_map = float(phis[k_map])
+            loc_mask = np.abs(wrap_rad(phis - phi_map)) <= math.radians(30.0)
+            p_loc = p[loc_mask]
+            s_loc = float(np.sum(p_loc))
+            if s_loc > 0.1:
+                c_l = float(np.sum(p_loc * cos_p[loc_mask]))
+                s_l = float(np.sum(p_loc * sin_p[loc_mask]))
+                th_sm[m] = math.atan2(s_l, c_l) if math.hypot(c_l, s_l) > 1e-12 else phi_map
+            else:
+                th_sm[m] = math.atan2(sx, cx) if math.hypot(cx, sx) > 1e-12 else phi_map
+            sig_sm[m] = min(_ARM_HMM_SIG_MAX_DEG, max(_ARM_HMM_SIG_MIN_DEG, sig_circ))
+        results.append({
+            "t_b": seg_bins[s]["t_b"],
+            "th_sm": th_sm,
+            "sig_sm": sig_sm,
+            "w_eff": seg_bins[s]["w_eff"],
+        })
+    return results
 
 
 def _solve_arm_controller_yaw_chains(
@@ -3927,18 +3823,17 @@ def _solve_arm_controller_yaw_chains(
     post_is_sit: np.ndarray,
     post_is_kneel: np.ndarray,
     post_is_lie: np.ndarray,
-) -> None:
-    """Fix B: Solve per-reset-span 6-DOF VR controller arm closure (including rc=0) with existing guards."""
+    obs_mount_clean: np.ndarray | None = None,
+) -> np.ndarray:
+    """Fix B (ref_v3_1): Exact 1D circular multimodal HMM arm yaw closure on S^1 using post-mount CHEST."""
+    solved_arm_mask = np.zeros((len(sub_spans), 2), dtype=bool)
     slot_present = sess["slot_present"]
     nat_conn_all = sess["raw"]["native_connected"]
-    nat_pos_all = sess["raw"]["native_pos"]
     if not np.any(slot_present[7:9]) or not np.any(nat_conn_all[:, 1:3]):
-        return
+        return solved_arm_mask
 
     t_all = sess["t"]
     dt_all = sess["dt"]
-    ph_all = sess["ph"]
-    rh_all = sess["rh"]
     fresh_raw = sess["fresh_raw"]
     bad_global = sess["bad_global"]
     pause_all = sess["raw"]["pause_tracking"].astype(bool)
@@ -3949,251 +3844,130 @@ def _solve_arm_controller_yaw_chains(
     sd = bo["shouldersDistance"]
     l_ua = bo["upperArmLength"]
     l_la = bo["lowerArmLength"]
-    d_ctrl = l_la + 0.11
-    min_vd, max_vd = l_la - 0.06, l_la + 0.18
     max_neck_reach = max(1.45, ws + sd + l_ua + l_la + 0.40)
 
-    tau4 = 1.0 / (2.0 * math.pi * 4.0)
-    z_but = 0.7071067811865476
-    phis_grid = np.radians(np.arange(-180.0, 180.0, 4.0))
-    cos_g = np.cos(phis_grid)
-    sin_g = np.sin(phis_grid)
-    win_s = 12.0
-    half_w = 0.5 * win_s
-    step_eval_s = 2.0
-    overlap_div = win_s / step_eval_s
+    phis = np.radians(np.linspace(-180.0, 180.0, _ARM_HMM_K_GRID, endpoint=False))
+    cos_g = np.cos(phis)
+    sin_g = np.sin(phis)
 
-    for arm_i, arm_k, nc_i, sgn, e_arm in ((0, 7, 1, -1.0, 6), (1, 8, 2, +1.0, 7)):
-        if not slot_present[arm_k] or not np.any(nat_conn_all[:, nc_i]):
-            continue
+    span_geoms = [
+        _prepare_arm_span_geometry(
+            sess, sp, R_aligned[int(sp["s0"]):int(sp["s1"]), 2],
+            pause_all, dead_post_all, bo, ws, sd, l_ua, max_neck_reach,
+        )
+        for sp in sub_spans
+    ]
 
-        for chain_idxs in chains:
-            chain_sps = [sub_spans[idx] for idx in chain_idxs]
-            S = len(chain_sps)
-            seg_obs_list: list[dict[str, Any]] = []
-            any_obs_in_chain = False
+    for ch_sps in chains:
+        ch_geoms = [span_geoms[idx] for idx in ch_sps]
+        d_eff = _estimate_arm_chain_d_eff(ch_geoms, l_ua, l_la)
+        S = len(ch_sps)
+        first_is_reset = (
+            sub_spans[ch_sps[0]]["reset_type"] in ("mounting", "full")
+            and sub_spans[ch_sps[0]]["split_kind"] != "post_strap_shift"
+        )
 
-            for sp in chain_sps:
-                s0, s1 = int(sp["s0"]), int(sp["s1"])
-                t_g = sp["rec"]["t_g"]
-                M = len(t_g)
-                th_obs = np.zeros(M, dtype=np.float64)
-                L_obs = np.zeros(M, dtype=np.float64)
-                obs_loc = np.zeros(M, dtype=bool)
-                n_sub = s1 - s0
-                t_sub = t_all[s0:s1] - t_all[s0]
+        for arm_i, arm_k, nc_i, e_arm in ((0, 7, 1, 6), (1, 8, 2, 7)):
+            if not slot_present[arm_k] or not np.any(nat_conn_all[:, nc_i]):
+                continue
 
-                if n_sub >= 50 and np.any(nat_conn_all[s0:s1, nc_i]):
-                    ph4 = zp_filtfilt_exact(ph_all[s0:s1], t_sub, tau4, z_but, gap_reset_s=0.15)
-                    rh4 = project_so3(
-                        zp_filtfilt_exact(rh_all[s0:s1].reshape(n_sub, 9), t_sub, tau4, z_but, gap_reset_s=0.15).reshape(n_sub, 3, 3)
-                    )
-                    R_ch4 = project_so3(
-                        zp_filtfilt_exact(R_aligned[s0:s1, 2].reshape(n_sub, 9), t_sub, tau4, z_but, gap_reset_s=0.15).reshape(n_sub, 3, 3)
-                    )
-                    p_nk = ph4 + bo["headShift"] * rh4[:, :, 2] - bo["neckLength"] * rh4[:, :, 1]
-
-                    hand_pos = nat_pos_all[s0:s1, nc_i].astype(np.float64)
-                    fin_h = np.all(np.isfinite(hand_pos), axis=-1)
-                    d_neck = np.linalg.norm(hand_pos - p_nk, axis=-1)
-                    ok_h = (
-                        nat_conn_all[s0:s1, nc_i].astype(bool)
-                        & (~bad_global[s0:s1])
-                        & (~pause_all[s0:s1])
-                        & (~dead_post_all[s0:s1])
-                        & fresh_raw[s0:s1, arm_k]
-                        & fresh_raw[s0:s1, 2]
-                        & fin_h
-                        & (np.linalg.norm(hand_pos, axis=-1) > 1e-4)
-                        & (d_neck <= max_neck_reach)
-                    )
-                    idx_h = np.where(ok_h)[0]
-                    if len(idx_h) >= 35:
-                        t_h = t_sub[idx_h]
-                        p_hf = zp_filtfilt_exact(hand_pos[idx_h], t_h, tau4, z_but, gap_reset_s=0.15)
-                        p_sh = p_nk[idx_h] + np.einsum("fij,j->fi", R_ch4[idx_h], [sgn * ws, -sd, 0.0])
-                        R_ua = project_so3(
-                            zp_filtfilt_exact(
-                                sess["R_meas_0"][s0:s1, arm_k][idx_h].reshape(-1, 9), t_h, tau4, z_but, gap_reset_s=0.15
-                            ).reshape(-1, 3, 3)
-                        )
-                        arm_tilt = np.degrees(np.arccos(np.clip(R_ua[:, 1, 1], -1.0, 1.0)))
-                        tilt_p92 = float(np.percentile(arm_tilt, 92))
-                        hp_std = float(np.sqrt(np.mean(np.sum((p_hf - np.mean(p_hf, axis=0)) ** 2, axis=-1))))
-                        h_rel = p_hf - p_sh
-                        rel_std = float(np.sqrt(np.mean(np.sum((h_rel - np.mean(h_rel, axis=0)) ** 2, axis=-1))))
-
-                        if tilt_p92 >= 14.0 and hp_std >= 0.05 and rel_std >= 0.05:
-                            u_arm = -R_ua[:, :, 1]
-                            A_all = h_rel[:, 0] * u_arm[:, 0] + h_rel[:, 2] * u_arm[:, 2]
-                            B_all = h_rel[:, 0] * u_arm[:, 2] - h_rel[:, 2] * u_arm[:, 0]
-                            C_all = np.sum(h_rel * h_rel, axis=-1) + (l_ua * l_ua) - (2.0 * l_ua) * (h_rel[:, 1] * u_arm[:, 1])
-
-                            # Select forearm vs controller grip length d_nom once per span (matching _estimate_arm_mount_epoch phi=0 guard)
-                            stride_s = max(1, len(idx_h) // 1200)
-                            sl_s = slice(None, None, stride_s)
-                            dist_0 = np.sqrt(np.maximum(1e-12, C_all[sl_s] - (2.0 * l_ua) * A_all[sl_s]))
-                            rms_l0 = float(np.sqrt(np.mean(np.minimum(0.20, np.abs(dist_0 - l_la)) ** 2)))
-                            rms_c0 = float(np.sqrt(np.mean(np.minimum(0.20, np.abs(dist_0 - d_ctrl)) ** 2)))
-                            ev_c = _eval_arm_sphere_grid(A_all[sl_s], B_all[sl_s], C_all[sl_s], l_ua, d_ctrl, phis_grid, cos_g, sin_g)
-                            if rms_c0 <= 0.075 and rms_c0 < rms_l0 - 0.005:
-                                d_nom = d_ctrl
-                                ev_span = ev_c
-                            else:
-                                ev_l = _eval_arm_sphere_grid(A_all[sl_s], B_all[sl_s], C_all[sl_s], l_ua, l_la, phis_grid, cos_g, sin_g)
-                                c_ok = (min_vd <= ev_c[5] <= max_vd)
-                                l_ok = (min_vd <= ev_l[5] <= max_vd)
-                                if c_ok and ((not l_ok) or (ev_c[1] <= ev_l[1] + 0.008)):
-                                    d_nom = d_ctrl
-                                    ev_span = ev_c
-                                else:
-                                    d_nom = l_la
-                                    ev_span = ev_l
-
-                            # Per-window sliding sphere-closure observations (step ~ 2.0 s on t_g)
-                            step_m = max(1, int(round(step_eval_s / max(float(t_g[1] - t_g[0]) if M > 1 else 0.5, 0.1))))
-                            n_win_pass = 0
-                            for m in range(0, M, step_m):
-                                tc = float(t_g[m])
-                                w0 = int(np.searchsorted(t_h, tc - half_w, side="left"))
-                                w1 = int(np.searchsorted(t_h, tc + half_w, side="right"))
-                                if w1 - w0 < 25:
-                                    continue
-                                if float(t_h[w1 - 1] - t_h[w0]) < 1.50:
-                                    continue
-                                if float(np.percentile(arm_tilt[w0:w1], 85)) < 14.0:
-                                    continue
-                                p_hw = p_hf[w0:w1]
-                                h_rw = h_rel[w0:w1]
-                                if float(np.sqrt(np.mean(np.sum((p_hw - np.mean(p_hw, axis=0)) ** 2, axis=-1)))) < 0.04:
-                                    continue
-                                if float(np.sqrt(np.mean(np.sum((h_rw - np.mean(h_rw, axis=0)) ** 2, axis=-1)))) < 0.04:
-                                    continue
-
-                                st_w = max(1, (w1 - w0) // 90)
-                                sl_w = slice(w0, w1, st_w)
-                                phi_w, rms_w, c_ext, c_p50, inl_w, med_w, far_gap, d_curv = _eval_arm_sphere_grid(
-                                    A_all[sl_w], B_all[sl_w], C_all[sl_w], l_ua, d_nom, phis_grid, cos_g, sin_g
-                                )
-                                if (
-                                    rms_w <= 0.065
-                                    and inl_w >= 0.55
-                                    and (min_vd <= med_w <= max_vd)
-                                    and c_ext >= 0.025
-                                    and c_p50 >= 0.012
-                                    and far_gap >= 0.006
-                                ):
-                                    sig_w_deg = float(np.clip(3.0 * math.sqrt(max(rms_w, 0.015) / d_curv), 4.0, 15.0))
-                                    var_w = ((sig_w_deg * DEG2RAD) ** 2) * overlap_div
-                                    th_obs[m] = phi_w
-                                    L_obs[m] = 1.0 / var_w
-                                    obs_loc[m] = True
-                                    n_win_pass += 1
-
-                            # Fallback to span-level sphere closure if slow motion only closes across the full span
-                            if n_win_pass == 0 and float(t_h[-1] - t_h[0]) >= 3.0:
-                                phi_sp, rms_sp, c_ext_sp, c_p50_sp, inl_sp, med_sp, far_gap_sp, d_curv_sp = ev_span
-                                if (
-                                    int(round(inl_sp * len(idx_h))) >= 35
-                                    and inl_sp >= 0.50
-                                    and (min_vd <= med_sp <= max_vd)
-                                    and rms_sp <= 0.065
-                                    and c_ext_sp >= 0.025
-                                    and c_p50_sp >= 0.012
-                                    and far_gap_sp >= 0.006
-                                ):
-                                    act_t = t_h[arm_tilt >= 14.0]
-                                    if len(act_t) >= 10:
-                                        m_act = np.unique(np.clip(np.searchsorted(t_g, act_t, side="left"), 0, M - 1))
-                                        sig_sp_deg = float(np.clip(3.5 * math.sqrt(max(rms_sp, 0.015) / d_curv_sp), 5.0, 15.0))
-                                        # Split span-level info across active grid indices so total span precision matches sig_sp_deg
-                                        l_per_m = (1.0 / ((sig_sp_deg * DEG2RAD) ** 2)) / max(1, len(m_act))
-                                        th_obs[m_act] = phi_sp
-                                        L_obs[m_act] = l_per_m
-                                        obs_loc[m_act] = True
-                                        n_win_pass = len(m_act)
-
-                            if n_win_pass > 0:
-                                any_obs_in_chain = True
-
-                seg_obs_list.append({
-                    "t_g": t_g,
-                    "t_glob_g": float(t_all[s0]) + t_g,
-                    "th_obs": th_obs,
-                    "L_obs": L_obs,
-                    "obs_local": obs_loc,
+            seg_bins: list[dict[str, Any]] = []
+            total_w = 0.0
+            for idx_sp in ch_sps:
+                g = span_geoms[idx_sp]
+                s0 = g["s0"]
+                t_b, ll, w_eff, n_vb, idx_valid = _build_arm_bin_logliks(
+                    g["arms"][arm_k], l_ua, d_eff, cos_g, sin_g
+                )
+                total_w += float(np.sum(w_eff))
+                seg_bins.append({
+                    "t_b": t_b,
+                    "t_glob_b": float(t_all[s0]) + t_b,
+                    "ll": ll,
+                    "w_eff": w_eff,
+                    "n_vb": n_vb,
+                    "idx_valid": idx_valid,
                 })
 
-            if not any_obs_in_chain:
+            if total_w <= 0.0:
                 continue
 
             delta_hw_arm: list[float] = []
             l_diff_arm: list[float] = []
             for r in range(S - 1):
-                b_pre = int(chain_sps[r]["s1"]) - 1
-                b_post = int(chain_sps[r + 1]["s0"])
+                b_pre = int(sub_spans[ch_sps[r]]["s1"]) - 1
+                b_post = int(sub_spans[ch_sps[r + 1]]["s0"])
                 delta_hw_arm.append(float(wrap_rad(sess["psi"][b_post, arm_k] - sess["psi"][b_pre, arm_k])))
                 l_diff_arm.append(float(geodesic_deg(sess["L_mount"][b_pre, arm_k], sess["L_mount"][b_post, arm_k])))
 
-            first_is_reset = (
-                chain_sps[0]["reset_type"] in ("mounting", "full")
-                and chain_sps[0]["split_kind"] != "post_strap_shift"
-            )
-            sm_list = _smooth_1d_arm_chain(seg_obs_list, delta_hw_arm, l_diff_arm, first_is_reset)
+            sm_res = _run_arm_hmm_chain_1d(seg_bins, delta_hw_arm, l_diff_arm, first_is_reset, phis)
 
-            for s, sp in enumerate(chain_sps):
+            for loc_i, idx_sp in enumerate(ch_sps):
+                sp = sub_spans[idx_sp]
                 s0, s1 = int(sp["s0"]), int(sp["s1"])
-                t_g = sp["rec"]["t_g"]
-                ts = sp["prep"]["t"]
-                th_sm, sig_sm, obs_loc = sm_list[s]
-                th_unw = np.unwrap(th_sm)
-                th_full = wrap_rad(np.interp(ts, t_g, th_unw))
-                sig_full = np.interp(ts, t_g, sig_sm)
+                ts = t_all[s0:s1] - t_all[s0]
+                t_b = sm_res[loc_i]["t_b"]
+                th_unw = np.unwrap(sm_res[loc_i]["th_sm"])
+                th_full = wrap_rad(np.interp(ts, t_b, th_unw))
+                sig_full = np.interp(ts, t_b, sm_res[loc_i]["sig_sm"])
 
                 yaw_drift_deg[s0:s1, arm_k] = wrap_deg(th_full * RAD2DEG)
                 sigma_yaw_deg[s0:s1, arm_k] = sig_full
                 Ra_y = rot_y_mat(th_full)
                 R_aligned[s0:s1, arm_k] = np.einsum("fij,fjk->fik", Ra_y, sess["R_meas_0"][s0:s1, arm_k])
                 aw_aligned[s0:s1, arm_k] = np.einsum("fij,fj->fi", Ra_y, sess["a_w_0"][s0:s1, arm_k])
+                solved_arm_mask[idx_sp, arm_i] = True
 
-                # Map observed / bridged controller arm windows to continuous obs_yaw [0, 1]
-                obs_idx = np.where(obs_loc)[0]
+                # Map observed / bridged controller arm bins to continuous obs_yaw [0, 1]
+                w_eff_b = sm_res[loc_i]["w_eff"]
+                sig_b = sm_res[loc_i]["sig_sm"]
+                obs_b = (w_eff_b > 0.0) & (sig_b <= 15.0)
+                obs_idx = np.where(obs_b)[0]
                 if len(obs_idx) > 0:
-                    M_g = len(t_g)
-                    sit_g = sp["rec"]["sit_frac_g"]
-                    lie_g = sp["rec"]["lie_frac_g"]
-                    kneel_g = sp["rec"]["kneel_frac_g"]
-                    is_obs_g = np.zeros(M_g, dtype=bool)
-                    is_br_g = np.zeros(M_g, dtype=bool)
-                    for m in range(M_g):
-                        d_sec = float(np.min(np.abs(t_g[obs_idx] - t_g[m])))
-                        if obs_loc[m] or (d_sec <= half_w and sig_sm[m] <= 8.0 and sit_g[m] < 0.45 and lie_g[m] < 0.25 and kneel_g[m] < 0.45):
-                            is_obs_g[m] = True
-                        elif d_sec <= 15.0 and sig_sm[m] <= 9.0 and sit_g[m] < 0.45 and lie_g[m] < 0.25 and kneel_g[m] < 0.45:
-                            is_br_g[m] = True
-                    m_g = np.clip(np.searchsorted(t_g, ts, side="left"), 0, M_g - 1)
-                    m_prev = np.maximum(0, m_g - 1)
-                    m_near = np.where(np.abs(ts - t_g[m_prev]) < np.abs(ts - t_g[m_g]), m_prev, m_g)
+                    M_b = len(t_b)
+                    is_obs_b = obs_b.copy()
+                    is_br_b = np.zeros(M_b, dtype=bool)
+                    for b in range(M_b):
+                        if not is_obs_b[b]:
+                            d_sec = float(np.min(np.abs(t_b[obs_idx] - t_b[b])))
+                            if d_sec <= 16.0 and sig_b[b] <= 9.0:
+                                is_br_b[b] = True
+                    b_idx = np.clip(np.searchsorted(t_b, ts, side="left"), 0, M_b - 1)
+                    b_prev = np.maximum(0, b_idx - 1)
+                    b_near = np.where(np.abs(ts - t_b[b_prev]) < np.abs(ts - t_b[b_idx]), b_prev, b_idx)
                     snr_obs = np.clip(1.0 - (sig_full / 14.0) ** 2, 0.55, 1.0)
                     snr_br = np.clip(0.80 * (1.0 - sig_full / 12.0), 0.30, 0.78)
-                    oy = np.where(is_obs_g[m_near], snr_obs, np.where(is_br_g[m_near], snr_br, 0.0))
+                    oy = np.where(is_obs_b[b_near], snr_obs, np.where(is_br_b[b_near], snr_br, 0.0))
                     oy *= fresh_raw[s0:s1, arm_k].astype(np.float64) * (~bad_global[s0:s1]).astype(np.float64)
                     oy = np.where(dead_post_all[s0:s1], 0.0, oy)
                     obs_yaw[s0:s1, arm_k] = oy
+                else:
+                    obs_yaw[s0:s1, arm_k] = 0.0
 
-                # Re-solve drift-aligned CH->UA lever arm u_hat on aligned arm frames
+                # Populate honest arm mount observability from Fix B's valid bent-arm frame mask
+                if obs_mount_clean is not None:
+                    om = np.zeros(s1 - s0, dtype=np.float64)
+                    idx_valid = seg_bins[loc_i]["idx_valid"]
+                    if len(idx_valid) > 0:
+                        snr_m = np.clip(1.0 - (sig_full[idx_valid] / 14.0) ** 2, 0.55, 1.0)
+                        snr_m = np.where(sig_full[idx_valid] <= 15.0, snr_m, 0.0)
+                        om[idx_valid] = snr_m
+                        om *= fresh_raw[s0:s1, arm_k].astype(np.float64) * (~bad_global[s0:s1]).astype(np.float64)
+                        om = np.where(dead_post_all[s0:s1] | pause_all[s0:s1], 0.0, om)
+                    obs_mount_clean[s0:s1, arm_k] = om
+
+                # Re-solve drift-aligned CH->UA lever arm u_hat directly in post-mount CHEST frame
                 if s1 - s0 >= 50:
                     m_sp = post_is_upright[s0:s1] & (~bad_global[s0:s1]) & fresh_raw[s0:s1, 2] & fresh_raw[s0:s1, arm_k]
                     if int(np.sum(m_sp)) >= 25:
-                        t_sp = t_all[s0:s1] - t_all[s0]
                         st_sp = np.concatenate([
                             aw_aligned[s0:s1, 2], aw_aligned[s0:s1, arm_k],
                             R_aligned[s0:s1, 2].reshape(-1, 9), R_aligned[s0:s1, arm_k].reshape(-1, 9),
                         ], axis=-1)
-                        f_sp = zp_svf4(st_sp, t_sp, fc_hz=4.2, gap_reset_s=0.15)
+                        f_sp = zp_svf4(st_sp, ts, fc_hz=4.2, gap_reset_s=0.15)
                         a2_f, aa_f = f_sp[:, 0:3], f_sp[:, 3:6]
-                        k2_f = central_d2_nonuniform(f_sp[:, 6:15].reshape(-1, 3, 3), t_sp, gap_reset_s=0.15)
-                        ka_f = central_d2_nonuniform(f_sp[:, 15:24].reshape(-1, 3, 3), t_sp, gap_reset_s=0.15)
+                        k2_f = central_d2_nonuniform(f_sp[:, 6:15].reshape(-1, 3, 3), ts, gap_reset_s=0.15)
+                        ka_f = central_d2_nonuniform(f_sp[:, 15:24].reshape(-1, 3, 3), ts, gap_reset_s=0.15)
                         A_e = np.concatenate([k2_f[m_sp], -ka_f[m_sp]], axis=-1)
                         y_e = aa_f[m_sp] - a2_f[m_sp]
                         dt_e = dt_all[s0:s1][m_sp]
@@ -4209,6 +3983,8 @@ def _solve_arm_controller_yaw_chains(
                             rhs_e = np.einsum("m,mri,mr->i", cw_e, A_e, y_e) + lam_e * u_pr
                             u_e = np.linalg.solve(G_e, rhs_e)
                         u_hat_arr[s0:s1, e_arm] = u_e[None, :]
+
+    return solved_arm_mask
 
 
 # ---------------------------------------------------------------------------
@@ -4455,23 +4231,6 @@ def reconstruct_reference(
             "u_min_eig": {EDGES[e][3]: round(float(rec_s["u_eigs"][e]), 2) for e in range(9)},
         })
 
-    # Fix B: Per-reset-span 6-DOF VR controller arm yaw closure (including rc=0)
-    _solve_arm_controller_yaw_chains(
-        sess,
-        sub_spans,
-        yaw_reset_chains,
-        R_aligned,
-        aw_aligned,
-        yaw_drift_deg,
-        sigma_yaw_deg,
-        obs_yaw,
-        u_hat_arr,
-        post_is_upright,
-        post_is_sit,
-        post_is_kneel,
-        post_is_lie,
-    )
-
     # Re-mirror 6T WAIST after yaw alignment and keep absent arms synced cleanly to CHEST
     if mode_6t:
         R_aligned[:, 1] = R_aligned[:, 0]
@@ -4495,7 +4254,7 @@ def reconstruct_reference(
             np.percentile(np.minimum(fk_pre["tail_pos"][:, 10, 1], fk_pre["tail_pos"][:, 11, 1]), 5)
         )
 
-    # Non-causal clean-window mounting estimation + exact SO(3) & u_hat frame rotation (0.000 mm stretch)
+    # Non-causal clean-window mounting estimation for torso/legs (0..6) first so Fix B uses post-mount CHEST
     m_ref_deg, obs_mount_clean, mount_shift_events = _estimate_offline_mounting(
         sess,
         sub_spans,
@@ -4508,37 +4267,53 @@ def reconstruct_reference(
         sigma_yaw_deg,
         stand_hmd_y,
         detect_strap_shifts=detect_strap_shifts,
-        yaw_drift_deg=yaw_drift_deg,
-        u_hat_arr=u_hat_arr,
-        post_is_upright=post_is_upright,
         y_floor_m=y_floor_pre,
     )
     if mount_shift_events:
         strap_shift_events.extend(mount_shift_events)
         strap_shift_events.sort(key=lambda ev: ev["t_s"])
 
+    # Apply exact SO(3) & u_hat mounting rotation for torso/legs (0..6) before Fix B arm closure
     m_apply_rad = np.radians(m_ref_deg)
     if mode_6t:
         m_apply_rad[:, 1] = m_apply_rad[:, 0]
-    for k_arm in (7, 8):
-        if not slot_present[k_arm]:
-            m_apply_rad[:, k_arm] = m_apply_rad[:, 2]
-
-    for k in range(9):
+    for k in range(7):
         if np.any(m_apply_rad[:, k] != 0.0):
             R_aligned[:, k] = np.einsum("fij,fjk->fik", R_aligned[:, k], rot_y_mat(-m_apply_rad[:, k]))
     for ei, (_, p_e, c_e, _) in enumerate(EDGES):
-        if np.any(m_apply_rad[:, p_e] != 0.0):
+        if p_e < 7 and np.any(m_apply_rad[:, p_e] != 0.0):
             u_hat_arr[:, ei, :3] = np.einsum("fij,fj->fi", rot_y_mat(m_apply_rad[:, p_e]), u_hat_arr[:, ei, :3])
-        if np.any(m_apply_rad[:, c_e] != 0.0):
+        if c_e < 7 and np.any(m_apply_rad[:, c_e] != 0.0):
             u_hat_arr[:, ei, 3:] = np.einsum("fij,fj->fi", rot_y_mat(m_apply_rad[:, c_e]), u_hat_arr[:, ei, 3:])
     if np.any(m_apply_rad[:, 2] != 0.0):
         u_ch_arr = np.einsum("fij,fj->fi", rot_y_mat(m_apply_rad[:, 2]), u_ch_arr)
     if mode_6t:
         R_aligned[:, 1] = R_aligned[:, 0]
+
+    # Fix B (ref_v3_1): 1D circular multimodal HMM arm yaw closure on S^1 using post-mount CHEST R_aligned[:, 2]
+    _solve_arm_controller_yaw_chains(
+        sess,
+        sub_spans,
+        yaw_reset_chains,
+        R_aligned,
+        aw_aligned,
+        yaw_drift_deg,
+        sigma_yaw_deg,
+        obs_yaw,
+        u_hat_arr,
+        post_is_upright,
+        post_is_sit,
+        post_is_kneel,
+        post_is_lie,
+        obs_mount_clean=obs_mount_clean,
+    )
+
+    # Mirror absent arms cleanly to post-mount CHEST
     for k_arm in (7, 8):
         if not slot_present[k_arm]:
+            m_apply_rad[:, k_arm] = m_apply_rad[:, 2]
             R_aligned[:, k_arm] = R_aligned[:, 2]
+            aw_aligned[:, k_arm] = aw_aligned[:, 2]
 
     # -----------------------------------------------------------------------
     # Pass 3: Offline 4-Step DCS + 0.75 s V2/D2_B2 Sphere + [5, 14] Hz Wobble + Banded SO(3) MAP
