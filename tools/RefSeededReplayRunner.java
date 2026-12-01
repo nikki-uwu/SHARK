@@ -938,7 +938,7 @@ public final class RefSeededReplayRunner {
                         skel.getHeadBone().updateWithConstraints(false);
                     }
                     mgr.applySpineIk(nowNs);
-                    if (enforceConstraints && mgr.isSpineIkActive()) {
+                    if (enforceConstraints && mgr.didSpineIkModifyBones()) {
                         skel.getHeadBone().updateWithConstraints(false);
                     }
                     MH_SKEL_UPDATE_COMPUTED_TRACKERS.invokeExact(skel);

@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "generated_utc": "2026-12-01T21:57:25.007149+00:00",
+  "generated_utc": "2026-12-01T23:28:44.564198+00:00",
   "mode": "all_sessions",
   "layout": 9,
   "stride": 1,
@@ -371,7 +371,7 @@
       "unit": "cm",
       "agg": "max",
       "n_recordings": 24,
-      "value": 32.8692
+      "value": 32.8691
     },
     "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.mean": {
       "kpi": "KPI-EXT",
@@ -2059,7 +2059,7 @@
       "unit": "count",
       "agg": "sum",
       "n_recordings": 28,
-      "value": 273.0
+      "value": 279.0
     },
     "kpi11_c0_max_dq_dt_deg_s": {
       "kpi": "KPI-11",
@@ -2091,7 +2091,7 @@
       "unit": "%",
       "agg": "max",
       "n_recordings": 28,
-      "value": 0.03862
+      "value": 0.03633
     },
     "kpi11_c0_step_err_ge_10deg": {
       "kpi": "KPI-11",
@@ -2099,7 +2099,7 @@
       "unit": "count",
       "agg": "sum",
       "n_recordings": 28,
-      "value": 460.0
+      "value": 442.0
     },
     "kpi11_live_nan_count": {
       "kpi": "KPI-11",
@@ -2131,7 +2131,7 @@
       "unit": "mm",
       "agg": "max",
       "n_recordings": 28,
-      "value": 0.000542
+      "value": 0.000531
     },
     "kpi11_max_ref_stretch_mm": {
       "kpi": "KPI-11",
@@ -2147,7 +2147,7 @@
       "unit": "count",
       "agg": "sum",
       "n_recordings": 28,
-      "value": 271.0
+      "value": 261.0
     },
     "kpi11_nan_count": {
       "kpi": "KPI-11",
@@ -2339,7 +2339,7 @@
       "unit": "deg",
       "agg": "mean",
       "n_recordings": 28,
-      "value": 9.607182
+      "value": 9.590814
     },
     "kpi1_obs_yaw_p95_deg": {
       "kpi": "KPI-1",
@@ -2347,7 +2347,7 @@
       "unit": "deg",
       "agg": "mean",
       "n_recordings": 28,
-      "value": 27.2942
+      "value": 27.296589
     },
     "kpi1_reset_delta_psi_max_deg": {
       "kpi": "KPI-1",
@@ -2683,7 +2683,7 @@
       "unit": "cm",
       "agg": "mean",
       "n_recordings": 28,
-      "value": 5.636846
+      "value": 5.657718
     },
     "kpi5_pose_body_mean_deg": {
       "kpi": "KPI-5",
@@ -2691,7 +2691,7 @@
       "unit": "deg",
       "agg": "mean",
       "n_recordings": 28,
-      "value": 12.249754
+      "value": 12.232454
     },
     "kpi5_pose_body_p95_cm": {
       "kpi": "KPI-5",
@@ -2699,7 +2699,7 @@
       "unit": "cm",
       "agg": "mean",
       "n_recordings": 28,
-      "value": 12.722111
+      "value": 12.761182
     },
     "kpi5_pose_body_p95_deg": {
       "kpi": "KPI-5",
@@ -2707,7 +2707,7 @@
       "unit": "deg",
       "agg": "mean",
       "n_recordings": 28,
-      "value": 28.682321
+      "value": 28.68575
     },
     "kpi5_tilt_p95_deg": {
       "kpi": "KPI-5",
@@ -2715,7 +2715,7 @@
       "unit": "deg",
       "agg": "mean",
       "n_recordings": 28,
-      "value": 5.980364
+      "value": 5.98375
     },
     "kpi6_r_lock_mount_pct": {
       "kpi": "KPI-6",
@@ -3093,7 +3093,7 @@
       "rec_id": "rec_2026-11-23_095645.slimebin",
       "n_frames": 9828,
       "dur_s": 61.799,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi5_e_floor_abs_cm": 89.4122,
         "kpi5_e_floor_mean_cm": 74.5189,
@@ -3167,11 +3167,11 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
-        "kpi11_max_live_stretch_mm": 0.000282,
+        "kpi11_max_live_stretch_mm": 0.00029,
         "kpi11_live_vs_ref_stretch_mm": 204.984095,
         "kpi11_live_nan_count": 0.0,
         "kpi8_false_alarm_count": 0.0,
-        "kpi1_obs_yaw_mean_deg": 86.0415,
+        "kpi1_obs_yaw_mean_deg": 86.0451,
         "kpi1_obs_yaw_p95_deg": 154.4904,
         "kpi1_obs_yaw_max_deg": 179.9717,
         "kpi5_pose_body_mean_deg": 96.7198,
@@ -3920,7 +3920,7 @@
         },
         "pillar_d": {
           "max_stretch_mm": 204.984095,
-          "live_internal_stretch_mm": 0.000282,
+          "live_internal_stretch_mm": 0.00029,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 174407,
@@ -3940,7 +3940,7 @@
       "rec_id": "rec_2026-11-23_095834.slimebin",
       "n_frames": 67185,
       "dur_s": 928.025,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 1.8365,
         "kpi2_b_pcb_err_mu_dpm": -0.0823,
@@ -3992,13 +3992,13 @@
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_FOOT.sigma": 1.3494,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_KNEE.max": 7.9725,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_KNEE.mean": 2.0587,
-        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_KNEE.p95": 4.9736,
+        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_KNEE.p95": 4.9735,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_KNEE.sigma": 1.3724,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.max": 7.916,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.mean": 2.1022,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.p95": 4.5921,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.sigma": 1.2408,
-        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.max": 6.5635,
+        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.max": 6.5634,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.mean": 1.7879,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.p95": 3.7682,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.sigma": 1.0362,
@@ -4046,7 +4046,7 @@
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.NECK->UCH.sigma": 1.3499,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.max": 4.7069,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.mean": 0.2946,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.p95": 1.8855,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.p95": 1.8856,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.sigma": 0.7042,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_KNEE.max": 13.4551,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_KNEE.mean": 4.4947,
@@ -4260,21 +4260,21 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
-        "kpi11_max_live_stretch_mm": 0.000336,
-        "kpi11_live_vs_ref_stretch_mm": 0.000197,
+        "kpi11_max_live_stretch_mm": 0.000301,
+        "kpi11_live_vs_ref_stretch_mm": 0.000192,
         "kpi11_live_nan_count": 0.0,
         "kpi2_e_drift_rms_dpm": 0.958,
         "kpi8_false_alarm_count": 1.0,
-        "kpi1_obs_yaw_mean_deg": 2.6051,
+        "kpi1_obs_yaw_mean_deg": 2.6038,
         "kpi1_obs_yaw_p95_deg": 7.4039,
-        "kpi1_obs_yaw_max_deg": 86.1454,
-        "kpi5_pose_body_mean_deg": 3.3937,
+        "kpi1_obs_yaw_max_deg": 83.6805,
+        "kpi5_pose_body_mean_deg": 3.3925,
         "kpi5_pose_body_p95_deg": 8.8093,
-        "kpi5_pose_body_max_deg": 86.1454,
+        "kpi5_pose_body_max_deg": 83.6805,
         "kpi5_tilt_p95_deg": 1.4411,
-        "kpi5_pose_body_mean_cm": 0.9343,
+        "kpi5_pose_body_mean_cm": 0.9338,
         "kpi5_pose_body_p95_cm": 2.914,
-        "kpi5_pose_body_max_cm": 51.9688,
+        "kpi5_pose_body_max_cm": 50.6442,
         "kpi11_nan_count": 0.0,
         "kpi11_max_ref_stretch_mm": 0.0,
         "kpi11_unexplained_flips": 0.0,
@@ -5082,7 +5082,7 @@
                   "n": 19042,
                   "mean": 0.2946,
                   "sigma": 0.7042,
-                  "p95": 1.8855,
+                  "p95": 1.8856,
                   "max": 4.7069
                 },
                 "L_THIGH->L_KNEE": {
@@ -5149,7 +5149,7 @@
                   "n": 20746,
                   "mean": 2.0587,
                   "sigma": 1.3724,
-                  "p95": 4.9736,
+                  "p95": 4.9735,
                   "max": 7.9725
                 },
                 "R_KNEE": {
@@ -5157,7 +5157,7 @@
                   "mean": 1.7879,
                   "sigma": 1.0362,
                   "p95": 3.7682,
-                  "max": 6.5635
+                  "max": 6.5634
                 },
                 "L_FOOT": {
                   "n": 18727,
@@ -5549,8 +5549,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000197,
-          "live_internal_stretch_mm": 0.000336,
+          "max_stretch_mm": 0.000192,
+          "live_internal_stretch_mm": 0.000301,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 1188198,
@@ -5570,7 +5570,7 @@
       "rec_id": "rec_2026-11-23_102938.slimebin",
       "n_frames": 46617,
       "dur_s": 660.537,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi3_e_mount_max_deg": 8.5296,
         "kpi3_e_mount_mu_deg": 0.1138,
@@ -5608,7 +5608,7 @@
         "kpi5_e_end_xyz_mean_cm": 2.2435,
         "kpi5_e_end_xyz_p95_cm": 4.8573,
         "kpi5_e_end_xyz_sigma_cm": 1.4826,
-        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.HIP.max": 4.9577,
+        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.HIP.max": 4.9576,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.HIP.mean": 0.4271,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.HIP.p95": 1.2813,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.HIP.sigma": 0.5501,
@@ -5885,18 +5885,18 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
-        "kpi11_max_live_stretch_mm": 0.000318,
-        "kpi11_live_vs_ref_stretch_mm": 0.000205,
+        "kpi11_max_live_stretch_mm": 0.000319,
+        "kpi11_live_vs_ref_stretch_mm": 0.000199,
         "kpi11_live_nan_count": 0.0,
         "kpi8_false_alarm_count": 0.0,
-        "kpi1_obs_yaw_mean_deg": 6.6888,
+        "kpi1_obs_yaw_mean_deg": 6.6861,
         "kpi1_obs_yaw_p95_deg": 10.3928,
         "kpi1_obs_yaw_max_deg": 180.0,
-        "kpi5_pose_body_mean_deg": 9.0913,
+        "kpi5_pose_body_mean_deg": 9.0886,
         "kpi5_pose_body_p95_deg": 29.4926,
         "kpi5_pose_body_max_deg": 180.0,
         "kpi5_tilt_p95_deg": 5.0598,
-        "kpi5_pose_body_mean_cm": 2.7217,
+        "kpi5_pose_body_mean_cm": 2.7207,
         "kpi5_pose_body_p95_cm": 5.6331,
         "kpi5_pose_body_max_cm": 102.187,
         "kpi11_nan_count": 0.0,
@@ -6572,7 +6572,7 @@
                   "mean": 0.4271,
                   "sigma": 0.5501,
                   "p95": 1.2813,
-                  "max": 4.9577
+                  "max": 4.9576
                 },
                 "L_KNEE": {
                   "n": 18278,
@@ -6953,8 +6953,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000205,
-          "live_internal_stretch_mm": 0.000318,
+          "max_stretch_mm": 0.000199,
+          "live_internal_stretch_mm": 0.000319,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 825716,
@@ -6974,7 +6974,7 @@
       "rec_id": "rec_2026-11-23_105837.slimebin",
       "n_frames": 76799,
       "dur_s": 475.242,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi3_e_mount_max_deg": 18.7281,
         "kpi3_e_mount_mu_deg": 1.4754,
@@ -7029,11 +7029,11 @@
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.p95": 4.973,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.sigma": 1.3917,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.max": 7.6057,
-        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.mean": 1.5384,
+        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.mean": 1.5383,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.p95": 3.9235,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.sigma": 1.1252,
         "kpi5_e_floor_abs_cm": 14.5527,
-        "kpi5_e_floor_mean_cm": 2.0927,
+        "kpi5_e_floor_mean_cm": 2.0926,
         "kpi5_e_floor_p95_cm": 3.7314,
         "kpi5_e_floor_pen_max_cm": 0.854,
         "kpi5_e_floor_pen_p95_cm": 0.0,
@@ -7293,8 +7293,8 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 1.0,
         "kpi11_c0_spike_rate_pct": 7e-05,
-        "kpi11_max_live_stretch_mm": 0.000311,
-        "kpi11_live_vs_ref_stretch_mm": 0.000203,
+        "kpi11_max_live_stretch_mm": 0.000322,
+        "kpi11_live_vs_ref_stretch_mm": 0.000217,
         "kpi11_live_nan_count": 0.0,
         "kpi8_false_alarm_count": 1.0,
         "kpi1_obs_yaw_mean_deg": 2.8371,
@@ -7977,7 +7977,7 @@
                 },
                 "R_KNEE": {
                   "n": 26367,
-                  "mean": 1.5384,
+                  "mean": 1.5383,
                   "sigma": 1.1252,
                   "p95": 3.9235,
                   "max": 7.6057
@@ -8014,7 +8014,7 @@
             },
             "E_floor_cm": {
               "n": 67457,
-              "mean": 2.0927,
+              "mean": 2.0926,
               "sigma": 1.1469,
               "p95": 3.7314,
               "max": 14.5527,
@@ -8354,8 +8354,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000203,
-          "live_internal_stretch_mm": 0.000311,
+          "max_stretch_mm": 0.000217,
+          "live_internal_stretch_mm": 0.000322,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 1364293,
@@ -8375,7 +8375,7 @@
       "rec_id": "rec_2026-11-23_214714.slimebin",
       "n_frames": 106245,
       "dur_s": 648.977,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 0.5014,
         "kpi2_b_pcb_err_mu_dpm": 0.5014,
@@ -8471,7 +8471,7 @@
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.L_THIGH->L_KNEE.mean": 2.8114,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.L_THIGH->L_KNEE.p95": 4.937,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.L_THIGH->L_KNEE.sigma": 1.3956,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.L_THIGH->L_SHIN.max": 10.0638,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.L_THIGH->L_SHIN.max": 10.0639,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.L_THIGH->L_SHIN.mean": 3.3408,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.L_THIGH->L_SHIN.p95": 5.8255,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.L_THIGH->L_SHIN.sigma": 1.6356,
@@ -8697,8 +8697,8 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
-        "kpi11_max_live_stretch_mm": 0.000312,
-        "kpi11_live_vs_ref_stretch_mm": 0.00021,
+        "kpi11_max_live_stretch_mm": 0.000311,
+        "kpi11_live_vs_ref_stretch_mm": 0.000199,
         "kpi11_live_nan_count": 0.0,
         "kpi2_e_drift_rms_dpm": 0.5014,
         "kpi8_false_alarm_count": 0.0,
@@ -9286,7 +9286,7 @@
                   "mean": 3.3408,
                   "sigma": 1.6356,
                   "p95": 5.8255,
-                  "max": 10.0638
+                  "max": 10.0639
                 },
                 "R_THIGH->R_SHIN": {
                   "n": 38222,
@@ -9700,8 +9700,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.00021,
-          "live_internal_stretch_mm": 0.000312,
+          "max_stretch_mm": 0.000199,
+          "live_internal_stretch_mm": 0.000311,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 1899128,
@@ -9721,7 +9721,7 @@
       "rec_id": "rec_2026-11-23_230708.slimebin",
       "n_frames": 1099623,
       "dur_s": 6825.074,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 1.5845,
         "kpi2_b_pcb_err_mu_dpm": -0.2824,
@@ -9771,7 +9771,7 @@
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_FOOT.mean": 2.9152,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_FOOT.p95": 6.8651,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_FOOT.sigma": 2.0917,
-        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_KNEE.max": 13.1461,
+        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_KNEE.max": 13.1462,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_KNEE.mean": 1.681,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_KNEE.p95": 4.0459,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_KNEE.sigma": 1.2526,
@@ -9839,7 +9839,7 @@
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.NECK->UCH.sigma": 1.5145,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.max": 5.4966,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.mean": 0.5015,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.p95": 2.8472,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.p95": 2.8471,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.sigma": 0.9915,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_KNEE.max": 17.5044,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_KNEE.mean": 9.1363,
@@ -10071,8 +10071,8 @@
         "kpi11_c0_live_flip_ge_25deg": 8.0,
         "kpi11_c0_step_err_ge_10deg": 8.0,
         "kpi11_c0_spike_rate_pct": 4e-05,
-        "kpi11_max_live_stretch_mm": 0.000365,
-        "kpi11_live_vs_ref_stretch_mm": 0.000232,
+        "kpi11_max_live_stretch_mm": 0.000373,
+        "kpi11_live_vs_ref_stretch_mm": 0.000235,
         "kpi11_live_nan_count": 0.0,
         "kpi2_e_drift_rms_dpm": 0.7577,
         "kpi8_false_alarm_count": 3.0,
@@ -10083,8 +10083,8 @@
         "kpi5_pose_body_p95_deg": 38.7236,
         "kpi5_pose_body_max_deg": 42.2753,
         "kpi5_tilt_p95_deg": 1.2102,
-        "kpi5_pose_body_mean_cm": 2.2831,
-        "kpi5_pose_body_p95_cm": 9.9703,
+        "kpi5_pose_body_mean_cm": 2.283,
+        "kpi5_pose_body_p95_cm": 9.9702,
         "kpi5_pose_body_max_cm": 42.1236,
         "kpi11_nan_count": 0.0,
         "kpi11_max_ref_stretch_mm": 0.0,
@@ -11054,7 +11054,7 @@
                   "n": 150495,
                   "mean": 0.5015,
                   "sigma": 0.9915,
-                  "p95": 2.8472,
+                  "p95": 2.8471,
                   "max": 5.4966
                 },
                 "L_THIGH->L_KNEE": {
@@ -11122,7 +11122,7 @@
                   "mean": 1.681,
                   "sigma": 1.2526,
                   "p95": 4.0459,
-                  "max": 13.1461
+                  "max": 13.1462
                 },
                 "R_KNEE": {
                   "n": 153169,
@@ -11454,8 +11454,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000232,
-          "live_internal_stretch_mm": 0.000365,
+          "max_stretch_mm": 0.000235,
+          "live_internal_stretch_mm": 0.000373,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 19717498,
@@ -11475,7 +11475,7 @@
       "rec_id": "rec_2026-11-24_032604.slimebin",
       "n_frames": 811605,
       "dur_s": 5033.064,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 8.2897,
         "kpi2_b_pcb_err_mu_dpm": 0.1536,
@@ -11535,7 +11535,7 @@
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HEAD->NECK.mean": 0.0097,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HEAD->NECK.p95": 0.0314,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HEAD->NECK.sigma": 0.0198,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HIP->L_THIGH.max": 17.9201,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HIP->L_THIGH.max": 17.9202,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HIP->L_THIGH.mean": 2.3615,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HIP->L_THIGH.p95": 6.9824,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HIP->L_THIGH.sigma": 1.6948,
@@ -11561,7 +11561,7 @@
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.L_UA->L_LA.sigma": 0.0066,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.NECK->UCH.max": 10.7442,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.NECK->UCH.mean": 2.7555,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.NECK->UCH.p95": 5.6239,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.NECK->UCH.p95": 5.6238,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.NECK->UCH.sigma": 1.8902,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.max": 4.4976,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.mean": 0.1196,
@@ -11581,9 +11581,9 @@
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_UA->R_LA.sigma": 0.0066,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->CHEST.max": 2.4303,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->CHEST.mean": 0.0715,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->CHEST.p95": 0.652,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->CHEST.p95": 0.6519,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->CHEST.sigma": 0.2508,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->L_UA.max": 18.5887,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->L_UA.max": 18.5886,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->L_UA.mean": 15.2876,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->L_UA.p95": 17.7272,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->L_UA.sigma": 1.5315,
@@ -11796,8 +11796,8 @@
         "kpi11_c0_live_flip_ge_25deg": 2.0,
         "kpi11_c0_step_err_ge_10deg": 7.0,
         "kpi11_c0_spike_rate_pct": 5e-05,
-        "kpi11_max_live_stretch_mm": 0.000392,
-        "kpi11_live_vs_ref_stretch_mm": 0.000236,
+        "kpi11_max_live_stretch_mm": 0.000374,
+        "kpi11_live_vs_ref_stretch_mm": 0.000231,
         "kpi11_live_nan_count": 0.0,
         "kpi2_e_drift_rms_dpm": 2.111,
         "kpi8_false_alarm_count": 8.0,
@@ -12573,14 +12573,14 @@
                   "n": 44516,
                   "mean": 2.7555,
                   "sigma": 1.8902,
-                  "p95": 5.6239,
+                  "p95": 5.6238,
                   "max": 10.7442
                 },
                 "UCH->CHEST": {
                   "n": 44516,
                   "mean": 0.0715,
                   "sigma": 0.2508,
-                  "p95": 0.652,
+                  "p95": 0.6519,
                   "max": 2.4303
                 },
                 "CHEST->WAIST": {
@@ -12602,7 +12602,7 @@
                   "mean": 2.3615,
                   "sigma": 1.6948,
                   "p95": 6.9824,
-                  "max": 17.9201
+                  "max": 17.9202
                 },
                 "HIP->R_THIGH": {
                   "n": 30790,
@@ -12658,7 +12658,7 @@
                   "mean": 15.2876,
                   "sigma": 1.5315,
                   "p95": 17.7272,
-                  "max": 18.5887
+                  "max": 18.5886
                 },
                 "UCH->R_UA": {
                   "n": 23216,
@@ -13005,8 +13005,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000236,
-          "live_internal_stretch_mm": 0.000392,
+          "max_stretch_mm": 0.000231,
+          "live_internal_stretch_mm": 0.000374,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 14561229,
@@ -13026,7 +13026,7 @@
       "rec_id": "rec_2026-11-25_020547.slimebin",
       "n_frames": 16165,
       "dur_s": 99.434,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi5_e_end_xyz_max_cm": 7.2744,
         "kpi5_e_end_xyz_mean_cm": 1.777,
@@ -13254,7 +13254,7 @@
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
         "kpi11_max_live_stretch_mm": 0.000317,
-        "kpi11_live_vs_ref_stretch_mm": 0.000199,
+        "kpi11_live_vs_ref_stretch_mm": 0.000181,
         "kpi11_live_nan_count": 0.0,
         "kpi8_false_alarm_count": 1.0,
         "kpi1_obs_yaw_mean_deg": 5.0279,
@@ -14061,7 +14061,7 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000199,
+          "max_stretch_mm": 0.000181,
           "live_internal_stretch_mm": 0.000317,
           "nans": 0,
           "c0_spike_rate": {
@@ -14082,9 +14082,9 @@
       "rec_id": "rec_2026-11-25_025130.slimebin",
       "n_frames": 125879,
       "dur_s": 778.883,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
-        "kpi5_e_floor_abs_cm": 6.1497,
+        "kpi5_e_floor_abs_cm": 6.1498,
         "kpi5_e_floor_mean_cm": 1.8545,
         "kpi5_e_floor_p95_cm": 3.5581,
         "kpi5_e_floor_pen_max_cm": 3.2837,
@@ -14192,8 +14192,8 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
-        "kpi11_max_live_stretch_mm": 0.000342,
-        "kpi11_live_vs_ref_stretch_mm": 0.000215,
+        "kpi11_max_live_stretch_mm": 0.000343,
+        "kpi11_live_vs_ref_stretch_mm": 0.000219,
         "kpi11_live_nan_count": 0.0,
         "kpi8_false_alarm_count": 2.0,
         "kpi1_obs_yaw_mean_deg": 2.9496,
@@ -14847,7 +14847,7 @@
               "mean": 1.8545,
               "sigma": 1.0893,
               "p95": 3.5581,
-              "max": 6.1497,
+              "max": 6.1498,
               "penetration_p95_cm": 0.0,
               "penetration_max_cm": 3.2837
             }
@@ -15031,8 +15031,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000215,
-          "live_internal_stretch_mm": 0.000342,
+          "max_stretch_mm": 0.000219,
+          "live_internal_stretch_mm": 0.000343,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 2238590,
@@ -15052,7 +15052,7 @@
       "rec_id": "rec_2026-11-25_031027.slimebin",
       "n_frames": 483769,
       "dur_s": 2977.5,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 3.687,
         "kpi2_b_pcb_err_mu_dpm": -0.6243,
@@ -15148,7 +15148,7 @@
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.L_THIGH->L_KNEE.mean": 1.2293,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.L_THIGH->L_KNEE.p95": 4.2122,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.L_THIGH->L_KNEE.sigma": 1.2856,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.L_THIGH->L_SHIN.max": 22.5928,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.L_THIGH->L_SHIN.max": 22.5927,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.L_THIGH->L_SHIN.mean": 1.4958,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.L_THIGH->L_SHIN.p95": 5.14,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.L_THIGH->L_SHIN.sigma": 1.5384,
@@ -15374,8 +15374,8 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
-        "kpi11_max_live_stretch_mm": 0.000431,
-        "kpi11_live_vs_ref_stretch_mm": 0.00026,
+        "kpi11_max_live_stretch_mm": 0.000444,
+        "kpi11_live_vs_ref_stretch_mm": 0.000256,
         "kpi11_live_nan_count": 0.0,
         "kpi2_e_drift_rms_dpm": 1.4962,
         "kpi8_false_alarm_count": 21.0,
@@ -16084,7 +16084,7 @@
                   "mean": 1.4958,
                   "sigma": 1.5384,
                   "p95": 5.14,
-                  "max": 22.5928
+                  "max": 22.5927
                 },
                 "R_THIGH->R_SHIN": {
                   "n": 44377,
@@ -16480,8 +16480,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.00026,
-          "live_internal_stretch_mm": 0.000431,
+          "max_stretch_mm": 0.000256,
+          "live_internal_stretch_mm": 0.000444,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 8693102,
@@ -16501,11 +16501,11 @@
       "rec_id": "rec_2026-11-25_043013.slimebin",
       "n_frames": 37774,
       "dur_s": 232.642,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi5_e_end_xyz_max_cm": 6.1562,
         "kpi5_e_end_xyz_mean_cm": 1.0734,
-        "kpi5_e_end_xyz_p95_cm": 2.8139,
+        "kpi5_e_end_xyz_p95_cm": 2.814,
         "kpi5_e_end_xyz_sigma_cm": 0.8817,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.HIP.max": 1.0673,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.HIP.mean": 0.4042,
@@ -16712,8 +16712,8 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
-        "kpi11_max_live_stretch_mm": 0.000391,
-        "kpi11_live_vs_ref_stretch_mm": 0.000231,
+        "kpi11_max_live_stretch_mm": 0.000404,
+        "kpi11_live_vs_ref_stretch_mm": 0.00025,
         "kpi11_live_nan_count": 0.0,
         "kpi8_false_alarm_count": 2.0,
         "kpi1_obs_yaw_mean_deg": 2.4467,
@@ -17317,7 +17317,7 @@
                 "n": 5832,
                 "mean": 1.0734,
                 "sigma": 0.8817,
-                "p95": 2.8139,
+                "p95": 2.814,
                 "max": 6.1562
               },
               "per_effector": {
@@ -17561,8 +17561,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000231,
-          "live_internal_stretch_mm": 0.000391,
+          "max_stretch_mm": 0.00025,
+          "live_internal_stretch_mm": 0.000404,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 672295,
@@ -17582,7 +17582,7 @@
       "rec_id": "rec_2026-11-25_072652.slimebin",
       "n_frames": 604998,
       "dur_s": 3730.26,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 2.8058,
         "kpi2_b_pcb_err_mu_dpm": 0.5563,
@@ -17939,8 +17939,8 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 7.0,
         "kpi11_c0_spike_rate_pct": 6e-05,
-        "kpi11_max_live_stretch_mm": 0.000542,
-        "kpi11_live_vs_ref_stretch_mm": 0.000314,
+        "kpi11_max_live_stretch_mm": 0.000531,
+        "kpi11_live_vs_ref_stretch_mm": 0.000303,
         "kpi11_live_nan_count": 0.0,
         "kpi2_e_drift_rms_dpm": 1.0115,
         "kpi8_false_alarm_count": 8.0,
@@ -19027,8 +19027,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000314,
-          "live_internal_stretch_mm": 0.000542,
+          "max_stretch_mm": 0.000303,
+          "live_internal_stretch_mm": 0.000531,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 10800988,
@@ -19048,14 +19048,14 @@
       "rec_id": "rec_2026-11-26_034031.slimebin",
       "n_frames": 34810,
       "dur_s": 215.276,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
-        "kpi5_e_floor_abs_cm": 15.4456,
-        "kpi5_e_floor_mean_cm": 11.573,
-        "kpi5_e_floor_p95_cm": 13.4859,
+        "kpi5_e_floor_abs_cm": 15.4469,
+        "kpi5_e_floor_mean_cm": 11.5731,
+        "kpi5_e_floor_p95_cm": 13.4855,
         "kpi5_e_floor_pen_max_cm": 0.0,
         "kpi5_e_floor_pen_p95_cm": 0.0,
-        "kpi5_e_floor_sigma_cm": 2.5828,
+        "kpi5_e_floor_sigma_cm": 2.5823,
         "kpi7_f_pull_hold_ah_deg": 0.004,
         "kpi7_f_pull_hold_app_deg": 0.016,
         "kpi7_f_pull_hold_rate_dpm": 0.064,
@@ -19101,7 +19101,7 @@
         "kpi9_d_freeze_cm": 0.0,
         "kpi9_d_freeze_deg": 0.0,
         "kpi9_d_freeze_yank_cm": 0.123,
-        "kpi9_d_freeze_yank_deg": 0.528,
+        "kpi9_d_freeze_yank_deg": 0.526,
         "kpi8_recenter_fp_on_freeze": 0.0,
         "kpi8_recenter_stab_false_clean": 0.0,
         "kpi8_recenter_triggers_status": 0.0,
@@ -19117,22 +19117,22 @@
         "kpi11_c0_max_live_step_deg": 179.999,
         "kpi11_c0_max_step_err_deg": 179.986,
         "kpi11_c0_live_flip_ge_25deg": 75.0,
-        "kpi11_c0_step_err_ge_10deg": 83.0,
-        "kpi11_c0_spike_rate_pct": 0.01326,
-        "kpi11_max_live_stretch_mm": 0.000329,
-        "kpi11_live_vs_ref_stretch_mm": 135.252965,
+        "kpi11_c0_step_err_ge_10deg": 85.0,
+        "kpi11_c0_spike_rate_pct": 0.01358,
+        "kpi11_max_live_stretch_mm": 0.000325,
+        "kpi11_live_vs_ref_stretch_mm": 135.252987,
         "kpi11_live_nan_count": 0.0,
         "kpi8_false_alarm_count": 1.0,
-        "kpi1_obs_yaw_mean_deg": 9.0091,
-        "kpi1_obs_yaw_p95_deg": 42.8982,
+        "kpi1_obs_yaw_mean_deg": 9.0095,
+        "kpi1_obs_yaw_p95_deg": 42.8987,
         "kpi1_obs_yaw_max_deg": 94.9377,
-        "kpi5_pose_body_mean_deg": 28.9583,
-        "kpi5_pose_body_p95_deg": 43.6182,
+        "kpi5_pose_body_mean_deg": 28.9592,
+        "kpi5_pose_body_p95_deg": 43.6294,
         "kpi5_pose_body_max_deg": 94.9377,
         "kpi5_tilt_p95_deg": 17.8071,
-        "kpi5_pose_body_mean_cm": 13.4351,
+        "kpi5_pose_body_mean_cm": 13.4358,
         "kpi5_pose_body_p95_cm": 26.4538,
-        "kpi5_pose_body_max_cm": 40.0718,
+        "kpi5_pose_body_max_cm": 40.0809,
         "kpi11_nan_count": 0.0,
         "kpi11_max_ref_stretch_mm": 0.0,
         "kpi11_unexplained_flips": 0.0,
@@ -19140,7 +19140,7 @@
         "kpi11_unexplained_spikes": 0.0,
         "kpi11_unexplained_causal_yaw": 4.0,
         "kpi11_unexplained_top1": 0.0,
-        "kpi11_n_step_ge_40deg": 66.0,
+        "kpi11_n_step_ge_40deg": 64.0,
         "kpi11_max_live_step_deg": 180.0
       },
       "raw_kpis": {
@@ -19684,10 +19684,10 @@
             },
             "E_floor_cm": {
               "n": 32190,
-              "mean": 11.573,
-              "sigma": 2.5828,
-              "p95": 13.4859,
-              "max": 15.4456,
+              "mean": 11.5731,
+              "sigma": 2.5823,
+              "p95": 13.4855,
+              "max": 15.4469,
               "penetration_p95_cm": 0.0,
               "penetration_max_cm": 0.0
             }
@@ -19848,7 +19848,7 @@
               "stale_slot_frames": 356,
               "peak_pose_err_deg": 0.0,
               "peak_pos_err_cm": 0.0,
-              "peak_yank_deg": 0.528,
+              "peak_yank_deg": 0.526,
               "peak_yank_cm": 0.123,
               "hmd_stall_frames": 0,
               "hmd_stall_peak_step_deg": 0.0
@@ -19871,14 +19871,14 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 135.252965,
-          "live_internal_stretch_mm": 0.000329,
+          "max_stretch_mm": 135.252987,
+          "live_internal_stretch_mm": 0.000325,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 626120,
-            "n_step_err_ge_10deg": 83,
+            "n_step_err_ge_10deg": 85,
             "n_live_flip_ge_25deg": 75,
-            "rate_pct": 0.01326,
+            "rate_pct": 0.01358,
             "max_clean_step_err_deg": 179.986,
             "max_clean_live_step_deg": 179.999,
             "max_clean_dq_dt_deg_s": 32612.4
@@ -19892,7 +19892,7 @@
       "rec_id": "rec_2026-11-26_074153.slimebin",
       "n_frames": 48872,
       "dur_s": 301.935,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi3_e_mount_max_deg": 3.1421,
         "kpi3_e_mount_mu_deg": -1.1499,
@@ -19934,12 +19934,12 @@
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.mean": 1.2185,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.p95": 2.5886,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.sigma": 0.7597,
-        "kpi5_e_floor_abs_cm": 17.2546,
-        "kpi5_e_floor_mean_cm": 7.149,
-        "kpi5_e_floor_p95_cm": 11.4586,
+        "kpi5_e_floor_abs_cm": 17.2678,
+        "kpi5_e_floor_mean_cm": 7.163,
+        "kpi5_e_floor_p95_cm": 11.4915,
         "kpi5_e_floor_pen_max_cm": 6.5963,
         "kpi5_e_floor_pen_p95_cm": 0.0,
-        "kpi5_e_floor_sigma_cm": 4.3449,
+        "kpi5_e_floor_sigma_cm": 4.3546,
         "kpi5_e_local_rot_max_deg": 11.6686,
         "kpi5_e_local_rot_mean_deg": 2.8724,
         "kpi5_e_local_rot_p95_deg": 9.7437,
@@ -20095,26 +20095,26 @@
         "kpi8_swap_ever_flagged": 0.0,
         "kpi8_swap_flag_frames": 0.0,
         "kpi8_swap_rising_events": 0.0,
-        "kpi11_c0_max_dq_dt_deg_s": 23984.6,
-        "kpi11_c0_max_live_step_deg": 121.598,
-        "kpi11_c0_max_step_err_deg": 120.745,
-        "kpi11_c0_live_flip_ge_25deg": 178.0,
-        "kpi11_c0_step_err_ge_10deg": 338.0,
-        "kpi11_c0_spike_rate_pct": 0.03862,
+        "kpi11_c0_max_dq_dt_deg_s": 23938.1,
+        "kpi11_c0_max_live_step_deg": 121.645,
+        "kpi11_c0_max_step_err_deg": 120.234,
+        "kpi11_c0_live_flip_ge_25deg": 184.0,
+        "kpi11_c0_step_err_ge_10deg": 318.0,
+        "kpi11_c0_spike_rate_pct": 0.03633,
         "kpi11_max_live_stretch_mm": 0.000276,
         "kpi11_live_vs_ref_stretch_mm": 0.000143,
         "kpi11_live_nan_count": 0.0,
         "kpi8_false_alarm_count": 1.0,
-        "kpi1_obs_yaw_mean_deg": 44.7621,
-        "kpi1_obs_yaw_p95_deg": 108.565,
-        "kpi1_obs_yaw_max_deg": 170.4292,
-        "kpi5_pose_body_mean_deg": 52.795,
-        "kpi5_pose_body_p95_deg": 108.9234,
-        "kpi5_pose_body_max_deg": 170.4292,
-        "kpi5_tilt_p95_deg": 50.827,
-        "kpi5_pose_body_mean_cm": 15.9993,
-        "kpi5_pose_body_p95_cm": 42.9472,
-        "kpi5_pose_body_max_cm": 64.4756,
+        "kpi1_obs_yaw_mean_deg": 44.3038,
+        "kpi1_obs_yaw_p95_deg": 108.6314,
+        "kpi1_obs_yaw_max_deg": 170.3788,
+        "kpi5_pose_body_mean_deg": 52.3136,
+        "kpi5_pose_body_p95_deg": 109.0083,
+        "kpi5_pose_body_max_deg": 170.3788,
+        "kpi5_tilt_p95_deg": 50.9218,
+        "kpi5_pose_body_mean_cm": 16.5846,
+        "kpi5_pose_body_p95_cm": 44.0413,
+        "kpi5_pose_body_max_cm": 64.3682,
         "kpi11_nan_count": 0.0,
         "kpi11_max_ref_stretch_mm": 0.0,
         "kpi11_unexplained_flips": 1.0,
@@ -20122,8 +20122,8 @@
         "kpi11_unexplained_spikes": 0.0,
         "kpi11_unexplained_causal_yaw": 14.0,
         "kpi11_unexplained_top1": 1.0,
-        "kpi11_n_step_ge_40deg": 172.0,
-        "kpi11_max_live_step_deg": 121.6
+        "kpi11_n_step_ge_40deg": 164.0,
+        "kpi11_max_live_step_deg": 121.65
       },
       "raw_kpis": {
         "meta": {
@@ -20697,10 +20697,10 @@
             },
             "E_floor_cm": {
               "n": 46451,
-              "mean": 7.149,
-              "sigma": 4.3449,
-              "p95": 11.4586,
-              "max": 17.2546,
+              "mean": 7.163,
+              "sigma": 4.3546,
+              "p95": 11.4915,
+              "max": 17.2678,
               "penetration_p95_cm": 0.0,
               "penetration_max_cm": 6.5963
             }
@@ -20933,12 +20933,12 @@
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 875276,
-            "n_step_err_ge_10deg": 338,
-            "n_live_flip_ge_25deg": 178,
-            "rate_pct": 0.03862,
-            "max_clean_step_err_deg": 120.745,
-            "max_clean_live_step_deg": 121.598,
-            "max_clean_dq_dt_deg_s": 23984.6
+            "n_step_err_ge_10deg": 318,
+            "n_live_flip_ge_25deg": 184,
+            "rate_pct": 0.03633,
+            "max_clean_step_err_deg": 120.234,
+            "max_clean_live_step_deg": 121.645,
+            "max_clean_dq_dt_deg_s": 23938.1
           }
         }
       }
@@ -20949,7 +20949,7 @@
       "rec_id": "rec_2026-11-26_231106.slimebin",
       "n_frames": 122950,
       "dur_s": 757.741,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 2.1874,
         "kpi2_b_pcb_err_mu_dpm": -1.0646,
@@ -21255,8 +21255,8 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
-        "kpi11_max_live_stretch_mm": 0.000372,
-        "kpi11_live_vs_ref_stretch_mm": 0.000216,
+        "kpi11_max_live_stretch_mm": 0.000371,
+        "kpi11_live_vs_ref_stretch_mm": 0.000202,
         "kpi11_live_nan_count": 0.0,
         "kpi2_e_drift_rms_dpm": 1.4669,
         "kpi8_false_alarm_count": 3.0,
@@ -22190,8 +22190,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000216,
-          "live_internal_stretch_mm": 0.000372,
+          "max_stretch_mm": 0.000202,
+          "live_internal_stretch_mm": 0.000371,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 2180199,
@@ -22211,7 +22211,7 @@
       "rec_id": "rec_2026-11-26_234658.slimebin",
       "n_frames": 39212,
       "dur_s": 243.376,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi3_e_mount_max_deg": 4.3611,
         "kpi3_e_mount_mu_deg": -0.5674,
@@ -22249,7 +22249,7 @@
         "kpi5_e_end_xyz_mean_cm": 5.5582,
         "kpi5_e_end_xyz_p95_cm": 9.7367,
         "kpi5_e_end_xyz_sigma_cm": 3.0886,
-        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.HIP.max": 4.4795,
+        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.HIP.max": 4.4796,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.HIP.mean": 1.2511,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.HIP.p95": 1.7733,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.HIP.sigma": 0.3987,
@@ -22327,7 +22327,7 @@
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->CHEST.mean": 0.0598,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->CHEST.p95": 0.0187,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->CHEST.sigma": 0.522,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.WAIST->HIP.max": 17.312,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.WAIST->HIP.max": 17.3121,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.WAIST->HIP.mean": 8.5658,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.WAIST->HIP.p95": 16.9805,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.WAIST->HIP.sigma": 5.6568,
@@ -22519,15 +22519,15 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
-        "kpi11_max_live_stretch_mm": 0.00031,
-        "kpi11_live_vs_ref_stretch_mm": 0.000188,
+        "kpi11_max_live_stretch_mm": 0.000327,
+        "kpi11_live_vs_ref_stretch_mm": 0.000185,
         "kpi11_live_nan_count": 0.0,
         "kpi8_false_alarm_count": 1.0,
         "kpi1_obs_yaw_mean_deg": 5.266,
         "kpi1_obs_yaw_p95_deg": 16.8768,
         "kpi1_obs_yaw_max_deg": 34.291,
         "kpi5_pose_body_mean_deg": 5.7098,
-        "kpi5_pose_body_p95_deg": 17.0676,
+        "kpi5_pose_body_p95_deg": 17.0675,
         "kpi5_pose_body_max_deg": 34.291,
         "kpi5_tilt_p95_deg": 1.3918,
         "kpi5_pose_body_mean_cm": 1.6843,
@@ -22941,7 +22941,7 @@
                   "mean": 8.5658,
                   "sigma": 5.6568,
                   "p95": 16.9805,
-                  "max": 17.312
+                  "max": 17.3121
                 },
                 "HIP->L_THIGH": {
                   "n": 34027,
@@ -23043,7 +23043,7 @@
                   "mean": 1.2511,
                   "sigma": 0.3987,
                   "p95": 1.7733,
-                  "max": 4.4795
+                  "max": 4.4796
                 },
                 "L_KNEE": {
                   "n": 34032,
@@ -23340,8 +23340,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000188,
-          "live_internal_stretch_mm": 0.00031,
+          "max_stretch_mm": 0.000185,
+          "live_internal_stretch_mm": 0.000327,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 699539,
@@ -23361,7 +23361,7 @@
       "rec_id": "rec_2026-11-27_003453.slimebin",
       "n_frames": 102255,
       "dur_s": 629.896,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi3_e_mount_max_deg": 6.3054,
         "kpi3_e_mount_mu_deg": -1.2157,
@@ -23391,7 +23391,7 @@
         "ext.pillar_a.E_mount.per_slot.WAIST.mean": -1.8996,
         "ext.pillar_a.E_mount.per_slot.WAIST.p95": 2.3138,
         "ext.pillar_a.E_mount.per_slot.WAIST.sigma": 0.2792,
-        "kpi5_e_end_xyz_max_cm": 14.985,
+        "kpi5_e_end_xyz_max_cm": 14.9849,
         "kpi5_e_end_xyz_mean_cm": 4.5563,
         "kpi5_e_end_xyz_p95_cm": 9.2028,
         "kpi5_e_end_xyz_sigma_cm": 3.107,
@@ -23407,7 +23407,7 @@
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_KNEE.mean": 6.0624,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_KNEE.p95": 9.478,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_KNEE.sigma": 2.7091,
-        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.max": 12.5667,
+        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.max": 12.5666,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.mean": 5.5422,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.p95": 9.0041,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.sigma": 2.5212,
@@ -23415,7 +23415,7 @@
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.mean": 5.2066,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.p95": 8.7839,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.sigma": 2.6922,
-        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_WRIST.max": 14.985,
+        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_WRIST.max": 14.9849,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_WRIST.mean": 3.866,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_WRIST.p95": 12.1148,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_WRIST.sigma": 3.3492,
@@ -23465,7 +23465,7 @@
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.mean": 0.0209,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.p95": 0.0199,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.sigma": 0.1109,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_KNEE.max": 9.3337,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_KNEE.max": 9.3338,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_KNEE.mean": 5.8976,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_KNEE.p95": 8.022,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_KNEE.sigma": 1.0816,
@@ -23683,8 +23683,8 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
-        "kpi11_max_live_stretch_mm": 0.000348,
-        "kpi11_live_vs_ref_stretch_mm": 0.000193,
+        "kpi11_max_live_stretch_mm": 0.000363,
+        "kpi11_live_vs_ref_stretch_mm": 0.000212,
         "kpi11_live_nan_count": 0.0,
         "kpi8_false_alarm_count": 1.0,
         "kpi1_obs_yaw_mean_deg": 3.3266,
@@ -23696,7 +23696,7 @@
         "kpi5_tilt_p95_deg": 0.9003,
         "kpi5_pose_body_mean_cm": 0.9227,
         "kpi5_pose_body_p95_cm": 3.4627,
-        "kpi5_pose_body_max_cm": 14.985,
+        "kpi5_pose_body_max_cm": 14.9849,
         "kpi11_nan_count": 0.0,
         "kpi11_max_ref_stretch_mm": 0.0,
         "kpi11_unexplained_flips": 0.0,
@@ -24185,7 +24185,7 @@
                   "mean": 5.8976,
                   "sigma": 1.0816,
                   "p95": 8.022,
-                  "max": 9.3337
+                  "max": 9.3338
                 },
                 "UCH->L_UA": {
                   "n": 0,
@@ -24223,7 +24223,7 @@
                 "mean": 4.5563,
                 "sigma": 3.107,
                 "p95": 9.2028,
-                "max": 14.985
+                "max": 14.9849
               },
               "per_effector": {
                 "HIP": {
@@ -24259,7 +24259,7 @@
                   "mean": 5.5422,
                   "sigma": 2.5212,
                   "p95": 9.0041,
-                  "max": 12.5667
+                  "max": 12.5666
                 },
                 "L_WRIST": {
                   "n": 0,
@@ -24273,7 +24273,7 @@
                   "mean": 3.866,
                   "sigma": 3.3492,
                   "p95": 12.1148,
-                  "max": 14.985
+                  "max": 14.9849
                 }
               }
             },
@@ -24558,8 +24558,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000193,
-          "live_internal_stretch_mm": 0.000348,
+          "max_stretch_mm": 0.000212,
+          "live_internal_stretch_mm": 0.000363,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 1834146,
@@ -24579,7 +24579,7 @@
       "rec_id": "rec_2026-11-27_031059.slimebin",
       "n_frames": 159028,
       "dur_s": 982.623,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi3_e_mount_max_deg": 3.0284,
         "kpi3_e_mount_mu_deg": -1.0673,
@@ -24617,7 +24617,7 @@
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.HIP.mean": 1.2718,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.HIP.p95": 1.7881,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.HIP.sigma": 0.3258,
-        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_FOOT.max": 23.184,
+        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_FOOT.max": 23.1839,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_FOOT.mean": 6.811,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_FOOT.p95": 10.2183,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_FOOT.sigma": 2.8061,
@@ -24647,7 +24647,7 @@
         "kpi5_e_floor_pen_max_cm": 0.0,
         "kpi5_e_floor_pen_p95_cm": 0.0,
         "kpi5_e_floor_sigma_cm": 0.1729,
-        "kpi5_e_local_rot_max_deg": 30.6401,
+        "kpi5_e_local_rot_max_deg": 30.64,
         "kpi5_e_local_rot_mean_deg": 2.4529,
         "kpi5_e_local_rot_p95_deg": 9.1887,
         "kpi5_e_local_rot_sigma_deg": 4.8566,
@@ -24663,7 +24663,7 @@
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HIP->L_THIGH.mean": 2.0886,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HIP->L_THIGH.p95": 13.0416,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HIP->L_THIGH.sigma": 3.2831,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HIP->R_THIGH.max": 14.2816,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HIP->R_THIGH.max": 14.2815,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HIP->R_THIGH.mean": 4.6094,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HIP->R_THIGH.p95": 9.2704,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HIP->R_THIGH.sigma": 2.6976,
@@ -24707,7 +24707,7 @@
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->CHEST.mean": 0.0112,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->CHEST.p95": 0.0188,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->CHEST.sigma": 0.128,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->L_UA.max": 30.6401,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->L_UA.max": 30.64,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->L_UA.mean": 25.6446,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->L_UA.p95": 29.6965,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->L_UA.sigma": 2.8376,
@@ -24912,8 +24912,8 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
-        "kpi11_max_live_stretch_mm": 0.000331,
-        "kpi11_live_vs_ref_stretch_mm": 0.000188,
+        "kpi11_max_live_stretch_mm": 0.000353,
+        "kpi11_live_vs_ref_stretch_mm": 0.000199,
         "kpi11_live_nan_count": 0.0,
         "kpi8_false_alarm_count": 1.0,
         "kpi1_obs_yaw_mean_deg": 3.7571,
@@ -25298,7 +25298,7 @@
                 "mean": 2.4529,
                 "sigma": 4.8566,
                 "p95": 9.1887,
-                "max": 30.6401
+                "max": 30.64
               },
               "per_joint": {
                 "HEAD->NECK": {
@@ -25348,7 +25348,7 @@
                   "mean": 4.6094,
                   "sigma": 2.6976,
                   "p95": 9.2704,
-                  "max": 14.2816
+                  "max": 14.2815
                 },
                 "L_THIGH->L_SHIN": {
                   "n": 96690,
@@ -25397,7 +25397,7 @@
                   "mean": 25.6446,
                   "sigma": 2.8376,
                   "p95": 29.6965,
-                  "max": 30.6401
+                  "max": 30.64
                 },
                 "UCH->R_UA": {
                   "n": 38303,
@@ -25457,7 +25457,7 @@
                   "mean": 6.811,
                   "sigma": 2.8061,
                   "p95": 10.2183,
-                  "max": 23.184
+                  "max": 23.1839
                 },
                 "R_FOOT": {
                   "n": 98085,
@@ -25708,8 +25708,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000188,
-          "live_internal_stretch_mm": 0.000331,
+          "max_stretch_mm": 0.000199,
+          "live_internal_stretch_mm": 0.000353,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 2843644,
@@ -25729,7 +25729,7 @@
       "rec_id": "rec_2026-11-27_065729.slimebin",
       "n_frames": 358373,
       "dur_s": 2227.25,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 3.5338,
         "kpi2_b_pcb_err_mu_dpm": 0.1795,
@@ -25739,7 +25739,7 @@
         "kpi2_e_drift_mu_dpm": 0.2583,
         "kpi2_e_drift_p95_dpm": 1.7618,
         "kpi2_e_drift_sigma_dpm": 0.9647,
-        "kpi5_e_end_xyz_max_cm": 30.9269,
+        "kpi5_e_end_xyz_max_cm": 30.927,
         "kpi5_e_end_xyz_mean_cm": 5.4517,
         "kpi5_e_end_xyz_p95_cm": 12.5702,
         "kpi5_e_end_xyz_sigma_cm": 4.3228,
@@ -25763,7 +25763,7 @@
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.mean": 5.6789,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.p95": 8.9123,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.sigma": 2.5107,
-        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_WRIST.max": 30.9269,
+        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_WRIST.max": 30.927,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_WRIST.mean": 7.703,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_WRIST.p95": 21.1168,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_WRIST.sigma": 6.6387,
@@ -26034,8 +26034,8 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 2.0,
         "kpi11_c0_spike_rate_pct": 3e-05,
-        "kpi11_max_live_stretch_mm": 0.000362,
-        "kpi11_live_vs_ref_stretch_mm": 0.000209,
+        "kpi11_max_live_stretch_mm": 0.000407,
+        "kpi11_live_vs_ref_stretch_mm": 0.000218,
         "kpi11_live_nan_count": 0.0,
         "kpi2_e_drift_rms_dpm": 0.9987,
         "kpi8_false_alarm_count": 16.0,
@@ -26883,7 +26883,7 @@
                 "mean": 5.4517,
                 "sigma": 4.3228,
                 "p95": 12.5702,
-                "max": 30.9269
+                "max": 30.927
               },
               "per_effector": {
                 "HIP": {
@@ -26933,7 +26933,7 @@
                   "mean": 7.703,
                   "sigma": 6.6387,
                   "p95": 21.1168,
-                  "max": 30.9269
+                  "max": 30.927
                 }
               }
             },
@@ -27145,8 +27145,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000209,
-          "live_internal_stretch_mm": 0.000362,
+          "max_stretch_mm": 0.000218,
+          "live_internal_stretch_mm": 0.000407,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 6425418,
@@ -27166,7 +27166,7 @@
       "rec_id": "rec_2026-11-28_060149.slimebin",
       "n_frames": 15920,
       "dur_s": 99.168,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi3_e_mount_max_deg": 15.9016,
         "kpi3_e_mount_mu_deg": -4.5311,
@@ -27222,7 +27222,7 @@
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.sigma": 2.157,
         "kpi5_e_floor_abs_cm": 9.5726,
         "kpi5_e_floor_mean_cm": 8.1707,
-        "kpi5_e_floor_p95_cm": 8.6539,
+        "kpi5_e_floor_p95_cm": 8.6538,
         "kpi5_e_floor_pen_max_cm": 0.0,
         "kpi5_e_floor_pen_p95_cm": 0.0,
         "kpi5_e_floor_sigma_cm": 0.199,
@@ -27476,7 +27476,7 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
-        "kpi11_max_live_stretch_mm": 0.000286,
+        "kpi11_max_live_stretch_mm": 0.000276,
         "kpi11_live_vs_ref_stretch_mm": 0.000156,
         "kpi11_live_nan_count": 0.0,
         "kpi8_false_alarm_count": 1.0,
@@ -28050,7 +28050,7 @@
               "n": 14867,
               "mean": 8.1707,
               "sigma": 0.199,
-              "p95": 8.6539,
+              "p95": 8.6538,
               "max": 9.5726,
               "penetration_p95_cm": 0.0,
               "penetration_max_cm": 0.0
@@ -28340,7 +28340,7 @@
         },
         "pillar_d": {
           "max_stretch_mm": 0.000156,
-          "live_internal_stretch_mm": 0.000286,
+          "live_internal_stretch_mm": 0.000276,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 276729,
@@ -28360,7 +28360,7 @@
       "rec_id": "rec_2026-11-28_075537.slimebin",
       "n_frames": 158843,
       "dur_s": 986.984,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi3_e_mount_max_deg": 3.196,
         "kpi3_e_mount_mu_deg": -0.4674,
@@ -28438,7 +28438,7 @@
         "kpi5_e_local_rot_sigma_deg": 6.4235,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.CHEST->WAIST.max": 4.8841,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.CHEST->WAIST.mean": 2.8922,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.CHEST->WAIST.p95": 4.4813,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.CHEST->WAIST.p95": 4.4814,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.CHEST->WAIST.sigma": 1.2456,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HEAD->NECK.max": 0.0718,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.HEAD->NECK.mean": 0.0064,
@@ -28709,8 +28709,8 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 2.0,
         "kpi11_c0_spike_rate_pct": 7e-05,
-        "kpi11_max_live_stretch_mm": 0.000335,
-        "kpi11_live_vs_ref_stretch_mm": 0.000188,
+        "kpi11_max_live_stretch_mm": 0.000343,
+        "kpi11_live_vs_ref_stretch_mm": 0.000191,
         "kpi11_live_nan_count": 0.0,
         "kpi8_false_alarm_count": 0.0,
         "kpi1_obs_yaw_mean_deg": 5.2238,
@@ -29123,7 +29123,7 @@
                   "n": 64544,
                   "mean": 2.8922,
                   "sigma": 1.2456,
-                  "p95": 4.4813,
+                  "p95": 4.4814,
                   "max": 4.8841
                 },
                 "WAIST->HIP": {
@@ -29596,8 +29596,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000188,
-          "live_internal_stretch_mm": 0.000335,
+          "max_stretch_mm": 0.000191,
+          "live_internal_stretch_mm": 0.000343,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 2854878,
@@ -29617,7 +29617,7 @@
       "rec_id": "rec_2026-11-28_103616.slimebin",
       "n_frames": 58895,
       "dur_s": 366.697,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi3_e_mount_max_deg": 12.0503,
         "kpi3_e_mount_mu_deg": -3.8662,
@@ -29673,7 +29673,7 @@
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.sigma": 2.7457,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_WRIST.max": 18.1483,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_WRIST.mean": 9.7887,
-        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_WRIST.p95": 16.2091,
+        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_WRIST.p95": 16.2092,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_WRIST.sigma": 4.8633,
         "kpi5_e_floor_abs_cm": 10.2788,
         "kpi5_e_floor_mean_cm": 8.9806,
@@ -29745,7 +29745,7 @@
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->L_UA.mean": 37.7792,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->L_UA.p95": 48.0811,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->L_UA.sigma": 5.524,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->R_UA.max": 17.3594,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->R_UA.max": 17.3593,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->R_UA.mean": 8.7556,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->R_UA.p95": 15.1275,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->R_UA.sigma": 5.6728,
@@ -29925,8 +29925,8 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
-        "kpi11_max_live_stretch_mm": 0.000307,
-        "kpi11_live_vs_ref_stretch_mm": 0.000173,
+        "kpi11_max_live_stretch_mm": 0.00031,
+        "kpi11_live_vs_ref_stretch_mm": 0.000174,
         "kpi11_live_nan_count": 0.0,
         "kpi8_false_alarm_count": 1.0,
         "kpi1_obs_yaw_mean_deg": 13.4714,
@@ -30417,7 +30417,7 @@
                   "mean": 8.7556,
                   "sigma": 5.6728,
                   "p95": 15.1275,
-                  "max": 17.3594
+                  "max": 17.3593
                 },
                 "L_UA->L_LA": {
                   "n": 52180,
@@ -30490,7 +30490,7 @@
                   "n": 40656,
                   "mean": 9.7887,
                   "sigma": 4.8633,
-                  "p95": 16.2091,
+                  "p95": 16.2092,
                   "max": 18.1483
                 }
               }
@@ -30782,8 +30782,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000173,
-          "live_internal_stretch_mm": 0.000307,
+          "max_stretch_mm": 0.000174,
+          "live_internal_stretch_mm": 0.00031,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 1059167,
@@ -30803,7 +30803,7 @@
       "rec_id": "rec_2026-11-28_120851.slimebin",
       "n_frames": 187078,
       "dur_s": 1162.333,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 0.4604,
         "kpi2_b_pcb_err_mu_dpm": -0.2488,
@@ -30917,7 +30917,7 @@
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_KNEE.sigma": 0.9766,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_SHIN.max": 9.9722,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_SHIN.mean": 1.8668,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_SHIN.p95": 5.2466,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_SHIN.p95": 5.2465,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_SHIN.sigma": 1.2152,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_UA->R_LA.max": 0.0252,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_UA->R_LA.mean": 0.0057,
@@ -30935,7 +30935,7 @@
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->R_UA.mean": 5.2419,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->R_UA.p95": 15.8928,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->R_UA.sigma": 5.6439,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.WAIST->HIP.max": 10.576,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.WAIST->HIP.max": 10.5759,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.WAIST->HIP.mean": 3.4023,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.WAIST->HIP.p95": 7.2371,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.WAIST->HIP.sigma": 2.1481,
@@ -31141,8 +31141,8 @@
         "kpi11_c0_live_flip_ge_25deg": 9.0,
         "kpi11_c0_step_err_ge_10deg": 11.0,
         "kpi11_c0_spike_rate_pct": 0.00033,
-        "kpi11_max_live_stretch_mm": 0.000306,
-        "kpi11_live_vs_ref_stretch_mm": 0.000173,
+        "kpi11_max_live_stretch_mm": 0.000313,
+        "kpi11_live_vs_ref_stretch_mm": 0.000184,
         "kpi11_live_nan_count": 0.0,
         "kpi2_e_drift_rms_dpm": 0.2714,
         "kpi8_false_alarm_count": 7.0,
@@ -31688,7 +31688,7 @@
                   "mean": 3.4023,
                   "sigma": 2.1481,
                   "p95": 7.2371,
-                  "max": 10.576
+                  "max": 10.5759
                 },
                 "HIP->L_THIGH": {
                   "n": 15687,
@@ -31715,7 +31715,7 @@
                   "n": 14018,
                   "mean": 1.8668,
                   "sigma": 1.2152,
-                  "p95": 5.2466,
+                  "p95": 5.2465,
                   "max": 9.9722
                 },
                 "L_SHIN->L_FOOT": {
@@ -32117,8 +32117,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000173,
-          "live_internal_stretch_mm": 0.000306,
+          "max_stretch_mm": 0.000184,
+          "live_internal_stretch_mm": 0.000313,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 3320299,
@@ -32138,7 +32138,7 @@
       "rec_id": "rec_2026-11-28_232252.slimebin",
       "n_frames": 195081,
       "dur_s": 1208.313,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 4.5172,
         "kpi2_b_pcb_err_mu_dpm": 0.5197,
@@ -32184,7 +32184,7 @@
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_WRIST.mean": 3.9428,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_WRIST.p95": 8.7865,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_WRIST.sigma": 2.9353,
-        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.max": 13.4103,
+        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.max": 13.4102,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.mean": 3.1825,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.p95": 6.8853,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.sigma": 1.9709,
@@ -32258,7 +32258,7 @@
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_UA->R_LA.mean": 0.0058,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_UA->R_LA.p95": 0.0177,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_UA->R_LA.sigma": 0.0066,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->CHEST.max": 14.1172,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->CHEST.max": 14.1171,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->CHEST.mean": 0.1346,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->CHEST.p95": 0.0196,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->CHEST.sigma": 0.9481,
@@ -32480,7 +32480,7 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
-        "kpi11_max_live_stretch_mm": 0.000341,
+        "kpi11_max_live_stretch_mm": 0.000339,
         "kpi11_live_vs_ref_stretch_mm": 0.000191,
         "kpi11_live_nan_count": 0.0,
         "kpi2_e_drift_rms_dpm": 1.2481,
@@ -33012,7 +33012,7 @@
                   "mean": 0.1346,
                   "sigma": 0.9481,
                   "p95": 0.0196,
-                  "max": 14.1172
+                  "max": 14.1171
                 },
                 "CHEST->WAIST": {
                   "n": 59949,
@@ -33156,7 +33156,7 @@
                   "mean": 3.1825,
                   "sigma": 1.9709,
                   "p95": 6.8853,
-                  "max": 13.4103
+                  "max": 13.4102
                 },
                 "L_WRIST": {
                   "n": 61650,
@@ -33444,7 +33444,7 @@
         },
         "pillar_d": {
           "max_stretch_mm": 0.000191,
-          "live_internal_stretch_mm": 0.000341,
+          "live_internal_stretch_mm": 0.000339,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 3500980,
@@ -33464,7 +33464,7 @@
       "rec_id": "rec_2026-11-28_234953.slimebin",
       "n_frames": 207618,
       "dur_s": 1288.64,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi3_e_mount_max_deg": 4.0956,
         "kpi3_e_mount_mu_deg": -3.0264,
@@ -33507,14 +33507,14 @@
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_KNEE.p95": 2.9707,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_KNEE.sigma": 0.9634,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_WRIST.max": 30.7237,
-        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_WRIST.mean": 8.5316,
+        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_WRIST.mean": 8.5317,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_WRIST.p95": 24.4269,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_WRIST.sigma": 6.0656,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.max": 9.6502,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.mean": 1.4521,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.p95": 3.7941,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.sigma": 1.1531,
-        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.max": 9.4632,
+        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.max": 9.4633,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.mean": 0.9441,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.p95": 3.0785,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_KNEE.sigma": 0.9725,
@@ -33592,7 +33592,7 @@
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->L_UA.mean": 21.8689,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->L_UA.p95": 26.7297,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->L_UA.sigma": 3.6589,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->R_UA.max": 24.8368,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->R_UA.max": 24.8369,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->R_UA.mean": 20.1991,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->R_UA.p95": 24.3238,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.UCH->R_UA.sigma": 3.5151,
@@ -33801,7 +33801,7 @@
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
         "kpi11_max_live_stretch_mm": 0.000349,
-        "kpi11_live_vs_ref_stretch_mm": 0.000192,
+        "kpi11_live_vs_ref_stretch_mm": 0.000194,
         "kpi11_live_nan_count": 0.0,
         "kpi8_false_alarm_count": 0.0,
         "kpi1_obs_yaw_mean_deg": 5.9147,
@@ -34359,7 +34359,7 @@
                   "mean": 20.1991,
                   "sigma": 3.5151,
                   "p95": 24.3238,
-                  "max": 24.8368
+                  "max": 24.8369
                 },
                 "L_UA->L_LA": {
                   "n": 83089,
@@ -34405,7 +34405,7 @@
                   "mean": 0.9441,
                   "sigma": 0.9725,
                   "p95": 3.0785,
-                  "max": 9.4632
+                  "max": 9.4633
                 },
                 "L_FOOT": {
                   "n": 45122,
@@ -34423,7 +34423,7 @@
                 },
                 "L_WRIST": {
                   "n": 83089,
-                  "mean": 8.5316,
+                  "mean": 8.5317,
                   "sigma": 6.0656,
                   "p95": 24.4269,
                   "max": 30.7237
@@ -34748,7 +34748,7 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000192,
+          "max_stretch_mm": 0.000194,
           "live_internal_stretch_mm": 0.000349,
           "nans": 0,
           "c0_spike_rate": {
@@ -34769,7 +34769,7 @@
       "rec_id": "rec_2026-11-29_004611.slimebin",
       "n_frames": 369146,
       "dur_s": 2287.53,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 1.7348,
         "kpi2_b_pcb_err_mu_dpm": -0.5384,
@@ -34893,7 +34893,7 @@
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.mean": 0.5441,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.p95": 3.6288,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_SHIN->R_FOOT.sigma": 1.2151,
-        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_KNEE.max": 11.5351,
+        "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_KNEE.max": 11.5352,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_KNEE.mean": 5.3274,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_KNEE.p95": 7.1573,
         "ext.pillar_a.E_pose.E_local_rot_deg.per_joint.R_THIGH->R_KNEE.sigma": 1.2128,
@@ -35119,8 +35119,8 @@
         "kpi11_c0_live_flip_ge_25deg": 1.0,
         "kpi11_c0_step_err_ge_10deg": 1.0,
         "kpi11_c0_spike_rate_pct": 2e-05,
-        "kpi11_max_live_stretch_mm": 0.000346,
-        "kpi11_live_vs_ref_stretch_mm": 0.000189,
+        "kpi11_max_live_stretch_mm": 0.000347,
+        "kpi11_live_vs_ref_stretch_mm": 0.000191,
         "kpi11_live_nan_count": 0.0,
         "kpi2_e_drift_rms_dpm": 1.0786,
         "kpi8_false_alarm_count": 4.0,
@@ -35985,7 +35985,7 @@
                   "mean": 5.3274,
                   "sigma": 1.2128,
                   "p95": 7.1573,
-                  "max": 11.5351
+                  "max": 11.5352
                 },
                 "UCH->L_UA": {
                   "n": 26371,
@@ -36358,8 +36358,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000189,
-          "live_internal_stretch_mm": 0.000346,
+          "max_stretch_mm": 0.000191,
+          "live_internal_stretch_mm": 0.000347,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 6599271,
@@ -36379,7 +36379,7 @@
       "rec_id": "rec_2026-11-29_044516.slimebin",
       "n_frames": 17319,
       "dur_s": 107.508,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi5_e_floor_abs_cm": 4.9295,
         "kpi5_e_floor_mean_cm": 0.9521,
@@ -36454,7 +36454,7 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
-        "kpi11_max_live_stretch_mm": 0.000277,
+        "kpi11_max_live_stretch_mm": 0.000293,
         "kpi11_live_vs_ref_stretch_mm": 0.000149,
         "kpi11_live_nan_count": 0.0,
         "kpi8_false_alarm_count": 1.0,
@@ -37231,7 +37231,7 @@
         },
         "pillar_d": {
           "max_stretch_mm": 0.000149,
-          "live_internal_stretch_mm": 0.000277,
+          "live_internal_stretch_mm": 0.000293,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 307344,
@@ -37251,7 +37251,7 @@
       "rec_id": "rec_2026-11-30_023041.slimebin",
       "n_frames": 430327,
       "dur_s": 2679.338,
-      "server_version": "5f7581c4",
+      "server_version": "1bf8bc88",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 2.3861,
         "kpi2_b_pcb_err_mu_dpm": 0.4049,
@@ -37279,9 +37279,9 @@
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_KNEE.sigma": 1.0427,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_WRIST.max": 35.1504,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_WRIST.mean": 8.0677,
-        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_WRIST.p95": 22.6095,
+        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_WRIST.p95": 22.6096,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.L_WRIST.sigma": 6.234,
-        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.max": 32.8692,
+        "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.max": 32.8691,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.mean": 3.228,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.p95": 7.7783,
         "ext.pillar_a.E_pose.E_end_xyz_cm.per_effector.R_FOOT.sigma": 2.461,
@@ -37576,8 +37576,8 @@
         "kpi11_c0_live_flip_ge_25deg": 0.0,
         "kpi11_c0_step_err_ge_10deg": 0.0,
         "kpi11_c0_spike_rate_pct": 0.0,
-        "kpi11_max_live_stretch_mm": 0.000321,
-        "kpi11_live_vs_ref_stretch_mm": 0.000169,
+        "kpi11_max_live_stretch_mm": 0.000332,
+        "kpi11_live_vs_ref_stretch_mm": 0.000172,
         "kpi11_live_nan_count": 0.0,
         "kpi2_e_drift_rms_dpm": 1.2152,
         "kpi8_false_alarm_count": 1.0,
@@ -38395,13 +38395,13 @@
                   "mean": 3.228,
                   "sigma": 2.461,
                   "p95": 7.7783,
-                  "max": 32.8692
+                  "max": 32.8691
                 },
                 "L_WRIST": {
                   "n": 192913,
                   "mean": 8.0677,
                   "sigma": 6.234,
-                  "p95": 22.6095,
+                  "p95": 22.6096,
                   "max": 35.1504
                 },
                 "R_WRIST": {
@@ -38675,8 +38675,8 @@
           }
         },
         "pillar_d": {
-          "max_stretch_mm": 0.000169,
-          "live_internal_stretch_mm": 0.000321,
+          "max_stretch_mm": 0.000172,
+          "live_internal_stretch_mm": 0.000332,
           "nans": 0,
           "c0_spike_rate": {
             "n_clean_bone_steps": 7733026,
