@@ -1,5 +1,11 @@
 # SHARK - State-space Heading, Alignment & Rigid Kinematics (`alpha/v1`)
 
+## References
+
+SHARK is built using publicly available scientific research, open-source projects, and open information on the internet alongside our own original system design and engineering ideas. All shipped runtime dependencies and training weights are open and commercial-safe (zero proprietary or paid code, and zero non-commercial `NC` / `NC-ND` datasets or weights).
+
+To keep attribution completely clear and transparent, see [references/REFERENCES.md](references/REFERENCES.md) for the full categorized reference index (open-source projects, libraries and datasets, algorithm and physics foundations, OS scheduling and runtime references, biomechanics literature, and surveyed papers), and see [progress.md](progress.md) (alongside [LESSONS_LEARNED.md](LESSONS_LEARNED.md) and [DEVELOPMENT_STORY.md](DEVELOPMENT_STORY.md)) for the full chronological build log, dates, experiments, and engineering trail.
+
 ## Introduction
 
 Hi, meow meow everyone :3
@@ -53,6 +59,7 @@ Stock SlimeVR (`C:\Program Files (x86)\SlimeVR Server\`), `%APPDATA%\dev.slimevr
 | [tools/](tools/) | Replay, `120 Hz` CMU SIL gate, floor-invariant offline 18-bone Reference v3 (`ref_v3`, `ref_algo_hash = 5242be8aeee4`, unified yaw-reset gauge + per-reset 6-DOF VR controller arm closure), `EtalonReplayRunner` (`SLIMELV2` + `--calib-eval`), interactive 3D/2D replay viewer (`shark_replay_viewer.{py,html}`), whole-skeleton `11`-KPI comparator & `28/28` baseline diff gate (`run_ref_spike_gate.py`), dark-theme verification dashboard generator (`render_verification_dashboard.py`), forensic X-ray, MoCap simulator, Windows/Linux portable packager (`--target windows|linux|all`), DGX Spark mirror, visuals & training tools | ~3.5 MiB |
 | [results/](results/) | Four dark-theme `1800x1050` verification dashboards (`viz_track1_seated_drift.png`, `viz_bugs_and_latency.png`, `viz_track2_onboarding_shift.png`, `viz_corpus_spike_gate.png`), permanent [results/research/](results/research/) audits & verdicts (incl. `STAGE3B_ESKF_AND_UHAT_VERDICT_20261129.md`), [results/friend_guide/](results/friend_guide/DISCORD_FIRST_TIME_GUIDE.md), showcase GIFs & plots | ~40.76 MiB |
 | [backups/](backups/) | SHA256-verified `analytical_smooth_spine_1d_sig28/` (SHA-256 `645d9c2f...34dd`) + `rigid_pip_9imu_v3/` + `vrconfig_backup_20261123_0308.yml` | ~7.28 MiB |
+| [references/](references/REFERENCES.md) | Categorized attribution index covering open-source projects, datasets, algorithm/physics foundations, OS scheduling/runtime references, biomechanics literature, and surveyed papers ([REFERENCES.md](references/REFERENCES.md)) | ~154 KB |
 | [HANDOFF.md](HANDOFF.md) | 60-second master technical handoff for official stable `alpha/v1 @ f0112dd44` + `ref_v3` (state, architecture, decision tree, scorecards, artifacts, `alpha/v2` open items) | - |
 | [CODE_MAP.md](CODE_MAP.md) | Exact symbol & line-number anchor map across `:server:core` / `:server:desktop` / `gui/` / `tools/` / `engineering_review/` / `results/` verified at `f0112dd44` + `ref_v3` | - |
 | [DEVELOPMENT_STORY.md](DEVELOPMENT_STORY.md) | Plain-English narrative of how `alpha/v1` evolved | - |
