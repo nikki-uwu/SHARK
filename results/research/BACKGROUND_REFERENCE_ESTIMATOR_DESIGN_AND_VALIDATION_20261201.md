@@ -66,7 +66,7 @@ An independent 4-lens `Model: "pro"` engineering review against `engineering_rev
 
 ## 4. Full Verified `28/28` DGX Spark 11-KPI Results (`Base f0112dd44 -> R2 -> R3c / 3708b56ab`)
 
-Evaluated across all `28/28` curated captures (`10.5545 hr`, `5,992,214` frames, `ref_v3` `5242be8aeee4`, `28/28` `.ref.npz` cache HITs) against frozen `etalon/baseline_shark_v1.json`:
+Evaluated across all `28/28` curated captures (`10.5545 hr`, `5,992,214` frames, `ref_v3` `5242be8aeee4`, `28/28` `.ref.npz` cache HITs) against prior frozen `f0112dd44` `etalon/baseline_shark_v1.json`:
 
 ### 4.1 384-Row Scorecard Progression
 
@@ -135,3 +135,6 @@ Evaluated across all `28/28` curated captures (`10.5545 hr`, `5,992,214` frames,
   - Fat JAR (`dist/slimevr.jar` both repos): `28,896,814` B, SHA-256 `BB6CBB0489D08A01C5FF660B21475BAE0693F1A4172BBE5DC862E1D32B208070`.
   - Windows Portable: `SlimeVR_Custom_Portable_3708b56a.zip` (`49,465,770` B / `47.17 MiB`, SHA-256 `38DB58FBB48BD8866AB0D4F79099EC0246F40CD65BEE617F0ED73824A8920D63`).
   - Linux `x64` Portable: `SlimeVR_Custom_Portable_Linux_x64_3708b56a.tar.gz` (`164,437,736` B / `156.82 MiB`, SHA-256 `077D3A71574D08BAAFD8DD79B3D6496AA64CA5B951E7D391A340F6EE7F2185F3`).
+- **Re-Frozen `28/28` Reference Baseline (`alpha/v1 @ 3708b56ab` + `ref_v3`):**
+  - `etalon/baseline_shark_v1.json`: **`1,420,473` B**, SHA-256 `4E6073468FA64C188B3B52EE6DE50D2D0941975DB8657A586D9E13A759F59C0A` (`28/28` captures, `5,992,214` frames / `10.5545 hr`, `0/0` NaNs, `maxLiveStretch = 0.000528 mm`, `maxRefStretch = 0.000000 mm`, `0` new unexplained flips/lockups/spikes/top1; Spark self-diff **`384 UNCHANGED / 0 IMPROVED / 0 TRADE-OFF / 0 REGRESSED`**, `has_regression = false`, `28/28` `.ref.npz` cache HITs; byte-exact Windows == Spark SHA-256 parity).
+  - `etalon/baseline_shark_v1_calib.json`: unchanged at **`29,596` B**, SHA-256 `F68699F7EBE6939B30231FF8607A17907E4CAE7127836EC78FADB7A0073C0976` (`0` numeric/algorithmic diffs on `3708b56ab`).
