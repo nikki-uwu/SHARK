@@ -60,12 +60,11 @@ from plot_ref_seeded_divergence import (  # noqa: E402
     extract_ref_seed,
     resolve_start_frame,
 )
+from run_etalon_check import build_replay_jvm_flags  # noqa: E402
 
 # Project directories (read-only caches + viewer_cache write root)
 SESSIONS_DIR = PROJ_ROOT / "sessions_highrate"
 REF_CACHE_DIR = PROJ_ROOT / "to_delete" / "ref_cache"
-INTAKE_REPLAY_DIR = PROJ_ROOT / "to_delete" / "intake_023041" / "replay_out"
-EXISTING_REF_SEEDED_CLASSES_DIR = PROJ_ROOT / "to_delete" / "ref_seeded_classes"
 
 VIEWER_CACHE_DIR = PROJ_ROOT / "to_delete" / "viewer_cache"
 ETALON_CLASSES_DIR = VIEWER_CACHE_DIR / "etalon_classes"
@@ -89,7 +88,8 @@ VIEWER_HTML_PATH = TOOLS_DIR / "shark_replay_viewer.html"
 SLIMEBIN_MAGIC = b"SLIMEHR1"
 SLIMEBIN_HEADER_BYTES = 32
 SLIMEBIN_RECORD_BYTES = 776
-BUNDLE_SCHEMA_VERSION = 4
+BUNDLE_SCHEMA_VERSION = 5
+DEFAULT_MAX_HZ = 30.0
 
 SAFE_REC_RE = re.compile(r"^[A-Za-z0-9_\-\.]+$")
 
@@ -426,15 +426,56 @@ def _validate_rec_stem(rec: str) -> Path:
     return p
 
 
+def _min_etalon_mtime_ns() -> int:
+    mtimes: list[int] = []
+    if DEFAULT_JAR.is_file():
+        mtimes.append(DEFAULT_JAR.stat().st_mtime_ns)
+    if ETALON_RUNNER_JAVA.is_file():
+        mtimes.append(ETALON_RUNNER_JAVA.stat().st_mtime_ns)
+    return max(mtimes) if mtimes else 0
+
+
+def _read_status_json(live_path: Path) -> dict[str, Any] | None:
+    status_path = Path(str(live_path) + ".status.json")
+    if not status_path.is_file():
+        return None
+    try:
+        obj = json.loads(status_path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _extract_status_fields(status_json: dict[str, Any] | None) -> tuple[str | None, bool, dict[str, Any] | None]:
+    if not isinstance(status_json, dict):
+        return None, False, None
+    server_ver = status_json.get("server_version")
+    bg_obj = status_json.get("background_reference")
+    if isinstance(bg_obj, dict):
+        bg_en = bool(bg_obj.get("enabled", False))
+        return (str(server_ver) if server_ver is not None else None), bg_en, bg_obj
+    return (str(server_ver) if server_ver is not None else None), False, None
+
+
 def _find_live_pose_path(rec: str) -> Path | None:
-    candidates = [
-        VIEWER_CACHE_DIR / f"{rec}.full.live_pose.bin",
-        INTAKE_REPLAY_DIR / f"{rec}.live_pose.bin",
-    ]
-    for c in candidates:
-        if c.is_file() and c.stat().st_size > 32:
-            return c
-    return None
+    """Return cached full live replay ONLY if freshly built on current JAR and EtalonReplayRunner."""
+    if not DEFAULT_JAR.is_file() or not ETALON_RUNNER_JAVA.is_file():
+        return None
+    min_mtime_ns = _min_etalon_mtime_ns()
+    cand = VIEWER_CACHE_DIR / f"{rec}.full.live_pose.bin"
+    status_path = Path(str(cand) + ".status.json")
+    if not cand.is_file() or not status_path.is_file():
+        return None
+    try:
+        c_st = cand.stat()
+        s_st = status_path.stat()
+    except OSError:
+        return None
+    if c_st.st_size <= 32:
+        return None
+    if c_st.st_mtime_ns < min_mtime_ns or s_st.st_mtime_ns < min_mtime_ns:
+        return None
+    return cand
 
 
 def _parse_resets_jsonl(slimebin_path: Path, t0_ns: int) -> list[dict[str, Any]]:
@@ -520,69 +561,108 @@ def _jdk_bins() -> tuple[Path, Path]:
     return javac, java
 
 
-def ensure_etalon_compiled() -> tuple[Path, Path]:
+def _ensure_java_runner_compiled(
+    runner_java: Path,
+    main_class: str,
+    classes_dir: Path,
+) -> tuple[Path, Path]:
     javac, java = _jdk_bins()
+    if not runner_java.is_file():
+        raise FileNotFoundError(f"Java runner source not found: {runner_java}")
     with _JAVA_COMPILE_LOCK:
-        ETALON_CLASSES_DIR.mkdir(parents=True, exist_ok=True)
-        cls_file = ETALON_CLASSES_DIR / "EtalonReplayRunner.class"
-        need = (
-            not cls_file.is_file()
-            or ETALON_RUNNER_JAVA.stat().st_mtime > cls_file.stat().st_mtime
-            or DEFAULT_JAR.stat().st_mtime > cls_file.stat().st_mtime
-        )
+        classes_dir.mkdir(parents=True, exist_ok=True)
+        cls_file = classes_dir / f"{main_class}.class"
+        stamp_file = classes_dir / ".build_stamp.json"
+        src_st = runner_java.stat()
+        jar_st = DEFAULT_JAR.stat()
+        resolved_src = str(runner_java.resolve())
+        resolved_jar = str(DEFAULT_JAR.resolve())
+
+        need = False
+        if not cls_file.is_file():
+            need = True
+        else:
+            cls_mtime_ns = cls_file.stat().st_mtime_ns
+            if src_st.st_mtime_ns > cls_mtime_ns or jar_st.st_mtime_ns > cls_mtime_ns:
+                need = True
+            elif stamp_file.is_file():
+                try:
+                    stamp = json.loads(stamp_file.read_text(encoding="utf-8"))
+                    if (
+                        stamp.get("src_path") != resolved_src
+                        or stamp.get("jar_path") != resolved_jar
+                        or stamp.get("src_mtime_ns") != src_st.st_mtime_ns
+                        or stamp.get("src_size") != src_st.st_size
+                        or stamp.get("jar_mtime_ns") != jar_st.st_mtime_ns
+                        or stamp.get("jar_size") != jar_st.st_size
+                    ):
+                        need = True
+                except Exception:
+                    need = True
+            else:
+                need = True
+
         if need:
+            for old_cls in classes_dir.glob(f"{main_class}*.class"):
+                try:
+                    old_cls.unlink()
+                except OSError:
+                    pass
             cmd = [
                 str(javac),
                 "-encoding", "UTF-8",
                 "-cp", str(DEFAULT_JAR),
-                "-d", str(ETALON_CLASSES_DIR),
-                str(ETALON_RUNNER_JAVA),
+                "-d", str(classes_dir),
+                str(runner_java),
             ]
             rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=120.0)
             if rc != 0:
-                raise RuntimeError(f"EtalonReplayRunner javac failed:\n{out}\n{err}")
-    return ETALON_CLASSES_DIR, java
+                raise RuntimeError(f"{main_class} javac failed:\n{out}\n{err}")
+            stamp_payload = {
+                "src_path": resolved_src,
+                "jar_path": resolved_jar,
+                "src_mtime_ns": src_st.st_mtime_ns,
+                "src_size": src_st.st_size,
+                "jar_mtime_ns": jar_st.st_mtime_ns,
+                "jar_size": jar_st.st_size,
+            }
+            tmp_stamp = stamp_file.with_suffix(f".tmp_{os.getpid()}.json")
+            tmp_stamp.write_text(json.dumps(stamp_payload, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_stamp, stamp_file)
+    return classes_dir, java
+
+
+def ensure_etalon_compiled() -> tuple[Path, Path]:
+    return _ensure_java_runner_compiled(ETALON_RUNNER_JAVA, "EtalonReplayRunner", ETALON_CLASSES_DIR)
 
 
 def ensure_ref_seeded_compiled() -> tuple[Path, Path]:
-    javac, java = _jdk_bins()
-    with _JAVA_COMPILE_LOCK:
-        # Reuse existing pre-compiled class in to_delete/ref_seeded_classes if fresh
-        existing_cls = EXISTING_REF_SEEDED_CLASSES_DIR / "RefSeededReplayRunner.class"
-        if (
-            existing_cls.is_file()
-            and existing_cls.stat().st_mtime >= REF_SEEDED_RUNNER_JAVA.stat().st_mtime
-            and existing_cls.stat().st_mtime >= DEFAULT_JAR.stat().st_mtime
-        ):
-            return EXISTING_REF_SEEDED_CLASSES_DIR, java
+    return _ensure_java_runner_compiled(REF_SEEDED_RUNNER_JAVA, "RefSeededReplayRunner", LOCAL_REF_SEEDED_CLASSES_DIR)
 
-        LOCAL_REF_SEEDED_CLASSES_DIR.mkdir(parents=True, exist_ok=True)
-        local_cls = LOCAL_REF_SEEDED_CLASSES_DIR / "RefSeededReplayRunner.class"
-        need = (
-            not local_cls.is_file()
-            or REF_SEEDED_RUNNER_JAVA.stat().st_mtime > local_cls.stat().st_mtime
-            or DEFAULT_JAR.stat().st_mtime > local_cls.stat().st_mtime
-        )
-        if need:
-            cmd = [
-                str(javac),
-                "-encoding", "UTF-8",
-                "-cp", str(DEFAULT_JAR),
-                "-d", str(LOCAL_REF_SEEDED_CLASSES_DIR),
-                str(REF_SEEDED_RUNNER_JAVA),
-            ]
-            rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=120.0)
-            if rc != 0:
-                raise RuntimeError(f"RefSeededReplayRunner javac failed:\n{out}\n{err}")
-    return LOCAL_REF_SEEDED_CLASSES_DIR, java
+
+def _resolve_etalon_replay_threads() -> int:
+    env_t = os.environ.get("SHARK_REPLAY_THREADS", "").strip()
+    if env_t:
+        try:
+            return max(1, min(3, int(env_t)))
+        except ValueError:
+            pass
+    return 3
 
 
 def _build_etalon_cmd(slimebin_path: Path, dump_out_path: Path, layout: int = 9) -> list[str]:
     cls_dir, java = ensure_etalon_compiled()
     cp = f"{cls_dir}{os.pathsep}{DEFAULT_JAR}"
+    t_eff = _resolve_etalon_replay_threads()
+    jvm_flags = build_replay_jvm_flags(
+        replay_threads=t_eff,
+        concurrent_jvms=1,
+        heap_max_mb=1024 if t_eff > 1 else 768,
+        heap_init_mb=256,
+    )
     return [
         str(java),
-        "-Xmx512M",
+        *jvm_flags,
         "-cp", cp,
         "EtalonReplayRunner",
         "--slimebin", str(slimebin_path),
@@ -1403,7 +1483,15 @@ def _extract_resets_from_ref(ref_rc: np.ndarray, ref_t_s: np.ndarray, slimebin_p
 def _bundle_cache_key(rec: str, max_hz: float, ref_path: Path, live_path: Path) -> Path:
     r_st = ref_path.stat()
     l_st = live_path.stat()
-    sig = f"v{BUNDLE_SCHEMA_VERSION}:{rec}:{max_hz:.2f}:{r_st.st_size}:{r_st.st_mtime_ns}:{l_st.st_size}:{l_st.st_mtime_ns}"
+    j_st = DEFAULT_JAR.stat()
+    e_st = ETALON_RUNNER_JAVA.stat()
+    sig = (
+        f"v{BUNDLE_SCHEMA_VERSION}:{rec}:{max_hz:.2f}:"
+        f"{r_st.st_size}:{r_st.st_mtime_ns}:"
+        f"{l_st.st_size}:{l_st.st_mtime_ns}:"
+        f"{j_st.st_size}:{j_st.st_mtime_ns}:"
+        f"{e_st.st_size}:{e_st.st_mtime_ns}"
+    )
     h = hashlib.sha256(sig.encode("ascii")).hexdigest()[:12]
     BUNDLES_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     return BUNDLES_CACHE_DIR / f"{rec}_{int(round(max_hz))}hz_{h}.npz"
@@ -1584,6 +1672,8 @@ def _build_or_load_original_bundle(rec: str, max_hz: float) -> dict[str, Any]:
 
     hz_view = (len(idx_sub) - 1) / dur_s if dur_s > 0.0 else hz_src
     resets = _extract_resets_from_ref(ref_rc, ref_t_s, slimebin_path)
+    status_json = live.get("status_json") or _read_status_json(live_path)
+    server_ver, bg_ref_enabled, bg_ref_obj = _extract_status_fields(status_json)
     meta: dict[str, Any] = {
         "rec": rec,
         "duration_s": round(float(live_t[-1]), 3),
@@ -1601,6 +1691,10 @@ def _build_or_load_original_bundle(rec: str, max_hz: float) -> dict[str, Any]:
         "bones": BONES_META,
         "ah_states": {str(k): v for k, v in AH_STATE_NAMES.items()},
         "mode": "original",
+        "server_version": server_ver,
+        "bg_ref_enabled": bool(bg_ref_enabled),
+        "background_reference": bg_ref_obj,
+        "live_source": live_path.name,
     }
 
     # Save bundle cache atomically
@@ -1641,7 +1735,7 @@ def run_equalize_for_recording(
     rec: str,
     t_start: float,
     duration_s: float,
-    max_hz: float = 10.0,
+    max_hz: float = DEFAULT_MAX_HZ,
 ) -> dict[str, Any]:
     slimebin_path = _validate_rec_stem(rec)
     ref_path = REF_CACHE_DIR / f"{rec}.ref.npz"
@@ -1665,33 +1759,76 @@ def run_equalize_for_recording(
         ref_yaw_all = np.asarray(ref_dict["yaw_drift_deg"], dtype=np.float64)
 
     EQUALIZE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    tag = f"{rec}_f{f_start}_dur{int(round(clamped_dur))}s"
+    seed_json_text = json.dumps(seed, indent=2, sort_keys=True)
+    j_st = DEFAULT_JAR.stat()
+    rs_st = REF_SEEDED_RUNNER_JAVA.stat()
+    rf_st = ref_path.stat()
+    min_eq_mtime_ns = max(j_st.st_mtime_ns, rs_st.st_mtime_ns, rf_st.st_mtime_ns)
+    eq_sig = (
+        f"v{BUNDLE_SCHEMA_VERSION}:{rec}:{f_start}:{int(round(clamped_dur))}:"
+        f"{j_st.st_size}:{j_st.st_mtime_ns}:"
+        f"{rs_st.st_size}:{rs_st.st_mtime_ns}:"
+        f"{rf_st.st_size}:{rf_st.st_mtime_ns}:"
+        f"{hashlib.sha256(seed_json_text.encode('utf-8')).hexdigest()[:12]}"
+    )
+    eq_hash = hashlib.sha256(eq_sig.encode("ascii")).hexdigest()[:10]
+    tag = f"{rec}_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
     seed_json = EQUALIZE_CACHE_DIR / f"{tag}.seed.json"
     dump_bin = EQUALIZE_CACHE_DIR / f"{tag}.live_pose.bin"
-    seed_json.write_text(json.dumps(seed, indent=2), encoding="utf-8")
+    dump_status = Path(str(dump_bin) + ".status.json")
 
-    cls_dir, java = ensure_ref_seeded_compiled()
-    cp = f"{cls_dir}{os.pathsep}{DEFAULT_JAR}"
-    cmd = [
-        str(java),
-        "-Xmx512M",
-        "-cp", cp,
-        "RefSeededReplayRunner",
-        "--slimebin", str(slimebin_path),
-        "--seed-json", str(seed_json),
-        "--dump-live-pose", str(dump_bin),
-    ]
-    t0 = time.perf_counter()
-    rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=180.0)
-    wall_s = time.perf_counter() - t0
-    if rc != 0:
-        raise RuntimeError(f"RefSeededReplayRunner failed (rc={rc}):\n{out}\n{err}")
+    can_reuse = False
+    if dump_bin.is_file() and dump_status.is_file():
+        try:
+            db_st = dump_bin.stat()
+            ds_st = dump_status.stat()
+            if (
+                db_st.st_size > 32
+                and db_st.st_mtime_ns >= min_eq_mtime_ns
+                and ds_st.st_mtime_ns >= min_eq_mtime_ns
+            ):
+                cached_status = _read_status_json(dump_bin)
+                _, cached_bg_en, _ = _extract_status_fields(cached_status)
+                if cached_bg_en:
+                    can_reuse = True
+        except OSError:
+            can_reuse = False
+
+    wall_s = 0.0
+    if not can_reuse:
+        seed_json.write_text(seed_json_text, encoding="utf-8")
+        if dump_status.is_file():
+            try:
+                dump_status.unlink()
+            except OSError:
+                pass
+        cls_dir, java = ensure_ref_seeded_compiled()
+        cp = f"{cls_dir}{os.pathsep}{DEFAULT_JAR}"
+        cmd = [
+            str(java),
+            "-XX:+UseParallelGC",
+            "-Xms256m",
+            "-Xmx512m",
+            "-cp", cp,
+            "RefSeededReplayRunner",
+            "--slimebin", str(slimebin_path),
+            "--seed-json", str(seed_json),
+            "--dump-live-pose", str(dump_bin),
+        ]
+        t0 = time.perf_counter()
+        rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=180.0)
+        wall_s = time.perf_counter() - t0
+        if rc != 0:
+            raise RuntimeError(f"RefSeededReplayRunner failed (rc={rc}):\n{out}\n{err}")
 
     eq_live = load_live_pose_bin(dump_bin)
     eq_f = eq_live["frame_idx"]
     eq_t = eq_live["t_s"]
     if len(eq_f) == 0:
         raise RuntimeError("RefSeededReplayRunner produced 0 frames")
+
+    eq_status_json = eq_live.get("status_json") or _read_status_json(dump_bin)
+    eq_server_ver, eq_bg_ref_enabled, eq_bg_ref_obj = _extract_status_fields(eq_status_json)
 
     t0_err = wrap_deg(eq_live["applied_yaw_deg"][0] - ref_yaw_all[int(eq_f[0])])
     max_init_err_deg = float(np.max(np.abs(t0_err)))
@@ -1713,7 +1850,7 @@ def run_equalize_for_recording(
         eq_idx = np.where(choose_prev, prev_pos, pos)
 
         # Ensure first patched point reflects exact seeded start if within half a sample step
-        step_est = float(np.median(np.diff(t_sub))) if len(t_sub) > 1 else 0.1
+        step_est = float(np.median(np.diff(t_sub))) if len(t_sub) > 1 else (1.0 / DEFAULT_MAX_HZ)
         if abs(t_sub[patch_indices[0]] - eq_t0) <= 0.6 * step_est:
             eq_idx[0] = 0
 
@@ -1745,12 +1882,19 @@ def run_equalize_for_recording(
         "start_label": start_label,
         "max_init_err_deg": round(max_init_err_deg, 5),
         "replay_wall_s": round(wall_s, 3),
+        "cached_reuse": bool(can_reuse),
         "n_eq_frames": int(len(eq_f)),
         "patched_samples": int(len(patch_indices)),
+        "server_version": eq_server_ver,
+        "bg_ref_enabled": bool(eq_bg_ref_enabled),
+        "background_reference": eq_bg_ref_obj,
     }
     meta = dict(base_entry["meta"])
     meta["mode"] = "equalized"
     meta["eq_info"] = eq_info
+    meta["server_version"] = eq_server_ver
+    meta["bg_ref_enabled"] = bool(eq_bg_ref_enabled)
+    meta["background_reference"] = eq_bg_ref_obj
 
     session_key = f"eq_{rec}_{f_start}_{int(round(clamped_dur))}_{uuid.uuid4().hex[:6]}"
     entry = {
@@ -1994,7 +2138,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
             if path == "/api/load":
                 body = self._read_json_body()
                 rec = str(body.get("rec", "")).strip()
-                max_hz = float(body.get("max_hz", 10.0))
+                max_hz = float(body.get("max_hz", DEFAULT_MAX_HZ))
                 auto_ref = bool(body.get("auto_ref", False))
                 async_live = bool(body.get("async_live", False))
 
@@ -2030,6 +2174,12 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 if live_path is None:
                     VIEWER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
                     out_dump = VIEWER_CACHE_DIR / f"{rec}.full.live_pose.bin"
+                    stale_status = Path(str(out_dump) + ".status.json")
+                    if stale_status.is_file():
+                        try:
+                            stale_status.unlink()
+                        except OSError:
+                            pass
                     # Detect 6T/9T layout from ref metadata
                     layout = 9
                     try:
@@ -2072,7 +2222,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 rec = str(body.get("rec", "")).strip()
                 t_start = float(body.get("t_start", 0.0))
                 duration_s = float(body.get("duration_s", 300.0))
-                max_hz = float(body.get("max_hz", 10.0))
+                max_hz = float(body.get("max_hz", DEFAULT_MAX_HZ))
                 entry = run_equalize_for_recording(rec, t_start, duration_s, max_hz=max_hz)
                 self._send_json(
                     HTTPStatus.OK,

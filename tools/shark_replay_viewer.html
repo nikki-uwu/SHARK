@@ -669,7 +669,7 @@ select.sel {
 }
 .hud-err-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(84px, 1fr));
+  grid-template-columns: repeat(3, minmax(96px, 1fr));
   gap: 2px 10px;
 }
 .hud-tag-ref { color: #38a0e8; font-weight: 700; }
@@ -794,8 +794,8 @@ select.sel {
         <span class="tb-spacer"></span>
         <label style="font-size:11px;color:var(--text-muted);">Rate:
           <select class="sel" id="selHz">
-            <option value="10" selected>10 Hz</option>
-            <option value="30">30 Hz</option>
+            <option value="10">10 Hz</option>
+            <option value="30" selected>30 Hz</option>
           </select>
         </label>
         <button class="btn sm danger" id="btnQuit" title="Stop local server immediately">Quit App</button>
@@ -898,7 +898,7 @@ select.sel {
         <div class="hud-card" id="hudTopLeft">
           <div><span class="hud-tag-ref">REF</span> Blue &nbsp;|&nbsp; <span class="hud-tag-on">ONLINE</span> Orange &nbsp;|&nbsp; <span class="hud-tag-lk">Joint Diff</span> Yellow</div>
           <div id="hudTimeLine">t = -- s | Floor Y=0</div>
-          <div id="hudKneeLine">L_KNEE 3D: -- cm | Lat: -- cm | L_TH Elev: -- deg</div>
+          <div id="hudKneeLine">L_Knee 3D: -- cm | Lat: -- cm | L_Thigh Elev: -- deg</div>
         </div>
         <div class="hud-card" id="hudTopRight" style="text-align:right;">
           <div id="hudAhState"><span class="ah-badge" style="background:#334155;color:#e2e8f0;">--</span></div>
@@ -947,7 +947,7 @@ select.sel {
 // ---------------------------------------------------------------------------
 // Constants & Formatting Helpers
 // ---------------------------------------------------------------------------
-const LEFT_PAD = 132;
+const LEFT_PAD = 148;
 const RIGHT_PAD = 42;
 const TOP_ERR_PAD = 10;
 const BOT_ERR_PAD = 32; // Explicit space for s + mm:ss labels under top plot
@@ -963,6 +963,41 @@ const TRACKER_STYLES = [
   { color: "#16A34A", dash: [2, 3],      lw: 1.9 }, // L_UA
   { color: "#A16207", dash: [6, 2, 2, 2],lw: 1.7 }, // R_UA
 ];
+
+// Unambiguous UI display labels (backend JSON keys remain HIP..R_UA for API compatibility)
+const TRACKER_DISPLAY = [
+  { key: "HIP",   short: "Hip",     full: "Hip (Pelvis)" },
+  { key: "WAIST", short: "Waist",   full: "Waist (Lower Spine)" },
+  { key: "CHEST", short: "Chest",   full: "Chest (Torso)" },
+  { key: "L_TH",  short: "L_Thigh", full: "Left Thigh (Upper Leg)" },
+  { key: "R_TH",  short: "R_Thigh", full: "Right Thigh (Upper Leg)" },
+  { key: "L_SH",  short: "L_Shin",  full: "Left Shin (Lower Leg)" },
+  { key: "R_SH",  short: "R_Shin",  full: "Right Shin (Lower Leg)" },
+  { key: "L_UA",  short: "L_Arm",   full: "Left Upper Arm" },
+  { key: "R_UA",  short: "R_Arm",   full: "Right Upper Arm" },
+];
+
+const EDGE_DISPLAY = [
+  { short: "E0 Hip-Waist",     mini: "E0 H-W",  full: "E0: Hip -> Waist" },
+  { short: "E1 Waist-Chest",   mini: "E1 W-C",  full: "E1: Waist -> Chest" },
+  { short: "E2 Hip-L_Thigh",   mini: "E2 LThi", full: "E2: Hip -> Left Thigh" },
+  { short: "E3 Hip-R_Thigh",   mini: "E3 RThi", full: "E3: Hip -> Right Thigh" },
+  { short: "E4 L_Thigh-L_Shin",mini: "E4 LShn", full: "E4: Left Thigh -> Left Shin" },
+  { short: "E5 R_Thigh-R_Shin",mini: "E5 RShn", full: "E5: Right Thigh -> Right Shin" },
+  { short: "E6 Chest-L_Arm",   mini: "E6 LArm", full: "E6: Chest -> Left Upper Arm" },
+  { short: "E7 Chest-R_Arm",   mini: "E7 RArm", full: "E7: Chest -> Right Upper Arm" },
+  { short: "E8 Hip-Chest",     mini: "E8 H-C",  full: "E8: Hip -> Chest (Direct)" },
+];
+
+function trackerShort(k) {
+  if (k >= 0 && k < TRACKER_DISPLAY.length) return TRACKER_DISPLAY[k].short;
+  return (state.meta && state.meta.trackers && state.meta.trackers[k]) ? state.meta.trackers[k] : ("T" + k);
+}
+
+function trackerFull(k) {
+  if (k >= 0 && k < TRACKER_DISPLAY.length) return TRACKER_DISPLAY[k].full;
+  return trackerShort(k);
+}
 
 const AH_STATE_LABELS = {
   0: "WARMING",
@@ -1027,7 +1062,7 @@ const JET_LUT = new Uint8Array(256 * 3);
 const state = {
   recordings: [],
   activeRec: null,
-  maxHz: 10.0,
+  maxHz: 30.0,
   meta: null,
   data: null,           // Object of Float32Array views
   originalCache: null,  // { meta, data, sessionKey } for instant Reset to Original
@@ -1226,15 +1261,23 @@ function updateModePill() {
   if (!state.meta) {
     elStatusPill.className = "status-pill";
     elStatusPill.textContent = "IDLE";
+    elStatusPill.title = "";
     return;
   }
+  const sv = state.meta.server_version || "unknown";
+  const bgOn = !!state.meta.bg_ref_enabled;
+  const bgSolves = (state.meta.background_reference && state.meta.background_reference.solves_completed != null)
+    ? state.meta.background_reference.solves_completed
+    : null;
+  const bgTag = bgOn ? " | BgRef" : " | no-BgRef";
+  elStatusPill.title = `Server JAR: ${sv} | BgRef: ${bgOn ? "ON" : "OFF"}${bgSolves !== null ? " (" + bgSolves + " solves)" : ""}`;
   if (state.meta.mode === "equalized" && state.meta.eq_info) {
     const ei = state.meta.eq_info;
     elStatusPill.className = "status-pill equalized";
-    elStatusPill.textContent = `EQUALIZED @ ${ei.t_start_s.toFixed(1)}s (init ${ei.max_init_err_deg.toFixed(3)} deg)`;
+    elStatusPill.textContent = `EQUALIZED @ ${ei.t_start_s.toFixed(1)}s (init ${ei.max_init_err_deg.toFixed(3)} deg${bgTag})`;
   } else {
     elStatusPill.className = "status-pill";
-    elStatusPill.textContent = `ORIGINAL (${state.meta.hz_view} Hz)`;
+    elStatusPill.textContent = `ORIGINAL (${state.meta.hz_view} Hz${bgTag})`;
   }
   document.getElementById("btnResetOrig").disabled = state.busy || state.meta.mode !== "equalized";
 }
@@ -1492,14 +1535,15 @@ function copyContextForAgent() {
   const modeStr = (m.mode === "equalized" && m.eq_info)
     ? `EQUALIZED @ t=${m.eq_info.t_start_s}s..${m.eq_info.t_end_s}s (init max|err|=${m.eq_info.max_init_err_deg} deg)`
     : "ORIGINAL";
-  const errParts = m.trackers.map((nm, k) => `${nm}=${errArr[idx * 9 + k] >= 0 ? "+" : ""}${errArr[idx * 9 + k].toFixed(1)}`);
+  const errParts = m.trackers.map((_nm, k) => `${trackerShort(k)}=${errArr[idx * 9 + k] >= 0 ? "+" : ""}${errArr[idx * 9 + k].toFixed(1)}`);
   const ahName = AH_STATE_LABELS[Math.round(gg[idx * 2 + 1])] || "OTHER";
+  const bgStr = m.bg_ref_enabled ? "ON" : "OFF";
   const lines = [
-    `Recording: ${state.activeRec} (dur=${m.duration_s}s, view=${m.hz_view}Hz)`,
+    `Recording: ${state.activeRec} (dur=${m.duration_s}s, view=${m.hz_view}Hz, server=${m.server_version || "?"}, bgRef=${bgStr})`,
     `Mode: ${modeStr}`,
     `Window: [${state.viewT0.toFixed(2)}s .. ${state.viewT1.toFixed(2)}s] (${fmtMMSS(state.viewT0)} .. ${fmtMMSS(state.viewT1)})`,
     `Cursor: t=${state.curT.toFixed(3)}s (${fmtMMSS(state.curT)}) | ah=${ahName} | svf_band=${gg[idx * 2] > 0.5 ? 1 : 0}`,
-    `L_KNEE: 3D=${km[idx * 3].toFixed(1)}cm, Lat=${km[idx * 3 + 1].toFixed(1)}cm, L_TH_Elev=${km[idx * 3 + 2].toFixed(1)}deg`,
+    `L_Knee: 3D=${km[idx * 3].toFixed(1)}cm, Lat=${km[idx * 3 + 1].toFixed(1)}cm, L_Thigh_Elev=${km[idx * 3 + 2].toFixed(1)}deg`,
     `Signed Yaw Err (Online - Ref, deg): ${errParts.join(", ")}`,
   ];
   if (state.annotations.length > 0) {
@@ -1545,12 +1589,14 @@ function buildResetButtons() {
 function buildLegendBar() {
   elLegendBar.innerHTML = "";
   if (!state.meta) return;
-  state.meta.trackers.forEach((name, k) => {
+  state.meta.trackers.forEach((rawKey, k) => {
     const chip = document.createElement("span");
     chip.className = "leg-chip" + (state.visibleTrackers[k] ? "" : " off");
-    chip.title = "Click: toggle | Shift-Click or Double-Click: solo/all";
+    const dispName = trackerShort(k);
+    const fullName = trackerFull(k);
+    chip.title = `${fullName} [${rawKey}] - Click: toggle | Shift-Click or Double-Click: solo/all`;
     const st = TRACKER_STYLES[k];
-    chip.innerHTML = `<span class="leg-swatch" style="background:${st.color};"></span><span>${name}</span><span class="leg-val" id="legVal${k}" style="color:#475569;"></span>`;
+    chip.innerHTML = `<span class="leg-swatch" style="background:${st.color};"></span><span>${dispName}</span><span class="leg-val" id="legVal${k}" style="color:#475569;"></span>`;
     chip.onclick = (ev) => {
       if (ev.shiftKey) {
         soloTracker(k);
@@ -1888,26 +1934,29 @@ function drawErrPlot() {
 // ---------------------------------------------------------------------------
 function getHeatmapSpecs() {
   if (!state.data || !state.meta) return [];
-  const tNames = state.meta.trackers;
-  const eNames = state.meta.edges;
+  const tNames = TRACKER_DISPLAY.map(d => d.short);
+  const tFull = TRACKER_DISPLAY.map(d => d.full);
+  const eNames = EDGE_DISPLAY.map(d => d.short);
+  const eMini = EDGE_DISPLAY.map(d => d.mini);
+  const eFull = EDGE_DISPLAY.map(d => d.full);
   return [
     { section: "REFERENCE USABILITY STRIPS (Offline Ref Observability, 0 = dark blue -> 1 = red)", sectionColor: "#1e3a8a" },
-    { id: "ref_obs_yaw",      title: "1. Ref Heading",      sub: "obs_yaw",      arr: state.data.ref_obs_yaw,      rows: 9, labels: tNames, mode: "unit" },
-    { id: "ref_obs_strap",    title: "2. Ref Offset",       sub: "obs_strap",    arr: state.data.ref_obs_strap,    rows: 9, labels: tNames, mode: "unit" },
-    { id: "ref_obs_mount",    title: "3. Ref Mount",        sub: "obs_mount",    arr: state.data.ref_obs_mount,    rows: 9, labels: tNames, mode: "unit" },
-    { id: "ref_obs_pose",     title: "4. Ref Pose",         sub: "obs_pose",     arr: state.data.ref_obs_pose,     rows: 9, labels: tNames, mode: "unit" },
+    { id: "ref_obs_yaw",      title: "1. Ref Heading",      sub: "obs_yaw",      arr: state.data.ref_obs_yaw,      rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit" },
+    { id: "ref_obs_strap",    title: "2. Ref Offset",       sub: "obs_strap",    arr: state.data.ref_obs_strap,    rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit" },
+    { id: "ref_obs_mount",    title: "3. Ref Mount",        sub: "obs_mount",    arr: state.data.ref_obs_mount,    rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit" },
+    { id: "ref_obs_pose",     title: "4. Ref Pose",         sub: "obs_pose",     arr: state.data.ref_obs_pose,     rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit" },
     { section: "ONLINE USABILITY & GATE STRIPS (Production SlimeVR Stack, 0 = dark blue -> 1 = red)", sectionColor: "#7c2d12" },
-    { id: "on_heading_learn", title: "5. On Heading Learn", sub: "live gate",    arr: state.data.on_heading_learn, rows: 9, labels: tNames, mode: "unit",
+    { id: "on_heading_learn", title: "5. On Heading Learn", sub: "live gate",    arr: state.data.on_heading_learn, rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit",
       tipNote: "0=blocked (band_ok=0 or paused/warming) | >0=gated svf/180*hd_w" },
-    { id: "on_offset_learn",  title: "6. On Offset Learn",  sub: "live gate",    arr: state.data.on_offset_learn,  rows: 9, labels: eNames, mode: "unit",
+    { id: "on_offset_learn",  title: "6. On Offset Learn",  sub: "live gate",    arr: state.data.on_offset_learn,  rows: 9, labels: eNames, fullLabels: eFull, gutterLabels: eMini,  mode: "unit",
       tipNote: "0=posture/disturb closed | ~0.35=gate open | 1.0=active d(eig)/dt flow" },
-    { id: "on_mount_learn",   title: "7. On Mount Learn",   sub: "live gate",    arr: state.data.on_mount_learn,   rows: 9, labels: tNames, mode: "unit",
+    { id: "on_mount_learn",   title: "7. On Mount Learn",   sub: "live gate",    arr: state.data.on_mount_learn,   rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit",
       tipNote: "0=rejected (arms always 0) | ~0.5=gate open | 0.9-1.0=admitted/update" },
-    { id: "on_svf_info",      title: "8. On Heading Raw",   sub: "svf/180",      arr: state.data.on_svf_info,      rows: 9, labels: tNames, mode: "unit" },
-    { id: "on_edge_eig",      title: "9. On Offset Cum",    sub: "eig/12",       arr: state.data.on_edge_eig,      rows: 9, labels: eNames, mode: "unit" },
-    { id: "on_mount_gate",    title: "10. On Mount Latch",  sub: "active 0..6",  arr: state.data.on_mount_gate,    rows: 9, labels: tNames, mode: "unit" },
-    { id: "on_seated_gate",   title: "11. On Seated",       sub: "drift gate",   arr: state.data.on_seated_gate,   rows: 9, labels: tNames, mode: "unit" },
-    { id: "on_hd_weight",     title: "12. On Disturb",      sub: "hd_weight",    arr: state.data.on_hd_weight,     rows: 9, labels: tNames, mode: "unit" },
+    { id: "on_svf_info",      title: "8. On Heading Raw",   sub: "svf/180",      arr: state.data.on_svf_info,      rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit" },
+    { id: "on_edge_eig",      title: "9. On Offset Cum",    sub: "eig/12",       arr: state.data.on_edge_eig,      rows: 9, labels: eNames, fullLabels: eFull, gutterLabels: eMini,  mode: "unit" },
+    { id: "on_mount_gate",    title: "10. On Mount Latch",  sub: "active 0..6",  arr: state.data.on_mount_gate,    rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit" },
+    { id: "on_seated_gate",   title: "11. On Seated",       sub: "drift gate",   arr: state.data.on_seated_gate,   rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit" },
+    { id: "on_hd_weight",     title: "12. On Disturb",      sub: "hd_weight",    arr: state.data.on_hd_weight,     rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit" },
     { id: "on_global_gate",   title: "13. Global Gate",     sub: "band / ah",    arr: state.data.on_global_gate,   rows: 2, labels: ["svf_band", "ah_state"], mode: "global" },
   ];
 }
@@ -2042,18 +2091,18 @@ function rebuildHeatmapCache() {
       ctx.fillText("band", x0 - 4, stripY + stripH * 0.25);
       ctx.fillText("ah",   x0 - 4, stripY + stripH * 0.75);
     } else {
-      ctx.fillText(sp.title, x0 - 34, stripY + stripH * 0.36);
+      ctx.fillText(sp.title, x0 - 44, stripY + stripH * 0.36);
       ctx.fillStyle = "#64748b";
       ctx.font = "8.5px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
-      ctx.fillText(sp.sub, x0 - 34, stripY + stripH * 0.68);
-      // Show top/mid/bottom row abbreviations on right of left gutter for fast orientation
+      ctx.fillText(sp.sub, x0 - 44, stripY + stripH * 0.68);
+      // Show anatomical group row labels on right of left gutter with zero truncation
       ctx.fillStyle = "#334155";
       ctx.font = "7.5px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
       const rStep = stripH / sp.rows;
       const showRows = sp.rows === 9 ? [0, 3, 5, 8] : [0, sp.rows - 1];
+      const gLabels = sp.gutterLabels || sp.labels;
       for (const rr of showRows) {
-        const lbl = sp.labels[rr].length > 5 ? sp.labels[rr].slice(0, 5) : sp.labels[rr];
-        ctx.fillText(lbl, x0 - 3, stripY + (rr + 0.5) * rStep);
+        ctx.fillText(gLabels[rr], x0 - 3, stripY + (rr + 0.5) * rStep);
       }
     }
 
@@ -2341,7 +2390,7 @@ function bindPlotInteractions(canvas, isHeatmap) {
       for (let k = 0; k < 9; k++) {
         if (!state.visibleTrackers[k]) continue;
         const v = err[idx * 9 + k];
-        lines.push(`${state.meta.trackers[k].padEnd(5)} ${(v >= 0 ? "+" : "") + v.toFixed(2)} deg`);
+        lines.push(`${trackerShort(k).padEnd(7)} ${(v >= 0 ? "+" : "") + v.toFixed(2)} deg  [${trackerFull(k)}]`);
       }
       elHoverTip.textContent = lines.join("\n");
     } else if (state.hmLayout) {
@@ -2361,7 +2410,10 @@ function bindPlotInteractions(canvas, isHeatmap) {
         valTxt = `${AH_STATE_LABELS[Math.round(val)] || Math.round(val)} (code ${Math.round(val)})`;
       }
       const extra = sp.tipNote ? `\n${sp.tipNote}` : "";
-      elHoverTip.textContent = `${sp.title} | ${sp.labels[r]}\nt = ${tHover.toFixed(2)}s (${fmtMMSS(tHover)})\nval = ${valTxt}${extra}`;
+      const rowDesc = (sp.fullLabels && sp.fullLabels[r] && sp.fullLabels[r] !== sp.labels[r])
+        ? `${sp.labels[r]} (${sp.fullLabels[r]})`
+        : sp.labels[r];
+      elHoverTip.textContent = `${sp.title} | ${rowDesc}\nt = ${tHover.toFixed(2)}s (${fmtMMSS(tHover)})\nval = ${valTxt}${extra}`;
     }
     elHoverTip.style.display = "block";
     const tipW = elHoverTip.offsetWidth || 260;
@@ -2483,7 +2535,7 @@ function update3DHud() {
   document.getElementById("hudTimeLine").textContent =
     `t = ${state.curT.toFixed(2)} s (${fmtMMSS(state.curT)}) | ${modeLbl} | ${splitLbl}`;
   document.getElementById("hudKneeLine").textContent =
-    `L_KNEE 3D: ${km[idx * 3].toFixed(1)} cm | Lat: ${km[idx * 3 + 1].toFixed(1)} cm | L_TH Elev: ${km[idx * 3 + 2].toFixed(1)} deg`;
+    `L_Knee 3D: ${km[idx * 3].toFixed(1)} cm | Lat: ${km[idx * 3 + 1].toFixed(1)} cm | L_Thigh Elev: ${km[idx * 3 + 2].toFixed(1)} deg`;
 
   const ahCode = Math.round(gg[idx * 2 + 1]);
   const ahName = AH_STATE_LABELS[ahCode] || ("CODE_" + ahCode);
@@ -2500,7 +2552,8 @@ function update3DHud() {
     const v = err[idx * 9 + k];
     const av = Math.abs(v);
     const col = av >= 8.0 ? "#f87171" : (av >= 3.0 ? "#fbbf24" : "#cbd5e1");
-    html += `<div><span style="color:#94a3b8;">${state.meta.trackers[k].padEnd(5)}</span> <span style="color:${col};font-weight:700;">${(v >= 0 ? "+" : "") + v.toFixed(1)}</span></div>`;
+    const rawKey = state.meta.trackers[k] || "";
+    html += `<div title="${trackerFull(k)} [${rawKey}]"><span style="color:#94a3b8;">${trackerShort(k).padEnd(7)}</span> <span style="color:${col};font-weight:700;">${(v >= 0 ? "+" : "") + v.toFixed(1)}</span></div>`;
   }
   grid.innerHTML = html;
 }
@@ -2587,7 +2640,7 @@ document.querySelectorAll("[data-zoom]").forEach((btn) => {
 });
 
 document.getElementById("selHz").onchange = (e) => {
-  state.maxHz = Number(e.target.value) || 10.0;
+  state.maxHz = Number(e.target.value) || 30.0;
   if (state.activeRec) loadRecording(state.activeRec, { preserveWindow: true });
 };
 
