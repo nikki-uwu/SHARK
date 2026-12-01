@@ -32,6 +32,7 @@ for _env_key in (
     os.environ.setdefault(_env_key, "1")
 
 import argparse
+import atexit
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
 import ctypes
@@ -40,14 +41,18 @@ import gc
 import json
 import math
 from pathlib import Path
+import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 from typing import Any
+import zipfile
 
 import numpy as np
+from numpy.lib import format as npfmt
 
 TOOLS_DIR = Path(__file__).resolve().parent
 PROJ_ROOT = TOOLS_DIR.parent
@@ -55,6 +60,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from compare_live_vs_reference import (  # noqa: E402
+    _install_sigterm_handler,
     _load_events_for_recording,
     compare_live_and_reference,
     compute_bone_snr_masks,
@@ -62,6 +68,7 @@ from compare_live_vs_reference import (  # noqa: E402
     run_live_jar_replay,
 )
 from forensic_reconstruct import RAD2DEG, geodesic_deg, q_to_mat  # noqa: E402
+import offline_pose_reconstructor as _opr  # noqa: E402
 from offline_pose_reconstructor import (  # noqa: E402
     BONE_NAMES,
     BONE_TO_IMU,
@@ -76,8 +83,13 @@ from run_etalon_check import (  # noqa: E402
     DEFAULT_RUNNER_JAVA,
     DEFAULT_SESSIONS_DIR,
     DEFAULT_SLIMEVR_DIR,
+    LONG_CLIP_FRAME_THRESH,
     QUICK_TAGS,
+    assign_homogeneous_replay_threads,
+    build_spark_partitioned_plan,
+    discover_linux_big_little_cpus,
     ensure_runner_compiled,
+    estimate_slimebin_frames,
     find_jdk_tools,
     git_info,
     resolve_input_path,
@@ -154,12 +166,74 @@ _SLOT_NAME_TO_BONE_NAME: dict[str, str] = {
     "R_UA": "R_UPPER_ARM",
 }
 
+# Minimal .ref.npz keys consumed by Phase 2 gate pipeline (saves ~45-53% ref memory).
+GATE_PHASE2_REF_KEYS = frozenset({
+    "slot_present",
+    "t_s",
+    "dt",
+    "rc",
+    "fresh",
+    "bad_global",
+    "pause_tracking",
+    "unobservable_mask",
+    "propped_lying_mask",
+    "native_pos",
+    "native_rot",
+    "native_connected",
+    "native_age_ms",
+    "imu_raw_rot",
+    "imu_adj_rot",
+    "imu_connected",
+    "imu_age_ms",
+    "m_ref_deg",
+    "u_hat",
+    "yaw_drift_deg",
+    "sigma_yaw_deg",
+    "dcs_w",
+    "bone_head_pos",
+    "bone_tail_pos",
+    "bone_rot",
+    "bone_ang_vel_deg_s",
+    "bone_expected_lens",
+    "obs_yaw",
+    "obs_mount",
+    "obs_strap",
+    "obs_pose",
+    "is_upright_obs",
+    "is_sit_chair",
+    "is_kneel",
+    "is_lying",
+})
+
+_SHORT_MAP_CAUSE: dict[str, int] = {
+    "HEAD": -1,
+    "NECK": 2,
+    "UCH": 2,
+    "CHEST": 2,
+    "WAIST": 1,
+    "HIP": 0,
+    "L_THIGH": 3,
+    "R_THIGH": 4,
+    "L_SHIN": 5,
+    "R_SHIN": 6,
+    "L_FOOT": 5,
+    "R_FOOT": 6,
+    "L_UA": 7,
+    "R_UA": 8,
+    "L_LA": 7,
+    "R_LA": 8,
+    "L_KNEE": 3,
+    "R_KNEE": 4,
+}
+_BONE_NAME_TO_IDX: dict[str, int] = {b: i for i, b in enumerate(BONE_NAMES)}
+
 # Cross-platform resource guardrail defaults (active whenever --max-speed is not set).
-RESERVE_RAM_GB = 6.0
-RESERVE_VRAM_GB = 6.0
+# Strictly keep >= 10.0 GB physical RAM/VRAM free on Windows safe-mode.
+RESERVE_RAM_GB = 10.0
+RESERVE_VRAM_GB = 10.0
 DEFAULT_PER_WORKER_RAM_GB = {
     "cache": 5.0,
-    "scan": 8.0,
+    "scan": 4.0,
 }
 
 
@@ -283,7 +357,8 @@ def _estimate_worker_peak_ram_gb(phase: str, bin_mb: float) -> float:
     """Estimate single-worker peak RSS (GB) from `.slimebin` size and gate phase."""
     if phase == "cache":
         return max(1.5, min(8.0, 1.0 + 0.008 * max(0.0, bin_mb)))
-    return max(2.0, min(12.5, 1.2 + 0.013 * max(0.0, bin_mb)))
+    # Post-P4 selective mmap + load-after-Java + deduplicated invariants cuts peak commit ~52%.
+    return max(1.0, min(6.5, 0.7 + 0.0062 * max(0.0, bin_mb)))
 
 
 def compute_safe_worker_cap(
@@ -302,16 +377,14 @@ def compute_safe_worker_cap(
 
     When `max_speed` is False (default):
       - CPU: leaves >= 2 physical cores free (`max(1, cpus - 4)` on Windows SMT,
-        `max(1, cpus - 2)` on Linux/Spark).
-      - RAM: reserves >= 6.0 GB free (`usable_ram_gb = max(0.0, avail_ram_gb - 6.0)`)
+        strictly `>= 2` physical cores free on Linux/Spark).
+      - RAM: reserves >= 10.0 GB free on Windows (`usable_ram_gb = max(0.0, avail_ram_gb - reserve_ram_gb)`)
         and caps workers from per-worker peak RAM estimates.
-      - VRAM: if `nvidia-smi` reports numeric free VRAM, reserves >= 6.0 GB free
-        (`usable_vram_gb = max(0.0, avail_vram_gb - 6.0)`) and caps to 1 worker
-        when active GPU workloads leave < 6.0 GB free VRAM (or by `per_worker_vram_gb`).
+      - VRAM: if `nvidia-smi` reports numeric free VRAM, reserves >= reserve_vram_gb free.
 
     When `max_speed` is True:
-      - Uses full logical cores on Windows or `max(1, cpus - 1)` on Linux/Spark,
-        bypassing the 6.0 GB RAM/VRAM headroom throttle.
+      - Uses full logical cores on Windows, and strictly keeps >= 2 cores free on Linux/Spark,
+        bypassing the RAM/VRAM headroom throttle.
     """
     res = resources if resources is not None else get_system_resources()
     os_name = str(res.get("os_name", os.name))
@@ -319,10 +392,15 @@ def compute_safe_worker_cap(
     effective_cpus = max(1, int(res.get("effective_cpus") or logical_cpus))
     n_tasks_eff = max(1, int(n_tasks))
 
-    if max_speed:
-        cpu_cap = logical_cpus if os_name == "nt" else max(1, effective_cpus - 1)
+    if os_name == "nt":
+        cpu_cap = logical_cpus if max_speed else max(1, effective_cpus - 4)
+        eff_reserve_ram = max(10.0, float(reserve_ram_gb))
     else:
-        cpu_cap = max(1, effective_cpus - 4) if os_name == "nt" else max(1, effective_cpus - 2)
+        # Strictly keep >= 2 physical cores free on Linux/Spark without double-subtracting taskset.
+        already_reserved = max(0, logical_cpus - effective_cpus)
+        need_reserve = max(0, 2 - already_reserved)
+        cpu_cap = max(1, effective_cpus - need_reserve)
+        eff_reserve_ram = float(reserve_ram_gb)
 
     target = cpu_cap if requested is None else max(1, int(requested))
     workers = min(target, cpu_cap, n_tasks_eff)
@@ -337,12 +415,12 @@ def compute_safe_worker_cap(
     usable_vram_gb: float | None = None
     vram_cap: int | None = None
 
-    default_est_gb = DEFAULT_PER_WORKER_RAM_GB.get(phase, 8.0)
+    default_est_gb = DEFAULT_PER_WORKER_RAM_GB.get(phase, 4.0)
     est_ram_per_worker = float(per_worker_ram_gb) if per_worker_ram_gb is not None else default_est_gb
 
     if not max_speed:
         if avail_ram_gb is not None:
-            usable_ram_gb = max(0.0, float(avail_ram_gb) - float(reserve_ram_gb))
+            usable_ram_gb = max(0.0, float(avail_ram_gb) - eff_reserve_ram)
             if per_worker_ram_gb is None and bin_sizes_mb:
                 top_sizes = sorted((float(x) for x in bin_sizes_mb), reverse=True)
                 best_w = 1
@@ -367,7 +445,7 @@ def compute_safe_worker_cap(
             if per_worker_vram_gb > 0.0:
                 vram_cap = max(1, int(usable_vram_gb // float(per_worker_vram_gb)))
             elif float(avail_vram_gb) < float(reserve_vram_gb):
-                # Protect interactive GPU workloads/games when < 6 GB VRAM remains free.
+                # Protect interactive GPU workloads/games when < reserve_vram_gb remains free.
                 vram_cap = 1
             else:
                 vram_cap = cpu_cap
@@ -381,6 +459,7 @@ def compute_safe_worker_cap(
         "cpu_cap": cpu_cap,
         "requested": requested,
         "max_speed": bool(max_speed),
+        "reserve_ram_gb": round(eff_reserve_ram, 2),
         "avail_ram_gb": None if avail_ram_gb is None else round(float(avail_ram_gb), 2),
         "total_ram_gb": None if total_ram_gb is None else round(float(total_ram_gb), 2),
         "usable_ram_gb": None if usable_ram_gb is None else round(float(usable_ram_gb), 2),
@@ -489,8 +568,432 @@ def count_nonfinite_dict(data: dict[str, Any], keys: tuple[str, ...]) -> int:
     return bad
 
 
-def _cache_worker(task: tuple[str, str, bool]) -> dict[str, Any]:
-    """Worker to build/verify one `.ref.npz` cache file."""
+def _close_memmaps(data: dict[str, Any] | None) -> None:
+    """Release read-only np.memmap handles immediately so persistent workers never leak FDs/VM."""
+    if not data:
+        return
+    for val in list(data.values()):
+        if isinstance(val, np.memmap):
+            mm = getattr(val, "_mmap", None)
+            if mm is not None:
+                try:
+                    mm.close()
+                except Exception:
+                    pass
+
+
+def _linux_malloc_trim() -> None:
+    """Return freed glibc heap arenas to the OS on Linux persistent workers."""
+    if os.name == "nt":
+        return
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+_IN_POOL_WORKER: bool = False
+
+
+def _exit_if_pool_worker_aborted(exc: BaseException) -> None:
+    """Exit pool worker after cleanup so CPython cannot dequeue EXTRA_QUEUED_CALLS on abort."""
+    if _IN_POOL_WORKER and isinstance(exc, (KeyboardInterrupt, SystemExit)):
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        code = (
+            int(exc.code)
+            if (isinstance(exc, SystemExit) and isinstance(exc.code, int) and not isinstance(exc.code, bool))
+            else 1
+        )
+        os._exit(code)
+
+
+def _pin_worker_cpus(cpu_mask: list[int] | None = None) -> None:
+    """ProcessPoolExecutor initializer installing SIGTERM unwind + optional Linux CPU affinity mask."""
+    global _IN_POOL_WORKER
+    _IN_POOL_WORKER = True
+    _install_sigterm_handler()
+    if os.name == "nt" or not cpu_mask or not hasattr(os, "sched_setaffinity"):
+        return
+    try:
+        os.sched_setaffinity(0, set(int(c) for c in cpu_mask))
+    except Exception:
+        pass
+
+
+def _candidate_live_pose_tmp_parents(cache_dir: Path) -> list[Path]:
+    """Return distinct candidate parent directories where worker temp dirs may be created."""
+    out: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+
+    env_tmp = os.environ.get("SLIMEVR_TMP_DIR", "").strip()
+    if env_tmp:
+        _add(Path(env_tmp))
+    if os.name == "nt":
+        _add(PROJ_ROOT / "to_delete" / "_tmp_live_pose")
+    else:
+        _add(Path("/dev/shm"))
+        _add(cache_dir.parent / "_tmp_live_pose")
+    return out
+
+
+def _sweep_run_tmp_dirs(run_tmp_prefix: str, cache_dir: Path) -> int:
+    """Remove any orphaned temp subdirs matching ONLY this run's unique prefix."""
+    if not run_tmp_prefix or not run_tmp_prefix.startswith("slime_spike_gate_"):
+        return 0
+    removed = 0
+    for parent in _candidate_live_pose_tmp_parents(cache_dir):
+        if not parent.is_dir():
+            continue
+        try:
+            entries = list(parent.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.name.startswith(run_tmp_prefix):
+                continue
+            try:
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry, ignore_errors=True)
+                    if not entry.exists():
+                        removed += 1
+                else:
+                    entry.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _force_kill_worker_proc(proc: Any) -> None:
+    """Force-terminate a pool worker process (and its descendant tree on Windows)."""
+    pid = getattr(proc, "pid", None)
+    if os.name == "nt" and pid and int(pid) != os.getpid():
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(int(pid))],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+            )
+        except Exception:
+            pass
+    try:
+        if proc.is_alive():
+            proc.kill()
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+
+def _abort_executors(
+    executors: list[ProcessPoolExecutor | None],
+    grace_s: float = 6.0,
+    is_kb_interrupt: bool = False,
+) -> None:
+    """Cancel pending futures and terminate active pool workers cleanly on interrupt/SIGTERM."""
+    # Snapshot worker handles BEFORE shutdown(), because CPython clears ex._processes = None.
+    procs: list[Any] = []
+    for ex in executors:
+        if ex is None:
+            continue
+        pmap = getattr(ex, "_processes", None)
+        if isinstance(pmap, dict):
+            procs.extend(pmap.values())
+    for ex in executors:
+        if ex is None:
+            continue
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+    if not procs:
+        return
+    try:
+        if os.name == "nt":
+            if is_kb_interrupt:
+                deadline = time.monotonic() + min(1.5, float(grace_s))
+                for p in procs:
+                    if not p.is_alive():
+                        continue
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    try:
+                        p.join(timeout=rem)
+                    except Exception:
+                        pass
+            for p in procs:
+                if p.is_alive():
+                    _force_kill_worker_proc(p)
+            for p in procs:
+                if p.is_alive():
+                    try:
+                        p.join(timeout=1.5)
+                    except Exception:
+                        pass
+        else:
+            for p in procs:
+                if p.is_alive():
+                    try:
+                        p.terminate()
+                    except Exception:
+                        pass
+            deadline = time.monotonic() + float(grace_s)
+            for p in procs:
+                if not p.is_alive():
+                    continue
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                try:
+                    p.join(timeout=rem)
+                except Exception:
+                    pass
+            for p in procs:
+                if p.is_alive():
+                    _force_kill_worker_proc(p)
+            for p in procs:
+                if p.is_alive():
+                    try:
+                        p.join(timeout=1.5)
+                    except Exception:
+                        pass
+    except BaseException:
+        for p in procs:
+            if p.is_alive():
+                _force_kill_worker_proc(p)
+        for p in procs:
+            if p.is_alive():
+                try:
+                    p.join(timeout=1.0)
+                except Exception:
+                    pass
+        raise
+
+
+def _choose_live_pose_tmp_parent(est_file_bytes: int, cache_dir: Path) -> Path:
+    """Route ephemeral `.slimepose` files off C: %TEMP% on Windows and onto /dev/shm on Spark."""
+    env_tmp = os.environ.get("SLIMEVR_TMP_DIR", "").strip()
+    if env_tmp:
+        p = Path(env_tmp)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    if os.name == "nt":
+        p = PROJ_ROOT / "to_delete" / "_tmp_live_pose"
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    shm_dir = Path("/dev/shm")
+    if shm_dir.is_dir() and os.access(shm_dir, os.W_OK):
+        try:
+            free_b = shutil.disk_usage(shm_dir).free
+            min_need = max(4 * (1024 ** 3), 2 * int(est_file_bytes) + 2 * (1024 ** 3))
+            if free_b >= min_need:
+                return shm_dir
+        except Exception:
+            pass
+    fallback = cache_dir.parent / "_tmp_live_pose"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+def _read_npy_header(f: Any) -> tuple[tuple[int, ...], bool, np.dtype]:
+    ver = npfmt.read_magic(f)
+    if ver == (1, 0):
+        return npfmt.read_array_header_1_0(f)
+    return npfmt.read_array_header_2_0(f)
+
+
+def _inspect_reference_header(
+    bin_path: Path,
+    cache_dir: Path,
+    expected_hash: str,
+) -> dict[str, Any] | None:
+    """Fast header-only `.ref.npz` check verifying hash, input_sig, stretch, and archive keys."""
+    bin_p = Path(bin_path).resolve()
+    cache_file = Path(cache_dir) / f"{bin_p.stem}.ref.npz"
+    if not cache_file.is_file():
+        return None
+    try:
+        expected_sig = _opr._input_signature(bin_p)
+        st = cache_file.stat()
+        with zipfile.ZipFile(cache_file, "r") as zf:
+            infos = {
+                (zi.filename[:-4] if zi.filename.endswith(".npy") else zi.filename): zi
+                for zi in zf.infolist()
+            }
+            if "__ref_algo_hash__" not in infos or "__meta_json__" not in infos:
+                return None
+            with zf.open(infos["__ref_algo_hash__"], "r") as mf:
+                stored_hash = str(npfmt.read_array(mf, allow_pickle=False).item())
+            if stored_hash != expected_hash:
+                return None
+            with zf.open(infos["__meta_json__"], "r") as mf:
+                meta_blob = json.loads(str(npfmt.read_array(mf, allow_pickle=False).item()))
+            if bool(meta_blob.get("use_meta_bo_strict", False)) is not False:
+                return None
+            if meta_blob.get("input_sig") != expected_sig:
+                return None
+            max_stretch = float(meta_blob["max_bone_stretch_mm"])
+            if max_stretch >= 1e-4:
+                return None
+            for req_k in _REF_FLOAT_CHECK_KEYS:
+                if req_k not in infos:
+                    return None
+        return {
+            "rec_id": str(meta_blob["rec_id"]),
+            "cache_file": str(cache_file),
+            "cache_name": cache_file.name,
+            "cache_size": int(st.st_size),
+            "cache_mtime_ns": int(st.st_mtime_ns),
+            "ref_algo_hash": str(meta_blob["ref_algo_hash"]),
+            "n_frames": int(meta_blob["n_frames"]),
+            "dur_s": float(meta_blob["dur_s"]),
+            "mode_6t": bool(meta_blob["mode_6t"]),
+            "proportions_source": str(meta_blob["proportions_source"]),
+            "max_bone_stretch_mm": max_stretch,
+            "size_mb": round(st.st_size / (1024.0 * 1024.0), 2),
+        }
+    except Exception:
+        return None
+
+
+def _load_reference_selective(
+    bin_path: Path,
+    cache_dir: Path,
+    keys: frozenset[str] | tuple[str, ...],
+    use_mmap: bool = True,
+) -> dict[str, Any] | None:
+    """Load ONLY selected array keys + verified metadata from cached `.ref.npz` via ZIP_STORED mmap."""
+    bin_p = Path(bin_path).resolve()
+    cache_file = Path(cache_dir) / f"{bin_p.stem}.ref.npz"
+    if not cache_file.is_file():
+        return None
+    ref: dict[str, Any] | None = None
+    try:
+        expected_hash = compute_ref_algo_hash()
+        expected_sig = _opr._input_signature(bin_p)
+        with zipfile.ZipFile(cache_file, "r") as zf:
+            infos = {
+                (zi.filename[:-4] if zi.filename.endswith(".npy") else zi.filename): zi
+                for zi in zf.infolist()
+            }
+            with zf.open(infos["__ref_algo_hash__"], "r") as mf:
+                stored_hash = str(npfmt.read_array(mf, allow_pickle=False).item())
+            if stored_hash != expected_hash:
+                return None
+            with zf.open(infos["__meta_json__"], "r") as mf:
+                meta_blob = json.loads(str(npfmt.read_array(mf, allow_pickle=False).item()))
+            if bool(meta_blob.get("use_meta_bo_strict", False)) is not False:
+                return None
+            if meta_blob.get("input_sig") != expected_sig:
+                return None
+            ref = {k: meta_blob[k] for k in _opr._JSON_META_KEYS}
+            if use_mmap:
+                with open(cache_file, "rb") as raw_f:
+                    for k in keys:
+                        zi = infos.get(k)
+                        if zi is None:
+                            continue
+                        if zi.compress_type == zipfile.ZIP_STORED:
+                            raw_f.seek(zi.header_offset)
+                            hdr = raw_f.read(30)
+                            fn_len, ex_len = struct.unpack("<HH", hdr[26:30])
+                            data_off = zi.header_offset + 30 + fn_len + ex_len
+                            raw_f.seek(data_off)
+                            shape, fortran, dtype = _read_npy_header(raw_f)
+                            arr_off = raw_f.tell()
+                            ref[k] = np.memmap(
+                                cache_file,
+                                dtype=dtype,
+                                mode="r",
+                                offset=arr_off,
+                                shape=shape,
+                                order="F" if fortran else "C",
+                            )
+                        else:
+                            with zf.open(zi, "r") as mf:
+                                ref[k] = npfmt.read_array(mf, allow_pickle=False)
+            else:
+                for k in keys:
+                    zi = infos.get(k)
+                    if zi is None:
+                        continue
+                    with zf.open(zi, "r") as mf:
+                        ref[k] = npfmt.read_array(mf, allow_pickle=False)
+        if float(ref["max_bone_stretch_mm"]) >= 1e-4:
+            _close_memmaps(ref)
+            return None
+        return ref
+    except Exception:
+        _close_memmaps(ref)
+        return None
+    except BaseException:
+        _close_memmaps(ref)
+        raise
+
+
+def _cache_verify_worker_impl(task: tuple[str, str]) -> dict[str, Any]:
+    """Fast selective Phase 1 verifier checking only the 16 `_REF_FLOAT_CHECK_KEYS` via mmap."""
+    bin_str, cache_str = task
+    bin_path = Path(bin_str)
+    cache_dir = Path(cache_str)
+    cache_file = cache_dir / f"{bin_path.stem}.ref.npz"
+    t0 = time.perf_counter()
+    ref = _load_reference_selective(bin_path, cache_dir, _REF_FLOAT_CHECK_KEYS, use_mmap=True)
+    if ref is None:
+        return _cache_worker_impl((bin_str, cache_str, False))
+    try:
+        nan_count = count_nonfinite_dict(ref, _REF_FLOAT_CHECK_KEYS)
+        st = cache_file.stat()
+        out = {
+            "rec_id": str(ref["rec_id"]),
+            "cache_file": str(cache_file),
+            "cache_name": cache_file.name,
+            "cache_size": int(st.st_size),
+            "cache_mtime_ns": int(st.st_mtime_ns),
+            "ref_algo_hash": str(ref["ref_algo_hash"]),
+            "n_frames": int(ref["n_frames"]),
+            "dur_s": float(ref["dur_s"]),
+            "mode_6t": bool(ref["mode_6t"]),
+            "proportions_source": str(ref["proportions_source"]),
+            "max_bone_stretch_mm": float(ref["max_bone_stretch_mm"]),
+            "nan_count": int(nan_count),
+            "size_mb": round(st.st_size / (1024.0 * 1024.0), 2),
+            "rebuilt": False,
+            "wall_s": round(float(time.perf_counter() - t0), 2),
+        }
+    finally:
+        _close_memmaps(ref)
+        del ref
+        gc.collect()
+        _linux_malloc_trim()
+    return out
+
+
+def _cache_verify_worker(task: tuple[str, str]) -> dict[str, Any]:
+    """Pool entry point for selective Phase 1 cache verification."""
+    try:
+        return _cache_verify_worker_impl(task)
+    except BaseException as exc:
+        _exit_if_pool_worker_aborted(exc)
+        raise
+
+
+def _cache_worker_impl(task: tuple[str, str, bool]) -> dict[str, Any]:
+    """Worker to build/verify one `.ref.npz` cache file (cold rebuild path)."""
     bin_str, cache_str, force_rebuild = task
     bin_path = Path(bin_str)
     cache_dir = Path(cache_str)
@@ -503,16 +1006,20 @@ def _cache_worker(task: tuple[str, str, bool]) -> dict[str, Any]:
         force_rebuild=force_rebuild,
         verbose=False,
     )
-    after_mtime = cache_file.stat().st_mtime_ns if cache_file.is_file() else -1
+    st = cache_file.stat() if cache_file.is_file() else None
+    after_mtime = st.st_mtime_ns if st is not None else -1
     rebuilt = bool(prev_mtime < 0 or after_mtime != prev_mtime)
     nan_count = count_nonfinite_dict(ref, _REF_FLOAT_CHECK_KEYS)
     max_stretch = float(ref["max_bone_stretch_mm"])
     n_frames = int(ref["n_frames"])
     dur_s = float(ref["dur_s"])
-    sz_mb = cache_file.stat().st_size / (1024.0 * 1024.0) if cache_file.is_file() else 0.0
+    sz_mb = (st.st_size / (1024.0 * 1024.0)) if st is not None else 0.0
     out = {
         "rec_id": str(ref["rec_id"]),
         "cache_file": str(cache_file),
+        "cache_name": cache_file.name,
+        "cache_size": int(st.st_size) if st is not None else 0,
+        "cache_mtime_ns": int(after_mtime),
         "ref_algo_hash": str(ref["ref_algo_hash"]),
         "n_frames": n_frames,
         "dur_s": dur_s,
@@ -529,6 +1036,61 @@ def _cache_worker(task: tuple[str, str, bool]) -> dict[str, Any]:
     return out
 
 
+def _cache_worker(task: tuple[str, str, bool]) -> dict[str, Any]:
+    """Pool entry point for cold Phase 1 `.ref.npz` rebuild/verification."""
+    try:
+        return _cache_worker_impl(task)
+    except BaseException as exc:
+        _exit_if_pool_worker_aborted(exc)
+        raise
+
+
+def build_forensic_ctx(ref: dict[str, Any], live: dict[str, Any]) -> dict[str, Any]:
+    """Precompute O(N) read-only index views once per recording for O(log N + win) cause queries."""
+    t_s = np.asarray(ref["t_s"], dtype=np.float64)
+    n_ref = len(t_s)
+    t_mono = bool(n_ref <= 1 or np.all(t_s[1:] >= t_s[:-1]))
+    idx_live = np.asarray(live["frame_idx"], dtype=np.int64)
+    l_mono = bool(len(idx_live) <= 1 or np.all(idx_live[1:] >= idx_live[:-1]))
+    t_live = t_s[idx_live]
+    tl_mono = bool(len(t_live) <= 1 or np.all(t_live[1:] >= t_live[:-1]))
+    return {
+        "t_s": t_s,
+        "n_ref": n_ref,
+        "t_mono": t_mono,
+        "rc": ref["rc"],
+        "bad_global": ref["bad_global"],
+        "fresh": ref["fresh"],
+        "age_ms": ref["imu_age_ms"],
+        "native_conn": ref["native_connected"],
+        "native_pos": ref["native_pos"],
+        "native_rot": ref["native_rot"],
+        "imu_raw_rot": ref.get("imu_raw_rot"),
+        "imu_conn": ref.get("imu_connected"),
+        "is_up": ref["is_upright_obs"],
+        "obs_yaw": ref["obs_yaw"],
+        "obs_pose": ref["obs_pose"],
+        "sig_yaw": ref.get("sigma_yaw_deg"),
+        "dt": ref.get("dt"),
+        "dcs_w": ref["dcs_w"],
+        "yaw_drift_deg": ref["yaw_drift_deg"],
+        "bone_rot": ref["bone_rot"],
+        "bone_tail_pos": ref["bone_tail_pos"],
+        "slot_present": [bool(x) for x in ref.get("slot_present", [True] * 9)],
+        "mode_6t": bool(ref["mode_6t"]),
+        "segment_boundaries": ref.get("segment_boundaries", []),
+        "strap_shift_events": ref.get("strap_shift_events", []),
+        "slip_events": ref.get("slip_events", []),
+        "idx_live": idx_live,
+        "l_mono": l_mono,
+        "t_live": t_live,
+        "tl_mono": tl_mono,
+        "ah_codes_all": np.asarray(live["ah_state_code"], dtype=np.int32),
+        "live_quat": live["quat_xyzw"],
+        "live_tail": live["tail_pos"],
+    }
+
+
 def _classify_interval_cause(
     t0_s: float,
     t1_s: float,
@@ -538,142 +1100,146 @@ def _classify_interval_cause(
     live: dict[str, Any],
     events: list[dict[str, Any]],
     force_causal_yaw: bool = False,
+    *,
+    fctx: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Inspect raw hardware/reset/posture telemetry around [t0_s, t1_s] to separate real artifacts from code glitches."""
-    t_s = np.asarray(ref["t_s"], dtype=np.float64)
-    rc = np.asarray(ref["rc"], dtype=np.int32)
-    bad_global = np.asarray(ref["bad_global"], dtype=bool)
-    fresh = np.asarray(ref["fresh"], dtype=bool)
-    age_ms = np.asarray(ref["imu_age_ms"], dtype=np.float64)
-    native_conn = np.asarray(ref["native_connected"], dtype=bool)
-    native_pos = np.asarray(ref["native_pos"], dtype=np.float64)
-    native_rot = q_to_mat(np.asarray(ref["native_rot"][:, 0], dtype=np.float64))
+    """Inspect raw hardware/reset/posture telemetry around [t0_s, t1_s] in O(log N + win) time."""
+    ctx_f = fctx if fctx is not None else build_forensic_ctx(ref, live)
+    t_s = ctx_f["t_s"]
+    n_ref = ctx_f["n_ref"]
 
-    w_mask = (t_s >= t0_s - 0.50) & (t_s <= t1_s + 0.50)
-    if not np.any(w_mask):
-        idx_c = int(np.searchsorted(t_s, 0.5 * (t0_s + t1_s)))
-        idx_c = max(0, min(len(t_s) - 1, idx_c))
-        w_mask = np.zeros(len(t_s), dtype=bool)
-        w_mask[idx_c] = True
+    if ctx_f["t_mono"]:
+        w_lo = int(np.searchsorted(t_s, t0_s - 0.50, side="left"))
+        w_hi = int(np.searchsorted(t_s, t1_s + 0.50, side="right"))
+        if w_lo >= w_hi:
+            idx_c = max(0, min(n_ref - 1, int(np.searchsorted(t_s, 0.5 * (t0_s + t1_s)))))
+            w_lo, w_hi = idx_c, idx_c + 1
+        c_lo = int(np.searchsorted(t_s, t0_s, side="left"))
+        c_hi = int(np.searchsorted(t_s, t1_s, side="right"))
+        if c_lo >= c_hi:
+            idx_c = max(0, min(n_ref - 1, int(np.searchsorted(t_s, 0.5 * (t0_s + t1_s)))))
+            c_lo, c_hi = idx_c, idx_c + 1
+        w_sl: Any = slice(w_lo, w_hi)
+        core_sl: Any = slice(c_lo, c_hi)
+        i0 = max(1, w_lo)
+        i1 = min(n_ref - 1, w_hi - 1)
+        ci0 = c_lo
+        ci1 = c_hi - 1
+        n_core = c_hi - c_lo
+    else:
+        w_mask = (t_s >= t0_s - 0.50) & (t_s <= t1_s + 0.50)
+        if not np.any(w_mask):
+            idx_c = max(0, min(n_ref - 1, int(np.searchsorted(t_s, 0.5 * (t0_s + t1_s)))))
+            w_mask = np.zeros(n_ref, dtype=bool)
+            w_mask[idx_c] = True
+        core_mask = (t_s >= t0_s) & (t_s <= t1_s)
+        if not np.any(core_mask):
+            idx_c = max(0, min(n_ref - 1, int(np.searchsorted(t_s, 0.5 * (t0_s + t1_s)))))
+            core_mask = np.zeros(n_ref, dtype=bool)
+            core_mask[idx_c] = True
+        w_sl = w_mask
+        core_sl = core_mask
+        w_idx = np.where(w_mask)[0]
+        i0, i1 = max(1, int(w_idx[0])), min(n_ref - 1, int(w_idx[-1]))
+        core_idx = np.where(core_mask)[0]
+        ci0, ci1 = int(core_idx[0]), int(core_idx[-1])
+        n_core = int(core_idx.size)
 
-    core_mask = (t_s >= t0_s) & (t_s <= t1_s)
-    if not np.any(core_mask):
-        idx_c = int(np.searchsorted(t_s, 0.5 * (t0_s + t1_s)))
-        idx_c = max(0, min(len(t_s) - 1, idx_c))
-        core_mask = np.zeros(len(t_s), dtype=bool)
-        core_mask[idx_c] = True
-
-    # Identify driving IMU slot + kinematic ancestor slots
     imu_slots: list[int] = []
     chain_slots: list[int] = []
-    if bone_name in BONE_NAMES:
-        bi = BONE_NAMES.index(bone_name)
-        if BONE_TO_IMU[bi] >= 0:
-            imu_slots.append(BONE_TO_IMU[bi])
-        if bi == 16:
+    bi_bone = _BONE_NAME_TO_IDX.get(bone_name, -1)
+    if bi_bone >= 0:
+        if BONE_TO_IMU[bi_bone] >= 0:
+            imu_slots.append(BONE_TO_IMU[bi_bone])
+        if bi_bone == 16:
             imu_slots.append(5)
-        elif bi == 17:
+        elif bi_bone == 17:
             imu_slots.append(6)
-        # Ancestor chain for inherited SPIKE / step causes
-        if bi in (10, 11):
-            chain_slots.extend([0, 3 if bi == 10 else 4, 5 if bi == 10 else 6])
-        elif bi in (8, 9):
-            chain_slots.extend([0, 3 if bi == 8 else 4])
-        elif bi in (14, 15):
-            chain_slots.extend([2, 7 if bi == 14 else 8])
-        elif bi in (12, 13):
+        if bi_bone in (10, 11):
+            chain_slots.extend([0, 3 if bi_bone == 10 else 4, 5 if bi_bone == 10 else 6])
+        elif bi_bone in (8, 9):
+            chain_slots.extend([0, 3 if bi_bone == 8 else 4])
+        elif bi_bone in (14, 15):
+            chain_slots.extend([2, 7 if bi_bone == 14 else 8])
+        elif bi_bone in (12, 13):
             chain_slots.append(2)
-        elif bi in (6, 7):
+        elif bi_bone in (6, 7):
             chain_slots.append(0)
-        elif bi == 4:
+        elif bi_bone == 4:
             chain_slots.extend([0, 2])
     elif "->" in bone_name:
-        parts = bone_name.split("->")
-        short_map = {
-            "HEAD": -1,
-            "NECK": 2,
-            "UCH": 2,
-            "CHEST": 2,
-            "WAIST": 1,
-            "HIP": 0,
-            "L_THIGH": 3,
-            "R_THIGH": 4,
-            "L_SHIN": 5,
-            "R_SHIN": 6,
-            "L_FOOT": 5,
-            "R_FOOT": 6,
-            "L_UA": 7,
-            "R_UA": 8,
-            "L_LA": 7,
-            "R_LA": 8,
-            "L_KNEE": 3,
-            "R_KNEE": 4,
-        }
-        for p in parts:
-            s_idx = short_map.get(p, -1)
+        for p in bone_name.split("->"):
+            s_idx = _SHORT_MAP_CAUSE.get(p, -1)
             if s_idx >= 0 and s_idx not in imu_slots:
                 imu_slots.append(s_idx)
     for k in imu_slots:
         if k not in chain_slots:
             chain_slots.append(k)
 
-    slot_present = ref.get("slot_present", [True] * 9)
-    present_imu_slots = [k for k in imu_slots if 0 <= k < len(slot_present) and bool(slot_present[k])]
+    slot_present = ctx_f["slot_present"]
+    present_imu_slots = [k for k in imu_slots if 0 <= k < len(slot_present) and slot_present[k]]
 
-    is_up_arr = np.asarray(ref["is_upright_obs"], dtype=bool)
-    obs_yaw_arr = np.asarray(ref["obs_yaw"], dtype=np.float64)
-    obs_pose_arr = np.asarray(ref["obs_pose"], dtype=np.float64)
-    sig_yaw_arr = np.asarray(ref["sigma_yaw_deg"], dtype=np.float64) if "sigma_yaw_deg" in ref else None
-    dt_arr = (
-        np.asarray(ref["dt"], dtype=np.float64)
-        if "dt" in ref
-        else np.full(len(t_s), 0.00625, dtype=np.float64)
-    )
+    is_up_core = np.asarray(ctx_f["is_up"][core_sl], dtype=bool)
+    bad_global_core = np.asarray(ctx_f["bad_global"][core_sl], dtype=bool)
+    obs_yaw_core_all = np.asarray(ctx_f["obs_yaw"][core_sl], dtype=np.float64)
 
-    # Genuine causal observable walk window W_yaw^causal check:
-    # upright & ~bad_global & obs_yaw >= 0.70 & sigma_yaw <= 6.0 deg on the driving IMU slot(s).
     w_yaw_causal_frac = 0.0
     w_yaw_causal_dur_s = 0.0
     is_w_yaw_causal = bool(force_causal_yaw)
     if present_imu_slots:
-        obs_y_core = np.min(obs_yaw_arr[core_mask][:, present_imu_slots], axis=1)
-        if sig_yaw_arr is not None:
-            sig_ok_core = np.max(sig_yaw_arr[core_mask][:, present_imu_slots], axis=1) <= 6.0
+        obs_y_core = np.min(obs_yaw_core_all[:, present_imu_slots], axis=1)
+        if ctx_f["sig_yaw"] is not None:
+            sig_core = np.asarray(ctx_f["sig_yaw"][core_sl], dtype=np.float64)[:, present_imu_slots]
+            sig_ok_core = np.max(sig_core, axis=1) <= 6.0
         else:
-            sig_ok_core = np.ones(int(np.sum(core_mask)), dtype=bool)
-        causal_core = is_up_arr[core_mask] & (~bad_global[core_mask]) & (obs_y_core >= 0.70) & sig_ok_core
+            sig_ok_core = np.ones(n_core, dtype=bool)
+        causal_core = is_up_core & (~bad_global_core) & (obs_y_core >= 0.70) & sig_ok_core
         w_yaw_causal_frac = float(np.mean(causal_core))
-        w_yaw_causal_dur_s = float(np.sum(dt_arr[core_mask][causal_core]))
+        if ctx_f["dt"] is not None:
+            dt_core = np.asarray(ctx_f["dt"][core_sl], dtype=np.float64)
+            w_yaw_causal_dur_s = float(np.sum(dt_core[causal_core]))
+        else:
+            w_yaw_causal_dur_s = float(np.sum(causal_core) * 0.00625)
         is_w_yaw_causal = bool(force_causal_yaw or w_yaw_causal_frac >= 0.50 or w_yaw_causal_dur_s >= 2.0)
 
     is_causal_yaw = (channel == "YAW_DEG") and is_w_yaw_causal
+    eval_sl = core_sl if is_causal_yaw else w_sl
+    eval_slots = (
+        present_imu_slots
+        if is_causal_yaw
+        else [k for k in chain_slots if 0 <= k < len(slot_present) and slot_present[k]]
+    )
 
-    # On W_yaw^causal, strictly use unpadded core_mask and own driving slot(s) (zero +-0.5s / ancestor leaks).
-    eval_mask = core_mask if is_causal_yaw else w_mask
-    eval_slots = present_imu_slots if is_causal_yaw else [
-        k for k in chain_slots if 0 <= k < len(slot_present) and bool(slot_present[k])
-    ]
-
-    w_idx = np.where(w_mask)[0]
-    i0, i1 = max(1, int(w_idx[0])), min(len(t_s) - 1, int(w_idx[-1]))
-    core_idx = np.where(core_mask)[0]
-    ci0, ci1 = int(core_idx[0]), int(core_idx[-1])
-
+    rc_arr = ctx_f["rc"]
+    native_pos = ctx_f["native_pos"]
+    native_rot = ctx_f["native_rot"]
     if is_causal_yaw:
         if ci1 > ci0:
-            rc_jump = bool(np.any(rc[ci0 + 1:ci1 + 1] != rc[ci0:ci1]))
-            dp_hmd = np.linalg.norm(native_pos[ci0 + 1:ci1 + 1, 0] - native_pos[ci0:ci1, 0], axis=-1)
-            dq_hmd = geodesic_deg(native_rot[ci0 + 1:ci1 + 1], native_rot[ci0:ci1])
+            rc_s = np.asarray(rc_arr[ci0:ci1 + 1], dtype=np.int32)
+            rc_jump = bool(np.any(rc_s[1:] != rc_s[:-1]))
+            np_s = np.asarray(native_pos[ci0:ci1 + 1, 0], dtype=np.float64)
+            dp_hmd = np.linalg.norm(np_s[1:] - np_s[:-1], axis=-1)
+            nr_s = q_to_mat(np.asarray(native_rot[ci0:ci1 + 1, 0], dtype=np.float64))
+            dq_hmd = geodesic_deg(nr_s[1:], nr_s[:-1])
         else:
             rc_jump = False
             dp_hmd = np.zeros(0, dtype=np.float64)
             dq_hmd = np.zeros(0, dtype=np.float64)
     else:
-        rc_jump = bool(np.any(rc[i0:i1 + 1] != rc[i0 - 1:i1]))
-        dp_hmd = np.linalg.norm(native_pos[i0:i1 + 1, 0] - native_pos[i0 - 1:i1, 0], axis=-1)
-        dq_hmd = geodesic_deg(native_rot[i0:i1 + 1], native_rot[i0 - 1:i1])
+        if i1 >= i0:
+            rc_s = np.asarray(rc_arr[i0 - 1:i1 + 1], dtype=np.int32)
+            rc_jump = bool(np.any(rc_s[1:] != rc_s[:-1]))
+            np_s = np.asarray(native_pos[i0 - 1:i1 + 1, 0], dtype=np.float64)
+            dp_hmd = np.linalg.norm(np_s[1:] - np_s[:-1], axis=-1)
+            nr_s = q_to_mat(np.asarray(native_rot[i0 - 1:i1 + 1, 0], dtype=np.float64))
+            dq_hmd = geodesic_deg(nr_s[1:], nr_s[:-1])
+        else:
+            rc_jump = False
+            dp_hmd = np.zeros(0, dtype=np.float64)
+            dq_hmd = np.zeros(0, dtype=np.float64)
 
-    hmd_bad_frac = float(np.mean(bad_global[eval_mask]))
+    bad_global_eval = bad_global_core if is_causal_yaw else np.asarray(ctx_f["bad_global"][eval_sl], dtype=bool)
+    hmd_bad_frac = float(np.mean(bad_global_eval))
     max_hmd_dp_cm = float(np.max(dp_hmd) * 100.0) if dp_hmd.size else 0.0
     max_hmd_dq_deg = float(np.max(dq_hmd)) if dq_hmd.size else 0.0
 
@@ -681,77 +1247,92 @@ def _classify_interval_cause(
     stale_frac = 0.0
     raw_imu_max_step_deg = 0.0
     conn_drop = False
-    imu_raw_rot = ref.get("imu_raw_rot")
-    imu_conn = ref.get("imu_connected")
+    imu_raw_rot = ctx_f["imu_raw_rot"]
+    imu_conn = ctx_f["imu_conn"]
     step_lo = ci0 if is_causal_yaw else max(0, i0 - 1)
     step_hi = ci1 if is_causal_yaw else i1
-    for k in eval_slots:
-        stale_max_ms = max(stale_max_ms, float(np.max(age_ms[eval_mask, k])))
-        stale_frac = max(stale_frac, float(np.mean(~fresh[eval_mask, k])))
-        if imu_conn is not None and not np.all(imu_conn[eval_mask, k]):
-            conn_drop = True
-        if imu_raw_rot is not None and step_hi > step_lo:
-            rk = q_to_mat(np.asarray(imu_raw_rot[step_lo:step_hi + 1, k], dtype=np.float64))
-            dq_raw = geodesic_deg(rk[1:], rk[:-1])
-            if dq_raw.size:
-                raw_imu_max_step_deg = max(raw_imu_max_step_deg, float(np.max(dq_raw)))
+    if eval_slots:
+        age_eval = np.asarray(ctx_f["age_ms"][eval_sl], dtype=np.float64)
+        fresh_eval = np.asarray(ctx_f["fresh"][eval_sl], dtype=bool)
+        conn_eval = np.asarray(imu_conn[eval_sl], dtype=bool) if imu_conn is not None else None
+        for k in eval_slots:
+            stale_max_ms = max(stale_max_ms, float(np.max(age_eval[:, k])))
+            stale_frac = max(stale_frac, float(np.mean(~fresh_eval[:, k])))
+            if conn_eval is not None and not np.all(conn_eval[:, k]):
+                conn_drop = True
+            if imu_raw_rot is not None and step_hi > step_lo:
+                rk = q_to_mat(np.asarray(imu_raw_rot[step_lo:step_hi + 1, k], dtype=np.float64))
+                dq_raw = geodesic_deg(rk[1:], rk[:-1])
+                if dq_raw.size:
+                    raw_imu_max_step_deg = max(raw_imu_max_step_deg, float(np.max(dq_raw)))
 
-    # Check if window sits inside an unmounted pre-reset rc=0 segment
     unmounted_rc0 = False
     t_mid = 0.5 * (t0_s + t1_s)
-    for sb in ref.get("segment_boundaries", []):
+    for sb in ctx_f["segment_boundaries"]:
         if sb["t0_s"] <= t_mid <= sb["t1_s"]:
             msrc = str(sb.get("mount_src", ""))
             if int(sb.get("rc", -1)) == 0 and (msrc.startswith("batch_mount") or msrc.startswith("xfer_")):
                 unmounted_rc0 = True
             break
 
-    # Check if live bone actually jumped vs only offline ref jumping (rot or pos) across a dcs/smooth boundary
     live_max_step_deg = 0.0
     ref_max_step_deg = 0.0
     live_max_pos_step_cm = 0.0
     ref_max_pos_step_cm = 0.0
-    if bone_name in BONE_NAMES and i1 >= i0:
-        bi_w = BONE_NAMES.index(bone_name)
-        idx_live = np.asarray(live["frame_idx"], dtype=np.int64)
-        l_mask = (idx_live >= i0 - 1) & (idx_live <= i1)
-        if np.sum(l_mask) >= 2:
-            lrm = q_to_mat(np.asarray(live["quat_xyzw"][l_mask, bi_w], dtype=np.float64))
+    if bi_bone >= 0 and i1 >= i0:
+        idx_live = ctx_f["idx_live"]
+        if ctx_f["l_mono"]:
+            ll_lo = int(np.searchsorted(idx_live, i0 - 1, side="left"))
+            ll_hi = int(np.searchsorted(idx_live, i1, side="right"))
+            l_sl: Any = slice(ll_lo, ll_hi)
+            n_l = ll_hi - ll_lo
+        else:
+            l_mask = (idx_live >= i0 - 1) & (idx_live <= i1)
+            l_sl = l_mask
+            n_l = int(np.sum(l_mask))
+        if n_l >= 2:
+            lrm = q_to_mat(np.asarray(ctx_f["live_quat"][l_sl, bi_bone], dtype=np.float64))
             live_max_step_deg = float(np.max(geodesic_deg(lrm[1:], lrm[:-1])))
-            ltm = np.asarray(live["tail_pos"][l_mask, bi_w], dtype=np.float64)
+            ltm = np.asarray(ctx_f["live_tail"][l_sl, bi_bone], dtype=np.float64)
             live_max_pos_step_cm = float(np.max(np.linalg.norm(np.diff(ltm, axis=0), axis=-1)) * 100.0)
-        rrm = np.asarray(ref["bone_rot"][i0 - 1:i1 + 1, bi_w], dtype=np.float64)
+        rrm = np.asarray(ctx_f["bone_rot"][i0 - 1:i1 + 1, bi_bone], dtype=np.float64)
         if len(rrm) >= 2:
             ref_max_step_deg = float(np.max(geodesic_deg(rrm[1:], rrm[:-1])))
-            rtm = np.asarray(ref["bone_tail_pos"][i0 - 1:i1 + 1, bi_w], dtype=np.float64)
+            rtm = np.asarray(ctx_f["bone_tail_pos"][i0 - 1:i1 + 1, bi_bone], dtype=np.float64)
             ref_max_pos_step_cm = float(np.max(np.linalg.norm(np.diff(rtm, axis=0), axis=-1)) * 100.0)
 
-    dcs_min_w = float(np.min(ref["dcs_w"][w_mask][:, present_imu_slots])) if present_imu_slots else 1.0
-    dcs_med_core = float(np.median(ref["dcs_w"][core_mask][:, present_imu_slots])) if present_imu_slots else 1.0
-    obs_pose_min = float(np.min(obs_pose_arr[w_mask][:, present_imu_slots])) if present_imu_slots else 1.0
-    obs_yaw_min = float(np.min(obs_yaw_arr[w_mask][:, present_imu_slots])) if present_imu_slots else 1.0
-    obs_yaw_med_core = float(np.median(obs_yaw_arr[core_mask][:, present_imu_slots])) if present_imu_slots else 1.0
-    non_up_frac = float(np.mean(~is_up_arr[core_mask]))
+    if present_imu_slots:
+        dcs_min_w = float(np.min(ctx_f["dcs_w"][w_sl][:, present_imu_slots]))
+        dcs_med_core = float(np.median(ctx_f["dcs_w"][core_sl][:, present_imu_slots]))
+        obs_pose_min = float(np.min(np.asarray(ctx_f["obs_pose"][w_sl], dtype=np.float64)[:, present_imu_slots]))
+        obs_yaw_min = float(np.min(np.asarray(ctx_f["obs_yaw"][w_sl], dtype=np.float64)[:, present_imu_slots]))
+        obs_yaw_med_core = float(np.median(obs_yaw_core_all[:, present_imu_slots]))
+    else:
+        dcs_min_w = 1.0
+        dcs_med_core = 1.0
+        obs_pose_min = 1.0
+        obs_yaw_min = 1.0
+        obs_yaw_med_core = 1.0
+    non_up_frac = float(np.mean(~is_up_core))
 
-    # Hand tracking freeze/jump for lower arms
     hand_glitch = False
     if bone_name in ("L_LOWER_ARM", "R_LOWER_ARM", "L_UA->L_LA", "R_UA->R_LA"):
         nat_idx = 1 if "L_" in bone_name else 2
-        if np.any(native_conn[eval_mask, nat_idx]) and step_hi > step_lo:
-            dh = np.linalg.norm(native_pos[step_lo + 1:step_hi + 1, nat_idx] - native_pos[step_lo:step_hi, nat_idx], axis=-1)
+        if np.any(np.asarray(ctx_f["native_conn"][eval_sl, nat_idx], dtype=bool)) and step_hi > step_lo:
+            nh_s = np.asarray(native_pos[step_lo:step_hi + 1, nat_idx], dtype=np.float64)
+            dh = np.linalg.norm(nh_s[1:] - nh_s[:-1], axis=-1)
             if dh.size and float(np.max(dh)) > 0.08:
                 hand_glitch = True
             if np.sum(dh < 1e-7) > 15:
                 hand_glitch = True
 
     if is_causal_yaw:
-        # On W_yaw^causal, never excuse via unslotted +-2.0 s strap_shift or cross-slot +-2.0 s slip_near.
         strap_shift = False
         slip_near = any(
             ("tracker_idx" in ev and int(ev["tracker_idx"]) in present_imu_slots)
             and (t0_s <= float(ev.get("t_global_s", ev.get("t_s", -999.0))) <= t1_s)
             and abs(float(ev.get("delta_fb_deg", 12.0))) >= 4.5
-            for ev in ref.get("slip_events", [])
+            for ev in ctx_f["slip_events"]
         )
         ov_evs = [
             f"{ev['event_id']}:{ev['category']}"
@@ -761,12 +1342,12 @@ def _classify_interval_cause(
     else:
         strap_shift = any(
             (ev["t_s"] >= t0_s - 2.0) and (ev["t_s"] <= t1_s + 2.0)
-            for ev in ref.get("strap_shift_events", [])
+            for ev in ctx_f["strap_shift_events"]
         )
         slip_near = any(
             (float(ev.get("t_global_s", ev.get("t_s", -999.0))) >= t0_s - 2.0)
             and (float(ev.get("t_global_s", ev.get("t_s", -999.0))) <= t1_s + 2.0)
-            for ev in ref.get("slip_events", [])
+            for ev in ctx_f["slip_events"]
         )
         ov_evs = [
             f"{ev['event_id']}:{ev['category']}"
@@ -774,7 +1355,6 @@ def _classify_interval_cause(
             if ev["start_s"] <= t1_s + 0.5 and ev["end_s"] >= t0_s - 0.5
         ]
 
-    # Separate hard physical/input discontinuities from posture/calibration differences
     hard_reasons: list[str] = []
     soft_reasons: list[str] = []
     diagnostics: list[str] = []
@@ -804,8 +1384,6 @@ def _classify_interval_cause(
         hard_reasons.append("unmounted_rc0")
 
     if channel == "YAW_DEG":
-        # On YAW_DEG, evaluate soft posture/SNR only from core interval (no boundary padding leaks)
-        # and never excuse genuine causal observable walk windows (W_yaw^causal).
         if not is_w_yaw_causal:
             if dcs_med_core < 0.85:
                 soft_reasons.append(f"soft_tissue_dcs(med={dcs_med_core:.2f})")
@@ -823,21 +1401,25 @@ def _classify_interval_cause(
     if unmounted_rc0 and "unmounted_rc0" not in hard_reasons:
         soft_reasons.append("unmounted_rc0")
 
-    # Note live AH state around core window (stride-safe indexing via live["frame_idx"]).
-    ah_codes_all = np.asarray(live["ah_state_code"], dtype=np.int32)
-    l_idx = np.asarray(live["frame_idx"], dtype=np.int64)
-    l_core_mask = (t_s[l_idx] >= t0_s) & (t_s[l_idx] <= t1_s)
-    if not np.any(l_core_mask):
-        l_core_mask = (t_s[l_idx] >= t0_s - 0.50) & (t_s[l_idx] <= t1_s + 0.50)
-    ah_codes = ah_codes_all[l_core_mask] if np.any(l_core_mask) else np.asarray([], dtype=np.int32)
-    ah_paused = int(np.sum(ah_codes == 3)) > 0
+    ah_codes_all = ctx_f["ah_codes_all"]
+    t_live = ctx_f["t_live"]
+    if ctx_f["tl_mono"]:
+        lc_lo = int(np.searchsorted(t_live, t0_s, side="left"))
+        lc_hi = int(np.searchsorted(t_live, t1_s, side="right"))
+        if lc_lo >= lc_hi:
+            lc_lo = int(np.searchsorted(t_live, t0_s - 0.50, side="left"))
+            lc_hi = int(np.searchsorted(t_live, t1_s + 0.50, side="right"))
+        ah_paused = bool(np.any(ah_codes_all[lc_lo:lc_hi] == 3)) if lc_hi > lc_lo else False
+    else:
+        l_core_mask = (t_live >= t0_s) & (t_live <= t1_s)
+        if not np.any(l_core_mask):
+            l_core_mask = (t_live >= t0_s - 0.50) & (t_live <= t1_s + 0.50)
+        ah_paused = bool(np.any(ah_codes_all[l_core_mask] == 3)) if np.any(l_core_mask) else False
 
-    # Retain gyro_drift_vs_noncausal_ref ONLY inside UNOBSERVABLE / BRIDGED-only spans
-    # (never on genuine causal observable walk windows W_yaw^causal).
     if channel == "YAW_DEG" and not is_w_yaw_causal and present_imu_slots:
-        if np.max(np.abs(ref["yaw_drift_deg"][core_mask][:, present_imu_slots])) >= 3.0:
+        if np.max(np.abs(ctx_f["yaw_drift_deg"][core_sl][:, present_imu_slots])) >= 3.0:
             soft_reasons.append("gyro_drift_vs_noncausal_ref")
-    if bone_name == "WAIST" and ref["mode_6t"]:
+    if bone_name == "WAIST" and ctx_f["mode_6t"]:
         soft_reasons.append("6T_virtual_waist_spline")
     if ah_paused:
         if channel == "YAW_DEG" and is_w_yaw_causal:
@@ -846,8 +1428,6 @@ def _classify_interval_cause(
             soft_reasons.append("ah_paused_posture")
 
     reasons = hard_reasons + soft_reasons
-    # Strict rule: FLIP / LOCKUP / SPIKE and causal-walk YAW_DEG require a real hard input/hardware/reset cause;
-    # non-causal/unobservable YAW/TILT/POS/LOCAL spans can reflect offline lookahead vs causal posture.
     if channel in ("FLIP", "LOCKUP", "SPIKE"):
         has_artifact_cause = bool(hard_reasons)
     elif channel == "YAW_DEG" and is_w_yaw_causal:
@@ -881,58 +1461,159 @@ def scan_whole_frame_invariants(
     ref: dict[str, Any],
     live: dict[str, Any],
     events: list[dict[str, Any]],
+    *,
+    shared: dict[str, Any] | None = None,
+    fctx: dict[str, Any] | None = None,
+    phase1_ref_nan_count: int | None = None,
 ) -> dict[str, Any]:
     """Inspect 100% of frames (masked + unmasked) for NaNs, stretch, flips, lockups, and summary errors."""
     n = int(live["n_frames"])
-    idx = np.asarray(live["frame_idx"], dtype=np.int64)
     layout = int(live["layout"])
-    t_s = np.asarray(ref["t_s"], dtype=np.float64)[idx]
-    dt = np.diff(t_s, prepend=t_s[0] - float(np.median(np.diff(t_s[:min(400, n)]))) if n > 1 else 0.00625)
-    dt = np.clip(dt, 1e-4, 0.25)
-    rc = np.asarray(ref["rc"], dtype=np.int32)[idx]
-    bad_global = np.asarray(ref["bad_global"], dtype=bool)[idx]
-    fresh = np.asarray(ref["fresh"], dtype=bool)[idx]
+    ctx_f = fctx if fctx is not None else build_forensic_ctx(ref, live)
 
-    ref_nan = count_nonfinite_dict(ref, _REF_FLOAT_CHECK_KEYS)
-    live_nan = count_nonfinite_dict(live, _LIVE_FLOAT_CHECK_KEYS)
+    if shared is not None and shared.get("kpi_ctx") is not None:
+        idx = shared["idx"]
+        t_s = shared["t_s"]
+        rc = shared["rc"]
+        kpi_ctx = shared["kpi_ctx"]
+        bad_global = kpi_ctx["bad_global"]
+        fresh = kpi_ctx["fresh"]
+        ref_nan = int(phase1_ref_nan_count) if phase1_ref_nan_count is not None else count_nonfinite_dict(ref, _REF_FLOAT_CHECK_KEYS)
+        live_nan = int(shared["raw_nans"])
+        live_head = shared["live_head"]
+        live_tail = shared["live_tail"]
+        live_rot = shared["live_rot"]
+        ref_rot = shared["ref_rot"]
+        len_live = shared["len_live"]
+        oy_b = shared["oy_b"]
+        op_b = shared["op_b"]
+        orient_tot_deg = shared["orient_tot_deg"]
+        pos_err_mm = shared["pos_err_mm"]
+        yaw_diff_rad = shared["yaw_diff_rad"]
+        tilt_err_deg = shared["tilt_err_deg"]
+        dR_live = shared["dR_live_step_deg"]
+        dR_ref = shared["dR_ref_step_deg"]
+        is_6t = kpi_ctx["is_6t"]
+        is_up_idx = kpi_ctx["is_upright"]
+        obs_y_slot = kpi_ctx["obs_yaw"]
+        sig_y_slot = kpi_ctx["sigma_yaw_deg"]
+        bad_global_eff = kpi_ctx["bad_global_eff"]
+        frame_aligned = kpi_ctx["frame_aligned"]
+        unobs_slot = kpi_ctx["unobs_slot"]
+    else:
+        idx = np.asarray(live["frame_idx"], dtype=np.int64)
+        t_s = np.asarray(ref["t_s"], dtype=np.float64)[idx]
+        rc = np.asarray(ref["rc"], dtype=np.int32)[idx]
+        bad_global = np.asarray(ref["bad_global"], dtype=bool)[idx]
+        fresh = np.asarray(ref["fresh"], dtype=bool)[idx]
 
-    live_head = np.asarray(live["head_pos"], dtype=np.float64)
-    live_tail = np.asarray(live["tail_pos"], dtype=np.float64)
-    live_rot = q_to_mat(np.asarray(live["quat_xyzw"], dtype=np.float64))
+        ref_nan = int(phase1_ref_nan_count) if phase1_ref_nan_count is not None else count_nonfinite_dict(ref, _REF_FLOAT_CHECK_KEYS)
+        live_nan = int(live["_precomputed_live_nans"]) if "_precomputed_live_nans" in live else count_nonfinite_dict(live, _LIVE_FLOAT_CHECK_KEYS)
 
-    ref_tail = np.asarray(ref["bone_tail_pos"], dtype=np.float64)[idx]
-    ref_rot = np.asarray(ref["bone_rot"], dtype=np.float64)[idx]
-    ref_omega = np.asarray(ref["bone_ang_vel_deg_s"], dtype=np.float64)[idx]
+        live_head = np.asarray(live["head_pos"], dtype=np.float64)
+        live_tail = np.asarray(live["tail_pos"], dtype=np.float64)
+        live_rot = q_to_mat(np.asarray(live["quat_xyzw"], dtype=np.float64))
 
-    # Internal live bone-length stability (independent of 034031 railed-offset ref fallback)
-    len_live = np.linalg.norm(live_tail[:, :16] - live_head[:, :16], axis=-1)
+        ref_tail = np.asarray(ref["bone_tail_pos"], dtype=np.float64)[idx]
+        ref_rot = np.asarray(ref["bone_rot"], dtype=np.float64)[idx]
+
+        len_live = np.linalg.norm(live_tail[:, :16] - live_head[:, :16], axis=-1)
+        oy_b, op_b, _ = compute_bone_snr_masks(ref, layout)
+        oy_b, op_b = oy_b[idx], op_b[idx]
+
+        R_world_diff = np.matmul(live_rot, ref_rot.swapaxes(-1, -2))
+        tr_o = R_world_diff[:, :, 0, 0] + R_world_diff[:, :, 1, 1] + R_world_diff[:, :, 2, 2]
+        orient_tot_deg = np.degrees(np.arccos(np.clip(0.5 * (tr_o - 1.0), -1.0, 1.0)))
+        pos_err_mm = np.linalg.norm(live_tail - ref_tail, axis=-1) * 1000.0
+        yaw_diff_rad = np.arctan2(
+            R_world_diff[:, :, 0, 2] - R_world_diff[:, :, 2, 0],
+            R_world_diff[:, :, 0, 0] + R_world_diff[:, :, 2, 2],
+        )
+        cy, sy = np.cos(-yaw_diff_rad), np.sin(-yaw_diff_rad)
+        t00 = cy * R_world_diff[:, :, 0, 0] + sy * R_world_diff[:, :, 2, 0]
+        t11 = R_world_diff[:, :, 1, 1]
+        t22 = (-sy) * R_world_diff[:, :, 0, 2] + cy * R_world_diff[:, :, 2, 2]
+        tr_t = np.clip(0.5 * (t00 + t11 + t22 - 1.0), -1.0, 1.0)
+        tilt_err_deg = np.arccos(tr_t) * RAD2DEG
+        del R_world_diff
+
+        dR_live = np.zeros((n, 18), dtype=np.float64)
+        dR_ref = np.zeros((n, 18), dtype=np.float64)
+        if n >= 2:
+            tr_dl = np.einsum("fbij,fbij->fb", live_rot[1:], live_rot[:-1])
+            tr_dr = np.einsum("fbij,fbij->fb", ref_rot[1:], ref_rot[:-1])
+            dR_live[1:] = np.degrees(np.arccos(np.clip(0.5 * (tr_dl - 1.0), -1.0, 1.0)))
+            dR_ref[1:] = np.degrees(np.arccos(np.clip(0.5 * (tr_dr - 1.0), -1.0, 1.0)))
+
+        n_ref = int(ref.get("n_frames", len(ref["t_s"])))
+        is_6t = (layout == 6) or bool(ref.get("mode_6t", False))
+        is_up_idx = np.asarray(ref["is_upright_obs"], dtype=bool)[idx]
+        obs_y_slot = np.asarray(ref["obs_yaw"], dtype=np.float64)[idx]
+        sig_y_slot = (
+            np.asarray(ref["sigma_yaw_deg"], dtype=np.float64)[idx]
+            if "sigma_yaw_deg" in ref and ref["sigma_yaw_deg"] is not None
+            else np.zeros((n, 9), dtype=np.float64)
+        )
+        pause_tracking = (
+            np.asarray(ref["pause_tracking"], dtype=bool)[idx]
+            if "pause_tracking" in ref and ref["pause_tracking"] is not None
+            else np.zeros(n, dtype=bool)
+        )
+        if (
+            "native_connected" in ref
+            and "native_age_ms" in ref
+            and ref["native_connected"] is not None
+            and ref["native_age_ms"] is not None
+        ):
+            nat_conn = np.asarray(ref["native_connected"], dtype=bool)[idx]
+            nat_age = np.asarray(ref["native_age_ms"], dtype=np.float64)[idx]
+            hmd_stale = (~nat_conn[:, 0]) | (nat_age[:, 0] > 50.0)
+        else:
+            hmd_stale = np.zeros(n, dtype=bool)
+        bad_global_eff = bad_global | pause_tracking | hmd_stale
+
+        seg_bounds = ref.get("segment_boundaries") or []
+        if seg_bounds:
+            aligned_full = np.zeros(n_ref, dtype=bool)
+            for sb in seg_bounds:
+                s0 = max(0, int(sb.get("s0", 0)))
+                s1 = min(n_ref, int(sb.get("s1", n_ref)))
+                msrc = str(sb.get("mount_src", ""))
+                if msrc.startswith(("explicit_", "post_mount_", "native_prior_")):
+                    aligned_full[s0:s1] = True
+            frame_aligned = aligned_full[idx]
+        else:
+            frame_aligned = np.ones(n, dtype=bool)
+
+        if "unobservable_mask" in ref and ref["unobservable_mask"] is not None:
+            um_raw = np.asarray(ref["unobservable_mask"], dtype=bool)[idx]
+            if um_raw.ndim == 1:
+                unobs_slot = um_raw[:, None] | bad_global_eff[:, None] | (~fresh)
+            else:
+                unobs_slot = um_raw | bad_global_eff[:, None] | (~fresh)
+        else:
+            is_sit = (
+                np.asarray(ref["is_sit_chair"], dtype=bool)[idx]
+                if "is_sit_chair" in ref and ref["is_sit_chair"] is not None
+                else np.zeros(n, dtype=bool)
+            )
+            is_kneel = (
+                np.asarray(ref["is_kneel"], dtype=bool)[idx]
+                if "is_kneel" in ref and ref["is_kneel"] is not None
+                else np.zeros(n, dtype=bool)
+            )
+            is_lying = (
+                np.asarray(ref["is_lying"], dtype=bool)[idx]
+                if "is_lying" in ref and ref["is_lying"] is not None
+                else np.zeros(n, dtype=bool)
+            )
+            if "propped_lying_mask" in ref and ref["propped_lying_mask"] is not None:
+                is_lying = is_lying | np.asarray(ref["propped_lying_mask"], dtype=bool)[idx]
+            unobs_slot = (is_sit | is_kneel | is_lying | bad_global_eff)[:, None] | (~fresh) | (obs_y_slot < 0.25)
+
     live_internal_stretch_mm = float(np.max(np.ptp(len_live, axis=0)) * 1000.0) if n > 0 else 0.0
-
-    # Observable per-bone error distributions (deg & mm)
-    oy_b, op_b, _ = compute_bone_snr_masks(ref, layout)
-    oy_b, op_b = oy_b[idx], op_b[idx]
     obs_mask = op_b >= 0.50
     obs_y_mask = oy_b >= 0.50
-
-    orient_tot_deg = geodesic_deg(live_rot, ref_rot)
-    pos_err_mm = np.linalg.norm(live_tail - ref_tail, axis=-1) * 1000.0
-    R_world_diff = np.einsum("fbij,fbkj->fbik", live_rot, ref_rot)
-    yaw_diff_rad = np.arctan2(
-        R_world_diff[:, :, 0, 2] - R_world_diff[:, :, 2, 0],
-        R_world_diff[:, :, 0, 0] + R_world_diff[:, :, 2, 2],
-    )
-    cy, sy = np.cos(-yaw_diff_rad), np.sin(-yaw_diff_rad)
-    z0, o1 = np.zeros_like(cy), np.ones_like(cy)
-    Ry_inv = np.stack([
-        np.stack([cy, z0, sy], axis=-1),
-        np.stack([z0, o1, z0], axis=-1),
-        np.stack([-sy, z0, cy], axis=-1),
-    ], axis=-2)
-    R_tilt_err = np.einsum("fbij,fbjk->fbik", Ry_inv, R_world_diff)
-    tr_t = np.clip(0.5 * (R_tilt_err[:, :, 0, 0] + R_tilt_err[:, :, 1, 1] + R_tilt_err[:, :, 2, 2] - 1.0), -1.0, 1.0)
-    tilt_err_deg = np.arccos(tr_t) * RAD2DEG
-
-    # Also compute body-only mask (excluding HEAD=0) for transparent comparison
     body_mask = obs_mask.copy()
     body_mask[:, 0] = False
 
@@ -962,25 +1643,30 @@ def scan_whole_frame_invariants(
             }
         v = yaw_deg_arr[mask_2d]
         mu = float(np.mean(v))
+        sig = float(np.std(v))
+        av = np.abs(v)
+        p95 = float(np.percentile(av, 95))
+        mx = float(np.max(av))
         worst_abs_mu = abs(mu)
-        worst_sig = float(np.std(v))
-        worst_p95 = float(np.percentile(np.abs(v), 95))
-        worst_max = float(np.max(np.abs(v)))
+        worst_sig = sig
+        worst_p95 = p95
+        worst_max = mx
         for bi_col in range(mask_2d.shape[1]):
             m_col = mask_2d[:, bi_col]
             if not np.any(m_col):
                 continue
             vc = yaw_deg_arr[m_col, bi_col]
+            avc = np.abs(vc)
             worst_abs_mu = max(worst_abs_mu, abs(float(np.mean(vc))))
             worst_sig = max(worst_sig, float(np.std(vc)))
-            worst_p95 = max(worst_p95, float(np.percentile(np.abs(vc), 95)))
-            worst_max = max(worst_max, float(np.max(np.abs(vc))))
+            worst_p95 = max(worst_p95, float(np.percentile(avc, 95)))
+            worst_max = max(worst_max, float(np.max(avc)))
         return {
             "mu": round(mu, 4),
             "abs_mu": round(abs(mu), 4),
-            "sigma": round(float(np.std(v)), 4),
-            "p95": round(float(np.percentile(np.abs(v), 95)), 4),
-            "max": round(float(np.max(np.abs(v))), 4),
+            "sigma": round(sig, 4),
+            "p95": round(p95, 4),
+            "max": round(mx, 4),
             "worst_slot_abs_mu": round(worst_abs_mu, 4),
             "worst_slot_sigma": round(worst_sig, 4),
             "worst_slot_p95": round(worst_p95, 4),
@@ -988,80 +1674,13 @@ def scan_whole_frame_invariants(
             "n_samples": int(v.size),
         }
 
-    # Signed KPI-1 yaw residuals over W_yaw^causal and all-upright using primary bone per active IMU slot
     yaw_diff_deg = yaw_diff_rad * RAD2DEG
-    n_ref = int(ref.get("n_frames", len(ref["t_s"])))
-    is_6t = (layout == 6) or bool(ref.get("mode_6t", False))
-    is_up_idx = np.asarray(ref["is_upright_obs"], dtype=bool)[idx]
-    obs_y_slot = np.asarray(ref["obs_yaw"], dtype=np.float64)[idx]
-    sig_y_slot = (
-        np.asarray(ref["sigma_yaw_deg"], dtype=np.float64)[idx]
-        if "sigma_yaw_deg" in ref and ref["sigma_yaw_deg"] is not None
-        else np.zeros((n, 9), dtype=np.float64)
-    )
-    pause_tracking = (
-        np.asarray(ref["pause_tracking"], dtype=bool)[idx]
-        if "pause_tracking" in ref and ref["pause_tracking"] is not None
-        else np.zeros(n, dtype=bool)
-    )
-    if (
-        "native_connected" in ref
-        and "native_age_ms" in ref
-        and ref["native_connected"] is not None
-        and ref["native_age_ms"] is not None
-    ):
-        nat_conn = np.asarray(ref["native_connected"], dtype=bool)[idx]
-        nat_age = np.asarray(ref["native_age_ms"], dtype=np.float64)[idx]
-        hmd_stale = (~nat_conn[:, 0]) | (nat_age[:, 0] > 50.0)
-    else:
-        hmd_stale = np.zeros(n, dtype=bool)
-    bad_global_eff = bad_global | pause_tracking | hmd_stale
-
-    seg_bounds = ref.get("segment_boundaries") or []
-    if seg_bounds:
-        aligned_full = np.zeros(n_ref, dtype=bool)
-        for sb in seg_bounds:
-            s0 = max(0, int(sb.get("s0", 0)))
-            s1 = min(n_ref, int(sb.get("s1", n_ref)))
-            msrc = str(sb.get("mount_src", ""))
-            if msrc.startswith(("explicit_", "post_mount_", "native_prior_")):
-                aligned_full[s0:s1] = True
-        frame_aligned = aligned_full[idx]
-    else:
-        frame_aligned = np.ones(n, dtype=bool)
-
-    if "unobservable_mask" in ref and ref["unobservable_mask"] is not None:
-        um_raw = np.asarray(ref["unobservable_mask"], dtype=bool)[idx]
-        if um_raw.ndim == 1:
-            unobs_slot = um_raw[:, None] | bad_global_eff[:, None] | (~fresh)
-        else:
-            unobs_slot = um_raw | bad_global_eff[:, None] | (~fresh)
-    else:
-        is_sit = (
-            np.asarray(ref["is_sit_chair"], dtype=bool)[idx]
-            if "is_sit_chair" in ref and ref["is_sit_chair"] is not None
-            else np.zeros(n, dtype=bool)
-        )
-        is_kneel = (
-            np.asarray(ref["is_kneel"], dtype=bool)[idx]
-            if "is_kneel" in ref and ref["is_kneel"] is not None
-            else np.zeros(n, dtype=bool)
-        )
-        is_lying = (
-            np.asarray(ref["is_lying"], dtype=bool)[idx]
-            if "is_lying" in ref and ref["is_lying"] is not None
-            else np.zeros(n, dtype=bool)
-        )
-        if "propped_lying_mask" in ref and ref["propped_lying_mask"] is not None:
-            is_lying = is_lying | np.asarray(ref["propped_lying_mask"], dtype=bool)[idx]
-        unobs_slot = (is_sit | is_kneel | is_lying | bad_global_eff)[:, None] | (~fresh) | (obs_y_slot < 0.25)
-
-    slot_present = ref.get("slot_present", [True] * 9)
+    slot_present = ctx_f["slot_present"]
     primary_bones: list[tuple[int, int]] = []
     for k in range(9):
         if is_6t and k in (1, 7, 8):
             continue
-        if k < len(slot_present) and bool(slot_present[k]):
+        if k < len(slot_present) and slot_present[k]:
             bi_k = _SLOT_TO_PRIMARY_BONE.get(k, -1)
             if bi_k >= 0:
                 primary_bones.append((k, bi_k))
@@ -1091,7 +1710,6 @@ def scan_whole_frame_invariants(
     err_deg_body = _dist_stats(orient_tot_deg, body_mask)
     err_mm_body = _dist_stats(pos_err_mm, body_mask)
 
-    # Locate overall max observable bone error for forensic traceability
     worst_obs_info: dict[str, Any] = {}
     if np.any(obs_mask):
         masked_deg = np.where(obs_mask, orient_tot_deg, -1.0)
@@ -1103,42 +1721,44 @@ def scan_whole_frame_invariants(
             "mm": float(pos_err_mm[f_w, b_w]),
         }
 
-    # 100%-frame unmasked live bone jump/flip check (excluding rc reset windows)
     rc_jump = np.zeros(n, dtype=bool)
-    rc_jump[1:] = rc[1:] != rc[:-1]
+    if n > 1:
+        rc_jump[1:] = rc[1:] != rc[:-1]
     rc_pad = rc_jump.copy()
-    for r_i in np.where(rc_jump)[0]:
+    t_mono_s = bool(n <= 1 or np.all(t_s[1:] >= t_s[:-1]))
+    for r_i in np.flatnonzero(rc_jump):
         t_cut = t_s[r_i]
-        rc_pad[(t_s >= t_cut - 0.35) & (t_s <= t_cut + 0.35)] = True
+        if t_mono_s:
+            lo = int(np.searchsorted(t_s, t_cut - 0.35, side="left"))
+            hi = int(np.searchsorted(t_s, t_cut + 0.35, side="right"))
+            rc_pad[lo:hi] = True
+        else:
+            rc_pad[(t_s >= t_cut - 0.35) & (t_s <= t_cut + 0.35)] = True
 
-    dR_live = np.zeros((n, 18), dtype=np.float64)
-    dR_ref = np.zeros((n, 18), dtype=np.float64)
-    axis_step_live_deg = np.zeros((n, 18), dtype=np.float64)
-    if n >= 2:
-        dR_live[1:] = geodesic_deg(live_rot[1:], live_rot[:-1])
-        dR_ref[1:] = geodesic_deg(ref_rot[1:], ref_rot[:-1])
-        bvec = live_tail[:, :18] - live_head[:, :18]
-        bnrm = np.linalg.norm(bvec, axis=-1, keepdims=True)
-        bdir = bvec / np.maximum(bnrm, 1e-8)
-        dots = np.clip(np.sum(bdir[1:] * bdir[:-1], axis=-1), -1.0, 1.0)
-        axis_step_live_deg[1:] = np.arccos(dots) * RAD2DEG
-
-    # Flag any single-frame LIVE rotation jump >= 25 deg outside rc reset windows
+    # Lazy axis_step: compute ONLY at candidate flip frames (avoids full (N, 18, 3) norm + arccos)
     cand_mask = (~rc_pad[:, None]) & (dR_live >= FLIP_ROT_STEP_THRESH_DEG)
     unexplained_flips: list[dict[str, Any]] = []
     stock_constraint_flips: list[dict[str, Any]] = []
     explained_flips: list[dict[str, Any]] = []
     if np.any(cand_mask):
         for bi in range(18):
-            fs = np.where(cand_mask[:, bi])[0]
+            fs = np.flatnonzero(cand_mask[:, bi])
             if fs.size == 0:
                 continue
-            splits = np.where(np.diff(t_s[fs]) > 1.0)[0] + 1
+            splits = np.flatnonzero(np.diff(t_s[fs]) > 1.0) + 1
             for grp in np.split(fs, splits):
                 pk_f = int(grp[int(np.argmax(dR_live[grp, bi]))])
                 t0_g, t1_g = float(t_s[grp[0]]), float(t_s[grp[-1]])
-                ctx = _classify_interval_cause(t0_g, t1_g, BONE_NAMES[bi], "FLIP", ref, live, events)
-                ax_deg = float(axis_step_live_deg[pk_f, bi])
+                ctx = _classify_interval_cause(t0_g, t1_g, BONE_NAMES[bi], "FLIP", ref, live, events, fctx=ctx_f)
+                if pk_f >= 1:
+                    v1 = live_tail[pk_f, bi] - live_head[pk_f, bi]
+                    v0 = live_tail[pk_f - 1, bi] - live_head[pk_f - 1, bi]
+                    d1 = v1 / max(float(np.linalg.norm(v1)), 1e-8)
+                    d0 = v0 / max(float(np.linalg.norm(v0)), 1e-8)
+                    dot_v = max(-1.0, min(1.0, float(np.dot(d1, d0))))
+                    ax_deg = float(math.acos(dot_v) * RAD2DEG)
+                else:
+                    ax_deg = 0.0
                 d_live_pk = float(dR_live[pk_f, bi])
                 rec = {
                     "t_s": float(t_s[pk_f]),
@@ -1154,9 +1774,6 @@ def scan_whole_frame_invariants(
                 if ctx["has_known_cause"]:
                     explained_flips.append(rec)
                 else:
-                    # Stock SlimeVR Constraint.kt:121-128 twistSwing branch cut at 180 deg:
-                    # pure twist flip around bone axis (axis_step < 3 deg) >= 35 deg on constrained bones
-                    # either in unmounted rc=0 or HMD-on-table E107 (or child bone following it)
                     ev_str = "|".join(ctx["events"])
                     is_stock_constraint = (
                         d_live_pk >= 35.0
@@ -1169,26 +1786,22 @@ def scan_whole_frame_invariants(
                     else:
                         unexplained_flips.append(rec)
 
-    # 100%-frame unexplained lockup scan:
-    # Live bone frozen (< 0.05 deg/frame) for >= 0.35 s while BOTH ref AND driving raw sensor move >= 10 deg (>= 15 deg/s)
     unexplained_lockups: list[dict[str, Any]] = []
     explained_lockups: list[dict[str, Any]] = []
-    imu_raw_rot = ref.get("imu_raw_rot")
-    hmd_raw_rot = ref.get("native_rot")
+    imu_raw_rot = ctx_f["imu_raw_rot"]
+    hmd_raw_rot = ctx_f["native_rot"]
     for bi in range(18):
         if bi in (14, 15):
-            # Lower arms follow disconnected/hand-tracked targets cleanly; upper arm covers IMU 7/8
             continue
         imu_k = BONE_TO_IMU[bi]
-        if imu_k >= 0 and not ref["slot_present"][imu_k]:
+        if imu_k >= 0 and not slot_present[imu_k]:
             continue
         imu_ok = fresh[:, imu_k] if imu_k >= 0 else np.ones(n, dtype=bool)
-        frozen_live = (dR_live[:, bi] < LOCKUP_LIVE_STEP_MAX_DEG) & (~rc_pad)
-        suspect = frozen_live & (~bad_global) & imu_ok
+        suspect = (dR_live[:, bi] < LOCKUP_LIVE_STEP_MAX_DEG) & (~rc_pad) & (~bad_global) & imu_ok
         if not np.any(suspect):
             continue
-        idx_s = np.where(suspect)[0]
-        splits = np.where((np.diff(idx_s) > 1) | (np.diff(t_s[idx_s]) > 0.05))[0] + 1
+        idx_s = np.flatnonzero(suspect)
+        splits = np.flatnonzero((np.diff(idx_s) > 1) | (np.diff(t_s[idx_s]) > 0.05)) + 1
         for grp in np.split(idx_s, splits):
             i0, i1 = int(grp[0]), int(grp[-1])
             dur = float(t_s[i1] - t_s[i0])
@@ -1197,7 +1810,6 @@ def scan_whole_frame_invariants(
             ref_arc_deg = float(geodesic_deg(ref_rot[i1, bi:bi + 1], ref_rot[i0, bi:bi + 1])[0])
             if ref_arc_deg < LOCKUP_REF_MOVE_MIN_DEG or (ref_arc_deg / dur) < 15.0:
                 continue
-            # Verify raw physical sensor actually rotated (not just ref interpolating across rc/dcs)
             if imu_k >= 0 and imu_raw_rot is not None:
                 q_s = q_to_mat(np.asarray(imu_raw_rot[[idx[i0], idx[i1]], imu_k], dtype=np.float64))
                 sensor_arc_deg = float(geodesic_deg(q_s[1:2], q_s[0:1])[0])
@@ -1208,7 +1820,7 @@ def scan_whole_frame_invariants(
                 sensor_arc_deg = ref_arc_deg
             if sensor_arc_deg < LOCKUP_REF_MOVE_MIN_DEG or (sensor_arc_deg / dur) < 15.0:
                 continue
-            ctx = _classify_interval_cause(float(t_s[i0]), float(t_s[i1]), BONE_NAMES[bi], "LOCKUP", ref, live, events)
+            ctx = _classify_interval_cause(float(t_s[i0]), float(t_s[i1]), BONE_NAMES[bi], "LOCKUP", ref, live, events, fctx=ctx_f)
             rec = {
                 "t0_s": float(t_s[i0]),
                 "t1_s": float(t_s[i1]),
@@ -1250,9 +1862,23 @@ def scan_whole_frame_invariants(
     }
 
 
-def _spike_worker(task: tuple[str, str, str, str, int, int, int]) -> dict[str, Any]:
-    """Worker: run live jar replay, load cached ref, compare, and return compact per-recording summary."""
-    bin_str, cache_str, jar_str, events_str, layout, stride, top_k = task
+def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
+    """Worker: run live jar replay first, then selective mmap ref load, compare, and clean up."""
+    _install_sigterm_handler()
+    if len(task) >= 11:
+        bin_str, cache_str, jar_str, events_str, layout, stride, top_k, replay_threads, concurrent_jvms, phase1_ref_nan, tmp_prefix = task[:11]
+    elif len(task) >= 10:
+        bin_str, cache_str, jar_str, events_str, layout, stride, top_k, replay_threads, concurrent_jvms, phase1_ref_nan = task[:10]
+        tmp_prefix = f"slime_spike_gate_{os.getpid()}_"
+    else:
+        bin_str, cache_str, jar_str, events_str, layout, stride, top_k = task[:7]
+        replay_threads = 1
+        concurrent_jvms = 1
+        phase1_ref_nan = None
+        tmp_prefix = f"slime_spike_gate_{os.getpid()}_"
+    if not tmp_prefix:
+        tmp_prefix = f"slime_spike_gate_{os.getpid()}_"
+
     bin_path = Path(bin_str)
     cache_dir = Path(cache_str)
     jar_path = Path(jar_str)
@@ -1261,147 +1887,202 @@ def _spike_worker(task: tuple[str, str, str, str, int, int, int]) -> dict[str, A
         events_path = None
 
     t0 = time.perf_counter()
-    ref = load_or_build_reference(bin_path, cache_dir=cache_dir, force_rebuild=False, verbose=False)
+    # O1b + O2: Run Java replay FIRST (zero .ref.npz held in RAM during Java) into E: or /dev/shm.
+    est_frames = estimate_slimebin_frames(bin_path)
+    est_dump_bytes = max(32 * 1024 * 1024, est_frames * 1288 + 65536)
+    tmp_parent = _choose_live_pose_tmp_parent(est_dump_bytes, cache_dir)
+    tmpdir = Path(tempfile.mkdtemp(prefix=str(tmp_prefix), dir=tmp_parent))
+    tmp_bin = tmpdir / f"{bin_path.stem}_{layout}t.slimepose"
+    try:
+        live = run_live_jar_replay(
+            bin_path,
+            tmp_bin,
+            layout=layout,
+            stride=stride,
+            jar_path=jar_path,
+            replay_threads=int(replay_threads),
+            concurrent_jvms=int(concurrent_jvms),
+            gate_mode=True,
+        )
+    finally:
+        for leftover in (tmp_bin, Path(str(tmp_bin) + ".status.json")):
+            try:
+                if leftover.exists():
+                    leftover.unlink()
+            except Exception:
+                pass
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
-    tmp_parent = DEFAULT_CACHE_DIR.parent if os.name != "nt" else None
-    if tmp_parent is not None:
-        tmp_parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="slime_spike_gate_", dir=tmp_parent) as tmpdir:
-        tmp_bin = Path(tmpdir) / f"{bin_path.stem}_{layout}t.slimepose"
-        live = run_live_jar_replay(bin_path, tmp_bin, layout=layout, stride=stride, jar_path=jar_path)
-
-    events = _load_events_for_recording(events_path, ref["rec_id"])
-    # Request all anomaly windows so YAW_DEG / SPIKE scans are never silently truncated past top_k = 100.
-    res = compare_live_and_reference(ref, live, events=events, top_k=max(top_k, 100000))
-    inv = scan_whole_frame_invariants(ref, live, events=events)
-
-    # Annotate all anomaly windows with forensic cause classification, then keep top_k for display
-    annotated_all: list[dict[str, Any]] = []
-    for w in res["top_anomalies"]:
-        ctx = _classify_interval_cause(w["t0_s"], w["t1_s"], w["bone"], w["channel"], ref, live, events)
-        w2 = dict(w)
-        w2["forensic"] = ctx
-        annotated_all.append(w2)
-
-    annotated_top = annotated_all[:top_k]
-    top1_ranked = annotated_all[0] if annotated_all else None
-    spike_wins = [w for w in annotated_all if w["channel"] == "SPIKE"]
-    top1_spike = spike_wins[0] if spike_wins else None
-    unexplained_spikes = [w for w in spike_wins if not w["forensic"]["has_known_cause"]]
-
-    raw_kpis = res.get("kpis") if isinstance(res.get("kpis"), dict) else None
-    yaw_walk = (raw_kpis or {}).get("pillar_b", {}).get("yaw_walk", {})
-    missed_walk_wins = yaw_walk.get("missed_windows") or []
-    unexplained_walk_misses: list[dict[str, Any]] = []
-    for mw in missed_walk_wins:
-        slot_s = str(mw.get("slot", ""))
-        bname = _SLOT_NAME_TO_BONE_NAME.get(slot_s, slot_s)
-        t0_m = float(mw.get("t0_s", 0.0))
-        t1_m = float(mw.get("t1_s", 0.0))
-        ctx = _classify_interval_cause(
-            t0_m,
-            t1_m,
-            bname,
-            "YAW_DEG",
+    # P4: Selective 35-key mmap load of .ref.npz AFTER Java replay finishes.
+    ref: dict[str, Any] | None = None
+    res: dict[str, Any] | None = None
+    shared: dict[str, Any] | None = None
+    inv: dict[str, Any] | None = None
+    fctx: dict[str, Any] | None = None
+    try:
+        ref = _load_reference_selective(bin_path, cache_dir, GATE_PHASE2_REF_KEYS, use_mmap=True)
+        if ref is None:
+            ref = load_or_build_reference(bin_path, cache_dir=cache_dir, force_rebuild=False, verbose=False)
+        events = _load_events_for_recording(events_path, ref["rec_id"])
+        # Request all anomaly windows so YAW_DEG / SPIKE scans are never silently truncated past top_k = 100.
+        res, shared = compare_live_and_reference(
             ref,
             live,
-            events,
-            force_causal_yaw=True,
+            events=events,
+            top_k=max(top_k, 100000),
+            gate_mode=True,
+            return_shared=True,
         )
-        if not ctx["has_known_cause"]:
-            unexplained_walk_misses.append({
-                "slot": slot_s,
-                "bone": bname,
-                "channel": "YAW_WALK_MISS",
-                "t0_s": t0_m,
-                "t1_s": t1_m,
-                "dur_s": float(mw.get("dur_s", max(0.0, t1_m - t0_m))),
-                "forensic": ctx,
-            })
-
-    extra_walk_misses = max(
-        0,
-        (int(yaw_walk.get("n_windows", 0)) - int(yaw_walk.get("n_locked", 0))) - len(missed_walk_wins),
-    )
-
-    def _overlaps_walk_miss(w: dict[str, Any]) -> bool:
-        wb = str(w.get("bone", ""))
-        wt0, wt1 = float(w.get("t0_s", 0.0)), float(w.get("t1_s", 0.0))
-        return any(
-            m["bone"] == wb and (wt0 <= m["t1_s"] and wt1 >= m["t0_s"])
-            for m in unexplained_walk_misses
+        fctx = build_forensic_ctx(ref, live)
+        inv = scan_whole_frame_invariants(
+            ref,
+            live,
+            events=events,
+            shared=shared,
+            fctx=fctx,
+            phase1_ref_nan_count=phase1_ref_nan,
         )
 
-    unexplained_cusum_causal_yaw = [
-        w
-        for w in annotated_all
-        if w["channel"] == "YAW_DEG"
-        and w["forensic"].get("is_w_yaw_causal", False)
-        and not w["forensic"]["has_known_cause"]
-        and not _overlaps_walk_miss(w)
-    ]
-    unexplained_causal_yaw = unexplained_walk_misses + unexplained_cusum_causal_yaw
-    n_unexplained_causal_yaw = len(unexplained_causal_yaw) + extra_walk_misses
+        # Annotate all anomaly windows with forensic cause classification, then keep top_k for display
+        annotated_all: list[dict[str, Any]] = []
+        for w in res["top_anomalies"]:
+            ctx = _classify_interval_cause(w["t0_s"], w["t1_s"], w["bone"], w["channel"], ref, live, events, fctx=fctx)
+            w2 = dict(w)
+            w2["forensic"] = ctx
+            annotated_all.append(w2)
 
-    # Parse server_version from runner stdout ("ver=...")
-    server_ver = "unknown"
-    for tok in str(live.get("runner_stdout", "")).split():
-        if tok.startswith("ver="):
-            server_ver = tok[4:]
-            break
+        annotated_top = annotated_all[:top_k]
+        top1_ranked = annotated_all[0] if annotated_all else None
+        spike_wins = [w for w in annotated_all if w["channel"] == "SPIKE"]
+        top1_spike = spike_wins[0] if spike_wins else None
+        unexplained_spikes = [w for w in spike_wins if not w["forensic"]["has_known_cause"]]
 
-    sf = res["stretch_and_floor"]
-    out = {
-        "recording": bin_path.name,
-        "label": short_rec_label(bin_path.name),
-        "rec_id": res["rec_id"],
-        "layout": layout,
-        "stride": stride,
-        "n_frames": int(res["n_frames"]),
-        "dur_s": round(float(res["dur_s"]), 3),
-        "server_version": server_ver,
-        "ref_algo_hash": res["ref_algo_hash"],
-        "proportions_source": res["proportions_source"],
-        "replay_wall_s": round(float(res["replay_wall_s"]), 2),
-        "total_wall_s": round(float(time.perf_counter() - t0), 2),
-        "ref_nan_count": inv["ref_nan_count"],
-        "live_nan_count": inv["live_nan_count"],
-        "ref_max_stretch_mm": round(float(sf["ref_max_stretch_mm"]), 6),
-        "live_vs_ref_stretch_mm": round(float(sf["live_max_stretch_mm"]), 6),
-        "live_internal_stretch_mm": inv["live_internal_stretch_mm"],
-        "err_deg": inv["err_deg_all"],
-        "err_mm": inv["err_mm_all"],
-        "err_deg_obs_y": inv["err_deg_obs_y"],
-        "err_mm_obs_y": inv["err_mm_obs_y"],
-        "err_tilt_deg": inv["err_tilt_deg"],
-        "err_deg_body": inv["err_deg_body"],
-        "err_mm_body": inv["err_mm_body"],
-        "e_yaw_causal": inv["e_yaw_causal"],
-        "e_yaw_upright": inv["e_yaw_upright"],
-        "worst_obs_bone": inv["worst_obs_bone"],
-        "n_anom_windows": int(res["total_anomaly_windows"]),
-        "top1_ranked": top1_ranked,
-        "top1_spike": top1_spike,
-        "n_unexplained_spike_windows": len(unexplained_spikes),
-        "unexplained_spike_windows": unexplained_spikes[:5],
-        "n_unexplained_causal_yaw_windows": n_unexplained_causal_yaw,
-        "unexplained_causal_yaw_windows": unexplained_causal_yaw[:5],
-        "top_anomalies": annotated_top,
-        "max_live_step_deg_no_rc": inv["max_live_step_deg_no_rc"],
-        "n_live_step_ge_40deg_no_rc": inv["n_live_step_ge_40deg_no_rc"],
-        "unexplained_flips": inv["unexplained_flips"],
-        "stock_constraint_flips": inv["stock_constraint_flips"],
-        "explained_flips": inv["explained_flips"],
-        "unexplained_lockups": inv["unexplained_lockups"],
-        "explained_lockups": inv["explained_lockups"],
-        "raw_arm_diagnostics": res["raw_arm_diagnostics"],
-    }
-    if raw_kpis is not None:
-        out["raw_kpis"] = raw_kpis
-    out["kpis"] = extract_recording_kpis(out, raw_kpis)
-    del ref, live, res
-    gc.collect()
-    return out
+        raw_kpis = res.get("kpis") if isinstance(res.get("kpis"), dict) else None
+        yaw_walk = (raw_kpis or {}).get("pillar_b", {}).get("yaw_walk", {})
+        missed_walk_wins = yaw_walk.get("missed_windows") or []
+        unexplained_walk_misses: list[dict[str, Any]] = []
+        for mw in missed_walk_wins:
+            slot_s = str(mw.get("slot", ""))
+            bname = _SLOT_NAME_TO_BONE_NAME.get(slot_s, slot_s)
+            t0_m = float(mw.get("t0_s", 0.0))
+            t1_m = float(mw.get("t1_s", 0.0))
+            ctx = _classify_interval_cause(
+                t0_m,
+                t1_m,
+                bname,
+                "YAW_DEG",
+                ref,
+                live,
+                events,
+                force_causal_yaw=True,
+                fctx=fctx,
+            )
+            if not ctx["has_known_cause"]:
+                unexplained_walk_misses.append({
+                    "slot": slot_s,
+                    "bone": bname,
+                    "channel": "YAW_WALK_MISS",
+                    "t0_s": t0_m,
+                    "t1_s": t1_m,
+                    "dur_s": float(mw.get("dur_s", max(0.0, t1_m - t0_m))),
+                    "forensic": ctx,
+                })
+
+        extra_walk_misses = max(
+            0,
+            (int(yaw_walk.get("n_windows", 0)) - int(yaw_walk.get("n_locked", 0))) - len(missed_walk_wins),
+        )
+
+        def _overlaps_walk_miss(w: dict[str, Any]) -> bool:
+            wb = str(w.get("bone", ""))
+            wt0, wt1 = float(w.get("t0_s", 0.0)), float(w.get("t1_s", 0.0))
+            return any(
+                m["bone"] == wb and (wt0 <= m["t1_s"] and wt1 >= m["t0_s"])
+                for m in unexplained_walk_misses
+            )
+
+        unexplained_cusum_causal_yaw = [
+            w
+            for w in annotated_all
+            if w["channel"] == "YAW_DEG"
+            and w["forensic"].get("is_w_yaw_causal", False)
+            and not w["forensic"]["has_known_cause"]
+            and not _overlaps_walk_miss(w)
+        ]
+        unexplained_causal_yaw = unexplained_walk_misses + unexplained_cusum_causal_yaw
+        n_unexplained_causal_yaw = len(unexplained_causal_yaw) + extra_walk_misses
+
+        # Parse server_version from runner stdout ("ver=...")
+        server_ver = "unknown"
+        for tok in str(live.get("runner_stdout", "")).split():
+            if tok.startswith("ver="):
+                server_ver = tok[4:]
+                break
+
+        sf = res["stretch_and_floor"]
+        out = {
+            "recording": bin_path.name,
+            "label": short_rec_label(bin_path.name),
+            "rec_id": res["rec_id"],
+            "layout": layout,
+            "stride": stride,
+            "n_frames": int(res["n_frames"]),
+            "dur_s": round(float(res["dur_s"]), 3),
+            "server_version": server_ver,
+            "ref_algo_hash": res["ref_algo_hash"],
+            "proportions_source": res["proportions_source"],
+            "replay_wall_s": round(float(res["replay_wall_s"]), 2),
+            "total_wall_s": round(float(time.perf_counter() - t0), 2),
+            "ref_nan_count": inv["ref_nan_count"],
+            "live_nan_count": inv["live_nan_count"],
+            "ref_max_stretch_mm": round(float(sf["ref_max_stretch_mm"]), 6),
+            "live_vs_ref_stretch_mm": round(float(sf["live_max_stretch_mm"]), 6),
+            "live_internal_stretch_mm": inv["live_internal_stretch_mm"],
+            "err_deg": inv["err_deg_all"],
+            "err_mm": inv["err_mm_all"],
+            "err_deg_obs_y": inv["err_deg_obs_y"],
+            "err_mm_obs_y": inv["err_mm_obs_y"],
+            "err_tilt_deg": inv["err_tilt_deg"],
+            "err_deg_body": inv["err_deg_body"],
+            "err_mm_body": inv["err_mm_body"],
+            "e_yaw_causal": inv["e_yaw_causal"],
+            "e_yaw_upright": inv["e_yaw_upright"],
+            "worst_obs_bone": inv["worst_obs_bone"],
+            "n_anom_windows": int(res["total_anomaly_windows"]),
+            "top1_ranked": top1_ranked,
+            "top1_spike": top1_spike,
+            "n_unexplained_spike_windows": len(unexplained_spikes),
+            "unexplained_spike_windows": unexplained_spikes[:5],
+            "n_unexplained_causal_yaw_windows": n_unexplained_causal_yaw,
+            "unexplained_causal_yaw_windows": unexplained_causal_yaw[:5],
+            "top_anomalies": annotated_top,
+            "max_live_step_deg_no_rc": inv["max_live_step_deg_no_rc"],
+            "n_live_step_ge_40deg_no_rc": inv["n_live_step_ge_40deg_no_rc"],
+            "unexplained_flips": inv["unexplained_flips"],
+            "stock_constraint_flips": inv["stock_constraint_flips"],
+            "explained_flips": inv["explained_flips"],
+            "unexplained_lockups": inv["unexplained_lockups"],
+            "explained_lockups": inv["explained_lockups"],
+            "raw_arm_diagnostics": res["raw_arm_diagnostics"],
+        }
+        if raw_kpis is not None:
+            out["raw_kpis"] = raw_kpis
+        out["kpis"] = extract_recording_kpis(out, raw_kpis)
+        return out
+    finally:
+        _close_memmaps(ref)
+        del ref, live, res, shared, inv, fctx
+        gc.collect()
+        _linux_malloc_trim()
+
+
+def _spike_worker(task: tuple[Any, ...]) -> dict[str, Any]:
+    """Pool entry point for Phase 2 live-vs-reference worker."""
+    try:
+        return _spike_worker_impl(task)
+    except BaseException as exc:
+        _exit_if_pool_worker_aborted(exc)
+        raise
 
 
 KPI_SPECS: dict[str, dict[str, Any]] = {
@@ -2488,6 +3169,7 @@ def _payload_gate_clean(cand_payload: dict[str, Any]) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _install_sigterm_handler()
     ap = argparse.ArgumentParser(
         description="Permanent Full-Corpus Continuous Live-vs-Reference & KPI Diff Gate"
     )
@@ -2500,6 +3182,8 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--quick", action="store_true", help="Run 4 flagship recordings.")
     ap.add_argument(
         "--recordings",
+        "--captures",
+        dest="recordings",
         nargs="+",
         default=None,
         help="Recording IDs/substrings/paths (space- or comma-separated).",
@@ -2525,7 +3209,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--max-speed",
         action="store_true",
-        help="Bypass 6 GB RAM/VRAM headroom throttle and use full Windows logical cores / Linux (cpus - 1).",
+        help="Bypass RAM/VRAM headroom throttle and use full Windows logical cores (keeps >= 2 cores free on Linux/Spark).",
     )
     ap.add_argument("--top-k", type=int, default=12, help="Top-K anomaly windows retained per recording.")
     ap.add_argument("--cache-only", action="store_true", help="Pre-cache and verify .ref.npz files only.")
@@ -2606,20 +3290,155 @@ def main(argv: list[str] | None = None) -> int:
         f"{ram_s}, {vram_s}, max_speed={args.max_speed})"
     )
 
-    # Phase 1: Pre-cache & verify all .ref.npz files
+    # Phase 1: Pre-cache & verify all .ref.npz files (warm header/selective fast-path; cold rebuilds keep max_tasks_per_child=1)
     t_cache0 = time.perf_counter()
-    cache_tasks = [(str(p), str(cache_dir), bool(args.force_ref)) for p in rec_paths_work]
+    stamp_path = cache_dir / ".phase1_verified.json"
+    verified_stamps: dict[str, dict[str, Any]] = {}
+    if stamp_path.is_file():
+        try:
+            raw_st = json.loads(stamp_path.read_text(encoding="utf-8"))
+            if isinstance(raw_st, dict):
+                verified_stamps = raw_st
+        except Exception:
+            verified_stamps = {}
+
     cache_results: list[dict[str, Any]] = []
-    with ProcessPoolExecutor(max_workers=n_cache_workers, max_tasks_per_child=1) as ex:
-        futs = [ex.submit(_cache_worker, t) for t in cache_tasks]
-        for fut in as_completed(futs):
-            cr = fut.result()
-            cache_results.append(cr)
-            tag = "BUILT" if cr["rebuilt"] else "HIT"
+    verify_tasks: list[tuple[str, str]] = []
+    cold_tasks: list[tuple[str, str, bool]] = []
+    stamps_dirty = False
+
+    for p in rec_paths_work:
+        if not args.force_ref:
+            hdr_info = _inspect_reference_header(p, cache_dir, cur_hash)
+            if hdr_info is not None:
+                st_rec = verified_stamps.get(hdr_info["cache_name"])
+                if (
+                    not args.cache_only
+                    and isinstance(st_rec, dict)
+                    and st_rec.get("size") == hdr_info["cache_size"]
+                    and st_rec.get("mtime_ns") == hdr_info["cache_mtime_ns"]
+                    and st_rec.get("ref_algo_hash") == cur_hash
+                    and int(st_rec.get("nan_count", -1)) == 0
+                ):
+                    cr = {
+                        "rec_id": hdr_info["rec_id"],
+                        "cache_file": hdr_info["cache_file"],
+                        "ref_algo_hash": hdr_info["ref_algo_hash"],
+                        "n_frames": hdr_info["n_frames"],
+                        "dur_s": hdr_info["dur_s"],
+                        "mode_6t": hdr_info["mode_6t"],
+                        "proportions_source": hdr_info["proportions_source"],
+                        "max_bone_stretch_mm": hdr_info["max_bone_stretch_mm"],
+                        "nan_count": 0,
+                        "size_mb": hdr_info["size_mb"],
+                        "rebuilt": False,
+                        "wall_s": 0.0,
+                    }
+                    cache_results.append(cr)
+                    continue
+                verify_tasks.append((str(p), str(cache_dir)))
+                continue
+        cold_tasks.append((str(p), str(cache_dir), bool(args.force_ref)))
+
+    if cache_results:
+        for cr in cache_results:
             print(
-                f"  [Cache {tag:5s}] {cr['rec_id']} ({cr['n_frames']:,d}f, {cr['dur_s']:.1f}s) | "
-                f"stretch={cr['max_bone_stretch_mm']:.6f}mm | nans={cr['nan_count']} | {cr['size_mb']:.1f}MB | {cr['wall_s']:.1f}s"
+                f"  [Cache HIT  ] {cr['rec_id']} ({cr['n_frames']:,d}f, {cr['dur_s']:.1f}s) | "
+                f"stretch={cr['max_bone_stretch_mm']:.6f}mm | nans={cr['nan_count']} | {cr['size_mb']:.1f}MB | 0.0s (hdr)"
             )
+
+    topo = discover_linux_big_little_cpus(min_free_cores=2)
+    usable_pin_cpus = (
+        topo["usable_cpus"]
+        if (os.name != "nt" and topo["usable_cpus"] and topo["reserved_cpus"])
+        else None
+    )
+
+    if verify_tasks:
+        n_ver_w = max(1, min(n_cache_workers, len(verify_tasks)))
+        ex = ProcessPoolExecutor(
+            max_workers=n_ver_w,
+            initializer=_pin_worker_cpus,
+            initargs=(usable_pin_cpus,),
+        )
+        aborted = False
+        try:
+            futs = [ex.submit(_cache_verify_worker, t) for t in verify_tasks]
+            for fut in as_completed(futs):
+                cr = fut.result()
+                if cr.get("nan_count", 1) == 0 and cr.get("cache_name"):
+                    verified_stamps[cr["cache_name"]] = {
+                        "size": int(cr["cache_size"]),
+                        "mtime_ns": int(cr["cache_mtime_ns"]),
+                        "ref_algo_hash": str(cr["ref_algo_hash"]),
+                        "nan_count": 0,
+                    }
+                    stamps_dirty = True
+                cr_clean = {k: v for k, v in cr.items() if k not in ("cache_name", "cache_size", "cache_mtime_ns")}
+                cache_results.append(cr_clean)
+                tag = "BUILT" if cr_clean["rebuilt"] else "HIT"
+                print(
+                    f"  [Cache {tag:5s}] {cr_clean['rec_id']} ({cr_clean['n_frames']:,d}f, {cr_clean['dur_s']:.1f}s) | "
+                    f"stretch={cr_clean['max_bone_stretch_mm']:.6f}mm | nans={cr_clean['nan_count']} | "
+                    f"{cr_clean['size_mb']:.1f}MB | {cr_clean['wall_s']:.1f}s"
+                )
+        except BaseException as exc:
+            aborted = True
+            _abort_executors([ex], is_kb_interrupt=isinstance(exc, KeyboardInterrupt))
+            raise
+        finally:
+            if not aborted:
+                ex.shutdown(wait=True)
+
+    if cold_tasks:
+        n_cold_w = max(1, min(n_cache_workers, len(cold_tasks)))
+        ex = ProcessPoolExecutor(
+            max_workers=n_cold_w,
+            max_tasks_per_child=1,
+            initializer=_pin_worker_cpus,
+            initargs=(usable_pin_cpus,),
+        )
+        aborted = False
+        try:
+            futs = [ex.submit(_cache_worker, t) for t in cold_tasks]
+            for fut in as_completed(futs):
+                cr = fut.result()
+                if cr.get("nan_count", 1) == 0 and cr.get("cache_name"):
+                    verified_stamps[cr["cache_name"]] = {
+                        "size": int(cr["cache_size"]),
+                        "mtime_ns": int(cr["cache_mtime_ns"]),
+                        "ref_algo_hash": str(cr["ref_algo_hash"]),
+                        "nan_count": 0,
+                    }
+                    stamps_dirty = True
+                cr_clean = {k: v for k, v in cr.items() if k not in ("cache_name", "cache_size", "cache_mtime_ns")}
+                cache_results.append(cr_clean)
+                tag = "BUILT" if cr_clean["rebuilt"] else "HIT"
+                print(
+                    f"  [Cache {tag:5s}] {cr_clean['rec_id']} ({cr_clean['n_frames']:,d}f, {cr_clean['dur_s']:.1f}s) | "
+                    f"stretch={cr_clean['max_bone_stretch_mm']:.6f}mm | nans={cr_clean['nan_count']} | "
+                    f"{cr_clean['size_mb']:.1f}MB | {cr_clean['wall_s']:.1f}s"
+                )
+        except BaseException as exc:
+            aborted = True
+            _abort_executors([ex], is_kb_interrupt=isinstance(exc, KeyboardInterrupt))
+            raise
+        finally:
+            if not aborted:
+                ex.shutdown(wait=True)
+
+    if stamps_dirty:
+        try:
+            tmp_st = stamp_path.with_suffix(".tmp.json")
+            tmp_st.write_text(json.dumps(verified_stamps, indent=2) + "\n", encoding="ascii")
+            os.replace(tmp_st, stamp_path)
+        except Exception:
+            pass
+
+    phase1_ref_nan_by_stem = {
+        Path(cr["cache_file"]).name.removesuffix(".ref.npz"): int(cr["nan_count"])
+        for cr in cache_results
+    }
     cache_results.sort(key=lambda x: x["rec_id"])
     cache_wall_s = time.perf_counter() - t_cache0
     tot_ref_nans = sum(r["nan_count"] for r in cache_results)
@@ -2742,32 +3561,150 @@ def main(argv: list[str] | None = None) -> int:
         max_speed=bool(args.max_speed),
         bin_sizes_mb=bin_sizes_mb,
     )
+    clip_items = [
+        {"path": p, "est_frames": estimate_slimebin_frames(p), "layout": args.layout}
+        for p in rec_paths_work
+    ]
+
+    topo_desc = ""
+    if topo["asymmetric"]:
+        plan = build_spark_partitioned_plan(
+            clip_items,
+            big_cpus=topo["big_cpus"],
+            little_cpus=topo["little_cpus"],
+            max_workers=n_scan_workers,
+            long_frame_thresh=LONG_CLIP_FRAME_THRESH,
+        )
+        topo_desc = (
+            f" | spark_lpt=big({plan['big_workers']}w/{len(plan['big_cpus'])}c,"
+            f"{len(plan['big_items'])}clips)+lit({plan['lit_workers']}w/{len(plan['little_cpus'])}c,"
+            f"{len(plan['lit_items'])}clips)[free>={topo['free_cores_total']}]"
+        )
+    else:
+        plan = None
+
     print(
         f"[RefSpikeGate] Phase 2 Live-vs-Reference Scan: layout={args.layout}T stride={args.stride} "
         f"workers={n_scan_workers} (ram_cap={scan_res_info['ram_cap']}, "
-        f"est_rss={scan_res_info['est_ram_per_worker_gb']}GB) jar={jar_path}"
+        f"est_rss={scan_res_info['est_ram_per_worker_gb']}GB, reserve={scan_res_info['reserve_ram_gb']}GB){topo_desc} jar={jar_path}"
     )
     t_scan0 = time.perf_counter()
-    scan_tasks = [
-        (str(p), str(cache_dir), str(jar_path), str(events_path), args.layout, args.stride, args.top_k)
-        for p in rec_paths_work
-    ]
     scan_results: list[dict[str, Any]] = []
-    with ProcessPoolExecutor(max_workers=n_scan_workers, max_tasks_per_child=1) as ex:
-        futs = [ex.submit(_spike_worker, t) for t in scan_tasks]
-        for fut in as_completed(futs):
-            sr = fut.result()
-            scan_results.append(sr)
-            ed, em = sr["err_deg"], sr["err_mm"]
-            print(
-                f"  [Scan DONE] {sr['label']:15s} | {sr['n_frames']:7,d}f {sr['dur_s']:7.1f}s | "
-                f"deg={ed['mean']:.1f}/{ed['p95']:.1f}/{ed['max']:.1f} | "
-                f"mm={em['mean']:.1f}/{em['p95']:.1f}/{em['max']:.1f} | "
-                f"stretch={sr['live_internal_stretch_mm']:.6f}mm | nans={sr['live_nan_count']}+{sr['ref_nan_count']} | "
-                f"anom={sr['n_anom_windows']} | unexpYaw={sr['n_unexplained_causal_yaw_windows']} | "
-                f"unexpFlip={len(sr['unexplained_flips'])} | unexpLock={len(sr['unexplained_lockups'])} | "
-                f"{sr['total_wall_s']:.1f}s"
+
+    def _print_scan_done(sr: dict[str, Any]) -> None:
+        ed, em = sr["err_deg"], sr["err_mm"]
+        print(
+            f"  [Scan DONE] {sr['label']:15s} | {sr['n_frames']:7,d}f {sr['dur_s']:7.1f}s | "
+            f"deg={ed['mean']:.1f}/{ed['p95']:.1f}/{ed['max']:.1f} | "
+            f"mm={em['mean']:.1f}/{em['p95']:.1f}/{em['max']:.1f} | "
+            f"stretch={sr['live_internal_stretch_mm']:.6f}mm | nans={sr['live_nan_count']}+{sr['ref_nan_count']} | "
+            f"anom={sr['n_anom_windows']} | unexpYaw={sr['n_unexplained_causal_yaw_windows']} | "
+            f"unexpFlip={len(sr['unexplained_flips'])} | unexpLock={len(sr['unexplained_lockups'])} | "
+            f"{sr['total_wall_s']:.1f}s"
+        )
+
+    run_tmp_prefix = f"slime_spike_gate_{os.getpid()}_{secrets.token_hex(4)}_"
+
+    def _atexit_sweep() -> None:
+        _sweep_run_tmp_dirs(run_tmp_prefix, cache_dir)
+
+    atexit.register(_atexit_sweep)
+    try:
+        if plan is not None:
+            total_conc = max(1, plan["big_workers"] + plan["lit_workers"])
+            big_ex: ProcessPoolExecutor | None = None
+            lit_ex: ProcessPoolExecutor | None = None
+            aborted = False
+            try:
+                if plan["big_items"]:
+                    big_ex = ProcessPoolExecutor(
+                        max_workers=max(1, plan["big_workers"]),
+                        initializer=_pin_worker_cpus,
+                        initargs=(plan["big_cpus"],),
+                    )
+                if plan["lit_items"]:
+                    lit_ex = ProcessPoolExecutor(
+                        max_workers=max(1, plan["lit_workers"]),
+                        initializer=_pin_worker_cpus,
+                        initargs=(plan["little_cpus"],),
+                    )
+                all_futs: list[Any] = []
+                if big_ex is not None:
+                    for it in plan["big_items"]:
+                        p = it["path"]
+                        task = (
+                            str(p), str(cache_dir), str(jar_path), str(events_path),
+                            args.layout, args.stride, args.top_k,
+                            int(it["replay_threads"]), total_conc,
+                            phase1_ref_nan_by_stem.get(p.stem, 0),
+                            run_tmp_prefix,
+                        )
+                        all_futs.append(big_ex.submit(_spike_worker, task))
+                if lit_ex is not None:
+                    for it in plan["lit_items"]:
+                        p = it["path"]
+                        task = (
+                            str(p), str(cache_dir), str(jar_path), str(events_path),
+                            args.layout, args.stride, args.top_k,
+                            int(it["replay_threads"]), total_conc,
+                            phase1_ref_nan_by_stem.get(p.stem, 0),
+                            run_tmp_prefix,
+                        )
+                        all_futs.append(lit_ex.submit(_spike_worker, task))
+                for fut in as_completed(all_futs):
+                    sr = fut.result()
+                    scan_results.append(sr)
+                    _print_scan_done(sr)
+            except BaseException as exc:
+                aborted = True
+                _abort_executors([big_ex, lit_ex], is_kb_interrupt=isinstance(exc, KeyboardInterrupt))
+                raise
+            finally:
+                if not aborted:
+                    if big_ex is not None:
+                        big_ex.shutdown(wait=True)
+                    if lit_ex is not None:
+                        lit_ex.shutdown(wait=True)
+        else:
+            thread_list = assign_homogeneous_replay_threads(
+                clip_items,
+                workers=n_scan_workers,
+                cpu_cap=int(scan_res_info["cpu_cap"]),
+                long_frame_thresh=LONG_CLIP_FRAME_THRESH,
+                top_k_long=7,
             )
+            scan_tasks = [
+                (
+                    str(it["path"]), str(cache_dir), str(jar_path), str(events_path),
+                    args.layout, args.stride, args.top_k,
+                    int(t_req), n_scan_workers,
+                    phase1_ref_nan_by_stem.get(it["path"].stem, 0),
+                    run_tmp_prefix,
+                )
+                for it, t_req in zip(clip_items, thread_list)
+            ]
+            ex = ProcessPoolExecutor(
+                max_workers=n_scan_workers,
+                initializer=_pin_worker_cpus,
+                initargs=(usable_pin_cpus,),
+            )
+            aborted = False
+            try:
+                futs = [ex.submit(_spike_worker, t) for t in scan_tasks]
+                for fut in as_completed(futs):
+                    sr = fut.result()
+                    scan_results.append(sr)
+                    _print_scan_done(sr)
+            except BaseException as exc:
+                aborted = True
+                _abort_executors([ex], is_kb_interrupt=isinstance(exc, KeyboardInterrupt))
+                raise
+            finally:
+                if not aborted:
+                    ex.shutdown(wait=True)
+    finally:
+        _sweep_run_tmp_dirs(run_tmp_prefix, cache_dir)
+        atexit.unregister(_atexit_sweep)
     scan_results.sort(key=lambda x: x["recording"])
     scan_wall_s = time.perf_counter() - t_scan0
     total_wall_s = time.perf_counter() - t_wall0

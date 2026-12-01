@@ -69,7 +69,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 
 /**
@@ -123,6 +126,29 @@ public final class EtalonReplayRunner {
 
     private static final int[] SLOTS_9T = {0, 1, 2, 3, 4, 5, 6, 7, 8};
     private static final int[] SLOTS_6T = {0, 2, 3, 4, 5, 6};
+    private static final int[] ABSENT_6T_ARMS = {7, 8};
+
+    private static int resolveReplayThreads() {
+        String raw = System.getProperty("replay.threads");
+        if (raw == null || raw.isBlank()) {
+            return 1;
+        }
+        try {
+            int n = Integer.parseInt(raw.trim());
+            if (n < 1) return 1;
+            return Math.min(n, 3);
+        } catch (NumberFormatException ignored) {
+            return 1;
+        }
+    }
+
+    private static boolean resolveParallelFlag(String propName, boolean defaultVal) {
+        String raw = System.getProperty(propName);
+        if (raw == null || raw.isBlank()) {
+            return defaultVal;
+        }
+        return Boolean.parseBoolean(raw.trim());
+    }
 
     private static final double[] TRUE_R3_072652 = {
         -6.6, -3.4, -12.1, 10.0, -18.7, -21.1, 2.7, -30.0, 15.5
@@ -800,12 +826,9 @@ public final class EtalonReplayRunner {
                     }
 
                     int slotCur = segFrameCnt % lagBuf;
+                    boolean needLagMat = (segFrameCnt % lag) == 0;
                     for (int j = 0; j < N_IMUS; j++) {
                         int o = base + 120 + j * 48;
-                        float qrx = bb.getFloat(o + 0);
-                        float qry = bb.getFloat(o + 4);
-                        float qrz = bb.getFloat(o + 8);
-                        float qrw = bb.getFloat(o + 12);
                         float qax = bb.getFloat(o + 16);
                         float qay = bb.getFloat(o + 20);
                         float qaz = bb.getFloat(o + 24);
@@ -815,10 +838,16 @@ public final class EtalonReplayRunner {
                         curAdjQ[j * 4 + 2] = qaz;
                         curAdjQ[j * 4 + 3] = qaw;
 
-                        quatToMat3Norm(qrx, qry, qrz, qrw, rRawLag[slotCur][j]);
-                        quatToMat3Norm(qax, qay, qaz, qaw, rAdjLag[slotCur][j]);
+                        if (needLagMat) {
+                            float qrx = bb.getFloat(o + 0);
+                            float qry = bb.getFloat(o + 4);
+                            float qrz = bb.getFloat(o + 8);
+                            float qrw = bb.getFloat(o + 12);
+                            quatToMat3Norm(qrx, qry, qrz, qrw, rRawLag[slotCur][j]);
+                            quatToMat3Norm(qax, qay, qaz, qaw, rAdjLag[slotCur][j]);
+                        }
 
-                        if (segFrameCnt >= lag && (segFrameCnt % lag) == 0) {
+                        if (segFrameCnt >= lag && needLagMat) {
                             int slotPrev = (segFrameCnt - lag) % lagBuf;
                             double[] rr0 = rRawLag[slotPrev][j];
                             double[] rr1 = rRawLag[slotCur][j];
@@ -897,6 +926,530 @@ public final class EtalonReplayRunner {
             tr.trueFixDeg[j] = (s * s + c * c < 1e-12) ? 0.0 : Math.atan2(s, c) * RAD_TO_DEG;
         }
         tr.hasTrueFix = true;
+    }
+
+    // -------------------------------------------------------------------------
+    // Parallel Observer / Lead-Ahead Workers (-Dreplay.threads=2|3)
+    // -------------------------------------------------------------------------
+
+    private static final class SwapMsg {
+        static final int KIND_INGEST = 1;
+        static final int KIND_EVAL = 2;
+        static final int KIND_RESET = 3;
+        static final int KIND_END = 4;
+
+        int kind;
+        int outFrameIdx;
+        double tSec;
+        double floorY;
+        float phX, phY, phZ;
+        float qhX, qhY, qhZ, qhW;
+        int connMask;
+        int freshMask;
+        final float[] qRaw36 = new float[N_IMUS * 4];
+        final float[] aRaw27 = new float[N_IMUS * 3];
+        boolean hasL;
+        float lhX, lhY, lhZ;
+        boolean hasR;
+        float rhX, rhY, rhZ;
+    }
+
+    private static final class SwapObserverWorker implements Runnable {
+        private static final int POOL_SIZE = 512;
+        final LiveSwapMonitor swapMon;
+        final ArrayBlockingQueue<SwapMsg> freePool = new ArrayBlockingQueue<>(POOL_SIZE);
+        final ArrayBlockingQueue<SwapMsg> workQueue = new ArrayBlockingQueue<>(POOL_SIZE);
+        final ArrayList<int[]> activeIntervals = new ArrayList<>();
+        volatile boolean everSwapActive = false;
+        volatile Throwable error = null;
+        volatile boolean finished = false;
+        volatile boolean completedCleanly = false;
+
+        SwapObserverWorker(LiveSwapMonitor swapMon) {
+            this.swapMon = swapMon;
+            for (int i = 0; i < POOL_SIZE; i++) {
+                freePool.add(new SwapMsg());
+            }
+        }
+
+        SwapMsg borrow() throws Throwable {
+            Throwable err = this.error;
+            if (err != null) throw err;
+            SwapMsg msg = freePool.poll();
+            if (msg != null) return msg;
+            while (true) {
+                err = this.error;
+                if (err != null) throw err;
+                if (this.finished) {
+                    throw new IllegalStateException("replay-swap-observer terminated unexpectedly");
+                }
+                msg = freePool.poll(50L, TimeUnit.MILLISECONDS);
+                if (msg != null) return msg;
+            }
+        }
+
+        void submit(SwapMsg msg) throws Throwable {
+            Throwable err = this.error;
+            if (err != null) throw err;
+            if (workQueue.offer(msg)) return;
+            while (true) {
+                err = this.error;
+                if (err != null) throw err;
+                if (this.finished) {
+                    throw new IllegalStateException("replay-swap-observer terminated unexpectedly");
+                }
+                if (workQueue.offer(msg, 50L, TimeUnit.MILLISECONDS)) return;
+            }
+        }
+
+        @Override
+        public void run() {
+            boolean curActive = false;
+            int activeStart = -1;
+            int totalOutFrames = 0;
+            try {
+                while (!Thread.currentThread().isInterrupted()) {
+                    SwapMsg msg = workQueue.take();
+                    int kind = msg.kind;
+                    if (kind == SwapMsg.KIND_INGEST) {
+                        swapMon.ingestSample(
+                            msg.tSec,
+                            msg.phX, msg.phY, msg.phZ,
+                            msg.qhX, msg.qhY, msg.qhZ, msg.qhW,
+                            msg.connMask, msg.freshMask,
+                            msg.qRaw36, msg.aRaw27,
+                            msg.hasL, msg.lhX, msg.lhY, msg.lhZ,
+                            msg.hasR, msg.rhX, msg.rhY, msg.rhZ
+                        );
+                        freePool.put(msg);
+                    } else if (kind == SwapMsg.KIND_EVAL) {
+                        int frameIdx = msg.outFrameIdx;
+                        double evalS = msg.tSec;
+                        double floorY = msg.floorY;
+                        freePool.put(msg);
+                        swapMon.evaluateIfDue(evalS, 0.0, LiveSwapMonitor.DEFAULT_MIN_MOTION_FRAMES, floorY);
+                        boolean nowActive = (swapMon.getActiveAlert() != null);
+                        if (nowActive) {
+                            everSwapActive = true;
+                        }
+                        if (!curActive && nowActive) {
+                            curActive = true;
+                            activeStart = frameIdx;
+                        } else if (curActive && !nowActive) {
+                            if (frameIdx - 1 >= activeStart) {
+                                activeIntervals.add(new int[]{activeStart, frameIdx - 1});
+                            }
+                            curActive = false;
+                            activeStart = -1;
+                        }
+                    } else if (kind == SwapMsg.KIND_RESET) {
+                        int frameIdx = msg.outFrameIdx;
+                        freePool.put(msg);
+                        swapMon.reset();
+                        if (curActive) {
+                            if (frameIdx - 1 >= activeStart) {
+                                activeIntervals.add(new int[]{activeStart, frameIdx - 1});
+                            }
+                            curActive = false;
+                            activeStart = -1;
+                        }
+                    } else if (kind == SwapMsg.KIND_END) {
+                        totalOutFrames = msg.outFrameIdx;
+                        freePool.put(msg);
+                        completedCleanly = true;
+                        break;
+                    }
+                }
+                if (completedCleanly && curActive && totalOutFrames - 1 >= activeStart) {
+                    activeIntervals.add(new int[]{activeStart, totalOutFrames - 1});
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } catch (Throwable t) {
+                this.error = t;
+            } finally {
+                this.finished = true;
+            }
+        }
+    }
+
+    private static void patchSwapActiveBit29(Path dumpPosePath, List<int[]> intervals) throws IOException {
+        if (intervals.isEmpty()) return;
+        final int batchFrames = 4096;
+        byte[] buf = new byte[batchFrames * DUMP_RECORD_BYTES];
+        try (RandomAccessFile raf = new RandomAccessFile(dumpPosePath.toFile(), "rw")) {
+            for (int[] iv : intervals) {
+                int s = iv[0];
+                int e = iv[1];
+                int cur = s;
+                while (cur <= e) {
+                    int n = Math.min(batchFrames, e - cur + 1);
+                    long fileOff = DUMP_HEADER_BYTES + (long) cur * DUMP_RECORD_BYTES;
+                    int byteLen = n * DUMP_RECORD_BYTES;
+                    raf.seek(fileOff);
+                    raf.readFully(buf, 0, byteLen);
+                    for (int k = 0; k < n; k++) {
+                        // Little-endian int32 at record offset 812: bit 29 is bit 5 of byte 815 (0x20)
+                        buf[k * DUMP_RECORD_BYTES + 815] |= 0x20;
+                    }
+                    raf.seek(fileOff);
+                    raf.write(buf, 0, byteLen);
+                    cur += n;
+                }
+            }
+        }
+    }
+
+    private static final class BgStateChange {
+        final int frameIdx;
+        final BackgroundReferenceEstimator.BackgroundReferenceResult result; // null means invalid
+        final long firstTickNs;
+
+        BgStateChange(int frameIdx, BackgroundReferenceEstimator.BackgroundReferenceResult result, long firstTickNs) {
+            this.frameIdx = frameIdx;
+            this.result = result;
+            this.firstTickNs = firstTickNs;
+        }
+    }
+
+    private static final class BgRefProducerWorker implements Runnable {
+        final Path slimebinPath;
+        final PreScanResult pre;
+        final int stride;
+        final boolean isSixTracker;
+        final boolean hasLHand;
+        final boolean hasRHand;
+        final BackgroundReferenceEstimator bgRef;
+        final double bgRefLatencyS;
+
+        final ConcurrentLinkedQueue<BgStateChange> queue = new ConcurrentLinkedQueue<>();
+        final AtomicInteger processedFrame = new AtomicInteger(-1);
+        final Object waitLock = new Object();
+        volatile boolean mainWaiting = false;
+        volatile Throwable error = null;
+        volatile boolean finished = false;
+        volatile boolean completedCleanly = false;
+
+        BgRefProducerWorker(
+            Path slimebinPath,
+            PreScanResult pre,
+            int stride,
+            boolean isSixTracker,
+            boolean hasLHand,
+            boolean hasRHand,
+            BackgroundReferenceEstimator bgRef,
+            double bgRefLatencyS
+        ) {
+            this.slimebinPath = slimebinPath;
+            this.pre = pre;
+            this.stride = stride;
+            this.isSixTracker = isSixTracker;
+            this.hasLHand = hasLHand;
+            this.hasRHand = hasRHand;
+            this.bgRef = bgRef;
+            this.bgRefLatencyS = bgRefLatencyS;
+        }
+
+        void waitUntilProcessed(int targetFrameIdx) throws Throwable {
+            if (processedFrame.get() >= targetFrameIdx) {
+                Throwable err = this.error;
+                if (err != null) throw err;
+                return;
+            }
+            synchronized (waitLock) {
+                mainWaiting = true;
+                try {
+                    while (processedFrame.get() < targetFrameIdx && error == null && !finished) {
+                        waitLock.wait(2L);
+                    }
+                } finally {
+                    mainWaiting = false;
+                }
+            }
+            Throwable err = this.error;
+            if (err != null) throw err;
+            if (processedFrame.get() < targetFrameIdx) {
+                throw new IllegalStateException("replay-bgref-producer terminated early before frame " + targetFrameIdx);
+            }
+        }
+
+        private void publishProgress(int fIdx, boolean forceNotify) {
+            processedFrame.set(fIdx);
+            if (forceNotify || mainWaiting) {
+                synchronized (waitLock) {
+                    waitLock.notifyAll();
+                }
+            }
+        }
+
+        @Override
+        public void run() {
+            try {
+                TrackerPosition[] imuPositions = {
+                    TrackerPosition.HIP, TrackerPosition.WAIST, TrackerPosition.CHEST,
+                    TrackerPosition.LEFT_UPPER_LEG, TrackerPosition.RIGHT_UPPER_LEG,
+                    TrackerPosition.LEFT_LOWER_LEG, TrackerPosition.RIGHT_LOWER_LEG,
+                    TrackerPosition.LEFT_UPPER_ARM, TrackerPosition.RIGHT_UPPER_ARM
+                };
+                Tracker headTracker = makeTracker(0, "BG_HEAD", TrackerPosition.HEAD, true, false, true);
+                Tracker[] imuRaw = new Tracker[N_IMUS];
+                List<Tracker> rawBodyList = new ArrayList<>();
+                for (int j = 0; j < N_IMUS; j++) {
+                    boolean active = !isSixTracker || (j != 1 && j != 7 && j != 8);
+                    imuRaw[j] = makeTracker(201 + j, "BG_RAW_" + IMU_NAMES[j], imuPositions[j], false, true, false);
+                    if (active) {
+                        rawBodyList.add(imuRaw[j]);
+                    }
+                }
+                HmdRecenterGuard recenterGuard = new HmdRecenterGuard();
+
+                double[] identityPsi = new double[N_IMUS];
+                double[] curPsi = identityPsi;
+                double[] curCosPsi = new double[N_IMUS];
+                double[] curSinPsi = new double[N_IMUS];
+                for (int j = 0; j < N_IMUS; j++) {
+                    curCosPsi[j] = 1.0;
+                    curSinPsi[j] = 0.0;
+                }
+
+                double[] bgQImu36 = new double[N_IMUS * 4];
+                double[] bgAWorld27 = new double[N_IMUS * 3];
+                double[] bgPHmd3 = new double[3];
+                double[] bgQHmd4 = new double[4];
+                double[] bgPLHand3 = new double[3];
+                double[] bgPRHand3 = new double[3];
+                boolean[] bgFresh9 = new boolean[N_IMUS];
+                float[] qScratch = new float[4];
+
+                double nextBgSolveS = BackgroundReferenceEstimator.STRIDE_S;
+                int prevRc = Integer.MIN_VALUE;
+                int replayedFrames = 0;
+                long firstTickNs = 0L;
+
+                boolean lastSentValid = false;
+                long lastSentSolveSeq = -1L;
+                int lastSentRc = Integer.MIN_VALUE;
+                int lastSentMountEpoch = Integer.MIN_VALUE;
+
+                final int chunkFrames = 4096;
+                byte[] chunk = new byte[chunkFrames * RECORD_BYTES];
+                boolean interrupted = false;
+                try (BufferedInputStream bis = new BufferedInputStream(new FileInputStream(slimebinPath.toFile()), 1 << 20)) {
+                    byte[] skipHdr = new byte[HEADER_BYTES];
+                    if (readFully(bis, skipHdr, 0, HEADER_BYTES) != HEADER_BYTES) {
+                        throw new IOException("BgRefProducer short header");
+                    }
+
+                    int fIdx = 0;
+                    while (fIdx < pre.nTotal) {
+                        if (Thread.currentThread().isInterrupted()) {
+                            interrupted = true;
+                            break;
+                        }
+                        int batch = Math.min(chunkFrames, pre.nTotal - fIdx);
+                        int toRead = batch * RECORD_BYTES;
+                        if (readFully(bis, chunk, 0, toRead) != toRead) {
+                            throw new IOException("BgRefProducer EOF at frame " + fIdx);
+                        }
+                        ByteBuffer bb = ByteBuffer.wrap(chunk, 0, toRead).order(ByteOrder.LITTLE_ENDIAN);
+
+                        for (int b = 0; b < batch; b++, fIdx++) {
+                            if (fIdx % stride != 0) continue;
+                            int base = b * RECORD_BYTES;
+                            replayedFrames++;
+
+                            long nowNs = bb.getLong(base);
+                            double tS = (nowNs - pre.t0Ns) * 1e-9;
+                            int flags = bb.getInt(base + 16);
+                            int rc = bb.getInt(base + 20);
+                            boolean hmdConn = (flags & (1 << 12)) != 0;
+
+                            if (replayedFrames == 1) {
+                                prevRc = rc;
+                                curPsi = pre.segPsi.getOrDefault(rc, identityPsi);
+                                for (int j = 0; j < N_IMUS; j++) {
+                                    curCosPsi[j] = Math.cos(curPsi[j]);
+                                    curSinPsi[j] = Math.sin(curPsi[j]);
+                                }
+                            } else if (rc != prevRc) {
+                                RcTransition matchedTr = findTransitionForRc(pre.transitions, prevRc, rc);
+                                String rType = (matchedTr != null) ? matchedTr.type : "yaw";
+                                if ("full".equalsIgnoreCase(rType)) {
+                                    bgRef.onFullReset();
+                                } else if ("mounting".equalsIgnoreCase(rType)) {
+                                    bgRef.onMountingReset();
+                                } else {
+                                    bgRef.onYawReset();
+                                }
+                                prevRc = rc;
+                                curPsi = pre.segPsi.getOrDefault(rc, identityPsi);
+                                for (int j = 0; j < N_IMUS; j++) {
+                                    curCosPsi[j] = Math.cos(curPsi[j]);
+                                    curSinPsi[j] = Math.sin(curPsi[j]);
+                                }
+                            }
+
+                            // HMD
+                            float hpx = bb.getFloat(base + 24), hpy = bb.getFloat(base + 28), hpz = bb.getFloat(base + 32);
+                            float hqx = bb.getFloat(base + 36), hqy = bb.getFloat(base + 40), hqz = bb.getFloat(base + 44), hqw = bb.getFloat(base + 48);
+                            float hAge = bb.getFloat(base + 52);
+                            normQuatXyzwInto(hqx, hqy, hqz, hqw, qScratch);
+                            float hnx = qScratch[0], hny = qScratch[1], hnz = qScratch[2], hnw = qScratch[3];
+                            setTrackerPose(headTracker, hpx, hpy, hpz, hnw, hnx, hny, hnz, hmdConn, hAge, nowNs);
+
+                            long hmdTick = hmdConn
+                                ? (hAge >= 0f ? nowNs - Math.round(hAge * 1_000_000.0) : 0L)
+                                : Math.max(1L, nowNs - 1_000_000_000L);
+                            double hmdAgeFromTick = (hmdTick > 0L) ? Math.max(0.0, (nowNs - hmdTick) * 1e-6) : 0.0;
+                            boolean natOk = hmdConn && (hmdAgeFromTick <= 50.0);
+                            bgPHmd3[0] = (double) hpx; bgPHmd3[1] = (double) hpy; bgPHmd3[2] = (double) hpz;
+                            bgQHmd4[0] = (double) hnx; bgQHmd4[1] = (double) hny; bgQHmd4[2] = (double) hnz; bgQHmd4[3] = (double) hnw;
+
+                            boolean lHandOk = false;
+                            if (hasLHand) {
+                                boolean lc = (flags & (1 << 13)) != 0;
+                                float lAge = bb.getFloat(base + 84);
+                                long lTick = lc
+                                    ? (lAge >= 0f ? nowNs - Math.round(lAge * 1_000_000.0) : 0L)
+                                    : Math.max(1L, nowNs - 1_000_000_000L);
+                                double lAgeFromTick = (lTick > 0L) ? Math.max(0.0, (nowNs - lTick) * 1e-6) : 0.0;
+                                if (lc && lAgeFromTick <= 50.0) {
+                                    bgPLHand3[0] = (double) bb.getFloat(base + 56);
+                                    bgPLHand3[1] = (double) bb.getFloat(base + 60);
+                                    bgPLHand3[2] = (double) bb.getFloat(base + 64);
+                                    lHandOk = true;
+                                }
+                            }
+                            boolean rHandOk = false;
+                            if (hasRHand) {
+                                boolean rcHand = (flags & (1 << 14)) != 0;
+                                float rAge = bb.getFloat(base + 116);
+                                long rTick = rcHand
+                                    ? (rAge >= 0f ? nowNs - Math.round(rAge * 1_000_000.0) : 0L)
+                                    : Math.max(1L, nowNs - 1_000_000_000L);
+                                double rAgeFromTick = (rTick > 0L) ? Math.max(0.0, (nowNs - rTick) * 1e-6) : 0.0;
+                                if (rcHand && rAgeFromTick <= 50.0) {
+                                    bgPRHand3[0] = (double) bb.getFloat(base + 88);
+                                    bgPRHand3[1] = (double) bb.getFloat(base + 92);
+                                    bgPRHand3[2] = (double) bb.getFloat(base + 96);
+                                    rHandOk = true;
+                                }
+                            }
+
+                            // 9 IMUs
+                            for (int j = 0; j < N_IMUS; j++) {
+                                boolean activeImu = !isSixTracker || (j != 1 && j != 7 && j != 8);
+                                if (!activeImu) {
+                                    bgFresh9[j] = false;
+                                    continue;
+                                }
+                                int o = base + 120 + j * 48;
+                                float qrx = bb.getFloat(o + 0), qry = bb.getFloat(o + 4), qrz = bb.getFloat(o + 8), qrw = bb.getFloat(o + 12);
+                                float qax = bb.getFloat(o + 16), qay = bb.getFloat(o + 20), qaz = bb.getFloat(o + 24), qaw = bb.getFloat(o + 28);
+                                float ax = bb.getFloat(o + 32), ay = bb.getFloat(o + 36), az = bb.getFloat(o + 40);
+                                float iAge = bb.getFloat(o + 44);
+                                boolean iConn = (flags & (1 << (15 + j))) != 0;
+
+                                double cp = curCosPsi[j];
+                                double sp = curSinPsi[j];
+                                float awxF = (float) (cp * ax + sp * az);
+                                float awyF = ay;
+                                float awzF = (float) (-sp * ax + cp * az);
+
+                                normQuatXyzwInto(qax, qay, qaz, qaw, qScratch);
+                                int qOff = j * 4;
+                                bgQImu36[qOff + 0] = (double) qScratch[0];
+                                bgQImu36[qOff + 1] = (double) qScratch[1];
+                                bgQImu36[qOff + 2] = (double) qScratch[2];
+                                bgQImu36[qOff + 3] = (double) qScratch[3];
+
+                                int aOff = j * 3;
+                                bgAWorld27[aOff + 0] = (double) awxF;
+                                bgAWorld27[aOff + 1] = (double) awyF;
+                                bgAWorld27[aOff + 2] = (double) awzF;
+
+                                long iTick = iConn
+                                    ? ((iAge >= 0f) ? (nowNs - Math.round(iAge * 1_000_000.0)) : 0L)
+                                    : Math.max(1L, nowNs - 1_000_000_000L);
+                                double iAgeFromTick = (iTick > 0L) ? Math.max(0.0, (nowNs - iTick) * 1e-6) : 0.0;
+                                bgFresh9[j] = iConn && (iAgeFromTick <= 50.0);
+
+                                normQuatXyzwInto(qrx, qry, qrz, qrw, qScratch);
+                                setImuTracker(imuRaw[j], qScratch[3], qScratch[0], qScratch[1], qScratch[2],
+                                    ax, ay, az, iConn, iAge, nowNs);
+                            }
+
+                            HmdRecenterGuard.Event recEv = recenterGuard.update(headTracker, rawBodyList, nowNs);
+                            if (recEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+                                bgRef.onRecenterShift();
+                            }
+                            boolean stab = recenterGuard.isStabilizing();
+                            bgRef.setHmdStabilizingState(stab);
+                            bgRef.setPausedForTrackingState(false);
+
+                            if (!stab) {
+                                boolean ingOk = bgRef.ingestDirect(
+                                    nowNs, bgQImu36, bgAWorld27, bgPHmd3, bgQHmd4,
+                                    bgFresh9, natOk,
+                                    bgPLHand3, lHandOk,
+                                    bgPRHand3, rHandOk,
+                                    isSixTracker, !isSixTracker, !isSixTracker, false
+                                );
+                                if (firstTickNs == 0L && ingOk) {
+                                    firstTickNs = nowNs;
+                                }
+                                if (tS >= nextBgSolveS) {
+                                    if (Thread.currentThread().isInterrupted()) {
+                                        interrupted = true;
+                                        break;
+                                    }
+                                    while (nextBgSolveS <= tS) {
+                                        nextBgSolveS += BackgroundReferenceEstimator.STRIDE_S;
+                                    }
+                                    bgRef.solveWindowSyncForReplay(nowNs, bgRefLatencyS);
+                                }
+                                bgRef.advanceReplayPublish(nowNs);
+                            }
+
+                            BackgroundReferenceEstimator.BackgroundReferenceResult cur = bgRef.getLatestResult();
+                            boolean curValid = cur.valid;
+                            boolean changed = (curValid != lastSentValid)
+                                || (curValid && (cur.solveSeq != lastSentSolveSeq || cur.rc != lastSentRc || cur.mountEpoch != lastSentMountEpoch));
+                            if (changed) {
+                                BackgroundReferenceEstimator.BackgroundReferenceResult copy = null;
+                                if (curValid) {
+                                    copy = new BackgroundReferenceEstimator.BackgroundReferenceResult();
+                                    copy.copyFrom(cur);
+                                }
+                                queue.add(new BgStateChange(fIdx, copy, firstTickNs));
+                                lastSentValid = curValid;
+                                lastSentSolveSeq = curValid ? cur.solveSeq : -1L;
+                                lastSentRc = curValid ? cur.rc : Integer.MIN_VALUE;
+                                lastSentMountEpoch = curValid ? cur.mountEpoch : Integer.MIN_VALUE;
+                                publishProgress(fIdx, false);
+                            } else if ((replayedFrames & 63) == 0) {
+                                publishProgress(fIdx, false);
+                            }
+                        }
+                        if (interrupted) break;
+                    }
+                    if (!interrupted) {
+                        completedCleanly = true;
+                    }
+                }
+            } catch (Throwable t) {
+                this.error = t;
+            } finally {
+                this.finished = true;
+                if (this.completedCleanly && this.error == null) {
+                    publishProgress(Integer.MAX_VALUE, true);
+                } else {
+                    synchronized (waitLock) {
+                        waitLock.notifyAll();
+                    }
+                }
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1095,15 +1648,24 @@ public final class EtalonReplayRunner {
         long closureCount = 0;
         double[] tmpU6 = new double[6];
         double[][] dumpUEdges8 = new double[OnlineTrackerPositionEstimator.NUM_EDGES][6];
-        double[] dumpEdgeMinEig9 = new double[TOTAL_EDGE_SLOTS];
         float[] dumpMountDeg7 = new float[N_MOUNT_SLOTS];
         double[] dumpHdW9 = new double[N_IMUS];
         double[] dumpSvfInfo9 = new double[N_IMUS];
-        float[] dumpComputedLeg5x3 = new float[15];
         Map<String, Integer> edgeNameToIdx = new HashMap<>();
-        for (OnlineTrackerPositionEstimator.EdgeDef ed : OnlineTrackerPositionEstimator.Companion.getALL_EDGES()) {
+        final OnlineTrackerPositionEstimator.EdgeDef[] allEdgeDefs = OnlineTrackerPositionEstimator.Companion.getALL_EDGES();
+        final boolean[] activeEdgeFlags = new boolean[TOTAL_EDGE_SLOTS];
+        final int[] edgeParentIdx = new int[TOTAL_EDGE_SLOTS];
+        final int[] edgeChildIdx = new int[TOTAL_EDGE_SLOTS];
+        for (int e = 0; e < TOTAL_EDGE_SLOTS; e++) {
+            OnlineTrackerPositionEstimator.EdgeDef ed = allEdgeDefs[e];
             edgeNameToIdx.put(ed.getName(), ed.getIndex());
+            activeEdgeFlags[e] = strap.isEdgeActive(e);
+            edgeParentIdx[e] = ed.getParent();
+            edgeChildIdx[e] = ed.getChild();
         }
+        final boolean[] frameBurstBuf = new boolean[N_IMUS];
+        OnlineTrackerPositionEstimator.StrapSnapshot cachedStrapSnap = null;
+        final double[] cachedEdgeMinEig9 = new double[TOTAL_EDGE_SLOTS];
 
         final int ring1HzCap = 12;
         double[] ring1HzT = new double[ring1HzCap];
@@ -1157,8 +1719,38 @@ public final class EtalonReplayRunner {
 
         double[] identityPsi = new double[N_IMUS];
         double[] curPsi = identityPsi;
+        double[] curCosPsi = new double[N_IMUS];
+        double[] curSinPsi = new double[N_IMUS];
+        for (int j = 0; j < N_IMUS; j++) {
+            curCosPsi[j] = 1.0;
+            curSinPsi[j] = 0.0;
+        }
+        final boolean hasAutomountWindows = !automountStates.isEmpty();
+
+        final int replayThreads = resolveReplayThreads();
+        final boolean parallelSwap = resolveParallelFlag("replay.parallel.swap", replayThreads >= 2);
+        final boolean parallelBgRef = resolveParallelFlag("replay.parallel.bgref", replayThreads >= 3)
+            && bgRefEnabled
+            && !isSixTracker;
+        final long swapMinDtNs = Math.round(LiveSwapMonitor.DEFAULT_MIN_DT_S * 1e9);
+        final float[] swapQAdjNorm36 = parallelSwap ? new float[N_IMUS * 4] : null;
+        final float[] swapIAge9 = parallelSwap ? new float[N_IMUS] : null;
+
+        long swapStartNs = 0L;
+        long swapLastIngestNs = 0L;
+        SwapObserverWorker swapWorker = null;
+        Thread swapThread = null;
+        BgRefProducerWorker bgWorker = null;
+        Thread bgThread = null;
+        BackgroundReferenceEstimator.BackgroundReferenceResult curBgRes = null;
+        long curBgFirstTickNs = 0L;
 
         Bone[] dumpBones = null;
+        int[] checkedToDumpIdx = null;
+        float[] cachedDumpPos18x6 = null;
+        boolean[] cachedDumpPosValid18 = null;
+        Tracker[] computedLegTrackers5 = null;
+        Bone[] computedLegBones5 = null;
         BufferedOutputStream dumpOut = null;
         byte[] dumpFrameBuf = null;
         ByteBuffer dumpBb = null;
@@ -1172,6 +1764,25 @@ public final class EtalonReplayRunner {
                 skel.getLeftUpperArmBone(), skel.getRightUpperArmBone(),
                 skel.getLeftLowerArmBone(), skel.getRightLowerArmBone(),
                 skel.getLeftKneeTrackerBone(), skel.getRightKneeTrackerBone()
+            };
+            checkedToDumpIdx = isSixTracker
+                ? new int[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+                : new int[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13};
+            cachedDumpPos18x6 = new float[N_DUMP_BONES * 6];
+            cachedDumpPosValid18 = new boolean[N_DUMP_BONES];
+            computedLegTrackers5 = new Tracker[]{
+                skel.getComputedHipTracker(),
+                skel.getComputedLeftKneeTracker(),
+                skel.getComputedRightKneeTracker(),
+                skel.getComputedLeftFootTracker(),
+                skel.getComputedRightFootTracker()
+            };
+            computedLegBones5 = new Bone[]{
+                skel.getHipBone(),
+                skel.getLeftKneeTrackerBone(),
+                skel.getRightKneeTrackerBone(),
+                skel.getLeftFootBone(),
+                skel.getRightFootBone()
             };
             if (dumpPosePath.getParent() != null) {
                 Files.createDirectories(dumpPosePath.getParent());
@@ -1192,6 +1803,22 @@ public final class EtalonReplayRunner {
         }
 
         try {
+            if (parallelSwap) {
+                swapWorker = new SwapObserverWorker(swapMon);
+                swapThread = new Thread(swapWorker, "replay-swap-observer");
+                swapThread.setDaemon(true);
+                swapThread.start();
+            }
+            if (parallelBgRef) {
+                bgWorker = new BgRefProducerWorker(
+                    slimebinPath, pre, stride, isSixTracker,
+                    lHandTracker != null, rHandTracker != null,
+                    bgRef, bgRefLatencyS
+                );
+                bgThread = new Thread(bgWorker, "replay-bgref-producer");
+                bgThread.setDaemon(true);
+                bgThread.start();
+            }
             final int chunkFrames = 4096;
             byte[] chunk = new byte[chunkFrames * RECORD_BYTES];
             try (BufferedInputStream bis = new BufferedInputStream(new FileInputStream(slimebinPath.toFile()), 1 << 20)) {
@@ -1230,6 +1857,10 @@ public final class EtalonReplayRunner {
                         if (replayedFrames == 1) {
                             prevRc = rc;
                             curPsi = pre.segPsi.getOrDefault(rc, identityPsi);
+                            for (int j = 0; j < N_IMUS; j++) {
+                                curCosPsi[j] = Math.cos(curPsi[j]);
+                                curSinPsi[j] = Math.sin(curPsi[j]);
+                            }
                         } else if (rc != prevRc) {
                             RcTransition matchedTr = findTransitionForRc(pre.transitions, prevRc, rc);
                             String rType = (matchedTr != null) ? matchedTr.type : "yaw";
@@ -1301,7 +1932,7 @@ public final class EtalonReplayRunner {
                                 strap.onMountingOrFullReset(skel);
                                 if ("full".equalsIgnoreCase(rType)) {
                                     ah.onFullReset();
-                                    if (bgRefEnabled) {
+                                    if (bgRefEnabled && !parallelBgRef) {
                                         bgRef.onFullReset();
                                     }
                                     shiftDet.onFullReset();
@@ -1310,7 +1941,7 @@ public final class EtalonReplayRunner {
                                     }
                                 } else {
                                     ah.onMountingReset();
-                                    if (bgRefEnabled) {
+                                    if (bgRefEnabled && !parallelBgRef) {
                                         bgRef.onMountingReset();
                                     }
                                     shiftDet.onMountingReset();
@@ -1318,12 +1949,21 @@ public final class EtalonReplayRunner {
                                 poseGuard.reset();
                                 spine.reset();
                                 onlineMounting.reset();
-                                swapMon.reset();
+                                if (parallelSwap) {
+                                    swapStartNs = 0L;
+                                    swapLastIngestNs = 0L;
+                                    SwapMsg rMsg = swapWorker.borrow();
+                                    rMsg.kind = SwapMsg.KIND_RESET;
+                                    rMsg.outFrameIdx = replayedFrames - 1;
+                                    swapWorker.submit(rMsg);
+                                } else {
+                                    swapMon.reset();
+                                }
                                 skel.getLegTweaks().resetBuffer();
                             } else {
                                 strap.onYawReset(OnlineTrackerPositionEstimator.RESET_WARMUP_S);
                                 ah.onYawReset();
-                                if (bgRefEnabled) {
+                                if (bgRefEnabled && !parallelBgRef) {
                                     bgRef.onYawReset();
                                 }
                                 poseGuard.onYawOrRecenterReset();
@@ -1366,6 +2006,10 @@ public final class EtalonReplayRunner {
                             Arrays.fill(burstSeenSince1Hz, false);
                             prevRc = rc;
                             curPsi = pre.segPsi.getOrDefault(rc, identityPsi);
+                            for (int j = 0; j < N_IMUS; j++) {
+                                curCosPsi[j] = Math.cos(curPsi[j]);
+                                curSinPsi[j] = Math.sin(curPsi[j]);
+                            }
                             nextInferS = tS + 3.5;
                             prevPreUpdateNs = 0L;
                             segUprightWalkS = 0.0;
@@ -1376,8 +2020,10 @@ public final class EtalonReplayRunner {
                         float hpx = bb.getFloat(base + 24), hpy = bb.getFloat(base + 28), hpz = bb.getFloat(base + 32);
                         float hqx = bb.getFloat(base + 36), hqy = bb.getFloat(base + 40), hqz = bb.getFloat(base + 44), hqw = bb.getFloat(base + 48);
                         float hAge = bb.getFloat(base + 52);
-                        hmdPos3[0] = hpx; hmdPos3[1] = hpy; hmdPos3[2] = hpz;
-                        hmdRot4[0] = hqx; hmdRot4[1] = hqy; hmdRot4[2] = hqz; hmdRot4[3] = hqw;
+                        if (hasAutomountWindows) {
+                            hmdPos3[0] = hpx; hmdPos3[1] = hpy; hmdPos3[2] = hpz;
+                            hmdRot4[0] = hqx; hmdRot4[1] = hqy; hmdRot4[2] = hqz; hmdRot4[3] = hqw;
+                        }
                         pHmd3[0] = hpx; pHmd3[1] = hpy; pHmd3[2] = hpz;
 
                         normQuatXyzwInto(hqx, hqy, hqz, hqw, qScratch);
@@ -1385,19 +2031,33 @@ public final class EtalonReplayRunner {
                         setTrackerPose(headTracker, hpx, hpy, hpz, hnw, hnx, hny, hnz, hmdConn, hAge, nowNs);
                         double hmdAgeMs = hmdConn ? (hAge >= 0f ? (double) hAge : 0.0) : 1e9;
 
+                        boolean swapHasL = false;
+                        float swapLhX = 0f, swapLhY = 0f, swapLhZ = 0f;
                         if (lHandTracker != null) {
                             boolean lc = (flags & (1 << 13)) != 0;
+                            float lpx = bb.getFloat(base + 56), lpy = bb.getFloat(base + 60), lpz = bb.getFloat(base + 64);
                             float lAge = bb.getFloat(base + 84);
                             normQuatXyzwInto(bb.getFloat(base + 68), bb.getFloat(base + 72), bb.getFloat(base + 76), bb.getFloat(base + 80), qScratch);
-                            setTrackerPose(lHandTracker, bb.getFloat(base + 56), bb.getFloat(base + 60), bb.getFloat(base + 64),
+                            setTrackerPose(lHandTracker, lpx, lpy, lpz,
                                 qScratch[3], qScratch[0], qScratch[1], qScratch[2], lc, lAge, nowNs);
+                            if (lc) {
+                                swapHasL = true;
+                                swapLhX = lpx; swapLhY = lpy; swapLhZ = lpz;
+                            }
                         }
+                        boolean swapHasR = false;
+                        float swapRhX = 0f, swapRhY = 0f, swapRhZ = 0f;
                         if (rHandTracker != null) {
                             boolean rcHand = (flags & (1 << 14)) != 0;
+                            float rpx = bb.getFloat(base + 88), rpy = bb.getFloat(base + 92), rpz = bb.getFloat(base + 96);
                             float rAge = bb.getFloat(base + 116);
                             normQuatXyzwInto(bb.getFloat(base + 100), bb.getFloat(base + 104), bb.getFloat(base + 108), bb.getFloat(base + 112), qScratch);
-                            setTrackerPose(rHandTracker, bb.getFloat(base + 88), bb.getFloat(base + 92), bb.getFloat(base + 96),
+                            setTrackerPose(rHandTracker, rpx, rpy, rpz,
                                 qScratch[3], qScratch[0], qScratch[1], qScratch[2], rcHand, rAge, nowNs);
+                            if (rcHand) {
+                                swapHasR = true;
+                                swapRhX = rpx; swapRhY = rpy; swapRhZ = rpz;
+                            }
                         }
 
                         // 9 IMUs
@@ -1410,11 +2070,13 @@ public final class EtalonReplayRunner {
                             float iAge = bb.getFloat(o + 44);
                             boolean iConn = (flags & (1 << (15 + j))) != 0;
 
-                            qRaw9x4[j * 4 + 0] = qrx; qRaw9x4[j * 4 + 1] = qry; qRaw9x4[j * 4 + 2] = qrz; qRaw9x4[j * 4 + 3] = qrw;
-                            aRaw9x3[j * 3 + 0] = ax;  aRaw9x3[j * 3 + 1] = ay;  aRaw9x3[j * 3 + 2] = az;
+                            if (hasAutomountWindows) {
+                                qRaw9x4[j * 4 + 0] = qrx; qRaw9x4[j * 4 + 1] = qry; qRaw9x4[j * 4 + 2] = qrz; qRaw9x4[j * 4 + 3] = qrw;
+                                aRaw9x3[j * 3 + 0] = ax;  aRaw9x3[j * 3 + 1] = ay;  aRaw9x3[j * 3 + 2] = az;
+                            }
 
-                            double cp = Math.cos(curPsi[j]);
-                            double sp = Math.sin(curPsi[j]);
+                            double cp = curCosPsi[j];
+                            double sp = curSinPsi[j];
                             double awx = cp * ax + sp * az;
                             double awy = ay;
                             double awz = -sp * ax + cp * az;
@@ -1424,6 +2086,14 @@ public final class EtalonReplayRunner {
 
                             normQuatXyzwInto(qax, qay, qaz, qaw, qScratch);
                             float anx = qScratch[0], any = qScratch[1], anz = qScratch[2], anw = qScratch[3];
+                            if (parallelSwap) {
+                                int qOff = j * 4;
+                                swapQAdjNorm36[qOff + 0] = anx;
+                                swapQAdjNorm36[qOff + 1] = any;
+                                swapQAdjNorm36[qOff + 2] = anz;
+                                swapQAdjNorm36[qOff + 3] = anw;
+                                swapIAge9[j] = iAge;
+                            }
                             IkMath.INSTANCE.quatToMat3(anx, any, anz, anw, rAdj, j * 9);
 
                             boolean activeImu = !isSixTracker || (j != 1 && j != 7 && j != 8);
@@ -1445,7 +2115,7 @@ public final class EtalonReplayRunner {
                             System.arraycopy(aWorld, 0, aWorld, 3, 3);
                             System.arraycopy(rAdj, 0, rAdj, 9, 9);
                             ageMs9[1] = ageMs9[0];
-                            for (int slotAbs : new int[]{7, 8}) {
+                            for (int slotAbs : ABSENT_6T_ARMS) {
                                 Arrays.fill(aWorld, slotAbs * 3, slotAbs * 3 + 3, 0.0);
                                 Arrays.fill(rAdj, slotAbs * 9, slotAbs * 9 + 9, 0.0);
                                 rAdj[slotAbs * 9 + 0] = 1.0;
@@ -1487,7 +2157,7 @@ public final class EtalonReplayRunner {
 
                             strap.onYawReset(HmdRecenterGuard.RETURN_DEBOUNCE_S);
                             ah.onPlayspaceYawShift();
-                            if (bgRefEnabled) {
+                            if (bgRefEnabled && !parallelBgRef) {
                                 bgRef.onRecenterShift();
                             }
                             shiftDet.onPlayspaceYawShift();
@@ -1501,7 +2171,7 @@ public final class EtalonReplayRunner {
                             poseGuard.onYawOrRecenterReset();
                             onlineMounting.onYawOrRecenterPause();
                         }
-                        if (bgRefEnabled) {
+                        if (bgRefEnabled && !parallelBgRef) {
                             bgRef.setHmdStabilizingState(recenterGuard.isStabilizing());
                             bgRef.setPausedForTrackingState(skel.getPauseTracking());
                         }
@@ -1531,34 +2201,121 @@ public final class EtalonReplayRunner {
                             onlineMounting.ingestFromSkeleton(skel, nowNs, ah, poseGuard, strap);
 
                             if (bgRefEnabled) {
-                                bgRef.ingestFromSkeleton(skel, nowNs, strap.getHasCleanReset(), false);
-                                if (tS >= nextBgSolveS) {
-                                    while (nextBgSolveS <= tS) {
-                                        nextBgSolveS += BackgroundReferenceEstimator.STRIDE_S;
+                                if (parallelBgRef) {
+                                    if (bgWorker.processedFrame.get() < fIdx) {
+                                        bgWorker.waitUntilProcessed(fIdx);
+                                    } else if (bgWorker.error != null) {
+                                        throw bgWorker.error;
                                     }
-                                    bgRef.solveWindowSyncForReplay(nowNs, bgRefLatencyS);
-                                }
-                                bgRef.advanceReplayPublish(nowNs);
-                                BackgroundReferenceEstimator.BackgroundReferenceResult bgRes = bgRef.getLatestResult();
-                                if (bgRes.valid) {
-                                    strap.applyBackgroundStrapEstimate(bgRes);
-                                    if (dtS > 0.0) {
-                                        ah.stepBackgroundHeadingFusion(bgRes, bgRef.getSimTimeSec(nowNs), dtS);
-                                        onlineMounting.applyBackgroundMountEstimate(bgRes, dtS, true);
+                                    while (true) {
+                                        BgStateChange ev = bgWorker.queue.peek();
+                                        if (ev == null || ev.frameIdx > fIdx) break;
+                                        bgWorker.queue.poll();
+                                        curBgRes = ev.result;
+                                        if (ev.firstTickNs != 0L) curBgFirstTickNs = ev.firstTickNs;
+                                    }
+                                    if (curBgRes != null && curBgRes.valid) {
+                                        strap.applyBackgroundStrapEstimate(curBgRes);
+                                        if (dtS > 0.0) {
+                                            double bgSimSec = (curBgFirstTickNs != 0L && nowNs >= curBgFirstTickNs)
+                                                ? (nowNs - curBgFirstTickNs) * 1e-9 : 0.0;
+                                            ah.stepBackgroundHeadingFusion(curBgRes, bgSimSec, dtS);
+                                            onlineMounting.applyBackgroundMountEstimate(curBgRes, dtS, true);
+                                        }
+                                    }
+                                } else {
+                                    bgRef.ingestFromSkeleton(skel, nowNs, strap.getHasCleanReset(), false);
+                                    if (tS >= nextBgSolveS) {
+                                        while (nextBgSolveS <= tS) {
+                                            nextBgSolveS += BackgroundReferenceEstimator.STRIDE_S;
+                                        }
+                                        bgRef.solveWindowSyncForReplay(nowNs, bgRefLatencyS);
+                                    }
+                                    bgRef.advanceReplayPublish(nowNs);
+                                    BackgroundReferenceEstimator.BackgroundReferenceResult bgRes = bgRef.getLatestResult();
+                                    if (bgRes.valid) {
+                                        strap.applyBackgroundStrapEstimate(bgRes);
+                                        if (dtS > 0.0) {
+                                            ah.stepBackgroundHeadingFusion(bgRes, bgRef.getSimTimeSec(nowNs), dtS);
+                                            onlineMounting.applyBackgroundMountEstimate(bgRes, dtS, true);
+                                        }
                                     }
                                 }
                             }
                         }
                         shiftDet.ingestFromSkeleton(skel, nowNs, recenterGuard);
                         if (!recenterGuard.isStabilizing()) {
-                            swapMon.ingestFromSkeleton(skel, nowNs);
-                            if (tS >= nextSwapEvalS) {
-                                while (nextSwapEvalS <= tS) {
-                                    nextSwapEvalS += 5.0;
+                            if (parallelSwap) {
+                                if (swapLastIngestNs == 0L || (nowNs - swapLastIngestNs) >= swapMinDtNs) {
+                                    if (swapStartNs == 0L) swapStartNs = nowNs;
+                                    swapLastIngestNs = nowNs;
+                                    SwapMsg sMsg = swapWorker.borrow();
+                                    sMsg.kind = SwapMsg.KIND_INGEST;
+                                    sMsg.tSec = (nowNs - swapStartNs) * 1e-9;
+                                    sMsg.phX = hpx; sMsg.phY = hpy; sMsg.phZ = hpz;
+                                    sMsg.qhX = hnx; sMsg.qhY = hny; sMsg.qhZ = hnz; sMsg.qhW = hnw;
+                                    int cMask = 0;
+                                    int fMask = 0;
+                                    for (int j = 0; j < N_IMUS; j++) {
+                                        boolean activeImu = !isSixTracker || (j != 1 && j != 7 && j != 8);
+                                        boolean iConn = (flags & (1 << (15 + j))) != 0;
+                                        int qOff = j * 4;
+                                        int aOff = j * 3;
+                                        if (activeImu && iConn) {
+                                            cMask |= (1 << j);
+                                            float iAge = swapIAge9[j];
+                                            long tick = (iAge >= 0f) ? (nowNs - Math.round(iAge * 1_000_000.0)) : 0L;
+                                            if (tick == 0L || (nowNs - tick) <= 100_000_000L) {
+                                                fMask |= (1 << j);
+                                            }
+                                            sMsg.qRaw36[qOff + 0] = swapQAdjNorm36[qOff + 0];
+                                            sMsg.qRaw36[qOff + 1] = swapQAdjNorm36[qOff + 1];
+                                            sMsg.qRaw36[qOff + 2] = swapQAdjNorm36[qOff + 2];
+                                            sMsg.qRaw36[qOff + 3] = swapQAdjNorm36[qOff + 3];
+                                            sMsg.aRaw27[aOff + 0] = (float) aWorld[aOff + 0];
+                                            sMsg.aRaw27[aOff + 1] = (float) aWorld[aOff + 1];
+                                            sMsg.aRaw27[aOff + 2] = (float) aWorld[aOff + 2];
+                                        } else {
+                                            sMsg.qRaw36[qOff + 0] = 0f;
+                                            sMsg.qRaw36[qOff + 1] = 0f;
+                                            sMsg.qRaw36[qOff + 2] = 0f;
+                                            sMsg.qRaw36[qOff + 3] = 1f;
+                                            sMsg.aRaw27[aOff + 0] = 0f;
+                                            sMsg.aRaw27[aOff + 1] = 0f;
+                                            sMsg.aRaw27[aOff + 2] = 0f;
+                                        }
+                                    }
+                                    sMsg.connMask = cMask;
+                                    sMsg.freshMask = fMask;
+                                    sMsg.hasL = swapHasL;
+                                    sMsg.lhX = swapLhX; sMsg.lhY = swapLhY; sMsg.lhZ = swapLhZ;
+                                    sMsg.hasR = swapHasR;
+                                    sMsg.rhX = swapRhX; sMsg.rhY = swapRhY; sMsg.rhZ = swapRhZ;
+                                    swapWorker.submit(sMsg);
                                 }
-                                IkHeadingManager.IkStatusSnapshot swapAlertSnap = mgr.evaluateLiveAlertsNow(nowNs);
-                                if (swapAlertSnap.getLiveSwap().getActive()) {
-                                    everSwapActive = true;
+                                if (tS >= nextSwapEvalS) {
+                                    while (nextSwapEvalS <= tS) {
+                                        nextSwapEvalS += 5.0;
+                                    }
+                                    // Preserve IkHeadingManager.evaluateLiveAlertsNow -> buildSnapshot -> ah.refreshSnapshot() parity
+                                    ah.refreshSnapshot();
+                                    SwapMsg eMsg = swapWorker.borrow();
+                                    eMsg.kind = SwapMsg.KIND_EVAL;
+                                    eMsg.outFrameIdx = replayedFrames - 1;
+                                    eMsg.tSec = nowNs * 1e-9;
+                                    eMsg.floorY = (double) skel.getLegTweaks().getFloorLevel();
+                                    swapWorker.submit(eMsg);
+                                }
+                            } else {
+                                swapMon.ingestFromSkeleton(skel, nowNs);
+                                if (tS >= nextSwapEvalS) {
+                                    while (nextSwapEvalS <= tS) {
+                                        nextSwapEvalS += 5.0;
+                                    }
+                                    IkHeadingManager.IkStatusSnapshot swapAlertSnap = mgr.evaluateLiveAlertsNow(nowNs);
+                                    if (swapAlertSnap.getLiveSwap().getActive()) {
+                                        everSwapActive = true;
+                                    }
                                 }
                             }
                         }
@@ -1632,20 +2389,33 @@ public final class EtalonReplayRunner {
                                 maxBPcbNormDpm = Math.max(maxBPcbNormDpm, sBpcbArr[sk]);
                             }
                         }
-                        SessionShiftDetector.ShiftSnapshot shiftView = shiftDet.snapshot();
-                        boolean shiftDetectedNow = shiftView.getShiftDetected();
+                        boolean shiftDetectedNow = shiftDet.getShiftDetected();
                         if (shiftDetectedNow) everShiftDetected = true;
-                        boolean swapActiveNow = (swapMon.getActiveAlert() != null);
+                        boolean swapActiveNow = parallelSwap ? false : (swapMon.getActiveAlert() != null);
 
                         // 5. Pose Integrity check
                         double frameMaxStretchMm = 0.0;
                         int frameNans = 0;
+                        if (dumpOut != null) {
+                            Arrays.fill(cachedDumpPosValid18, false);
+                        }
                         for (int bIdx = 0; bIdx < checkedBones.length; bIdx++) {
                             Bone bone = checkedBones[bIdx];
                             Vector3 headP = bone.getPosition();
                             Vector3 tailP = bone.getTailPosition();
                             float hx = headP.getX(), hy = headP.getY(), hz = headP.getZ();
                             float tx = tailP.getX(), ty = tailP.getY(), tz = tailP.getZ();
+                            if (dumpOut != null) {
+                                int dIdx = checkedToDumpIdx[bIdx];
+                                int pOff = dIdx * 6;
+                                cachedDumpPos18x6[pOff + 0] = hx;
+                                cachedDumpPos18x6[pOff + 1] = hy;
+                                cachedDumpPos18x6[pOff + 2] = hz;
+                                cachedDumpPos18x6[pOff + 3] = tx;
+                                cachedDumpPos18x6[pOff + 4] = ty;
+                                cachedDumpPos18x6[pOff + 5] = tz;
+                                cachedDumpPosValid18[dIdx] = true;
+                            }
                             if (!Float.isFinite(hx) || !Float.isFinite(hy) || !Float.isFinite(hz)
                                 || !Float.isFinite(tx) || !Float.isFinite(ty) || !Float.isFinite(tz)) {
                                 frameNans++;
@@ -1685,13 +2455,13 @@ public final class EtalonReplayRunner {
 
                         // Slip triggers & GREEN tracking
                         for (int e = 0; e < TOTAL_EDGE_SLOTS; e++) {
-                            if (!strap.isEdgeActive(e)) continue;
+                            if (!activeEdgeFlags[e]) continue;
                             boolean isSlip = strap.isEdgeSuspectedSlip(e);
                             if (isSlip && !prevEdgeSlip[e]) {
                                 SlipEventEntry se = new SlipEventEntry();
                                 se.tS = tS;
                                 se.edgeIdx = e;
-                                se.edgeName = OnlineTrackerPositionEstimator.Companion.getALL_EDGES()[e].getName();
+                                se.edgeName = allEdgeDefs[e].getName();
                                 slipEvents.add(se);
                                 for (EventTracker et : eventTrackers) {
                                     if (tS >= et.row.startS && tS <= et.row.endS) {
@@ -1712,25 +2482,35 @@ public final class EtalonReplayRunner {
                         }
 
                         // Online closure drop
+                        boolean dumpUAlreadyPopulated = false;
                         if (strap.getSvfValid() && !anyActiveImuStale && (strap.isAllGreen() || tS >= 0.5 * pre.durationS)) {
                             double[] aF = strap.getAF();
                             double[] kF = strap.getKF();
+                            boolean shareDumpU = (dumpOut != null);
                             for (int e = 0; e < TOTAL_EDGE_SLOTS; e++) {
-                                if (!strap.isEdgeActive(e)) continue;
-                                OnlineTrackerPositionEstimator.EdgeDef ed = OnlineTrackerPositionEstimator.Companion.getALL_EDGES()[e];
-                                int p = ed.getParent(), c = ed.getChild();
-                                strap.copyEdgeU(e, tmpU6);
+                                if (!activeEdgeFlags[e]) {
+                                    if (shareDumpU && e < OnlineTrackerPositionEstimator.NUM_EDGES) {
+                                        strap.copyEdgeU(e, dumpUEdges8[e]);
+                                    }
+                                    continue;
+                                }
+                                int p = edgeParentIdx[e];
+                                int c = edgeChildIdx[e];
+                                double[] uArr = (shareDumpU && e < OnlineTrackerPositionEstimator.NUM_EDGES) ? dumpUEdges8[e] : tmpU6;
+                                strap.copyEdgeU(e, uArr);
+                                double u0 = uArr[0], u1 = uArr[1], u2 = uArr[2], u3 = uArr[3], u4 = uArr[4], u5 = uArr[5];
                                 for (int row = 0; row < 3; row++) {
                                     double y = aF[c * 3 + row] - aF[p * 3 + row];
                                     int pRow = p * 9 + row * 3;
                                     int cRow = c * 9 + row * 3;
-                                    double pred = (kF[pRow] * tmpU6[0] + kF[pRow + 1] * tmpU6[1] + kF[pRow + 2] * tmpU6[2])
-                                        - (kF[cRow] * tmpU6[3] + kF[cRow + 1] * tmpU6[4] + kF[cRow + 2] * tmpU6[5]);
+                                    double pred = (kF[pRow] * u0 + kF[pRow + 1] * u1 + kF[pRow + 2] * u2)
+                                        - (kF[cRow] * u3 + kF[cRow + 1] * u4 + kF[cRow + 2] * u5);
                                     double err = y - pred;
                                     closureR0[e] += y * y;
                                     closureR1[e] += err * err;
                                 }
                             }
+                            if (shareDumpU) dumpUAlreadyPopulated = true;
                             closureCount++;
                         }
 
@@ -1746,7 +2526,8 @@ public final class EtalonReplayRunner {
                             segUprightWalkS += dtS;
                         }
 
-                        boolean[] frameBurst = getPostSitBurst(ah);
+                        fillPostSitBurst(ah, frameBurstBuf);
+                        boolean[] frameBurst = frameBurstBuf;
                         for (int k = 0; k < N_IMUS; k++) {
                             if (frameBurst[k]) burstSeenSince1Hz[k] = true;
                         }
@@ -2073,15 +2854,29 @@ public final class EtalonReplayRunner {
                         }
 
                         if (dumpOut != null) {
+                            OnlineTrackerPositionEstimator.StrapSnapshot curStrapSnap = strap.getLastSnapshot();
+                            if (curStrapSnap != cachedStrapSnap) {
+                                cachedStrapSnap = curStrapSnap;
+                                Arrays.fill(cachedEdgeMinEig9, 0.0);
+                                for (OnlineTrackerPositionEstimator.EdgeStatusSnapshot es : curStrapSnap.getEdges()) {
+                                    Integer idx = edgeNameToIdx.get(es.getName());
+                                    if (idx != null && idx >= 0 && idx < TOTAL_EDGE_SLOTS) {
+                                        cachedEdgeMinEig9[idx] = es.getMinEig();
+                                    }
+                                }
+                            }
                             writeLivePoseFrame(
                                 dumpBb, dumpFrameBuf, dumpOut,
                                 tS, fIdx, rc, dumpBones, skel,
+                                cachedDumpPos18x6, cachedDumpPosValid18,
+                                computedLegTrackers5, computedLegBones5,
                                 curApp, curTgt, curState,
                                 spine, strap, ah, curAhSnap, recenterGuard, curFloorGain,
                                 onlineMounting, seatedTel, poseGuard,
                                 shiftDetectedNow, swapActiveNow,
-                                dumpUEdges8, dumpEdgeMinEig9, dumpMountDeg7,
-                                dumpHdW9, dumpSvfInfo9, dumpComputedLeg5x3, edgeNameToIdx
+                                dumpUEdges8, dumpUAlreadyPopulated,
+                                cachedEdgeMinEig9, dumpMountDeg7,
+                                dumpHdW9, dumpSvfInfo9
                             );
                         }
 
@@ -2116,8 +2911,55 @@ public final class EtalonReplayRunner {
                     finalizeEventWindow(et, strap, recenterTriggers);
                 }
             }
+            if (parallelSwap && swapWorker != null && swapThread != null) {
+                if (swapWorker.error != null) throw swapWorker.error;
+                SwapMsg endMsg = swapWorker.borrow();
+                endMsg.kind = SwapMsg.KIND_END;
+                endMsg.outFrameIdx = replayedFrames;
+                swapWorker.submit(endMsg);
+                swapThread.join();
+                if (swapWorker.error != null) throw swapWorker.error;
+                if (!swapWorker.completedCleanly) {
+                    throw new IllegalStateException("replay-swap-observer did not complete cleanly");
+                }
+                if (swapWorker.everSwapActive) everSwapActive = true;
+            }
+            if (parallelBgRef && bgWorker != null && bgThread != null) {
+                bgThread.join();
+                if (bgWorker.error != null) throw bgWorker.error;
+                if (!bgWorker.completedCleanly) {
+                    throw new IllegalStateException("replay-bgref-producer did not complete cleanly");
+                }
+            }
             finalStatus = (lastNowNs > 0L) ? mgr.evaluateLiveAlertsNow(lastNowNs) : mgr.forceRefreshSnapshot();
+            if (dumpOut != null) {
+                try {
+                    dumpOut.flush();
+                } finally {
+                    dumpOut.close();
+                    dumpOut = null;
+                }
+            }
+            if (parallelSwap && dumpPosePath != null && swapWorker != null && !swapWorker.activeIntervals.isEmpty()) {
+                patchSwapActiveBit29(dumpPosePath, swapWorker.activeIntervals);
+            }
         } finally {
+            if (swapThread != null && swapThread.isAlive()) {
+                swapThread.interrupt();
+                try {
+                    swapThread.join(5000L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if (bgThread != null && bgThread.isAlive()) {
+                bgThread.interrupt();
+                try {
+                    bgThread.join(5000L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             if (dumpOut != null) {
                 try {
                     dumpOut.flush();
@@ -3075,9 +3917,9 @@ public final class EtalonReplayRunner {
         VH_TRACKER_LAST_TICK.setVolatile(t, tick);
     }
 
-    private static boolean[] getPostSitBurst(AutoHeadingRecovery ah) {
-        boolean[] out = new boolean[N_IMUS];
-        if (FLD_AH_LIVE_CONTROL == null || FLD_CTRL_POST_SIT_BURST == null) return out;
+    private static void fillPostSitBurst(AutoHeadingRecovery ah, boolean[] out) {
+        Arrays.fill(out, false);
+        if (FLD_AH_LIVE_CONTROL == null || FLD_CTRL_POST_SIT_BURST == null) return;
         try {
             Object ctrl = FLD_AH_LIVE_CONTROL.get(ah);
             if (ctrl != null) {
@@ -3086,7 +3928,6 @@ public final class EtalonReplayRunner {
             }
         } catch (IllegalAccessException ignored) {
         }
-        return out;
     }
 
     private static RcTransition findTransitionForRc(List<RcTransition> list, int rcOld, int rcNew) {
@@ -3253,6 +4094,10 @@ public final class EtalonReplayRunner {
         int rc,
         Bone[] bones,
         HumanSkeleton skel,
+        float[] cachedDumpPos18x6,
+        boolean[] cachedDumpPosValid18,
+        Tracker[] computedLegTrackers5,
+        Bone[] computedLegBones5,
         double[] curApp,
         double[] curTgt,
         String curState,
@@ -3268,12 +4113,11 @@ public final class EtalonReplayRunner {
         boolean shiftDetectedNow,
         boolean swapActiveNow,
         double[][] tmpUEdges8,
-        double[] tmpEdgeMinEig9,
+        boolean dumpUAlreadyPopulated,
+        double[] cachedEdgeMinEig9,
         float[] tmpMountDeg7,
         double[] tmpHdW9,
-        double[] tmpSvfInfo9,
-        float[] tmpComputedLeg5x3,
-        Map<String, Integer> edgeNameToIdx
+        double[] tmpSvfInfo9
     ) throws IOException {
         bb.putDouble(0, tS);
         bb.putInt(8, frameIdx);
@@ -3281,8 +4125,21 @@ public final class EtalonReplayRunner {
         int off = 16;
         for (int b = 0; b < N_DUMP_BONES; b++) {
             Bone bone = bones[b];
-            Vector3 hp = bone.getPosition();
-            Vector3 tp = bone.getTailPosition();
+            float hx, hy, hz, tx, ty, tz;
+            if (cachedDumpPosValid18[b]) {
+                int pOff = b * 6;
+                hx = cachedDumpPos18x6[pOff + 0];
+                hy = cachedDumpPos18x6[pOff + 1];
+                hz = cachedDumpPos18x6[pOff + 2];
+                tx = cachedDumpPos18x6[pOff + 3];
+                ty = cachedDumpPos18x6[pOff + 4];
+                tz = cachedDumpPos18x6[pOff + 5];
+            } else {
+                Vector3 hp = bone.getPosition();
+                Vector3 tp = bone.getTailPosition();
+                hx = hp.getX(); hy = hp.getY(); hz = hp.getZ();
+                tx = tp.getX(); ty = tp.getY(); tz = tp.getZ();
+            }
             Quaternion gq = bone.getGlobalRotation();
             Quaternion oq = bone.getRotationOffset();
             double gx = gq.getX(), gy = gq.getY(), gz = gq.getZ(), gw = gq.getW();
@@ -3299,12 +4156,12 @@ public final class EtalonReplayRunner {
             } else {
                 qx *= inv; qy *= inv; qz *= inv; qw *= inv;
             }
-            bb.putFloat(off + 0, hp.getX());
-            bb.putFloat(off + 4, hp.getY());
-            bb.putFloat(off + 8, hp.getZ());
-            bb.putFloat(off + 12, tp.getX());
-            bb.putFloat(off + 16, tp.getY());
-            bb.putFloat(off + 20, tp.getZ());
+            bb.putFloat(off + 0, hx);
+            bb.putFloat(off + 4, hy);
+            bb.putFloat(off + 8, hz);
+            bb.putFloat(off + 12, tx);
+            bb.putFloat(off + 16, ty);
+            bb.putFloat(off + 20, tz);
             bb.putFloat(off + 24, (float) qx);
             bb.putFloat(off + 28, (float) qy);
             bb.putFloat(off + 32, (float) qz);
@@ -3339,27 +4196,25 @@ public final class EtalonReplayRunner {
 
         // [824..1015] u_hat_live[8][6] (192 B)
         for (int e = 0; e < OnlineTrackerPositionEstimator.NUM_EDGES; e++) {
-            strap.copyEdgeU(e, tmpUEdges8[e]);
+            if (!dumpUAlreadyPopulated) {
+                strap.copyEdgeU(e, tmpUEdges8[e]);
+            }
             int eBase = 824 + e * 24;
-            for (int c = 0; c < 6; c++) {
-                bb.putFloat(eBase + c * 4, (float) tmpUEdges8[e][c]);
-            }
+            double[] ue = tmpUEdges8[e];
+            bb.putFloat(eBase + 0, (float) ue[0]);
+            bb.putFloat(eBase + 4, (float) ue[1]);
+            bb.putFloat(eBase + 8, (float) ue[2]);
+            bb.putFloat(eBase + 12, (float) ue[3]);
+            bb.putFloat(eBase + 16, (float) ue[4]);
+            bb.putFloat(eBase + 20, (float) ue[5]);
         }
 
-        // [1016..1051] edge_min_eig[9] (36 B) mapped cleanly by name (handles 6T sparse list!)
-        Arrays.fill(tmpEdgeMinEig9, 0.0);
-        for (OnlineTrackerPositionEstimator.EdgeStatusSnapshot es : strap.getLastSnapshot().getEdges()) {
-            Integer idx = edgeNameToIdx.get(es.getName());
-            if (idx != null && idx >= 0 && idx < TOTAL_EDGE_SLOTS) {
-                tmpEdgeMinEig9[idx] = es.getMinEig();
-            }
-        }
+        // [1016..1051] edge_min_eig[9] (36 B) from 1 Hz cached StrapSnapshot
         for (int e = 0; e < TOTAL_EDGE_SLOTS; e++) {
-            bb.putFloat(1016 + e * 4, (float) tmpEdgeMinEig9[e]);
+            bb.putFloat(1016 + e * 4, (float) cachedEdgeMinEig9[e]);
         }
 
-        // [1052..1079] online_mount_deg[7] (28 B)
-        onlineMounting.copyOffsetsDeg(tmpMountDeg7);
+        // [1052..1079] online_mount_deg[7] (28 B) reused from main loop copy
         for (int k = 0; k < N_MOUNT_SLOTS; k++) {
             bb.putFloat(1052 + k * 4, tmpMountDeg7[k]);
         }
@@ -3385,11 +4240,9 @@ public final class EtalonReplayRunner {
         }
 
         // [1224..1283] computed_leg_pos[5][3] (60 B): post-LegTweaks HIP, L_KNEE, R_KNEE, L_FOOT, R_FOOT
-        putTrackerPos3(bb, 1224, skel.getComputedHipTracker(), skel.getHipBone());
-        putTrackerPos3(bb, 1236, skel.getComputedLeftKneeTracker(), skel.getLeftKneeTrackerBone());
-        putTrackerPos3(bb, 1248, skel.getComputedRightKneeTracker(), skel.getRightKneeTrackerBone());
-        putTrackerPos3(bb, 1260, skel.getComputedLeftFootTracker(), skel.getLeftFootBone());
-        putTrackerPos3(bb, 1272, skel.getComputedRightFootTracker(), skel.getRightFootBone());
+        for (int ci = 0; ci < 5; ci++) {
+            putTrackerPos3(bb, 1224 + ci * 12, computedLegTrackers5[ci], computedLegBones5[ci]);
+        }
 
         // [1284..1287] leg_tweaks_blend (4 B)
         bb.putFloat(1284, skel.getLegTweaks().getStandingBlendForTest());

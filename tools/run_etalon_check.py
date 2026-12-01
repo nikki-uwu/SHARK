@@ -46,9 +46,14 @@ DEFAULT_CACHE_DIR = (
 
 QUICK_TAGS = ("105837", "020547", "025130", "031027")
 
-RESERVE_RAM_GB = 6.0
+# Keep >= 10.0 GB physical RAM free on Windows safe-mode (>= 6.0 GB on Linux).
+RESERVE_RAM_GB = 10.0 if os.name == "nt" else 6.0
 MIN_FREE_RAM_GB = RESERVE_RAM_GB
 ESTIMATED_RAM_PER_WORKER_GB = 1.0
+LONG_CLIP_FRAME_THRESH = 300_000
+SLIMEBIN_HEADER_BYTES = 32
+SLIMEBIN_FRAME_BYTES = 776
+_ARM64_BIG_PART_NUMS = frozenset({0xD85, 0xD82, 0xD4E, 0xD48, 0xD44})
 
 SAFETY_EXCURSION_CATEGORIES = {
     "safety_sit",
@@ -118,6 +123,377 @@ def get_memory_gb() -> tuple[float | None, float | None]:
             if avail_kb is not None and total_kb is not None:
                 return avail_kb / (1024.0 ** 2), total_kb / (1024.0 ** 2)
     return None, None
+
+
+def estimate_slimebin_frames(bin_path_or_bytes: Path | int) -> int:
+    """Estimate frame count from a SLIMEHR1 `.slimebin` file size (32 B header + 776 B/frame)."""
+    if isinstance(bin_path_or_bytes, Path):
+        sz = bin_path_or_bytes.stat().st_size
+    else:
+        sz = int(bin_path_or_bytes)
+    return max(0, (int(sz) - SLIMEBIN_HEADER_BYTES) // SLIMEBIN_FRAME_BYTES)
+
+
+def build_replay_jvm_flags(
+    replay_threads: int = 1,
+    concurrent_jvms: int = 1,
+    heap_max_mb: int = 1024,
+    heap_init_mb: int = 256,
+    extra_jvm_props: list[str] | None = None,
+) -> list[str]:
+    """Build tuned JVM flags for EtalonReplayRunner (ParallelGC, thread caps, -Dreplay.threads)."""
+    t_eff = max(1, min(3, int(replay_threads)))
+    init_mb = max(64, min(int(heap_init_mb), int(heap_max_mb)))
+    flags = [
+        "-XX:+UseParallelGC",
+        f"-Xms{init_mb}m",
+        f"-Xmx{int(heap_max_mb)}m",
+    ]
+    if int(concurrent_jvms) >= 4:
+        flags.extend(["-XX:CICompilerCount=2", "-XX:ParallelGCThreads=2"])
+    flags.append(f"-Dreplay.threads={t_eff}")
+    for raw_prop in (extra_jvm_props or []):
+        prop = str(raw_prop).strip()
+        if not prop:
+            continue
+        if prop.startswith("-D"):
+            flags.append(prop)
+        else:
+            flags.append(f"-D{prop}")
+    return flags
+
+
+def discover_linux_big_little_cpus(
+    sysfs_root: Path | None = None,
+    allowed_cpus: list[int] | None = None,
+    logical_cpus: int | None = None,
+    os_name: str | None = None,
+    min_free_cores: int = 2,
+) -> dict[str, Any]:
+    """Discover Linux big/little CPU topology via sysfs while keeping >= min_free_cores free.
+
+    Priority order:
+      1. /sys/devices/system/cpu/cpu{c}/cpu_capacity
+      2. /sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq
+      3. /sys/devices/system/cpu/cpu{c}/regs/identification/midr_el1 (ARM64 PartNum)
+    Falls back cleanly on homogeneous Linux CPUs and on Windows.
+    """
+    eff_os = os.name if os_name is None else str(os_name)
+    if eff_os == "nt":
+        n_log = int(logical_cpus or (os.cpu_count() or 1))
+        return {
+            "asymmetric": False,
+            "source": "windows",
+            "logical_cpus": n_log,
+            "allowed_cpus": [],
+            "big_cpus": [],
+            "little_cpus": [],
+            "reserved_cpus": [],
+            "usable_cpus": [],
+            "free_cores_total": 0,
+        }
+
+    if allowed_cpus is None:
+        if not hasattr(os, "sched_getaffinity"):
+            n_log = int(logical_cpus or (os.cpu_count() or 1))
+            return {
+                "asymmetric": False,
+                "source": "no_affinity",
+                "logical_cpus": n_log,
+                "allowed_cpus": [],
+                "big_cpus": [],
+                "little_cpus": [],
+                "reserved_cpus": [],
+                "usable_cpus": [],
+                "free_cores_total": 0,
+            }
+        try:
+            allowed = sorted(os.sched_getaffinity(0))
+        except Exception:
+            allowed = list(range(os.cpu_count() or 1))
+    else:
+        allowed = sorted({int(c) for c in allowed_cpus})
+
+    n_log = int(logical_cpus if logical_cpus is not None else max(os.cpu_count() or 1, len(allowed)))
+    if not allowed:
+        return {
+            "asymmetric": False,
+            "source": "empty",
+            "logical_cpus": n_log,
+            "allowed_cpus": [],
+            "big_cpus": [],
+            "little_cpus": [],
+            "reserved_cpus": [],
+            "usable_cpus": [],
+            "free_cores_total": n_log,
+        }
+
+    base_sysfs = Path("/sys/devices/system/cpu") if sysfs_root is None else Path(sysfs_root)
+
+    def _read_int(path: Path, base: int = 10) -> int | None:
+        try:
+            return int(path.read_text(encoding="ascii").strip(), base)
+        except Exception:
+            return None
+
+    scores: dict[int, int] = {}
+    source = "homogeneous"
+
+    def _has_asymmetry(sc: dict[int, int]) -> bool:
+        if len(sc) < 2:
+            return False
+        vals = sc.values()
+        min_s = min(vals)
+        max_s = max(vals)
+        return min_s > 0 and max_s >= 1.10 * min_s
+
+    # Priority 1: Linux EAS cpu_capacity (e.g. GB10 X925 997/1017/1024 vs A725 718/731)
+    for c in allowed:
+        val = _read_int(base_sysfs / f"cpu{c}" / "cpu_capacity", 10)
+        if val is not None:
+            scores[c] = val
+    if _has_asymmetry(scores):
+        source = "cpu_capacity"
+    else:
+        # Priority 2: cpufreq cpuinfo_max_freq (e.g. 3900000 X925 vs 2808000 A725)
+        scores.clear()
+        for c in allowed:
+            val = _read_int(base_sysfs / f"cpu{c}" / "cpufreq" / "cpuinfo_max_freq", 10)
+            if val is not None:
+                scores[c] = val
+        if _has_asymmetry(scores):
+            source = "cpuinfo_max_freq"
+        else:
+            # Priority 3: ARM64 MIDR_EL1 PartNum ((midr >> 4) & 0xFFF): 0xD85=X925, 0xD87=A725
+            scores.clear()
+            for c in allowed:
+                midr = _read_int(
+                    base_sysfs / f"cpu{c}" / "regs" / "identification" / "midr_el1",
+                    16,
+                )
+                if midr is not None:
+                    part = (midr >> 4) & 0xFFF
+                    scores[c] = 2 if part in _ARM64_BIG_PART_NUMS else 1
+            if _has_asymmetry(scores):
+                source = "midr_el1"
+
+    already_reserved = max(0, n_log - len(allowed))
+    need_reserve = max(0, int(min_free_cores) - already_reserved)
+    # Always keep at least 1 usable core on tiny test containers
+    need_reserve = min(need_reserve, max(0, len(allowed) - 1))
+
+    if _has_asymmetry(scores):
+        vals = scores.values()
+        min_score = min(vals)
+        max_score = max(vals)
+        mid_score = 0.5 * (min_score + max_score)
+        big_raw = [c for c in allowed if scores.get(c, min_score) >= mid_score]
+        lit_raw = [c for c in allowed if scores.get(c, min_score) < mid_score]
+
+        # Reserve cores from little cluster first (preferring cores 0 and 10 on Spark GB10).
+        reserved: list[int] = []
+        lit_rem = list(lit_raw)
+        for pref in (0, 10):
+            if len(reserved) < need_reserve and pref in lit_rem:
+                lit_rem.remove(pref)
+                reserved.append(pref)
+        while len(reserved) < need_reserve and lit_rem:
+            reserved.append(lit_rem.pop(0))
+        big_rem = list(big_raw)
+        while len(reserved) < need_reserve and len(big_rem) > 1:
+            reserved.append(big_rem.pop(0))
+
+        reserved.sort()
+        usable = sorted(big_rem + lit_rem)
+        return {
+            "asymmetric": bool(big_rem and lit_rem),
+            "source": source,
+            "logical_cpus": n_log,
+            "allowed_cpus": allowed,
+            "big_cpus": sorted(big_rem),
+            "little_cpus": sorted(lit_rem),
+            "reserved_cpus": reserved,
+            "usable_cpus": usable,
+            "free_cores_total": already_reserved + len(reserved),
+        }
+
+    reserved = allowed[:need_reserve]
+    usable = allowed[need_reserve:]
+    return {
+        "asymmetric": False,
+        "source": "homogeneous",
+        "logical_cpus": n_log,
+        "allowed_cpus": allowed,
+        "big_cpus": usable,
+        "little_cpus": [],
+        "reserved_cpus": reserved,
+        "usable_cpus": usable,
+        "free_cores_total": already_reserved + len(reserved),
+    }
+
+
+def build_spark_partitioned_plan(
+    items_lpt: list[dict[str, Any]],
+    big_cpus: list[int],
+    little_cpus: list[int],
+    max_workers: int | None = None,
+    long_frame_thresh: int = LONG_CLIP_FRAME_THRESH,
+) -> dict[str, Any]:
+    """Partition LPT-ordered jobs across Spark big (X925) and little (A725) clusters.
+
+    Guarantees:
+      - Top long clips NEVER land on little (A725) cores.
+      - Big cluster owns top-K clips sized to the big throughput share (~B / (B + 0.51*L)),
+        with thread tokens (3T/2T/1T) bounded strictly by len(big_cpus).
+      - Little cluster runs remaining shorter clips LPT (largest-first within its partition) at 1T.
+      - Respects optional max_workers cap (prioritizing big cluster first).
+    """
+    n_items = len(items_lpt)
+    n_big = max(1, len(big_cpus))
+    n_lit = len(little_cpus)
+    if n_items == 0:
+        return {
+            "big_items": [],
+            "lit_items": [],
+            "big_workers": 0,
+            "lit_workers": 0,
+            "big_cpus": list(big_cpus),
+            "little_cpus": list(little_cpus),
+            "big_token_used": 0,
+        }
+
+    # Decide big_k partition split
+    if n_lit == 0 or n_items <= max(1, n_big - 2) or (max_workers is not None and max_workers <= max(1, n_big - 2)):
+        big_k = n_items
+    else:
+        tot_frames = sum(max(1, int(it.get("est_frames", 1))) for it in items_lpt)
+        big_share = n_big / (n_big + 0.51 * n_lit)
+        acc = 0
+        big_k = 0
+        for idx, it in enumerate(items_lpt):
+            f_i = max(1, int(it.get("est_frames", 1)))
+            if big_k == 0 or (big_k < n_items - 1 and (acc + f_i) / tot_frames <= big_share + 0.02):
+                acc += f_i
+                big_k += 1
+            else:
+                break
+        # Never leave big_k so large that A725 gets starved when plenty of clips exist
+        if n_items >= n_big + n_lit:
+            big_k = min(big_k, max(1, n_items - n_lit))
+
+    big_raw = items_lpt[:big_k]
+    lit_raw = items_lpt[big_k:]
+
+    # Assign replay_threads for big_raw within n_big core token budget
+    big_items: list[dict[str, Any]] = []
+    eff_tokens: list[int] = []
+    for idx, it in enumerate(big_raw):
+        est_f = int(it.get("est_frames", 0))
+        lay = int(it.get("layout", 9))
+        # In EtalonReplayRunner, 6T auto-guards J2b and uses at most 2 active threads
+        eff_max_t = 2 if lay == 6 else 3
+        if idx == 0 and n_big >= 3 and (est_f >= long_frame_thresh or len(big_raw) <= 3):
+            req_t = 3 if lay != 6 else 2
+        elif idx in (1, 2) and est_f >= long_frame_thresh:
+            if len(big_raw) <= 3 and n_big >= 9:
+                req_t = min(eff_max_t, 3)
+            elif n_big >= 8:
+                req_t = min(eff_max_t, 2)
+            else:
+                req_t = 1
+        elif len(big_raw) <= 3 and n_big >= 6 and est_f >= 100_000:
+            req_t = min(eff_max_t, 2)
+        else:
+            req_t = 1
+        req_t = max(1, min(req_t, n_big))
+        entry = dict(it)
+        entry["replay_threads"] = req_t
+        entry["cluster"] = "big"
+        big_items.append(entry)
+        eff_tokens.append(min(req_t, eff_max_t))
+
+    # Max concurrent big workers so initial wave token sum stays <= n_big (no X925 oversubscription)
+    tok_sum = 0
+    big_workers = 0
+    for tk in eff_tokens:
+        if big_workers == 0 or (tok_sum + tk) <= n_big:
+            tok_sum += tk
+            big_workers += 1
+        else:
+            break
+    big_workers = max(1, min(big_workers, len(big_items)))
+
+    lit_items: list[dict[str, Any]] = []
+    for it in lit_raw:
+        entry = dict(it)
+        entry["replay_threads"] = 1
+        entry["cluster"] = "little"
+        lit_items.append(entry)
+    lit_workers = min(len(lit_items), n_lit) if lit_items else 0
+
+    # Enforce optional max_workers cap (always prefer big_cpus first)
+    if max_workers is not None:
+        mw = max(1, int(max_workers))
+        if mw <= big_workers:
+            # Move all items onto big cluster when worker-capped <= big_workers
+            for it in lit_items:
+                it["cluster"] = "big"
+                big_items.append(it)
+            lit_items = []
+            lit_workers = 0
+            big_workers = min(mw, len(big_items))
+        elif big_workers + lit_workers > mw:
+            lit_workers = max(0, mw - big_workers)
+            if lit_workers == 0 and lit_items:
+                for it in lit_items:
+                    it["cluster"] = "big"
+                    big_items.append(it)
+                lit_items = []
+
+    return {
+        "big_items": big_items,
+        "lit_items": lit_items,
+        "big_workers": big_workers,
+        "lit_workers": lit_workers,
+        "big_cpus": list(big_cpus),
+        "little_cpus": list(little_cpus),
+        "big_token_used": tok_sum,
+    }
+
+
+def assign_homogeneous_replay_threads(
+    items_lpt: list[dict[str, Any]],
+    workers: int,
+    cpu_cap: int,
+    long_frame_thresh: int = LONG_CLIP_FRAME_THRESH,
+    top_k_long: int = 0,
+) -> list[int]:
+    """Assign per-clip -Dreplay.threads (3 or 1) on Windows or homogeneous Linux."""
+    n = len(items_lpt)
+    if n == 0:
+        return []
+    w_eff = max(1, min(int(workers), n))
+    extra_budget = max(0, int(cpu_cap) - w_eff)
+    if w_eff == 1 and int(cpu_cap) >= 3:
+        extra_budget = max(extra_budget, 2)
+
+    threads: list[int] = []
+    for idx, it in enumerate(items_lpt):
+        est_f = int(it.get("est_frames", 0))
+        is_long = (
+            est_f >= long_frame_thresh
+            or (top_k_long > 0 and idx < top_k_long and n >= top_k_long)
+            or (top_k_long > 0 and n <= 3)
+        )
+        if is_long and (extra_budget >= 2 or (idx == 0 and int(cpu_cap) >= 3)):
+            threads.append(3)
+            extra_budget = max(0, extra_budget - 2)
+        elif is_long and extra_budget >= 1:
+            threads.append(2)
+            extra_budget = max(0, extra_budget - 1)
+        else:
+            threads.append(1)
+    return threads
 
 
 def resolve_input_path(raw: Path) -> Path:
@@ -378,42 +754,47 @@ def bound_workers(
     """Resolve worker count via CPU + RAM scaling; explicit requested always overrides.
 
     Safe default (max_speed=False):
-      - CPU: max(1, cpus - 4) on Windows, max(1, cpus - 2) on Linux/Spark.
-      - RAM: capped to keep >= 6.0 GB physical RAM free.
+      - CPU: max(1, cpus - 4) on Windows; on Linux/Spark strictly leaves >= 2 physical cores free.
+      - RAM: capped to keep >= 10.0 GB physical RAM free on Windows (>= 6.0 GB on Linux).
     Max-speed (max_speed=True):
-      - CPU: all logical cores on Windows, max(1, cpus - 1) on Linux/Spark.
-      - RAM: no 6.0 GB throttle.
+      - CPU: all logical cores on Windows; on Linux/Spark strictly keeps >= 2 cores free.
+      - RAM: no RAM reserve throttle.
     """
     n_tasks_eff = max(1, int(n_tasks))
     logical_cpus = os.cpu_count() or 1
     effective_cpus = logical_cpus
-    if os.name != "nt" and hasattr(os, "sched_getaffinity"):
-        try:
-            aff = os.sched_getaffinity(0)
-            if aff:
-                effective_cpus = len(aff)
-        except Exception:
-            pass
+    linux_usable_cpus = max(1, logical_cpus - 2)
+    if os.name != "nt":
+        topo = discover_linux_big_little_cpus(min_free_cores=2)
+        if topo["allowed_cpus"]:
+            effective_cpus = len(topo["allowed_cpus"])
+        if topo["usable_cpus"]:
+            linux_usable_cpus = len(topo["usable_cpus"])
 
     free_gb, total_gb = get_memory_gb()
     ram_text = f"free_ram={free_gb:.1f}/{total_gb:.1f} GB" if free_gb is not None else "free_ram=unknown"
 
     if requested is not None:
         workers = max(1, min(int(requested), n_tasks_eff))
+        if os.name != "nt":
+            workers = min(workers, linux_usable_cpus)
         return workers, f"mode=override(requested={int(requested)}), {ram_text}"
 
     if max_speed:
-        cpu_cap = logical_cpus if os.name == "nt" else max(1, effective_cpus - 1)
+        cpu_cap = logical_cpus if os.name == "nt" else linux_usable_cpus
         workers = max(1, min(cpu_cap, n_tasks_eff))
         return workers, f"mode=max-speed, cpu_cap={cpu_cap}/{effective_cpus}, {ram_text}"
 
-    cpu_cap = max(1, effective_cpus - 4) if os.name == "nt" else max(1, effective_cpus - 2)
+    cpu_cap = max(1, effective_cpus - 4) if os.name == "nt" else linux_usable_cpus
     workers = min(cpu_cap, n_tasks_eff)
     if free_gb is not None:
         usable_ram_gb = max(0.0, float(free_gb) - RESERVE_RAM_GB)
         ram_cap = max(1, int(usable_ram_gb // ESTIMATED_RAM_PER_WORKER_GB))
         workers = max(1, min(workers, ram_cap))
-        note = f"mode=safe, cpu_cap={cpu_cap}/{effective_cpus}, {ram_text}, ram_cap={ram_cap}"
+        note = (
+            f"mode=safe, cpu_cap={cpu_cap}/{effective_cpus}, {ram_text}, "
+            f"reserve={RESERVE_RAM_GB:.1f}GB, ram_cap={ram_cap}"
+        )
     else:
         note = f"mode=safe, cpu_cap={cpu_cap}/{effective_cpus}, {ram_text}"
     return workers, note
@@ -464,13 +845,24 @@ def run_single_replay(
     java_path: Path,
     out_dir: Path,
     registry: _ProcessRegistry,
+    replay_threads: int = 1,
+    concurrent_jvms: int = 1,
+    jvm_props: list[str] | None = None,
+    cpu_mask: list[int] | None = None,
 ) -> dict[str, Any]:
     """Execute one EtalonReplayRunner invocation and return parsed JSON report."""
     out_json = out_dir / f"{rec_path.stem}_{layout}t.json"
     cp = f"{cache_dir}{os.pathsep}{jar_path}"
+    jvm_flags = build_replay_jvm_flags(
+        replay_threads=replay_threads,
+        concurrent_jvms=concurrent_jvms,
+        heap_max_mb=1024 if replay_threads > 1 else 512,
+        heap_init_mb=256,
+        extra_jvm_props=jvm_props,
+    )
     cmd = [
         str(java_path),
-        "-Xmx512M",
+        *jvm_flags,
         "-cp",
         cp,
         "EtalonReplayRunner",
@@ -485,6 +877,11 @@ def run_single_replay(
         "--layout",
         str(layout),
     ]
+    if os.name != "nt" and cpu_mask:
+        taskset_bin = shutil.which("taskset")
+        if taskset_bin:
+            mask_str = ",".join(str(int(c)) for c in cpu_mask)
+            cmd = [taskset_bin, "-c", mask_str, *cmd]
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -889,8 +1286,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     mode_group.add_argument(
         "--full",
+        "--all",
+        dest="full",
         action="store_true",
-        help="Run all 12 sessions in sessions_highrate/.",
+        help="Run all sessions in sessions_highrate/.",
     )
     parser.add_argument(
         "--recordings",
@@ -916,16 +1315,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=(
             "Explicit worker override (default: dynamic CPU/RAM guardrail: "
-            "max(1, cpus-4) on Windows or max(1, cpus-2) on Linux, capped to keep >= 6.0 GB RAM free)."
+            "max(1, cpus-4) on Windows with >= 10.0 GB RAM free, or >= 2 cores free on Linux/Spark)."
         ),
     )
     parser.add_argument(
         "--max-speed",
         action="store_true",
         help=(
-            "Bypass the 6.0 GB RAM reserve and use all logical cores on Windows "
-            "or max(1, cpus-1) on Linux/Spark."
+            "Bypass the RAM reserve and use all logical cores on Windows "
+            "(strictly keeps >= 2 cores free on Linux/Spark)."
         ),
+    )
+    parser.add_argument(
+        "--jvm-prop",
+        action="append",
+        default=None,
+        help="Repeatable extra JVM system property passed as -D<prop> to EtalonReplayRunner (e.g. probe.seated=false).",
     )
     parser.add_argument(
         "--cache-dir",
@@ -996,11 +1401,12 @@ def main(argv: list[str] | None = None) -> int:
     layouts = [9, 6] if args.layout == "both" else [int(args.layout)]
 
     # Schedule largest captures first (LPT) across worker threads for minimal wall time
-    jobs: list[tuple[Path, int, int]] = []
+    jobs: list[tuple[Path, int, int, int]] = []
     for rec in recordings:
         sz = rec.stat().st_size
+        est_f = estimate_slimebin_frames(sz)
         for lay in layouts:
-            jobs.append((rec, lay, sz))
+            jobs.append((rec, lay, sz, est_f))
     jobs.sort(key=lambda x: (-x[2], x[0].name, -x[1]))
 
     workers, ram_note = bound_workers(
@@ -1008,43 +1414,132 @@ def main(argv: list[str] | None = None) -> int:
         len(jobs),
         max_speed=bool(args.max_speed),
     )
+    topo = discover_linux_big_little_cpus(min_free_cores=2)
+    extra_jvm_props = list(args.jvm_prop or [])
     compile_note = "recompiled" if recompiled else "cached"
+    topo_note = ""
+    if topo["asymmetric"]:
+        topo_note = (
+            f" | topology=big({len(topo['big_cpus'])})+little({len(topo['little_cpus'])}) "
+            f"[free>={topo['free_cores_total']}, src={topo['source']}]"
+        )
     print(
         f"[EtalonCheck] mode={mode_name} | captures={len(recordings)} | layouts={layouts} | "
-        f"stride={args.stride} | workers={workers} ({ram_note}) | runner={compile_note} ({jdk_desc})"
+        f"stride={args.stride} | workers={workers} ({ram_note}){topo_note} | runner={compile_note} ({jdk_desc})"
     )
     print(f"[EtalonCheck] jar={jar_path} | events={events_path}")
 
     registry = _ProcessRegistry()
     results_map: dict[tuple[str, int], dict[str, Any]] = {}
 
-    tmp_parent: Path | None = None
-    if os.name != "nt":
-        tmp_parent = PROJ_ROOT / "to_delete"
-        tmp_parent.mkdir(parents=True, exist_ok=True)
+    tmp_parent = PROJ_ROOT / "to_delete" / "_tmp_etalon_out"
+    tmp_parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="slimevr_etalon_out_", dir=tmp_parent) as tmp_dir_str:
         tmp_out_dir = Path(tmp_dir_str)
         try:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                fut_map = {
-                    pool.submit(
-                        run_single_replay,
-                        rec,
-                        lay,
-                        args.stride,
-                        events_path,
-                        jar_path,
-                        cache_dir,
-                        java_path,
-                        tmp_out_dir,
-                        registry,
-                    ): (rec, lay)
-                    for rec, lay, _ in jobs
-                }
-                for fut in as_completed(fut_map):
-                    rec, lay = fut_map[fut]
-                    rep = fut.result()
-                    results_map[(rec.name, lay)] = rep
+            job_dicts = [
+                {"rec": rec, "layout": lay, "size": sz, "est_frames": est_f}
+                for rec, lay, sz, est_f in jobs
+            ]
+            if topo["asymmetric"]:
+                plan = build_spark_partitioned_plan(
+                    job_dicts,
+                    big_cpus=topo["big_cpus"],
+                    little_cpus=topo["little_cpus"],
+                    max_workers=workers,
+                    long_frame_thresh=LONG_CLIP_FRAME_THRESH,
+                )
+                total_conc = max(1, plan["big_workers"] + plan["lit_workers"])
+                big_pool = ThreadPoolExecutor(max_workers=max(1, plan["big_workers"])) if plan["big_items"] else None
+                lit_pool = ThreadPoolExecutor(max_workers=max(1, plan["lit_workers"])) if plan["lit_items"] else None
+                try:
+                    fut_map: dict[Any, tuple[Path, int]] = {}
+                    if big_pool is not None:
+                        for it in plan["big_items"]:
+                            fut = big_pool.submit(
+                                run_single_replay,
+                                it["rec"],
+                                it["layout"],
+                                args.stride,
+                                events_path,
+                                jar_path,
+                                cache_dir,
+                                java_path,
+                                tmp_out_dir,
+                                registry,
+                                it["replay_threads"],
+                                total_conc,
+                                extra_jvm_props,
+                                plan["big_cpus"],
+                            )
+                            fut_map[fut] = (it["rec"], it["layout"])
+                    if lit_pool is not None:
+                        for it in plan["lit_items"]:
+                            fut = lit_pool.submit(
+                                run_single_replay,
+                                it["rec"],
+                                it["layout"],
+                                args.stride,
+                                events_path,
+                                jar_path,
+                                cache_dir,
+                                java_path,
+                                tmp_out_dir,
+                                registry,
+                                it["replay_threads"],
+                                total_conc,
+                                extra_jvm_props,
+                                plan["little_cpus"],
+                            )
+                            fut_map[fut] = (it["rec"], it["layout"])
+                    for fut in as_completed(fut_map):
+                        rec, lay = fut_map[fut]
+                        results_map[(rec.name, lay)] = fut.result()
+                finally:
+                    if big_pool is not None:
+                        big_pool.shutdown(wait=True)
+                    if lit_pool is not None:
+                        lit_pool.shutdown(wait=True)
+            else:
+                logical_cpus = os.cpu_count() or 1
+                if os.name == "nt":
+                    cpu_cap = logical_cpus if args.max_speed else max(1, logical_cpus - 4)
+                    cpu_mask: list[int] | None = None
+                else:
+                    usable = topo["usable_cpus"]
+                    cpu_cap = len(usable) if usable else max(1, logical_cpus - 2)
+                    cpu_mask = usable if (usable and topo["reserved_cpus"]) else None
+                thread_list = assign_homogeneous_replay_threads(
+                    job_dicts,
+                    workers=workers,
+                    cpu_cap=cpu_cap,
+                    long_frame_thresh=LONG_CLIP_FRAME_THRESH,
+                    top_k_long=0,
+                )
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    fut_map = {
+                        pool.submit(
+                            run_single_replay,
+                            it["rec"],
+                            it["layout"],
+                            args.stride,
+                            events_path,
+                            jar_path,
+                            cache_dir,
+                            java_path,
+                            tmp_out_dir,
+                            registry,
+                            t_req,
+                            workers,
+                            extra_jvm_props,
+                            cpu_mask,
+                        ): (it["rec"], it["layout"])
+                        for it, t_req in zip(job_dicts, thread_list)
+                    }
+                    for fut in as_completed(fut_map):
+                        rec, lay = fut_map[fut]
+                        rep = fut.result()
+                        results_map[(rec.name, lay)] = rep
         except KeyboardInterrupt:
             registry.terminate_all()
             print("\n[EtalonCheck] Interrupted; terminated active JVM workers.", file=sys.stderr)
