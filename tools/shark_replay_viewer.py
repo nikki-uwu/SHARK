@@ -824,13 +824,27 @@ def _read_companion_meta_json(slimebin_path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _imu_slot_active_in_meta(entry: Any) -> bool:
+    """Return True if an imuTrackers entry is active (supports legacy and SHARK-HRR-v1 .meta.json)."""
+    if not isinstance(entry, dict):
+        return False
+    conn = entry.get("connected")
+    if isinstance(conn, bool):
+        return conn
+    tid = entry.get("trackerId")
+    if isinstance(tid, str) and tid.strip():
+        return True
+    name = entry.get("name")
+    return isinstance(name, str) and bool(name.strip())
+
+
 def _detect_topology(slimebin_path: Path, meta_obj: dict[str, Any] | None) -> tuple[list[bool], str, int, bool]:
     """Detect active IMU slots [9], topology label (6T/7T/9T), EtalonReplayRunner layout (6|9), and mode_6t."""
     slot_present: list[bool] | None = None
     if isinstance(meta_obj, dict):
         imu_list = meta_obj.get("imuTrackers")
         if isinstance(imu_list, list) and len(imu_list) == 9:
-            cand = [bool(isinstance(e, dict) and str(e.get("name", "")).strip()) for e in imu_list]
+            cand = [_imu_slot_active_in_meta(e) for e in imu_list]
             if any(cand):
                 slot_present = cand
 
@@ -1224,7 +1238,11 @@ def _extract_calibration_fallback_from_meta(
             for item in imu_list:
                 if not isinstance(item, dict):
                     continue
-                t_str = str(item.get("imuType", "")).strip()
+                conn = item.get("connected")
+                if isinstance(conn, bool) and not conn:
+                    continue
+                raw_t = item.get("imuType")
+                t_str = raw_t.strip() if isinstance(raw_t, str) else ""
                 if not t_str:
                     continue
                 norm_t = "ICM-45686" if t_str.upper() == "ICM45686" else t_str

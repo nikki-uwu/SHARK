@@ -39,6 +39,7 @@ import kotlin.Unit;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -122,6 +123,9 @@ public final class EtalonReplayRunner {
         "LEFT_UPPER_LEG", "RIGHT_UPPER_LEG",
         "LEFT_LOWER_LEG", "RIGHT_LOWER_LEG",
         "LEFT_UPPER_ARM", "RIGHT_UPPER_ARM"
+    };
+    private static final String[] TRACE_SLOT_NAMES = {
+        "hip", "waist", "chest", "l_th", "r_th", "l_sh", "r_sh", "l_ua", "r_ua"
     };
 
     private static final int[] SLOTS_9T = {0, 1, 2, 3, 4, 5, 6, 7, 8};
@@ -449,6 +453,18 @@ public final class EtalonReplayRunner {
         double uprightWalkDurationS;
     }
 
+    private static final class TraceConfig {
+        final double startS, endS, hz, minStepS;
+        final Path outPath;
+        TraceConfig(double startS, double endS, double hz, Path outPath) {
+            this.startS = startS;
+            this.endS = endS;
+            this.hz = hz;
+            this.minStepS = 1.0 / hz;
+            this.outPath = outPath;
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Main Entry Point
     // -------------------------------------------------------------------------
@@ -469,6 +485,9 @@ public final class EtalonReplayRunner {
         Path dumpPosePath = null;
         Path dumpStatusPath = null;
         Path calibEvalDir = null;
+        String traceWindowRaw = null;
+        double traceHz = 10.0;
+        Path traceOutPath = null;
         boolean heapBallastCheck = false;
         boolean heapBallastChild = false;
         boolean noLegTweaks = false;
@@ -483,6 +502,9 @@ public final class EtalonReplayRunner {
                 case "--out" -> outPath = Paths.get(args[++i]);
                 case "--dump-live-pose", "--dump-live-pose-v2" -> dumpPosePath = Paths.get(args[++i]);
                 case "--dump-status-json" -> dumpStatusPath = Paths.get(args[++i]);
+                case "--trace-window" -> traceWindowRaw = args[++i];
+                case "--trace-hz" -> traceHz = Double.parseDouble(args[++i]);
+                case "--trace-out" -> traceOutPath = Paths.get(args[++i]);
                 case "--calib-eval" -> calibEvalDir = Paths.get(args[++i]);
                 case "--heap-ballast-check" -> heapBallastCheck = true;
                 case "--heap-ballast-child" -> heapBallastChild = true;
@@ -527,11 +549,16 @@ public final class EtalonReplayRunner {
             }
             return;
         }
-        if (slimebinPath == null || (dumpPosePath == null && (eventsPath == null || outPath == null))) {
+        TraceConfig traceCfg = (traceWindowRaw != null)
+            ? parseTraceConfig(traceWindowRaw, traceHz, traceOutPath, dumpPosePath, outPath)
+            : null;
+        if (slimebinPath == null || (traceCfg == null && dumpPosePath == null && (eventsPath == null || outPath == null))) {
             System.err.println(
                 "Usage: EtalonReplayRunner --slimebin <path> --events <events.csv> --out <out.json> "
-                + "[--dump-live-pose <out.bin>] [--dump-status-json <out.json>] [--stride 1] [--layout 9|6] "
-                + "[--no-leg-tweaks] [--warm-start] | --calib-eval <sessions_dir> --out <calib.json> [--heap-ballast-check]"
+                + "[--dump-live-pose <out.bin>] [--dump-status-json <out.json>] "
+                + "[--trace-window <t0:t1> [--trace-hz 10.0] [--trace-out <out.csv>]] "
+                + "[--stride 1] [--layout 9|6] [--no-leg-tweaks] [--warm-start] "
+                + "| --calib-eval <sessions_dir> --out <calib.json> [--heap-ballast-check]"
             );
             System.exit(2);
         }
@@ -559,7 +586,7 @@ public final class EtalonReplayRunner {
 
         Map<String, Object> report = runReplay(
             slimebinPath, recName, metaNode, resetMap, matchingEvents, pre,
-            stride, layout, tWallStart, dumpPosePath, dumpStatusPath, !noLegTweaks, warmStart
+            stride, layout, tWallStart, dumpPosePath, dumpStatusPath, !noLegTweaks, warmStart, traceCfg
         );
 
         if (outPath != null) {
@@ -592,6 +619,16 @@ public final class EtalonReplayRunner {
                 report.get("fps"),
                 report.get("server_version"),
                 dumpPosePath
+            );
+        } else if (traceCfg != null) {
+            System.out.printf(
+                "[EtalonReplayRunner] %s (layout=%dT, stride=%d): %d frames in %.2f s (%.0f fps) | ver=%s | trace=%.2f:%.2f@%.1fHz -> %s%n",
+                recName, layout, stride,
+                report.get("n_frames_replayed"),
+                report.get("elapsed_s"),
+                report.get("fps"),
+                report.get("server_version"),
+                traceCfg.startS, traceCfg.endS, traceCfg.hz, traceCfg.outPath
             );
         }
     }
@@ -1485,7 +1522,8 @@ public final class EtalonReplayRunner {
         Path dumpPosePath,
         Path dumpStatusPath,
         boolean legTweaksEnabled,
-        boolean warmStart
+        boolean warmStart,
+        TraceConfig traceCfg
     ) throws Throwable {
         final int[] activeSlots = (layout == 6) ? SLOTS_6T : SLOTS_9T;
         final boolean isSixTracker = (layout == 6);
@@ -1832,6 +1870,19 @@ public final class EtalonReplayRunner {
             dumpOut.write(dumpHdr);
             dumpFrameBuf = new byte[DUMP_RECORD_BYTES];
             dumpBb = ByteBuffer.wrap(dumpFrameBuf).order(ByteOrder.LITTLE_ENDIAN);
+        }
+
+        BufferedWriter traceOut = null;
+        StringBuilder traceLineSb = null;
+        boolean traceHasEmitted = false;
+        double lastTraceT = 0.0;
+        if (traceCfg != null) {
+            if (traceCfg.outPath.getParent() != null) {
+                Files.createDirectories(traceCfg.outPath.getParent());
+            }
+            traceOut = Files.newBufferedWriter(traceCfg.outPath, StandardCharsets.US_ASCII);
+            traceLineSb = new StringBuilder(1024);
+            writeTraceCsvHeader(traceOut);
         }
 
         try {
@@ -2912,6 +2963,19 @@ public final class EtalonReplayRunner {
                             );
                         }
 
+                        if (traceOut != null && tS >= traceCfg.startS && tS <= traceCfg.endS) {
+                            if (!traceHasEmitted || (tS - lastTraceT) >= traceCfg.minStepS - 1e-6) {
+                                writeTraceCsvRow(
+                                    traceOut, traceLineSb,
+                                    tS, fIdx, rc, hnx, hny, hnz, hnw, hpy,
+                                    ah, strap, poseGuard, bgRef, bgRefEnabled, parallelBgRef, curBgRes,
+                                    rAdj, curApp, activeEdgeFlags, edgeParentIdx, edgeChildIdx
+                                );
+                                lastTraceT = tS;
+                                traceHasEmitted = true;
+                            }
+                        }
+
                         System.arraycopy(curApp, 0, prevFrameApp, 0, N_IMUS);
                         hasPrevFrameApp = true;
                     }
@@ -2972,6 +3036,14 @@ public final class EtalonReplayRunner {
                     dumpOut = null;
                 }
             }
+            if (traceOut != null) {
+                try {
+                    traceOut.flush();
+                } finally {
+                    traceOut.close();
+                    traceOut = null;
+                }
+            }
             if (parallelSwap && dumpPosePath != null && swapWorker != null && !swapWorker.activeIntervals.isEmpty()) {
                 patchSwapActiveBit29(dumpPosePath, swapWorker.activeIntervals);
             }
@@ -2992,14 +3064,27 @@ public final class EtalonReplayRunner {
                     Thread.currentThread().interrupt();
                 }
             }
-            if (dumpOut != null) {
+            try {
+                if (dumpOut != null) {
+                    try {
+                        dumpOut.flush();
+                    } finally {
+                        dumpOut.close();
+                    }
+                }
+            } finally {
                 try {
-                    dumpOut.flush();
+                    if (traceOut != null) {
+                        try {
+                            traceOut.flush();
+                        } finally {
+                            traceOut.close();
+                        }
+                    }
                 } finally {
-                    dumpOut.close();
+                    mgr.shutdown();
                 }
             }
-            mgr.shutdown();
         }
 
         List<Map<String, Object>> eventResultsJson = new ArrayList<>(eventTrackers.size());
@@ -4280,6 +4365,100 @@ public final class EtalonReplayRunner {
         bb.putFloat(1284, skel.getLegTweaks().getStandingBlendForTest());
 
         out.write(buf, 0, DUMP_RECORD_BYTES);
+    }
+
+    private static TraceConfig parseTraceConfig(
+        String rawWindow, double rawHz, Path traceOutPath, Path dumpPosePath, Path outPath
+    ) {
+        String[] parts = rawWindow.split(":", -1);
+        if (parts.length != 2) {
+            throw new IllegalArgumentException("Invalid --trace-window (expected t0:t1): " + rawWindow);
+        }
+        double t0 = Double.parseDouble(parts[0].trim());
+        double t1 = Double.parseDouble(parts[1].trim());
+        if (!Double.isFinite(t0) || !Double.isFinite(t1) || t0 > t1) {
+            throw new IllegalArgumentException("Invalid --trace-window bounds (expected finite t0 <= t1): " + rawWindow);
+        }
+        if (!Double.isFinite(rawHz) || rawHz <= 0.0) {
+            throw new IllegalArgumentException("--trace-hz must be finite and > 0, got " + rawHz);
+        }
+        double clampedHz = Math.max(0.1, Math.min(200.0, rawHz));
+        Path resolvedOut = traceOutPath;
+        if (resolvedOut == null) {
+            if (dumpPosePath != null) resolvedOut = Paths.get(dumpPosePath.toString() + ".trace.csv");
+            else if (outPath != null) resolvedOut = Paths.get(outPath.toString() + ".trace.csv");
+            else throw new IllegalArgumentException("--trace-out is required when --trace-window is set without --dump-live-pose");
+        }
+        return new TraceConfig(t0, t1, clampedHz, resolvedOut);
+    }
+
+    private static void writeTraceCsvHeader(BufferedWriter out) throws IOException {
+        StringBuilder sb = new StringBuilder(1024);
+        sb.append("t_s,frame,rc,hmd_yaw_deg,hmd_y_m,paused_posture,sideways_gaze,bg_seq,k9_damped_count");
+        for (String s : TRACE_SLOT_NAMES) {
+            sb.append(",raw_yaw_").append(s)
+              .append(",applied_yaw_").append(s)
+              .append(",online_yaw_").append(s)
+              .append(",bg_delta_").append(s)
+              .append(",strap_green_").append(s)
+              .append(",disturbed_").append(s);
+        }
+        sb.append('\n');
+        out.write(sb.toString());
+    }
+
+    private static boolean isSlotStrapGreen(
+        OnlineTrackerPositionEstimator strap, boolean[] activeEdgeFlags,
+        int[] edgeParentIdx, int[] edgeChildIdx, int slot
+    ) {
+        for (int e = 0; e < TOTAL_EDGE_SLOTS; e++) {
+            if (!activeEdgeFlags[e]) continue;
+            if (((slot == 0 && edgeParentIdx[e] == 0) || (slot > 0 && edgeChildIdx[e] == slot)) && strap.isEdgeGreen(e)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static double cleanTraceDouble(double val) {
+        return (Double.isFinite(val) && Math.abs(val) >= 1e-9) ? val : 0.0;
+    }
+
+    private static void writeTraceCsvRow(
+        BufferedWriter out, StringBuilder sb, double tS, int fIdx, int rc,
+        float hnx, float hny, float hnz, float hnw, float hpy,
+        AutoHeadingRecovery ah, OnlineTrackerPositionEstimator strap,
+        HighDisturbanceTrackerFilter poseGuard, BackgroundReferenceEstimator bgRef,
+        boolean bgRefEnabled, boolean parallelBgRef,
+        BackgroundReferenceEstimator.BackgroundReferenceResult curBgRes,
+        double[] rAdj, double[] curApp, boolean[] activeEdgeFlags,
+        int[] edgeParentIdx, int[] edgeChildIdx
+    ) throws IOException {
+        double hmdYawDeg = IkMath.hmdYawRad(hnx, hny, hnz, hnw) * RAD_TO_DEG;
+        long bgSeq = 0L;
+        if (bgRefEnabled) {
+            BackgroundReferenceEstimator.BackgroundReferenceResult br = parallelBgRef ? curBgRes : bgRef.getLatestResult();
+            if (br != null && br.valid) bgSeq = br.solveSeq;
+        }
+        double[] bgDelta9 = ah.getBgDeltaDegCopyForTest$core();
+
+        sb.setLength(0);
+        sb.append(String.format(
+            Locale.US, "%.6f,%d,%d,%.3f,%.4f,%d,%d,%d,%d",
+            cleanTraceDouble(tS), fIdx, rc, cleanTraceDouble(hmdYawDeg), cleanTraceDouble(hpy),
+            ah.isPausedPosture() ? 1 : 0, ah.isSidewaysGaze() ? 1 : 0, bgSeq, poseGuard.getLatestDampedCount()
+        ));
+        for (int k = 0; k < N_IMUS; k++) {
+            double rawYaw = cleanTraceDouble(IkMath.verticalYawDegFromMat3(rAdj, k * 9));
+            double appYaw = cleanTraceDouble(curApp[k]);
+            double onlYaw = cleanTraceDouble(ah.getOnlineAppliedYawDeg(k));
+            double bgD = cleanTraceDouble((bgDelta9 != null && k < bgDelta9.length) ? bgDelta9[k] : 0.0);
+            int grn = isSlotStrapGreen(strap, activeEdgeFlags, edgeParentIdx, edgeChildIdx, k) ? 1 : 0;
+            int dst = poseGuard.isSlotDisturbed(k) ? 1 : 0;
+            sb.append(String.format(Locale.US, ",%.3f,%.3f,%.3f,%.3f,%d,%d", rawYaw, appYaw, onlYaw, bgD, grn, dst));
+        }
+        sb.append('\n');
+        out.write(sb.toString());
     }
 
     private static List<Double> roundArray(double[] arr, int decimals) {
