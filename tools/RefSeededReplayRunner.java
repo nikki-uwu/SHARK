@@ -549,7 +549,8 @@ public final class RefSeededReplayRunner {
         JsonNode metaNode = Files.exists(metaPath) ? mapper.readTree(metaPath.toFile()) : null;
         Map<Integer, String> resetTypes = loadResetTypes(slimebinPath, mapper);
 
-        // Read t0Ns from frame 0 via RandomAccessFile
+        // Read t0Ns from frame 0 and prescan [fStart, fLast] frame flags for real VR controller presence
+        // (mirrors EtalonReplayRunner's frame-flag prescan instead of blindly trusting meta.json connected:false)
         long fileLen = Files.size(slimebinPath);
         int nTotal = (int) ((fileLen - HEADER_BYTES) / RECORD_BYTES);
         if (fStart < 0 || fStart >= nTotal) {
@@ -557,22 +558,66 @@ public final class RefSeededReplayRunner {
         }
         int fLast = Math.min(nTotal - 1, Math.max(fStart, fEnd));
         long t0Ns;
+        boolean anyLHandConn = false;
+        boolean anyRHandConn = false;
         try (RandomAccessFile raf = new RandomAccessFile(slimebinPath.toFile(), "r")) {
             raf.seek(HEADER_BYTES);
             byte[] b8 = new byte[8];
             raf.readFully(b8);
             t0Ns = ByteBuffer.wrap(b8).order(ByteOrder.LITTLE_ENDIAN).getLong(0);
+
+            final int scanChunkFrames = 4096;
+            byte[] scanBuf = new byte[scanChunkFrames * RECORD_BYTES];
+            raf.seek(HEADER_BYTES + (long) fStart * RECORD_BYTES);
+            int rem = (fLast - fStart) + 1;
+            while (rem > 0 && (!anyLHandConn || !anyRHandConn)) {
+                int batch = Math.min(scanChunkFrames, rem);
+                int toRead = batch * RECORD_BYTES;
+                raf.readFully(scanBuf, 0, toRead);
+                ByteBuffer sbb = ByteBuffer.wrap(scanBuf, 0, toRead).order(ByteOrder.LITTLE_ENDIAN);
+                for (int b = 0; b < batch; b++) {
+                    int base = b * RECORD_BYTES;
+                    int fl = sbb.getInt(base + 16);
+                    if (!anyLHandConn && (fl & (1 << 13)) != 0) {
+                        float lx = sbb.getFloat(base + 56);
+                        float ly = sbb.getFloat(base + 60);
+                        float lz = sbb.getFloat(base + 64);
+                        if (Float.isFinite(lx) && Float.isFinite(ly) && Float.isFinite(lz)
+                            && (lx * lx + ly * ly + lz * lz) > 1e-8f) {
+                            anyLHandConn = true;
+                        }
+                    }
+                    if (!anyRHandConn && (fl & (1 << 14)) != 0) {
+                        float rx = sbb.getFloat(base + 88);
+                        float ry = sbb.getFloat(base + 92);
+                        float rz = sbb.getFloat(base + 96);
+                        if (Float.isFinite(rx) && Float.isFinite(ry) && Float.isFinite(rz)
+                            && (rx * rx + ry * ry + rz * rz) > 1e-8f) {
+                            anyRHandConn = true;
+                        }
+                    }
+                    if (anyLHandConn && anyRHandConn) break;
+                }
+                rem -= batch;
+            }
         }
 
-        // Build HumanSkeleton + Trackers faithfully from .meta.json
+        // Build HumanSkeleton + Trackers with exact production hand-tracker parity:
+        //  - Only attach lHandTracker/rHandTracker to skeleton when assigned in .meta.json
+        //    (so unassigned controllers never perturb TinyOri 0..6 or arm mode).
+        //  - When unassigned (!meta*HandConn) yet present in .slimebin frames (any*HandConn), still
+        //    instantiate & update the SteamVR controller tracker and expose it via HighRateRecorder
+        //    fallbackTrackersOverride so BackgroundReferenceEstimator consumes live controllers.
         Map<SkeletonConfigOffsets, Float> offsetsMap = buildOffsetsMap(metaNode);
         boolean hasNativeMeta = metaNode != null && metaNode.has("nativeDevices") && metaNode.get("nativeDevices").isArray();
-        boolean metaLHandConn = hasNativeMeta && isHandConnectedInMeta(metaNode, "LEFT_HAND", 1);
-        boolean metaRHandConn = hasNativeMeta && isHandConnectedInMeta(metaNode, "RIGHT_HAND", 2);
+        boolean metaLHandConn = hasNativeMeta ? isHandConnectedInMeta(metaNode, "LEFT_HAND", 1) : anyLHandConn;
+        boolean metaRHandConn = hasNativeMeta ? isHandConnectedInMeta(metaNode, "RIGHT_HAND", 2) : anyRHandConn;
 
         Tracker headTracker = makeTracker(0, "HEAD", TrackerPosition.HEAD, true, false, true);
-        Tracker lHandTracker = metaLHandConn ? makeTracker(10, "LEFT_HAND", TrackerPosition.LEFT_HAND, true, false, false) : null;
-        Tracker rHandTracker = metaRHandConn ? makeTracker(11, "RIGHT_HAND", TrackerPosition.RIGHT_HAND, true, false, false) : null;
+        Tracker lHandTracker = anyLHandConn
+            ? makeTracker(10, "LEFT_HAND", TrackerPosition.LEFT_HAND, true, false, false) : null;
+        Tracker rHandTracker = anyRHandConn
+            ? makeTracker(11, "RIGHT_HAND", TrackerPosition.RIGHT_HAND, true, false, false) : null;
 
         TrackerPosition[] imuPositions = {
             TrackerPosition.HIP, TrackerPosition.WAIST, TrackerPosition.CHEST,
@@ -584,10 +629,17 @@ public final class RefSeededReplayRunner {
         Tracker[] imuSkel = new Tracker[N_IMUS];
         Tracker[] imuRaw = new Tracker[N_IMUS];
         List<Tracker> skelTrackersList = new ArrayList<>();
+        List<Tracker> unassignedHands = new ArrayList<>();
         List<Tracker> rawBodyList = new ArrayList<>();
         skelTrackersList.add(headTracker);
-        if (lHandTracker != null) skelTrackersList.add(lHandTracker);
-        if (rHandTracker != null) skelTrackersList.add(rHandTracker);
+        if (lHandTracker != null) {
+            if (metaLHandConn) skelTrackersList.add(lHandTracker);
+            else unassignedHands.add(lHandTracker);
+        }
+        if (rHandTracker != null) {
+            if (metaRHandConn) skelTrackersList.add(rHandTracker);
+            else unassignedHands.add(rHandTracker);
+        }
 
         for (int j = 0; j < N_IMUS; j++) {
             boolean active = !isSixTracker || (j != 1 && j != 7 && j != 8);
@@ -601,6 +653,9 @@ public final class RefSeededReplayRunner {
 
         HumanPoseManager hpm = new HumanPoseManager(skelTrackersList, offsetsMap);
         HumanSkeleton skel = hpm.getSkeleton();
+        if (!unassignedHands.isEmpty()) {
+            skel.getHighRateRecorder().setFallbackTrackersOverride(unassignedHands);
+        }
 
         JsonNode cfgNode = (metaNode != null) ? metaNode.get("config") : null;
         JsonNode togglesNode = (cfgNode != null) ? cfgNode.get("toggles") : null;

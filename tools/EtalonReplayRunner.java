@@ -787,8 +787,24 @@ public final class EtalonReplayRunner {
                     res.tLastNs = nano;
 
                     int flags = bb.getInt(base + 16);
-                    if ((flags & (1 << 13)) != 0) res.anyLHandConn = true;
-                    if ((flags & (1 << 14)) != 0) res.anyRHandConn = true;
+                    if (!res.anyLHandConn && (flags & (1 << 13)) != 0) {
+                        float lx = bb.getFloat(base + 56);
+                        float ly = bb.getFloat(base + 60);
+                        float lz = bb.getFloat(base + 64);
+                        if (Float.isFinite(lx) && Float.isFinite(ly) && Float.isFinite(lz)
+                            && (lx * lx + ly * ly + lz * lz) > 1e-8f) {
+                            res.anyLHandConn = true;
+                        }
+                    }
+                    if (!res.anyRHandConn && (flags & (1 << 14)) != 0) {
+                        float rx = bb.getFloat(base + 88);
+                        float ry = bb.getFloat(base + 92);
+                        float rz = bb.getFloat(base + 96);
+                        if (Float.isFinite(rx) && Float.isFinite(ry) && Float.isFinite(rz)
+                            && (rx * rx + ry * ry + rz * rz) > 1e-8f) {
+                            res.anyRHandConn = true;
+                        }
+                    }
 
                     int rc = bb.getInt(base + 20);
                     if (fIdx == 0) {
@@ -1487,10 +1503,16 @@ public final class EtalonReplayRunner {
             ? isHandConnectedInMeta(metaNode, "RIGHT_HAND", 2)
             : pre.anyRHandConn;
 
+        // Exact production hand-tracker parity:
+        //  - Only attach lHandTracker/rHandTracker to skeleton (skeleton.leftHandTracker/rightHandTracker)
+        //    when assigned in .meta.json (so unassigned controllers never perturb TinyOri 0..6 or arm mode).
+        //  - When unassigned (!meta*HandConn) yet present in .slimebin frames (pre.any*HandConn), still
+        //    instantiate & update the SteamVR controller tracker and expose it via HighRateRecorder
+        //    fallbackTrackersOverride (plus BgRefProducerWorker) identically to production SlimeVR.
         Tracker headTracker = makeTracker(0, "HEAD", TrackerPosition.HEAD, true, false, true);
-        Tracker lHandTracker = (metaLHandConn && pre.anyLHandConn)
+        Tracker lHandTracker = pre.anyLHandConn
             ? makeTracker(10, "LEFT_HAND", TrackerPosition.LEFT_HAND, true, false, false) : null;
-        Tracker rHandTracker = (metaRHandConn && pre.anyRHandConn)
+        Tracker rHandTracker = pre.anyRHandConn
             ? makeTracker(11, "RIGHT_HAND", TrackerPosition.RIGHT_HAND, true, false, false) : null;
 
         TrackerPosition[] imuPositions = {
@@ -1503,10 +1525,17 @@ public final class EtalonReplayRunner {
         Tracker[] imuSkel = new Tracker[N_IMUS];
         Tracker[] imuRaw = new Tracker[N_IMUS];
         List<Tracker> skelTrackersList = new ArrayList<>();
+        List<Tracker> unassignedHands = new ArrayList<>();
         List<Tracker> rawBodyList = new ArrayList<>();
         skelTrackersList.add(headTracker);
-        if (lHandTracker != null) skelTrackersList.add(lHandTracker);
-        if (rHandTracker != null) skelTrackersList.add(rHandTracker);
+        if (lHandTracker != null) {
+            if (metaLHandConn) skelTrackersList.add(lHandTracker);
+            else unassignedHands.add(lHandTracker);
+        }
+        if (rHandTracker != null) {
+            if (metaRHandConn) skelTrackersList.add(rHandTracker);
+            else unassignedHands.add(rHandTracker);
+        }
 
         for (int j = 0; j < N_IMUS; j++) {
             boolean active = !isSixTracker || (j != 1 && j != 7 && j != 8);
@@ -1520,6 +1549,9 @@ public final class EtalonReplayRunner {
 
         HumanPoseManager hpm = new HumanPoseManager(skelTrackersList, offsetsMap);
         HumanSkeleton skel = hpm.getSkeleton();
+        if (!unassignedHands.isEmpty()) {
+            skel.getHighRateRecorder().setFallbackTrackersOverride(unassignedHands);
+        }
 
         // Apply .meta.json skeleton toggles & LegTweaks configuration faithfully
         JsonNode cfgNode = (metaNode != null) ? metaNode.get("config") : null;
