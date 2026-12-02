@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "generated_utc": "2026-12-02T03:28:02.982065+00:00",
+  "generated_utc": "2026-12-02T11:09:02.329287+00:00",
   "mode": "all_sessions",
   "layout": 9,
   "stride": 1,
@@ -3093,7 +3093,7 @@
       "rec_id": "rec_2026-11-23_095645.slimebin",
       "n_frames": 9828,
       "dur_s": 61.799,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi5_e_floor_abs_cm": 89.4122,
         "kpi5_e_floor_mean_cm": 74.5189,
@@ -3940,7 +3940,7 @@
       "rec_id": "rec_2026-11-23_095834.slimebin",
       "n_frames": 67185,
       "dur_s": 928.025,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 1.8365,
         "kpi2_b_pcb_err_mu_dpm": -0.0823,
@@ -5576,7 +5576,7 @@
       "rec_id": "rec_2026-11-23_102938.slimebin",
       "n_frames": 46617,
       "dur_s": 660.537,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi3_e_mount_max_deg": 8.5296,
         "kpi3_e_mount_mu_deg": 0.1138,
@@ -6980,7 +6980,7 @@
       "rec_id": "rec_2026-11-23_105837.slimebin",
       "n_frames": 76799,
       "dur_s": 475.242,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi3_e_mount_max_deg": 18.7281,
         "kpi3_e_mount_mu_deg": 1.4754,
@@ -8381,7 +8381,7 @@
       "rec_id": "rec_2026-11-23_214714.slimebin",
       "n_frames": 106245,
       "dur_s": 648.977,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 0.5014,
         "kpi2_b_pcb_err_mu_dpm": 0.5014,
@@ -9727,7 +9727,7 @@
       "rec_id": "rec_2026-11-23_230708.slimebin",
       "n_frames": 1099623,
       "dur_s": 6825.074,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 1.5845,
         "kpi2_b_pcb_err_mu_dpm": -0.2828,
@@ -11481,7 +11481,7 @@
       "rec_id": "rec_2026-11-24_032604.slimebin",
       "n_frames": 811605,
       "dur_s": 5033.064,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 8.267,
         "kpi2_b_pcb_err_mu_dpm": 0.1493,
@@ -13032,7 +13032,7 @@
       "rec_id": "rec_2026-11-25_020547.slimebin",
       "n_frames": 16165,
       "dur_s": 99.434,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi5_e_end_xyz_max_cm": 7.2744,
         "kpi5_e_end_xyz_mean_cm": 1.777,
@@ -14088,7 +14088,7 @@
       "rec_id": "rec_2026-11-25_025130.slimebin",
       "n_frames": 125879,
       "dur_s": 778.883,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi5_e_floor_abs_cm": 6.1498,
         "kpi5_e_floor_mean_cm": 1.8544,
@@ -15058,7 +15058,7 @@
       "rec_id": "rec_2026-11-25_031027.slimebin",
       "n_frames": 483769,
       "dur_s": 2977.5,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 3.687,
         "kpi2_b_pcb_err_mu_dpm": -0.6236,
@@ -16507,7 +16507,7 @@
       "rec_id": "rec_2026-11-25_043013.slimebin",
       "n_frames": 37774,
       "dur_s": 232.642,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi5_e_end_xyz_max_cm": 6.1562,
         "kpi5_e_end_xyz_mean_cm": 1.0734,
@@ -17588,7 +17588,7 @@
       "rec_id": "rec_2026-11-25_072652.slimebin",
       "n_frames": 604998,
       "dur_s": 3730.26,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 2.8058,
         "kpi2_b_pcb_err_mu_dpm": 0.5567,
@@ -19054,7 +19054,7 @@
       "rec_id": "rec_2026-11-26_034031.slimebin",
       "n_frames": 34810,
       "dur_s": 215.276,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi5_e_floor_abs_cm": 15.4469,
         "kpi5_e_floor_mean_cm": 11.573,
@@ -19898,7 +19898,7 @@
       "rec_id": "rec_2026-11-26_074153.slimebin",
       "n_frames": 48872,
       "dur_s": 301.935,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi3_e_mount_max_deg": 3.1421,
         "kpi3_e_mount_mu_deg": -1.1499,
@@ -20955,7 +20955,7 @@
       "rec_id": "rec_2026-11-26_231106.slimebin",
       "n_frames": 122950,
       "dur_s": 757.741,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 2.1874,
         "kpi2_b_pcb_err_mu_dpm": -1.0646,
@@ -22217,7 +22217,7 @@
       "rec_id": "rec_2026-11-26_234658.slimebin",
       "n_frames": 39212,
       "dur_s": 243.376,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi3_e_mount_max_deg": 4.3611,
         "kpi3_e_mount_mu_deg": -0.5672,
@@ -23367,7 +23367,7 @@
       "rec_id": "rec_2026-11-27_003453.slimebin",
       "n_frames": 102255,
       "dur_s": 629.896,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi3_e_mount_max_deg": 6.3054,
         "kpi3_e_mount_mu_deg": -1.2157,
@@ -24585,7 +24585,7 @@
       "rec_id": "rec_2026-11-27_031059.slimebin",
       "n_frames": 159028,
       "dur_s": 982.623,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi3_e_mount_max_deg": 3.0285,
         "kpi3_e_mount_mu_deg": -1.0673,
@@ -25735,7 +25735,7 @@
       "rec_id": "rec_2026-11-27_065729.slimebin",
       "n_frames": 358373,
       "dur_s": 2227.25,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 3.5338,
         "kpi2_b_pcb_err_mu_dpm": 0.1795,
@@ -27172,7 +27172,7 @@
       "rec_id": "rec_2026-11-28_060149.slimebin",
       "n_frames": 15920,
       "dur_s": 99.168,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi3_e_mount_max_deg": 15.9016,
         "kpi3_e_mount_mu_deg": -4.5311,
@@ -28366,7 +28366,7 @@
       "rec_id": "rec_2026-11-28_075537.slimebin",
       "n_frames": 158843,
       "dur_s": 986.984,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi3_e_mount_max_deg": 3.196,
         "kpi3_e_mount_mu_deg": -0.4781,
@@ -29623,7 +29623,7 @@
       "rec_id": "rec_2026-11-28_103616.slimebin",
       "n_frames": 58895,
       "dur_s": 366.697,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi3_e_mount_max_deg": 12.0503,
         "kpi3_e_mount_mu_deg": -3.8662,
@@ -30779,7 +30779,7 @@
       "rec_id": "rec_2026-11-28_120851.slimebin",
       "n_frames": 187078,
       "dur_s": 1162.333,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 0.4604,
         "kpi2_b_pcb_err_mu_dpm": -0.2488,
@@ -32096,7 +32096,7 @@
       "rec_id": "rec_2026-11-28_232252.slimebin",
       "n_frames": 195081,
       "dur_s": 1208.313,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 4.5171,
         "kpi2_b_pcb_err_mu_dpm": 0.5197,
@@ -33422,7 +33422,7 @@
       "rec_id": "rec_2026-11-28_234953.slimebin",
       "n_frames": 207618,
       "dur_s": 1288.64,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi3_e_mount_max_deg": 4.0956,
         "kpi3_e_mount_mu_deg": -3.0264,
@@ -34727,7 +34727,7 @@
       "rec_id": "rec_2026-11-29_004611.slimebin",
       "n_frames": 369146,
       "dur_s": 2287.53,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 1.7348,
         "kpi2_b_pcb_err_mu_dpm": -0.5384,
@@ -36337,7 +36337,7 @@
       "rec_id": "rec_2026-11-29_044516.slimebin",
       "n_frames": 17319,
       "dur_s": 107.508,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi5_e_floor_abs_cm": 4.9295,
         "kpi5_e_floor_mean_cm": 0.9521,
@@ -37209,7 +37209,7 @@
       "rec_id": "rec_2026-11-30_023041.slimebin",
       "n_frames": 430327,
       "dur_s": 2679.338,
-      "server_version": "2e5b10da",
+      "server_version": "b6df2f9d",
       "kpis": {
         "kpi2_b_pcb_err_max_dpm": 2.4221,
         "kpi2_b_pcb_err_mu_dpm": 0.405,
