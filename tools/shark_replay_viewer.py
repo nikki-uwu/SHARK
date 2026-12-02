@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import hashlib
+import io
 import json
 import math
 import os
@@ -29,6 +30,7 @@ import time
 import urllib.parse
 import uuid
 import webbrowser
+import zipfile
 from collections import OrderedDict
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -64,7 +66,44 @@ from run_etalon_check import build_replay_jvm_flags  # noqa: E402
 
 # Project directories (read-only caches + viewer_cache write root)
 SESSIONS_DIR = PROJ_ROOT / "sessions_highrate"
+USERS_SESSIONS_DIR = PROJ_ROOT / "sessions_users"
 REF_CACHE_DIR = PROJ_ROOT / "to_delete" / "ref_cache"
+
+RECORDING_SOURCES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "etalon",
+        "label": "Etalon",
+        "short_label": "Etalon",
+        "dir": SESSIONS_DIR,
+        "rel_dir": "sessions_highrate",
+        "legacy_unprefixed": True,
+    },
+    {
+        "id": "user1",
+        "label": "user1",
+        "short_label": "user1",
+        "dir": USERS_SESSIONS_DIR / "user1",
+        "rel_dir": "sessions_users/user1",
+        "legacy_unprefixed": False,
+    },
+    {
+        "id": "user2",
+        "label": "user2",
+        "short_label": "user2",
+        "dir": USERS_SESSIONS_DIR / "user2",
+        "rel_dir": "sessions_users/user2",
+        "legacy_unprefixed": False,
+    },
+    {
+        "id": "nikki_2h_staged",
+        "label": "Nikki 2h Staged",
+        "short_label": "Nikki 2h",
+        "dir": USERS_SESSIONS_DIR / "nikki_2h_staged",
+        "rel_dir": "sessions_users/nikki_2h_staged",
+        "legacy_unprefixed": False,
+    },
+)
+RECORDING_SOURCE_MAP: dict[str, dict[str, Any]] = {s["id"]: s for s in RECORDING_SOURCES}
 
 VIEWER_CACHE_DIR = PROJ_ROOT / "to_delete" / "viewer_cache"
 ETALON_CLASSES_DIR = VIEWER_CACHE_DIR / "etalon_classes"
@@ -72,6 +111,84 @@ LOCAL_REF_SEEDED_CLASSES_DIR = VIEWER_CACHE_DIR / "ref_seeded_classes"
 BUNDLES_CACHE_DIR = VIEWER_CACHE_DIR / "bundles"
 EQUALIZE_CACHE_DIR = VIEWER_CACHE_DIR / "equalize"
 ANNOTATIONS_PATH = VIEWER_CACHE_DIR / "annotations.json"
+RECORDING_TAGS_PATH = VIEWER_CACHE_DIR / "recording_tags.json"
+
+DEFAULT_TAG_CATALOG: tuple[dict[str, str], ...] = (
+    {
+        "id": "proportions_good",
+        "label": "Prop Good",
+        "group": "calib",
+        "description": "Verified successful PhysicsProportionsV2 or First-Time Setup solve.",
+    },
+    {
+        "id": "proportions_failed",
+        "label": "Prop Failed",
+        "group": "calib",
+        "description": "Failed, aborted, negatively controlled, or overshot proportions calibration.",
+    },
+    {
+        "id": "mounting_cal",
+        "label": "Mounting",
+        "group": "calib",
+        "description": "Dedicated auto-mounting, ski-squat mounting reset, or FTS mounting window.",
+    },
+    {
+        "id": "floor_mismatch",
+        "label": "Floor Issue",
+        "group": "issue",
+        "description": "Significant Guardian/playspace floor height offset or false floor-mismatch trigger.",
+    },
+    {
+        "id": "tracker_swap",
+        "label": "Swap/Glitch",
+        "group": "issue",
+        "description": "Tracker role swap, inverted/misplaced strap, HMD freeze/teleport, severe RF drop, or ref slip/bump.",
+    },
+    {
+        "id": "feet_issue",
+        "label": "Feet",
+        "group": "issue",
+        "description": "Foot-sticking, seated knee/foot skating, live physical foot-tracker twist, or below-floor feet.",
+    },
+    {
+        "id": "accel_inversion",
+        "label": "Accel Inv",
+        "group": "issue",
+        "description": "Firmware accel-vs-gyro frame inversion (e.g. R_z(180 deg) HIP misalignment).",
+    },
+    {
+        "id": "high_quality_walk",
+        "label": "HQ Walk",
+        "group": "motion",
+        "description": "Sustained upright room walking suitable for heading and strap observability.",
+    },
+    {
+        "id": "stairs",
+        "label": "Stairs",
+        "group": "motion",
+        "description": "Real multi-level stair descent and ascent with large vertical HMD displacement.",
+    },
+    {
+        "id": "lying",
+        "label": "Lying",
+        "group": "motion",
+        "description": "Floor, bed, or couch reclining/lying posture (PAUSED_POSTURE HOLD regime).",
+    },
+    {
+        "id": "kneeling",
+        "label": "Kneeling",
+        "group": "motion",
+        "description": "Two-knee or half-kneeling floor posture with horizontal shins.",
+    },
+    {
+        "id": "sitting",
+        "label": "Sitting",
+        "group": "motion",
+        "description": "Upright, slouched, or crossed-leg chair/bed-edge sitting posture.",
+    },
+)
+
+MOUNTING_SLOT_NAMES_7: tuple[str, ...] = ("HIP", "WAIST", "CHEST", "L_TH", "R_TH", "L_SH", "R_SH")
 
 VENDOR_DIR = TOOLS_DIR / "vendor"
 AVATAR_DIR = VIEWER_CACHE_DIR / "avatar"
@@ -106,6 +223,9 @@ _SERVER_START_TS = time.monotonic()
 _CLIENT_EVER_CONNECTED = False
 _LAST_HEARTBEAT_TS = 0.0
 _PENDING_SHUTDOWN_DEADLINE: float | None = None
+_ACTIVE_HTTP_REQUESTS = 0
+_HEARTBEAT_TIMEOUT_S = 180.0
+_SEND_CHUNK_BYTES = 4 * 1024 * 1024
 _HTTP_SERVER_REF: ThreadingHTTPServer | None = None
 
 _WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -219,6 +339,24 @@ def _touch_client_heartbeat() -> None:
         _PENDING_SHUTDOWN_DEADLINE = None
 
 
+def _begin_http_request(touch_hb: bool = True) -> None:
+    global _ACTIVE_HTTP_REQUESTS, _CLIENT_EVER_CONNECTED, _LAST_HEARTBEAT_TS, _PENDING_SHUTDOWN_DEADLINE
+    with _STATE_LOCK:
+        _ACTIVE_HTTP_REQUESTS += 1
+        if touch_hb:
+            _CLIENT_EVER_CONNECTED = True
+            _LAST_HEARTBEAT_TS = time.monotonic()
+            _PENDING_SHUTDOWN_DEADLINE = None
+
+
+def _end_http_request(touch_hb: bool = True) -> None:
+    global _ACTIVE_HTTP_REQUESTS, _LAST_HEARTBEAT_TS
+    with _STATE_LOCK:
+        _ACTIVE_HTTP_REQUESTS = max(0, _ACTIVE_HTTP_REQUESTS - 1)
+        if touch_hb and _CLIENT_EVER_CONNECTED:
+            _LAST_HEARTBEAT_TS = time.monotonic()
+
+
 def _schedule_tab_close_shutdown(grace_s: float = 4.0) -> None:
     global _PENDING_SHUTDOWN_DEADLINE
     with _STATE_LOCK:
@@ -227,7 +365,13 @@ def _schedule_tab_close_shutdown(grace_s: float = 4.0) -> None:
         _PENDING_SHUTDOWN_DEADLINE = time.monotonic() + grace_s
 
 
+def _has_running_bg_jobs() -> bool:
+    with _JOBS_LOCK:
+        return any(j.get("status") == "running" for j in _JOBS.values())
+
+
 def _watchdog_loop() -> None:
+    global _LAST_HEARTBEAT_TS
     while True:
         time.sleep(0.25)
         now = time.monotonic()
@@ -240,11 +384,18 @@ def _watchdog_loop() -> None:
             ever = _CLIENT_EVER_CONNECTED
             last_hb = _LAST_HEARTBEAT_TS
             start_ts = _SERVER_START_TS
+            active_reqs = _ACTIVE_HTTP_REQUESTS
 
         if deadline is not None and now >= deadline:
             _perform_clean_exit("last browser tab closed")
             return
-        if ever and (now - last_hb) > 15.0:
+        if active_reqs > 0 or _has_running_bg_jobs():
+            if ever:
+                with _STATE_LOCK:
+                    if now > _LAST_HEARTBEAT_TS:
+                        _LAST_HEARTBEAT_TS = now
+            continue
+        if ever and (now - last_hb) > _HEARTBEAT_TIMEOUT_S:
             _perform_clean_exit("browser heartbeat timeout")
             return
         if (not ever) and (now - start_ts) > 60.0:
@@ -259,7 +410,16 @@ _JOBS_LOCK = threading.Lock()
 _JOBS: dict[str, dict[str, Any]] = {}
 
 
-def _start_bg_job(kind: str, rec: str, cmd: list[str], on_success: Any = None) -> str:
+def _find_running_bg_job(kind: str, rec: str) -> str | None:
+    with _JOBS_LOCK:
+        for job_id, job in _JOBS.items():
+            if job.get("kind") == kind and job.get("rec") == rec and job.get("status") == "running":
+                return job_id
+    return None
+
+
+def _start_bg_job(kind: str, rec: str, cmd: list[str] | Any, on_success: Any = None) -> str:
+    """Start (or reuse existing running) tracked background job for (kind, rec)."""
     job_id = uuid.uuid4().hex[:10]
     job: dict[str, Any] = {
         "id": job_id,
@@ -274,11 +434,19 @@ def _start_bg_job(kind: str, rec: str, cmd: list[str], on_success: Any = None) -
         "error": None,
     }
     with _JOBS_LOCK:
+        for existing_id, existing in _JOBS.items():
+            if (
+                existing.get("kind") == kind
+                and existing.get("rec") == rec
+                and existing.get("status") == "running"
+            ):
+                return existing_id
         _JOBS[job_id] = job
 
     def _worker() -> None:
         try:
-            proc = spawn_tracked(cmd, cwd=PROJ_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            resolved_cmd = cmd() if callable(cmd) else cmd
+            proc = spawn_tracked(resolved_cmd, cwd=PROJ_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             with _JOBS_LOCK:
                 job["pid"] = proc.pid
             assert proc.stdout is not None
@@ -317,6 +485,9 @@ def _start_bg_job(kind: str, rec: str, cmd: list[str], on_success: Any = None) -
                     job["status"] = "error"
                     job["error"] = str(exc)
                 job["ended_ts"] = time.monotonic()
+        finally:
+            if _CLIENT_EVER_CONNECTED:
+                _touch_client_heartbeat()
 
     t = threading.Thread(target=_worker, daemon=True)
     t.start()
@@ -383,7 +554,11 @@ def list_annotations(rec: str | None = None) -> list[dict[str, Any]]:
     with _ANN_LOCK:
         items = _load_annotations_unlocked()
     if rec:
-        items = [x for x in items if x.get("rec") == rec]
+        try:
+            _, _, norm_rec, _ = _parse_rec_id(rec)
+        except ValueError:
+            norm_rec = rec
+        items = [x for x in items if x.get("rec") == norm_rec]
     items.sort(key=lambda x: (float(x.get("t_s", 0.0)), str(x.get("created_at", ""))))
     return items
 
@@ -415,15 +590,167 @@ def delete_annotation(ann_id: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Recording Scanner & Cache Lookup
+# Recording Scanner, Multi-Source Resolver & Ref Cache Lookup
 # ---------------------------------------------------------------------------
-def _validate_rec_stem(rec: str) -> Path:
-    if not rec or not SAFE_REC_RE.fullmatch(rec):
+_REF_META_LOCK = threading.Lock()
+_REF_META_CACHE: OrderedDict[tuple[str, int, int], dict[str, Any] | None] = OrderedDict()
+_REF_META_CACHE_MAX = 512
+
+
+def _parse_rec_id(rec: str) -> tuple[str, str, str, str]:
+    """Parse canonical recording ID into (source_id, stem, norm_rec, cache_key).
+
+    Etalon recordings keep 100% backward-compatible unprefixed IDs (`<stem>`)
+    and flat cache keys (`<stem>`). Non-Etalon recordings use `<source_id>/<stem>`
+    as canonical ID and `<source_id>__<stem>` as URL/filename-safe cache key.
+    """
+    raw = str(rec or "").strip()
+    if not raw or "\\" in raw or ".." in raw:
         raise ValueError(f"Invalid recording name: {rec!r}")
-    p = SESSIONS_DIR / f"{rec}.slimebin"
+    if "/" in raw:
+        parts = raw.split("/")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid recording name: {rec!r}")
+        src_id, stem = parts[0].strip(), parts[1].strip()
+        if src_id not in RECORDING_SOURCE_MAP:
+            raise ValueError(f"Unknown recording source: {src_id!r}")
+    else:
+        src_id = "etalon"
+        stem = raw
+    if not stem or stem.startswith(".") or not SAFE_REC_RE.fullmatch(stem):
+        raise ValueError(f"Invalid recording stem: {rec!r}")
+    src = RECORDING_SOURCE_MAP[src_id]
+    if src["legacy_unprefixed"]:
+        return src_id, stem, stem, stem
+    return src_id, stem, f"{src_id}/{stem}", f"{src_id}__{stem}"
+
+
+def _resolve_recording(rec: str) -> dict[str, Any]:
+    src_id, stem, norm_rec, cache_key = _parse_rec_id(rec)
+    src = RECORDING_SOURCE_MAP[src_id]
+    src_dir: Path = src["dir"]
+    p = src_dir / f"{stem}.slimebin"
     if not p.is_file():
         raise FileNotFoundError(f"Recording not found: {p}")
-    return p
+    try:
+        if p.resolve().parent != src_dir.resolve():
+            raise ValueError(f"Invalid recording path: {rec!r}")
+    except OSError as exc:
+        raise FileNotFoundError(f"Recording not accessible: {p}") from exc
+    return {
+        "source": src_id,
+        "source_label": src["label"],
+        "source_short": src["short_label"],
+        "source_dir": src_dir,
+        "stem": stem,
+        "rec": norm_rec,
+        "cache_key": cache_key,
+        "slimebin_path": p,
+    }
+
+
+def _validate_rec_stem(rec: str) -> Path:
+    return _resolve_recording(rec)["slimebin_path"]
+
+
+def _read_ref_meta_fast(ref_path: Path) -> dict[str, Any] | None:
+    """Fast memoized read of __meta_json__.npy from a .ref.npz ZIP archive (<1 ms)."""
+    try:
+        st = ref_path.stat()
+    except OSError:
+        return None
+    key = (str(ref_path), st.st_mtime_ns, st.st_size)
+    with _REF_META_LOCK:
+        if key in _REF_META_CACHE:
+            _REF_META_CACHE.move_to_end(key)
+            return _REF_META_CACHE[key]
+    meta_obj: dict[str, Any] | None = None
+    try:
+        with zipfile.ZipFile(ref_path, "r") as zf:
+            raw_npy = zf.read("__meta_json__.npy")
+        arr = np.lib.format.read_array(io.BytesIO(raw_npy), allow_pickle=False)
+        parsed = json.loads(str(arr.item()))
+        if isinstance(parsed, dict):
+            meta_obj = parsed
+    except Exception:
+        meta_obj = None
+    with _REF_META_LOCK:
+        _REF_META_CACHE[key] = meta_obj
+        _REF_META_CACHE.move_to_end(key)
+        while len(_REF_META_CACHE) > _REF_META_CACHE_MAX:
+            _REF_META_CACHE.popitem(last=False)
+    return meta_obj
+
+
+def _ref_matches_slimebin(ref_path: Path, slimebin_path: Path, stem: str) -> bool:
+    """Verify a shared flat ref_cache/<stem>.ref.npz belongs to slimebin_path."""
+    try:
+        bin_size = int(slimebin_path.stat().st_size)
+    except OSError:
+        return False
+    meta = _read_ref_meta_fast(ref_path)
+    if isinstance(meta, dict):
+        sig = meta.get("input_sig")
+        if isinstance(sig, dict) and sig.get("bin_size") is not None:
+            try:
+                return int(sig["bin_size"]) == bin_size
+            except (TypeError, ValueError):
+                return False
+        # Fallback if legacy ref lacks input_sig: check bin_path or reject Etalon collision
+        bp = meta.get("bin_path")
+        if isinstance(bp, str) and bp.strip():
+            try:
+                if Path(bp).resolve() == slimebin_path.resolve():
+                    return True
+            except OSError:
+                pass
+    return not (SESSIONS_DIR / f"{stem}.slimebin").is_file()
+
+
+def _find_ref_path(src_id: str, stem: str, slimebin_path: Path) -> Path | None:
+    """Lookup cached .ref.npz in deterministic collision-safe priority order.
+
+    - Etalon:
+      1) to_delete/ref_cache/<stem>.ref.npz
+      2) <source_dir>/<stem>.ref.npz
+    - Non-Etalon (user1, user2, nikki_2h_staged):
+      1) to_delete/ref_cache/<source_id>/<stem>.ref.npz
+      2) to_delete/ref_cache/<source_id>__<stem>.ref.npz
+      3) to_delete/ref_cache/<stem>.ref.npz (verified by input_sig.bin_size)
+      4) <source_dir>/<stem>.ref.npz
+    """
+    if src_id == "etalon":
+        cands = (
+            REF_CACHE_DIR / f"{stem}.ref.npz",
+            slimebin_path.parent / f"{stem}.ref.npz",
+        )
+        for cand in cands:
+            if cand.is_file():
+                return cand
+        return None
+
+    direct_cands = (
+        REF_CACHE_DIR / src_id / f"{stem}.ref.npz",
+        REF_CACHE_DIR / f"{src_id}__{stem}.ref.npz",
+    )
+    for cand in direct_cands:
+        if cand.is_file():
+            return cand
+
+    flat_cand = REF_CACHE_DIR / f"{stem}.ref.npz"
+    if flat_cand.is_file() and _ref_matches_slimebin(flat_cand, slimebin_path, stem):
+        return flat_cand
+
+    side_cand = slimebin_path.parent / f"{stem}.ref.npz"
+    if side_cand.is_file():
+        return side_cand
+    return None
+
+
+def _ref_build_cache_dir(src_id: str) -> Path:
+    if src_id == "etalon":
+        return REF_CACHE_DIR
+    return REF_CACHE_DIR / src_id
 
 
 def _min_etalon_mtime_ns() -> int:
@@ -457,12 +784,19 @@ def _extract_status_fields(status_json: dict[str, Any] | None) -> tuple[str | No
     return (str(server_ver) if server_ver is not None else None), False, None
 
 
-def _find_live_pose_path(rec: str) -> Path | None:
+def _find_live_pose_path(rec_or_key: str) -> Path | None:
     """Return cached full live replay ONLY if freshly built on current JAR and EtalonReplayRunner."""
     if not DEFAULT_JAR.is_file() or not ETALON_RUNNER_JAVA.is_file():
         return None
+    if "/" in rec_or_key:
+        try:
+            _, _, _, cache_key = _parse_rec_id(rec_or_key)
+        except ValueError:
+            return None
+    else:
+        cache_key = rec_or_key
     min_mtime_ns = _min_etalon_mtime_ns()
-    cand = VIEWER_CACHE_DIR / f"{rec}.full.live_pose.bin"
+    cand = VIEWER_CACHE_DIR / f"{cache_key}.full.live_pose.bin"
     status_path = Path(str(cand) + ".status.json")
     if not cand.is_file() or not status_path.is_file():
         return None
@@ -476,6 +810,241 @@ def _find_live_pose_path(rec: str) -> Path | None:
     if c_st.st_mtime_ns < min_mtime_ns or s_st.st_mtime_ns < min_mtime_ns:
         return None
     return cand
+
+
+def _read_companion_meta_json(slimebin_path: Path) -> dict[str, Any] | None:
+    meta_path = slimebin_path.with_suffix(".meta.json")
+    if not meta_path.is_file():
+        return None
+    try:
+        obj = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _detect_topology(slimebin_path: Path, meta_obj: dict[str, Any] | None) -> tuple[list[bool], str, int, bool]:
+    """Detect active IMU slots [9], topology label (6T/7T/9T), EtalonReplayRunner layout (6|9), and mode_6t."""
+    slot_present: list[bool] | None = None
+    if isinstance(meta_obj, dict):
+        imu_list = meta_obj.get("imuTrackers")
+        if isinstance(imu_list, list) and len(imu_list) == 9:
+            cand = [bool(isinstance(e, dict) and str(e.get("name", "")).strip()) for e in imu_list]
+            if any(cand):
+                slot_present = cand
+
+    if slot_present is None:
+        # Fallback: sample up to 16 evenly spaced frames from .slimebin flags (bits 15..23)
+        try:
+            size = slimebin_path.stat().st_size
+            n_frames = max(0, (size - SLIMEBIN_HEADER_BYTES) // SLIMEBIN_RECORD_BYTES)
+            if n_frames > 0:
+                acc = 0
+                n_samp = min(16, n_frames)
+                with slimebin_path.open("rb") as f:
+                    for i in range(n_samp):
+                        fi = int(round(i * (n_frames - 1) / max(1, n_samp - 1))) if n_samp > 1 else 0
+                        f.seek(SLIMEBIN_HEADER_BYTES + fi * SLIMEBIN_RECORD_BYTES + 16)
+                        raw_u = f.read(4)
+                        if len(raw_u) == 4:
+                            acc |= struct.unpack("<I", raw_u)[0]
+                cand = [bool((acc >> (15 + k)) & 1) for k in range(9)]
+                if any(cand):
+                    slot_present = cand
+        except OSError:
+            pass
+
+    if slot_present is None:
+        slot_present = [True] * 9
+
+    n_imu = sum(1 for x in slot_present if x)
+    has_waist = bool(slot_present[1])
+    has_arms = bool(slot_present[7] or slot_present[8])
+    mode_6t = (not has_waist) and (not has_arms) and (n_imu <= 6)
+    replay_layout = 6 if mode_6t else 9
+    topology = f"{n_imu}T"
+    return slot_present, topology, replay_layout, mode_6t
+
+
+def _collect_label_strings(obj: Any, out: list[str], limit: int = 8) -> None:
+    """Extract compact unique activity/movement label strings from lists or dicts."""
+    if len(out) >= limit or obj is None:
+        return
+    if isinstance(obj, str):
+        s = obj.strip()
+        if s and s not in out:
+            out.append(s)
+        return
+    if isinstance(obj, list):
+        for item in obj:
+            if len(out) >= limit:
+                break
+            if isinstance(item, str):
+                _collect_label_strings(item, out, limit)
+            elif isinstance(item, dict):
+                for key in ("label", "activity", "movement", "name", "tag", "category", "title"):
+                    val = item.get(key)
+                    if isinstance(val, str) and val.strip():
+                        _collect_label_strings(val, out, limit)
+                        break
+    elif isinstance(obj, dict):
+        for key in ("movement_labels", "movements", "labels", "tags", "segments", "events", "timeline"):
+            if key in obj:
+                _collect_label_strings(obj[key], out, limit)
+
+
+def _load_dir_slice_manifest(source_dir: Path) -> dict[str, dict[str, Any]]:
+    """Load optional directory-level slice manifest/labels map keyed by recording stem."""
+    out: dict[str, dict[str, Any]] = {}
+    if not source_dir.is_dir():
+        return out
+    for fname in ("slices_manifest.json", "slice_manifest.json", "manifest.json", "labels.json", "timeline.json"):
+        p = source_dir / fname
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        entries: list[Any] = []
+        if isinstance(data, list):
+            entries = data
+        elif isinstance(data, dict):
+            for list_key in ("slices", "recordings", "items", "entries"):
+                if isinstance(data.get(list_key), list):
+                    entries = data[list_key]
+                    break
+            if not entries:
+                for k, v in data.items():
+                    if isinstance(v, dict):
+                        stem_k = Path(str(k)).stem
+                        out.setdefault(stem_k, {}).update(v)
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            for id_key in ("stem", "rec", "slice_stem", "filename", "file", "slimebin", "name"):
+                raw_id = item.get(id_key)
+                if isinstance(raw_id, str) and raw_id.strip():
+                    stem_k = Path(raw_id.strip()).stem
+                    out.setdefault(stem_k, {}).update(item)
+                    break
+    return out
+
+
+def _extract_slice_metadata(
+    slimebin_path: Path,
+    meta_obj: dict[str, Any] | None,
+    dir_manifest: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Extract optional compact slice/label/timeline metadata if present (never raises)."""
+    stem = slimebin_path.stem
+    sources: list[dict[str, Any]] = []
+    if isinstance(meta_obj, dict):
+        sources.append(meta_obj)
+        for nested_k in ("slice", "slice_meta", "sliceInfo", "slicer"):
+            sub = meta_obj.get(nested_k)
+            if isinstance(sub, dict):
+                sources.append(sub)
+    if dir_manifest and isinstance(dir_manifest.get(stem), dict):
+        sources.append(dir_manifest[stem])
+
+    sibling_files = (
+        slimebin_path.with_name(f"{stem}_labels.json"),
+        slimebin_path.with_name(f"{stem}.labels.json"),
+        slimebin_path.with_name(f"{stem}_timeline.json"),
+        slimebin_path.with_name(f"{stem}.timeline.json"),
+        slimebin_path.with_name(f"{stem}_movements.json"),
+        slimebin_path.with_name(f"{stem}_slice.json"),
+    )
+    sibling_payloads: list[Any] = []
+    for sp in sibling_files:
+        if not sp.is_file():
+            continue
+        try:
+            obj = json.loads(sp.read_text(encoding="utf-8", errors="replace"))
+            sibling_payloads.append(obj)
+            if isinstance(obj, dict):
+                sources.append(obj)
+        except Exception:
+            continue
+
+    slice_index: int | None = None
+    slice_count: int | None = None
+    label: str | None = None
+    reference_seed: str | None = None
+    parent_rec: str | None = None
+    parent_t0_s: float | None = None
+    parent_t1_s: float | None = None
+    movement_labels: list[str] = []
+
+    for src in sources:
+        if slice_index is None:
+            for k in ("slice_index", "sliceIndex", "slice_idx", "index"):
+                val = src.get(k)
+                if isinstance(val, int) and not isinstance(val, bool):
+                    slice_index = val
+                    break
+        if slice_count is None:
+            for k in ("slice_count", "sliceCount", "total_slices", "num_slices"):
+                val = src.get(k)
+                if isinstance(val, int) and not isinstance(val, bool):
+                    slice_count = val
+                    break
+        if label is None:
+            for k in ("slice_label", "label", "title", "summary", "description"):
+                val = src.get(k)
+                if isinstance(val, str) and val.strip():
+                    label = val.strip()[:80]
+                    break
+        if reference_seed is None:
+            for k in ("reference_seed", "ref_seed", "seed", "seed_mode"):
+                val = src.get(k)
+                if isinstance(val, str) and val.strip():
+                    reference_seed = val.strip()[:48]
+                    break
+        if parent_rec is None:
+            for k in ("parent_rec", "source_rec", "master_rec", "parent_file"):
+                val = src.get(k)
+                if isinstance(val, str) and val.strip():
+                    parent_rec = Path(val.strip()).stem
+                    break
+        if parent_t0_s is None:
+            for k in ("parent_start_s", "source_start_s", "start_s", "t_start_s"):
+                val = src.get(k)
+                if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                    parent_t0_s = round(float(val), 2)
+                    break
+        if parent_t1_s is None:
+            for k in ("parent_end_s", "source_end_s", "end_s", "t_end_s"):
+                val = src.get(k)
+                if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                    parent_t1_s = round(float(val), 2)
+                    break
+        _collect_label_strings(src, movement_labels, limit=6)
+
+    for sp_obj in sibling_payloads:
+        _collect_label_strings(sp_obj, movement_labels, limit=6)
+
+    if (
+        slice_index is None
+        and slice_count is None
+        and label is None
+        and reference_seed is None
+        and parent_rec is None
+        and not movement_labels
+    ):
+        return None
+
+    return {
+        "slice_index": slice_index,
+        "slice_count": slice_count,
+        "label": label,
+        "reference_seed": reference_seed,
+        "parent_rec": parent_rec,
+        "parent_t0_s": parent_t0_s,
+        "parent_t1_s": parent_t1_s,
+        "movement_labels": movement_labels,
+    }
 
 
 def _parse_resets_jsonl(slimebin_path: Path, t0_ns: int) -> list[dict[str, Any]]:
@@ -502,8 +1071,277 @@ def _parse_resets_jsonl(slimebin_path: Path, t0_ns: int) -> list[dict[str, Any]]
     return out
 
 
-def _quick_scan_slimebin(slimebin_path: Path) -> dict[str, Any]:
+_RECORDING_TAGS_LOCK = threading.Lock()
+_RECORDING_TAGS_CACHE: dict[str, Any] = {
+    "mtime_ns": None,
+    "size": None,
+    "data": None,
+}
+
+
+def _default_recording_tags_index() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "tag_catalog": [dict(x) for x in DEFAULT_TAG_CATALOG],
+        "recordings": {},
+    }
+
+
+def _load_recording_tags_index() -> dict[str, Any]:
+    """Load to_delete/viewer_cache/recording_tags.json with mtime/size caching and graceful empty fallback."""
+    with _RECORDING_TAGS_LOCK:
+        if not RECORDING_TAGS_PATH.is_file():
+            _RECORDING_TAGS_CACHE["mtime_ns"] = None
+            _RECORDING_TAGS_CACHE["size"] = None
+            _RECORDING_TAGS_CACHE["data"] = None
+            return _default_recording_tags_index()
+        try:
+            st = RECORDING_TAGS_PATH.stat()
+            if (
+                _RECORDING_TAGS_CACHE["data"] is not None
+                and _RECORDING_TAGS_CACHE["mtime_ns"] == st.st_mtime_ns
+                and _RECORDING_TAGS_CACHE["size"] == st.st_size
+            ):
+                return _RECORDING_TAGS_CACHE["data"]
+            raw = json.loads(RECORDING_TAGS_PATH.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(raw, dict):
+                return _default_recording_tags_index()
+            raw_cat = raw.get("tag_catalog")
+            if isinstance(raw_cat, list) and len(raw_cat) > 0:
+                tag_catalog = [dict(c) for c in raw_cat if isinstance(c, dict) and str(c.get("id", "")).strip()]
+            else:
+                tag_catalog = [dict(x) for x in DEFAULT_TAG_CATALOG]
+            if not tag_catalog:
+                tag_catalog = [dict(x) for x in DEFAULT_TAG_CATALOG]
+            raw_recs = raw.get("recordings")
+            recs_map = raw_recs if isinstance(raw_recs, dict) else {}
+            parsed = {
+                "schema_version": int(raw.get("schema_version", 1)),
+                "generated_at_utc": raw.get("generated_at_utc"),
+                "tag_catalog": tag_catalog,
+                "recordings": recs_map,
+            }
+            _RECORDING_TAGS_CACHE["mtime_ns"] = st.st_mtime_ns
+            _RECORDING_TAGS_CACHE["size"] = st.st_size
+            _RECORDING_TAGS_CACHE["data"] = parsed
+            return parsed
+        except Exception:
+            if _RECORDING_TAGS_CACHE["data"] is not None:
+                return _RECORDING_TAGS_CACHE["data"]
+            return _default_recording_tags_index()
+
+
+def _extract_calibration_fallback_from_meta(
+    meta_obj: dict[str, Any] | None,
+    topology: str,
+    slot_present: list[bool],
+) -> dict[str, Any]:
+    """Build fallback calibration_summary (bone_lengths_cm, mounting_offsets_deg, imu_model) from .meta.json."""
+    bone_lengths_cm: dict[str, float] = {}
+    mounting_offsets_deg: dict[str, float] = {}
+    imu_model = ""
+    strap_offsets_note = ""
+
+    if isinstance(meta_obj, dict):
+        bo = meta_obj.get("boneOffsets")
+        if isinstance(bo, dict):
+            def _cm(key: str) -> float | None:
+                v = bo.get(key)
+                if isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) > 0.0:
+                    return round(float(v) * 100.0, 2)
+                return None
+
+            head = _cm("headShift")
+            neck = _cm("neckLength")
+            uc = bo.get("upperChestLength")
+            ch = bo.get("chestLength")
+            chest_m = 0.0
+            has_chest = False
+            if isinstance(uc, (int, float)) and math.isfinite(float(uc)) and float(uc) > 0.0:
+                chest_m += float(uc)
+                has_chest = True
+            if isinstance(ch, (int, float)) and math.isfinite(float(ch)) and float(ch) > 0.0:
+                chest_m += float(ch)
+                has_chest = True
+            chest = round(chest_m * 100.0, 2) if has_chest else None
+            waist = _cm("waistLength")
+            hip = _cm("hipLength")
+            upper_leg = _cm("upperLegLength")
+            lower_leg = _cm("lowerLegLength")
+            upper_arm = _cm("upperArmLength")
+            lower_arm = _cm("lowerArmLength")
+
+            if head is not None:
+                bone_lengths_cm["head"] = head
+            if neck is not None:
+                bone_lengths_cm["neck"] = neck
+            if chest is not None and waist is not None:
+                bone_lengths_cm["torso"] = round(chest + waist, 2)
+            elif chest is not None:
+                bone_lengths_cm["torso"] = chest
+            if chest is not None:
+                bone_lengths_cm["chest"] = chest
+            if waist is not None:
+                bone_lengths_cm["waist"] = waist
+            if hip is not None:
+                bone_lengths_cm["hip"] = hip
+            if upper_leg is not None:
+                bone_lengths_cm["upperLeg"] = upper_leg
+            if lower_leg is not None:
+                bone_lengths_cm["lowerLeg"] = lower_leg
+            if upper_arm is not None:
+                bone_lengths_cm["upperArm"] = upper_arm
+            if lower_arm is not None:
+                bone_lengths_cm["lowerArm"] = lower_arm
+
+            hmd_parts = [x for x in (neck, chest, waist, hip, upper_leg, lower_leg) if x is not None]
+            if len(hmd_parts) >= 4:
+                bone_lengths_cm["total_hmd_m"] = round(sum(hmd_parts) / 100.0, 4)
+
+        raw_mount = meta_obj.get("savedMountingOffsetsDeg")
+        ik_cfg = meta_obj.get("ikHeadingConfig")
+        if raw_mount is None and isinstance(ik_cfg, dict):
+            raw_mount = ik_cfg.get("savedMountingOffsetsDeg")
+        if isinstance(raw_mount, list):
+            for idx, name in enumerate(MOUNTING_SLOT_NAMES_7):
+                if idx >= len(raw_mount):
+                    break
+                if idx < len(slot_present) and not slot_present[idx]:
+                    continue
+                val = raw_mount[idx]
+                if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                    mounting_offsets_deg[name] = round(float(val), 2)
+        elif isinstance(raw_mount, dict):
+            for name in MOUNTING_SLOT_NAMES_7:
+                val = raw_mount.get(name)
+                if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                    mounting_offsets_deg[name] = round(float(val), 2)
+
+        imu_list = meta_obj.get("imuTrackers")
+        if isinstance(imu_list, list):
+            counts: dict[str, int] = {}
+            for item in imu_list:
+                if not isinstance(item, dict):
+                    continue
+                t_str = str(item.get("imuType", "")).strip()
+                if not t_str:
+                    continue
+                norm_t = "ICM-45686" if t_str.upper() == "ICM45686" else t_str
+                counts[norm_t] = counts.get(norm_t, 0) + 1
+            if counts:
+                imu_model = max(counts.items(), key=lambda kv: kv[1])[0]
+
+        if isinstance(ik_cfg, dict) and isinstance(ik_cfg.get("savedStrapOffsets"), dict) and len(ik_cfg["savedStrapOffsets"]) > 0:
+            strap_offsets_note = f"Pre-saved strap offsets ({len(ik_cfg['savedStrapOffsets'])} edges) in .meta.json."
+
+    return {
+        "topology": topology,
+        "imu_model": imu_model,
+        "proportions_status": "none",
+        "proportions_note": "",
+        "mounting_note": "",
+        "floor_offset_cm": None,
+        "floor_mismatch": False,
+        "floor_note": "",
+        "bone_lengths_cm": bone_lengths_cm,
+        "mounting_offsets_deg": mounting_offsets_deg,
+        "strap_offsets_note": strap_offsets_note,
+        "caveats": [],
+    }
+
+
+def _resolve_recording_tag_enrichment(
+    norm_rec: str,
+    meta_obj: dict[str, Any] | None,
+    topology: str,
+    slot_present: list[bool],
+    tag_index: dict[str, Any] | None = None,
+) -> tuple[list[str], list[dict[str, Any]], dict[str, Any]]:
+    """Return (tags, tag_segments, calibration_summary) from recording_tags.json merged with .meta.json fallback."""
+    idx = tag_index if isinstance(tag_index, dict) else _load_recording_tags_index()
+    recs_map = idx.get("recordings") if isinstance(idx.get("recordings"), dict) else {}
+    entry = recs_map.get(norm_rec)
+    fb_cal = _extract_calibration_fallback_from_meta(meta_obj, topology, slot_present)
+
+    if not isinstance(entry, dict):
+        return [], [], fb_cal
+
+    raw_tags = entry.get("tags")
+    tags = [str(t).strip() for t in raw_tags if isinstance(t, str) and t.strip()] if isinstance(raw_tags, list) else []
+
+    raw_segs = entry.get("segments")
+    tag_segments = [dict(s) for s in raw_segs if isinstance(s, dict)] if isinstance(raw_segs, list) else []
+
+    raw_cal = entry.get("calibration_summary")
+    if isinstance(raw_cal, dict):
+        cal = dict(fb_cal)
+        for k, v in raw_cal.items():
+            if k in ("bone_lengths_cm", "mounting_offsets_deg"):
+                if isinstance(v, dict) and len(v) > 0:
+                    cal[k] = dict(v)
+            elif k == "caveats":
+                cal[k] = [str(x) for x in v if isinstance(x, str) and x.strip()] if isinstance(v, list) else []
+            elif k in ("topology", "imu_model"):
+                if isinstance(v, str) and v.strip():
+                    cal[k] = v.strip()
+            else:
+                cal[k] = v
+    else:
+        cal = fb_cal
+
+    return tags, tag_segments, cal
+
+
+def _build_tag_catalog_and_counts(
+    recs: list[dict[str, Any]],
+    sources_meta: list[dict[str, Any]],
+    tag_index: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Compute top-level tag_catalog and live tag_counts (overall and per source)."""
+    idx = tag_index if isinstance(tag_index, dict) else _load_recording_tags_index()
+    raw_cat = idx.get("tag_catalog")
+    if isinstance(raw_cat, list) and len(raw_cat) > 0:
+        tag_catalog = [dict(c) for c in raw_cat if isinstance(c, dict) and str(c.get("id", "")).strip()]
+    else:
+        tag_catalog = [dict(x) for x in DEFAULT_TAG_CATALOG]
+
+    cat_ids = [str(c["id"]) for c in tag_catalog]
+    all_counts: dict[str, int] = {tid: 0 for tid in cat_ids}
+    by_source: dict[str, dict[str, int]] = {
+        str(s["id"]): {tid: 0 for tid in cat_ids}
+        for s in sources_meta
+    }
+
+    for r in recs:
+        src_id = str(r.get("source", "etalon"))
+        if src_id not in by_source:
+            by_source[src_id] = {tid: 0 for tid in cat_ids}
+        rec_tags = r.get("tags") or []
+        seen: set[str] = set()
+        for tid in rec_tags:
+            if not isinstance(tid, str) or not tid or tid in seen:
+                continue
+            seen.add(tid)
+            all_counts[tid] = all_counts.get(tid, 0) + 1
+            by_source[src_id][tid] = by_source[src_id].get(tid, 0) + 1
+
+    tag_counts = {
+        "all": all_counts,
+        "by_source": by_source,
+    }
+    return tag_catalog, tag_counts
+
+
+def _quick_scan_slimebin(
+    slimebin_path: Path,
+    source_info: dict[str, Any],
+    dir_manifest: dict[str, dict[str, Any]] | None = None,
+    tag_index: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    src_id = str(source_info["id"])
     stem = slimebin_path.stem
+    norm_rec = stem if source_info["legacy_unprefixed"] else f"{src_id}/{stem}"
+    cache_key = stem if source_info["legacy_unprefixed"] else f"{src_id}__{stem}"
     size = slimebin_path.stat().st_size
     n_frames = max(0, (size - SLIMEBIN_HEADER_BYTES) // SLIMEBIN_RECORD_BYTES)
     t0_ns = 0
@@ -522,27 +1360,97 @@ def _quick_scan_slimebin(slimebin_path: Path) -> dict[str, Any]:
                     if duration_s > 0.0:
                         hz = (n_frames - 1) / duration_s
     resets = _parse_resets_jsonl(slimebin_path, t0_ns)
-    ref_path = REF_CACHE_DIR / f"{stem}.ref.npz"
-    live_path = _find_live_pose_path(stem)
+    meta_obj = _read_companion_meta_json(slimebin_path)
+    slot_present, topology, replay_layout, mode_6t = _detect_topology(slimebin_path, meta_obj)
+    slice_meta = _extract_slice_metadata(slimebin_path, meta_obj, dir_manifest=dir_manifest)
+    tags, tag_segments, cal_summary = _resolve_recording_tag_enrichment(
+        norm_rec,
+        meta_obj,
+        topology,
+        slot_present,
+        tag_index=tag_index,
+    )
+    ref_path = _find_ref_path(src_id, stem, slimebin_path)
+    live_path = _find_live_pose_path(cache_key)
+    ref_rel: str | None = None
+    if ref_path is not None:
+        try:
+            ref_rel = str(ref_path.relative_to(PROJ_ROOT)).replace("\\", "/")
+        except ValueError:
+            ref_rel = str(ref_path)
     return {
-        "rec": stem,
+        "rec": norm_rec,
+        "stem": stem,
+        "source": src_id,
+        "source_label": source_info["label"],
+        "cache_key": cache_key,
         "n_frames": int(n_frames),
         "duration_s": round(duration_s, 2),
         "hz": round(hz, 1),
         "size_mb": round(size / (1024.0 * 1024.0), 1),
         "n_resets": len(resets),
         "resets": resets,
-        "has_ref": ref_path.is_file(),
+        "has_ref": ref_path is not None,
+        "ref_source": ref_rel,
         "has_live": live_path is not None,
         "live_source": str(live_path.name) if live_path is not None else None,
+        "topology": topology,
+        "n_imu": int(sum(1 for x in slot_present if x)),
+        "slot_present": slot_present,
+        "mode_6t": bool(mode_6t),
+        "replay_layout": int(replay_layout),
+        "slice_meta": slice_meta,
+        "tags": tags,
+        "tag_segments": tag_segments,
+        "calibration_summary": cal_summary,
     }
 
 
+def list_recordings_grouped() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    tag_index = _load_recording_tags_index()
+    all_recs: list[dict[str, Any]] = []
+    sources_meta: list[dict[str, Any]] = []
+    for src in RECORDING_SOURCES:
+        src_dir: Path = src["dir"]
+        exists = src_dir.is_dir()
+        group_recs: list[dict[str, Any]] = []
+        if exists:
+            dir_manifest = _load_dir_slice_manifest(src_dir)
+            files = [p for p in src_dir.glob("*.slimebin") if p.is_file() and SAFE_REC_RE.fullmatch(p.stem)]
+            for p in files:
+                try:
+                    group_recs.append(
+                        _quick_scan_slimebin(p, src, dir_manifest=dir_manifest, tag_index=tag_index)
+                    )
+                except OSError:
+                    continue
+            if src["id"] == "nikki_2h_staged":
+                group_recs.sort(
+                    key=lambda r: (
+                        0 if (isinstance(r.get("slice_meta"), dict) and r["slice_meta"].get("slice_index") is not None) else 1,
+                        int(r["slice_meta"]["slice_index"]) if (isinstance(r.get("slice_meta"), dict) and r["slice_meta"].get("slice_index") is not None) else 0,
+                        str(r.get("stem", "")),
+                    )
+                )
+            else:
+                group_recs.sort(key=lambda r: str(r.get("stem", "")), reverse=True)
+        sources_meta.append({
+            "id": src["id"],
+            "label": src["label"],
+            "short_label": src["short_label"],
+            "rel_dir": src["rel_dir"],
+            "exists": exists,
+            "count": len(group_recs),
+            "ref_count": sum(1 for r in group_recs if r.get("has_ref")),
+            "live_count": sum(1 for r in group_recs if r.get("has_live")),
+        })
+        all_recs.extend(group_recs)
+    return all_recs, sources_meta
+
+
 def list_recordings() -> list[dict[str, Any]]:
-    if not SESSIONS_DIR.is_dir():
-        return []
-    files = sorted(SESSIONS_DIR.glob("*.slimebin"), key=lambda p: p.name, reverse=True)
-    return [_quick_scan_slimebin(p) for p in files]
+    recs, _ = list_recordings_grouped()
+    return recs
 
 
 # ---------------------------------------------------------------------------
@@ -1480,13 +2388,13 @@ def _extract_resets_from_ref(ref_rc: np.ndarray, ref_t_s: np.ndarray, slimebin_p
     return out
 
 
-def _bundle_cache_key(rec: str, max_hz: float, ref_path: Path, live_path: Path) -> Path:
+def _bundle_cache_key(cache_key: str, max_hz: float, ref_path: Path, live_path: Path) -> Path:
     r_st = ref_path.stat()
     l_st = live_path.stat()
     j_st = DEFAULT_JAR.stat()
     e_st = ETALON_RUNNER_JAVA.stat()
     sig = (
-        f"v{BUNDLE_SCHEMA_VERSION}:{rec}:{max_hz:.2f}:"
+        f"v{BUNDLE_SCHEMA_VERSION}:{cache_key}:{max_hz:.2f}:"
         f"{r_st.st_size}:{r_st.st_mtime_ns}:"
         f"{l_st.st_size}:{l_st.st_mtime_ns}:"
         f"{j_st.st_size}:{j_st.st_mtime_ns}:"
@@ -1494,25 +2402,156 @@ def _bundle_cache_key(rec: str, max_hz: float, ref_path: Path, live_path: Path) 
     )
     h = hashlib.sha256(sig.encode("ascii")).hexdigest()[:12]
     BUNDLES_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    return BUNDLES_CACHE_DIR / f"{rec}_{int(round(max_hz))}hz_{h}.npz"
+    return BUNDLES_CACHE_DIR / f"{cache_key}_{int(round(max_hz))}hz_{h}.npz"
+
+
+def _bundle_cache_key_live_only(cache_key: str, max_hz: float, slimebin_path: Path, live_path: Path) -> Path:
+    b_st = slimebin_path.stat()
+    l_st = live_path.stat()
+    j_st = DEFAULT_JAR.stat()
+    e_st = ETALON_RUNNER_JAVA.stat()
+    sig = (
+        f"v{BUNDLE_SCHEMA_VERSION}:noref:{cache_key}:{max_hz:.2f}:"
+        f"{b_st.st_size}:{b_st.st_mtime_ns}:"
+        f"{l_st.st_size}:{l_st.st_mtime_ns}:"
+        f"{j_st.st_size}:{j_st.st_mtime_ns}:"
+        f"{e_st.st_size}:{e_st.st_mtime_ns}"
+    )
+    h = hashlib.sha256(sig.encode("ascii")).hexdigest()[:12]
+    BUNDLES_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    return BUNDLES_CACHE_DIR / f"{cache_key}_noref_{int(round(max_hz))}hz_{h}.npz"
 
 
 def _invalidate_bundles_for_rec(rec: str) -> None:
+    try:
+        _, _, norm_rec, cache_key = _parse_rec_id(rec)
+    except ValueError:
+        norm_rec = rec
+        cache_key = rec.replace("/", "__")
     if BUNDLES_CACHE_DIR.is_dir():
-        for p in BUNDLES_CACHE_DIR.glob(f"{rec}_*.npz"):
+        for p in BUNDLES_CACHE_DIR.glob(f"{cache_key}_*.npz"):
             try:
                 p.unlink()
             except Exception:
                 pass
     with _SESSIONS_LOCK:
-        drop_keys = [k for k, v in _SESSIONS.items() if v.get("rec") == rec]
+        drop_keys = [k for k, v in _SESSIONS.items() if v.get("rec") in (rec, norm_rec)]
         for k in drop_keys:
             _SESSIONS.pop(k, None)
+
+
+def _extract_hands_from_slimebin(slimebin_path: Path, frame_indices: np.ndarray) -> np.ndarray:
+    """Extract (N, 2, 8) float32 VR controller poses [px,py,pz,qx,qy,qz,qw,valid] directly from .slimebin."""
+    n = int(len(frame_indices))
+    hands = np.zeros((n, 2, 8), dtype=np.float32)
+    hands[:, :, 6] = 1.0
+    if n == 0:
+        return hands
+    try:
+        size = slimebin_path.stat().st_size
+        n_rec = max(0, (size - SLIMEBIN_REC_HEADER_BYTES) // SLIMEBIN_REC_DTYPE.itemsize)
+    except OSError:
+        return hands
+    if n_rec <= 0:
+        return hands
+    mm = None
+    try:
+        mm = np.memmap(
+            slimebin_path,
+            dtype=SLIMEBIN_REC_DTYPE,
+            mode="r",
+            offset=SLIMEBIN_REC_HEADER_BYTES,
+            shape=(n_rec,),
+        )
+        f_idx = np.clip(np.asarray(frame_indices, dtype=np.int64), 0, n_rec - 1)
+        h_pos = np.asarray(mm["native"]["pos"][f_idx, 1:3, :], dtype=np.float32)
+        h_rot = np.asarray(mm["native"]["rot"][f_idx, 1:3, :], dtype=np.float32)
+        f_bits = np.asarray(mm["flags"][f_idx], dtype=np.uint32)
+        p_ok = np.all(np.isfinite(h_pos), axis=-1) & (np.linalg.norm(h_pos, axis=-1) > 1e-4)
+        q_nrm = np.linalg.norm(h_rot, axis=-1, keepdims=True)
+        q_ok = np.all(np.isfinite(h_rot), axis=-1) & (q_nrm[..., 0] > 1e-4)
+        h_rot_u = np.where(
+            q_ok[..., None],
+            h_rot / np.maximum(q_nrm, 1e-6),
+            np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        )
+        c_ok = np.stack([((f_bits >> 13) & 1) != 0, ((f_bits >> 14) & 1) != 0], axis=1)
+        valid_h = p_ok & q_ok & c_ok
+        hands[:, :, 0:3] = np.where(valid_h[..., None], h_pos, 0.0)
+        hands[:, :, 3:7] = h_rot_u
+        hands[:, :, 7] = valid_h.astype(np.float32)
+    except Exception:
+        pass
+    finally:
+        if mm is not None:
+            mmap_obj = getattr(mm, "_mmap", None)
+            if mmap_obj is not None:
+                try:
+                    mmap_obj.close()
+                except Exception:
+                    pass
+            del mm
+    return hands
+
+
+def _augment_bundle_meta(
+    meta: dict[str, Any],
+    info: dict[str, Any],
+    *,
+    has_ref: bool,
+    ref_path: Path | None,
+    slot_present: list[bool],
+    topology: str,
+    slice_meta: dict[str, Any] | None,
+    meta_obj: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    out = dict(meta)
+    out["rec"] = info["rec"]
+    out["stem"] = info["stem"]
+    out["source"] = info["source"]
+    out["source_label"] = info["source_label"]
+    out["has_ref"] = bool(has_ref)
+    if ref_path is not None:
+        try:
+            out["ref_source"] = str(ref_path.relative_to(PROJ_ROOT)).replace("\\", "/")
+        except ValueError:
+            out["ref_source"] = str(ref_path)
+    else:
+        out["ref_source"] = None
+    out["topology"] = topology
+    out["slot_present"] = list(slot_present)
+    out["slice_meta"] = slice_meta
+    if meta_obj is None and isinstance(info.get("slimebin_path"), Path):
+        meta_obj = _read_companion_meta_json(info["slimebin_path"])
+    tags, tag_segments, cal_summary = _resolve_recording_tag_enrichment(
+        info["rec"],
+        meta_obj,
+        topology,
+        slot_present,
+    )
+    out["tags"] = tags
+    out["tag_segments"] = tag_segments
+    out["calibration_summary"] = cal_summary
+    if not has_ref:
+        out["mode"] = "live_only"
+    return out
 
 
 _SESSIONS_LOCK = threading.Lock()
 _SESSIONS: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _MAX_CACHED_SESSIONS = 6
+
+_BUNDLE_BUILD_LOCKS_GUARD = threading.Lock()
+_BUNDLE_BUILD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_bundle_lock(session_key: str) -> threading.Lock:
+    with _BUNDLE_BUILD_LOCKS_GUARD:
+        lk = _BUNDLE_BUILD_LOCKS.get(session_key)
+        if lk is None:
+            lk = threading.Lock()
+            _BUNDLE_BUILD_LOCKS[session_key] = lk
+        return lk
 
 
 def _put_session(session_key: str, entry: dict[str, Any]) -> None:
@@ -1532,29 +2571,297 @@ def _get_session(session_key: str) -> dict[str, Any] | None:
 
 
 def _build_or_load_original_bundle(rec: str, max_hz: float) -> dict[str, Any]:
-    slimebin_path = _validate_rec_stem(rec)
-    ref_path = REF_CACHE_DIR / f"{rec}.ref.npz"
-    if not ref_path.is_file():
-        raise FileNotFoundError(f"Missing ref cache: {ref_path}")
-    live_path = _find_live_pose_path(rec)
+    info = _resolve_recording(rec)
+    norm_rec = info["rec"]
+    cache_key = info["cache_key"]
+    slimebin_path: Path = info["slimebin_path"]
+    ref_path = _find_ref_path(info["source"], info["stem"], slimebin_path)
+    live_path = _find_live_pose_path(cache_key)
     if live_path is None:
-        raise FileNotFoundError(f"Missing live pose dump for {rec}")
+        raise FileNotFoundError(f"Missing live pose dump for {norm_rec}")
 
-    cache_file = _bundle_cache_key(rec, max_hz, ref_path, live_path)
+    # Fast in-memory session hit before disk I/O or lock contention
+    if ref_path is not None:
+        cache_file = _bundle_cache_key(cache_key, max_hz, ref_path, live_path)
+        session_key = f"orig_{cache_key}_{int(round(max_hz))}hz_{cache_file.stem[-12:]}"
+    else:
+        cache_file = _bundle_cache_key_live_only(cache_key, max_hz, slimebin_path, live_path)
+        session_key = f"live_{cache_key}_{int(round(max_hz))}hz_{cache_file.stem[-12:]}"
+
+    cached_entry = _get_session(session_key)
+    if cached_entry is not None:
+        return cached_entry
+
+    with _get_bundle_lock(session_key):
+        cached_entry = _get_session(session_key)
+        if cached_entry is not None:
+            return cached_entry
+        return _build_or_load_original_bundle_locked(
+            info=info,
+            norm_rec=norm_rec,
+            cache_key=cache_key,
+            slimebin_path=slimebin_path,
+            ref_path=ref_path,
+            live_path=live_path,
+            max_hz=max_hz,
+            cache_file=cache_file,
+            session_key=session_key,
+        )
+
+
+def _build_or_load_original_bundle_locked(
+    *,
+    info: dict[str, Any],
+    norm_rec: str,
+    cache_key: str,
+    slimebin_path: Path,
+    ref_path: Path | None,
+    live_path: Path,
+    max_hz: float,
+    cache_file: Path,
+    session_key: str,
+) -> dict[str, Any]:
+    meta_obj = _read_companion_meta_json(slimebin_path)
+    slot_present, topology, _, detected_mode_6t = _detect_topology(slimebin_path, meta_obj)
+    dir_manifest = _load_dir_slice_manifest(info["source_dir"])
+    slice_meta = _extract_slice_metadata(slimebin_path, meta_obj, dir_manifest=dir_manifest)
+
+    # Branch A: Full Reference + Live comparison bundle
+    if ref_path is not None:
+        if cache_file.is_file():
+            try:
+                with np.load(cache_file, allow_pickle=False) as z:
+                    meta_cached = json.loads(str(z["__meta_json__"].item()))
+                    arrays = {name: np.array(z[name], copy=True) for name, _ in BINARY_ARRAY_ORDER}
+                    ref_f_idx = np.array(z["ref_f_idx"], copy=True)
+                    ref_yaw_sub = np.array(z["ref_yaw_sub"], copy=True)
+                meta = _augment_bundle_meta(
+                    meta_cached,
+                    info,
+                    has_ref=True,
+                    ref_path=ref_path,
+                    slot_present=slot_present,
+                    topology=topology,
+                    slice_meta=slice_meta,
+                )
+                blob, manifest = _pack_binary_bundle(arrays)
+                entry = {
+                    "session_key": session_key,
+                    "rec": norm_rec,
+                    "max_hz": float(max_hz),
+                    "mode": "original",
+                    "meta": meta,
+                    "arrays": arrays,
+                    "ref_f_idx": ref_f_idx,
+                    "ref_yaw_sub": ref_yaw_sub,
+                    "blob": blob,
+                    "manifest": manifest,
+                    "eq_info": None,
+                }
+                _put_session(session_key, entry)
+                return entry
+            except Exception:
+                pass
+
+        # Build fresh downsampled bundle from ref.npz + live_pose.bin
+        with np.load(ref_path, allow_pickle=False) as ref_z:
+            ref_meta = json.loads(str(ref_z["__meta_json__"].item()))
+            ref_t_s = np.asarray(ref_z["t_s"], dtype=np.float64)
+            ref_rc = np.asarray(ref_z["rc"], dtype=np.int32)
+            ref_yaw_all = np.asarray(ref_z["yaw_drift_deg"], dtype=np.float64)
+            ref_obs_yaw_all = np.asarray(ref_z["obs_yaw"], dtype=np.float32)
+            ref_obs_strap_all = np.asarray(ref_z["obs_strap"], dtype=np.float32)
+            ref_obs_mount_all = np.asarray(ref_z["obs_mount"], dtype=np.float32)
+            ref_obs_pose_all = np.asarray(ref_z["obs_pose"], dtype=np.float32)
+            ref_bhead_all = np.asarray(ref_z["bone_head_pos"], dtype=np.float32)
+            ref_btail_all = np.asarray(ref_z["bone_tail_pos"], dtype=np.float32)
+            ref_brot_all = np.asarray(ref_z["bone_rot"], dtype=np.float32) if "bone_rot" in ref_z.files else None
+            ref_nat_pos_all = np.asarray(ref_z["native_pos"], dtype=np.float32) if "native_pos" in ref_z.files else None
+            ref_nat_rot_all = np.asarray(ref_z["native_rot"], dtype=np.float32) if "native_rot" in ref_z.files else None
+            ref_nat_conn_all = np.asarray(ref_z["native_connected"], dtype=bool) if "native_connected" in ref_z.files else None
+            ref_p_imu_all = np.asarray(ref_z["p_imu_ref"], dtype=np.float32) if "p_imu_ref" in ref_z.files else None
+
+        live = load_live_pose_bin(live_path)
+        n_live = int(live["n_frames"])
+        live_t = live["t_s"]
+        live_f = live["frame_idx"]
+        dur_s = float(live_t[-1] - live_t[0]) if n_live > 1 else 0.0
+        hz_src = (n_live - 1) / dur_s if dur_s > 0.0 else float(ref_meta.get("fs_hz", 160.0))
+
+        max_hz_clamped = float(np.clip(max_hz, 2.0, 60.0))
+        stride = max(1, int(round(hz_src / max_hz_clamped)))
+        idx_sub = np.arange(0, n_live, stride, dtype=np.int64)
+        if len(idx_sub) == 0 or idx_sub[-1] != n_live - 1:
+            idx_sub = np.append(idx_sub, n_live - 1)
+
+        ref_f_idx = np.clip(live_f[idx_sub], 0, len(ref_t_s) - 1).astype(np.int32)
+        t_sub = live_t[idx_sub].astype(np.float32)
+        ref_yaw_sub = ref_yaw_all[ref_f_idx]
+
+        ref_bones = np.concatenate(
+            [ref_bhead_all[ref_f_idx], ref_btail_all[ref_f_idx]],
+            axis=2,
+        ).astype(np.float32)
+
+        if ref_brot_all is not None:
+            ref_quats = _mat3_to_quat_xyzw(ref_brot_all[ref_f_idx])
+        else:
+            ref_quats = np.zeros((len(ref_f_idx), 18, 4), dtype=np.float32)
+            ref_quats[:, :, 3] = 1.0
+
+        # Pack Left/Right VR controller poses [px, py, pz, qx, qy, qz, qw, valid]
+        hands = np.zeros((len(ref_f_idx), 2, 8), dtype=np.float32)
+        hands[:, :, 6] = 1.0
+        if ref_nat_pos_all is not None and ref_nat_rot_all is not None and ref_nat_pos_all.shape[1] >= 3:
+            h_pos = ref_nat_pos_all[ref_f_idx, 1:3, :]
+            h_rot = ref_nat_rot_all[ref_f_idx, 1:3, :]
+            p_ok = np.all(np.isfinite(h_pos), axis=-1) & (np.linalg.norm(h_pos, axis=-1) > 1e-4)
+            q_nrm = np.linalg.norm(h_rot, axis=-1, keepdims=True)
+            q_ok = np.all(np.isfinite(h_rot), axis=-1) & (q_nrm[..., 0] > 1e-4)
+            h_rot_u = np.where(q_ok[..., None], h_rot / np.maximum(q_nrm, 1e-6), np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32))
+            if ref_nat_conn_all is not None and ref_nat_conn_all.shape[1] >= 3:
+                c_ok = ref_nat_conn_all[ref_f_idx, 1:3]
+            else:
+                c_ok = np.ones_like(p_ok, dtype=bool)
+            valid_h = p_ok & q_ok & c_ok
+            hands[:, :, 0:3] = np.where(valid_h[..., None], h_pos, 0.0)
+            hands[:, :, 3:7] = h_rot_u
+            hands[:, :, 7] = valid_h.astype(np.float32)
+
+        if ref_p_imu_all is not None:
+            ref_imu_pos = ref_p_imu_all[ref_f_idx].astype(np.float32)
+            for k, b in enumerate(_SLOT_TO_BONE_9):
+                mid_b = 0.5 * (ref_bones[:, b, 0:3] + ref_bones[:, b, 3:6])
+                bad_p = ~np.all(np.isfinite(ref_imu_pos[:, k, :]), axis=1)
+                if np.any(bad_p):
+                    ref_imu_pos[bad_p, k, :] = mid_b[bad_p]
+        else:
+            ref_imu_pos = np.zeros((len(ref_f_idx), 9, 3), dtype=np.float32)
+            for k, b in enumerate(_SLOT_TO_BONE_9):
+                ref_imu_pos[:, k, :] = 0.5 * (ref_bones[:, b, 0:3] + ref_bones[:, b, 3:6])
+
+        mode_6t = bool(ref_meta.get("mode_6t", detected_mode_6t))
+        on_dict = _extract_online_arrays_at_indices(
+            live,
+            ref_yaw_sub,
+            ref_bones,
+            idx_sub,
+            slimebin_path=slimebin_path,
+            stand_hmd_y=float(ref_meta.get("stand_hmd_y", 1.70)),
+            mode_6t=mode_6t,
+            ref_quats_at_samples=ref_quats,
+            ref_imu_pos_at_samples=ref_imu_pos,
+        )
+
+        arrays: dict[str, np.ndarray] = {
+            "t_s": t_sub,
+            "ref_obs_yaw": np.clip(ref_obs_yaw_all[ref_f_idx], 0.0, 1.0).astype(np.float32),
+            "ref_obs_strap": np.clip(ref_obs_strap_all[ref_f_idx], 0.0, 1.0).astype(np.float32),
+            "ref_obs_mount": np.clip(ref_obs_mount_all[ref_f_idx], 0.0, 1.0).astype(np.float32),
+            "ref_obs_pose": np.clip(ref_obs_pose_all[ref_f_idx], 0.0, 1.0).astype(np.float32),
+            "ref_bones": ref_bones,
+            "ref_quats": ref_quats,
+            "hands": hands,
+            "ref_imu_pos": ref_imu_pos,
+        }
+        arrays.update(on_dict)
+
+        hz_view = (len(idx_sub) - 1) / dur_s if dur_s > 0.0 else hz_src
+        resets = _extract_resets_from_ref(ref_rc, ref_t_s, slimebin_path)
+        status_json = live.get("status_json") or _read_status_json(live_path)
+        server_ver, bg_ref_enabled, bg_ref_obj = _extract_status_fields(status_json)
+        meta = _augment_bundle_meta(
+            {
+                "rec": norm_rec,
+                "duration_s": round(float(live_t[-1]), 3) if n_live > 0 else 0.0,
+                "hz_src": round(float(hz_src), 2),
+                "hz_view": round(float(hz_view), 2),
+                "n_samples": int(len(idx_sub)),
+                "y_floor_m": float(ref_meta.get("y_floor_m", 0.0)),
+                "stand_hmd_y": float(ref_meta.get("stand_hmd_y", 1.70)),
+                "mode_6t": mode_6t,
+                "resets": resets,
+                "trackers": list(SLOT_NAMES),
+                "tracker_styles": [{"color": c, "ls": ls, "lw": lw} for c, ls, lw in TRACKER_STYLES],
+                "edges": list(EDGE_SHORT_LABELS),
+                "edge_names": list(EDGE_NAMES_9),
+                "bones": BONES_META,
+                "ah_states": {str(k): v for k, v in AH_STATE_NAMES.items()},
+                "mode": "original",
+                "server_version": server_ver,
+                "bg_ref_enabled": bool(bg_ref_enabled),
+                "background_reference": bg_ref_obj,
+                "live_source": live_path.name,
+            },
+            info,
+            has_ref=True,
+            ref_path=ref_path,
+            slot_present=slot_present,
+            topology=topology,
+            slice_meta=slice_meta,
+        )
+
+        # Save bundle cache atomically
+        tmp_npz = cache_file.with_suffix(
+            f".tmp_{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:6]}.npz"
+        )
+        try:
+            save_payload: dict[str, Any] = {
+                "__meta_json__": np.array(json.dumps(meta)),
+                "ref_f_idx": ref_f_idx,
+                "ref_yaw_sub": ref_yaw_sub.astype(np.float32),
+            }
+            for name, _ in BINARY_ARRAY_ORDER:
+                save_payload[name] = arrays[name]
+            np.savez(tmp_npz, **save_payload)
+            os.replace(tmp_npz, cache_file)
+        except Exception:
+            try:
+                if tmp_npz.is_file():
+                    tmp_npz.unlink()
+            except OSError:
+                pass
+
+        blob, manifest = _pack_binary_bundle(arrays)
+        entry = {
+            "session_key": session_key,
+            "rec": norm_rec,
+            "max_hz": float(max_hz),
+            "mode": "original",
+            "meta": meta,
+            "arrays": arrays,
+            "ref_f_idx": ref_f_idx,
+            "ref_yaw_sub": ref_yaw_sub,
+            "blob": blob,
+            "manifest": manifest,
+            "eq_info": None,
+        }
+        _put_session(session_key, entry)
+        return entry
+
+    # Branch B: Live-Only mode (no cached .ref.npz yet - never HTTP 500!)
     if cache_file.is_file():
         try:
             with np.load(cache_file, allow_pickle=False) as z:
-                meta = json.loads(str(z["__meta_json__"].item()))
+                meta_cached = json.loads(str(z["__meta_json__"].item()))
                 arrays = {name: np.array(z[name], copy=True) for name, _ in BINARY_ARRAY_ORDER}
                 ref_f_idx = np.array(z["ref_f_idx"], copy=True)
                 ref_yaw_sub = np.array(z["ref_yaw_sub"], copy=True)
+            meta = _augment_bundle_meta(
+                meta_cached,
+                info,
+                has_ref=False,
+                ref_path=None,
+                slot_present=slot_present,
+                topology=topology,
+                slice_meta=slice_meta,
+            )
             blob, manifest = _pack_binary_bundle(arrays)
-            session_key = f"orig_{rec}_{int(round(max_hz))}hz_{cache_file.stem[-12:]}"
             entry = {
                 "session_key": session_key,
-                "rec": rec,
+                "rec": norm_rec,
                 "max_hz": float(max_hz),
-                "mode": "original",
+                "mode": "live_only",
                 "meta": meta,
                 "arrays": arrays,
                 "ref_f_idx": ref_f_idx,
@@ -1568,30 +2875,14 @@ def _build_or_load_original_bundle(rec: str, max_hz: float) -> dict[str, Any]:
         except Exception:
             pass
 
-    # Build fresh downsampled bundle from ref.npz + live_pose.bin
-    with np.load(ref_path, allow_pickle=False) as ref_z:
-        ref_meta = json.loads(str(ref_z["__meta_json__"].item()))
-        ref_t_s = np.asarray(ref_z["t_s"], dtype=np.float64)
-        ref_rc = np.asarray(ref_z["rc"], dtype=np.int32)
-        ref_yaw_all = np.asarray(ref_z["yaw_drift_deg"], dtype=np.float64)
-        ref_obs_yaw_all = np.asarray(ref_z["obs_yaw"], dtype=np.float32)
-        ref_obs_strap_all = np.asarray(ref_z["obs_strap"], dtype=np.float32)
-        ref_obs_mount_all = np.asarray(ref_z["obs_mount"], dtype=np.float32)
-        ref_obs_pose_all = np.asarray(ref_z["obs_pose"], dtype=np.float32)
-        ref_bhead_all = np.asarray(ref_z["bone_head_pos"], dtype=np.float32)
-        ref_btail_all = np.asarray(ref_z["bone_tail_pos"], dtype=np.float32)
-        ref_brot_all = np.asarray(ref_z["bone_rot"], dtype=np.float32) if "bone_rot" in ref_z.files else None
-        ref_nat_pos_all = np.asarray(ref_z["native_pos"], dtype=np.float32) if "native_pos" in ref_z.files else None
-        ref_nat_rot_all = np.asarray(ref_z["native_rot"], dtype=np.float32) if "native_rot" in ref_z.files else None
-        ref_nat_conn_all = np.asarray(ref_z["native_connected"], dtype=bool) if "native_connected" in ref_z.files else None
-        ref_p_imu_all = np.asarray(ref_z["p_imu_ref"], dtype=np.float32) if "p_imu_ref" in ref_z.files else None
-
     live = load_live_pose_bin(live_path)
     n_live = int(live["n_frames"])
+    if n_live <= 0:
+        raise ValueError(f"Live pose dump contains 0 frames for {norm_rec}")
     live_t = live["t_s"]
     live_f = live["frame_idx"]
     dur_s = float(live_t[-1] - live_t[0]) if n_live > 1 else 0.0
-    hz_src = (n_live - 1) / dur_s if dur_s > 0.0 else float(ref_meta.get("fs_hz", 160.0))
+    hz_src = (n_live - 1) / dur_s if dur_s > 0.0 else 160.0
 
     max_hz_clamped = float(np.clip(max_hz, 2.0, 60.0))
     stride = max(1, int(round(hz_src / max_hz_clamped)))
@@ -1599,126 +2890,116 @@ def _build_or_load_original_bundle(rec: str, max_hz: float) -> dict[str, Any]:
     if len(idx_sub) == 0 or idx_sub[-1] != n_live - 1:
         idx_sub = np.append(idx_sub, n_live - 1)
 
-    ref_f_idx = np.clip(live_f[idx_sub], 0, len(ref_t_s) - 1).astype(np.int32)
+    n_sub = int(len(idx_sub))
+    ref_f_idx = live_f[idx_sub].astype(np.int32)
     t_sub = live_t[idx_sub].astype(np.float32)
-    ref_yaw_sub = ref_yaw_all[ref_f_idx]
+    ref_yaw_sub = np.zeros((n_sub, 9), dtype=np.float64)
 
-    ref_bones = np.concatenate(
-        [ref_bhead_all[ref_f_idx], ref_btail_all[ref_f_idx]],
+    on_bones_tmp = np.concatenate(
+        [live["head_pos"][idx_sub], live["tail_pos"][idx_sub]],
         axis=2,
     ).astype(np.float32)
-
-    if ref_brot_all is not None:
-        ref_quats = _mat3_to_quat_xyzw(ref_brot_all[ref_f_idx])
+    head_y = on_bones_tmp[:, 0, 1].astype(np.float64)
+    head_y_ok = head_y[np.isfinite(head_y) & (head_y > 0.4) & (head_y < 2.6)]
+    if len(head_y_ok) >= 5:
+        stand_hmd_y = float(np.clip(np.percentile(head_y_ok, 95), 1.0, 2.2))
     else:
-        ref_quats = np.zeros((len(ref_f_idx), 18, 4), dtype=np.float32)
-        ref_quats[:, :, 3] = 1.0
+        stand_hmd_y = 1.65
 
-    # Pack Left/Right VR controller poses [px, py, pz, qx, qy, qz, qw, valid]
-    hands = np.zeros((len(ref_f_idx), 2, 8), dtype=np.float32)
-    hands[:, :, 6] = 1.0
-    if ref_nat_pos_all is not None and ref_nat_rot_all is not None and ref_nat_pos_all.shape[1] >= 3:
-        h_pos = ref_nat_pos_all[ref_f_idx, 1:3, :]
-        h_rot = ref_nat_rot_all[ref_f_idx, 1:3, :]
-        p_ok = np.all(np.isfinite(h_pos), axis=-1) & (np.linalg.norm(h_pos, axis=-1) > 1e-4)
-        q_nrm = np.linalg.norm(h_rot, axis=-1, keepdims=True)
-        q_ok = np.all(np.isfinite(h_rot), axis=-1) & (q_nrm[..., 0] > 1e-4)
-        h_rot_u = np.where(q_ok[..., None], h_rot / np.maximum(q_nrm, 1e-6), np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32))
-        if ref_nat_conn_all is not None and ref_nat_conn_all.shape[1] >= 3:
-            c_ok = ref_nat_conn_all[ref_f_idx, 1:3]
-        else:
-            c_ok = np.ones_like(p_ok, dtype=bool)
-        valid_h = p_ok & q_ok & c_ok
-        hands[:, :, 0:3] = np.where(valid_h[..., None], h_pos, 0.0)
-        hands[:, :, 3:7] = h_rot_u
-        hands[:, :, 7] = valid_h.astype(np.float32)
-
-    if ref_p_imu_all is not None:
-        ref_imu_pos = ref_p_imu_all[ref_f_idx].astype(np.float32)
-        for k, b in enumerate(_SLOT_TO_BONE_9):
-            mid_b = 0.5 * (ref_bones[:, b, 0:3] + ref_bones[:, b, 3:6])
-            bad_p = ~np.all(np.isfinite(ref_imu_pos[:, k, :]), axis=1)
-            if np.any(bad_p):
-                ref_imu_pos[bad_p, k, :] = mid_b[bad_p]
-    else:
-        ref_imu_pos = np.zeros((len(ref_f_idx), 9, 3), dtype=np.float32)
-        for k, b in enumerate(_SLOT_TO_BONE_9):
-            ref_imu_pos[:, k, :] = 0.5 * (ref_bones[:, b, 0:3] + ref_bones[:, b, 3:6])
+    hands = _extract_hands_from_slimebin(slimebin_path, ref_f_idx)
+    mode_6t = bool(detected_mode_6t) or (int(live.get("layout", 9)) == 6)
 
     on_dict = _extract_online_arrays_at_indices(
         live,
         ref_yaw_sub,
-        ref_bones,
+        on_bones_tmp,
         idx_sub,
         slimebin_path=slimebin_path,
-        stand_hmd_y=float(ref_meta.get("stand_hmd_y", 1.70)),
-        mode_6t=bool(ref_meta.get("mode_6t", False)),
-        ref_quats_at_samples=ref_quats,
-        ref_imu_pos_at_samples=ref_imu_pos,
+        stand_hmd_y=stand_hmd_y,
+        mode_6t=mode_6t,
+        ref_quats_at_samples=None,
+        ref_imu_pos_at_samples=None,
     )
+    # Zero comparative knee errors (cols 0..1) while keeping real L_Thigh elevation (col 2)
+    km = on_dict["knee_metrics"]
+    if km.shape[1] >= 2:
+        km[:, 0:2] = 0.0
 
-    arrays: dict[str, np.ndarray] = {
+    zeros_obs = np.zeros((n_sub, 9), dtype=np.float32)
+    arrays = {
         "t_s": t_sub,
-        "ref_obs_yaw": np.clip(ref_obs_yaw_all[ref_f_idx], 0.0, 1.0).astype(np.float32),
-        "ref_obs_strap": np.clip(ref_obs_strap_all[ref_f_idx], 0.0, 1.0).astype(np.float32),
-        "ref_obs_mount": np.clip(ref_obs_mount_all[ref_f_idx], 0.0, 1.0).astype(np.float32),
-        "ref_obs_pose": np.clip(ref_obs_pose_all[ref_f_idx], 0.0, 1.0).astype(np.float32),
-        "ref_bones": ref_bones,
-        "ref_quats": ref_quats,
+        "ref_obs_yaw": zeros_obs,
+        "ref_obs_strap": zeros_obs.copy(),
+        "ref_obs_mount": zeros_obs.copy(),
+        "ref_obs_pose": zeros_obs.copy(),
+        "ref_bones": on_dict["on_bones"].copy(),
+        "ref_quats": on_dict["on_quats"].copy(),
         "hands": hands,
-        "ref_imu_pos": ref_imu_pos,
+        "ref_imu_pos": on_dict["on_imu_pos"].copy(),
     }
     arrays.update(on_dict)
 
-    hz_view = (len(idx_sub) - 1) / dur_s if dur_s > 0.0 else hz_src
-    resets = _extract_resets_from_ref(ref_rc, ref_t_s, slimebin_path)
+    hz_view = (n_sub - 1) / dur_s if dur_s > 0.0 else hz_src
+    resets = _extract_resets_from_ref(live["rc"], live_t, slimebin_path)
     status_json = live.get("status_json") or _read_status_json(live_path)
     server_ver, bg_ref_enabled, bg_ref_obj = _extract_status_fields(status_json)
-    meta: dict[str, Any] = {
-        "rec": rec,
-        "duration_s": round(float(live_t[-1]), 3),
-        "hz_src": round(float(hz_src), 2),
-        "hz_view": round(float(hz_view), 2),
-        "n_samples": int(len(idx_sub)),
-        "y_floor_m": float(ref_meta.get("y_floor_m", 0.0)),
-        "stand_hmd_y": float(ref_meta.get("stand_hmd_y", 1.70)),
-        "mode_6t": bool(ref_meta.get("mode_6t", False)),
-        "resets": resets,
-        "trackers": list(SLOT_NAMES),
-        "tracker_styles": [{"color": c, "ls": ls, "lw": lw} for c, ls, lw in TRACKER_STYLES],
-        "edges": list(EDGE_SHORT_LABELS),
-        "edge_names": list(EDGE_NAMES_9),
-        "bones": BONES_META,
-        "ah_states": {str(k): v for k, v in AH_STATE_NAMES.items()},
-        "mode": "original",
-        "server_version": server_ver,
-        "bg_ref_enabled": bool(bg_ref_enabled),
-        "background_reference": bg_ref_obj,
-        "live_source": live_path.name,
-    }
+    meta = _augment_bundle_meta(
+        {
+            "rec": norm_rec,
+            "duration_s": round(float(live_t[-1]), 3),
+            "hz_src": round(float(hz_src), 2),
+            "hz_view": round(float(hz_view), 2),
+            "n_samples": n_sub,
+            "y_floor_m": 0.0,
+            "stand_hmd_y": round(stand_hmd_y, 3),
+            "mode_6t": mode_6t,
+            "resets": resets,
+            "trackers": list(SLOT_NAMES),
+            "tracker_styles": [{"color": c, "ls": ls, "lw": lw} for c, ls, lw in TRACKER_STYLES],
+            "edges": list(EDGE_SHORT_LABELS),
+            "edge_names": list(EDGE_NAMES_9),
+            "bones": BONES_META,
+            "ah_states": {str(k): v for k, v in AH_STATE_NAMES.items()},
+            "mode": "live_only",
+            "server_version": server_ver,
+            "bg_ref_enabled": bool(bg_ref_enabled),
+            "background_reference": bg_ref_obj,
+            "live_source": live_path.name,
+        },
+        info,
+        has_ref=False,
+        ref_path=None,
+        slot_present=slot_present,
+        topology=topology,
+        slice_meta=slice_meta,
+    )
 
-    # Save bundle cache atomically
+    tmp_npz = cache_file.with_suffix(
+        f".tmp_{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:6]}.npz"
+    )
     try:
-        save_payload: dict[str, Any] = {
+        save_payload = {
             "__meta_json__": np.array(json.dumps(meta)),
             "ref_f_idx": ref_f_idx,
             "ref_yaw_sub": ref_yaw_sub.astype(np.float32),
         }
         for name, _ in BINARY_ARRAY_ORDER:
             save_payload[name] = arrays[name]
-        tmp_npz = cache_file.with_suffix(f".tmp_{os.getpid()}.npz")
         np.savez(tmp_npz, **save_payload)
         os.replace(tmp_npz, cache_file)
     except Exception:
-        pass
+        try:
+            if tmp_npz.is_file():
+                tmp_npz.unlink()
+        except OSError:
+            pass
 
     blob, manifest = _pack_binary_bundle(arrays)
-    session_key = f"orig_{rec}_{int(round(max_hz))}hz_{cache_file.stem[-12:]}"
     entry = {
         "session_key": session_key,
-        "rec": rec,
+        "rec": norm_rec,
         "max_hz": float(max_hz),
-        "mode": "original",
+        "mode": "live_only",
         "meta": meta,
         "arrays": arrays,
         "ref_f_idx": ref_f_idx,
@@ -1893,13 +3174,18 @@ def run_equalize_for_recording(
     duration_s: float,
     max_hz: float = DEFAULT_MAX_HZ,
 ) -> dict[str, Any]:
-    slimebin_path = _validate_rec_stem(rec)
-    ref_path = REF_CACHE_DIR / f"{rec}.ref.npz"
-    if not ref_path.is_file():
-        raise FileNotFoundError(f"Offline reference .ref.npz missing for {rec}")
+    info = _resolve_recording(rec)
+    norm_rec = info["rec"]
+    cache_key = info["cache_key"]
+    slimebin_path: Path = info["slimebin_path"]
+    ref_path = _find_ref_path(info["source"], info["stem"], slimebin_path)
+    if ref_path is None or not ref_path.is_file():
+        raise ValueError(
+            f"Equalize requires a cached Offline Reference (.ref.npz) for {norm_rec}. Click 'Build Ref' first."
+        )
 
     # Ensure we have the original base bundle to clone (Reference stays 100% untouched!)
-    base_entry = _build_or_load_original_bundle(rec, max_hz)
+    base_entry = _build_or_load_original_bundle(norm_rec, max_hz)
 
     with np.load(ref_path, allow_pickle=False) as ref_z:
         ref_dict = {k: ref_z[k] for k in ref_z.files}
@@ -1922,14 +3208,14 @@ def run_equalize_for_recording(
     rf_st = ref_path.stat()
     min_eq_mtime_ns = max(j_st.st_mtime_ns, rs_st.st_mtime_ns, rf_st.st_mtime_ns)
     eq_sig = (
-        f"v{BUNDLE_SCHEMA_VERSION}:{rec}:{f_start}:{int(round(clamped_dur))}:"
+        f"v{BUNDLE_SCHEMA_VERSION}:{cache_key}:{f_start}:{int(round(clamped_dur))}:"
         f"{j_st.st_size}:{j_st.st_mtime_ns}:"
         f"{rs_st.st_size}:{rs_st.st_mtime_ns}:"
         f"{rf_st.st_size}:{rf_st.st_mtime_ns}:"
         f"{hashlib.sha256(seed_json_text.encode('utf-8')).hexdigest()[:12]}"
     )
     eq_hash = hashlib.sha256(eq_sig.encode("ascii")).hexdigest()[:10]
-    tag = f"{rec}_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
+    tag = f"{cache_key}_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
     seed_json = EQUALIZE_CACHE_DIR / f"{tag}.seed.json"
     dump_bin = EQUALIZE_CACHE_DIR / f"{tag}.live_pose.bin"
     dump_status = Path(str(dump_bin) + ".status.json")
@@ -2055,10 +3341,10 @@ def run_equalize_for_recording(
     meta["bg_ref_enabled"] = bool(eq_bg_ref_enabled)
     meta["background_reference"] = eq_bg_ref_obj
 
-    session_key = f"eq_{rec}_{f_start}_{int(round(clamped_dur))}_{uuid.uuid4().hex[:6]}"
+    session_key = f"eq_{cache_key}_{f_start}_{int(round(clamped_dur))}_{uuid.uuid4().hex[:6]}"
     entry = {
         "session_key": session_key,
-        "rec": rec,
+        "rec": norm_rec,
         "max_hz": float(max_hz),
         "mode": "equalized",
         "meta": meta,
@@ -2150,12 +3436,24 @@ def _get_avatar_info() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 class ViewerHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    _headers_sent: bool = False
 
     def log_message(self, format: str, *args: Any) -> None:
         # Keep console clean (quiet heartbeat polling)
         if args and isinstance(args[0], str) and "/api/heartbeat" in args[0]:
             return
         return
+
+    def _drain_request_body(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            length = 0
+        if length > 0:
+            try:
+                self.rfile.read(length)
+            except OSError:
+                self.close_connection = True
 
     def _send_bytes(
         self,
@@ -2164,12 +3462,22 @@ class ViewerHandler(BaseHTTPRequestHandler):
         content_type: str,
         cache_control: str = "no-store",
     ) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", cache_control)
-        self.end_headers()
-        self.wfile.write(body)
+        self._headers_sent = True
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", cache_control)
+            self.end_headers()
+            view = memoryview(body)
+            total = len(view)
+            off = 0
+            while off < total:
+                end = min(total, off + _SEND_CHUNK_BYTES)
+                self.wfile.write(view[off:end])
+                off = end
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            self.close_connection = True
 
     def _send_json(self, status: int, obj: Any) -> None:
         body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
@@ -2189,13 +3497,15 @@ class ViewerHandler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self) -> None:
+        self._headers_sent = False
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+        touch_hb = path not in ("/api/health", "/favicon.ico")
+        _begin_http_request(touch_hb=touch_hb)
 
         try:
             if path in ("/", "/index.html"):
-                _touch_client_heartbeat()
                 if not VIEWER_HTML_PATH.is_file():
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "shark_replay_viewer.html not found"})
                     return
@@ -2204,8 +3514,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/favicon.ico":
+                self._headers_sent = True
                 self.send_response(HTTPStatus.NO_CONTENT)
-                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
 
@@ -2240,8 +3550,91 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/recordings":
-                recs = list_recordings()
-                self._send_json(HTTPStatus.OK, {"recordings": recs, "count": len(recs)})
+                tag_index = _load_recording_tags_index()
+                all_recs, all_sources = list_recordings_grouped()
+                tag_catalog, tag_counts = _build_tag_catalog_and_counts(
+                    all_recs,
+                    all_sources,
+                    tag_index=tag_index,
+                )
+
+                raw_sources = qs.get("source", [])
+                req_sources = {
+                    tok.strip()
+                    for val in raw_sources
+                    for tok in str(val).split(",")
+                    if tok.strip() and tok.strip().lower() != "all"
+                }
+                raw_tags = qs.get("tag", [])
+                req_tags = [
+                    tok.strip()
+                    for val in raw_tags
+                    for tok in str(val).split(",")
+                    if tok.strip() and tok.strip().lower() != "all"
+                ]
+                tag_mode = str(qs.get("tag_mode", ["all"])[0]).strip().lower()
+                if tag_mode not in ("any", "all"):
+                    tag_mode = "all"
+
+                recs = all_recs
+                if req_sources:
+                    recs = [r for r in recs if str(r.get("source", "")) in req_sources]
+                if req_tags:
+                    if tag_mode == "any":
+                        recs = [
+                            r for r in recs
+                            if any(t in (r.get("tags") or ()) for t in req_tags)
+                        ]
+                    else:
+                        recs = [
+                            r for r in recs
+                            if all(t in (r.get("tags") or ()) for t in req_tags)
+                        ]
+
+                is_filtered = bool(req_sources or req_tags)
+                if is_filtered:
+                    sources_out = []
+                    for s in all_sources:
+                        sid = s["id"]
+                        s_recs = [r for r in recs if r.get("source") == sid]
+                        item = dict(s)
+                        item["total_count"] = s["count"]
+                        item["count"] = len(s_recs)
+                        item["ref_count"] = sum(1 for r in s_recs if r.get("has_ref"))
+                        item["live_count"] = sum(1 for r in s_recs if r.get("has_live"))
+                        sources_out.append(item)
+                else:
+                    sources_out = all_sources
+
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "recordings": recs,
+                        "count": len(recs),
+                        "total_count": len(all_recs),
+                        "sources": sources_out,
+                        "tag_catalog": tag_catalog,
+                        "tag_counts": tag_counts,
+                        "filters": {
+                            "source": sorted(req_sources),
+                            "tag": req_tags,
+                            "tag_mode": tag_mode,
+                        },
+                        "ref_cache_rules": {
+                            "etalon_lookup": [
+                                "to_delete/ref_cache/<stem>.ref.npz",
+                                "sessions_highrate/<stem>.ref.npz",
+                            ],
+                            "non_etalon_lookup": [
+                                "to_delete/ref_cache/<source_id>/<stem>.ref.npz",
+                                "to_delete/ref_cache/<source_id>__<stem>.ref.npz",
+                                "to_delete/ref_cache/<stem>.ref.npz (verified by input_sig.bin_size)",
+                                "sessions_users/<source_id>/<stem>.ref.npz",
+                            ],
+                            "non_etalon_build_dir": "to_delete/ref_cache/<source_id>/",
+                        },
+                    },
+                )
                 return
 
             if path.startswith("/api/data/"):
@@ -2269,17 +3662,27 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
         except Exception as exc:
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            if not self._headers_sent:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            else:
+                self.close_connection = True
+        finally:
+            _end_http_request(touch_hb=touch_hb)
 
     def do_POST(self) -> None:
+        self._headers_sent = False
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+        touch_hb = path != "/api/shutdown"
+        _begin_http_request(touch_hb=touch_hb)
 
         try:
             if path == "/api/heartbeat":
-                _touch_client_heartbeat()
+                self._drain_request_body()
                 self._send_json(HTTPStatus.OK, {"ok": True})
                 return
 
@@ -2300,69 +3703,108 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 max_hz = float(body.get("max_hz", DEFAULT_MAX_HZ))
                 auto_ref = bool(body.get("auto_ref", False))
                 async_live = bool(body.get("async_live", False))
+                allow_live_only = bool(body.get("allow_live_only", True))
 
-                slimebin_path = _validate_rec_stem(rec)
-                ref_path = REF_CACHE_DIR / f"{rec}.ref.npz"
-                if not ref_path.is_file():
+                info = _resolve_recording(rec)
+                norm_rec = info["rec"]
+                src_id = info["source"]
+                stem = info["stem"]
+                cache_key = info["cache_key"]
+                slimebin_path: Path = info["slimebin_path"]
+
+                ref_path = _find_ref_path(src_id, stem, slimebin_path)
+                if ref_path is None:
                     if auto_ref:
+                        ref_build_dir = _ref_build_cache_dir(src_id)
+                        ref_build_dir.mkdir(parents=True, exist_ok=True)
                         cmd = [
                             sys.executable,
                             str(OFFLINE_REF_SCRIPT),
                             str(slimebin_path),
-                            "--cache-dir", str(REF_CACHE_DIR),
+                            "--cache-dir", str(ref_build_dir),
                         ]
                         job_id = _start_bg_job(
                             "offline_ref",
-                            rec,
+                            norm_rec,
                             cmd,
-                            on_success=lambda r=rec: _invalidate_bundles_for_rec(r),
+                            on_success=lambda r=norm_rec: _invalidate_bundles_for_rec(r),
                         )
-                        self._send_json(HTTPStatus.ACCEPTED, {"status": "building_ref", "rec": rec, "job_id": job_id})
+                        self._send_json(HTTPStatus.ACCEPTED, {"status": "building_ref", "rec": norm_rec, "job_id": job_id})
                         return
+                    if not allow_live_only:
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "status": "missing_ref",
+                                "rec": norm_rec,
+                                "message": f"Offline reference not cached for {norm_rec}. Click Build Ref to generate it.",
+                            },
+                        )
+                        return
+
+                running_live_job = _find_running_bg_job("full_replay", norm_rec) if async_live else None
+                if running_live_job is not None:
                     self._send_json(
-                        HTTPStatus.OK,
-                        {
-                            "status": "missing_ref",
-                            "rec": rec,
-                            "message": f"Offline reference not cached for {rec}. Click Resimulate Ref to build it.",
-                        },
+                        HTTPStatus.ACCEPTED,
+                        {"status": "building_live", "rec": norm_rec, "job_id": running_live_job},
                     )
                     return
 
-                live_path = _find_live_pose_path(rec)
+                live_path = _find_live_pose_path(cache_key)
                 if live_path is None:
+                    java_ok = (
+                        DEFAULT_JAR.is_file()
+                        and ETALON_RUNNER_JAVA.is_file()
+                        and (DEFAULT_JDK_DIR / "bin" / "java.exe").is_file()
+                    )
+                    if not java_ok:
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "status": "missing_ref",
+                                "rec": norm_rec,
+                                "message": (
+                                    f"No cached live replay or JDK/slimevr.jar available to build replay for {norm_rec}."
+                                ),
+                            },
+                        )
+                        return
                     VIEWER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                    out_dump = VIEWER_CACHE_DIR / f"{rec}.full.live_pose.bin"
-                    stale_status = Path(str(out_dump) + ".status.json")
-                    if stale_status.is_file():
-                        try:
-                            stale_status.unlink()
-                        except OSError:
-                            pass
-                    # Detect 6T/9T layout from ref metadata
+                    out_dump = VIEWER_CACHE_DIR / f"{cache_key}.full.live_pose.bin"
+                    # Detect 6T/9T layout from ref metadata if cached, else from .meta.json / .slimebin flags
                     layout = 9
-                    try:
-                        with np.load(ref_path, allow_pickle=False) as z:
-                            rm = json.loads(str(z["__meta_json__"].item()))
-                            if rm.get("mode_6t", False):
-                                layout = 6
-                    except Exception:
-                        pass
-                    cmd = _build_etalon_cmd(slimebin_path, out_dump, layout=layout)
+                    if ref_path is not None:
+                        rm = _read_ref_meta_fast(ref_path)
+                        if isinstance(rm, dict) and rm.get("mode_6t", False):
+                            layout = 6
+                    else:
+                        meta_obj = _read_companion_meta_json(slimebin_path)
+                        _, _, layout, _ = _detect_topology(slimebin_path, meta_obj)
+
+                    def _prepare_etalon_cmd() -> list[str]:
+                        stale_status = Path(str(out_dump) + ".status.json")
+                        if stale_status.is_file():
+                            try:
+                                stale_status.unlink()
+                            except OSError:
+                                pass
+                        return _build_etalon_cmd(slimebin_path, out_dump, layout=layout)
+
                     if async_live:
                         job_id = _start_bg_job(
                             "full_replay",
-                            rec,
-                            cmd,
-                            on_success=lambda r=rec: _invalidate_bundles_for_rec(r),
+                            norm_rec,
+                            _prepare_etalon_cmd,
+                            on_success=lambda r=norm_rec: _invalidate_bundles_for_rec(r),
                         )
-                        self._send_json(HTTPStatus.ACCEPTED, {"status": "building_live", "rec": rec, "job_id": job_id})
+                        self._send_json(HTTPStatus.ACCEPTED, {"status": "building_live", "rec": norm_rec, "job_id": job_id})
                         return
+                    cmd = _prepare_etalon_cmd()
                     rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=300.0)
                     if rc != 0:
                         raise RuntimeError(f"EtalonReplayRunner failed (rc={rc}):\n{out}\n{err}")
 
-                entry = _build_or_load_original_bundle(rec, max_hz)
+                entry = _build_or_load_original_bundle(norm_rec, max_hz)
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -2402,25 +3844,30 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body()
                 rec = str(body.get("rec", "")).strip()
                 force = bool(body.get("force", True))
-                slimebin_path = _validate_rec_stem(rec)
+                info = _resolve_recording(rec)
+                norm_rec = info["rec"]
+                slimebin_path = info["slimebin_path"]
+                ref_build_dir = _ref_build_cache_dir(info["source"])
+                ref_build_dir.mkdir(parents=True, exist_ok=True)
                 cmd = [
                     sys.executable,
                     str(OFFLINE_REF_SCRIPT),
                     str(slimebin_path),
-                    "--cache-dir", str(REF_CACHE_DIR),
+                    "--cache-dir", str(ref_build_dir),
                 ]
                 if force:
                     cmd.append("--force")
                 job_id = _start_bg_job(
                     "resimulate_ref",
-                    rec,
+                    norm_rec,
                     cmd,
-                    on_success=lambda r=rec: _invalidate_bundles_for_rec(r),
+                    on_success=lambda r=norm_rec: _invalidate_bundles_for_rec(r),
                 )
-                self._send_json(HTTPStatus.ACCEPTED, {"status": "running", "rec": rec, "job_id": job_id})
+                self._send_json(HTTPStatus.ACCEPTED, {"status": "running", "rec": norm_rec, "job_id": job_id})
                 return
 
             if path.startswith("/api/job/") and path.endswith("/cancel"):
+                self._drain_request_body()
                 job_id = urllib.parse.unquote(path[len("/api/job/"):-len("/cancel")])
                 ok = _cancel_job(job_id)
                 self._send_json(HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND, {"ok": ok, "job_id": job_id})
@@ -2429,7 +3876,9 @@ class ViewerHandler(BaseHTTPRequestHandler):
             if path == "/api/annotations":
                 body = self._read_json_body()
                 rec = str(body.get("rec", "")).strip()
-                if not rec or not SAFE_REC_RE.fullmatch(rec):
+                try:
+                    _, _, norm_rec, _ = _parse_rec_id(rec)
+                except ValueError:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid rec"})
                     return
                 text = str(body.get("text", "")).strip()
@@ -2439,22 +3888,38 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 t_s = float(body.get("t_s", 0.0))
                 t_end_raw = body.get("t_end")
                 t_end = float(t_end_raw) if t_end_raw is not None else None
-                item = add_annotation(rec, t_s, text, t_end)
+                item = add_annotation(norm_rec, t_s, text, t_end)
                 self._send_json(HTTPStatus.CREATED, {"ok": True, "annotation": item})
                 return
 
+            self._drain_request_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
         except FileNotFoundError as exc:
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            if not self._headers_sent:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            else:
+                self.close_connection = True
         except ValueError as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            if not self._headers_sent:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            else:
+                self.close_connection = True
         except Exception as exc:
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            if not self._headers_sent:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            else:
+                self.close_connection = True
+        finally:
+            _end_http_request(touch_hb=touch_hb)
 
     def do_DELETE(self) -> None:
+        self._headers_sent = False
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+        _begin_http_request(touch_hb=True)
         try:
             ann_id = None
             if path.startswith("/api/annotations/"):
@@ -2466,13 +3931,28 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND, {"ok": ok, "deleted": ann_id})
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
         except Exception as exc:
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            if not self._headers_sent:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            else:
+                self.close_connection = True
+        finally:
+            _end_http_request(touch_hb=True)
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc_type, _, _ = sys.exc_info()
+        if exc_type is not None and issubclass(
+            exc_type, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+        ):
+            return
+        super().handle_error(request, client_address)
 
 
 def _bind_server(start_port: int, max_tries: int = 50) -> tuple[ReusableThreadingHTTPServer, int]:

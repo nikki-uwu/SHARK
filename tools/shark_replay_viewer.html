@@ -50,8 +50,8 @@ html, body {
 
 /* --- Left Sidebar --- */
 .sidebar {
-  width: 232px;
-  min-width: 232px;
+  width: 286px;
+  min-width: 286px;
   background: var(--panel-alt);
   border-right: 1px solid var(--border);
   display: flex;
@@ -116,11 +116,68 @@ html, body {
   outline: none;
 }
 .sb-search:focus { border-color: var(--accent); }
+.source-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 0 8px 5px;
+  flex-shrink: 0;
+}
+.src-pill {
+  padding: 2px 6px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #fff;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  line-height: 1.25;
+}
+.src-pill:hover { border-color: #94a3b8; color: var(--text); }
+.src-pill.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.src-pill .cnt {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  opacity: 0.85;
+}
+.src-pill.empty:not(.active) { opacity: 0.65; }
+.rec-group-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #e2e8f0;
+  color: #334155;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  padding: 3px 6px;
+  margin: 4px 0 3px;
+  border-radius: 3px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.rec-group-head:first-child { margin-top: 0; }
+.rec-empty-hint {
+  font-size: 10px;
+  color: #64748b;
+  font-style: italic;
+  padding: 3px 6px 5px;
+}
 .rec-list {
-  flex: 1 1 56%;
+  flex: 1 1 42%;
   overflow-y: auto;
   padding: 0 6px 6px;
-  min-height: 120px;
+  min-height: 108px;
 }
 .rec-item {
   padding: 5px 7px;
@@ -146,7 +203,7 @@ html, body {
 }
 .rec-name {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 10.8px;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -155,9 +212,31 @@ html, body {
 .rec-dots {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   flex-shrink: 0;
 }
+.badge-topo {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: #e2e8f0;
+  color: #334155;
+  line-height: 1.35;
+}
+.badge-topo.t6 { background: #ede9fe; color: #5b21b6; }
+.badge-topo.t7 { background: #e0f2fe; color: #0369a1; }
+.badge-ref {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 3px;
+  line-height: 1.35;
+}
+.badge-ref.on { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
+.badge-ref.off { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
 .dot {
   width: 7px;
   height: 7px;
@@ -175,10 +254,232 @@ html, body {
   justify-content: space-between;
   font-family: var(--font-mono);
 }
+.rec-slice {
+  font-size: 9.5px;
+  color: #475569;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* --- Tag Filter Bar & Tag Pills --- */
+.tag-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 0 8px 6px;
+  flex-shrink: 0;
+  max-height: 78px;
+  overflow-y: auto;
+}
+.tag-chip {
+  padding: 1.5px 5.5px;
+  border-radius: 9px;
+  border: 1px solid #cbd5e1;
+  background: #f1f5f9;
+  color: #334155;
+  font-size: 9.5px;
+  font-weight: 600;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  line-height: 1.25;
+}
+.tag-chip:hover { filter: brightness(0.95); }
+.tag-chip .cnt {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  opacity: 0.85;
+}
+.tag-chip.empty:not(.active) { opacity: 0.45; }
+.tag-chip.tg-all { background: #fff; border-color: #cbd5e1; color: #334155; }
+.tag-chip.tg-all.active { background: #1e293b; border-color: #1e293b; color: #fff; }
+
+.tg-good { background: #dcfce7; border-color: #86efac; color: #166534; }
+.tg-good.active { background: #15803d; border-color: #15803d; color: #fff; }
+.tg-bad { background: #fee2e2; border-color: #fca5a5; color: #991b1b; }
+.tg-bad.active { background: #dc2626; border-color: #dc2626; color: #fff; }
+.tg-mount { background: #cffafe; border-color: #67e8f9; color: #155e75; }
+.tg-mount.active { background: #0e7490; border-color: #0e7490; color: #fff; }
+.tg-issue { background: #fef3c7; border-color: #fcd34d; color: #92400e; }
+.tg-issue.active { background: #b45309; border-color: #b45309; color: #fff; }
+.tg-accel { background: #ffe4e6; border-color: #fda4af; color: #9f1239; }
+.tg-accel.active { background: #be123c; border-color: #be123c; color: #fff; }
+.tg-walk { background: #dbeafe; border-color: #93c5fd; color: #1e40af; }
+.tg-walk.active { background: #2563eb; border-color: #2563eb; color: #fff; }
+.tg-motion { background: #e2e8f0; border-color: #cbd5e1; color: #334155; }
+.tg-motion.active { background: #475569; border-color: #475569; color: #fff; }
+
+.rec-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2.5px;
+  margin-top: 1px;
+}
+.rec-tag-pill {
+  font-size: 8.8px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  line-height: 1.38;
+  white-space: nowrap;
+}
+
+/* --- Collapsible Calibration Inspector Card --- */
+.cal-panel {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+  background: #ffffff;
+  overflow: hidden;
+}
+.cal-header {
+  padding: 5px 8px;
+  background: #f1f5f9;
+  border-bottom: 1px solid var(--border-soft);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.cal-header:hover { background: #e2e8f0; }
+.cal-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.35px;
+  color: #334155;
+}
+.cal-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.cal-head-badge {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 0.5px 5px;
+  border-radius: 8px;
+  background: #e2e8f0;
+  color: #334155;
+}
+.cal-chevron {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: #475569;
+  width: 12px;
+  text-align: center;
+}
+.cal-panel.collapsed .cal-body { display: none; }
+.cal-panel.collapsed .cal-header { border-bottom: none; }
+.cal-body {
+  max-height: 225px;
+  overflow-y: auto;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 10.5px;
+  line-height: 1.35;
+  user-select: text;
+}
+.cal-empty {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-style: italic;
+}
+.cal-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.cal-pill {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 3px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #334155;
+}
+.cal-pill.st-good { background: #dcfce7; border-color: #86efac; color: #166534; }
+.cal-pill.st-failed { background: #fee2e2; border-color: #fca5a5; color: #991b1b; }
+.cal-pill.st-mixed { background: #fef3c7; border-color: #fcd34d; color: #92400e; }
+.cal-pill.st-pre { background: #cffafe; border-color: #67e8f9; color: #155e75; }
+.cal-pill.st-warn { background: #fef3c7; border-color: #f59e0b; color: #92400e; }
+.cal-note {
+  color: #1e293b;
+  font-size: 10.2px;
+}
+.cal-note b { color: #475569; font-weight: 700; }
+.cal-subhead {
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+  color: #64748b;
+  margin-top: 1px;
+}
+.cal-grid-bones {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2.5px;
+}
+.cal-bone-cell {
+  background: #f8fafc;
+  border: 1px solid var(--border-soft);
+  border-radius: 3px;
+  padding: 1.5px 4px;
+  font-family: var(--font-mono);
+  font-size: 9.2px;
+  display: flex;
+  justify-content: space-between;
+  gap: 2px;
+}
+.cal-bone-cell span:first-child { color: #64748b; }
+.cal-bone-cell span:last-child { color: #0f172a; font-weight: 600; }
+.cal-mount-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+.cal-mount-pill {
+  font-family: var(--font-mono);
+  font-size: 9.2px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  border: 1px solid var(--border-soft);
+  background: #f8fafc;
+  color: #334155;
+}
+.cal-mount-pill.big {
+  background: #fef3c7;
+  border-color: #fcd34d;
+  color: #92400e;
+  font-weight: 700;
+}
+.cal-caveats {
+  margin: 0;
+  padding-left: 14px;
+  color: #7c2d12;
+  font-size: 10px;
+}
+.cal-caveats li { margin-bottom: 2px; }
 
 .ann-panel {
-  flex: 1 1 44%;
-  min-height: 110px;
+  flex: 0 1 24%;
+  min-height: 92px;
   display: flex;
   flex-direction: column;
   border-top: 1px solid var(--border);
@@ -348,6 +649,24 @@ select.sel {
   background: #dbeafe;
   color: #1e3a8a;
 }
+.status-pill.noref {
+  border-color: #f59e0b;
+  background: #fef3c7;
+  color: #92400e;
+}
+.rec-ctx-pill {
+  padding: 2px 7px;
+  border-radius: 10px;
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: #fff;
+  color: #334155;
+  white-space: nowrap;
+  display: none;
+}
+.rec-ctx-pill.show { display: inline-block; }
 .job-banner {
   display: none;
   padding: 4px 8px;
@@ -405,6 +724,7 @@ select.sel {
   cursor: pointer;
 }
 .leg-chip.off { opacity: 0.35; text-decoration: line-through; }
+.leg-chip.absent { opacity: 0.28; border-style: dashed; }
 .leg-swatch {
   width: 12px;
   height: 3px;
@@ -449,6 +769,88 @@ select.sel {
   white-space: pre;
   display: none;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+}
+
+/* --- Segment Jump Strip (above Transport) --- */
+.seg-jump-strip {
+  display: none;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px 8px;
+  background: #f8fafc;
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.seg-jump-strip.show { display: flex; }
+.seg-strip-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.seg-strip-title {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.35px;
+  color: #475569;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.seg-mode-group {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: hidden;
+  background: #fff;
+  flex-shrink: 0;
+}
+.seg-mode-btn {
+  border: none;
+  background: transparent;
+  color: #475569;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1.5px 6px;
+  cursor: pointer;
+}
+.seg-mode-btn:hover { background: #f1f5f9; color: #0f172a; }
+.seg-mode-btn.active { background: var(--accent); color: #fff; }
+.seg-note-box {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 10.5px;
+  color: #334155;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: #ffffff;
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  padding: 1.5px 7px;
+  user-select: text;
+}
+.seg-pills-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-height: 54px;
+  overflow-y: auto;
+}
+.seg-pill {
+  padding: 2px 6.5px;
+  border-radius: 10px;
+  border: 1px solid #cbd5e1;
+  font-size: 10px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  cursor: pointer;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+.seg-pill:hover { filter: brightness(0.95); }
+.seg-pill.active {
+  box-shadow: 0 0 0 1.5px #0f172a;
 }
 
 /* --- Bottom Transport Bar --- */
@@ -762,10 +1164,28 @@ select.sel {
     <div class="sb-body">
       <div class="sb-section-head">
         <span>Recordings</span>
-        <span id="recCountBadge">0</span>
+        <span style="display:flex;align-items:center;gap:5px;">
+          <button class="btn sm" id="btnRefreshRecs" style="padding:0px 5px;font-size:10px;" title="Rescan Etalon, user1, user2, and Nikki 2h Staged directories">Refresh</button>
+          <span id="recCountBadge">0</span>
+        </span>
       </div>
-      <input class="sb-search" id="recFilter" type="text" placeholder="Filter recordings...">
+      <div class="source-pills" id="sourcePills"></div>
+      <input class="sb-search" id="recFilter" type="text" placeholder="Filter by name, tag, note...">
+      <div class="tag-filter-bar" id="tagFilterBar"></div>
       <div class="rec-list" id="recList"></div>
+
+      <div class="cal-panel collapsed" id="calInspectorPanel">
+        <div class="cal-header" id="calInspectorHeader" title="Collapse or expand Calibration Inspector">
+          <span class="cal-title">Calibration Inspector</span>
+          <span class="cal-head-right">
+            <span class="cal-head-badge" id="calHeadBadge">--</span>
+            <span class="cal-chevron" id="calChevron">+</span>
+          </span>
+        </div>
+        <div class="cal-body" id="calInspectorBody">
+          <div class="cal-empty">Select a recording to inspect calibration summary.</div>
+        </div>
+      </div>
 
       <div class="ann-panel">
         <div class="sb-section-head">
@@ -808,6 +1228,7 @@ select.sel {
         <button class="btn sm" id="btnResimRef" disabled title="Rebuild offline Reference (.ref.npz) for current recording">Resimulate Ref</button>
         <button class="btn sm" id="btnAddComment" disabled title="Add timestamped bookmark/comment at cursor">+ Comment</button>
         <span class="tb-spacer"></span>
+        <span class="rec-ctx-pill" id="activeRecPill"></span>
         <span class="status-pill" id="statusPill">IDLE</span>
       </div>
     </div>
@@ -834,6 +1255,18 @@ select.sel {
         <div id="emptyMsg" style="font-size:12px;color:var(--text-muted);max-width:440px;">Select a capture from the left sidebar to inspect signed yaw divergence, observability heatmaps, and 3D skeleton alignment.</div>
         <button class="btn primary" id="btnBuildMissingRef" style="display:none;">Build Offline Reference Now</button>
       </div>
+    </div>
+
+    <div class="seg-jump-strip" id="segJumpStrip">
+      <div class="seg-strip-head">
+        <span class="seg-strip-title">Segments <span id="segCountBadge">0</span></span>
+        <div class="seg-mode-group" role="group" aria-label="Segment filter">
+          <button class="seg-mode-btn active" id="btnSegModeKey" data-seg-mode="key" title="Show calibration and issue segments">Calib/Issues</button>
+          <button class="seg-mode-btn" id="btnSegModeAll" data-seg-mode="all" title="Show all segments">All</button>
+        </div>
+        <div class="seg-note-box" id="segNoteBox">Click a segment pill to seek and inspect its note.</div>
+      </div>
+      <div class="seg-pills-row" id="segPillsRow"></div>
     </div>
 
     <div class="transport">
@@ -885,7 +1318,7 @@ select.sel {
         <button class="v3-btn" data-cam="reset">Reset</button>
         <span style="flex:1"></span>
         <label class="v3-chk"><input type="checkbox" id="chkFollowHips" checked>Follow Hips</label>
-        <label class="v3-chk" style="color:#38a0e8;"><input type="checkbox" id="chkShowRef" checked>Ref</label>
+        <label class="v3-chk" id="lblShowRef" style="color:#38a0e8;"><input type="checkbox" id="chkShowRef" checked>Ref</label>
         <label class="v3-chk" style="color:#f26b21;"><input type="checkbox" id="chkShowOn" checked>Online</label>
         <label class="v3-chk" style="color:#cbd5e1;"><input type="checkbox" id="chkShowAxes" checked>Axes</label>
         <label class="v3-chk" style="color:#cbd5e1;"><input type="checkbox" id="chkShowStraps" checked>Straps</label>
@@ -907,7 +1340,7 @@ select.sel {
       </div>
       <div class="hud-bottom">
         <div class="hud-card" style="width:100%;">
-          <div style="font-size:10px;color:#94a3b8;margin-bottom:3px;">Signed Yaw Error (Online - Ref, deg) &nbsp;|&nbsp; Drag: Orbit &nbsp;|&nbsp; Wheel: Zoom &nbsp;|&nbsp; Right-Drag: XZ Pan</div>
+          <div id="hudErrTitle" style="font-size:10px;color:#94a3b8;margin-bottom:3px;">Signed Yaw Error (Online - Ref, deg) &nbsp;|&nbsp; Drag: Orbit &nbsp;|&nbsp; Wheel: Zoom &nbsp;|&nbsp; Right-Drag: XZ Pan</div>
           <div class="hud-err-grid" id="hudErrGrid"></div>
         </div>
       </div>
@@ -1059,8 +1492,39 @@ const JET_LUT = new Uint8Array(256 * 3);
 // ---------------------------------------------------------------------------
 // Application State
 // ---------------------------------------------------------------------------
+const DEFAULT_SOURCES = [
+  { id: "etalon", label: "Etalon", short_label: "Etalon", rel_dir: "sessions_highrate", exists: true, count: 0 },
+  { id: "user1", label: "user1", short_label: "user1", rel_dir: "sessions_users/user1", exists: false, count: 0 },
+  { id: "user2", label: "user2", short_label: "user2", rel_dir: "sessions_users/user2", exists: false, count: 0 },
+  { id: "nikki_2h_staged", label: "Nikki 2h Staged", short_label: "Nikki 2h", rel_dir: "sessions_users/nikki_2h_staged", exists: false, count: 0 },
+];
+
+const DEFAULT_TAG_CATALOG = [
+  { id: "proportions_good", label: "Prop Good", group: "calib", description: "Verified successful proportions solve." },
+  { id: "proportions_failed", label: "Prop Failed", group: "calib", description: "Failed, aborted, or overshot proportions solve." },
+  { id: "mounting_cal", label: "Mounting", group: "calib", description: "Auto-mounting or mounting reset window." },
+  { id: "floor_mismatch", label: "Floor Issue", group: "issue", description: "Guardian/playspace floor height offset or warning." },
+  { id: "tracker_swap", label: "Swap/Glitch", group: "issue", description: "Tracker swap, inverted strap, HMD freeze, or slip." },
+  { id: "feet_issue", label: "Feet", group: "issue", description: "Foot-sticking, skating, twist, or below-floor feet." },
+  { id: "accel_inversion", label: "Accel Inv", group: "issue", description: "Firmware accel-vs-gyro frame inversion." },
+  { id: "high_quality_walk", label: "HQ Walk", group: "motion", description: "Sustained upright room walking." },
+  { id: "stairs", label: "Stairs", group: "motion", description: "Multi-level stair descent and ascent." },
+  { id: "lying", label: "Lying", group: "motion", description: "Floor, bed, or couch lying posture." },
+  { id: "kneeling", label: "Kneeling", group: "motion", description: "Two-knee or half-kneeling posture." },
+  { id: "sitting", label: "Sitting", group: "motion", description: "Upright, slouched, or crossed-leg sitting." },
+];
+
 const state = {
   recordings: [],
+  sources: DEFAULT_SOURCES.slice(),
+  tagCatalog: DEFAULT_TAG_CATALOG.slice(),
+  tagCounts: { all: {}, by_source: {} },
+  sourceFilter: "all",
+  tagFilter: "all",
+  segMode: "key",          // "key" (calib+issue) | "all"
+  activeSegIdx: -1,
+  calInspectorOpen: false,
+  calInspectorUserSet: false,
   activeRec: null,
   maxHz: 30.0,
   meta: null,
@@ -1104,12 +1568,26 @@ window.__sharkState = state;
 
 // DOM references
 const elSidebar = document.getElementById("sidebar");
+const elSourcePills = document.getElementById("sourcePills");
+const elTagFilterBar = document.getElementById("tagFilterBar");
 const elRecFilter = document.getElementById("recFilter");
 const elRecList = document.getElementById("recList");
 const elRecCount = document.getElementById("recCountBadge");
+const elCalPanel = document.getElementById("calInspectorPanel");
+const elCalHeader = document.getElementById("calInspectorHeader");
+const elCalHeadBadge = document.getElementById("calHeadBadge");
+const elCalChevron = document.getElementById("calChevron");
+const elCalBody = document.getElementById("calInspectorBody");
+const elSegJumpStrip = document.getElementById("segJumpStrip");
+const elSegCountBadge = document.getElementById("segCountBadge");
+const elSegPillsRow = document.getElementById("segPillsRow");
+const elSegNoteBox = document.getElementById("segNoteBox");
+const elBtnSegModeKey = document.getElementById("btnSegModeKey");
+const elBtnSegModeAll = document.getElementById("btnSegModeAll");
 const elAnnList = document.getElementById("annList");
 const elAnnCount = document.getElementById("annCountBadge");
 const elResetBtns = document.getElementById("resetBtns");
+const elActiveRecPill = document.getElementById("activeRecPill");
 const elStatusPill = document.getElementById("statusPill");
 const elJobBanner = document.getElementById("jobBanner");
 const elJobText = document.getElementById("jobText");
@@ -1130,13 +1608,46 @@ const elGlCanvas = document.getElementById("glCanvas");
 // ---------------------------------------------------------------------------
 // Heartbeat & Clean Tab-Close Auto-Shutdown
 // ---------------------------------------------------------------------------
-let hbTimer = setInterval(() => {
+function sendHeartbeatOnce() {
   if (state.isQuit) return;
   fetch("/api/heartbeat", { method: "POST" }).catch(() => {});
-}, 2000);
+}
+
+let hbWorker = null;
+let hbWorkerUrl = null;
+try {
+  if (typeof Worker !== "undefined" && typeof Blob !== "undefined" && window.location && window.location.origin) {
+    const hbUrl = window.location.origin + "/api/heartbeat";
+    const wSrc = `const u = ${JSON.stringify(hbUrl)}; setInterval(() => { fetch(u, { method: "POST" }).catch(() => {}); }, 2000);`;
+    hbWorkerUrl = URL.createObjectURL(new Blob([wSrc], { type: "application/javascript" }));
+    hbWorker = new Worker(hbWorkerUrl);
+  }
+} catch (_) {
+  hbWorker = null;
+}
+
+let hbTimer = setInterval(sendHeartbeatOnce, hbWorker ? 5000 : 2000);
+sendHeartbeatOnce();
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) sendHeartbeatOnce();
+});
+window.addEventListener("focus", sendHeartbeatOnce);
+
+function stopHeartbeatTransport() {
+  clearInterval(hbTimer);
+  if (hbWorker) {
+    try { hbWorker.terminate(); } catch (_) {}
+    hbWorker = null;
+  }
+  if (hbWorkerUrl) {
+    try { URL.revokeObjectURL(hbWorkerUrl); } catch (_) {}
+    hbWorkerUrl = null;
+  }
+}
 
 function sendTabCloseBeacon() {
   if (state.isQuit) return;
+  stopHeartbeatTransport();
   try {
     navigator.sendBeacon("/api/shutdown", "{}");
   } catch (_) {}
@@ -1147,7 +1658,7 @@ window.addEventListener("beforeunload", sendTabCloseBeacon);
 async function quitAppImmediately() {
   if (state.isQuit) return;
   state.isQuit = true;
-  clearInterval(hbTimer);
+  stopHeartbeatTransport();
   try {
     await fetch("/api/shutdown?immediate=1", { method: "POST" });
   } catch (_) {}
@@ -1157,8 +1668,44 @@ async function quitAppImmediately() {
 // ---------------------------------------------------------------------------
 // API Helpers
 // ---------------------------------------------------------------------------
-async function apiJson(url, opts) {
-  const res = await fetch(url, opts);
+async function fetchWithRetry(url, opts = {}, allowRetry = true) {
+  let lastErr = null;
+  const maxAttempts = allowRetry ? 2 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return await fetch(url, opts);
+    } catch (err) {
+      if ((err && err.name === "AbortError") || (opts && opts.signal && opts.signal.aborted)) {
+        throw err;
+      }
+      lastErr = err;
+      if (attempt + 1 < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 250));
+        if (opts && opts.signal && opts.signal.aborted) {
+          const ab = new Error("Aborted");
+          ab.name = "AbortError";
+          throw ab;
+        }
+      }
+    }
+  }
+  try {
+    const h = await fetch("/api/health");
+    if (!h.ok) throw new Error("health HTTP " + h.status);
+  } catch (_) {
+    throw new Error(
+      "Lost connection to local SHARK viewer server (" +
+      (lastErr && lastErr.message ? lastErr.message : "Failed to fetch") +
+      "). Restart tools/Launch_SHARK_Replay_Viewer.cmd and reload this tab."
+    );
+  }
+  throw lastErr;
+}
+
+async function apiJson(url, opts = {}) {
+  const method = (opts && opts.method ? String(opts.method) : "GET").toUpperCase();
+  const isRetryable = method === "GET" || url.startsWith("/api/load");
+  const res = await fetchWithRetry(url, opts, isRetryable);
   const txt = await res.text();
   let obj = {};
   try { obj = JSON.parse(txt); } catch (_) { obj = { error: txt }; }
@@ -1168,18 +1715,38 @@ async function apiJson(url, opts) {
   return obj;
 }
 
-async function fetchBinaryBundle(dataUrl, manifest, totalBytes) {
-  const res = await fetch(dataUrl);
-  if (!res.ok) throw new Error("Failed to fetch binary bundle: HTTP " + res.status);
-  const buf = await res.arrayBuffer();
-  if (totalBytes && buf.byteLength !== totalBytes) {
-    throw new Error("Binary length mismatch: got " + buf.byteLength + ", expected " + totalBytes);
+async function fetchBinaryBundle(dataUrl, manifest, totalBytes, signal) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fetchOpts = signal ? { signal } : {};
+      const res = await fetchWithRetry(dataUrl, fetchOpts, false);
+      if (!res.ok) throw new Error("Failed to fetch binary bundle: HTTP " + res.status);
+      const buf = await res.arrayBuffer();
+      if (totalBytes && buf.byteLength !== totalBytes) {
+        throw new Error("Binary length mismatch: got " + buf.byteLength + ", expected " + totalBytes);
+      }
+      const views = {};
+      for (const [name, info] of Object.entries(manifest)) {
+        views[name] = new Float32Array(buf, info.offset, info.count);
+      }
+      return views;
+    } catch (err) {
+      if ((err && err.name === "AbortError") || (signal && signal.aborted)) {
+        throw err;
+      }
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 250));
+        if (signal && signal.aborted) {
+          const ab = new Error("Aborted");
+          ab.name = "AbortError";
+          throw ab;
+        }
+      }
+    }
   }
-  const views = {};
-  for (const [name, info] of Object.entries(manifest)) {
-    views[name] = new Float32Array(buf, info.offset, info.count);
-  }
-  return views;
+  throw lastErr;
 }
 
 function findIndexForTime(tArr, targetT) {
@@ -1200,10 +1767,152 @@ function findIndexForTime(tArr, targetT) {
 // ---------------------------------------------------------------------------
 // Recordings List & Loading Flow
 // ---------------------------------------------------------------------------
+function escapeHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function getSlotPresent(meta) {
+  if (meta && Array.isArray(meta.slot_present) && meta.slot_present.length === 9) {
+    return meta.slot_present.map(Boolean);
+  }
+  const m6 = !!(meta && meta.mode_6t);
+  return [true, !m6, true, true, true, true, true, !m6, !m6];
+}
+
+function formatSliceCompact(sm) {
+  if (!sm || typeof sm !== "object") return "";
+  const parts = [];
+  if (sm.slice_index != null) {
+    const idxStr = String(sm.slice_index).padStart(2, "0");
+    parts.push(sm.slice_count != null ? `S${idxStr}/${sm.slice_count}` : `S${idxStr}`);
+  }
+  if (sm.label) parts.push(String(sm.label));
+  if (sm.reference_seed) parts.push("Seed:" + String(sm.reference_seed));
+  if (Array.isArray(sm.movement_labels) && sm.movement_labels.length > 0) {
+    parts.push(sm.movement_labels.slice(0, 3).join(", "));
+  }
+  return parts.join(" | ");
+}
+
+function getTagCatalogMap() {
+  const m = {};
+  const list = (Array.isArray(state.tagCatalog) && state.tagCatalog.length > 0) ? state.tagCatalog : DEFAULT_TAG_CATALOG;
+  for (const item of list) {
+    if (item && item.id) m[item.id] = item;
+  }
+  return m;
+}
+
+function tagShortLabel(tagId) {
+  const cat = getTagCatalogMap()[tagId];
+  return (cat && cat.label) ? cat.label : String(tagId || "");
+}
+
+function tagStyleClass(tagId, groupOverride) {
+  if (tagId === "proportions_good") return "tg-good";
+  if (tagId === "proportions_failed") return "tg-bad";
+  if (tagId === "mounting_cal") return "tg-mount";
+  if (tagId === "accel_inversion") return "tg-accel";
+  if (tagId === "floor_mismatch" || tagId === "tracker_swap" || tagId === "feet_issue") return "tg-issue";
+  if (tagId === "high_quality_walk" || tagId === "stairs") return "tg-walk";
+  const grp = groupOverride || (getTagCatalogMap()[tagId] ? getTagCatalogMap()[tagId].group : "motion");
+  if (grp === "calib") return "tg-mount";
+  if (grp === "issue") return "tg-issue";
+  return "tg-motion";
+}
+
+function renderTagFilterBar() {
+  if (!elTagFilterBar) return;
+  const catalog = (Array.isArray(state.tagCatalog) && state.tagCatalog.length > 0)
+    ? state.tagCatalog
+    : DEFAULT_TAG_CATALOG;
+  const srcFilter = state.sourceFilter || "all";
+  const scopedRecs = state.recordings.filter((r) => srcFilter === "all" || (r.source || "etalon") === srcFilter);
+  const liveCounts = {};
+  for (const r of scopedRecs) {
+    const tags = Array.isArray(r.tags) ? r.tags : [];
+    for (const tid of tags) {
+      liveCounts[tid] = (liveCounts[tid] || 0) + 1;
+    }
+  }
+
+  elTagFilterBar.innerHTML = "";
+  const allBtn = document.createElement("button");
+  allBtn.className = "tag-chip tg-all" + (state.tagFilter === "all" ? " active" : "");
+  allBtn.title = "Show all tags for active source";
+  allBtn.innerHTML = `<span>All</span><span class="cnt">${scopedRecs.length}</span>`;
+  allBtn.onclick = () => {
+    state.tagFilter = "all";
+    renderTagFilterBar();
+    renderRecordingsList();
+  };
+  elTagFilterBar.appendChild(allBtn);
+
+  for (const t of catalog) {
+    const cnt = liveCounts[t.id] || 0;
+    const cls = tagStyleClass(t.id, t.group);
+    const btn = document.createElement("button");
+    btn.className = `tag-chip ${cls}` + (state.tagFilter === t.id ? " active" : "") + (cnt === 0 ? " empty" : "");
+    btn.title = `${t.label} (${t.group}): ${t.description || t.id}`;
+    btn.innerHTML = `<span>${escapeHtml(t.label)}</span><span class="cnt">${cnt}</span>`;
+    btn.onclick = () => {
+      state.tagFilter = (state.tagFilter === t.id) ? "all" : t.id;
+      renderTagFilterBar();
+      renderRecordingsList();
+    };
+    elTagFilterBar.appendChild(btn);
+  }
+}
+
+function renderSourcePills() {
+  if (!elSourcePills) return;
+  const sources = (state.sources && state.sources.length > 0) ? state.sources : DEFAULT_SOURCES;
+  const total = state.recordings.length;
+  elSourcePills.innerHTML = "";
+
+  const items = [
+    { id: "all", label: "All", title: "Show all 4 recording sources", count: total, empty: total === 0 },
+    ...sources.map((s) => ({
+      id: s.id,
+      label: s.short_label || s.label || s.id,
+      title: `${s.label || s.id} (${s.rel_dir || s.id}): ${s.count || 0} recordings`,
+      count: s.count || 0,
+      empty: (s.count || 0) === 0,
+    })),
+  ];
+
+  for (const it of items) {
+    const btn = document.createElement("button");
+    btn.className = "src-pill" + (state.sourceFilter === it.id ? " active" : "") + (it.empty ? " empty" : "");
+    btn.title = it.title;
+    btn.innerHTML = `<span>${escapeHtml(it.label)}</span><span class="cnt">${it.count}</span>`;
+    btn.onclick = () => {
+      state.sourceFilter = it.id;
+      renderSourcePills();
+      renderTagFilterBar();
+      renderRecordingsList();
+    };
+    elSourcePills.appendChild(btn);
+  }
+}
+
 async function refreshRecordings(autoSelectFirst) {
   const res = await apiJson("/api/recordings");
   state.recordings = res.recordings || [];
+  state.sources = (Array.isArray(res.sources) && res.sources.length > 0) ? res.sources : DEFAULT_SOURCES.slice();
+  state.tagCatalog = (Array.isArray(res.tag_catalog) && res.tag_catalog.length > 0) ? res.tag_catalog : DEFAULT_TAG_CATALOG.slice();
+  state.tagCounts = res.tag_counts || { all: {}, by_source: {} };
+  renderSourcePills();
+  renderTagFilterBar();
   renderRecordingsList();
+  if (state.activeRec) {
+    renderSegmentJumpStrip();
+    renderCalibrationInspector();
+  }
   if (autoSelectFirst && state.recordings.length > 0 && !state.activeRec) {
     const pref =
       state.recordings.find(r => r.rec === "rec_2026-11-30_023041") ||
@@ -1214,39 +1923,400 @@ async function refreshRecordings(autoSelectFirst) {
   }
 }
 
+function createRecCard(r) {
+  const div = document.createElement("div");
+  div.className = "rec-item" + (r.rec === state.activeRec ? " active" : "");
+  const topo = r.topology || (r.mode_6t ? "6T" : "9T");
+  const topoCls = topo === "6T" ? " t6" : (topo === "7T" ? " t7" : "");
+  const sliceLine = formatSliceCompact(r.slice_meta);
+  const srcLbl = r.source_label || r.source || "Etalon";
+  const allTags = Array.isArray(r.tags) ? r.tags : [];
+  const catMap = getTagCatalogMap();
+  const tipLines = [
+    `${r.rec} [${srcLbl}, ${topo}]`,
+    `Duration: ${fmtMMSSInt(r.duration_s)} (${r.duration_s}s @ ${r.hz} Hz)`,
+    `Resets: ${r.n_resets} | Ref: ${r.has_ref ? ("cached (" + (r.ref_source || "ref_cache") + ")") : "No Ref (Live-only mode)"} | Live: ${r.has_live ? "cached" : "will run"}`,
+  ];
+  if (allTags.length > 0) {
+    tipLines.push("Tags: " + allTags.map((tid) => tagShortLabel(tid)).join(", "));
+  }
+  if (sliceLine) tipLines.push("Slice: " + sliceLine);
+  div.title = tipLines.join("\n");
+
+  const stem = r.stem || r.rec.split("/").pop();
+  const shortName = stem.replace(/^rec_20\d\d-/, "");
+  const refBadge = r.has_ref
+    ? `<span class="badge-ref on" title="Offline Ref (.ref.npz) cached">Ref</span>`
+    : `<span class="badge-ref off" title="No cached Offline Ref (opens in Live-Only mode)">No Ref</span>`;
+  let html =
+    `<div class="rec-top">` +
+      `<span class="rec-name">${escapeHtml(shortName)}</span>` +
+      `<span class="rec-dots">` +
+        `<span class="badge-topo${topoCls}" title="Detected tracker topology: ${escapeHtml(topo)}">${escapeHtml(topo)}</span>` +
+        refBadge +
+        `<span class="dot ${r.has_live ? "live-on" : "live-off"}" title="Full Live Replay (SLIMELV2): ${r.has_live ? "cached" : "will run"}"></span>` +
+      `</span>` +
+    `</div>` +
+    `<div class="rec-meta">` +
+      `<span>${fmtMMSSInt(r.duration_s)} (${r.hz}Hz)</span>` +
+      `<span>${r.n_resets}R</span>` +
+    `</div>`;
+  if (sliceLine) {
+    html += `<div class="rec-slice">${escapeHtml(sliceLine)}</div>`;
+  }
+  const cardTags = allTags.filter((tid) => {
+    const grp = catMap[tid] ? catMap[tid].group : "motion";
+    return grp === "calib" || grp === "issue" || tid === "stairs" || (state.tagFilter !== "all" && tid === state.tagFilter);
+  });
+  if (cardTags.length > 0) {
+    const pillsHtml = cardTags.map((tid) => {
+      const grp = catMap[tid] ? catMap[tid].group : "motion";
+      const cls = tagStyleClass(tid, grp);
+      return `<span class="rec-tag-pill ${cls}">${escapeHtml(tagShortLabel(tid))}</span>`;
+    }).join("");
+    html += `<div class="rec-tags">${pillsHtml}</div>`;
+  }
+  div.innerHTML = html;
+  div.onclick = () => loadRecording(r.rec);
+  return div;
+}
+
 function renderRecordingsList() {
   const q = elRecFilter.value.trim().toLowerCase();
-  const filtered = state.recordings.filter(r => !q || r.rec.toLowerCase().includes(q));
-  elRecCount.textContent = filtered.length + "/" + state.recordings.length;
+  const sources = (state.sources && state.sources.length > 0) ? state.sources : DEFAULT_SOURCES;
+  const activeFilter = state.sourceFilter || "all";
+  const activeTag = state.tagFilter || "all";
+  const catMap = getTagCatalogMap();
+
+  const matchesQuery = (r) => {
+    if (!q) return true;
+    const smText = formatSliceCompact(r.slice_meta).toLowerCase();
+    if (
+      (r.rec && r.rec.toLowerCase().includes(q)) ||
+      (r.stem && r.stem.toLowerCase().includes(q)) ||
+      (r.source_label && r.source_label.toLowerCase().includes(q)) ||
+      (r.topology && r.topology.toLowerCase().includes(q)) ||
+      (smText && smText.includes(q))
+    ) {
+      return true;
+    }
+    const rTags = Array.isArray(r.tags) ? r.tags : [];
+    for (const tid of rTags) {
+      if (tid.toLowerCase().includes(q)) return true;
+      const lbl = catMap[tid] ? String(catMap[tid].label || "").toLowerCase() : "";
+      if (lbl && lbl.includes(q)) return true;
+    }
+    const segs = Array.isArray(r.tag_segments) ? r.tag_segments : [];
+    for (const seg of segs) {
+      if (
+        (seg.label && String(seg.label).toLowerCase().includes(q)) ||
+        (seg.note && String(seg.note).toLowerCase().includes(q)) ||
+        (seg.mmss && String(seg.mmss).toLowerCase().includes(q))
+      ) {
+        return true;
+      }
+    }
+    const cal = r.calibration_summary;
+    if (cal && typeof cal === "object") {
+      const calFields = [
+        cal.imu_model,
+        cal.proportions_status,
+        cal.proportions_note,
+        cal.mounting_note,
+        cal.floor_note,
+        cal.strap_offsets_note,
+        ...(Array.isArray(cal.caveats) ? cal.caveats : []),
+      ];
+      for (const f of calFields) {
+        if (f && String(f).toLowerCase().includes(q)) return true;
+      }
+    }
+    return false;
+  };
+
+  const scoped = state.recordings.filter((r) => {
+    const srcId = r.source || "etalon";
+    if (activeFilter !== "all" && srcId !== activeFilter) return false;
+    if (activeTag !== "all") {
+      const rTags = Array.isArray(r.tags) ? r.tags : [];
+      if (!rTags.includes(activeTag)) return false;
+    }
+    return matchesQuery(r);
+  });
+
+  elRecCount.textContent = scoped.length + "/" + state.recordings.length;
   elRecList.innerHTML = "";
-  for (const r of filtered) {
-    const div = document.createElement("div");
-    div.className = "rec-item" + (r.rec === state.activeRec ? " active" : "");
-    div.title = `${r.rec}\nDuration: ${fmtMMSSInt(r.duration_s)} (${r.duration_s}s @ ${r.hz} Hz)\nResets: ${r.n_resets} | Ref: ${r.has_ref ? "cached" : "missing"} | Live: ${r.has_live ? "cached" : "will run"}`;
-    const shortName = r.rec.replace(/^rec_20\d\d-/, "");
-    div.innerHTML =
-      `<div class="rec-top">` +
-        `<span class="rec-name">${shortName}</span>` +
-        `<span class="rec-dots">` +
-          `<span class="dot ${r.has_ref ? "ref-on" : "ref-off"}" title="Offline Ref (.ref.npz)"></span>` +
-          `<span class="dot ${r.has_live ? "live-on" : "live-off"}" title="Full Live Replay (SLIMELV2)"></span>` +
-        `</span>` +
-      `</div>` +
-      `<div class="rec-meta">` +
-        `<span>${fmtMMSSInt(r.duration_s)} (${r.hz}Hz)</span>` +
-        `<span>${r.n_resets}R</span>` +
-      `</div>`;
-    div.onclick = () => loadRecording(r.rec);
-    elRecList.appendChild(div);
+
+  const groupsToShow = activeFilter === "all"
+    ? sources
+    : sources.filter((s) => s.id === activeFilter);
+  const hasNarrowFilter = Boolean(q || activeTag !== "all");
+
+  for (const src of groupsToShow) {
+    const groupRecs = scoped.filter((r) => (r.source || "etalon") === src.id);
+    if (activeFilter === "all" && hasNarrowFilter && groupRecs.length === 0) continue;
+
+    const head = document.createElement("div");
+    head.className = "rec-group-head";
+    head.title = src.rel_dir || src.id;
+    head.innerHTML = `<span>${escapeHtml(src.label || src.id)}</span><span>${groupRecs.length}</span>`;
+    elRecList.appendChild(head);
+
+    if (groupRecs.length === 0) {
+      const hint = document.createElement("div");
+      hint.className = "rec-empty-hint";
+      if (hasNarrowFilter) {
+        hint.textContent = "No matching recordings.";
+      } else {
+        hint.textContent = src.exists
+          ? `Empty (${src.rel_dir || src.id})`
+          : `No files yet (${src.rel_dir || src.id})`;
+      }
+      elRecList.appendChild(hint);
+    } else {
+      for (const r of groupRecs) {
+        elRecList.appendChild(createRecCard(r));
+      }
+    }
   }
+}
+
+function getActiveRecordingContext() {
+  const card = state.activeRec ? state.recordings.find((r) => r.rec === state.activeRec) : null;
+  const meta = state.meta && (!state.activeRec || state.meta.rec === state.activeRec) ? state.meta : null;
+  const tagSegments = (meta && Array.isArray(meta.tag_segments) && meta.tag_segments.length > 0)
+    ? meta.tag_segments
+    : ((card && Array.isArray(card.tag_segments)) ? card.tag_segments : []);
+  const calSummary = (meta && meta.calibration_summary)
+    ? meta.calibration_summary
+    : (card ? card.calibration_summary : null);
+  return { card, meta, tagSegments, calSummary };
+}
+
+function syncCalInspectorOpenState() {
+  if (!elCalPanel || !elCalChevron) return;
+  const open = !!state.calInspectorOpen;
+  elCalPanel.classList.toggle("collapsed", !open);
+  elCalChevron.textContent = open ? "-" : "+";
+}
+
+function formatPropStatus(statusRaw) {
+  const s = String(statusRaw || "none").toLowerCase();
+  if (s === "good") return { text: "GOOD", cls: "st-good" };
+  if (s === "failed") return { text: "FAILED", cls: "st-failed" };
+  if (s === "mixed") return { text: "MIXED", cls: "st-mixed" };
+  if (s === "pre_calibrated" || s === "pre-cal") return { text: "PRE-CAL", cls: "st-pre" };
+  return { text: "NONE", cls: "" };
+}
+
+function renderCalibrationInspector() {
+  if (!elCalPanel || !elCalBody || !elCalHeadBadge) return;
+  if (!state.activeRec) {
+    elCalHeadBadge.textContent = "--";
+    elCalBody.innerHTML = `<div class="cal-empty">Select a recording to inspect calibration summary.</div>`;
+    state.calInspectorOpen = false;
+    syncCalInspectorOpenState();
+    return;
+  }
+
+  const { card, meta, calSummary } = getActiveRecordingContext();
+  if (!state.calInspectorUserSet) {
+    state.calInspectorOpen = true;
+  }
+  syncCalInspectorOpenState();
+
+  const cal = (calSummary && typeof calSummary === "object") ? calSummary : null;
+  if (!cal) {
+    elCalHeadBadge.textContent = "N/A";
+    elCalBody.innerHTML = `<div class="cal-empty">No calibration summary available for this recording.</div>`;
+    return;
+  }
+
+  const topo = cal.topology || (meta && meta.topology) || (card && card.topology) || "--";
+  const imu = cal.imu_model || "";
+  const st = formatPropStatus(cal.proportions_status);
+  elCalHeadBadge.textContent = `${topo} | ${st.text}`;
+
+  let html = `<div class="cal-badges">`;
+  html += `<span class="cal-pill">${escapeHtml(topo)}</span>`;
+  if (imu) html += `<span class="cal-pill">${escapeHtml(imu)}</span>`;
+  html += `<span class="cal-pill ${st.cls}">Prop: ${escapeHtml(st.text)}</span>`;
+  if (cal.floor_mismatch) {
+    html += `<span class="cal-pill st-warn">FLOOR MISMATCH</span>`;
+  }
+  html += `</div>`;
+
+  if (cal.proportions_note) {
+    html += `<div class="cal-note"><b>Proportions:</b> ${escapeHtml(cal.proportions_note)}</div>`;
+  }
+  if (cal.mounting_note) {
+    html += `<div class="cal-note"><b>Mounting:</b> ${escapeHtml(cal.mounting_note)}</div>`;
+  }
+
+  const hasFloorOff = typeof cal.floor_offset_cm === "number" && Number.isFinite(cal.floor_offset_cm);
+  if (hasFloorOff || cal.floor_note) {
+    const offTxt = hasFloorOff
+      ? `${cal.floor_offset_cm >= 0 ? "+" : ""}${cal.floor_offset_cm.toFixed(1)} cm`
+      : "";
+    const parts = [];
+    if (offTxt) parts.push(offTxt);
+    if (cal.floor_note) parts.push(cal.floor_note);
+    html += `<div class="cal-note"><b>Floor:</b> ${escapeHtml(parts.join(" - "))}</div>`;
+  }
+
+  const bones = (cal.bone_lengths_cm && typeof cal.bone_lengths_cm === "object") ? cal.bone_lengths_cm : {};
+  const boneSpecs = [
+    ["total_hmd_m", "HMD", "m"],
+    ["head", "Head", "cm"],
+    ["neck", "Neck", "cm"],
+    ["torso", "Torso", "cm"],
+    ["chest", "Chest", "cm"],
+    ["waist", "Waist", "cm"],
+    ["hip", "Hip", "cm"],
+    ["upperLeg", "U-Leg", "cm"],
+    ["lowerLeg", "L-Leg", "cm"],
+    ["upperArm", "U-Arm", "cm"],
+    ["lowerArm", "L-Arm", "cm"],
+  ];
+  const boneCells = [];
+  for (const [k, lbl, unit] of boneSpecs) {
+    const v = bones[k];
+    if (typeof v !== "number" || !Number.isFinite(v)) continue;
+    const valStr = unit === "m" ? `${v.toFixed(2)}m` : `${v.toFixed(1)}`;
+    boneCells.push(`<div class="cal-bone-cell" title="${escapeHtml(k)}: ${v} ${unit}"><span>${lbl}</span><span>${valStr}</span></div>`);
+  }
+  if (boneCells.length > 0) {
+    html += `<div class="cal-subhead">Bone Lengths (cm, HMD m)</div><div class="cal-grid-bones">${boneCells.join("")}</div>`;
+  }
+
+  const mnt = (cal.mounting_offsets_deg && typeof cal.mounting_offsets_deg === "object") ? cal.mounting_offsets_deg : {};
+  const mntKeys = Object.keys(mnt);
+  if (mntKeys.length > 0) {
+    const mntPills = mntKeys.map((slot) => {
+      const deg = Number(mnt[slot]);
+      if (!Number.isFinite(deg)) return "";
+      const bigCls = Math.abs(deg) >= 5.0 ? " big" : "";
+      const sign = deg >= 0 ? "+" : "";
+      return `<span class="cal-mount-pill${bigCls}">${escapeHtml(slot)} ${sign}${deg.toFixed(1)}d</span>`;
+    }).filter(Boolean).join("");
+    if (mntPills) {
+      html += `<div class="cal-subhead">Mounting Offsets (deg)</div><div class="cal-mount-row">${mntPills}</div>`;
+    }
+  }
+
+  if (cal.strap_offsets_note) {
+    html += `<div class="cal-note"><b>Straps:</b> ${escapeHtml(cal.strap_offsets_note)}</div>`;
+  }
+
+  const caveats = Array.isArray(cal.caveats) ? cal.caveats.filter(Boolean) : [];
+  if (caveats.length > 0) {
+    html += `<div class="cal-subhead">Caveats</div><ul class="cal-caveats">` +
+      caveats.map((c) => `<li>${escapeHtml(c)}</li>`).join("") +
+      `</ul>`;
+  }
+
+  elCalBody.innerHTML = html;
+}
+
+function renderSegmentJumpStrip() {
+  if (!elSegJumpStrip || !elSegPillsRow || !elSegNoteBox || !elSegCountBadge) return;
+  const { tagSegments } = getActiveRecordingContext();
+  if (!state.activeRec || !Array.isArray(tagSegments) || tagSegments.length === 0) {
+    elSegJumpStrip.classList.remove("show");
+    elSegPillsRow.innerHTML = "";
+    elSegCountBadge.textContent = "0";
+    return;
+  }
+
+  const keySegs = tagSegments
+    .map((seg, idx) => ({ seg, idx }))
+    .filter(({ seg }) => seg && (seg.priority === "calib" || seg.priority === "issue"));
+  const allSegs = tagSegments.map((seg, idx) => ({ seg, idx })).filter(({ seg }) => !!seg);
+
+  const effectiveMode = (state.segMode === "key" && keySegs.length > 0) ? "key" : "all";
+  const shown = effectiveMode === "key" ? keySegs : allSegs;
+
+  if (elBtnSegModeKey) {
+    elBtnSegModeKey.classList.toggle("active", effectiveMode === "key");
+    elBtnSegModeKey.disabled = keySegs.length === 0;
+    elBtnSegModeKey.textContent = `Calib/Issues (${keySegs.length})`;
+  }
+  if (elBtnSegModeAll) {
+    elBtnSegModeAll.classList.toggle("active", effectiveMode === "all");
+    elBtnSegModeAll.textContent = `All (${allSegs.length})`;
+  }
+
+  elSegCountBadge.textContent = `${shown.length}/${allSegs.length}`;
+  elSegPillsRow.innerHTML = "";
+
+  for (const { seg, idx } of shown) {
+    const btn = document.createElement("button");
+    const cls = tagStyleClass(seg.tag);
+    btn.className = `seg-pill ${cls}` + (state.activeSegIdx === idx ? " active" : "");
+    const mmss = seg.mmss || fmtMMSSInt(Number(seg.t_start_s) || 0);
+    const shortTag = tagShortLabel(seg.tag);
+    btn.textContent = `${shortTag} (${mmss})`;
+    const fullTitle = [
+      `${seg.label || shortTag} (${mmss})`,
+      seg.note ? String(seg.note) : "",
+    ].filter(Boolean).join("\n");
+    btn.title = fullTitle;
+    btn.onclick = () => {
+      state.activeSegIdx = idx;
+      const tStart = Number(seg.t_start_s);
+      const tEnd = (seg.t_end_s != null && Number.isFinite(Number(seg.t_end_s))) ? Number(seg.t_end_s) : null;
+      if (Number.isFinite(tStart)) {
+        jumpToTimestamp(tStart, tEnd);
+      }
+      renderSegmentJumpStrip();
+    };
+    elSegPillsRow.appendChild(btn);
+  }
+
+  const activeObj = (state.activeSegIdx >= 0 && state.activeSegIdx < tagSegments.length)
+    ? tagSegments[state.activeSegIdx]
+    : null;
+  if (activeObj) {
+    const mm = activeObj.mmss || fmtMMSSInt(Number(activeObj.t_start_s) || 0);
+    const detail = [activeObj.label, activeObj.note].filter(Boolean).join(" - ");
+    elSegNoteBox.textContent = `[${mm}] ${detail}`;
+    elSegNoteBox.title = `[${mm}] ${detail}`;
+  } else {
+    elSegNoteBox.textContent = "Click a segment pill to seek playhead and inspect details.";
+    elSegNoteBox.title = "";
+  }
+
+  elSegJumpStrip.classList.add("show");
 }
 
 function setBusy(isBusy, label) {
   state.busy = isBusy;
   const hasData = !!state.data;
-  document.getElementById("btnEqWin").disabled = isBusy || !hasData;
-  document.getElementById("btnEqCur").disabled = isBusy || !hasData;
-  document.getElementById("btnResimRef").disabled = isBusy || !state.activeRec;
+  const hasRef = !(state.meta && state.meta.has_ref === false);
+  const btnEqWin = document.getElementById("btnEqWin");
+  const btnEqCur = document.getElementById("btnEqCur");
+  const btnResim = document.getElementById("btnResimRef");
+
+  btnEqWin.disabled = isBusy || !hasData || !hasRef;
+  btnEqCur.disabled = isBusy || !hasData || !hasRef;
+  btnEqWin.title = hasRef
+    ? "Seed Online stack from exact Ref state at zoomed window start (Ref untouched)"
+    : "Requires cached Offline Ref (.ref.npz). Click Build Ref first.";
+  btnEqCur.title = hasRef
+    ? "Seed Online stack from exact Ref state at dashed cursor forward"
+    : "Requires cached Offline Ref (.ref.npz). Click Build Ref first.";
+
+  btnResim.disabled = isBusy || !state.activeRec;
+  if (!hasRef && state.meta) {
+    btnResim.textContent = "Build Ref";
+    btnResim.classList.add("primary");
+    btnResim.title = "Build cached Offline Reference (.ref.npz) for this recording";
+  } else {
+    btnResim.textContent = "Resimulate Ref";
+    btnResim.classList.remove("primary");
+    btnResim.title = "Rebuild offline Reference (.ref.npz) for current recording";
+  }
+
   document.getElementById("btnAddComment").disabled = isBusy || !hasData;
   document.getElementById("btnResetOrig").disabled = isBusy || !hasData || !(state.meta && state.meta.mode === "equalized");
   if (isBusy) {
@@ -1258,20 +2328,51 @@ function setBusy(isBusy, label) {
 }
 
 function updateModePill() {
+  const chkShowRef = document.getElementById("chkShowRef");
+  const lblShowRef = document.getElementById("lblShowRef");
   if (!state.meta) {
     elStatusPill.className = "status-pill";
     elStatusPill.textContent = "IDLE";
     elStatusPill.title = "";
+    if (elActiveRecPill) {
+      elActiveRecPill.className = "rec-ctx-pill";
+      elActiveRecPill.textContent = "";
+    }
+    if (chkShowRef) chkShowRef.disabled = false;
+    if (lblShowRef) lblShowRef.style.opacity = "1";
     return;
   }
+  const hasRef = state.meta.has_ref !== false;
   const sv = state.meta.server_version || "unknown";
   const bgOn = !!state.meta.bg_ref_enabled;
   const bgSolves = (state.meta.background_reference && state.meta.background_reference.solves_completed != null)
     ? state.meta.background_reference.solves_completed
     : null;
   const bgTag = bgOn ? " | BgRef" : " | no-BgRef";
-  elStatusPill.title = `Server JAR: ${sv} | BgRef: ${bgOn ? "ON" : "OFF"}${bgSolves !== null ? " (" + bgSolves + " solves)" : ""}`;
-  if (state.meta.mode === "equalized" && state.meta.eq_info) {
+  const srcLbl = state.meta.source_label || state.meta.source || "Etalon";
+  const topo = state.meta.topology || (state.meta.mode_6t ? "6T" : "9T");
+  const smTag = formatSliceCompact(state.meta.slice_meta);
+
+  if (elActiveRecPill) {
+    const parts = [srcLbl, topo];
+    if (smTag) parts.push(smTag);
+    parts.push(hasRef ? "Ref" : "No Ref");
+    elActiveRecPill.textContent = parts.join(" | ");
+    elActiveRecPill.className = "rec-ctx-pill show";
+    elActiveRecPill.title = `${state.meta.rec}${state.meta.ref_source ? " | Ref: " + state.meta.ref_source : " | No cached .ref.npz"}`;
+  }
+
+  if (chkShowRef) chkShowRef.disabled = !hasRef;
+  if (lblShowRef) {
+    lblShowRef.style.opacity = hasRef ? "1" : "0.4";
+    lblShowRef.title = hasRef ? "Show Offline Reference actor" : "Disabled in Live-Only mode (No Ref)";
+  }
+
+  elStatusPill.title = `Source: ${srcLbl} (${topo}) | Server JAR: ${sv} | BgRef: ${bgOn ? "ON" : "OFF"}${bgSolves !== null ? " (" + bgSolves + " solves)" : ""}`;
+  if (!hasRef) {
+    elStatusPill.className = "status-pill noref";
+    elStatusPill.textContent = `LIVE ONLY - No Ref (${state.meta.hz_view} Hz${bgTag})`;
+  } else if (state.meta.mode === "equalized" && state.meta.eq_info) {
     const ei = state.meta.eq_info;
     elStatusPill.className = "status-pill equalized";
     elStatusPill.textContent = `EQUALIZED @ ${ei.t_start_s.toFixed(1)}s (init ${ei.max_init_err_deg.toFixed(3)} deg${bgTag})`;
@@ -1293,12 +2394,15 @@ function hideEmptyState() {
   elEmptyOverlay.classList.remove("show");
 }
 
-async function pollJobUntilDone(jobId, onDone) {
+async function pollJobUntilDone(jobId, onDone, expectedSeq = null) {
   state.activeJobId = jobId;
   elJobBanner.classList.add("show");
-  while (state.activeJobId === jobId) {
+  while (state.activeJobId === jobId && (expectedSeq === null || state.loadSeq === expectedSeq)) {
     try {
       const snap = await apiJson("/api/job/" + encodeURIComponent(jobId));
+      if (state.activeJobId !== jobId || (expectedSeq !== null && state.loadSeq !== expectedSeq)) {
+        return;
+      }
       elJobText.textContent = `[${snap.kind}] ${snap.elapsed_s.toFixed(1)}s | ${snap.progress_line}`;
       if (snap.status === "done") {
         state.activeJobId = null;
@@ -1316,6 +2420,9 @@ async function pollJobUntilDone(jobId, onDone) {
         return;
       }
     } catch (err) {
+      if (state.activeJobId !== jobId || (expectedSeq !== null && state.loadSeq !== expectedSeq)) {
+        return;
+      }
       state.activeJobId = null;
       elJobBanner.classList.remove("show");
       setBusy(false);
@@ -1327,10 +2434,22 @@ async function pollJobUntilDone(jobId, onDone) {
 }
 
 async function loadRecording(rec, opts = {}) {
+  const mySeq = (state.loadSeq = (state.loadSeq || 0) + 1);
+  if (state.loadAbortCtrl) {
+    try { state.loadAbortCtrl.abort(); } catch (_) {}
+  }
+  const ac = (typeof AbortController !== "undefined") ? new AbortController() : null;
+  state.loadAbortCtrl = ac;
+  state.activeJobId = null;
+  elJobBanner.classList.remove("show");
+
   state.playing = false;
   updatePlayButton();
   state.activeRec = rec;
+  state.activeSegIdx = -1;
   renderRecordingsList();
+  renderSegmentJumpStrip();
+  renderCalibrationInspector();
   setBusy(true, "LOADING " + rec + "...");
   showEmptyState("Loading " + rec + "...", "Preparing downsampled binary bundle...", false);
 
@@ -1338,6 +2457,7 @@ async function loadRecording(rec, opts = {}) {
     const resp = await apiJson("/api/load", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: ac ? ac.signal : undefined,
       body: JSON.stringify({
         rec,
         max_hz: state.maxHz,
@@ -1345,6 +2465,7 @@ async function loadRecording(rec, opts = {}) {
         async_live: true,
       }),
     });
+    if (mySeq !== state.loadSeq) return;
 
     if (resp.status === "missing_ref") {
       state.meta = null;
@@ -1365,20 +2486,27 @@ async function loadRecording(rec, opts = {}) {
       showEmptyState("Building " + what + " for " + rec + "...", "Running in tracked background worker (see top progress bar).", false);
       setBusy(true, resp.status === "building_ref" ? "BUILDING REF..." : "REPLAYING LIVE...");
       await pollJobUntilDone(resp.job_id, async () => {
+        if (mySeq !== state.loadSeq) return;
         await refreshRecordings(false);
+        if (mySeq !== state.loadSeq) return;
         await loadRecording(rec);
-      });
+      }, mySeq);
       return;
     }
 
-    const views = await fetchBinaryBundle(resp.data_url, resp.manifest, resp.total_bytes);
+    const views = await fetchBinaryBundle(resp.data_url, resp.manifest, resp.total_bytes, ac ? ac.signal : undefined);
+    if (mySeq !== state.loadSeq) return;
     applyLoadedSession(resp.session_key, resp.meta, views, true, !opts.preserveWindow);
     await loadAnnotations(rec);
+    if (mySeq !== state.loadSeq) return;
     hideEmptyState();
     setBusy(false);
   } catch (err) {
+    if (mySeq !== state.loadSeq || (err && err.name === "AbortError")) return;
     setBusy(false);
     showEmptyState("Load Failed", err.message, false);
+  } finally {
+    if (state.loadAbortCtrl === ac) state.loadAbortCtrl = null;
   }
 }
 
@@ -1391,6 +2519,8 @@ function applyLoadedSession(sessionKey, meta, views, isOriginal, resetWindow) {
   }
   const dur = meta.duration_s || (views.t_s.length ? views.t_s[views.t_s.length - 1] : 1);
   if (resetWindow) {
+    const sp = getSlotPresent(meta);
+    state.visibleTrackers = sp.some(Boolean) ? sp.slice() : [true, true, true, true, true, true, true, true, true];
     state.viewT0 = 0;
     state.viewT1 = dur;
     state.curT = 0;
@@ -1400,10 +2530,16 @@ function applyLoadedSession(sessionKey, meta, views, isOriginal, resetWindow) {
     state.curT = clamp(state.curT, 0, dur);
   }
   state.curIdx = findIndexForTime(views.t_s, state.curT);
+  if (resetWindow) {
+    state.activeSegIdx = -1;
+  }
   buildResetButtons();
   buildLegendBar();
+  renderSegmentJumpStrip();
+  renderCalibrationInspector();
   state.hmDirty = true;
   updateModePill();
+  sync3DToolbarUI();
   syncSliderToCursor();
   if (resetWindow && window.Shark3D && window.Shark3D.onSessionLoaded) {
     window.Shark3D.onSessionLoaded(state);
@@ -1528,29 +2664,40 @@ function jumpToTimestamp(tS, tEnd) {
 function copyContextForAgent() {
   if (!state.activeRec || !state.meta || !state.data) return;
   const m = state.meta;
+  const hasRef = m.has_ref !== false;
   const idx = state.curIdx;
   const errArr = state.data.signed_err_deg;
   const km = state.data.knee_metrics;
   const gg = state.data.on_global_gate;
-  const modeStr = (m.mode === "equalized" && m.eq_info)
-    ? `EQUALIZED @ t=${m.eq_info.t_start_s}s..${m.eq_info.t_end_s}s (init max|err|=${m.eq_info.max_init_err_deg} deg)`
-    : "ORIGINAL";
-  const errParts = m.trackers.map((_nm, k) => `${trackerShort(k)}=${errArr[idx * 9 + k] >= 0 ? "+" : ""}${errArr[idx * 9 + k].toFixed(1)}`);
+  const sp = getSlotPresent(m);
+  const modeStr = !hasRef
+    ? "LIVE ONLY (No Ref)"
+    : ((m.mode === "equalized" && m.eq_info)
+      ? `EQUALIZED @ t=${m.eq_info.t_start_s}s..${m.eq_info.t_end_s}s (init max|err|=${m.eq_info.max_init_err_deg} deg)`
+      : "ORIGINAL");
+  const errParts = m.trackers.map((_nm, k) => sp[k]
+    ? `${trackerShort(k)}=${errArr[idx * 9 + k] >= 0 ? "+" : ""}${errArr[idx * 9 + k].toFixed(1)}`
+    : `${trackerShort(k)}=--`);
   const ahName = AH_STATE_LABELS[Math.round(gg[idx * 2 + 1])] || "OTHER";
   const bgStr = m.bg_ref_enabled ? "ON" : "OFF";
+  const srcLbl = m.source_label || m.source || "Etalon";
+  const topo = m.topology || (m.mode_6t ? "6T" : "9T");
+  const smTag = formatSliceCompact(m.slice_meta);
   const lines = [
-    `Recording: ${state.activeRec} (dur=${m.duration_s}s, view=${m.hz_view}Hz, server=${m.server_version || "?"}, bgRef=${bgStr})`,
-    `Mode: ${modeStr}`,
+    `Recording: ${state.activeRec} (source=${srcLbl}, topo=${topo}, dur=${m.duration_s}s, view=${m.hz_view}Hz, server=${m.server_version || "?"}, bgRef=${bgStr})`,
+    `Mode: ${modeStr}${smTag ? " | Slice: " + smTag : ""}`,
     `Window: [${state.viewT0.toFixed(2)}s .. ${state.viewT1.toFixed(2)}s] (${fmtMMSS(state.viewT0)} .. ${fmtMMSS(state.viewT1)})`,
     `Cursor: t=${state.curT.toFixed(3)}s (${fmtMMSS(state.curT)}) | ah=${ahName} | svf_band=${gg[idx * 2] > 0.5 ? 1 : 0}`,
-    `L_Knee: 3D=${km[idx * 3].toFixed(1)}cm, Lat=${km[idx * 3 + 1].toFixed(1)}cm, L_Thigh_Elev=${km[idx * 3 + 2].toFixed(1)}deg`,
-    `Signed Yaw Err (Online - Ref, deg): ${errParts.join(", ")}`,
+    hasRef
+      ? `L_Knee: 3D=${km[idx * 3].toFixed(1)}cm, Lat=${km[idx * 3 + 1].toFixed(1)}cm, L_Thigh_Elev=${km[idx * 3 + 2].toFixed(1)}deg`
+      : `L_Thigh_Elev=${km[idx * 3 + 2].toFixed(1)}deg (No Ref - knee comparison unavailable)`,
+    (hasRef ? "Signed Yaw Err (Online - Ref, deg): " : "Online Applied Yaw (deg, No Ref): ") + errParts.join(", "),
   ];
   if (state.annotations.length > 0) {
     lines.push("Comments:");
     for (const a of state.annotations) {
-      const sp = a.t_end != null ? `..${a.t_end.toFixed(1)}s` : "";
-      lines.push(`- [${a.t_s.toFixed(2)}s${sp} / ${fmtMMSS(a.t_s)}] ${a.text}`);
+      const spTxt = a.t_end != null ? `..${a.t_end.toFixed(1)}s` : "";
+      lines.push(`- [${a.t_s.toFixed(2)}s${spTxt} / ${fmtMMSS(a.t_s)}] ${a.text}`);
     }
   }
   const text = lines.join("\n");
@@ -1589,12 +2736,17 @@ function buildResetButtons() {
 function buildLegendBar() {
   elLegendBar.innerHTML = "";
   if (!state.meta) return;
+  const sp = getSlotPresent(state.meta);
+  const topo = state.meta.topology || (state.meta.mode_6t ? "6T" : "9T");
   state.meta.trackers.forEach((rawKey, k) => {
+    const present = sp[k];
     const chip = document.createElement("span");
-    chip.className = "leg-chip" + (state.visibleTrackers[k] ? "" : " off");
+    chip.className = "leg-chip" + (state.visibleTrackers[k] ? "" : " off") + (present ? "" : " absent");
     const dispName = trackerShort(k);
     const fullName = trackerFull(k);
-    chip.title = `${fullName} [${rawKey}] - Click: toggle | Shift-Click or Double-Click: solo/all`;
+    chip.title = present
+      ? `${fullName} [${rawKey}] - Click: toggle | Shift-Click or Double-Click: solo/all`
+      : `${fullName} [${rawKey}] - Absent in ${topo} capture (Click to toggle anyway)`;
     const st = TRACKER_STYLES[k];
     chip.innerHTML = `<span class="leg-swatch" style="background:${st.color};"></span><span>${dispName}</span><span class="leg-val" id="legVal${k}" style="color:#475569;"></span>`;
     chip.onclick = (ev) => {
@@ -1602,7 +2754,9 @@ function buildLegendBar() {
         soloTracker(k);
       } else {
         state.visibleTrackers[k] = !state.visibleTrackers[k];
-        if (!state.visibleTrackers.some(Boolean)) state.visibleTrackers.fill(true);
+        if (!state.visibleTrackers.some(Boolean)) {
+          state.visibleTrackers = sp.some(Boolean) ? sp.slice() : [true, true, true, true, true, true, true, true, true];
+        }
         buildLegendBar();
         drawErrPlot();
       }
@@ -1616,7 +2770,8 @@ function buildLegendBar() {
 function soloTracker(k) {
   const onlyThis = state.visibleTrackers.every((v, idx) => (idx === k ? v : !v));
   if (onlyThis) {
-    state.visibleTrackers.fill(true);
+    const sp = getSlotPresent(state.meta);
+    state.visibleTrackers = sp.some(Boolean) ? sp.slice() : [true, true, true, true, true, true, true, true, true];
   } else {
     state.visibleTrackers.fill(false);
     state.visibleTrackers[k] = true;
@@ -1629,9 +2784,14 @@ function updateLegendValues() {
   if (!state.data || !state.meta) return;
   const idx = state.curIdx;
   const err = state.data.signed_err_deg;
+  const sp = getSlotPresent(state.meta);
   for (let k = 0; k < 9; k++) {
     const el = document.getElementById("legVal" + k);
     if (!el) continue;
+    if (!sp[k]) {
+      el.textContent = "--";
+      continue;
+    }
     const v = err[idx * 9 + k];
     el.textContent = (v >= 0 ? "+" : "") + v.toFixed(1);
   }
@@ -1790,13 +2950,14 @@ function drawErrPlot() {
   ctx.setLineDash([]);
 
   // Left Y-axis title
+  const hasRef = state.meta.has_ref !== false;
   ctx.save();
   ctx.translate(16, y0 + plotH / 2);
   ctx.rotate(-Math.PI / 2);
-  ctx.fillStyle = "#0f172a";
+  ctx.fillStyle = hasRef ? "#0f172a" : "#92400e";
   ctx.font = "bold 10.5px " + getComputedStyle(document.body).getPropertyValue("--font-sans");
   ctx.textAlign = "center";
-  ctx.fillText("Signed Yaw Err (deg)", 0, 0);
+  ctx.fillText(hasRef ? "Signed Yaw Err (deg)" : "Online Applied Yaw (deg)", 0, 0);
   ctx.restore();
 
   // Vertical X grid + Explicit s and mm:ss axis labels underneath main plot
@@ -1913,6 +3074,25 @@ function drawErrPlot() {
   ctx.strokeStyle = "#475569";
   ctx.lineWidth = 1;
   ctx.strokeRect(x0 + 0.5, y0 + 0.5, plotW - 1, plotH - 1);
+
+  if (!hasRef) {
+    const badgeTxt = "No Ref - Online applied yaw only";
+    ctx.save();
+    ctx.font = "bold 10px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
+    const tw = ctx.measureText(badgeTxt).width + 12;
+    const bx = x0 + plotW - tw - 6;
+    const by = y0 + 6;
+    ctx.fillStyle = "rgba(254, 243, 199, 0.94)";
+    ctx.strokeStyle = "#f59e0b";
+    ctx.lineWidth = 1;
+    ctx.fillRect(bx, by, tw, 18);
+    ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, 17);
+    ctx.fillStyle = "#92400e";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(badgeTxt, bx + 6, by + 9.5);
+    ctx.restore();
+  }
 
   // Synchronized thin vertical black dashed cursor
   if (state.curT >= t0 && state.curT <= t1) {
@@ -2526,16 +3706,28 @@ window.__sharkApp = {
 function update3DHud() {
   if (!state.data || !state.meta) return;
   const idx = state.curIdx;
+  const hasRef = state.meta.has_ref !== false;
+  const sp = getSlotPresent(state.meta);
   const km = state.data.knee_metrics;
   const gg = state.data.on_global_gate;
   const err = state.data.signed_err_deg;
 
   const modeLbl = (state.viewMode === "avatar" && state.avatarAvailable) ? "Avatar" : "Rig";
-  const splitLbl = state.splitOffset >= 0.025 ? `Split +${state.splitOffset.toFixed(2)}m` : "Overlay 0m";
+  const splitLbl = (!hasRef)
+    ? "Live Only"
+    : (state.splitOffset >= 0.025 ? `Split +${state.splitOffset.toFixed(2)}m` : "Overlay 0m");
   document.getElementById("hudTimeLine").textContent =
     `t = ${state.curT.toFixed(2)} s (${fmtMMSS(state.curT)}) | ${modeLbl} | ${splitLbl}`;
-  document.getElementById("hudKneeLine").textContent =
-    `L_Knee 3D: ${km[idx * 3].toFixed(1)} cm | Lat: ${km[idx * 3 + 1].toFixed(1)} cm | L_Thigh Elev: ${km[idx * 3 + 2].toFixed(1)} deg`;
+  document.getElementById("hudKneeLine").textContent = hasRef
+    ? `L_Knee 3D: ${km[idx * 3].toFixed(1)} cm | Lat: ${km[idx * 3 + 1].toFixed(1)} cm | L_Thigh Elev: ${km[idx * 3 + 2].toFixed(1)} deg`
+    : `L_Thigh Elev: ${km[idx * 3 + 2].toFixed(1)} deg | No Ref (Online pose only)`;
+
+  const errTitleEl = document.getElementById("hudErrTitle");
+  if (errTitleEl) {
+    errTitleEl.innerHTML = hasRef
+      ? "Signed Yaw Error (Online - Ref, deg) &nbsp;|&nbsp; Drag: Orbit &nbsp;|&nbsp; Wheel: Zoom &nbsp;|&nbsp; Right-Drag: XZ Pan"
+      : "Online Applied Yaw (deg, No Ref) &nbsp;|&nbsp; Drag: Orbit &nbsp;|&nbsp; Wheel: Zoom &nbsp;|&nbsp; Right-Drag: XZ Pan";
+  }
 
   const ahCode = Math.round(gg[idx * 2 + 1]);
   const ahName = AH_STATE_LABELS[ahCode] || ("CODE_" + ahCode);
@@ -2549,10 +3741,16 @@ function update3DHud() {
   const grid = document.getElementById("hudErrGrid");
   let html = "";
   for (let k = 0; k < 9; k++) {
+    const rawKey = state.meta.trackers[k] || "";
+    if (!sp[k]) {
+      html += `<div style="opacity:0.35;" title="${trackerFull(k)} [${rawKey}] (absent)"><span style="color:#94a3b8;">${trackerShort(k).padEnd(7)}</span> <span style="color:#64748b;">--</span></div>`;
+      continue;
+    }
     const v = err[idx * 9 + k];
     const av = Math.abs(v);
-    const col = av >= 8.0 ? "#f87171" : (av >= 3.0 ? "#fbbf24" : "#cbd5e1");
-    const rawKey = state.meta.trackers[k] || "";
+    const col = hasRef
+      ? (av >= 8.0 ? "#f87171" : (av >= 3.0 ? "#fbbf24" : "#cbd5e1"))
+      : "#cbd5e1";
     html += `<div title="${trackerFull(k)} [${rawKey}]"><span style="color:#94a3b8;">${trackerShort(k).padEnd(7)}</span> <span style="color:${col};font-weight:700;">${(v >= 0 ? "+" : "") + v.toFixed(1)}</span></div>`;
   }
   grid.innerHTML = html;
@@ -2615,10 +3813,35 @@ document.getElementById("btnToggleSidebar").onclick = () => {
 };
 
 elRecFilter.oninput = renderRecordingsList;
+if (elCalHeader) {
+  elCalHeader.onclick = () => {
+    state.calInspectorUserSet = true;
+    state.calInspectorOpen = !state.calInspectorOpen;
+    syncCalInspectorOpenState();
+  };
+}
+if (elBtnSegModeKey) {
+  elBtnSegModeKey.onclick = () => {
+    state.segMode = "key";
+    renderSegmentJumpStrip();
+  };
+}
+if (elBtnSegModeAll) {
+  elBtnSegModeAll.onclick = () => {
+    state.segMode = "all";
+    renderSegmentJumpStrip();
+  };
+}
+document.getElementById("btnRefreshRecs").onclick = () => {
+  refreshRecordings(false).catch(() => {});
+};
 document.getElementById("btnQuit").onclick = quitAppImmediately;
 document.getElementById("btnCopyAgent").onclick = copyContextForAgent;
 document.getElementById("btnBuildMissingRef").onclick = () => startResimulateRef(false);
-document.getElementById("btnResimRef").onclick = () => startResimulateRef(true);
+document.getElementById("btnResimRef").onclick = () => {
+  const hasRef = !(state.meta && state.meta.has_ref === false);
+  startResimulateRef(hasRef);
+};
 document.getElementById("btnResetOrig").onclick = restoreOriginal;
 
 document.getElementById("btnEqWin").onclick = () => {
@@ -4092,11 +5315,16 @@ let hasLastFollow = false;
 let suppressControlsChange = false;
 let isRendering = false;
 
+function effectiveShowRef(st) {
+  return !(st && st.meta && st.meta.has_ref === false) && !!(st && st.showRef);
+}
+
 function computeFocusXZ(st) {
   if (!st || !st.data || !st.meta) return { x: 0, z: 0 };
   const idx = st.curIdx;
-  const split = st.splitOffset || 0;
-  if (st.showRef && st.showOn) {
+  const showRefEff = effectiveShowRef(st);
+  const split = showRefEff ? (st.splitOffset || 0) : 0;
+  if (showRefEff && st.showOn) {
     const o = (idx * 18 + 5) * 6;
     const rx = st.data.ref_bones[o + 0];
     const rz = st.data.ref_bones[o + 2];
@@ -4104,17 +5332,18 @@ function computeFocusXZ(st) {
     const oz = st.data.on_bones[o + 2];
     return { x: 0.5 * (rx + ox), z: 0.5 * (rz + oz) };
   }
-  const src = st.showRef ? st.data.ref_bones : st.data.on_bones;
+  const src = showRefEff ? st.data.ref_bones : st.data.on_bones;
   const o = (idx * 18 + 5) * 6;
   return {
-    x: src[o + 0] + (!st.showRef && st.showOn ? split : 0),
+    x: src[o + 0] + (!showRefEff && st.showOn ? split : 0),
     z: src[o + 2],
   };
 }
 
 function computeActorFacingYaw(st) {
   if (!st || !st.data || !st.data.ref_quats) return Math.PI;
-  const srcQ = st.showRef ? st.data.ref_quats : st.data.on_quats;
+  const showRefEff = effectiveShowRef(st);
+  const srcQ = showRefEff ? st.data.ref_quats : st.data.on_quats;
   readQuat(srcQ, st.curIdx, 5, _q0);
   _v0.set(0, 0, -1).applyQuaternion(_q0);
   const h = Math.hypot(_v0.x, _v0.z);
@@ -4125,7 +5354,8 @@ function computeActorFacingYaw(st) {
 function applyCameraPreset(preset, st) {
   resizeRenderer();
   const focus = computeFocusXZ(st);
-  const split = (st && st.showRef && st.showOn) ? (st.splitOffset || 0) : 0;
+  const showRefEff = effectiveShowRef(st);
+  const split = (showRefEff && st && st.showOn) ? (st.splitOffset || 0) : 0;
   const faceYaw = computeActorFacingYaw(st);
 
   // Aspect-aware studio framing so both avatars + floor rings + tags clear top/bottom HUD cleanly
@@ -4291,38 +5521,40 @@ function renderSceneInner(st) {
   resetCrosses();
 
   if (hasData) {
+    const showRefEff = effectiveShowRef(st);
+    const effSplit = showRefEff ? split : 0.0;
     const handsData = readHands(st.data.hands, idx, yFloor);
-    const isOverlay = (split < 0.05 && st.showRef && st.showOn);
-    const showMarkers = useAvatar || (split >= 0.05 && st.showRef && st.showOn);
+    const isOverlay = (effSplit < 0.05 && showRefEff && st.showOn);
+    const showMarkers = useAvatar || (effSplit >= 0.05 && showRefEff && st.showOn);
     let sharedDy = null;
 
     if (useAvatar) {
-      // Compute ONE shared floor-lock dy from Reference's HMD-rooted pose (even if Ref mesh is hidden)
-      if (avatarState.ref && st.data.ref_bones) {
+      // Compute ONE shared floor-lock dy from Reference's HMD-rooted pose when Ref exists
+      if (showRefEff && avatarState.ref && st.data.ref_bones) {
         const refRes = updateAvatarPose(avatarState.ref, st.data.ref_bones, st.data.ref_quats, handsData, idx, st.meta, 0.0, null);
         sharedDy = refRes.dy;
         debugSnapshot.refFootMinY = refRes.footMinY;
-        avatarState.ref.group.visible = !!st.showRef;
-        if (st.showRef) {
-          setAvatarGhost(avatarState.ref, false);
-        }
+        avatarState.ref.group.visible = true;
+        setAvatarGhost(avatarState.ref, false);
+      } else if (avatarState.ref) {
+        avatarState.ref.group.visible = false;
       }
       if (st.showOn && avatarState.on && st.data.on_bones) {
         avatarState.on.group.visible = true;
         setAvatarGhost(avatarState.on, isOverlay);
-        const onRes = updateAvatarPose(avatarState.on, st.data.on_bones, st.data.on_quats, handsData, idx, st.meta, split, sharedDy);
+        const onRes = updateAvatarPose(avatarState.on, st.data.on_bones, st.data.on_quats, handsData, idx, st.meta, effSplit, sharedDy);
         if (sharedDy === null) {
           sharedDy = onRes.dy;
         }
         debugSnapshot.onFootMinY = onRes.footMinY;
       }
     } else {
-      if (st.showRef) {
+      if (showRefEff) {
         updateSlimeRig(refSlimeRig, st.data.ref_bones, st.data.ref_quats, handsData, idx, yFloor, 0.0, st.showHands, false, true);
       }
       if (st.showOn) {
-        const showOnHead = (!st.showRef || split >= 0.05);
-        updateSlimeRig(onSlimeRig, st.data.on_bones, st.data.on_quats, handsData, idx, yFloor, split, st.showHands, isOverlay, showOnHead);
+        const showOnHead = (!showRefEff || effSplit >= 0.05);
+        updateSlimeRig(onSlimeRig, st.data.on_bones, st.data.on_quats, handsData, idx, yFloor, effSplit, st.showHands, isOverlay, showOnHead);
       }
 
       // Yellow joint-diff connector lines & knee diff pins in Overlay mode ONLY
@@ -4362,7 +5594,7 @@ function renderSceneInner(st) {
 
     // Floor rings + floating REF/ONLINE pills
     if (showMarkers) {
-      if (st.showRef) {
+      if (showRefEff) {
         const refHips = useAvatar ? getRigBone(avatarState.ref, 'hips') : null;
         const refHead = useAvatar ? getRigBone(avatarState.ref, 'head') : null;
         if (refHips && refHead) {
@@ -4384,14 +5616,14 @@ function renderSceneInner(st) {
           onHips.getWorldPosition(_v0);
           onHead.getWorldPosition(_v1);
         } else {
-          readBoneEndpoints(st.data.on_bones, idx, 5, yFloor, split, _v0, _v2);
-          readBoneEndpoints(st.data.on_bones, idx, 0, yFloor, split, _v1, _v2);
+          readBoneEndpoints(st.data.on_bones, idx, 5, yFloor, effSplit, _v0, _v2);
+          readBoneEndpoints(st.data.on_bones, idx, 0, yFloor, effSplit, _v1, _v2);
         }
         onFloorRing.position.set(_v0.x, 0.003, _v0.z);
         onFloorRing.visible = true;
         onTagSprite.position.set(_v1.x, _v1.y + (useAvatar ? 0.36 : 0.24), _v1.z);
         // Slightly offset tag when overlaid at 0m so REF and ONLINE tags never cover each other
-        if (isOverlay && st.showRef) {
+        if (isOverlay && showRefEff) {
           onTagSprite.position.y += 0.11;
         }
         onTagSprite.visible = true;
@@ -4400,21 +5632,21 @@ function renderSceneInner(st) {
 
     // Always-on-top 3D Orientation Crosses
     if (st.showAxes) {
-      if (st.showRef) {
+      if (showRefEff) {
         addActorCrosses(st.data.ref_bones, st.data.ref_quats, idx, yFloor, 0.0, useAvatar ? avatarState.ref : null, false);
       }
       if (st.showOn) {
-        addActorCrosses(st.data.on_bones, st.data.on_quats, idx, yFloor, split, useAvatar ? avatarState.on : null, true);
+        addActorCrosses(st.data.on_bones, st.data.on_quats, idx, yFloor, effSplit, useAvatar ? avatarState.on : null, true);
       }
     }
 
     const activeAvatarDy = (useAvatar && typeof sharedDy === 'number' && Number.isFinite(sharedDy)) ? sharedDy : 0.0;
     debugSnapshot.sharedDy = activeAvatarDy;
 
-    // VR Controllers (at Ref +0 and at Online +split when split >= 0.05 or Ref hidden; shifted by sharedDy in Avatar mode)
+    // VR Controllers (at Ref +0 and at Online +effSplit when split >= 0.05 or Ref hidden; shifted by sharedDy in Avatar mode)
     if (st.showHands) {
-      const showRefHands = st.showRef;
-      const showOnHands = st.showOn && (split >= 0.05 || !st.showRef);
+      const showRefHands = showRefEff;
+      const showOnHands = st.showOn && (effSplit >= 0.05 || !showRefEff);
       for (let side = 0; side < 2; side++) {
         const h = handsData[side];
         if (!h) continue;
@@ -4432,12 +5664,12 @@ function renderSceneInner(st) {
         if (showOnHands) {
           const cv = ctrlVisuals[2 + side];
           cv.position.copy(h.pos);
-          cv.position.x += split;
+          cv.position.x += effSplit;
           cv.position.y += activeAvatarDy;
           cv.quaternion.copy(h.quat);
           cv.visible = true;
           if (st.showAxes) {
-            _v6.copy(h.pos); _v6.x += split; _v6.y += activeAvatarDy;
+            _v6.copy(h.pos); _v6.x += effSplit; _v6.y += activeAvatarDy;
             push3DOrientationCross(_v6, h.quat, 0.036, 0.068, [0.92, 0.82, 0.72], [0.92, 0.82, 0.72], [1.0, 0.88, 0.75], handArrowMat);
           }
         }
@@ -4447,11 +5679,14 @@ function renderSceneInner(st) {
     // Physical Tracker Straps + Tethers
     if (st.showStraps) {
       const mode6t = !!(st.meta && st.meta.mode_6t);
+      const slotPresent = (st.meta && Array.isArray(st.meta.slot_present) && st.meta.slot_present.length === 9)
+        ? st.meta.slot_present
+        : null;
       let tPtr = 0;
       function updateStrapsFor(pucks, imuArr, bonesArr, quatsArr, xShift, yShift, colRGB) {
         if (!imuArr) return;
         for (let k = 0; k < 9; k++) {
-          if (mode6t && (k === 1 || k === 7 || k === 8)) continue;
+          if (slotPresent ? !slotPresent[k] : (mode6t && (k === 1 || k === 7 || k === 8))) continue;
           const io = (idx * 9 + k) * 3;
           const px = imuArr[io + 0] + xShift;
           const py = imuArr[io + 1] - yFloor + yShift;
@@ -4477,11 +5712,11 @@ function renderSceneInner(st) {
           }
         }
       }
-      if (st.showRef) {
+      if (showRefEff) {
         updateStrapsFor(refPucks, st.data.ref_imu_pos, st.data.ref_bones, st.data.ref_quats, 0.0, activeAvatarDy, [0.22, 0.65, 0.95]);
       }
       if (st.showOn) {
-        updateStrapsFor(onPucks, st.data.on_imu_pos, st.data.on_bones, st.data.on_quats, split, activeAvatarDy, [0.96, 0.52, 0.22]);
+        updateStrapsFor(onPucks, st.data.on_imu_pos, st.data.on_bones, st.data.on_quats, effSplit, activeAvatarDy, [0.96, 0.52, 0.22]);
       }
       tetherGeo.attributes.position.needsUpdate = true;
       tetherGeo.attributes.color.needsUpdate = true;

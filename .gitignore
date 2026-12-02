@@ -1,5 +1,6 @@
 # Large datasets, recordings, builds, and disposable scratch
 sessions_highrate/
+sessions_users/
 data/cmu_mocap/**/*.bvh
 data/cmu_mocap/**/*.asf
 data/cmu_mocap/**/*.amc
