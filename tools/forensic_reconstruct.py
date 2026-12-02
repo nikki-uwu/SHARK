@@ -19,6 +19,7 @@ Strictly read-only with respect to recordings and production SlimeVR-Server sour
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import sys
@@ -956,6 +957,491 @@ def solve_sparse_node_faults(r_edge10: np.ndarray, lam_l1: float = 0.08) -> np.n
     return s
 
 
+def _build_o24_group() -> tuple[np.ndarray, list[str], dict[str, np.ndarray]]:
+    """Generate all 24 proper octahedral rotation matrices (det = +1) with canonical names."""
+    mats: list[np.ndarray] = []
+    names: list[str] = []
+    ax_lbl = "xyz"
+    for perm in itertools.permutations((0, 1, 2)):
+        for signs in itertools.product((-1.0, 1.0), repeat=3):
+            M = np.zeros((3, 3), dtype=np.float64)
+            for row in range(3):
+                M[row, perm[row]] = signs[row]
+            if float(np.linalg.det(M)) > 0.5:
+                mats.append(M)
+                if np.allclose(M, np.eye(3)):
+                    nm = "I"
+                elif np.allclose(M, np.diag([-1.0, -1.0, 1.0])):
+                    nm = "Rz180"
+                elif np.allclose(M, np.diag([1.0, -1.0, -1.0])):
+                    nm = "Rx180"
+                elif np.allclose(M, np.diag([-1.0, 1.0, -1.0])):
+                    nm = "Ry180"
+                else:
+                    parts = [
+                        ("+" if signs[row] > 0.0 else "-") + ax_lbl[perm[row]]
+                        for row in range(3)
+                    ]
+                    nm = "O(" + ",".join(parts) + ")"
+                names.append(nm)
+    i_idx = names.index("I")
+    if i_idx != 0:
+        mats[0], mats[i_idx] = mats[i_idx], mats[0]
+        names[0], names[i_idx] = names[i_idx], names[0]
+    arr = np.asarray(mats, dtype=np.float64)
+    by_name = {nm: arr[idx] for idx, nm in enumerate(names)}
+    return arr, names, by_name
+
+
+O24_MATS, O24_NAMES, O24_MAT_BY_NAME = _build_o24_group()
+_O24_RZ180_IDX = O24_NAMES.index("Rz180")
+
+
+def _fit_o24_pair_windows(
+    a_r_w: list[np.ndarray],
+    k_r_w: list[np.ndarray | None],
+    a_k_cand_w: list[np.ndarray],
+    k_k_w: list[np.ndarray],
+    is_hmd: bool,
+    dt_w: list[np.ndarray],
+) -> tuple[int, float, float, float]:
+    """Fit top O_24 candidates across windows with independent per-window psi_w and 6-DoF lever arms."""
+    n_win = len(a_r_w)
+    e0_tot = np.zeros(24, dtype=np.float64)
+    psi0_init = np.zeros((24, n_win), dtype=np.float64)
+    var_tot = 0.0
+
+    for w in range(n_win):
+        ar = a_r_w[w]       # (Tw, 3)
+        ak = a_k_cand_w[w]  # (24, Tw, 3)
+        wt = dt_w[w]        # (Tw,)
+        ar_sq = float(np.sum(wt[:, None] * (ar * ar)))
+        var_tot += ar_sq
+        ak_sq = np.sum(wt[None, :, None] * (ak * ak), axis=(1, 2))
+        yy = np.sum(wt[None, :] * (ar[None, :, 1] * ak[:, :, 1]), axis=1)
+        C = np.sum(wt[None, :] * (ar[None, :, 0] * ak[:, :, 0] + ar[None, :, 2] * ak[:, :, 2]), axis=1)
+        S = np.sum(wt[None, :] * (ar[None, :, 0] * ak[:, :, 2] - ar[None, :, 2] * ak[:, :, 0]), axis=1)
+        psi0_init[:, w] = np.arctan2(S, C)
+        e0_tot += np.maximum(0.0, ar_sq + ak_sq - 2.0 * yy - 2.0 * np.hypot(C, S))
+
+    if var_tot < 1e-6:
+        return 0, 1.0, 0.0, 0.0
+
+    top = [int(x) for x in np.argsort(e0_tot)[:8]]
+    for must in (0, _O24_RZ180_IDX):
+        if must not in top:
+            top.append(must)
+
+    mse_o = np.full(24, np.inf, dtype=np.float64)
+    lam = 15.0
+    I3 = lam * np.eye(3, dtype=np.float64)
+    I6 = lam * np.eye(6, dtype=np.float64)
+
+    for oi in top:
+        tot_err = 0.0
+        for w in range(n_win):
+            ar = a_r_w[w]
+            ak = a_k_cand_w[w][oi]
+            kk = k_k_w[w]
+            wt = dt_w[w]
+            wt3 = np.repeat(wt, 3)
+            psi = float(psi0_init[oi, w])
+            if is_hmd:
+                u_k = np.zeros(3, dtype=np.float64)
+                for _ in range(3):
+                    Ry = rot_y_mat(psi)
+                    A = np.einsum("ij,tjl->til", Ry, kk)
+                    y = ar - (ak @ Ry.T)
+                    Af = A.reshape(-1, 3)
+                    yf = y.reshape(-1)
+                    G = Af.T @ (wt3[:, None] * Af) + I3
+                    rhs = Af.T @ (wt3 * yf)
+                    u_k = np.linalg.solve(G, rhs)
+                    un = float(np.linalg.norm(u_k))
+                    if un > 0.45:
+                        u_k *= 0.45 / un
+                    pk = ak + np.einsum("tij,j->ti", kk, u_k)
+                    C = float(np.sum(wt * (ar[:, 0] * pk[:, 0] + ar[:, 2] * pk[:, 2])))
+                    S = float(np.sum(wt * (ar[:, 0] * pk[:, 2] - ar[:, 2] * pk[:, 0])))
+                    psi = math.atan2(S, C)
+                Ry = rot_y_mat(psi)
+                pk = ak + np.einsum("tij,j->ti", kk, u_k)
+                res = ar - (pk @ Ry.T)
+                tot_err += float(np.sum(wt[:, None] * (res * res)))
+            else:
+                kr = k_r_w[w]
+                assert kr is not None
+                u6 = np.zeros(6, dtype=np.float64)
+                for _ in range(3):
+                    Ry = rot_y_mat(psi)
+                    A_k = -np.einsum("ij,tjl->til", Ry, kk)
+                    A = np.concatenate([kr, A_k], axis=-1)
+                    y = (ak @ Ry.T) - ar
+                    Af = A.reshape(-1, 6)
+                    yf = y.reshape(-1)
+                    G = Af.T @ (wt3[:, None] * Af) + I6
+                    rhs = Af.T @ (wt3 * yf)
+                    u6 = np.linalg.solve(G, rhs)
+                    n1 = float(np.linalg.norm(u6[:3]))
+                    if n1 > 0.45:
+                        u6[:3] *= 0.45 / n1
+                    n2 = float(np.linalg.norm(u6[3:]))
+                    if n2 > 0.45:
+                        u6[3:] *= 0.45 / n2
+                    pr = ar + np.einsum("tij,j->ti", kr, u6[:3])
+                    pk = ak + np.einsum("tij,j->ti", kk, u6[3:])
+                    C = float(np.sum(wt * (pr[:, 0] * pk[:, 0] + pr[:, 2] * pk[:, 2])))
+                    S = float(np.sum(wt * (pr[:, 0] * pk[:, 2] - pr[:, 2] * pk[:, 0])))
+                    psi = math.atan2(S, C)
+                Ry = rot_y_mat(psi)
+                pr = ar + np.einsum("tij,j->ti", kr, u6[:3])
+                pk = ak + np.einsum("tij,j->ti", kk, u6[3:])
+                res = pr - (pk @ Ry.T)
+                tot_err += float(np.sum(wt[:, None] * (res * res)))
+        mse_o[oi] = tot_err
+
+    e_I = float(mse_o[0])
+    if e_I <= 1e-9 or not math.isfinite(e_I):
+        return 0, 1.0, 0.0, 0.0
+    best_oi = int(np.argmin(mse_o))
+    e_best = float(mse_o[best_oi])
+    # Upright degeneracy tie-break (R_y(pi) @ Rx180 == Rz180): prefer real extension fault Rz180 on <= 5% near-tie
+    if best_oi != 0 and float(mse_o[_O24_RZ180_IDX]) <= 1.05 * e_best:
+        best_oi = _O24_RZ180_IDX
+        e_best = float(mse_o[best_oi])
+    ratio = e_best / e_I
+    r2_b = 1.0 - e_best / var_tot
+    r2_I = 1.0 - e_I / var_tot
+    return best_oi, ratio, r2_b, r2_I
+
+
+def _fill_invalid_hold(
+    arr: np.ndarray,
+    valid_mask: np.ndarray,
+    fallback: np.ndarray | float = 0.0,
+) -> np.ndarray:
+    """Replace invalid samples (~valid_mask) via hold-last-valid (backfilling leading gaps), or fallback."""
+    if bool(np.all(valid_mask)):
+        return arr
+    n_s = arr.shape[0]
+    out = np.empty_like(arr, dtype=np.float64)
+    valid_idx = np.flatnonzero(valid_mask)
+    if len(valid_idx) == 0:
+        out[:] = fallback
+        return out
+    idx_fwd = np.maximum.accumulate(np.where(valid_mask, np.arange(n_s), -1))
+    idx_fill = np.where(idx_fwd >= 0, idx_fwd, valid_idx[0])
+    out[:] = arr[idx_fill]
+    return out
+
+
+def detect_accel_polarity_faults(
+    t: np.ndarray,
+    ph: np.ndarray,
+    rh: np.ndarray,
+    r_raw: np.ndarray,
+    a_raw: np.ndarray,
+    rc: np.ndarray,
+    fresh_raw: np.ndarray,
+    bad_global: np.ndarray,
+    slot_present: np.ndarray,
+    bo: dict[str, float] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Stage 0 O_24 accel-polarity auto-detector using multi-window 6-DoF fitting & iterative sparse peeling.
+
+    Detects sensor-frame proper octahedral axis/polarity faults (e.g. protocol < 22 extension Rz180)
+    directly from raw world-aligned (R_raw, a_raw) and HMD trajectories before yaw/mounting calibration.
+    Returns a JSON-serializable dict keyed by tracker short name (empty dict `{}` when all trackers are I).
+    """
+    n = len(t)
+    active_slots = [k for k in range(9) if bool(slot_present[k])]
+    if len(active_slots) < 2 or n < 60:
+        return {}
+
+    dt_med = float(np.median(np.diff(t[:min(400, n)]))) if n >= 2 else 0.00625
+    stride = max(1, int(round(0.025 / max(dt_med, 1e-4))))
+    idx40 = np.arange(0, n, stride)
+    t40 = t[idx40]
+    n40 = len(t40)
+    if n40 < 40:
+        return {}
+
+    rc40 = rc[idx40]
+    bg40 = bad_global[idx40]
+    fr40 = fresh_raw[idx40]
+    ph40 = ph[idx40]
+    rh40 = rh[idx40]
+    rr40 = r_raw[idx40]
+    ar40 = a_raw[idx40]
+    dt40_med = float(np.clip(np.median(np.diff(t40)), 0.005, 0.15)) if n40 >= 2 else 0.025
+    dt40 = np.clip(np.diff(t40, prepend=t40[0] - dt40_med), 1e-3, 0.15)
+
+    head_shift = float(bo["headShift"]) if isinstance(bo, dict) and "headShift" in bo else DEFAULT_HEAD_SHIFT
+    neck_len = float(bo["neckLength"]) if isinstance(bo, dict) and "neckLength" in bo else DEFAULT_NECK_LENGTH
+    eye3 = np.eye(3, dtype=np.float64)
+
+    # Sanitize non-finite / stale / bad_global samples before zp_svf4 (bit-exact on clean finite/fresh data)
+    p_ok = (~bg40) & np.all(np.isfinite(ph40), axis=1) & np.all(np.isfinite(rh40), axis=(1, 2))
+    ph40_c = _fill_invalid_hold(ph40, p_ok, 0.0)
+    rh40_c = _fill_invalid_hold(rh40, p_ok, eye3)
+    p_nk40_clean = ph40_c + head_shift * rh40_c[:, :, 2] - neck_len * rh40_c[:, :, 1]
+    p_ok = p_ok & np.all(np.isfinite(p_nk40_clean), axis=1)
+    p_nk40_clean = _fill_invalid_hold(p_nk40_clean, p_ok, 0.0)
+    a_ok_map: dict[int, np.ndarray] = {}
+    ar_ok_map: dict[int, np.ndarray] = {}
+    ar_scan_cols: list[np.ndarray] = []
+    n_trk_ok = np.zeros(n40, dtype=np.int32)
+    for k in active_slots:
+        a_ok_k = (~bg40) & fr40[:, k] & np.all(np.isfinite(ar40[:, k]), axis=1)
+        r_ok_k = (~bg40) & fr40[:, k] & np.all(np.isfinite(rr40[:, k]), axis=(1, 2))
+        ar_ok_k = a_ok_k & r_ok_k
+        a_ok_map[k] = a_ok_k
+        ar_ok_map[k] = ar_ok_k
+        ar_scan_cols.append(_fill_invalid_hold(ar40[:, k], a_ok_k, 0.0))
+        n_trk_ok += ar_ok_k.astype(np.int32)
+
+    # Fast excitation scan at 40 Hz across HMD + active trackers (only 3 cols/channel)
+    scan_cols = [p_nk40_clean] + ar_scan_cols
+    scan_f = zp_svf4(np.concatenate(scan_cols, axis=-1), t40, fc_hz=4.2, gap_reset_s=0.15)
+    a_hmd40 = central_d2_nonuniform(scan_f[:, 0:3], t40, gap_reset_s=0.15)
+    exc_hmd = np.linalg.norm(a_hmd40, axis=-1)
+    exc_list = [np.where(p_ok & np.isfinite(exc_hmd), exc_hmd, np.nan)]
+    for j_act, k in enumerate(active_slots):
+        exc_k = np.linalg.norm(scan_f[:, 3 + 3 * j_act:6 + 3 * j_act], axis=-1)
+        exc_list.append(np.where(a_ok_map[k] & np.isfinite(exc_k), exc_k, np.nan))
+    exc_stack = np.stack(exc_list, axis=0)
+    has_exc = np.any(np.isfinite(exc_stack), axis=0)
+    exc_med = np.zeros(n40, dtype=np.float64)
+    if np.any(has_exc):
+        exc_med[has_exc] = np.nanmedian(exc_stack[:, has_exc], axis=0)
+    exc_med = np.where(np.isfinite(exc_med), exc_med, 0.0)
+    n_ch_ok = p_ok.astype(np.int32) + n_trk_ok
+    valid_frame = (~bg40) & (n_trk_ok >= 1) & (n_ch_ok >= 2) & np.isfinite(exc_med)
+
+    # Partition into ~28 s single-rc candidate windows
+    rc_brks = np.where(rc40[1:] != rc40[:-1])[0] + 1
+    rc_s = np.concatenate(([0], rc_brks))
+    rc_e = np.concatenate((rc_brks, [n40]))
+
+    cand_wins: list[tuple[int, int, int, int, float, float]] = []
+    win_dur = 28.0
+    for rs, re in zip(rc_s, rc_e):
+        rs_i, re_i = int(rs), int(re)
+        seg_dur = float(t40[re_i - 1] - t40[rs_i])
+        n_subw = max(1, int(round(seg_dur / win_dur)))
+        edges = np.linspace(rs_i, re_i, n_subw + 1, dtype=int)
+        for wi in range(n_subw):
+            w0, w1 = int(edges[wi]), int(edges[wi + 1])
+            if w1 - w0 < 40:
+                continue
+            ok_w = valid_frame[w0:w1] & (exc_med[w0:w1] > 0.35) & (exc_med[w0:w1] < 3.0)
+            n_ok = int(np.sum(ok_w))
+            if n_ok < 30:
+                continue
+            score_w = float(np.median(np.clip(exc_med[w0:w1][ok_w], 0.0, 3.0))) * math.sqrt(min(n_ok, 400))
+            cand_wins.append((w0, w1, rs_i, re_i, float(t40[(w0 + w1) // 2]), score_w))
+
+    if not cand_wins:
+        for rs, re in zip(rc_s, rc_e):
+            rs_i, re_i = int(rs), int(re)
+            if re_i - rs_i >= 40:
+                ok_w = valid_frame[rs_i:re_i] & (exc_med[rs_i:re_i] > 0.20) & (exc_med[rs_i:re_i] < 3.5)
+                n_ok = int(np.sum(ok_w))
+                if n_ok >= 20:
+                    cand_wins.append((rs_i, re_i, rs_i, re_i, float(t40[(rs_i + re_i) // 2]), float(n_ok)))
+
+    if not cand_wins:
+        return {}
+
+    if len(cand_wins) <= 5:
+        sel_wins = cand_wins
+    else:
+        t_min, t_max = cand_wins[0][4], cand_wins[-1][4]
+        min_gap = max(25.0, (t_max - t_min) / 6.0)
+        by_score = sorted(cand_wins, key=lambda x: (-x[5], x[0]))
+        sel_wins = []
+        for cw in by_score:
+            if all(abs(cw[4] - sw[4]) >= min_gap for sw in sel_wins):
+                sel_wins.append(cw)
+                if len(sel_wins) >= 5:
+                    break
+        if len(sel_wins) < 3:
+            for cw in by_score:
+                if cw not in sel_wins:
+                    sel_wins.append(cw)
+                    if len(sel_wins) >= 3:
+                        break
+        sel_wins.sort(key=lambda x: x[0])
+
+    # Filter 27-basis B_k + R_raw ONLY on padded selected windows (exact zp_svf4 linearity, ~6-8x faster)
+    pad40 = max(12, int(round(2.0 / max(dt40_med, 1e-3))))
+    win_data: list[dict[str, Any]] = []
+    for w0, w1, rs_i, re_i, _, _ in sel_wins:
+        ok_w = valid_frame[w0:w1] & (exc_med[w0:w1] > 0.30) & (exc_med[w0:w1] < 3.5)
+        ii_rel = np.where(ok_w)[0]
+        if len(ii_rel) < 20:
+            ok_w = valid_frame[w0:w1] & (exc_med[w0:w1] > 0.20) & (exc_med[w0:w1] < 3.5)
+            ii_rel = np.where(ok_w)[0]
+        if len(ii_rel) < 20:
+            continue
+        if len(ii_rel) > 250:
+            st = max(1, len(ii_rel) // 250)
+            ii_rel = ii_rel[::st]
+        p0 = max(rs_i, w0 - pad40)
+        p1 = min(re_i, w1 + pad40)
+        t_p = t40[p0:p1]
+        loc = ii_rel + (w0 - p0)
+        ii_glob = ii_rel + w0
+
+        B_w: dict[int, np.ndarray] = {}
+        K_w: dict[int, np.ndarray] = {}
+        a_w: dict[int, np.ndarray] = {}
+        trk_ok_w = np.zeros((len(ii_glob), 9), dtype=bool)
+        for k in active_slots:
+            ar_ok_p = ar_ok_map[k][p0:p1]
+            rr_p = _fill_invalid_hold(rr40[p0:p1, k], ar_ok_p, eye3)
+            ar_p = _fill_invalid_hold(ar40[p0:p1, k], ar_ok_p, 0.0)
+            a_chip = np.einsum("tji,tj->ti", rr_p, ar_p)
+            B_p = rr_p[:, :, :, None] * a_chip[:, None, None, :]
+            stk = np.concatenate([B_p.reshape(len(t_p), 27), rr_p.reshape(len(t_p), 9)], axis=-1)
+            flt = zp_svf4(stk, t_p, fc_hz=4.2, gap_reset_s=0.15)
+            B_loc = flt[loc, :27].reshape(len(loc), 3, 3, 3)
+            R_fp = flt[:, 27:36].reshape(len(t_p), 3, 3)
+            K_loc = central_d2_nonuniform(R_fp, t_p, gap_reset_s=0.15)[loc]
+            a_loc = B_loc[:, :, 0, 0] + B_loc[:, :, 1, 1] + B_loc[:, :, 2, 2]
+            B_w[k] = B_loc
+            K_w[k] = K_loc
+            a_w[k] = a_loc
+            trk_ok_w[:, k] = (
+                ar_ok_map[k][ii_glob]
+                & np.all(np.isfinite(a_loc), axis=-1)
+                & np.all(np.isfinite(B_loc), axis=(1, 2, 3))
+                & np.all(np.isfinite(K_loc), axis=(1, 2))
+            )
+
+        a_hmd_w = a_hmd40[ii_glob]
+        p_ok_w = p_ok[ii_glob] & np.all(np.isfinite(a_hmd_w), axis=-1)
+        win_data.append({
+            "a_hmd": a_hmd_w,
+            "p_ok": p_ok_w,
+            "dt": dt40[ii_glob],
+            "fr": fr40[ii_glob],
+            "trk_ok": trk_ok_w,
+            "B": B_w,
+            "K": K_w,
+            "a": a_w,
+        })
+
+    if not win_data:
+        return {}
+
+    # Iterative sparse peeling: peel at most one highest-vote tracker per round
+    faults: dict[str, dict[str, Any]] = {}
+    peeled_slots: set[int] = set()
+    max_rounds = max(1, len(active_slots) // 2)
+
+    for _ in range(max_rounds):
+        votes_by_k: dict[int, tuple[int, list[tuple[str, float, float, float]]]] = {}
+        for k in active_slots:
+            if k in peeled_slots:
+                continue
+            cand_k_w = [np.einsum("opq,tipq->oti", O24_MATS, wd["B"][k]) for wd in win_data]
+            voter_hits: dict[int, list[tuple[str, float, float, float]]] = {}
+            refs = [-1] + [r for r in active_slots if r != k]
+            for r in refs:
+                a_r_u: list[np.ndarray] = []
+                k_r_u: list[np.ndarray | None] = []
+                a_k_u: list[np.ndarray] = []
+                k_k_u: list[np.ndarray] = []
+                dt_u: list[np.ndarray] = []
+                for wi, wd in enumerate(win_data):
+                    m_k = wd["trk_ok"][:, k]
+                    m_r = wd["p_ok"] if r == -1 else wd["trk_ok"][:, r]
+                    ar_ref = wd["a_hmd"] if r == -1 else wd["a"][r]
+                    m = (
+                        m_k
+                        & m_r
+                        & np.isfinite(wd["dt"])
+                        & np.all(np.isfinite(ar_ref), axis=-1)
+                        & np.all(np.isfinite(wd["a"][k]), axis=-1)
+                        & np.all(np.isfinite(wd["B"][k]), axis=(1, 2, 3))
+                        & np.all(np.isfinite(wd["K"][k]), axis=(1, 2))
+                    )
+                    if r != -1:
+                        m = m & np.all(np.isfinite(wd["K"][r]), axis=(1, 2))
+                    m = m & (np.linalg.norm(ar_ref, axis=-1) < 3.5) & (np.linalg.norm(wd["a"][k], axis=-1) < 3.5)
+                    if int(np.sum(m)) < 15:
+                        continue
+                    a_r_u.append(ar_ref[m])
+                    k_r_u.append(None if r == -1 else wd["K"][r][m])
+                    a_k_u.append(cand_k_w[wi][:, m, :])
+                    k_k_u.append(wd["K"][k][m])
+                    dt_u.append(wd["dt"][m])
+                if not a_r_u:
+                    continue
+                oi, ratio, r2_b, r2_I = _fit_o24_pair_windows(a_r_u, k_r_u, a_k_u, k_k_u, r == -1, dt_u)
+                if oi != 0 and ratio < 0.55 and r2_b > 0.25 and (r2_b - r2_I) > 0.20:
+                    r_nm = "HMD" if r == -1 else SHORT_NAMES[r]
+                    voter_hits.setdefault(oi, []).append((r_nm, ratio, r2_b, r2_I))
+
+            if voter_hits:
+                best_oi = max(
+                    voter_hits.keys(),
+                    key=lambda o: (len(voter_hits[o]), -float(np.mean([v[1] for v in voter_hits[o]])), -o),
+                )
+                hits = voter_hits[best_oi]
+                if len(hits) >= 2:
+                    votes_by_k[k] = (best_oi, hits)
+
+        if not votes_by_k:
+            break
+
+        k_peel = max(
+            votes_by_k.keys(),
+            key=lambda k: (len(votes_by_k[k][1]), -float(np.mean([v[1] for v in votes_by_k[k][1]])), -k),
+        )
+        oi_star, hits = votes_by_k[k_peel]
+        M_star = O24_MATS[oi_star]
+        peeled_slots.add(k_peel)
+        faults[SHORT_NAMES[k_peel]] = {
+            "slot": int(k_peel),
+            "op": O24_NAMES[oi_star],
+            "n_votes": int(len(hits)),
+            "mean_ratio": round(float(np.mean([v[1] for v in hits])), 4),
+            "mean_r2_fixed": round(float(np.mean([v[2] for v in hits])), 4),
+            "mean_r2_raw": round(float(np.mean([v[3] for v in hits])), 4),
+            "voters": [v[0] for v in hits],
+        }
+        for wd in win_data:
+            wd["a"][k_peel] = np.einsum("pq,tipq->ti", M_star, wd["B"][k_peel])
+            wd["B"][k_peel] = np.einsum("tipr,qr->tipq", wd["B"][k_peel], M_star)
+
+    return faults
+
+
+def apply_accel_polarity_corrections(
+    a_raw: np.ndarray,
+    r_raw: np.ndarray,
+    faults: dict[str, dict[str, Any]],
+) -> np.ndarray:
+    """Apply detected O_24 sensor-frame corrections to full-rate world-aligned linear acceleration.
+
+    Returns a_raw untouched (zero FLOPs) when `faults` is empty.
+    """
+    if not faults:
+        return a_raw
+    out = a_raw.copy()
+    for info in faults.values():
+        k = int(info["slot"])
+        op = str(info["op"])
+        M_star = O24_MAT_BY_NAME.get(op)
+        if M_star is None or op == "I":
+            continue
+        a_chip = np.einsum("nji,nj->ni", r_raw[:, k], out[:, k])
+        out[:, k] = np.einsum("nij,jk,nk->ni", r_raw[:, k], M_star, a_chip)
+    return out
+
+
 def prepare_recording_data(
     slimebin_path: str | Path,
     t0: float | None = None,
@@ -1015,6 +1501,22 @@ def prepare_recording_data(
 
     fresh = conn & (age_ms <= 50.0)
     valid_tracker = fresh & (~bad_global[:, None])
+    slot_present = np.sum(conn, axis=0) > 0
+
+    bone_offsets = dict(DEFAULT_SPINE_OFFSETS)
+    meta = d.get("meta")
+    if isinstance(meta, dict) and isinstance(meta.get("boneOffsets"), dict):
+        bo_meta = meta["boneOffsets"]
+        for k in list(bone_offsets.keys()):
+            val = bo_meta.get(k)
+            if isinstance(val, (int, float)) and val > 1e-4:
+                bone_offsets[k] = float(val)
+
+    accel_polarity_faults = detect_accel_polarity_faults(
+        t, ph, r_hmd, r_raw, a_raw, rc, fresh, bad_global, slot_present, bo=bone_offsets
+    )
+    if accel_polarity_faults:
+        a_raw = apply_accel_polarity_corrections(a_raw, r_raw, accel_polarity_faults)
 
     a_w = np.zeros_like(a_raw)
     rc_vals = []
@@ -1080,14 +1582,6 @@ def prepare_recording_data(
     w_hmd = dq_hmd / dt
     w_hmd_f = zp_filtfilt_exact(w_hmd[:, None], t_filt, 1.0 / (2.0 * math.pi * 3.0), zeta=z_but)[:, 0]
 
-    bone_offsets = dict(DEFAULT_SPINE_OFFSETS)
-    meta = d.get("meta")
-    if isinstance(meta, dict) and isinstance(meta.get("boneOffsets"), dict):
-        bo_meta = meta["boneOffsets"]
-        for k in list(bone_offsets.keys()):
-            val = bo_meta.get(k)
-            if isinstance(val, (int, float)) and val > 1e-4:
-                bone_offsets[k] = float(val)
     mode_6t = bool(np.sum(conn[:, 1]) == 0)
 
     return {
@@ -1096,6 +1590,7 @@ def prepare_recording_data(
         "resets_meta": d["resets"],
         "reset_steps": reset_steps,
         "bone_offsets": bone_offsets,
+        "accel_polarity_faults": accel_polarity_faults,
         "mode_6t": mode_6t,
         "rc": rc,
         "rc_vals": rc_vals,
@@ -1468,8 +1963,12 @@ def reconstruct_span(
 
     def _build_q_steps(win_act_arr: np.ndarray) -> np.ndarray:
         q_steps = np.zeros((max(1, M - 1), 9, 9), dtype=np.float64)
-        for m in range(max(1, M - 1)):
-            dt_m = t_g[m + 1] - t_g[m] if M > 1 else step_s
+        if M <= 1:
+            qv = q_act_var if (M == 1 and bool(win_act_arr[0])) else q_dead_var
+            q_steps[0] = np.eye(9, dtype=np.float64) * (qv * step_s)
+            return q_steps
+        for m in range(M - 1):
+            dt_m = t_g[m + 1] - t_g[m]
             qv = q_act_var if (win_act_arr[m] or win_act_arr[m + 1]) else q_dead_var
             q_steps[m] = np.eye(9, dtype=np.float64) * (qv * dt_m)
         return q_steps
