@@ -149,6 +149,16 @@ def extract_ref_seed(ref: dict[str, Any], f_start: int, duration_s: float) -> di
     u_ch_vec = np.asarray(ref["u_ch_vec"][f_start], dtype=np.float64) if "u_ch_vec" in ref else np.array([0.0, 0.45, -0.10])
     m_ref_deg = np.asarray(ref["m_ref_deg"][f_start], dtype=np.float64) if "m_ref_deg" in ref else np.zeros(9)
     psi_seg_rad = np.asarray(ref["psi_seg_rad"][f_start], dtype=np.float64) if "psi_seg_rad" in ref else np.zeros(9)
+    psi_seg_rad_by_rc: dict[str, list[float]] = {}
+    if "psi_seg_rad" in ref:
+        psi_all = np.asarray(ref["psi_seg_rad"], dtype=np.float64)
+        rc_slice = rc[f_start : f_end + 1]
+        for rc_val in np.unique(rc_slice):
+            rel_idx = int(np.argmax(rc_slice == rc_val))
+            psi_rc = psi_all[f_start + rel_idx]
+            psi_seg_rad_by_rc[str(int(rc_val))] = [
+                float(x) if np.isfinite(x) else 0.0 for x in psi_rc
+            ]
     is_upright = bool(ref["is_upright_obs"][f_start]) if "is_upright_obs" in ref else True
     stand_hmd_y = float(meta.get("stand_hmd_y", float(ref["native_pos"][f_start, 0, 1]) if "native_pos" in ref else 1.70))
     mode_6t = bool(meta.get("mode_6t", False))
@@ -193,6 +203,7 @@ def extract_ref_seed(ref: dict[str, Any], f_start: int, duration_s: float) -> di
         "u_ch_vec": [float(x) for x in u_ch_vec],
         "m_ref_deg": [float(x) for x in m_ref_deg],
         "psi_seg_rad": [float(x) for x in psi_seg_rad],
+        "psi_seg_rad_by_rc": psi_seg_rad_by_rc,
         "drift_rate_dpm": drift_rate_dpm,
     }
 

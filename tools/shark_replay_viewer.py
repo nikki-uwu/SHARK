@@ -206,6 +206,7 @@ SLIMEBIN_MAGIC = b"SLIMEHR1"
 SLIMEBIN_HEADER_BYTES = 32
 SLIMEBIN_RECORD_BYTES = 776
 BUNDLE_SCHEMA_VERSION = 6
+EQUALIZE_SCHEMA_VERSION = 2
 DEFAULT_MAX_HZ = 30.0
 
 SAFE_REC_RE = re.compile(r"^[A-Za-z0-9_\-\.]+$")
@@ -3208,7 +3209,7 @@ def run_equalize_for_recording(
     rf_st = ref_path.stat()
     min_eq_mtime_ns = max(j_st.st_mtime_ns, rs_st.st_mtime_ns, rf_st.st_mtime_ns)
     eq_sig = (
-        f"v{BUNDLE_SCHEMA_VERSION}:{cache_key}:{f_start}:{int(round(clamped_dur))}:"
+        f"v{BUNDLE_SCHEMA_VERSION}:eqv{EQUALIZE_SCHEMA_VERSION}:{cache_key}:{f_start}:{int(round(clamped_dur))}:"
         f"{j_st.st_size}:{j_st.st_mtime_ns}:"
         f"{rs_st.st_size}:{rs_st.st_mtime_ns}:"
         f"{rf_st.st_size}:{rf_st.st_mtime_ns}:"

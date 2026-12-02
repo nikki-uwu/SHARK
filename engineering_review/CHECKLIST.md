@@ -13,22 +13,24 @@ Answer every relevant item using the 4-status legend and cite `file:line` plus m
    - Do calibrators align snapshot vectors and emit reference yaw from the *exact same* `standLock` instant (`hyStand`, avoiding `ContinuousMountingCalibrator` `hyStand` vs `hyRefOut` skew), and avoid inheriting stale `yTorso` across re-mounts?
 2. **World-frame `getAcceleration()` vs right-side mounting** `[Phase4]`
    - Are accelerations transformed via `TrackerResetsHandler.getWorldHeadingFix()` (`constraintFix * yawFix * mountRotFix.inv() * gyroFix`) rather than naive `R_adj * R_raw^T`?
-3. **Pitch/roll-free yaw & singularity guards** `[e28433f7]`
-   - Does heading extraction use `IkMath.hmdYawRad` (not pitch/roll-leaking `2 * atan2(qy, qw)`), protect Frobenius `atan2` with `s*s + c*c < 1e-12 -> 0f` on 180-deg flips, and call `canonicalizeQuat` before quaternion diffs?
+3. **Pitch/roll-free yaw, quaternion hemisphere & `interpR` guards** `[e28433f7]`
+   - Does heading extraction use `IkMath.hmdYawRad` (not pitch/roll-leaking `2 * atan2(qy, qw)`), protect Frobenius `atan2` with `s*s + c*c < 1e-12 -> 0f` on 180-deg flips, call `canonicalizeQuat` before quaternion diffs, hemisphere-align `mat3->quat` outputs (`dot(qOut, qRef) >= 0`) to the input hemisphere (preventing `K9` `-q` flips), and use shortest-arc `interpR` / explicit `twinNearest` instead of `ktmath` `interpQ`/`lerpQ` (preventing `6T` 108-deg waist flips)?
 4. **Visual `pcbNormal` vs raw `-u_c` lever arm** `[9e2a5d31]`
    - Does `IkHeadingManager.makeVisual` project horizontal `(x, z)` onto `pcbLocalRot` outward `+Z` horizontal normal `n_xz` (clamped `[rMin, rMax]`, chest sternum anchor) while keeping axial `y = -u_c.y`, avoiding Q-angle / tibial-bow skew?
-5. **Pure `SO(3)` bone updates (`0.000000 mm` stretch)** `[f6d456df]`
-   - Do downstream heading, mounting, spine, and disturbance overrides mutate bones strictly via unit-quaternion `Bone.setRotationRaw` (avoiding `offsetWorldY()` stretch and `setRotation()` offset-squaring)?
+5. **Pure `SO(3)` bone updates & `rotationOffset`-bearing bones (`0.000000 mm` stretch)** `[1bf8bc88f]`
+   - Do downstream heading, mounting, spine, and disturbance overrides mutate offset-free bones via unit-quaternion `Bone.setRotationRaw` (avoiding `offsetWorldY()` stretch and `setRotation()` offset-squaring), while using `Bone.setRotation(qWorld)` on `rotationOffset`-bearing bones (`chestTrackerBone` when `!hasDedicatedUpperChest`) so non-identity `SKELETON_OFFSET` / `CHEST_OFFSET` inversions are preserved?
 6. **Zero upstream self-feedback & no estimation-on-estimation** `[f6b7d3c2]`
    - Do all online estimators consume pre-correction raw inputs, apply adjustments strictly downstream after `updateTransforms()`, and never fit sensor intrinsics from IK estimates?
-7. **Downstream secondary model recompute & bone preservation** `[492ece41]`
-   - Does `HumanSkeleton.recomputeExtendedModelsPostAutoHeading()` run after downstream yaw/disturbance updates (`extendedKnee`/`Pelvis`/`Spine`), and does `AnalyticalSmoothSpine` preserve dedicated `upperChestBone` / `chestTrackerBone`?
+7. **Downstream model recompute, `waistSlot` parity, Pass-2 holonomy & sibling sweep** `[1bf8bc88f]`
+   - Does `HumanSkeleton.recomputeExtendedModelsPostAutoHeading()` run after downstream yaw/disturbance updates (`extendedKnee`/`Pelvis`/`Spine`), do all downstream modules resolve `waistSlot` in stock-FK priority (`waist -> chest -> hip -> upperChest`) with true `hasSeparateWaist = (hip != null && waist != null)` and call `syncUpperChestDerivedArmBonesFromUpperChest()`, does `AnalyticalSmoothSpine` preserve dedicated `upperChestBone` / `chestTrackerBone` with pre-Pass-1 save/restore (`preConstraintArmLocalRots` / `preConstraintSpineLowerLocalRots`) so Pass 2 never double-clamps `Constraint.kt`, and were all sibling modules swept for the same bug class (`LESSONS_LEARNED.md` Sec 18.3)?
 8. **Cervical pivot `p_neck` & topology-aware `omega` coupling** `[2dcd20fa]`
    - Are HMD anchors shifted to `p_neck` (`headShift`, `neckLength`, `wHmd <= 180 deg/s`) without leaking `omega_HMD` into `CHEST` (`CHEST <- WAIST`/`HIP`), using differential `omega` (never static `SLERP`) and torso upright yaw instead of `dhy` neck-glance skew?
 9. **Arm collinearity & `Constraint.kt` branch cuts** `[103616]`
    - Do arm solvers reject `< 50-60 deg` collinear elbows and uncalibrated scapula bias (`70-130 deg` bent-elbow XYZ triangles, `> 5 cm` optical jump guard), and are residual steps clear of stock `Constraint.kt` 180-deg twist clamps?
 10. **Verified constants, consumer alignment & display-vs-state parity** `[40c6dda1]`
     - Every physical or filter constant must have a documented physical/signal-processing justification (no arbitrary magic offsets), any external constant referenced from upstream SlimeVR must be verified against its actual consumers in `HumanSkeleton`, and UI display fields must reflect the exact solved skeleton state rather than applying separate display-only adjustments.
+11. **Pre-BgRef decoupling, `chestCredible` arm gate & two-evidence `StandLock`** `[b6df2f9d1]`
+    - Do causal downstream consumers (`OnlineMountingEstimator`, `SeatedLyingDriftEstimator`, `hasSidewaysGazeInWindow`) read pre-background `AutoHeadingRecovery.getOnlineAppliedYawDeg()` (never post-BgRef yaw), does 6-DoF controller arm closure gate on `chestCredible`, and does live `ContinuousAutoMount` protect `hyStand` with two-evidence `StandLock` against post-squat UI glances?
 
 ---
 
@@ -52,6 +54,8 @@ Answer every relevant item using the 4-status legend and cite `file:line` plus m
    - Do observability, consensus, veto, burst, and `zeroPriorW` gates index `HIP` (`0`) against `svfNodeInfo[0]` rather than room-anchor `chInfo` (`CHEST = 2`) while guarding corroborated `HMD->CHEST` from conflicting `0.80` zero bias, and do limb `svfConf` ramps start smoothly at `MIN_EDGE_INFO` (`180.0`) with extreme-opposition `svfConf >= 0.99` and cubic arm damping?
 9. **Sagittal shin `eFwd` gating, `strapAllGreen` prior tempering & ZARU/torso walls** `[86f57c0e]`
    - Do shin SVF4 gates use parent-thigh sagittal forward-swing share (`eFwd = S_zz / (S_xx + S_zz)` over `[0.10, 0.26]`) rather than 2D circular isotropy (which starves straight walking), do strap-locked nodes (`strapAllGreen`) temper `TinyOri` priors and guard `CHEST` against uncorroborated oppose/unwind, and does the design avoid active-wear grounded-shin ZARU (shuffles/pivots bury gyro drift `8-50x`) and unobservable pure-IMU 3-DOF torso assumptions (diagonal lean vs mounting twist, pure `w || g` turns)?
+10. **Canonical input normalization, optical freezes & edge spans** `[ref_v3_2]`
+    - Do online physics estimators read unfiltered `Tracker.getPhysicsRotation()` (avoiding stock `SMOOTHING`/`PREDICTION`/`yawResetSmoothing` orientation-vs-accel desync), pair `ageMs` checks with bit-identical optical freeze detection (`G1`/`G2`), sanitize NaN/stale samples before IIR sweeps and isolate `< 22` `Rz180` accel polarity (`O_24`), guard sub-second `M <= 1` / `< 30`-frame sliver contiguity + short-user (`< 0.25 m`) bone rails, and separate `rawFloorOffsetM` sign (leg inflation vs real playspace floor)?
 
 ---
 
@@ -62,7 +66,7 @@ Answer every relevant item using the 4-status legend and cite `file:line` plus m
 2. **Top-1 -> Top-2 -> Top-3 outlier drilling** `[5b1a5f32]`
    - Were the worst three runtime hitches drilled individually (`#1 -> #2 -> #3`) to classify concurrency/scheduling bugs (`LiveSwapMonitor` 68.5 ms stall, `ringLock` priority inversion, aligned `blk5`+STFT) vs irreducible physics?
 3. **Off-pose-thread execution & lock-free / epoch snapshots** `[5b1a5f32]`
-   - Are heavy solves moved to background executors behind split locks (`ringLock`/`evalLock`, `inferScratchLock -> ringLock -> applyStateLock`), leaf snapshot locks (`copyHeadingSnapshot`), `@Volatile` double-buffered targets, epoch guards (`stateGen`/`ring5Gen`), and cooperative `paceSliceNs` yielding?
+   - Are heavy solves (including batch calibration `stopAndSolve()`, never blocking `VRServer` via synchronous `runOnServerThread`) moved to background executors behind split locks (`ringLock`/`evalLock`, `inferScratchLock -> ringLock -> applyStateLock`), leaf snapshot locks (`copyHeadingSnapshot`), `@Volatile` double-buffered targets, epoch guards (`stateGen`/`ring5Gen`), and cooperative `paceSliceNs` yielding?
 4. **Lock priority inversions** `[5b1a5f32]`
    - Is every lock shared with the `200 Hz` pose thread strictly `O(1)` primitives / `System.arraycopy`, with zero inference, `feedSvfAnchors`, or disk I/O nested inside pose-facing locks?
 5. **Staggered work, precomputation & cheap early exits** `[5b1a5f32]`
@@ -73,6 +77,8 @@ Answer every relevant item using the 4-status legend and cite `file:line` plus m
    - Have single-threaded vs multi-threaded / decimation trade-offs (e.g. cooperative pacing on pose workers; `OMP=1` + LPT ordering + `max_tasks_per_child=1` RAM bounds in replay pools) been measured and verified bit-exact?
 8. **Flat-load background pacing & OS low-impact scheduling** `[e6c547d7]`
    - Do background compute loops pace work via `CooperativePacer` (`0 B`/slice hot-path alloc, sub-ms budget `~0.35 ms` + `12 ms` zero-catch-up `LockSupport.parkNanos`, epoch/interrupt abort, bit-exact parity) and register `IkThreadSchedulerHook.ThreadRole.BACKGROUND_SMOOTHER` (Windows one-shot EcoQoS + `THREAD_PRIORITY_IDLE -15` + non-V-Cache/E-core affinity; Linux `SCHED_IDLE` with `nice(19)` fallback) while leaving pose and caller/JUnit threads untouched?
+9. **HotSpot C2 `8,000 B` `HugeMethodLimit`, `Ref$*` lock boxing, `-Xvalue-classes` & subnormal FTZ** `[5705f9ba]`
+   - Are `200 Hz` and smoother hot methods kept under `8,000 B` of JVM bytecode (preventing C2 JIT deopt), free of Kotlin `Ref$*` closure boxes from capturing mutable `var`s inside `synchronized` lambdas (extract primitive-parameter helpers), verified via `javap -c` when refactoring `-Xvalue-classes` helpers, and flushing decaying IIR states `< 1e-20` (FTZ) to prevent x86 subnormal stalls?
 
 ---
 
@@ -98,6 +104,8 @@ Answer every relevant item using the 4-status legend and cite `file:line` plus m
    - Do `IkMath.solveSpdCholeskyInPlace` and hot filters validate finiteness and `norm > 1e-12` *before* mutating IIR/Cholesky state (returning `false` + zeroing output on failure), while sharing read-only pipeline state and isolating config in `ik_heading_config.yml` (never `vrconfig.yml`)?
 10. **Stock `-Xmx128M` Electron / Android heap limits & per-tracker `d = 9` streaming** `[51cab97d]`
     - Stock SlimeVR Electron runs `java -Xmx128M` (and Android has tight heap limits); do 90 s+ batch calibrations (`First-Time Setup`, `Auto-Mount`, `Proportions`) grow capture buffers dynamically, filter one tracker at a time (`d = 9`) instead of allocating multi-tracker `d = 81` padded arrays or duplicate `36,000`-frame scratch buffers, and pass inside a real `-Xmx128M` child JVM with live-server ballast (`45 MB`)?
+11. **Multi-rate `50-1000 Hz` safety, `status.sendData`, mixed 6-DoF & physical feet** `[user1/2]`
+    - Are freeze/staleness gates wall-clock (`dt`/seconds) or `tps`-adaptive (never raw tick counts on `500-1000 Hz` servers or `20 ms` ceilings that mute `50 Hz` IMUs), do modules check `status.sendData` (never raw `!= null` or `== OK` rejecting `BUSY`) and `.isImu()`/`.hasAcceleration` (protecting mixed 6-DoF optical trackers), isolate `PingPong`/wireless freezes, and apply per-tracker `StayAligned` ownership + shin-to-foot yaw propagation on physical foot trackers?
 
 ---
 
@@ -106,10 +114,10 @@ Answer every relevant item using the 4-status legend and cite `file:line` plus m
 1. **Continuous reference metrics, regression-vs-unmasking & consumer invariants over loose range boxes** `[075537]`
    - Do unit, calibration, and live-JAR tests measure continuous error distributions (`mean`/bias, `sigma`, `p95`, max outlier) against ground-truth reference (`.ref.npz` or MoCap kinematics) and assert downstream `HumanSkeleton` consumer invariants (`0.000000 mm` stretch, applied skeleton pose/floor contact, `apply_green == apply_active_edges`, `C^0` sit-stand `<= 0.0501 deg`, `0/9` walk FPR, `0.0000 deg` hold/gaze, `EXACT_PARITY` after optimizations) rather than wide pass/fail range windows or display-proxy fields?
    - When a diff flags a worse KPI, did the reviewer distinguish a **true regression** (degrading a known-good physics/signal region) from an **unmasking / honesty gain** (exposing a previously hidden bug, recording glitch, or unobservable dead zone that should be diagnosed or re-labeled rather than reverted)?
-2. **`28/28` continuous 11-KPI diff gate (`ref_v3`), Etalon & `120 Hz` CMU SIL + worst spikes #1/#2/#3** `[528c3bf]`
-   - Have `run_ref_spike_gate.py` (`28/28` `10.5545-hr` `5.99M`-frame `ref_v3` scan diffed against `etalon/baseline_shark_v1.json` frozen on `f0112dd44`: `0` NaN, `0` unexplained flips/lockups/top1/spikes, `< 0.01 mm` stretch, `0` unaccepted KPI regressions, never promoting on single-clip offline wins alone), `run_etalon_check.py` (with `-Dprobe.seated=false` isolation toggle), and `run_cmu_sil_check.py` (`27/27` clips `<= 30 rad/s` + reset toggles) passed on DGX Spark (with `.meta.json` + `_resets.jsonl` synced), with continuous spikes #1/#2/#3 inspected?
-3. **Packaged Electron `file://` assets, UI safety & portable isolation** `[5b1a5f32]`
-   - Do GUI assets use relative `./` paths (never `/images/...`), guard `window.electronAPI`, `mountedRef`, `AbortController`, and `Number.isFinite` (`fmtNum`), keep overlays non-blocking (`PreviewAlerts` scroll, `Sidebar` `inert`/`aria-hidden`/`invisible`, `393 px` mobile width), isolate `%APPDATA%` via `portable.mjs` + `SLIMEVR_RECORDER_DIR`, and unpack zero extra native `.node`/`.dll` files?
+2. **`28/28` continuous 11-KPI diff gate (`ref_v3_2`), Etalon, CMU SIL & replay parity** `[0aceb8e]`
+   - Have `run_ref_spike_gate.py` (`28/28` `10.5545-hr` `5.99M`-frame `ref_v3_2` scan diffed against `etalon/baseline_shark_v1.json` frozen on `b6df2f9d1`: `0` NaN, `0` unexplained flips/lockups/top1/spikes, `< 0.01 mm` stretch, `0` unaccepted KPI regressions, never promoting on single-clip offline wins alone), `run_etalon_check.py` (with `-Dprobe.seated=false` isolation toggle), and `run_cmu_sil_check.py` (`27/27` clips `<= 30 rad/s` + reset toggles) passed on DGX Spark (with `.meta.json` + `_resets.jsonl` synced, SHA-256 JAR verified, and replay-runner parity preserved for controller `setFallbackTrackersOverride`, Pass-2 `didSpineIkModifyBones()`, and JAR/runner cache auto-invalidation), with continuous spikes #1/#2/#3 inspected?
+3. **Packaged Electron `file://` assets, UI/viewer watchdog safety & portable isolation** `[5b1a5f32]`
+   - Do GUI assets use relative `./` paths (never `/images/...`), guard `window.electronAPI`, `mountedRef`, `AbortController`, `loadSeq`, and `Number.isFinite` (`fmtNum`), keep local viewer heartbeats in a Web Worker with active HTTP/bg-job watchdog holdoff (preventing background Chrome tab throttling kills) and atomic temp writes, keep overlays non-blocking (`PreviewAlerts` scroll, `Sidebar` `inert`/`aria-hidden`/`invisible`, `393 px` mobile width), isolate `%APPDATA%` via `portable.mjs` + `SLIMEVR_RECORDER_DIR`, and unpack zero extra native `.node`/`.dll` files?
 4. **`:server:core` Android API 26 & interop safety** `[f322ccf0]`
    - Does `:server:core` have `0` desktop/AWT/Swing/JNA/HTTP/`InputStream.readAllBytes`/`java.util.stream` imports, `0` new Gradle deps, R8-safe code, `@JvmOverloads` on default-arg Kotlin APIs used from Java, and `ProtobufBridge` velocity presence guards?
 5. **Cross-platform paths, Win11 timer, Spotless & pure ASCII** `[1eb6241e]`

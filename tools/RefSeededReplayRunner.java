@@ -46,6 +46,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -163,6 +164,82 @@ public final class RefSeededReplayRunner {
             for (int i = 0; i < Math.min(len, node.size()); i++) {
                 double v = node.get(i).asDouble(fallback);
                 out[i] = Double.isFinite(v) ? v : fallback;
+            }
+        }
+        return out;
+    }
+
+    private static Map<Integer, double[]> readPsiByRcMap(JsonNode node) {
+        Map<Integer, double[]> map = new HashMap<>();
+        if (node != null && node.isObject()) {
+            Iterator<String> it = node.fieldNames();
+            while (it.hasNext()) {
+                String k = it.next();
+                try {
+                    int rcKey = Integer.parseInt(k.trim());
+                    map.put(rcKey, readDoubleArray(node.get(k), N_IMUS, 0.0));
+                } catch (NumberFormatException ignored) {
+                    // ignore non-integer keys
+                }
+            }
+        }
+        return map;
+    }
+
+    private static void quatToMat3Norm(float qx, float qy, float qz, float qw, double[] out) {
+        double n2 = (double) qx * qx + (double) qy * qy + (double) qz * qz + (double) qw * qw;
+        double inv = (n2 > 1e-12 && Double.isFinite(n2)) ? 1.0 / Math.sqrt(n2) : 1.0;
+        double x = qx * inv, y = qy * inv, z = qz * inv, w = qw * inv;
+        double xx = x * x, yy = y * y, zz = z * z;
+        double xy = x * y, xz = x * z, yz = y * z;
+        double xw = x * w, yw = y * w, zw = z * w;
+        out[0] = 1.0 - 2.0 * (yy + zz); out[1] = 2.0 * (xy - zw);       out[2] = 2.0 * (xz + yw);
+        out[3] = 2.0 * (xy + zw);       out[4] = 1.0 - 2.0 * (xx + zz); out[5] = 2.0 * (yz - xw);
+        out[6] = 2.0 * (xz - yw);       out[7] = 2.0 * (yz + xw);       out[8] = 1.0 - 2.0 * (xx + yy);
+    }
+
+    private static void finalizeSegPsi(
+        Map<Integer, double[]> segPsi,
+        Map<Integer, boolean[]> segPsiValid,
+        int rc,
+        double[] cNum,
+        double[] sNum,
+        int cnt
+    ) {
+        double[] psi = new double[N_IMUS];
+        boolean[] valid = new boolean[N_IMUS];
+        if (cnt >= 10) {
+            for (int j = 0; j < N_IMUS; j++) {
+                if (cNum[j] != 0.0 || sNum[j] != 0.0) {
+                    double v = Math.atan2(sNum[j], cNum[j]);
+                    if (Double.isFinite(v)) {
+                        psi[j] = v;
+                        valid[j] = true;
+                    }
+                }
+            }
+        }
+        segPsi.put(rc, psi);
+        segPsiValid.put(rc, valid);
+    }
+
+    private static double[] resolvePostResetPsi(
+        int rc,
+        Map<Integer, double[]> binSegPsi,
+        Map<Integer, boolean[]> binSegPsiValid,
+        Map<Integer, double[]> seedPsiByRc
+    ) {
+        double[] out = new double[N_IMUS];
+        double[] binPsi = binSegPsi.get(rc);
+        boolean[] binValid = binSegPsiValid.get(rc);
+        double[] seedPsi = seedPsiByRc.get(rc);
+        for (int j = 0; j < N_IMUS; j++) {
+            if (binPsi != null && binValid != null && binValid[j] && Double.isFinite(binPsi[j])) {
+                out[j] = binPsi[j];
+            } else if (seedPsi != null && Double.isFinite(seedPsi[j])) {
+                out[j] = seedPsi[j];
+            } else {
+                out[j] = 0.0;
             }
         }
         return out;
@@ -536,6 +613,13 @@ public final class RefSeededReplayRunner {
         double[] uChVec3 = readDoubleArray(seedNode.get("u_ch_vec"), 3, 0.0);
         double[] mRefDeg9 = readDoubleArray(seedNode.get("m_ref_deg"), N_IMUS, 0.0);
         double[] curPsi = readDoubleArray(seedNode.get("psi_seg_rad"), N_IMUS, 0.0);
+        double[] curCosPsi = new double[N_IMUS];
+        double[] curSinPsi = new double[N_IMUS];
+        for (int j = 0; j < N_IMUS; j++) {
+            curCosPsi[j] = Math.cos(curPsi[j]);
+            curSinPsi[j] = Math.sin(curPsi[j]);
+        }
+        Map<Integer, double[]> seedPsiByRc = readPsiByRcMap(seedNode.get("psi_seg_rad_by_rc"));
         double[][] uHatRef9x6 = new double[TOTAL_EDGE_SLOTS][6];
         JsonNode uHatNode = seedNode.get("u_hat_ref");
         for (int e = 0; e < TOTAL_EDGE_SLOTS; e++) {
@@ -549,8 +633,10 @@ public final class RefSeededReplayRunner {
         JsonNode metaNode = Files.exists(metaPath) ? mapper.readTree(metaPath.toFile()) : null;
         Map<Integer, String> resetTypes = loadResetTypes(slimebinPath, mapper);
 
-        // Read t0Ns from frame 0 and prescan [fStart, fLast] frame flags for real VR controller presence
-        // (mirrors EtalonReplayRunner's frame-flag prescan instead of blindly trusting meta.json connected:false)
+        // Read t0Ns from frame 0 and prescan [fStart, fLast] for:
+        //  1. real VR controller presence (mirrors EtalonReplayRunner instead of trusting meta.json connected:false)
+        //  2. per-rc world-heading gauge segPsi for any post-start rc segments (mirrors EtalonReplayRunner so
+        //     mid-clip resets update curPsi to the true post-reset hardware heading gauge).
         long fileLen = Files.size(slimebinPath);
         int nTotal = (int) ((fileLen - HEADER_BYTES) / RECORD_BYTES);
         if (fStart < 0 || fStart >= nTotal) {
@@ -560,6 +646,8 @@ public final class RefSeededReplayRunner {
         long t0Ns;
         boolean anyLHandConn = false;
         boolean anyRHandConn = false;
+        Map<Integer, double[]> binSegPsi = new HashMap<>();
+        Map<Integer, boolean[]> binSegPsiValid = new HashMap<>();
         try (RandomAccessFile raf = new RandomAccessFile(slimebinPath.toFile(), "r")) {
             raf.seek(HEADER_BYTES);
             byte[] b8 = new byte[8];
@@ -567,10 +655,21 @@ public final class RefSeededReplayRunner {
             t0Ns = ByteBuffer.wrap(b8).order(ByteOrder.LITTLE_ENDIAN).getLong(0);
 
             final int scanChunkFrames = 4096;
+            final int psiLag = 3;
+            final int psiLagBuf = psiLag + 1;
             byte[] scanBuf = new byte[scanChunkFrames * RECORD_BYTES];
+            double[][][] rRawLag = new double[psiLagBuf][N_IMUS][9];
+            double[][][] rAdjLag = new double[psiLagBuf][N_IMUS][9];
+            double[] psiCNum = new double[N_IMUS];
+            double[] psiSNum = new double[N_IMUS];
+            int scanSegFrameCnt = 0;
+            int scanStartRc = Integer.MIN_VALUE;
+            int scanCurRc = Integer.MIN_VALUE;
+            boolean scanFirstFrame = true;
+
             raf.seek(HEADER_BYTES + (long) fStart * RECORD_BYTES);
             int rem = (fLast - fStart) + 1;
-            while (rem > 0 && (!anyLHandConn || !anyRHandConn)) {
+            while (rem > 0) {
                 int batch = Math.min(scanChunkFrames, rem);
                 int toRead = batch * RECORD_BYTES;
                 raf.readFully(scanBuf, 0, toRead);
@@ -596,9 +695,62 @@ public final class RefSeededReplayRunner {
                             anyRHandConn = true;
                         }
                     }
-                    if (anyLHandConn && anyRHandConn) break;
+
+                    int scanRc = sbb.getInt(base + 20);
+                    if (scanFirstFrame) {
+                        scanStartRc = scanRc;
+                        scanCurRc = scanRc;
+                        scanFirstFrame = false;
+                    } else if (scanRc != scanCurRc) {
+                        if (scanCurRc != scanStartRc) {
+                            finalizeSegPsi(binSegPsi, binSegPsiValid, scanCurRc, psiCNum, psiSNum, scanSegFrameCnt);
+                        }
+                        Arrays.fill(psiCNum, 0.0);
+                        Arrays.fill(psiSNum, 0.0);
+                        scanSegFrameCnt = 0;
+                        scanCurRc = scanRc;
+                    }
+
+                    if (scanRc != scanStartRc) {
+                        int slotCur = scanSegFrameCnt % psiLagBuf;
+                        boolean needLagMat = (scanSegFrameCnt % psiLag) == 0;
+                        if (needLagMat) {
+                            for (int j = 0; j < N_IMUS; j++) {
+                                int o = base + 120 + j * 48;
+                                quatToMat3Norm(
+                                    sbb.getFloat(o + 0), sbb.getFloat(o + 4), sbb.getFloat(o + 8), sbb.getFloat(o + 12),
+                                    rRawLag[slotCur][j]
+                                );
+                                quatToMat3Norm(
+                                    sbb.getFloat(o + 16), sbb.getFloat(o + 20), sbb.getFloat(o + 24), sbb.getFloat(o + 28),
+                                    rAdjLag[slotCur][j]
+                                );
+                                if (scanSegFrameCnt >= psiLag) {
+                                    int slotPrev = (scanSegFrameCnt - psiLag) % psiLagBuf;
+                                    double[] rr0 = rRawLag[slotPrev][j];
+                                    double[] rr1 = rRawLag[slotCur][j];
+                                    double[] ra0 = rAdjLag[slotPrev][j];
+                                    double[] ra1 = rAdjLag[slotCur][j];
+                                    double wrx = 0.5 * ((rr1[6] * rr0[3] + rr1[7] * rr0[4] + rr1[8] * rr0[5])
+                                        - (rr1[3] * rr0[6] + rr1[4] * rr0[7] + rr1[5] * rr0[8]));
+                                    double wrz = 0.5 * ((rr1[3] * rr0[0] + rr1[4] * rr0[1] + rr1[5] * rr0[2])
+                                        - (rr1[0] * rr0[3] + rr1[1] * rr0[4] + rr1[2] * rr0[5]));
+                                    double wax = 0.5 * ((ra1[6] * ra0[3] + ra1[7] * ra0[4] + ra1[8] * ra0[5])
+                                        - (ra1[3] * ra0[6] + ra1[4] * ra0[7] + ra1[5] * ra0[8]));
+                                    double waz = 0.5 * ((ra1[3] * ra0[0] + ra1[4] * ra0[1] + ra1[5] * ra0[2])
+                                        - (ra1[0] * ra0[3] + ra1[1] * ra0[4] + ra1[2] * ra0[5]));
+                                    psiCNum[j] += wrx * wax + wrz * waz;
+                                    psiSNum[j] += wrz * wax - wrx * waz;
+                                }
+                            }
+                        }
+                        scanSegFrameCnt++;
+                    }
                 }
                 rem -= batch;
+            }
+            if (!scanFirstFrame && scanCurRc != scanStartRc) {
+                finalizeSegPsi(binSegPsi, binSegPsiValid, scanCurRc, psiCNum, psiSNum, scanSegFrameCnt);
             }
         }
 
@@ -738,6 +890,7 @@ public final class RefSeededReplayRunner {
         long tWall0 = System.nanoTime();
         int nFramesOut = 0;
         int prevRc = -1;
+        int psiUpdatesMidclip = 0;
         long prevPreUpdateNs = 0L;
         double lastTS = 0.0;
         double nextInferS = 0.0;
@@ -826,6 +979,12 @@ public final class RefSeededReplayRunner {
                             skel.getLegTweaks().resetBuffer();
                         }
                         prevRc = rc;
+                        curPsi = resolvePostResetPsi(rc, binSegPsi, binSegPsiValid, seedPsiByRc);
+                        for (int j = 0; j < N_IMUS; j++) {
+                            curCosPsi[j] = Math.cos(curPsi[j]);
+                            curSinPsi[j] = Math.sin(curPsi[j]);
+                        }
+                        psiUpdatesMidclip++;
                         nextInferS = tS + 3.5;
                         prevPreUpdateNs = 0L;
                     }
@@ -866,8 +1025,8 @@ public final class RefSeededReplayRunner {
                         float iAge = bb.getFloat(o + 44);
                         boolean iConn = (flags & (1 << (15 + j))) != 0;
 
-                        double cp = Math.cos(curPsi[j]);
-                        double sp = Math.sin(curPsi[j]);
+                        double cp = curCosPsi[j];
+                        double sp = curSinPsi[j];
                         double awx = cp * ax + sp * az;
                         double awy = ay;
                         double awz = -sp * ax + cp * az;
@@ -1152,6 +1311,7 @@ public final class RefSeededReplayRunner {
         statusSidecar.put("t0_max_err_deg", round4(firstFrameMaxErr));
         statusSidecar.put("raw_mount_override", useRawMountOverride);
         statusSidecar.put("raw_mount_override_rc", rawMountOverrideRc);
+        statusSidecar.put("psi_updates_midclip", psiUpdatesMidclip);
         statusSidecar.put("server_version", jarGitHash);
         statusSidecar.put("capture_server_version", captureVer);
         statusSidecar.put("background_reference", bgRefObj);
@@ -1160,8 +1320,8 @@ public final class RefSeededReplayRunner {
 
         System.out.printf(
             Locale.US,
-            "REF_SEEDED_OK frames=%d range=[%d..%d] layout=%dT t0_max_err=%.4f deg strap_locked=%s n_green=%d bg_ref=%s bg_solves=%d server=%s wall=%.2fs%n",
-            nFramesOut, fStart, fLast, layout, firstFrameMaxErr, strap.isLockedGreen(), strap.nGreenEdges(),
+            "REF_SEEDED_OK frames=%d range=[%d..%d] layout=%dT t0_max_err=%.4f deg psi_updates=%d strap_locked=%s n_green=%d bg_ref=%s bg_solves=%d server=%s wall=%.2fs%n",
+            nFramesOut, fStart, fLast, layout, firstFrameMaxErr, psiUpdatesMidclip, strap.isLockedGreen(), strap.nGreenEdges(),
             bgRefEnabled, bgSnap.getSolvesCompleted(), jarGitHash, wallS
         );
     }
