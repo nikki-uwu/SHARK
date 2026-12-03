@@ -16,7 +16,12 @@ from typing import Mapping, Optional, Sequence
 import numpy as np
 
 from shark_py.slimevr.bone import BodyPart, Bone, BoneType, Constraint, ConstraintType
-from shark_py.slimevr.math_quat import Quaternion, Vector3
+from shark_py.slimevr.math_quat import Quaternion, Vector3, _mk_quat
+
+_Q_ID = Quaternion.IDENTITY
+_Q_NULL = Quaternion.NULL
+_sqrt = math.sqrt
+_monotonic_ns = time.monotonic_ns
 from shark_py.slimevr.stay_aligned import (
     StayAligned,
     StayAlignedConfig,
@@ -1074,14 +1079,48 @@ class HumanSkeleton:
         self.ikSolver: Optional[object] = None
         self.userHeightCalibration: Optional[object] = None
 
-        # Zero-allocation NumPy scratch buffers (HumanSkeleton.kt L231-251)
+        # Zero-allocation scratch buffers (HumanSkeleton.kt L231-251)
         self._extOmW7: np.ndarray = np.ones(_NUM_OM_SLOTS, dtype=np.float32)
         self._extOmY7: np.ndarray = np.zeros(_NUM_OM_SLOTS, dtype=np.float32)
         self._extHdQ4: np.ndarray = np.zeros(4, dtype=np.float32)
-        self._preConstraintArmLocalRots: np.ndarray = np.zeros(8 * 4, dtype=np.float32)
+        self._preConstraintArmLocalRots: list[Quaternion] = [_Q_ID] * 8
         self._preConstraintArmSavedMask: int = 0
-        self._preConstraintSpineLowerLocalRots: np.ndarray = np.zeros(12 * 4, dtype=np.float32)
+        self._preConstraintSpineLowerLocalRots: list[Quaternion] = [_Q_ID] * 12
         self._preConstraintSpineLowerSaved: bool = False
+        self._leftFingerBones: tuple[Bone, ...] = (
+            self.leftThumbMetacarpalBone,
+            self.leftThumbProximalBone,
+            self.leftThumbDistalBone,
+            self.leftIndexProximalBone,
+            self.leftIndexIntermediateBone,
+            self.leftIndexDistalBone,
+            self.leftMiddleProximalBone,
+            self.leftMiddleIntermediateBone,
+            self.leftMiddleDistalBone,
+            self.leftRingProximalBone,
+            self.leftRingIntermediateBone,
+            self.leftRingDistalBone,
+            self.leftLittleProximalBone,
+            self.leftLittleIntermediateBone,
+            self.leftLittleDistalBone,
+        )
+        self._rightFingerBones: tuple[Bone, ...] = (
+            self.rightThumbMetacarpalBone,
+            self.rightThumbProximalBone,
+            self.rightThumbDistalBone,
+            self.rightIndexProximalBone,
+            self.rightIndexIntermediateBone,
+            self.rightIndexDistalBone,
+            self.rightMiddleProximalBone,
+            self.rightMiddleIntermediateBone,
+            self.rightMiddleDistalBone,
+            self.rightRingProximalBone,
+            self.rightRingIntermediateBone,
+            self.rightRingDistalBone,
+            self.rightLittleProximalBone,
+            self.rightLittleIntermediateBone,
+            self.rightLittleDistalBone,
+        )
 
         # StayAligned state (instance-owned, zero module globals)
         self.stayAligned: StayAligned = StayAligned()
@@ -1688,99 +1727,145 @@ class HumanSkeleton:
             self.rightHandTracker,
         )
 
-        l_hand_rot = self.leftHandTrackerBone.getGlobalRotation()
-        self._update_finger_transforms(
-            l_hand_rot,
-            self.leftThumbMetacarpalBone,
-            self.leftThumbProximalBone,
-            self.leftThumbDistalBone,
-            self.leftThumbMetacarpalTracker,
-            self.leftThumbProximalTracker,
-            self.leftThumbDistalTracker,
-        )
-        self._update_finger_transforms(
-            l_hand_rot,
-            self.leftIndexProximalBone,
-            self.leftIndexIntermediateBone,
-            self.leftIndexDistalBone,
-            self.leftIndexProximalTracker,
-            self.leftIndexIntermediateTracker,
-            self.leftIndexDistalTracker,
-        )
-        self._update_finger_transforms(
-            l_hand_rot,
-            self.leftMiddleProximalBone,
-            self.leftMiddleIntermediateBone,
-            self.leftMiddleDistalBone,
-            self.leftMiddleProximalTracker,
-            self.leftMiddleIntermediateTracker,
-            self.leftMiddleDistalTracker,
-        )
-        self._update_finger_transforms(
-            l_hand_rot,
-            self.leftRingProximalBone,
-            self.leftRingIntermediateBone,
-            self.leftRingDistalBone,
-            self.leftRingProximalTracker,
-            self.leftRingIntermediateTracker,
-            self.leftRingDistalTracker,
-        )
-        self._update_finger_transforms(
-            l_hand_rot,
-            self.leftLittleProximalBone,
-            self.leftLittleIntermediateBone,
-            self.leftLittleDistalBone,
-            self.leftLittleProximalTracker,
-            self.leftLittleIntermediateTracker,
-            self.leftLittleDistalTracker,
-        )
+        l_hand_rot = self.leftHandTrackerBone.headNode.worldTransform.rotation
+        if (
+            self.leftThumbMetacarpalTracker is None
+            and self.leftThumbProximalTracker is None
+            and self.leftThumbDistalTracker is None
+            and self.leftIndexProximalTracker is None
+            and self.leftIndexIntermediateTracker is None
+            and self.leftIndexDistalTracker is None
+            and self.leftMiddleProximalTracker is None
+            and self.leftMiddleIntermediateTracker is None
+            and self.leftMiddleDistalTracker is None
+            and self.leftRingProximalTracker is None
+            and self.leftRingIntermediateTracker is None
+            and self.leftRingDistalTracker is None
+            and self.leftLittleProximalTracker is None
+            and self.leftLittleIntermediateTracker is None
+            and self.leftLittleDistalTracker is None
+        ):
+            for fb in self._leftFingerBones:
+                if fb.rotationOffset is _Q_ID:
+                    fb.headNode.localTransform.rotation = l_hand_rot
+                else:
+                    fb.setRotation(l_hand_rot)
+        else:
+            self._update_finger_transforms(
+                l_hand_rot,
+                self.leftThumbMetacarpalBone,
+                self.leftThumbProximalBone,
+                self.leftThumbDistalBone,
+                self.leftThumbMetacarpalTracker,
+                self.leftThumbProximalTracker,
+                self.leftThumbDistalTracker,
+            )
+            self._update_finger_transforms(
+                l_hand_rot,
+                self.leftIndexProximalBone,
+                self.leftIndexIntermediateBone,
+                self.leftIndexDistalBone,
+                self.leftIndexProximalTracker,
+                self.leftIndexIntermediateTracker,
+                self.leftIndexDistalTracker,
+            )
+            self._update_finger_transforms(
+                l_hand_rot,
+                self.leftMiddleProximalBone,
+                self.leftMiddleIntermediateBone,
+                self.leftMiddleDistalBone,
+                self.leftMiddleProximalTracker,
+                self.leftMiddleIntermediateTracker,
+                self.leftMiddleDistalTracker,
+            )
+            self._update_finger_transforms(
+                l_hand_rot,
+                self.leftRingProximalBone,
+                self.leftRingIntermediateBone,
+                self.leftRingDistalBone,
+                self.leftRingProximalTracker,
+                self.leftRingIntermediateTracker,
+                self.leftRingDistalTracker,
+            )
+            self._update_finger_transforms(
+                l_hand_rot,
+                self.leftLittleProximalBone,
+                self.leftLittleIntermediateBone,
+                self.leftLittleDistalBone,
+                self.leftLittleProximalTracker,
+                self.leftLittleIntermediateTracker,
+                self.leftLittleDistalTracker,
+            )
 
-        r_hand_rot = self.rightHandTrackerBone.getGlobalRotation()
-        self._update_finger_transforms(
-            r_hand_rot,
-            self.rightThumbMetacarpalBone,
-            self.rightThumbProximalBone,
-            self.rightThumbDistalBone,
-            self.rightThumbMetacarpalTracker,
-            self.rightThumbProximalTracker,
-            self.rightThumbDistalTracker,
-        )
-        self._update_finger_transforms(
-            r_hand_rot,
-            self.rightIndexProximalBone,
-            self.rightIndexIntermediateBone,
-            self.rightIndexDistalBone,
-            self.rightIndexProximalTracker,
-            self.rightIndexIntermediateTracker,
-            self.rightIndexDistalTracker,
-        )
-        self._update_finger_transforms(
-            r_hand_rot,
-            self.rightMiddleProximalBone,
-            self.rightMiddleIntermediateBone,
-            self.rightMiddleDistalBone,
-            self.rightMiddleProximalTracker,
-            self.rightMiddleIntermediateTracker,
-            self.rightMiddleDistalTracker,
-        )
-        self._update_finger_transforms(
-            r_hand_rot,
-            self.rightRingProximalBone,
-            self.rightRingIntermediateBone,
-            self.rightRingDistalBone,
-            self.rightRingProximalTracker,
-            self.rightRingIntermediateTracker,
-            self.rightRingDistalTracker,
-        )
-        self._update_finger_transforms(
-            r_hand_rot,
-            self.rightLittleProximalBone,
-            self.rightLittleIntermediateBone,
-            self.rightLittleDistalBone,
-            self.rightLittleProximalTracker,
-            self.rightLittleIntermediateTracker,
-            self.rightLittleDistalTracker,
-        )
+        r_hand_rot = self.rightHandTrackerBone.headNode.worldTransform.rotation
+        if (
+            self.rightThumbMetacarpalTracker is None
+            and self.rightThumbProximalTracker is None
+            and self.rightThumbDistalTracker is None
+            and self.rightIndexProximalTracker is None
+            and self.rightIndexIntermediateTracker is None
+            and self.rightIndexDistalTracker is None
+            and self.rightMiddleProximalTracker is None
+            and self.rightMiddleIntermediateTracker is None
+            and self.rightMiddleDistalTracker is None
+            and self.rightRingProximalTracker is None
+            and self.rightRingIntermediateTracker is None
+            and self.rightRingDistalTracker is None
+            and self.rightLittleProximalTracker is None
+            and self.rightLittleIntermediateTracker is None
+            and self.rightLittleDistalTracker is None
+        ):
+            for fb in self._rightFingerBones:
+                if fb.rotationOffset is _Q_ID:
+                    fb.headNode.localTransform.rotation = r_hand_rot
+                else:
+                    fb.setRotation(r_hand_rot)
+        else:
+            self._update_finger_transforms(
+                r_hand_rot,
+                self.rightThumbMetacarpalBone,
+                self.rightThumbProximalBone,
+                self.rightThumbDistalBone,
+                self.rightThumbMetacarpalTracker,
+                self.rightThumbProximalTracker,
+                self.rightThumbDistalTracker,
+            )
+            self._update_finger_transforms(
+                r_hand_rot,
+                self.rightIndexProximalBone,
+                self.rightIndexIntermediateBone,
+                self.rightIndexDistalBone,
+                self.rightIndexProximalTracker,
+                self.rightIndexIntermediateTracker,
+                self.rightIndexDistalTracker,
+            )
+            self._update_finger_transforms(
+                r_hand_rot,
+                self.rightMiddleProximalBone,
+                self.rightMiddleIntermediateBone,
+                self.rightMiddleDistalBone,
+                self.rightMiddleProximalTracker,
+                self.rightMiddleIntermediateTracker,
+                self.rightMiddleDistalTracker,
+            )
+            self._update_finger_transforms(
+                r_hand_rot,
+                self.rightRingProximalBone,
+                self.rightRingIntermediateBone,
+                self.rightRingDistalBone,
+                self.rightRingProximalTracker,
+                self.rightRingIntermediateTracker,
+                self.rightRingDistalTracker,
+            )
+            self._update_finger_transforms(
+                r_hand_rot,
+                self.rightLittleProximalBone,
+                self.rightLittleIntermediateBone,
+                self.rightLittleDistalBone,
+                self.rightLittleProximalTracker,
+                self.rightLittleIntermediateTracker,
+                self.rightLittleDistalTracker,
+            )
 
     def _update_head_transforms(self) -> None:
         # HumanSkeleton.kt L869-904
@@ -2704,82 +2789,64 @@ class HumanSkeleton:
     # ------------------------------------------------------------------
 
     def _store_pre_constraint_arm_rot(self, slot: int, bone: Bone) -> None:
-        q = bone.getLocalRotation()
-        o = slot << 2
-        buf = self._preConstraintArmLocalRots
-        buf[o] = q.w
-        buf[o + 1] = q.x
-        buf[o + 2] = q.y
-        buf[o + 3] = q.z
+        self._preConstraintArmLocalRots[slot] = bone.headNode.localTransform.rotation
 
     def _restore_pre_constraint_arm_rot(self, slot: int, bone: Bone) -> None:
-        o = slot << 2
-        buf = self._preConstraintArmLocalRots
-        bone.setRotationRaw(
-            Quaternion(float(buf[o]), float(buf[o + 1]), float(buf[o + 2]), float(buf[o + 3]))
-        )
+        bone.headNode.localTransform.rotation = self._preConstraintArmLocalRots[slot]
 
     def _save_pre_constraint_arm_rotations(self) -> None:
         # HumanSkeleton.kt L1782-1815
         mask = 0
+        buf = self._preConstraintArmLocalRots
         if not self.isTrackingLeftArmFromController:
             if self.leftShoulderTracker is not None:
-                self._store_pre_constraint_arm_rot(0, self.leftShoulderBone)
+                buf[0] = self.leftShoulderBone.headNode.localTransform.rotation
                 mask |= 1 << 0
             if self.leftUpperArmTracker is not None or self.leftLowerArmTracker is not None:
-                self._store_pre_constraint_arm_rot(1, self.leftUpperArmBone)
-                self._store_pre_constraint_arm_rot(2, self.leftLowerArmBone)
-                self._store_pre_constraint_arm_rot(3, self.leftHandBone)
+                buf[1] = self.leftUpperArmBone.headNode.localTransform.rotation
+                buf[2] = self.leftLowerArmBone.headNode.localTransform.rotation
+                buf[3] = self.leftHandBone.headNode.localTransform.rotation
                 mask |= (1 << 1) | (1 << 2) | (1 << 3)
             elif self.leftHandTracker is not None:
-                self._store_pre_constraint_arm_rot(3, self.leftHandBone)
+                buf[3] = self.leftHandBone.headNode.localTransform.rotation
                 mask |= 1 << 3
 
         if not self.isTrackingRightArmFromController:
             if self.rightShoulderTracker is not None:
-                self._store_pre_constraint_arm_rot(4, self.rightShoulderBone)
+                buf[4] = self.rightShoulderBone.headNode.localTransform.rotation
                 mask |= 1 << 4
             if self.rightUpperArmTracker is not None or self.rightLowerArmTracker is not None:
-                self._store_pre_constraint_arm_rot(5, self.rightUpperArmBone)
-                self._store_pre_constraint_arm_rot(6, self.rightLowerArmBone)
-                self._store_pre_constraint_arm_rot(7, self.rightHandBone)
+                buf[5] = self.rightUpperArmBone.headNode.localTransform.rotation
+                buf[6] = self.rightLowerArmBone.headNode.localTransform.rotation
+                buf[7] = self.rightHandBone.headNode.localTransform.rotation
                 mask |= (1 << 5) | (1 << 6) | (1 << 7)
             elif self.rightHandTracker is not None:
-                self._store_pre_constraint_arm_rot(7, self.rightHandBone)
+                buf[7] = self.rightHandBone.headNode.localTransform.rotation
                 mask |= 1 << 7
 
         self._preConstraintArmSavedMask = mask
 
     def _store_pre_constraint_spine_lower_rot(self, slot: int, bone: Bone) -> None:
-        q = bone.getLocalRotation()
-        o = slot << 2
-        buf = self._preConstraintSpineLowerLocalRots
-        buf[o] = q.w
-        buf[o + 1] = q.x
-        buf[o + 2] = q.y
-        buf[o + 3] = q.z
+        self._preConstraintSpineLowerLocalRots[slot] = bone.headNode.localTransform.rotation
 
     def _restore_pre_constraint_spine_lower_rot(self, slot: int, bone: Bone) -> None:
-        o = slot << 2
-        buf = self._preConstraintSpineLowerLocalRots
-        bone.setRotationRaw(
-            Quaternion(float(buf[o]), float(buf[o + 1]), float(buf[o + 2]), float(buf[o + 3]))
-        )
+        bone.headNode.localTransform.rotation = self._preConstraintSpineLowerLocalRots[slot]
 
     def _save_pre_constraint_spine_and_lower_body_rotations(self) -> None:
         # HumanSkeleton.kt L1838-1852
-        self._store_pre_constraint_spine_lower_rot(0, self.upperChestBone)
-        self._store_pre_constraint_spine_lower_rot(1, self.chestBone)
-        self._store_pre_constraint_spine_lower_rot(2, self.waistBone)
-        self._store_pre_constraint_spine_lower_rot(3, self.hipBone)
-        self._store_pre_constraint_spine_lower_rot(4, self.leftHipBone)
-        self._store_pre_constraint_spine_lower_rot(5, self.rightHipBone)
-        self._store_pre_constraint_spine_lower_rot(6, self.leftUpperLegBone)
-        self._store_pre_constraint_spine_lower_rot(7, self.rightUpperLegBone)
-        self._store_pre_constraint_spine_lower_rot(8, self.leftLowerLegBone)
-        self._store_pre_constraint_spine_lower_rot(9, self.rightLowerLegBone)
-        self._store_pre_constraint_spine_lower_rot(10, self.leftFootBone)
-        self._store_pre_constraint_spine_lower_rot(11, self.rightFootBone)
+        buf = self._preConstraintSpineLowerLocalRots
+        buf[0] = self.upperChestBone.headNode.localTransform.rotation
+        buf[1] = self.chestBone.headNode.localTransform.rotation
+        buf[2] = self.waistBone.headNode.localTransform.rotation
+        buf[3] = self.hipBone.headNode.localTransform.rotation
+        buf[4] = self.leftHipBone.headNode.localTransform.rotation
+        buf[5] = self.rightHipBone.headNode.localTransform.rotation
+        buf[6] = self.leftUpperLegBone.headNode.localTransform.rotation
+        buf[7] = self.rightUpperLegBone.headNode.localTransform.rotation
+        buf[8] = self.leftLowerLegBone.headNode.localTransform.rotation
+        buf[9] = self.rightLowerLegBone.headNode.localTransform.rotation
+        buf[10] = self.leftFootBone.headNode.localTransform.rotation
+        buf[11] = self.rightFootBone.headNode.localTransform.rotation
         self._preConstraintSpineLowerSaved = True
 
     def copyPreConstraintSpineRotOrCurrent(
@@ -2787,18 +2854,13 @@ class HumanSkeleton:
     ) -> None:
         # HumanSkeleton.kt L1854-1868
         if self.enforceConstraints and self._preConstraintSpineLowerSaved:
-            o = slot << 2
-            buf = self._preConstraintSpineLowerLocalRots
-            out[outOff] = float(buf[o])
-            out[outOff + 1] = float(buf[o + 1])
-            out[outOff + 2] = float(buf[o + 2])
-            out[outOff + 3] = float(buf[o + 3])
+            q = self._preConstraintSpineLowerLocalRots[slot]
         else:
-            q = bone.getLocalRotation()
-            out[outOff] = q.w
-            out[outOff + 1] = q.x
-            out[outOff + 2] = q.y
-            out[outOff + 3] = q.z
+            q = bone.headNode.localTransform.rotation
+        out[outOff] = q.w
+        out[outOff + 1] = q.x
+        out[outOff + 2] = q.y
+        out[outOff + 3] = q.z
 
     def restorePreConstraintSpineRot(self, slot: int, bone: Bone) -> None:
         # HumanSkeleton.kt L1870-1873
@@ -2950,50 +3012,113 @@ class HumanSkeleton:
 
     @staticmethod
     def extendedKneeYawRoll(knee: Quaternion, ankle: Quaternion) -> Quaternion:
-        # HumanSkeleton.kt L2043-2047
-        r = knee.inv() * ankle
-        c = Quaternion(r.w, -r.x, 0.0, 0.0)
-        return (knee * r * c).unit()
+        # HumanSkeleton.kt L2043-2047 (scalarized, zero temp allocs)
+        kw = knee.w
+        kx = knee.x
+        ky = knee.y
+        kz = knee.z
+        klsq = kw * kw + kx * kx + ky * ky + kz * kz
+        if klsq == 0.0:
+            return _Q_NULL
+        ikw = kw / klsq
+        ikx = -kx / klsq
+        iky = -ky / klsq
+        ikz = -kz / klsq
+        aw = ankle.w
+        ax = ankle.x
+        ay = ankle.y
+        az = ankle.z
+        # r = knee.inv() * ankle
+        rw = ikw * aw - ikx * ax - iky * ay - ikz * az
+        rx = ikx * aw + ikw * ax - ikz * ay + iky * az
+        ry = iky * aw + ikz * ax + ikw * ay - ikx * az
+        rz = ikz * aw - iky * ax + ikx * ay + ikw * az
+        # kr = knee * r
+        krw = kw * rw - kx * rx - ky * ry - kz * rz
+        krx = kx * rw + kw * rx - kz * ry + ky * rz
+        kry = ky * rw + kz * rx + kw * ry - kx * rz
+        krz = kz * rw - ky * rx + kx * ry + kw * rz
+        # c = (rw, -rx, 0, 0); out = (kr * c).unit()
+        cx = -rx
+        ow = krw * rw - krx * cx
+        ox = krx * rw + krw * cx
+        oy = kry * rw + krz * cx
+        oz = krz * rw - kry * cx
+        m = _sqrt(ow * ow + ox * ox + oy * oy + oz * oz)
+        if m == 0.0:
+            return _Q_NULL
+        im = 1.0 / m
+        return _mk_quat(ow * im, ox * im, oy * im, oz * im)
 
     @staticmethod
     def extendedPelvisYawRoll(
         leftKnee: Quaternion, rightKnee: Quaternion, hip: Quaternion
     ) -> Quaternion:
-        # HumanSkeleton.kt L2058-2070
-        r = hip.inv() * (leftKnee + rightKnee.twinNearest(leftKnee))
-        c = Quaternion(r.w, -r.x, 0.0, 0.0)
-        return (hip * r * c).unit()
+        # HumanSkeleton.kt L2058-2070 (scalarized, zero temp allocs)
+        lw, lx, ly, lz = leftKnee.w, leftKnee.x, leftKnee.y, leftKnee.z
+        rw0, rx0, ry0, rz0 = rightKnee.w, rightKnee.x, rightKnee.y, rightKnee.z
+        if (rw0 * lw + rx0 * lx + ry0 * ly + rz0 * lz) < 0.0:
+            aw, ax, ay, az = lw - rw0, lx - rx0, ly - ry0, lz - rz0
+        else:
+            aw, ax, ay, az = lw + rw0, lx + rx0, ly + ry0, lz + rz0
+        hw, hx, hy, hz = hip.w, hip.x, hip.y, hip.z
+        hlsq = hw * hw + hx * hx + hy * hy + hz * hz
+        if hlsq == 0.0:
+            return _Q_NULL
+        ihw = hw / hlsq
+        ihx = -hx / hlsq
+        ihy = -hy / hlsq
+        ihz = -hz / hlsq
+        rw = ihw * aw - ihx * ax - ihy * ay - ihz * az
+        rx = ihx * aw + ihw * ax - ihz * ay + ihy * az
+        ry = ihy * aw + ihz * ax + ihw * ay - ihx * az
+        rz = ihz * aw - ihy * ax + ihx * ay + ihw * az
+        hrw = hw * rw - hx * rx - hy * ry - hz * rz
+        hrx = hx * rw + hw * rx - hz * ry + hy * rz
+        hry = hy * rw + hz * rx + hw * ry - hx * rz
+        hrz = hz * rw - hy * rx + hx * ry + hw * rz
+        cx = -rx
+        ow = hrw * rw - hrx * cx
+        ox = hrx * rw + hrw * cx
+        oy = hry * rw + hrz * cx
+        oz = hrz * rw - hry * cx
+        m = _sqrt(ow * ow + ox * ox + oy * oy + oz * oz)
+        if m == 0.0:
+            return _Q_NULL
+        im = 1.0 / m
+        return _mk_quat(ow * im, ox * im, oy * im, oz * im)
 
     def updateComputedTrackers(self, now_ns: Optional[int] = None) -> None:
         # HumanSkeleton.kt L2073-2096
         self._preConstraintArmSavedMask = 0
         self._preConstraintSpineLowerSaved = False
-        self._update_computed_tracker(self.computedHeadTracker, self.headTrackerBone, now_ns)
-        self._update_computed_tracker(self.computedChestTracker, self.chestTrackerBone, now_ns)
-        self._update_computed_tracker(self.computedHipTracker, self.hipTrackerBone, now_ns)
+        t_ns = _monotonic_ns() if now_ns is None else now_ns
+        self._update_computed_tracker(self.computedHeadTracker, self.headTrackerBone, t_ns)
+        self._update_computed_tracker(self.computedChestTracker, self.chestTrackerBone, t_ns)
+        self._update_computed_tracker(self.computedHipTracker, self.hipTrackerBone, t_ns)
         self._update_computed_tracker(
-            self.computedLeftKneeTracker, self.leftKneeTrackerBone, now_ns
+            self.computedLeftKneeTracker, self.leftKneeTrackerBone, t_ns
         )
         self._update_computed_tracker(
-            self.computedRightKneeTracker, self.rightKneeTrackerBone, now_ns
+            self.computedRightKneeTracker, self.rightKneeTrackerBone, t_ns
         )
         self._update_computed_tracker(
-            self.computedLeftFootTracker, self.leftFootTrackerBone, now_ns
+            self.computedLeftFootTracker, self.leftFootTrackerBone, t_ns
         )
         self._update_computed_tracker(
-            self.computedRightFootTracker, self.rightFootTrackerBone, now_ns
+            self.computedRightFootTracker, self.rightFootTrackerBone, t_ns
         )
         self._update_computed_tracker(
-            self.computedLeftElbowTracker, self.leftElbowTrackerBone, now_ns
+            self.computedLeftElbowTracker, self.leftElbowTrackerBone, t_ns
         )
         self._update_computed_tracker(
-            self.computedRightElbowTracker, self.rightElbowTrackerBone, now_ns
+            self.computedRightElbowTracker, self.rightElbowTrackerBone, t_ns
         )
         self._update_computed_tracker(
-            self.computedLeftHandTracker, self.leftHandTrackerBone, now_ns
+            self.computedLeftHandTracker, self.leftHandTrackerBone, t_ns
         )
         self._update_computed_tracker(
-            self.computedRightHandTracker, self.rightHandTrackerBone, now_ns
+            self.computedRightHandTracker, self.rightHandTrackerBone, t_ns
         )
 
     @staticmethod
@@ -3004,10 +3129,13 @@ class HumanSkeleton:
     ) -> None:
         if computedTracker is None:
             return
-        computedTracker.position = trackerBone.getTailPosition()
-        computedTracker.setRotation(
-            trackerBone.getGlobalRotation() * trackerBone.rotationOffset.inv()
-        )
+        computedTracker.position = trackerBone.tailNode.worldTransform.translation
+        grot = trackerBone.headNode.worldTransform.rotation
+        ro = trackerBone.rotationOffset
+        if ro is _Q_ID or (ro.w == 1.0 and ro.x == 0.0 and ro.y == 0.0 and ro.z == 0.0):
+            computedTracker._rotation = grot
+        else:
+            computedTracker._rotation = grot * ro.inv()
         computedTracker.dataTick(now_ns=now_ns)
         computedTracker.updateDerivedVelocity(now_ns=now_ns)
 

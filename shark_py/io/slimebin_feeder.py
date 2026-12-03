@@ -24,7 +24,23 @@ from typing import Any, Callable, Iterator, Sequence
 import numpy as np
 
 from ..shark.ik_math import RAD_TO_DEG, quat_to_mat3_batch_xyzw
-from ..slimevr.math_quat import Quaternion, Vector3
+from ..slimevr.math_quat import Quaternion, Vector3, _mk_quat, _mk_v3
+
+_Q_ID = Quaternion.IDENTITY
+_V3_NULL = Vector3.NULL
+_sqrt = math.sqrt
+_isfinite = math.isfinite
+_floor = math.floor
+
+# Precompiled binary structs for zero-overhead per-frame unpack / pack
+_HR1_FEED_STRUCT = struct.Struct("<qqIi" + "8f" * 3 + "12f" * 9)  # 552 B prefix of 776 B record
+_hr1_unpack_from = _HR1_FEED_STRUCT.unpack_from
+_LV2_FRAME_STRUCT = struct.Struct("<dii180f9f9fiifi48f9f7f9f9f9f9f15ff")  # 1,288 B exact
+_lv2_pack_into = _LV2_FRAME_STRUCT.pack_into
+_ZERO_9F: tuple[float, ...] = (0.0,) * 9
+_ZERO_7F: tuple[float, ...] = (0.0,) * 7
+_ZERO_48F: tuple[float, ...] = (0.0,) * 48
+_ZERO_15F: tuple[float, ...] = (0.0,) * 15
 
 # ---------------------------------------------------------------------------
 # SLIMEHR1 binary format constants & structured NumPy dtypes
@@ -1213,6 +1229,129 @@ def _bone_rot_offset(bone: Any) -> Quaternion:
     )
 
 
+def _resolve_dump_bones(skeleton: Any) -> tuple[tuple[Any, Any, Any], ...]:
+    out: list[tuple[Any, Any, Any]] = []
+    for attr_pair in _DUMP_BONE_ATTRS:
+        bone = _get_attr_any(skeleton, attr_pair)
+        if bone is not None and hasattr(bone, "headNode"):
+            out.append((bone, bone.headNode.worldTransform, bone.tailNode.worldTransform))
+        else:
+            out.append((bone, None, None))
+    return tuple(out)
+
+
+def _resolve_computed_leg_pairs(skeleton: Any) -> tuple[tuple[Any, Any, Any], ...]:
+    out: list[tuple[Any, Any, Any]] = []
+    for trk_attrs, bone_attrs in _COMPUTED_LEG_ATTRS:
+        trk = _get_attr_any(skeleton, trk_attrs)
+        bone = _get_attr_any(skeleton, bone_attrs)
+        twt = bone.tailNode.worldTransform if (bone is not None and hasattr(bone, "tailNode")) else None
+        out.append((trk, bone, twt))
+    return tuple(out)
+
+
+def _fill_dump_bones_into_list(
+    bones: tuple[tuple[Any, Any, Any], ...], dst: list[float], off: int
+) -> None:
+    """Fill 180 bone floats into ``dst[off : off + 180]`` (zero NumPy/hasattr overhead)."""
+    q_id = _Q_ID
+    sqrt = _sqrt
+    isfinite = _isfinite
+    base = off
+    for bone, hwt, twt in bones:
+        if bone is None:
+            dst[base] = 0.0
+            dst[base + 1] = 0.0
+            dst[base + 2] = 0.0
+            dst[base + 3] = 0.0
+            dst[base + 4] = 0.0
+            dst[base + 5] = 0.0
+            dst[base + 6] = 0.0
+            dst[base + 7] = 0.0
+            dst[base + 8] = 0.0
+            dst[base + 9] = 1.0
+            base += 10
+            continue
+        if hwt is not None:
+            hp = hwt.translation
+            tp = twt.translation
+            gq = hwt.rotation
+            oq = bone.rotationOffset
+        else:
+            hp = _bone_head_pos(bone)
+            tp = _bone_tail_pos(bone)
+            gq = _bone_global_rot(bone)
+            oq = _bone_rot_offset(bone)
+        gx = gq.x
+        gy = gq.y
+        gz = gq.z
+        gw = gq.w
+        if oq is q_id or (oq.w == 1.0 and oq.x == 0.0 and oq.y == 0.0 and oq.z == 0.0):
+            qx, qy, qz, qw = gx, gy, gz, gw
+        else:
+            ox = oq.x
+            oy = oq.y
+            oz = oq.z
+            ow = oq.w
+            qw = gw * ow + gx * ox + gy * oy + gz * oz
+            qx = -gw * ox + gx * ow - gy * oz + gz * oy
+            qy = -gw * oy + gx * oz + gy * ow - gz * ox
+            qz = -gw * oz - gx * oy + gy * ox + gz * ow
+        n2 = qw * qw + qx * qx + qy * qy + qz * qz
+        if n2 > 1e-12 and isfinite(n2):
+            inv = 1.0 / sqrt(n2)
+            qx *= inv
+            qy *= inv
+            qz *= inv
+            qw *= inv
+        else:
+            qx = 0.0
+            qy = 0.0
+            qz = 0.0
+            qw = 1.0
+        dst[base] = hp.x
+        dst[base + 1] = hp.y
+        dst[base + 2] = hp.z
+        dst[base + 3] = tp.x
+        dst[base + 4] = tp.y
+        dst[base + 5] = tp.z
+        dst[base + 6] = qx
+        dst[base + 7] = qy
+        dst[base + 8] = qz
+        dst[base + 9] = qw
+        base += 10
+
+
+def _fill_computed_leg_pos_into_list(
+    pairs: tuple[tuple[Any, Any, Any], ...], dst: list[float], off: int
+) -> None:
+    """Fill 15 computed leg position floats into ``dst[off : off + 15]``."""
+    isfinite = _isfinite
+    base = off
+    for trk, bone, twt in pairs:
+        pos = None
+        if trk is not None:
+            pos = getattr(trk, "position", None)
+            if pos is None:
+                pos = _call_or_get(trk, ("get_position", "getPosition"))
+        if (
+            pos is None
+            or not isfinite(pos.x)
+            or not isfinite(pos.y)
+            or not isfinite(pos.z)
+        ):
+            if twt is not None:
+                pos = twt.translation
+            elif bone is not None:
+                pos = _bone_tail_pos(bone)
+            else:
+                pos = _V3_NULL
+        dst[base] = pos.x
+        dst[base + 1] = pos.y
+        dst[base + 2] = pos.z
+        base += 3
+
+
 def extract_dump_bones(skeleton: Any, out: np.ndarray | None = None) -> np.ndarray:
     """Extract exact ``(18, 10)`` float32 bone array matching ``EtalonReplayRunner.writeLivePoseFrame`` (L4243-4287).
 
@@ -1220,6 +1359,9 @@ def extract_dump_bones(skeleton: Any, out: np.ndarray | None = None) -> np.ndarr
     where ``q = (bone.getGlobalRotation() * bone.rotationOffset.inv()).unit()``.
     """
     arr = np.empty((N_DUMP_BONES, 10), dtype=np.float32) if out is None else out
+    q_id = _Q_ID
+    sqrt = _sqrt
+    isfinite = _isfinite
     for idx, attr_pair in enumerate(_DUMP_BONE_ATTRS):
         bone = _get_attr_any(skeleton, attr_pair)
         if bone is None:
@@ -1227,20 +1369,30 @@ def extract_dump_bones(skeleton: Any, out: np.ndarray | None = None) -> np.ndarr
             arr[idx, 6:9] = 0.0
             arr[idx, 9] = 1.0
             continue
-        hp = _bone_head_pos(bone)
-        tp = _bone_tail_pos(bone)
-        gq = _bone_global_rot(bone)
-        oq = _bone_rot_offset(bone)
+        hn = getattr(bone, "headNode", None)
+        if hn is not None:
+            hwt = hn.worldTransform
+            hp = hwt.translation
+            tp = bone.tailNode.worldTransform.translation
+            gq = hwt.rotation
+            oq = bone.rotationOffset
+        else:
+            hp = _bone_head_pos(bone)
+            tp = _bone_tail_pos(bone)
+            gq = _bone_global_rot(bone)
+            oq = _bone_rot_offset(bone)
         gx, gy, gz, gw = gq.x, gq.y, gq.z, gq.w
-        ox, oy, oz, ow = oq.x, oq.y, oq.z, oq.w
-        # q = gq * oq.inv() (assuming unit rotationOffset, normalized below; L4264-4275)
-        qw = gw * ow + gx * ox + gy * oy + gz * oz
-        qx = -gw * ox + gx * ow - gy * oz + gz * oy
-        qy = -gw * oy + gx * oz + gy * ow - gz * ox
-        qz = -gw * oz - gx * oy + gy * ox + gz * ow
+        if oq is q_id or (oq.w == 1.0 and oq.x == 0.0 and oq.y == 0.0 and oq.z == 0.0):
+            qx, qy, qz, qw = gx, gy, gz, gw
+        else:
+            ox, oy, oz, ow = oq.x, oq.y, oq.z, oq.w
+            qw = gw * ow + gx * ox + gy * oy + gz * oz
+            qx = -gw * ox + gx * ow - gy * oz + gz * oy
+            qy = -gw * oy + gx * oz + gy * ow - gz * ox
+            qz = -gw * oz - gx * oy + gy * ox + gz * ow
         n2 = qw * qw + qx * qx + qy * qy + qz * qz
-        if n2 > 1e-12 and math.isfinite(n2):
-            inv = 1.0 / math.sqrt(n2)
+        if n2 > 1e-12 and isfinite(n2):
+            inv = 1.0 / sqrt(n2)
             qx *= inv
             qy *= inv
             qz *= inv
@@ -1264,17 +1416,26 @@ def extract_dump_bones(skeleton: Any, out: np.ndarray | None = None) -> np.ndarr
 def extract_computed_leg_pos(skeleton: Any, out: np.ndarray | None = None) -> np.ndarray:
     """Extract exact ``(5, 3)`` float32 leg positions matching ``EtalonReplayRunner.java:4195-4203, 4359-4362``."""
     arr = np.empty((N_COMPUTED_LEG_POS, 3), dtype=np.float32) if out is None else out
+    isfinite = _isfinite
     for idx, (trk_attrs, bone_attrs) in enumerate(_COMPUTED_LEG_ATTRS):
         trk = _get_attr_any(skeleton, trk_attrs)
-        pos = _call_or_get(trk, ("get_position", "getPosition", "position")) if trk is not None else None
+        pos = None
+        if trk is not None:
+            pos = getattr(trk, "position", None)
+            if pos is None:
+                pos = _call_or_get(trk, ("get_position", "getPosition"))
         if (
             pos is None
-            or not math.isfinite(pos.x)
-            or not math.isfinite(pos.y)
-            or not math.isfinite(pos.z)
+            or not isfinite(pos.x)
+            or not isfinite(pos.y)
+            or not isfinite(pos.z)
         ):
             bone = _get_attr_any(skeleton, bone_attrs)
-            pos = _bone_tail_pos(bone) if bone is not None else Vector3.NULL
+            if bone is not None:
+                tn = getattr(bone, "tailNode", None)
+                pos = tn.worldTransform.translation if tn is not None else _bone_tail_pos(bone)
+            else:
+                pos = _V3_NULL
         arr[idx, 0] = pos.x
         arr[idx, 1] = pos.y
         arr[idx, 2] = pos.z
@@ -1296,10 +1457,14 @@ class SlimeLv2Writer:
         self.layout: int = int(layout)
         self.stride: int = int(stride)
         self._chunk_cap: int = max(1, int(chunk_frames))
-        self._buf: np.ndarray = np.zeros(self._chunk_cap, dtype=SLIMELV2_REC_DTYPE)
+        self._raw_buf: bytearray = bytearray(self._chunk_cap * SLIMELV2_RECORD_BYTES)
+        self._pack_args: list[Any] = [0.0] * 321
         self._buf_len: int = 0
         self.frames_written: int = 0
         self._fp: Any = None
+        self._cached_skel_ref: Any = None
+        self._cached_bones: tuple[Any, ...] = ()
+        self._cached_leg_pairs: tuple[tuple[Any, Any, Any], ...] = ()
 
     def open(self) -> SlimeLv2Writer:
         if self._fp is not None:
@@ -1313,7 +1478,7 @@ class SlimeLv2Writer:
 
     def flush(self) -> None:
         if self._fp is not None and self._buf_len > 0:
-            self._fp.write(self._buf[: self._buf_len].tobytes())
+            self._fp.write(memoryview(self._raw_buf)[: self._buf_len * SLIMELV2_RECORD_BYTES])
             self._buf_len = 0
 
     def close(self) -> None:
@@ -1323,12 +1488,140 @@ class SlimeLv2Writer:
             finally:
                 self._fp.close()
                 self._fp = None
+        self._cached_skel_ref = None
+        self._cached_bones = ()
+        self._cached_leg_pairs = ()
 
     def __enter__(self) -> SlimeLv2Writer:
         return self.open()
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
+
+    def write_replay_frame(
+        self,
+        *,
+        t_s: float,
+        frame_idx: int,
+        rc: int,
+        skeleton: Any,
+        applied_yaw_deg: Sequence[float] | np.ndarray | None,
+        target_yaw_deg: Sequence[float] | np.ndarray | None,
+        ah_state_code: int,
+        live_flags: int,
+        floor_gain: float,
+        n_green: int,
+        u_hat_edges8: Sequence[Any] | None,
+        edge_min_eig: Sequence[float] | np.ndarray | None,
+        online_mount_deg: Sequence[float] | np.ndarray | None,
+        seated_applied_deg: Sequence[float] | np.ndarray | None,
+        seated_est_dpm: Sequence[float] | np.ndarray | None,
+        hd_weight: Sequence[float] | np.ndarray | None,
+        svf_node_info: Sequence[float] | np.ndarray | None,
+        leg_tweaks_blend: float,
+    ) -> None:
+        """Fast direct-to-bytearray ``SLIMELV2`` frame writer (zero per-frame NumPy allocs)."""
+        if self._fp is None:
+            raise RuntimeError("SlimeLv2Writer is not open")
+
+        if skeleton is not self._cached_skel_ref:
+            self._cached_skel_ref = skeleton
+            self._cached_bones = _resolve_dump_bones(skeleton)
+            self._cached_leg_pairs = _resolve_computed_leg_pairs(skeleton)
+
+        args = self._pack_args
+        args[0] = float(t_s)
+        args[1] = int(frame_idx)
+        args[2] = int(rc)
+        # [3..183): 180 bone floats
+        _fill_dump_bones_into_list(self._cached_bones, args, 3)
+
+        # [183..192): applied_yaw_deg (9)
+        if applied_yaw_deg is None:
+            args[183:192] = _ZERO_9F
+        else:
+            for k in range(9):
+                args[183 + k] = float(applied_yaw_deg[k])
+        # [192..201): target_yaw_deg (9)
+        if target_yaw_deg is None:
+            args[192:201] = _ZERO_9F
+        else:
+            for k in range(9):
+                args[192 + k] = float(target_yaw_deg[k])
+
+        args[201] = int(ah_state_code)
+        args[202] = int(live_flags)
+        args[203] = float(floor_gain)
+        args[204] = int(n_green)
+
+        # [205..253): u_hat_live (8 x 6 = 48)
+        if u_hat_edges8 is None:
+            args[205:253] = _ZERO_48F
+        else:
+            p = 205
+            for e_i in range(8):
+                ue = u_hat_edges8[e_i]
+                args[p] = float(ue[0])
+                args[p + 1] = float(ue[1])
+                args[p + 2] = float(ue[2])
+                args[p + 3] = float(ue[3])
+                args[p + 4] = float(ue[4])
+                args[p + 5] = float(ue[5])
+                p += 6
+
+        # [253..262): edge_min_eig (9)
+        if edge_min_eig is None:
+            args[253:262] = _ZERO_9F
+        else:
+            for k in range(9):
+                args[253 + k] = float(edge_min_eig[k])
+
+        # [262..269): online_mount_deg (7)
+        if online_mount_deg is None:
+            args[262:269] = _ZERO_7F
+        else:
+            for k in range(7):
+                args[262 + k] = float(online_mount_deg[k])
+
+        # [269..278): seated_applied_deg (9)
+        if seated_applied_deg is None:
+            args[269:278] = _ZERO_9F
+        else:
+            n_sa = len(seated_applied_deg)
+            for k in range(9):
+                args[269 + k] = float(seated_applied_deg[k]) if k < n_sa else 0.0
+
+        # [278..287): seated_est_dpm (9)
+        if seated_est_dpm is None:
+            args[278:287] = _ZERO_9F
+        else:
+            n_se = len(seated_est_dpm)
+            for k in range(9):
+                args[278 + k] = float(seated_est_dpm[k]) if k < n_se else 0.0
+
+        # [287..296): hd_weight (9)
+        if hd_weight is None:
+            args[287:296] = _ZERO_9F
+        else:
+            for k in range(9):
+                args[287 + k] = float(hd_weight[k])
+
+        # [296..305): svf_node_info (9)
+        if svf_node_info is None:
+            args[296:305] = _ZERO_9F
+        else:
+            for k in range(9):
+                args[296 + k] = float(svf_node_info[k])
+
+        # [305..320): computed_leg_pos (15)
+        _fill_computed_leg_pos_into_list(self._cached_leg_pairs, args, 305)
+        args[320] = float(leg_tweaks_blend)
+
+        _lv2_pack_into(self._raw_buf, self._buf_len * SLIMELV2_RECORD_BYTES, *args)
+        self._buf_len += 1
+        self.frames_written += 1
+        if self._buf_len >= self._chunk_cap:
+            self.flush()
 
     def write_frame(
         self,
@@ -1355,28 +1648,68 @@ class SlimeLv2Writer:
     ) -> None:
         if self._fp is None:
             raise RuntimeError("SlimeLv2Writer is not open")
-        idx = self._buf_len
-        rec = self._buf[idx]
-        rec["t_s"] = float(t_s)
-        rec["frame_idx"] = int(frame_idx)
-        rec["rc"] = int(rc)
-        rec["bones"] = bones
-        rec["applied_yaw_deg"] = 0.0 if applied_yaw_deg is None else applied_yaw_deg
-        rec["target_yaw_deg"] = 0.0 if target_yaw_deg is None else target_yaw_deg
-        rec["ah_state_code"] = int(ah_state_code)
-        rec["live_flags"] = int(live_flags)
-        rec["floor_gain"] = float(floor_gain)
-        rec["n_green"] = int(n_green)
-        rec["u_hat_live"] = 0.0 if u_hat_live is None else u_hat_live
-        rec["edge_min_eig"] = 0.0 if edge_min_eig is None else edge_min_eig
-        rec["online_mount_deg"] = 0.0 if online_mount_deg is None else online_mount_deg
-        rec["seated_applied_deg"] = 0.0 if seated_applied_deg is None else seated_applied_deg
-        rec["seated_est_dpm"] = 0.0 if seated_est_dpm is None else seated_est_dpm
-        rec["hd_weight"] = 0.0 if hd_weight is None else hd_weight
-        rec["svf_node_info"] = 0.0 if svf_node_info is None else svf_node_info
-        rec["computed_leg_pos"] = 0.0 if computed_leg_pos is None else computed_leg_pos
-        rec["leg_tweaks_blend"] = float(leg_tweaks_blend)
+        args = self._pack_args
+        args[0] = float(t_s)
+        args[1] = int(frame_idx)
+        args[2] = int(rc)
+        args[3:183] = np.asarray(bones, dtype=np.float32).reshape(180).tolist()
+        args[183:192] = (
+            _ZERO_9F
+            if applied_yaw_deg is None
+            else np.asarray(applied_yaw_deg, dtype=np.float32).reshape(9).tolist()
+        )
+        args[192:201] = (
+            _ZERO_9F
+            if target_yaw_deg is None
+            else np.asarray(target_yaw_deg, dtype=np.float32).reshape(9).tolist()
+        )
+        args[201] = int(ah_state_code)
+        args[202] = int(live_flags)
+        args[203] = float(floor_gain)
+        args[204] = int(n_green)
+        args[205:253] = (
+            _ZERO_48F
+            if u_hat_live is None
+            else np.asarray(u_hat_live, dtype=np.float32).reshape(48).tolist()
+        )
+        args[253:262] = (
+            _ZERO_9F
+            if edge_min_eig is None
+            else np.asarray(edge_min_eig, dtype=np.float32).reshape(9).tolist()
+        )
+        args[262:269] = (
+            _ZERO_7F
+            if online_mount_deg is None
+            else np.asarray(online_mount_deg, dtype=np.float32).reshape(7).tolist()
+        )
+        args[269:278] = (
+            _ZERO_9F
+            if seated_applied_deg is None
+            else np.asarray(seated_applied_deg, dtype=np.float32).reshape(9).tolist()
+        )
+        args[278:287] = (
+            _ZERO_9F
+            if seated_est_dpm is None
+            else np.asarray(seated_est_dpm, dtype=np.float32).reshape(9).tolist()
+        )
+        args[287:296] = (
+            _ZERO_9F
+            if hd_weight is None
+            else np.asarray(hd_weight, dtype=np.float32).reshape(9).tolist()
+        )
+        args[296:305] = (
+            _ZERO_9F
+            if svf_node_info is None
+            else np.asarray(svf_node_info, dtype=np.float32).reshape(9).tolist()
+        )
+        args[305:320] = (
+            _ZERO_15F
+            if computed_leg_pos is None
+            else np.asarray(computed_leg_pos, dtype=np.float32).reshape(15).tolist()
+        )
+        args[320] = float(leg_tweaks_blend)
 
+        _lv2_pack_into(self._raw_buf, self._buf_len * SLIMELV2_RECORD_BYTES, *args)
         self._buf_len += 1
         self.frames_written += 1
         if self._buf_len >= self._chunk_cap:
@@ -1517,19 +1850,20 @@ class FrameStep:
 def _norm_quat_xyzw(x: float, y: float, z: float, w: float) -> Quaternion:
     """Exact mirror of ``EtalonReplayRunner.normQuatXyzwInto`` (L4109-4117) -> ``Quaternion(w, x, y, z)``."""
     n2 = x * x + y * y + z * z + w * w
-    if n2 <= 1e-12 or not math.isfinite(n2):
-        return Quaternion.IDENTITY
-    inv = 1.0 / math.sqrt(n2)
-    return Quaternion(w * inv, x * inv, y * inv, z * inv)
+    if n2 <= 1e-12 or not _isfinite(n2):
+        return _Q_ID
+    inv = 1.0 / _sqrt(n2)
+    return _mk_quat(w * inv, x * inv, y * inv, z * inv)
 
 
 def _compute_last_tick_ns(connected: bool, age_ms: float, now_ns: int) -> int:
     """Exact mirror of ``EtalonReplayRunner.setTrackerPose/setImuTracker`` tick logic (L4017-4034)."""
     if connected:
         if age_ms >= 0.0:
-            return now_ns - int(math.floor(age_ms * 1_000_000.0 + 0.5))
+            return now_ns - int(_floor(age_ms * 1_000_000.0 + 0.5))
         return 0
-    return max(1, now_ns - 1_000_000_000)
+    v = now_ns - 1_000_000_000
+    return v if v > 1 else 1
 
 
 class _TrackerAdapter:
@@ -1672,6 +2006,17 @@ class SlimebinFeeder:
         self._r_hand_adp: _TrackerAdapter | None = None
         self._imu_skel_adp: list[_TrackerAdapter] = []
         self._imu_raw_adp: list[_TrackerAdapter] = []
+        self._fast_trackers: bool = False
+        self._status_ok: Any = "OK"
+        self._status_disc: Any = "DISCONNECTED"
+
+        # Contiguous uint8 view for fast struct.unpack_from without holding a PEP-3118 lock
+        recs = recording.records
+        self._raw_u8: np.ndarray | None = (
+            recs.view(np.uint8)
+            if (recs.ndim == 1 and recs.dtype == SLIMEHR1_REC_DTYPE and recs.flags.c_contiguous)
+            else None
+        )
 
         # Per-session replay cursor state (zero module-level globals)
         self._t0_ns: int = recording.prescan.t0_ns
@@ -1682,10 +2027,16 @@ class SlimebinFeeder:
         self._cur_psi: np.ndarray = self._identity_psi.copy()
         self._cur_cos_psi: np.ndarray = np.ones(N_IMU, dtype=np.float64)
         self._cur_sin_psi: np.ndarray = np.zeros(N_IMU, dtype=np.float64)
+        self._cur_cos_psi_list: list[float] = [1.0] * N_IMU
+        self._cur_sin_psi_list: list[float] = [0.0] * N_IMU
 
         # Pre-allocated per-frame working buffers (pure NumPy, zero per-frame allocations)
         self.a_world: np.ndarray = np.zeros((N_IMU, 3), dtype=np.float64)
+        self._a_world_flat: np.ndarray = self.a_world.ravel()
         self.age_ms_9: np.ndarray = np.zeros(N_IMU, dtype=np.float64)
+        self._active_imu_flags: tuple[bool, ...] = tuple(
+            (not self.is_six_tracker) or (j not in ABSENT_6T_SLOTS) for j in range(N_IMU)
+        )
 
     # -- Companion .meta.json helpers ----------------------------------------
 
@@ -1900,6 +2251,18 @@ class SlimebinFeeder:
         self._imu_raw_adp = [
             _TrackerAdapter(t, status_ok, status_disconnected) for t in self.imu_raw
         ]
+        self._status_ok = status_ok
+        self._status_disc = status_disconnected
+        from ..slimevr.tracker import Tracker as _SlimeTracker
+
+        all_bound: list[Any] = [head_tracker]
+        if l_hand_tracker is not None:
+            all_bound.append(l_hand_tracker)
+        if r_hand_tracker is not None:
+            all_bound.append(r_hand_tracker)
+        all_bound.extend(self.imu_skel)
+        all_bound.extend(self.imu_raw)
+        self._fast_trackers = all(type(t) is _SlimeTracker for t in all_bound)
 
     def attach_to_skeleton(self, skeleton: Any) -> None:
         """Attach ``skel_trackers`` and register ``unassigned_hands`` fallback on ``skeleton``."""
@@ -1929,6 +2292,8 @@ class SlimebinFeeder:
         self._cur_psi[:] = 0.0
         self._cur_cos_psi[:] = 1.0
         self._cur_sin_psi[:] = 0.0
+        self._cur_cos_psi_list = [1.0] * N_IMU
+        self._cur_sin_psi_list = [0.0] * N_IMU
         self.a_world[:] = 0.0
         self.age_ms_9[:] = 0.0
 
@@ -1937,6 +2302,8 @@ class SlimebinFeeder:
         self._cur_psi[:] = psi
         self._cur_cos_psi[:] = np.cos(psi)
         self._cur_sin_psi[:] = np.sin(psi)
+        self._cur_cos_psi_list = self._cur_cos_psi.tolist()
+        self._cur_sin_psi_list = self._cur_sin_psi.tolist()
 
     def feed_frame(
         self,
@@ -1948,13 +2315,24 @@ class SlimebinFeeder:
         if self._head_adp is None:
             raise RuntimeError("No trackers bound; call create_trackers() or bind_trackers() first")
 
-        rec = self.recording.records[frame_idx]
-        now_ns = int(rec["nano_time"])
-        wall_ms = int(rec["wall_ms"])
-        flags = int(rec["flags"])
-        rc = int(rec["reset_counter"])
+        raw_u8 = self._raw_u8
+        if raw_u8 is not None:
+            u = _hr1_unpack_from(raw_u8, frame_idx * SLIMEHR1_RECORD_BYTES)
+            now_ns: int = u[0]
+            wall_ms: int = u[1]
+            flags: int = u[2]
+            rc: int = u[3]
+        else:
+            rec = self.recording.records[frame_idx]
+            now_ns = int(rec["nano_time"])
+            wall_ms = int(rec["wall_ms"])
+            flags = int(rec["flags"])
+            rc = int(rec["reset_counter"])
+            u = None
+
         t_s = (now_ns - self._t0_ns) * 1e-9
-        dt_s = (now_ns - self._prev_ns) * 1e-9 if self._prev_ns != 0 else 0.0
+        prev_ns = self._prev_ns
+        dt_s = (now_ns - prev_ns) * 1e-9 if prev_ns != 0 else 0.0
         self._prev_ns = now_ns
 
         reset_event: ResetEvent | None = None
@@ -1978,14 +2356,192 @@ class SlimebinFeeder:
             if on_reset is not None:
                 on_reset(reset_event)
 
-        # Native devices (HEAD, LEFT_HAND, RIGHT_HAND)
+        if u is not None and self._fast_trackers:
+            mk_v3 = _mk_v3
+            mk_q = _mk_quat
+            q_id = _Q_ID
+            sqrt = _sqrt
+            isfinite = _isfinite
+            floor = _floor
+            st_ok = self._status_ok
+            st_disc = self._status_disc
+            disc_tick = now_ns - 1_000_000_000
+            if disc_tick < 1:
+                disc_tick = 1
+
+            # Native 0: HEAD (u[4..12])
+            hmd_conn = (flags & HR_FLAG_HMD_CONN) != 0
+            h_age: float = u[11]
+            ht = self.head_tracker
+            h_st = st_ok if hmd_conn else st_disc
+            if ht._status is not h_st:
+                ht.status = h_st
+            ht.position = mk_v3(u[4], u[5], u[6])
+            qx, qy, qz, qw = u[7], u[8], u[9], u[10]
+            n2 = qx * qx + qy * qy + qz * qz + qw * qw
+            if n2 <= 1e-12 or not isfinite(n2):
+                ht._rotation = q_id
+            else:
+                inv = 1.0 / sqrt(n2)
+                ht._rotation = mk_q(qw * inv, qx * inv, qy * inv, qz * inv)
+            ht.lastDataTickNs = (
+                (now_ns - int(floor(h_age * 1_000_000.0 + 0.5)) if h_age >= 0.0 else 0)
+                if hmd_conn
+                else disc_tick
+            )
+            hmd_age_ms = (h_age if h_age >= 0.0 else 0.0) if hmd_conn else 1e9
+
+            # Native 1: LEFT_HAND (u[12..20])
+            lt = self.l_hand_tracker
+            if lt is not None:
+                lc = (flags & HR_FLAG_L_HAND_CONN) != 0
+                l_age: float = u[19]
+                l_st = st_ok if lc else st_disc
+                if lt._status is not l_st:
+                    lt.status = l_st
+                lt.position = mk_v3(u[12], u[13], u[14])
+                qx, qy, qz, qw = u[15], u[16], u[17], u[18]
+                n2 = qx * qx + qy * qy + qz * qz + qw * qw
+                if n2 <= 1e-12 or not isfinite(n2):
+                    lt._rotation = q_id
+                else:
+                    inv = 1.0 / sqrt(n2)
+                    lt._rotation = mk_q(qw * inv, qx * inv, qy * inv, qz * inv)
+                lt.lastDataTickNs = (
+                    (now_ns - int(floor(l_age * 1_000_000.0 + 0.5)) if l_age >= 0.0 else 0)
+                    if lc
+                    else disc_tick
+                )
+
+            # Native 2: RIGHT_HAND (u[20..28])
+            rt = self.r_hand_tracker
+            if rt is not None:
+                rc_hand = (flags & HR_FLAG_R_HAND_CONN) != 0
+                r_age: float = u[27]
+                r_st = st_ok if rc_hand else st_disc
+                if rt._status is not r_st:
+                    rt.status = r_st
+                rt.position = mk_v3(u[20], u[21], u[22])
+                qx, qy, qz, qw = u[23], u[24], u[25], u[26]
+                n2 = qx * qx + qy * qy + qz * qz + qw * qw
+                if n2 <= 1e-12 or not isfinite(n2):
+                    rt._rotation = q_id
+                else:
+                    inv = 1.0 / sqrt(n2)
+                    rt._rotation = mk_q(qw * inv, qx * inv, qy * inv, qz * inv)
+                rt.lastDataTickNs = (
+                    (now_ns - int(floor(r_age * 1_000_000.0 + 0.5)) if r_age >= 0.0 else 0)
+                    if rc_hand
+                    else disc_tick
+                )
+
+            # 9 IMUs: u[28 + j*12 .. 28 + j*12 + 12]
+            any_active_stale = (not hmd_conn) or (hmd_age_ms > 50.0)
+            imu_skel = self.imu_skel
+            imu_raw = self.imu_raw
+            has_raw = len(imu_raw) == N_IMU
+            cos_list = self._cur_cos_psi_list
+            sin_list = self._cur_sin_psi_list
+            aw_flat = self._a_world_flat
+            age9 = self.age_ms_9
+            active_flags = self._active_imu_flags
+
+            off = 28
+            aw_idx = 0
+            for j in range(N_IMU):
+                i_conn = (flags & (1 << (HR_FLAG_IMU_CONN_BASE + j))) != 0
+                i_st = st_ok if i_conn else st_disc
+                ax: float = u[off + 8]
+                ay: float = u[off + 9]
+                az: float = u[off + 10]
+                i_age: float = u[off + 11]
+                cp = cos_list[j]
+                sp = sin_list[j]
+                awx = cp * ax + sp * az
+                awy = ay
+                awz = -sp * ax + cp * az
+                aw_flat[aw_idx] = awx
+                aw_flat[aw_idx + 1] = awy
+                aw_flat[aw_idx + 2] = awz
+                aw_idx += 3
+
+                active_imu = active_flags[j]
+                age_val = (i_age if i_age >= 0.0 else 0.0) if i_conn else 1e9
+                age9[j] = age_val if active_imu else 0.0
+                if active_imu and ((not i_conn) or (age_val > 50.0)):
+                    any_active_stale = True
+
+                tick_ns = (
+                    (now_ns - int(floor(i_age * 1_000_000.0 + 0.5)) if i_age >= 0.0 else 0)
+                    if i_conn
+                    else disc_tick
+                )
+
+                ts = imu_skel[j]
+                if ts._status is not i_st:
+                    ts.status = i_st
+                qx, qy, qz, qw = u[off + 4], u[off + 5], u[off + 6], u[off + 7]
+                n2 = qx * qx + qy * qy + qz * qz + qw * qw
+                if n2 <= 1e-12 or not isfinite(n2):
+                    ts._rotation = q_id
+                else:
+                    inv = 1.0 / sqrt(n2)
+                    ts._rotation = mk_q(qw * inv, qx * inv, qy * inv, qz * inv)
+                ts._acceleration = mk_v3(awx, awy, awz)
+                ts.lastDataTickNs = tick_ns
+
+                if has_raw:
+                    tr = imu_raw[j]
+                    if tr._status is not i_st:
+                        tr.status = i_st
+                    rx, ry, rz, rw = u[off], u[off + 1], u[off + 2], u[off + 3]
+                    rn2 = rx * rx + ry * ry + rz * rz + rw * rw
+                    if rn2 <= 1e-12 or not isfinite(rn2):
+                        tr._rotation = q_id
+                    else:
+                        rinv = 1.0 / sqrt(rn2)
+                        tr._rotation = mk_q(rw * rinv, rx * rinv, ry * rinv, rz * rinv)
+                    tr._acceleration = mk_v3(ax, ay, az)
+                    tr.lastDataTickNs = tick_ns
+
+                off += 12
+
+            if self.is_six_tracker:
+                self.a_world[1] = self.a_world[0]
+                age9[1] = age9[0]
+                self.a_world[7] = 0.0
+                self.a_world[8] = 0.0
+                age9[7] = 0.0
+                age9[8] = 0.0
+
+            out_idx = self._out_idx
+            self._out_idx += 1
+
+            return FrameStep(
+                frame_idx=int(frame_idx),
+                out_idx=out_idx,
+                now_ns=now_ns,
+                wall_ms=wall_ms,
+                t_s=t_s,
+                dt_s=dt_s,
+                flags=flags,
+                rc=rc,
+                hmd_connected=hmd_conn,
+                hmd_age_ms=hmd_age_ms,
+                any_active_imu_stale=any_active_stale,
+                pause_tracking=(flags & HR_FLAG_PAUSE_TRACKING) != 0,
+                reset_event=reset_event,
+            )
+
+        # General adapter fallback (ReplayTracker or custom duck-typed trackers)
+        rec = self.recording.records[frame_idx]
         nat = rec["native"]
         hmd_conn = (flags & HR_FLAG_HMD_CONN) != 0
         hp = nat[0]["pos"]
         hq = nat[0]["rot"]
         h_age = float(nat[0]["age_ms"])
         self._head_adp.update_native(
-            Vector3(float(hp[0]), float(hp[1]), float(hp[2])),
+            _mk_v3(float(hp[0]), float(hp[1]), float(hp[2])),
             _norm_quat_xyzw(float(hq[0]), float(hq[1]), float(hq[2]), float(hq[3])),
             hmd_conn,
             h_age,
@@ -1999,7 +2555,7 @@ class SlimebinFeeder:
             lq = nat[1]["rot"]
             l_age = float(nat[1]["age_ms"])
             self._l_hand_adp.update_native(
-                Vector3(float(lp[0]), float(lp[1]), float(lp[2])),
+                _mk_v3(float(lp[0]), float(lp[1]), float(lp[2])),
                 _norm_quat_xyzw(float(lq[0]), float(lq[1]), float(lq[2]), float(lq[3])),
                 lc,
                 l_age,
@@ -2012,19 +2568,18 @@ class SlimebinFeeder:
             rq = nat[2]["rot"]
             r_age = float(nat[2]["age_ms"])
             self._r_hand_adp.update_native(
-                Vector3(float(rp[0]), float(rp[1]), float(rp[2])),
+                _mk_v3(float(rp[0]), float(rp[1]), float(rp[2])),
                 _norm_quat_xyzw(float(rq[0]), float(rq[1]), float(rq[2]), float(rq[3])),
                 rc_hand,
                 r_age,
                 now_ns,
             )
 
-        # 9 IMUs (imu_skel receives adj_rot + Ry(seg_psi)*lin_acc; imu_raw receives raw_rot + lin_acc)
         imu = rec["imu"]
         any_active_stale = (not hmd_conn) or (hmd_age_ms > 50.0)
         has_raw = len(self._imu_raw_adp) == N_IMU
-        cos_psi = self._cur_cos_psi
-        sin_psi = self._cur_sin_psi
+        cos_psi = self._cur_cos_psi_list
+        sin_psi = self._cur_sin_psi_list
 
         for j in range(N_IMU):
             i_conn = (flags & (1 << (HR_FLAG_IMU_CONN_BASE + j))) != 0
@@ -2036,8 +2591,8 @@ class SlimebinFeeder:
             ax = float(acc[0])
             ay = float(acc[1])
             az = float(acc[2])
-            cp = float(cos_psi[j])
-            sp = float(sin_psi[j])
+            cp = cos_psi[j]
+            sp = sin_psi[j]
             awx = cp * ax + sp * az
             awy = ay
             awz = -sp * ax + cp * az
@@ -2045,7 +2600,7 @@ class SlimebinFeeder:
             self.a_world[j, 1] = awy
             self.a_world[j, 2] = awz
 
-            active_imu = (not self.is_six_tracker) or (j not in ABSENT_6T_SLOTS)
+            active_imu = self._active_imu_flags[j]
             age_val = (i_age if i_age >= 0.0 else 0.0) if i_conn else 1e9
             self.age_ms_9[j] = age_val if active_imu else 0.0
             if active_imu and ((not i_conn) or (age_val > 50.0)):
@@ -2053,12 +2608,12 @@ class SlimebinFeeder:
 
             q_adj = _norm_quat_xyzw(float(qa[0]), float(qa[1]), float(qa[2]), float(qa[3]))
             self._imu_skel_adp[j].update_imu(
-                q_adj, Vector3(awx, awy, awz), i_conn, i_age, now_ns
+                q_adj, _mk_v3(awx, awy, awz), i_conn, i_age, now_ns
             )
             if has_raw:
                 q_raw = _norm_quat_xyzw(float(qr[0]), float(qr[1]), float(qr[2]), float(qr[3]))
                 self._imu_raw_adp[j].update_imu(
-                    q_raw, Vector3(ax, ay, az), i_conn, i_age, now_ns
+                    q_raw, _mk_v3(ax, ay, az), i_conn, i_age, now_ns
                 )
 
         if self.is_six_tracker:

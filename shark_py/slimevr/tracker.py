@@ -23,8 +23,20 @@ from typing import Iterable, Optional
 import numpy as np
 
 from shark_py.slimevr.bone import BodyPart
-from shark_py.slimevr.math_quat import EulerAngles, EulerOrder, Matrix3, Quaternion, Vector3
+from shark_py.slimevr.math_quat import (
+    EulerAngles,
+    EulerOrder,
+    Matrix3,
+    Quaternion,
+    Vector3,
+    _mk_quat,
+    _mk_v3,
+)
 from shark_py.slimevr.stay_aligned import Angle, StayAlignedTrackerState
+
+_ANGLE_ZERO = Angle.ZERO
+_V3_NULL = Vector3.NULL
+_monotonic_ns = time.monotonic_ns
 
 TIMEOUT_MS: int = 2_000
 DISCONNECT_MS: int = 3_000 + TIMEOUT_MS
@@ -1576,7 +1588,7 @@ class Tracker:
         self, now_ns: Optional[int] = None, now_ms: Optional[int] = None
     ) -> None:
         # Tracker.kt L369-387
-        t_ns = time.monotonic_ns() if now_ns is None else int(now_ns)
+        t_ns = _monotonic_ns() if now_ns is None else (now_ns if type(now_ns) is int else int(now_ns))
         self._timeAtLastUpdateMs = (
             (t_ns // 1_000_000) if now_ms is None else int(now_ms)
         )
@@ -1649,8 +1661,11 @@ class Tracker:
     def getAdjustedRotation(self) -> Quaternion:
         # Tracker.kt L477-492
         rot = self._rotation
-        if not self.stayAligned.hideCorrection and self.stayAligned.yawCorrection != Angle.ZERO:
-            rot = _quat_rot_y(self.stayAligned.yawCorrection.toRad()) * rot
+        sa = self.stayAligned
+        if not sa.hideCorrection:
+            yc = sa.yawCorrection
+            if yc is not _ANGLE_ZERO and yc != _ANGLE_ZERO:
+                rot = _quat_rot_y(yc.toRad()) * rot
         if (
             self.allowReset
             and not (self.isComputed and self.isInternal)
@@ -1674,21 +1689,23 @@ class Tracker:
         # Tracker.kt L519-545
         if not self.allowVelocity or not self.hasPosition:
             self._velPrevNs = None
-            self._velocity = Vector3.NULL
+            self._velocity = _V3_NULL
             return
         pos = self.position
-        t_ns = time.monotonic_ns() if now_ns is None else int(now_ns)
-        if self._velPrevNs is not None:
-            dt_ns = t_ns - self._velPrevNs
+        t_ns = _monotonic_ns() if now_ns is None else (now_ns if type(now_ns) is int else int(now_ns))
+        prev_ns = self._velPrevNs
+        if prev_ns is not None:
+            dt_ns = t_ns - prev_ns
             if 100_000 <= dt_ns <= 250_000_000:
-                dt_s = dt_ns * 1e-9
-                self._velocity = Vector3(
-                    (pos.x - self._velPrevPos.x) / dt_s,
-                    (pos.y - self._velPrevPos.y) / dt_s,
-                    (pos.z - self._velPrevPos.z) / dt_s,
+                inv_dt_s = 1e9 / dt_ns
+                pp = self._velPrevPos
+                self._velocity = _mk_v3(
+                    (pos.x - pp.x) * inv_dt_s,
+                    (pos.y - pp.y) * inv_dt_s,
+                    (pos.z - pp.z) * inv_dt_s,
                 )
             else:
-                self._velocity = Vector3.NULL
+                self._velocity = _V3_NULL
         self._velPrevNs = t_ns
         self._velPrevPos = pos
 
@@ -1706,8 +1723,22 @@ class Tracker:
         return rot
 
     def getRotation(self) -> Quaternion:
-        # Tracker.kt L573-581
-        rot = self.getRotationNoResetSmooth()
+        # Tracker.kt L573-581 (fast path for unfiltered, non-reset trackers)
+        if not self.trackRotDirection:
+            rot = self._rotation
+            sa = self.stayAligned
+            if not sa.hideCorrection:
+                yc = sa.yawCorrection
+                if yc is not _ANGLE_ZERO and yc != _ANGLE_ZERO:
+                    rot = _quat_rot_y(yc.toRad()) * rot
+            if (
+                self.allowReset
+                and not (self.isComputed and self.isInternal)
+                and self.trackerDataType == TrackerDataType.ROTATION
+            ):
+                rot = self.resetsHandler.getReferenceAdjustedDriftRotationFrom(rot)
+        else:
+            rot = self.filteringHandler.getFilteredRotation()
         if self.yawResetSmoothing.remainingTime > 0.0:
             rot = self.yawResetSmoothing.curRotation * rot
         return rot
@@ -1721,23 +1752,27 @@ class Tracker:
     def getPhysicsRotation(self) -> Quaternion:
         # Tracker.kt L600-648: unfiltered, unsmoothed, bypasses StayAligned/filtering/yawResetSmoothing
         raw = self._rotation
-        if (
-            (not self.allowReset)
-            or (self.isComputed and self.isInternal)
-            or self.trackerDataType != TrackerDataType.ROTATION
-        ):
+        if not self.allowReset:
+            return raw
+        if (self.isComputed and self.isInternal) or self.trackerDataType != TrackerDataType.ROTATION:
             return raw
         rh = self.resetsHandler
         if not rh.isDriftCompensationActive:
             is_hmd_head = self.isHmd and self._trackerPosition == TrackerPosition.HEAD
             fix_gen = rh.referenceFixGeneration
+            cpr = self._cachedPhysRawRot
             if (
                 fix_gen == self._cachedPhysFixGen
                 and is_hmd_head == self._cachedPhysIsHmdHead
-                and raw.w == self._cachedPhysRawRot.w
-                and raw.x == self._cachedPhysRawRot.x
-                and raw.y == self._cachedPhysRawRot.y
-                and raw.z == self._cachedPhysRawRot.z
+                and (
+                    raw is cpr
+                    or (
+                        raw.w == cpr.w
+                        and raw.x == cpr.x
+                        and raw.y == cpr.y
+                        and raw.z == cpr.z
+                    )
+                )
             ):
                 return self._cachedPhysRot
             computed = rh.adjustToReferenceWithHmdFlag(raw, is_hmd_head)

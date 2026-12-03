@@ -1678,7 +1678,14 @@ class BlindTrackerAutoId:
 
         idx_s = idxList[:ns]
         vh_s = vhS[:ns]
+        if k <= 0:
+            return True
 
+        # Batch all k trackers' accel (3*k cols) + rotation (9*k cols) into one 0-ULP SVF pass
+        a_cols = 3 * k
+        r_cols = 9 * k
+        tot_cols = a_cols + r_cols
+        batch_in = np.empty((n, tot_cols), dtype=np.float64)
         for bi in range(k):
             if _paceMaybeYield(pacer, paceEpoch, paceEpochSource):
                 return False
@@ -1697,47 +1704,47 @@ class BlindTrackerAutoId:
                     so3Eigs3,
                 )
                 _interpolateGapsVecInPlace(n, 3, tSec, aTrackerTmp, validTrackerCol, ivScratch)
-            if _paceMaybeYield(pacer, paceEpoch, paceEpochSource):
-                return False
-            if not IkMath.zpSvf4AndAccelWithScratch(
-                aTrackerTmp,
-                n,
-                3,
-                tSec,
-                SVF_FC_HZ,
-                GAP_RESET_S,
-                outFilt=aTrackerTmp,
-                outD2=None,
-                scratch=zpScratch,
-                pacer=pacer,
-                paceEpoch=paceEpoch,
-                paceEpochSource=paceEpochSource,
-            ):
-                return False
-            if not IkMath.zpSvf4AndAccelWithScratch(
-                rTrackerTmp,
-                n,
-                9,
-                tSec,
-                SVF_FC_HZ,
-                GAP_RESET_S,
-                outFilt=rFiltTmp,
-                outD2=kOutTmp,
-                scratch=zpScratch,
-                pacer=pacer,
-                paceEpoch=paceEpoch,
-                paceEpochSource=paceEpochSource,
-            ):
-                return False
-
+            batch_in[:, bi * 3 : (bi + 1) * 3] = aTrackerTmp[: n * 3].reshape((n, 3))
+            r_off = a_cols + bi * 9
+            batch_in[:, r_off : r_off + 9] = rTrackerTmp[: n * 9].reshape((n, 9))
             v_dst = vS[bi]
             if useHmdMaskForImus:
                 v_dst[:ns] = validTrackerCol[idx_s] & vh_s
             else:
                 v_dst[:ns] = validTrackerCol[idx_s]
-            aS[bi][: ns * 3].reshape((ns, 3))[:] = aTrackerTmp[: n * 3].reshape((n, 3))[idx_s]
-            rS[bi][: ns * 9].reshape((ns, 9))[:] = rFiltTmp[: n * 9].reshape((n, 9))[idx_s]
-            kS[bi][: ns * 9].reshape((ns, 9))[:] = kOutTmp[: n * 9].reshape((n, 9))[idx_s]
+
+        if _paceMaybeYield(pacer, paceEpoch, paceEpochSource):
+            return False
+        batch_filt = np.empty((n, tot_cols), dtype=np.float64)
+        if not IkMath.zpSvf4AndAccelWithScratch(
+            batch_in,
+            n,
+            tot_cols,
+            tSec,
+            SVF_FC_HZ,
+            GAP_RESET_S,
+            outFilt=batch_filt,
+            outD2=None,
+            scratch=zpScratch,
+            pacer=pacer,
+            paceEpoch=paceEpoch,
+            paceEpochSource=paceEpochSource,
+        ):
+            return False
+
+        batch_r_filt = np.ascontiguousarray(batch_filt[:, a_cols:])
+        batch_k_out = np.empty((n, r_cols), dtype=np.float64)
+        IkMath.centralDiff2NonUniform(
+            batch_r_filt, n, r_cols, tSec, GAP_RESET_S, outD2=batch_k_out
+        )
+
+        a_sub = batch_filt[idx_s, :a_cols]
+        r_sub = batch_r_filt[idx_s]
+        k_sub = batch_k_out[idx_s]
+        for bi in range(k):
+            aS[bi][: ns * 3].reshape((ns, 3))[:] = a_sub[:, bi * 3 : (bi + 1) * 3]
+            rS[bi][: ns * 9].reshape((ns, 9))[:] = r_sub[:, bi * 9 : (bi + 1) * 9]
+            kS[bi][: ns * 9].reshape((ns, 9))[:] = k_sub[:, bi * 9 : (bi + 1) * 9]
 
         return True
 
@@ -2111,12 +2118,13 @@ class BlindTrackerAutoId:
 
         bestScore = 1e18
         bestAssign = np.zeros(k, dtype=np.int32)
-        assign = np.full(k, -1, dtype=np.int32)
-        used = np.zeros(k, dtype=np.bool_)
+        bestAssignList: list[int] = [0] * k
+        assign: list[int] = [-1] * k
+        used: list[bool] = [False] * k
         dfsNodes = 0
         dfsAborted = False
 
-        # Local references for tight DFS recursion (k <= 9)
+        # Precompute exact 0-ULP edge costs in plain Python lists for tight DFS recursion (k <= 9)
         hmd_costs_f = hmdCosts
         cost_mat_f = costMat
         udotg_f = uDotG
@@ -2130,89 +2138,138 @@ class BlindTrackerAutoId:
         imu_l_ua = IkDefaults.IMU_L_UA
         imu_r_ua = IkDefaults.IMU_R_UA
 
+        chest_cost: list[float] = [float(hmd_costs_f[bi]) * 1.4 for bi in range(k)]
+        grav_cost: list[list[float]] = []
+        arm_cost: list[list[float]] = []
+        zero_cost: list[list[float]] = [[0.0] * k for _ in range(k)]
+        has_hand_exc = bool(hasLhExc or hasRhExc)
+        hand_pen: list[float] = [0.0] * k
+        if has_hand_exc:
+            for bi in range(k):
+                scL = lhFits[bi].stdCm if hasLhExc else 99.0
+                scR = rhFits[bi].stdCm if hasRhExc else 99.0
+                hand_pen[bi] = 0.12 * min(30.0, min(scL, scR))
+        for par in range(k):
+            g_row: list[float] = []
+            a_row: list[float] = []
+            par_off = par * k
+            for bi in range(k):
+                base_c = float(cost_mat_f[par_off + bi])
+                gc = base_c
+                if udotg_f[par_off + bi] > 0.02:
+                    gc += 0.35
+                if udotg_f[bi * k + par] < -0.02:
+                    gc += 0.35
+                g_row.append(gc)
+                a_row.append(base_c + hand_pen[bi] if has_hand_exc else base_c)
+            grav_cost.append(g_row)
+            arm_cost.append(a_row)
+
+        sorted_hmd_top: tuple[int, ...] = tuple(int(sortedByHmd[ci]) for ci in range(nTopHmd))
+        all_bi: tuple[int, ...] = tuple(range(k))
+        depth_rl: list[int] = []
+        depth_par_rl: list[int] = []
+        depth_sym_rl: list[int] = []
+        depth_is_chest: list[bool] = []
+        depth_table: list[list[list[float]]] = []
+        for d_i in range(k):
+            rId = int(orderRoles[d_i])
+            depth_rl.append(int(roleToLocal[rId]))
+            if rId == imu_chest:
+                depth_is_chest.append(True)
+                depth_par_rl.append(-1)
+                depth_sym_rl.append(-1)
+                depth_table.append(zero_cost)
+            else:
+                depth_is_chest.append(False)
+                if rId == imu_waist:
+                    depth_par_rl.append(chL)
+                    depth_sym_rl.append(-1)
+                    depth_table.append(grav_cost)
+                elif rId == imu_hip:
+                    depth_par_rl.append(waL if waL >= 0 else chL)
+                    depth_sym_rl.append(-1)
+                    depth_table.append(grav_cost)
+                elif rId == imu_l_th:
+                    depth_par_rl.append(hpL)
+                    depth_sym_rl.append(-1)
+                    depth_table.append(grav_cost)
+                elif rId == imu_r_th:
+                    depth_par_rl.append(hpL)
+                    depth_sym_rl.append(lthL)
+                    depth_table.append(grav_cost)
+                elif rId == imu_l_sh:
+                    depth_par_rl.append(lthL)
+                    depth_sym_rl.append(-1)
+                    depth_table.append(grav_cost)
+                elif rId == imu_r_sh:
+                    depth_par_rl.append(rthL)
+                    depth_sym_rl.append(-1)
+                    depth_table.append(grav_cost)
+                elif rId == imu_l_ua:
+                    depth_par_rl.append(chL)
+                    depth_sym_rl.append(-1)
+                    depth_table.append(arm_cost)
+                elif rId == imu_r_ua:
+                    depth_par_rl.append(chL)
+                    depth_sym_rl.append(luaL)
+                    depth_table.append(arm_cost)
+                else:
+                    depth_par_rl.append(-1)
+                    depth_sym_rl.append(-1)
+                    depth_table.append(zero_cost)
+
+        has_pacer = pacer is not None
+
         def dfs(depth: int, curSc: float) -> None:
             nonlocal bestScore, dfsNodes, dfsAborted
             if dfsAborted:
                 return
-            dfsNodes += 1
-            if (dfsNodes & 63) == 0 and _paceMaybeYield(pacer, paceEpoch, paceEpochSource):
-                dfsAborted = True
-                return
+            if has_pacer:
+                dfsNodes += 1
+                if (dfsNodes & 63) == 0 and _paceMaybeYield(pacer, paceEpoch, paceEpochSource):
+                    dfsAborted = True
+                    return
             if curSc >= bestScore:
                 return
             if depth == k:
                 bestScore = curSc
-                bestAssign[:] = assign
+                bestAssignList[:] = assign
                 return
-            rId = int(orderRoles[depth])
-            rL = int(roleToLocal[rId])
-            nCands = nTopHmd if rId == imu_chest else k
-            for ci in range(nCands):
-                bi = int(sortedByHmd[ci]) if rId == imu_chest else ci
-                if used[bi]:
-                    continue
-                if rId == imu_r_th and bi < int(assign[lthL]):
-                    continue
-                if rId == imu_r_ua and bi < int(assign[luaL]):
-                    continue
-
-                addSc = 0.0
-                if rId == imu_chest:
-                    addSc += float(hmd_costs_f[bi]) * 1.4
-                elif rId == imu_waist:
-                    par = int(assign[chL])
-                    addSc += float(cost_mat_f[par * k + bi])
-                    if udotg_f[par * k + bi] > 0.02:
-                        addSc += 0.35
-                    if udotg_f[bi * k + par] < -0.02:
-                        addSc += 0.35
-                elif rId == imu_hip:
-                    par = int(assign[waL]) if waL >= 0 else int(assign[chL])
-                    addSc += float(cost_mat_f[par * k + bi])
-                    if udotg_f[par * k + bi] > 0.02:
-                        addSc += 0.35
-                    if udotg_f[bi * k + par] < -0.02:
-                        addSc += 0.35
-                elif rId == imu_l_th or rId == imu_r_th:
-                    par = int(assign[hpL])
-                    addSc += float(cost_mat_f[par * k + bi])
-                    if udotg_f[par * k + bi] > 0.02:
-                        addSc += 0.35
-                    if udotg_f[bi * k + par] < -0.02:
-                        addSc += 0.35
-                elif rId == imu_l_sh:
-                    par = int(assign[lthL])
-                    addSc += float(cost_mat_f[par * k + bi])
-                    if udotg_f[par * k + bi] > 0.02:
-                        addSc += 0.35
-                    if udotg_f[bi * k + par] < -0.02:
-                        addSc += 0.35
-                elif rId == imu_r_sh:
-                    par = int(assign[rthL])
-                    addSc += float(cost_mat_f[par * k + bi])
-                    if udotg_f[par * k + bi] > 0.02:
-                        addSc += 0.35
-                    if udotg_f[bi * k + par] < -0.02:
-                        addSc += 0.35
-                elif rId == imu_l_ua or rId == imu_r_ua:
-                    par = int(assign[chL])
-                    addSc += float(cost_mat_f[par * k + bi])
-                    if hasLhExc or hasRhExc:
-                        scL = lhFits[bi].stdCm if hasLhExc else 99.0
-                        scR = rhFits[bi].stdCm if hasRhExc else 99.0
-                        addSc += 0.12 * min(30.0, min(scL, scR))
-
-                if curSc + addSc >= bestScore:
-                    continue
-                used[bi] = True
-                assign[rL] = bi
-                dfs(depth + 1, curSc + addSc)
-                used[bi] = False
-                assign[rL] = -1
+            rL = depth_rl[depth]
+            if depth_is_chest[depth]:
+                for bi in sorted_hmd_top:
+                    if used[bi]:
+                        continue
+                    nxtSc = curSc + chest_cost[bi]
+                    if nxtSc >= bestScore:
+                        continue
+                    used[bi] = True
+                    assign[rL] = bi
+                    dfs(depth + 1, nxtSc)
+                    used[bi] = False
+                    assign[rL] = -1
+            else:
+                par_rl = depth_par_rl[depth]
+                cost_row = depth_table[depth][assign[par_rl]] if par_rl >= 0 else zero_cost[0]
+                sym_rl = depth_sym_rl[depth]
+                min_bi = assign[sym_rl] if sym_rl >= 0 else 0
+                for bi in all_bi:
+                    if bi < min_bi or used[bi]:
+                        continue
+                    nxtSc = curSc + cost_row[bi]
+                    if nxtSc >= bestScore:
+                        continue
+                    used[bi] = True
+                    assign[rL] = bi
+                    dfs(depth + 1, nxtSc)
+                    used[bi] = False
+                    assign[rL] = -1
 
         dfs(0, 0.0)
         if dfsAborted:
             return None
+        bestAssign[:] = bestAssignList
 
         # 10. Precompute HMD yaw & right-axis trajectory for symmetry breaking
         # Kotlin BlindTrackerAutoId.solveCore HMD right axis -> IkMath.hmdYawRadFromMat3 batch
@@ -3451,13 +3508,9 @@ class BlindTrackerAutoId:
         paceEpoch: int,
         paceEpochSource: Any,
     ) -> np.ndarray | None:
-        # Kotlin BlindTrackerAutoId.solve6DofYawCoupling -> vectorized NumPy BLAS normal equations + IkMath Cholesky
+        # Kotlin BlindTrackerAutoId.solve6DofYawCoupling -> batched 18-yaw NumPy BLAS normal equations
         ws.ensurePairSamples(m)
-        ata = ws.ata
-        aty = ws.aty
-        lFlat = ws.lFlat
         uCur = ws.uCur
-        bestU = ws.bestU
         p1x = ws.p1x
         p1z = ws.p1z
         p2x = ws.p2x
@@ -3468,63 +3521,144 @@ class BlindTrackerAutoId:
         a2 = a2Src[: ns * 3].reshape((ns, 3))[idx]  # (m, 3)
         k2 = k2Src[: ns * 9].reshape((ns, 3, 3))[idx]  # (m, 3, 3)
 
-        a_mat = np.empty((m, 3, 6), dtype=np.float64)
-        a_mat[:, :, 0:3] = k1
-        a_mat[:, 1, 3:6] = -k2[:, 1, :]
-        y_mat = np.empty((m, 3), dtype=np.float64)
-        y_mat[:, 1] = a2[:, 1] - a1[:, 1]
-        a_2d = a_mat.reshape((m * 3, 6))
-        y_1d = y_mat.reshape((m * 3,))
+        if pacer is not None and _paceMaybeYield(pacer, paceEpoch, paceEpochSource):
+            return None
 
-        bestCost = 1e18
-        bestTh = 0.0
+        # Precompute yaw-invariant normal-equation blocks across all 18 coarse yaws:
+        # B11 = sum K1^T K1, B22 = sum K2^T K2, B12(c,s) = -(C0 + c*Cc + s*Cs)
+        k1_2d = k1.reshape((m * 3, 3))
+        k2_2d = k2.reshape((m * 3, 3))
+        k1_0 = k1[:, 0, :]
+        k1_1 = k1[:, 1, :]
+        k1_2 = k1[:, 2, :]
+        k2_0 = k2[:, 0, :]
+        k2_1 = k2[:, 1, :]
+        k2_2 = k2[:, 2, :]
+        a1_0 = a1[:, 0]
+        a1_1 = a1[:, 1]
+        a1_2 = a1[:, 2]
+        a2_0 = a2[:, 0]
+        a2_1 = a2[:, 1]
+        a2_2 = a2[:, 2]
 
-        # 18-yaw coarse grid + 6x6 ridge
-        for ti in range(N_YAW_GRID):
-            if _paceMaybeYield(pacer, paceEpoch, paceEpochSource):
-                return None
-            c = float(_COS_GRID[ti])
-            s = float(_SIN_GRID[ti])
+        b11 = k1_2d.T @ k1_2d
+        b22 = k2_2d.T @ k2_2d
+        b11[0, 0] += lam
+        b11[1, 1] += lam
+        b11[2, 2] += lam
+        b22[0, 0] += lam
+        b22[1, 1] += lam
+        b22[2, 2] += lam
 
-            y_mat[:, 0] = (c * a2[:, 0] + s * a2[:, 2]) - a1[:, 0]
-            y_mat[:, 2] = (-s * a2[:, 0] + c * a2[:, 2]) - a1[:, 2]
+        c0 = k1_1.T @ k2_1
+        cc = k1_0.T @ k2_0 + k1_2.T @ k2_2
+        cs = k1_0.T @ k2_2 - k1_2.T @ k2_0
 
-            a_mat[:, 0, 3:6] = -(c * k2[:, 0, :] + s * k2[:, 2, :])
-            a_mat[:, 2, 3:6] = -(-s * k2[:, 0, :] + c * k2[:, 2, :])
+        g1_0 = k1_1.T @ a2_1 - k1_2d.T @ a1.ravel()
+        g1_c = k1_0.T @ a2_0 + k1_2.T @ a2_2
+        g1_s = k1_0.T @ a2_2 - k1_2.T @ a2_0
 
+        g2_0 = k2_1.T @ a1_1 - k2_2d.T @ a2.ravel()
+        g2_c = k2_0.T @ a1_0 + k2_2.T @ a1_2
+        g2_s = k2_2.T @ a1_0 - k2_0.T @ a1_2
+
+        ata_all = np.empty((N_YAW_GRID, 6, 6), dtype=np.float64)
+        ata_all[:, 0:3, 0:3] = b11
+        ata_all[:, 3:6, 3:6] = b22
+        b12_all = -(c0[None, :, :] + _COS_GRID[:, None, None] * cc[None, :, :] + _SIN_GRID[:, None, None] * cs[None, :, :])
+        ata_all[:, 0:3, 3:6] = b12_all
+        ata_all[:, 3:6, 0:3] = b12_all.transpose((0, 2, 1))
+
+        aty_all = np.empty((N_YAW_GRID, 6), dtype=np.float64)
+        aty_all[:, 0:3] = g1_0[None, :] + _COS_GRID[:, None] * g1_c[None, :] + _SIN_GRID[:, None] * g1_s[None, :]
+        aty_all[:, 3:6] = g2_0[None, :] + _COS_GRID[:, None] * g2_c[None, :] + _SIN_GRID[:, None] * g2_s[None, :]
+
+        try:
+            u_all = np.linalg.solve(ata_all, aty_all[:, :, None])[:, :, 0]
+        except np.linalg.LinAlgError:
+            u_all = np.zeros((N_YAW_GRID, 6), dtype=np.float64)
+            for ti in range(N_YAW_GRID):
+                ws.ata[:] = ata_all[ti].ravel()
+                ws.aty[:] = aty_all[ti]
+                IkMath.solveSpdCholeskyInPlace(6, ws.ata, ws.aty, uCur, ws.lFlat)
+                u_all[ti] = uCur
+
+        # Clamp 3D levers across all 18 candidates
+        u1_all = u_all[:, 0:3]
+        u2_all = u_all[:, 3:6]
+        n1_all = np.sqrt(np.sum(u1_all * u1_all, axis=1))
+        m1_clip = n1_all > leverMax1
+        if bool(np.any(m1_clip)):
+            u1_all[m1_clip] *= (leverMax1 / n1_all[m1_clip])[:, None]
+        n2_all = np.sqrt(np.sum(u2_all * u2_all, axis=1))
+        m2_clip = n2_all > leverMax2
+        if bool(np.any(m2_clip)):
+            u2_all[m2_clip] *= (leverMax2 / n2_all[m2_clip])[:, None]
+
+        # Evaluate all 18 coarse yaw costs via 2 batched DGEMMs
+        p1_all = a1[:, :, None] + (k1_2d @ u1_all.T).reshape((m, 3, N_YAW_GRID))
+        p2_all = a2[:, :, None] + (k2_2d @ u2_all.T).reshape((m, 3, N_YAW_GRID))
+        dx_all = (_COS_GRID[None, :] * p2_all[:, 0, :] + _SIN_GRID[None, :] * p2_all[:, 2, :]) - p1_all[:, 0, :]
+        dy_all = p2_all[:, 1, :] - p1_all[:, 1, :]
+        dz_all = (-_SIN_GRID[None, :] * p2_all[:, 0, :] + _COS_GRID[None, :] * p2_all[:, 2, :]) - p1_all[:, 2, :]
+        costs = np.mean(dx_all * dx_all + dy_all * dy_all + dz_all * dz_all, axis=0)
+
+        best_ti = int(np.argmin(costs))
+        if float(costs[best_ti]) < 1e18:
+            bestTh = float(_TH_GRID[best_ti])
+            # Recompute winning coarse yaw via exact a_2d.T @ a_2d + Cholesky for 0-ULP parity
+            c_b = float(_COS_GRID[best_ti])
+            s_b = float(_SIN_GRID[best_ti])
+            a_mat = np.empty((m, 3, 6), dtype=np.float64)
+            a_mat[:, :, 0:3] = k1
+            a_mat[:, 1, 3:6] = -k2_1
+            a_mat[:, 0, 3:6] = -(c_b * k2_0 + s_b * k2_2)
+            a_mat[:, 2, 3:6] = -(-s_b * k2_0 + c_b * k2_2)
+            y_mat = np.empty((m, 3), dtype=np.float64)
+            y_mat[:, 0] = (c_b * a2_0 + s_b * a2_2) - a1_0
+            y_mat[:, 1] = a2_1 - a1_1
+            y_mat[:, 2] = (-s_b * a2_0 + c_b * a2_2) - a1_2
+            a_2d = a_mat.reshape((m * 3, 6))
+            y_1d = y_mat.reshape((m * 3,))
             ata_2d = a_2d.T @ a_2d
-            ata_2d[np.diag_indices(6)] += lam
-            ata[:] = ata_2d.ravel()
-            aty[:] = a_2d.T @ y_1d
-
-            IkMath.solveSpdCholeskyInPlace(6, ata, aty, uCur, lFlat)
+            ata_2d[0, 0] += lam
+            ata_2d[1, 1] += lam
+            ata_2d[2, 2] += lam
+            ata_2d[3, 3] += lam
+            ata_2d[4, 4] += lam
+            ata_2d[5, 5] += lam
+            ws.ata[:] = ata_2d.ravel()
+            ws.aty[:] = a_2d.T @ y_1d
+            IkMath.solveSpdCholeskyInPlace(6, ws.ata, ws.aty, uCur, ws.lFlat)
             _clampLeverVec3(uCur, 0, leverMax1)
             _clampLeverVec3(uCur, 3, leverMax2)
+        else:
+            bestTh = 0.0
+            uCur[:] = ws.bestU
+            a_mat = np.empty((m, 3, 6), dtype=np.float64)
+            a_mat[:, :, 0:3] = k1
+            a_mat[:, 1, 3:6] = -k2_1
+            y_mat = np.empty((m, 3), dtype=np.float64)
+            y_mat[:, 1] = a2_1 - a1_1
+            a_2d = a_mat.reshape((m * 3, 6))
+            y_1d = y_mat.reshape((m * 3,))
 
-            p1 = a1 + k1 @ uCur[0:3]
-            p2L = a2 + k2 @ uCur[3:6]
-            dx = (c * p2L[:, 0] + s * p2L[:, 2]) - p1[:, 0]
-            dy = p2L[:, 1] - p1[:, 1]
-            dz = (-s * p2L[:, 0] + c * p2L[:, 2]) - p1[:, 2]
-            cost = float(np.mean(dx * dx + dy * dy + dz * dz))
-            if cost < bestCost:
-                bestCost = cost
-                bestTh = float(_TH_GRID[ti])
-                bestU[:] = uCur
-
-        # 4x Cauchy-4 IRLS + huber2dYawAlignInto
+        # 4x Cauchy-4 IRLS + Huber 2D yaw alignment (exact summation order & SPD Cholesky)
         th = bestTh
-        uCur[:] = bestU
         cwArr = ws.cwArr[:m]
+        ata = ws.ata
+        aty = ws.aty
+        lFlat = ws.lFlat
+        two_pi = 2.0 * math.pi
 
         for _ in range(4):
-            if _paceMaybeYield(pacer, paceEpoch, paceEpochSource):
+            if pacer is not None and _paceMaybeYield(pacer, paceEpoch, paceEpochSource):
                 return None
             c = math.cos(th)
             s = math.sin(th)
 
-            y_mat[:, 0] = (c * a2[:, 0] + s * a2[:, 2]) - a1[:, 0]
-            y_mat[:, 2] = (-s * a2[:, 0] + c * a2[:, 2]) - a1[:, 2]
+            y_mat[:, 0] = (c * a2_0 + s * a2_2) - a1_0
+            y_mat[:, 2] = (-s * a2_0 + c * a2_2) - a1_2
 
             p1L = a1 + k1 @ uCur[0:3]
             p2L = a2 + k2 @ uCur[3:6]
@@ -3537,13 +3671,18 @@ class BlindTrackerAutoId:
             ratio = rn2 / (dSc * dSc)
             cwArr[:] = 1.0 / (1.0 + ratio * ratio)
 
-            a_mat[:, 0, 3:6] = -(c * k2[:, 0, :] + s * k2[:, 2, :])
-            a_mat[:, 2, 3:6] = -(-s * k2[:, 0, :] + c * k2[:, 2, :])
+            a_mat[:, 0, 3:6] = -(c * k2_0 + s * k2_2)
+            a_mat[:, 2, 3:6] = -(-s * k2_0 + c * k2_2)
 
             w_rep = np.repeat(cwArr, 3)
             aw_2d = a_2d * w_rep[:, None]
             ata_2d = aw_2d.T @ a_2d
-            ata_2d[np.diag_indices(6)] += lam
+            ata_2d[0, 0] += lam
+            ata_2d[1, 1] += lam
+            ata_2d[2, 2] += lam
+            ata_2d[3, 3] += lam
+            ata_2d[4, 4] += lam
+            ata_2d[5, 5] += lam
             ata[:] = ata_2d.ravel()
             aty[:] = aw_2d.T @ y_1d
 
@@ -3553,30 +3692,52 @@ class BlindTrackerAutoId:
 
             p1L = a1 + k1 @ uCur[0:3]
             p2L = a2 + k2 @ uCur[3:6]
-            p1x[:m] = p1L[:, 0]
-            p1z[:m] = p1L[:, 2]
-            p2x[:m] = p2L[:, 0]
-            p2z[:m] = p2L[:, 2]
 
-            if _paceMaybeYield(pacer, paceEpoch, paceEpochSource):
+            if pacer is not None and _paceMaybeYield(pacer, paceEpoch, paceEpochSource):
                 return None
-            th = float(
-                IkMath.wrapRad(
-                    IkMath.huber2dYawAlignInto(
-                        tx=p1x,
-                        tz=p1z,
-                        sx=p2x,
-                        sz=p2z,
-                        count=m,
-                        actIdx=ws.huberActIdx,
-                        w=ws.huberW,
-                        deltaHub=0.4,
-                        nIter=4,
-                        magThresh=0.10,
-                        outInfo2=None,
-                    )
-                )
+
+            # Inline 4-iter Huber 2D yaw align (deltaHub=0.4, magThresh=0.10)
+            tx_s = p1L[:, 0]
+            tz_s = p1L[:, 2]
+            sx_s = p2L[:, 0]
+            sz_s = p2L[:, 2]
+            h_mask = (
+                np.isfinite(tx_s)
+                & np.isfinite(tz_s)
+                & np.isfinite(sx_s)
+                & np.isfinite(sz_s)
+                & ((tx_s * tx_s + tz_s * tz_s + sx_s * sx_s + sz_s * sz_s) > 0.01)
             )
+            h_idx = np.flatnonzero(h_mask)
+            n_act = int(h_idx.size)
+            if n_act < 8:
+                th = 0.0
+            else:
+                tx_a = tx_s[h_idx]
+                tz_a = tz_s[h_idx]
+                sx_a = sx_s[h_idx]
+                sz_a = sz_s[h_idx]
+                dot_terms = tx_a * sx_a + tz_a * sz_a
+                crs_terms = sz_a * tx_a - sx_a * tz_a
+                hw = np.ones(n_act, dtype=np.float64)
+                theta_h = 0.0
+                ok_h = True
+                for _hi in range(4):
+                    dv = float(np.dot(hw, dot_terms))
+                    cv = float(np.dot(hw, crs_terms))
+                    if not (math.isfinite(dv) and math.isfinite(cv)):
+                        ok_h = False
+                        break
+                    theta_h = math.atan2(cv, dv)
+                    ch = math.cos(theta_h)
+                    sh = math.sin(theta_h)
+                    hrx = (ch * sx_a + sh * sz_a) - tx_a
+                    hrz = (-sh * sx_a + ch * sz_a) - tz_a
+                    hw = 1.0 / np.maximum(0.4, np.hypot(hrx, hrz))
+                if ok_h and math.isfinite(theta_h):
+                    th = ((theta_h + math.pi) % two_pi) - math.pi
+                else:
+                    th = 0.0
 
         cF = math.cos(th)
         sF = math.sin(th)
@@ -3713,87 +3874,161 @@ class BlindTrackerAutoId:
         ry_c = np.array([[cC, 0.0, sC], [0.0, 1.0, 0.0], [-sC, 0.0, cC]], dtype=np.float64)
         rc_sub = rcBlind[: ns * 9].reshape((ns, 3, 3))[idx]
         rcW = ry_c[None, :, :] @ rc_sub  # (m, 3, 3)
-        ws.handRcW[: m * 9] = rcW.ravel()
+        ri_sub = riBlind[: ns * 9].reshape((ns, 3, 3))[idx]  # (m, 3, 3)
 
-        ri_sub = riBlind[: ns * 9].reshape((ns, 3, 3))[idx]
-        hFlat = ws.handHFlat
-        lFlat = ws.handLFlat
-        gVec = ws.handGVec
-        stOut = ws.handStOut
-        resCm = ws.handResCm[:m]
-        resSorted = ws.handResSorted
-        j_mat = np.empty((m, 7), dtype=np.float64)
-        j_mat[:, 6] = -1.0
-        diag_idx7 = np.diag_indices(7)
+        # Batched 18-yaw Gauss-Newton sphere fit with contiguous (n_yaw, 7, m) Jacobian layout
+        n_yaw = N_YAW_GRID
+        rel_x = rel[:, 0]
+        rel_y = rel[:, 1]
+        rel_z = rel[:, 2]
 
-        bestStd = 999.0
-        for ti in range(N_YAW_GRID):
-            if _paceMaybeYield(pacer, paceEpoch, paceEpochSource):
+        # Initial md_all[ti] = mean_m( (R_y(th_ti) * ri_sub_m)^T @ rel_m )
+        s0 = ri_sub[:, 0, :].T @ rel_x
+        s1 = ri_sub[:, 1, :].T @ rel_y
+        s2 = ri_sub[:, 2, :].T @ rel_z
+        s02 = ri_sub[:, 0, :].T @ rel_z
+        s20 = ri_sub[:, 2, :].T @ rel_x
+        md_all = (
+            s1[None, :]
+            + _COS_GRID[:, None] * (s0 + s2)[None, :]
+            + _SIN_GRID[:, None] * (s20 - s02)[None, :]
+        ) / float(m)
+        md_norm = np.maximum(np.sqrt(np.sum(md_all * md_all, axis=1)), 1e-6)
+
+        vc = np.zeros((n_yaw, 3), dtype=np.float64)
+        vi = (0.25 / md_norm)[:, None] * md_all
+        lLa = np.full(n_yaw, 0.28, dtype=np.float64)
+
+        # Precompute contiguous (3, m) row blocks and negated element vectors for zero-transpose SIMD
+        rcW_row_t = np.ascontiguousarray(rcW.transpose((2, 1, 0)).reshape((3, 3 * m)))
+        ri_row_t = np.ascontiguousarray(ri_sub.transpose((2, 1, 0)).reshape((3, 3 * m)))
+        r00 = np.ascontiguousarray(-rcW[:, 0, 0])
+        r01 = np.ascontiguousarray(-rcW[:, 0, 1])
+        r02 = np.ascontiguousarray(-rcW[:, 0, 2])
+        r10 = np.ascontiguousarray(-rcW[:, 1, 0])
+        r11 = np.ascontiguousarray(-rcW[:, 1, 1])
+        r12 = np.ascontiguousarray(-rcW[:, 1, 2])
+        r20 = np.ascontiguousarray(-rcW[:, 2, 0])
+        r21 = np.ascontiguousarray(-rcW[:, 2, 1])
+        r22 = np.ascontiguousarray(-rcW[:, 2, 2])
+        i00 = np.ascontiguousarray(-ri_sub[:, 0, 0])
+        i01 = np.ascontiguousarray(-ri_sub[:, 0, 1])
+        i02 = np.ascontiguousarray(-ri_sub[:, 0, 2])
+        i10 = np.ascontiguousarray(-ri_sub[:, 1, 0])
+        i11 = np.ascontiguousarray(-ri_sub[:, 1, 1])
+        i12 = np.ascontiguousarray(-ri_sub[:, 1, 2])
+        i20 = np.ascontiguousarray(-ri_sub[:, 2, 0])
+        i21 = np.ascontiguousarray(-ri_sub[:, 2, 1])
+        i22 = np.ascontiguousarray(-ri_sub[:, 2, 2])
+
+        jt = np.empty((n_yaw, 7, m), dtype=np.float64)
+        jt[:, 6, :] = -1.0
+        t2d = np.empty((n_yaw, m), dtype=np.float64)
+        urx = np.empty((n_yaw, m), dtype=np.float64)
+        urz = np.empty((n_yaw, m), dtype=np.float64)
+        diag7 = np.arange(7)
+        cos_col = _COS_GRID[:, None]
+        sin_col = _SIN_GRID[:, None]
+        rel_x_r = rel_x[None, :]
+        rel_y_r = rel_y[None, :]
+        rel_z_r = rel_z[None, :]
+        _mul = np.multiply
+        _add = np.add
+        _sub = np.subtract
+
+        for _ in range(10):
+            if pacer is not None and _paceMaybeYield(pacer, paceEpoch, paceEpochSource):
                 return None
-            cP = float(_COS_GRID[ti])
-            sP = float(_SIN_GRID[ti])
-            ry_p = np.array([[cP, 0.0, sP], [0.0, 1.0, 0.0], [-sP, 0.0, cP]], dtype=np.float64)
-            ri = ry_p[None, :, :] @ ri_sub  # (m, 3, 3)
-            ws.handRi[: m * 9] = ri.ravel()
+            p_c = (vc @ rcW_row_t).reshape((n_yaw, 3, m))
+            p_i0 = (vi @ ri_row_t).reshape((n_yaw, 3, m))
+            p_i0_x = p_i0[:, 0, :]
+            p_i0_z = p_i0[:, 2, :]
+            p_ix = cos_col * p_i0_x + sin_col * p_i0_z
+            p_iz = -sin_col * p_i0_x + cos_col * p_i0_z
 
-            md = np.mean(np.einsum("mji,mj->mi", ri, rel), axis=0)
-            mdNorm = max(float(np.linalg.norm(md)), 1e-6)
+            df_x = rel_x_r - p_c[:, 0, :] - p_ix
+            df_y = rel_y_r - p_c[:, 1, :] - p_i0[:, 1, :]
+            df_z = rel_z_r - p_c[:, 2, :] - p_iz
+            dist = np.maximum(np.sqrt(df_x * df_x + df_y * df_y + df_z * df_z), 1e-4)
+            inv_d = 1.0 / dist
+            ux = df_x * inv_d
+            uy = df_y * inv_d
+            uz = df_z * inv_d
+            res = dist - lLa[:, None]  # (n_yaw, m)
 
-            vc = np.zeros(3, dtype=np.float64)
-            vi = (0.25 / mdNorm) * md
-            lLa = 0.28
+            j0 = jt[:, 0, :]
+            _mul(ux, r00, out=j0); _mul(uy, r10, out=t2d); _add(j0, t2d, out=j0); _mul(uz, r20, out=t2d); _add(j0, t2d, out=j0)
+            j1 = jt[:, 1, :]
+            _mul(ux, r01, out=j1); _mul(uy, r11, out=t2d); _add(j1, t2d, out=j1); _mul(uz, r21, out=t2d); _add(j1, t2d, out=j1)
+            j2 = jt[:, 2, :]
+            _mul(ux, r02, out=j2); _mul(uy, r12, out=t2d); _add(j2, t2d, out=j2); _mul(uz, r22, out=t2d); _add(j2, t2d, out=j2)
 
-            for _ in range(10):
-                if _paceMaybeYield(pacer, paceEpoch, paceEpochSource):
-                    return None
-                df = rel - (rcW @ vc) - (ri @ vi)
-                dist = np.maximum(np.linalg.norm(df, axis=1), 1e-4)
-                ud = df / dist[:, None]
-                res = dist - lLa
+            _mul(cos_col, ux, out=urx); _mul(sin_col, uz, out=t2d); _sub(urx, t2d, out=urx)
+            _mul(sin_col, ux, out=urz); _mul(cos_col, uz, out=t2d); _add(urz, t2d, out=urz)
 
-                j_mat[:, 0:3] = -np.einsum("mi,mij->mj", ud, rcW)
-                j_mat[:, 3:6] = -np.einsum("mi,mij->mj", ud, ri)
+            j3 = jt[:, 3, :]
+            _mul(urx, i00, out=j3); _mul(uy, i10, out=t2d); _add(j3, t2d, out=j3); _mul(urz, i20, out=t2d); _add(j3, t2d, out=j3)
+            j4 = jt[:, 4, :]
+            _mul(urx, i01, out=j4); _mul(uy, i11, out=t2d); _add(j4, t2d, out=j4); _mul(urz, i21, out=t2d); _add(j4, t2d, out=j4)
+            j5 = jt[:, 5, :]
+            _mul(urx, i02, out=j5); _mul(uy, i12, out=t2d); _add(j5, t2d, out=j5); _mul(urz, i22, out=t2d); _add(j5, t2d, out=j5)
 
-                h_2d = j_mat.T @ j_mat
-                h_2d[diag_idx7] += _HAND_DIAG_REG
-                hFlat[:] = h_2d.ravel()
+            h_mat = np.matmul(jt, jt.transpose((0, 2, 1)))
+            h_mat[:, diag7, diag7] += _HAND_DIAG_REG
 
-                g_tmp = j_mat.T @ res
-                g_tmp[0] += 15.0 * vc[0]
-                g_tmp[1] += 15.0 * vc[1]
-                g_tmp[2] += 15.0 * vc[2]
-                g_tmp[6] += 1.0 * (lLa - 0.28)
-                gVec[:] = -g_tmp
+            g_tmp = np.matmul(jt, res[:, :, None])[:, :, 0]
+            g_tmp[:, 0:3] += 15.0 * vc
+            g_tmp[:, 6] += lLa - 0.28
 
-                IkMath.solveSpdCholeskyInPlace(7, hFlat, gVec, stOut, lFlat)
+            try:
+                st_out = np.linalg.solve(h_mat, -g_tmp[:, :, None])[:, :, 0]
+            except np.linalg.LinAlgError:
+                st_out = np.zeros((n_yaw, 7), dtype=np.float64)
+                for ti in range(n_yaw):
+                    ws.handHFlat[:] = h_mat[ti].ravel()
+                    ws.handGVec[:] = -g_tmp[ti]
+                    IkMath.solveSpdCholeskyInPlace(7, ws.handHFlat, ws.handGVec, ws.handStOut, ws.handLFlat)
+                    st_out[ti] = ws.handStOut
 
-                st_c = np.clip(stOut, -0.05, 0.05)
-                vc += st_c[0:3]
-                vi += st_c[3:6]
-                lLa = min(0.42, max(0.14, lLa + float(st_c[6])))
+            st_c = np.clip(st_out, -0.05, 0.05)
+            vc += st_c[:, 0:3]
+            vi += st_c[:, 3:6]
+            lLa = np.clip(lLa + st_c[:, 6], 0.14, 0.42)
 
-                nVc = float(np.linalg.norm(vc))
-                if nVc > 0.35:
-                    vc *= 0.35 / nVc
-                nVi = float(np.linalg.norm(vi))
-                if nVi > 0.42:
-                    vi *= 0.42 / nVi
+            nVc = np.sqrt(np.sum(vc * vc, axis=1))
+            m_vc = nVc > 0.35
+            if bool(np.any(m_vc)):
+                vc[m_vc] *= (0.35 / nVc[m_vc])[:, None]
+            nVi = np.sqrt(np.sum(vi * vi, axis=1))
+            m_vi = nVi > 0.42
+            if bool(np.any(m_vi)):
+                vi[m_vi] *= (0.42 / nVi[m_vi])[:, None]
 
-            df = rel - (rcW @ vc) - (ri @ vi)
-            dist = np.linalg.norm(df, axis=1)
-            resCm[:] = np.abs(dist - lLa) * 100.0
+        p_c = (vc @ rcW_row_t).reshape((n_yaw, 3, m))
+        p_i0 = (vi @ ri_row_t).reshape((n_yaw, 3, m))
+        p_i0_x = p_i0[:, 0, :]
+        p_i0_z = p_i0[:, 2, :]
+        p_ix = cos_col * p_i0_x + sin_col * p_i0_z
+        p_iz = -sin_col * p_i0_x + cos_col * p_i0_z
+        df_x = rel_x_r - p_c[:, 0, :] - p_ix
+        df_y = rel_y_r - p_c[:, 1, :] - p_i0[:, 1, :]
+        df_z = rel_z_r - p_c[:, 2, :] - p_iz
+        dist = np.sqrt(df_x * df_x + df_y * df_y + df_z * df_z)
 
-            resSorted[:m] = resCm
-            IkMath.sortInPlace(resSorted, m)
-            q90 = max(1.0, IkMath.percentileSorted(resSorted, m, 90.0))
-            in_mask = resCm <= q90
-            inCnt = int(np.count_nonzero(in_mask))
-            if inCnt > 0:
-                rmsCm = math.sqrt(float(np.mean(resCm[in_mask] * resCm[in_mask])))
-            else:
-                rmsCm = math.sqrt(float(np.mean(resCm * resCm)))
-            if rmsCm < bestStd:
-                bestStd = rmsCm
+        res_cm = np.abs(dist - lLa[:, None]) * 100.0  # (n_yaw, m)
+        res_sorted = np.sort(res_cm, axis=1)
+        pos = 0.9 * (m - 1)
+        lo = min(max(int(pos), 0), m - 1)
+        hi = min(m - 1, lo + 1)
+        frac = pos - lo
+        q90 = np.maximum(1.0, res_sorted[:, lo] * (1.0 - frac) + res_sorted[:, hi] * frac)
+
+        in_mask = res_cm <= q90[:, None]
+        in_cnt = np.count_nonzero(in_mask, axis=1)
+        sq_in = np.sum(np.where(in_mask, res_cm * res_cm, 0.0), axis=1)
+        sq_all = np.mean(res_cm * res_cm, axis=1)
+        rms_all = np.sqrt(np.where(in_cnt > 0, sq_in / np.maximum(in_cnt, 1), sq_all))
+        bestStd = float(np.min(rms_all))
 
         return _HandFit(True, bestStd, excCm)
 

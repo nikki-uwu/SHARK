@@ -848,49 +848,53 @@ class OnlineMountingEstimator:
             if skeleton.getPauseTracking():
                 self.onYawOrRecenterPause()
                 return
-            head = _live_tracker(skeleton.headTracker)
-            if head is None:
+            head = skeleton.headTracker
+            if head is None or (not head.status.sendData):
                 return
-            liveHip = _live_tracker(skeleton.hipTracker)
-            liveWaist = _live_tracker(skeleton.waistTracker)
-            liveChest = _live_tracker(skeleton.chestTracker)
-            liveUpperChest = _live_tracker(skeleton.upperChestTracker)
+            hip_t = skeleton.hipTracker
+            liveHip = hip_t if (hip_t is not None and hip_t.status.sendData) else None
+            waist_t = skeleton.waistTracker
+            liveWaist = waist_t if (waist_t is not None and waist_t.status.sendData) else None
             pelvis = liveHip if liveHip is not None else liveWaist
             if pelvis is None:
                 return
-            waist = liveWaist
+            chest_t = skeleton.chestTracker
+            liveChest = chest_t if (chest_t is not None and chest_t.status.sendData) else None
+            uch_t = skeleton.upperChestTracker
+            liveUpperChest = uch_t if (uch_t is not None and uch_t.status.sendData) else None
             chest = liveChest if liveChest is not None else liveUpperChest
             if chest is None:
                 return
-            lTh = _live_tracker(skeleton.leftUpperLegTracker)
-            if lTh is None:
+            lTh = skeleton.leftUpperLegTracker
+            if lTh is None or (not lTh.status.sendData):
                 return
-            rTh = _live_tracker(skeleton.rightUpperLegTracker)
-            if rTh is None:
+            rTh = skeleton.rightUpperLegTracker
+            if rTh is None or (not rTh.status.sendData):
                 return
-            lSh = _live_tracker(skeleton.leftLowerLegTracker)
-            if lSh is None:
+            lSh = skeleton.leftLowerLegTracker
+            if lSh is None or (not lSh.status.sendData):
                 return
-            rSh = _live_tracker(skeleton.rightLowerLegTracker)
-            if rSh is None:
+            rSh = skeleton.rightLowerLegTracker
+            if rSh is None or (not rSh.status.sendData):
                 return
 
             hasSeparateWaist = (liveHip is not None) and (liveWaist is not None)
+            waist = liveWaist
             is6T = not hasSeparateWaist
 
             if (
-                (not _is_external_6dof_optical(pelvis) and pelvis.needReset)
+                ((not pelvis.isExternal6DofOpticalFlag) and pelvis.needReset)
                 or (
                     hasSeparateWaist
                     and waist is not None
-                    and not _is_external_6dof_optical(waist)
+                    and (not waist.isExternal6DofOpticalFlag)
                     and waist.needReset
                 )
-                or (not _is_external_6dof_optical(chest) and chest.needReset)
-                or (not _is_external_6dof_optical(lTh) and lTh.needReset)
-                or (not _is_external_6dof_optical(rTh) and rTh.needReset)
-                or (not _is_external_6dof_optical(lSh) and lSh.needReset)
-                or (not _is_external_6dof_optical(rSh) and rSh.needReset)
+                or ((not chest.isExternal6DofOpticalFlag) and chest.needReset)
+                or ((not lTh.isExternal6DofOpticalFlag) and lTh.needReset)
+                or ((not rTh.isExternal6DofOpticalFlag) and rTh.needReset)
+                or ((not lSh.isExternal6DofOpticalFlag) and lSh.needReset)
+                or ((not rSh.isExternal6DofOpticalFlag) and rSh.needReset)
             ):
                 self.onYawOrRecenterPause()
                 return
@@ -905,10 +909,9 @@ class OnlineMountingEstimator:
                 if rawDt >= -0.5 and rawDt < DT_STEP_MIN_S:
                     return
 
-            hmdMaxAgeMs = _hard_packet_age_ms(head)
+            hmdMaxAgeMs = head.hardPacketAgeMs()
             hmdValid = (
-                head.status.sendData
-                and head.hasPosition
+                head.hasPosition
                 and head.hasRotation
                 and (
                     head.lastDataTickNs <= 0
@@ -966,13 +969,13 @@ class OnlineMountingEstimator:
 
     def _pack_tracker_slot(self, slot: int, tr: Tracker, nowNs: int) -> None:
         optical = (
-            _is_external_6dof_optical(tr)
-            or (not _is_physical_body_imu_base(tr))
+            tr.isExternal6DofOpticalFlag
+            or (not tr.isPhysicalBodyImuBaseFlag)
             or (tr.device is not None and not tr.allowMounting)
         )
         accelTrusted = (
             (not optical)
-            and _is_physical_imu_with_accel(tr)
+            and tr.isPhysicalImuWithAccelFlag
             and bool(tr.accelPolarityTrusted)
         )
         self._slotOptical[slot] = optical
@@ -984,13 +987,10 @@ class OnlineMountingEstimator:
             self._evidenceS[slot] = 0.0
             self._cachedMountRad[slot] = _NAN
 
-        maxAgeMs = _hard_packet_age_ms(tr)
+        maxAgeMs = tr.hardPacketAgeMs()
         self._slotMaxAgeMs[slot] = maxAgeMs
-        ageMs = (
-            max(0.0, (nowNs - tr.lastDataTickNs) * 1e-6)
-            if tr.lastDataTickNs > 0
-            else 0.0
-        )
+        ldt = tr.lastDataTickNs
+        ageMs = (nowNs - ldt) * 1e-6 if (ldt > 0 and nowNs > ldt) else 0.0
         ok = tr.status.sendData and tr.hasRotation and ageMs <= maxAgeMs
         self._scratchBodyValid9[slot] = ok
         self._scratchBodyAges9[slot] = ageMs
@@ -998,7 +998,7 @@ class OnlineMountingEstimator:
         q = tr.getPhysicsRotation()
         qOff = slot * 4
         sRots = self._scratchBodyRots9
-        sRots[qOff + 0] = q.x
+        sRots[qOff] = q.x
         sRots[qOff + 1] = q.y
         sRots[qOff + 2] = q.z
         sRots[qOff + 3] = q.w
@@ -1007,11 +1007,11 @@ class OnlineMountingEstimator:
         sAccs = self._scratchBodyAccs9
         if accelTrusted:
             aw = tr.resetsHandler.getWorldAdjustedAccel(tr.getAcceleration())
-            sAccs[aOff + 0] = aw.x
+            sAccs[aOff] = aw.x
             sAccs[aOff + 1] = aw.y
             sAccs[aOff + 2] = aw.z
         else:
-            sAccs[aOff + 0] = 0.0
+            sAccs[aOff] = 0.0
             sAccs[aOff + 1] = 0.0
             sAccs[aOff + 2] = 0.0
 
@@ -1188,29 +1188,78 @@ class OnlineMountingEstimator:
         vOwnX = self._vOwnX
         vOwnZ = self._vOwnZ
 
+        _isfinite = math.isfinite
+        _sqrt = math.sqrt
+        _atan2 = math.atan2
+        _cos = math.cos
+        _sin = math.sin
         for k in range(NUM_SLOTS):
             age = float(bodyAgesMs9[k])
             qOff = k * 4
-            qx = float(bodyRots9[qOff + 0])
+            qx = float(bodyRots9[qOff])
             qy = float(bodyRots9[qOff + 1])
             qz = float(bodyRots9[qOff + 2])
             qw = float(bodyRots9[qOff + 3])
             qFinite = (
                 not (is6T and k == SLOT_WAIST)
-                and math.isfinite(qx)
-                and math.isfinite(qy)
-                and math.isfinite(qz)
-                and math.isfinite(qw)
+                and _isfinite(qx)
+                and _isfinite(qy)
+                and _isfinite(qz)
+                and _isfinite(qw)
             )
             validFlag = bool(bodyValid9[k]) and (0.0 <= age <= slotMaxAgeMs[k]) and qFinite
             tkOk[k] = validFlag
             mOff = k * 9
             if qFinite:
-                _quat_to_mat3_into(qx, qy, qz, qw, curRi, mOff)
+                qn = _sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+                inv = (1.0 / qn) if qn > 1e-12 else 1.0
+                nx = qx * inv
+                ny = qy * inv
+                nz = qz * inv
+                nw = qw * inv
+                xx = nx * nx
+                yy = ny * ny
+                zz = nz * nz
+                xy = nx * ny
+                xz = nx * nz
+                yz = ny * nz
+                xw = nx * nw
+                yw = ny * nw
+                zw = nz * nw
+                r0 = 1.0 - 2.0 * (yy + zz)
+                r1 = 2.0 * (xy - zw)
+                r2 = 2.0 * (xz + yw)
+                r4 = 1.0 - 2.0 * (xx + zz)
+                r6 = 2.0 * (xz - yw)
+                r7 = 2.0 * (yz + xw)
+                r8 = 1.0 - 2.0 * (xx + yy)
+                curRi[mOff] = r0
+                curRi[mOff + 1] = r1
+                curRi[mOff + 2] = r2
+                curRi[mOff + 3] = 2.0 * (xy + zw)
+                curRi[mOff + 4] = r4
+                curRi[mOff + 5] = 2.0 * (yz - xw)
+                curRi[mOff + 6] = r6
+                curRi[mOff + 7] = r7
+                curRi[mOff + 8] = r8
             elif prevRiValid:
                 curRi[mOff : mOff + 9] = prevRi[mOff : mOff + 9]
+                r0 = curRi[mOff]
+                r1 = curRi[mOff + 1]
+                r2 = curRi[mOff + 2]
+                r4 = curRi[mOff + 4]
+                r6 = curRi[mOff + 6]
+                r7 = curRi[mOff + 7]
+                r8 = curRi[mOff + 8]
             else:
-                curRi[mOff + 0] = 1.0
+                r0 = 1.0
+                r1 = 0.0
+                r2 = 0.0
+                r4 = 1.0
+                r6 = 0.0
+                r7 = 0.0
+                r8 = 1.0
+                curRi[mOff] = 1.0
                 curRi[mOff + 1] = 0.0
                 curRi[mOff + 2] = 0.0
                 curRi[mOff + 3] = 0.0
@@ -1219,19 +1268,17 @@ class OnlineMountingEstimator:
                 curRi[mOff + 6] = 0.0
                 curRi[mOff + 7] = 0.0
                 curRi[mOff + 8] = 1.0
-            sOy0 = curRi[mOff + 2] - curRi[mOff + 6]
-            cOy0 = curRi[mOff + 0] + curRi[mOff + 8]
-            oyk = 0.0 if (sOy0 * sOy0 + cOy0 * cOy0 < 1e-12) else math.atan2(sOy0, cOy0)
+            sOy0 = r2 - r6
+            cOy0 = r0 + r8
+            oyk = 0.0 if (sOy0 * sOy0 + cOy0 * cOy0 < 1e-12) else _atan2(sOy0, cOy0)
             oy[k] = oyk
-            ry[k] = curRi[mOff + 4]
-            uxk = curRi[mOff + 1]
-            uzk = curRi[mOff + 7]
-            uxW[k] = uxk
-            uzW[k] = uzk
-            cOy = math.cos(-oyk)
-            sOy = math.sin(-oyk)
-            vOwnX[k] = cOy * uxk + sOy * uzk
-            vOwnZ[k] = -sOy * uxk + cOy * uzk
+            ry[k] = r4
+            uxW[k] = r1
+            uzW[k] = r7
+            cOy = _cos(-oyk)
+            sOy = _sin(-oyk)
+            vOwnX[k] = cOy * r1 + sOy * r7
+            vOwnZ[k] = -sOy * r1 + cOy * r7
 
         # Causal SVF4 on CHEST linear acceleration (fc=4.2 Hz) and HMD position (fc=3.0 Hz).
         # M2 (Vive CHEST) / quarantined-CHEST fallback: WAIST else HIP so leg svfBand stays active.

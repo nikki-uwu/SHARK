@@ -669,27 +669,40 @@ class SessionShiftDetector:
             self._vh_lag_count += 1
 
         # HMD forward (-Rh[:, 2]_{xz}) with zenith (-curHmdR[5] > 0.0) & 1e-12 guard
-        cur_hmd_r = self._cur_hmd_r
-        ik_math.quatToMat3(hqx, hqy, hqz, hqw, cur_hmd_r, 0)
-        hfx_raw = -cur_hmd_r[2]
-        hfz_raw = -cur_hmd_r[8]
-        hn = math.hypot(hfx_raw, hfz_raw)
+        _sqrt = math.sqrt
+        _hypot = math.hypot
+        _isfinite = math.isfinite
+        inv_hn = 1.0 / _sqrt(hq_norm2)
+        nhx = hqx * inv_hn
+        nhy = hqy * inv_hn
+        nhz = hqz * inv_hn
+        nhw = hqw * inv_hn
+        h_r01 = 2.0 * (nhx * nhy - nhz * nhw)
+        h_r02 = 2.0 * (nhx * nhz + nhy * nhw)
+        h_r12 = 2.0 * (nhy * nhz - nhx * nhw)
+        h_r21 = 2.0 * (nhy * nhz + nhx * nhw)
+        h_r22 = 1.0 - 2.0 * (nhx * nhx + nhy * nhy)
+        hfx_raw = -h_r02
+        hfz_raw = -h_r22
+        hn = _hypot(hfx_raw, hfz_raw)
         if hn >= 0.25:
             fx = hfx_raw
             fz = hfz_raw
-        elif -cur_hmd_r[5] > 0.0:
-            fx = -cur_hmd_r[1]
-            fz = -cur_hmd_r[7]
+        elif -h_r12 > 0.0:
+            fx = -h_r01
+            fz = -h_r21
         else:
-            fx = cur_hmd_r[1]
-            fz = cur_hmd_r[7]
-        hf_norm = max(math.hypot(fx, fz), 1e-12)
+            fx = h_r01
+            fz = h_r21
+        hf_norm = _hypot(fx, fz)
+        if hf_norm < 1e-12:
+            hf_norm = 1e-12
         hmd_fwd_x = fx / hf_norm
         hmd_fwd_z = fz / hf_norm
         hmd_yaw_rad = math.atan2(hmd_fwd_x, hmd_fwd_z)
         if is_diff_valid:
             dyaw = ((hmd_yaw_rad - self._prev_hmd_yaw_rad) * self.RAD_TO_DEG + 180.0) % 360.0 - 180.0
-            hmd_wy_deg_s = abs(dyaw) / max(dt, 1e-4)
+            hmd_wy_deg_s = abs(dyaw) / (dt if dt > 1e-4 else 1e-4)
         else:
             hmd_wy_deg_s = 0.0
         self._prev_hmd_yaw_rad = hmd_yaw_rad
@@ -729,27 +742,40 @@ class SessionShiftDetector:
         self._buf_is_wf[write_slot] = is_wf
         self._buf_is_loco_raw[write_slot] = is_loco
 
-        inv_two_dt = (0.5 / max(dt, 1e-4)) if is_diff_valid else 0.0
+        inv_two_dt = (0.5 / (dt if dt > 1e-4 else 1e-4)) if is_diff_valid else 0.0
         tor_off = write_slot * 3
-        slot_base = write_slot * self.NUM_SLOTS
+        ns = self.NUM_SLOTS
+        slot_base = write_slot * ns
         n_valid_len = len(bodyValid)
         n_rots_len = len(bodyRots4)
         n_ages_len = 0 if bodyAgesMs is None else len(bodyAgesMs)
         cur_slot_r = self._cur_slot_r
         prev_slot_r = self._prev_slot_r
+        cur_slot_valid = self._cur_slot_valid
+        prev_slot_valid = self._prev_slot_valid
+        buf_slot_valid = self._buf_slot_valid
+        buf_slot_diff_valid = self._buf_slot_diff_valid
+        buf_w_loc_x = self._buf_w_loc_x
+        buf_w_loc_z = self._buf_w_loc_z
+        buf_w_world_x = self._buf_w_world_x
+        buf_w_world_z = self._buf_w_world_z
+        buf_w_mag = self._buf_w_mag
+        buf_tor_fx = self._buf_tor_fx
+        buf_tor_fz = self._buf_tor_fz
+        max_age_ms = self.MAX_AGE_MS
+        slot_waist = self.SLOT_WAIST
 
-        for k in range(self.NUM_SLOTS):
+        for k in range(ns):
             q_off = k * 4
             if bodyAgesMs is None:
                 age_ok = True
+            elif k < n_ages_len:
+                ak = float(bodyAgesMs[k])
+                age_ok = _isfinite(ak) and ak <= max_age_ms
             else:
-                if k < n_ages_len:
-                    ak = float(bodyAgesMs[k])
-                    age_ok = math.isfinite(ak) and ak <= self.MAX_AGE_MS
-                else:
-                    age_ok = False
+                age_ok = False
             ok = (
-                not (k == self.SLOT_WAIST and (not hasWaist))
+                not (k == slot_waist and (not hasWaist))
                 and k < n_valid_len
                 and bool(bodyValid[k])
                 and (q_off + 3 < n_rots_len)
@@ -760,59 +786,87 @@ class SessionShiftDetector:
             qy = 0.0
             qz = 0.0
             qw = 1.0
+            qn2 = 1.0
             if ok:
                 qx = float(bodyRots4[q_off])
                 qy = float(bodyRots4[q_off + 1])
                 qz = float(bodyRots4[q_off + 2])
                 qw = float(bodyRots4[q_off + 3])
+                qn2 = qx * qx + qy * qy + qz * qz + qw * qw
                 if (
-                    (not math.isfinite(qx))
-                    or (not math.isfinite(qy))
-                    or (not math.isfinite(qz))
-                    or (not math.isfinite(qw))
-                    or (qx * qx + qy * qy + qz * qz + qw * qw) <= 1e-8
+                    (not _isfinite(qx))
+                    or (not _isfinite(qy))
+                    or (not _isfinite(qz))
+                    or (not _isfinite(qw))
+                    or qn2 <= 1e-8
                 ):
                     ok = False
 
-            self._cur_slot_valid[k] = ok
+            cur_slot_valid[k] = ok
             out_idx = slot_base + k
-            self._buf_slot_valid[out_idx] = ok
+            buf_slot_valid[out_idx] = ok
 
             if not ok:
-                self._buf_slot_diff_valid[out_idx] = False
-                self._buf_w_loc_x[out_idx] = 0.0
-                self._buf_w_loc_z[out_idx] = 0.0
-                self._buf_w_world_x[out_idx] = 0.0
-                self._buf_w_world_z[out_idx] = 0.0
-                self._buf_w_mag[out_idx] = 0.0
+                buf_slot_diff_valid[out_idx] = False
+                buf_w_loc_x[out_idx] = 0.0
+                buf_w_loc_z[out_idx] = 0.0
+                buf_w_world_x[out_idx] = 0.0
+                buf_w_world_z[out_idx] = 0.0
+                buf_w_mag[out_idx] = 0.0
                 if k < 3:
-                    self._buf_tor_fx[tor_off + k] = 0.0
-                    self._buf_tor_fz[tor_off + k] = 0.0
+                    buf_tor_fx[tor_off + k] = 0.0
+                    buf_tor_fz[tor_off + k] = 0.0
                 continue
 
-            r_off = k * 9
-            ik_math.quatToMat3(qx, qy, qz, qw, cur_slot_r, r_off)
-            if k < 3:
-                tfx = -cur_slot_r[r_off + 2]
-                tfz = -cur_slot_r[r_off + 8]
-                tfn = max(math.hypot(tfx, tfz), 1e-6)
-                self._buf_tor_fx[tor_off + k] = tfx / tfn
-                self._buf_tor_fz[tor_off + k] = tfz / tfn
+            # Inline normalized quatToMat3 (exact match to ik_math.quatToMat3)
+            inv_q = 1.0 / _sqrt(qn2)
+            nx = qx * inv_q
+            ny = qy * inv_q
+            nz = qz * inv_q
+            nw = qw * inv_q
+            xx = nx * nx
+            yy = ny * ny
+            zz = nz * nz
+            xy = nx * ny
+            xz = nx * nz
+            yz = ny * nz
+            xw = nx * nw
+            yw = ny * nw
+            zw = nz * nw
+            r00 = 1.0 - 2.0 * (yy + zz)
+            r01 = 2.0 * (xy - zw)
+            r02 = 2.0 * (xz + yw)
+            r10 = 2.0 * (xy + zw)
+            r11 = 1.0 - 2.0 * (xx + zz)
+            r12 = 2.0 * (yz - xw)
+            r20 = 2.0 * (xz - yw)
+            r21 = 2.0 * (yz + xw)
+            r22 = 1.0 - 2.0 * (xx + yy)
 
-            diff_ok = is_diff_valid and self._prev_slot_valid[k]
-            self._buf_slot_diff_valid[out_idx] = diff_ok
+            r_off = k * 9
+            cur_slot_r[r_off] = r00
+            cur_slot_r[r_off + 1] = r01
+            cur_slot_r[r_off + 2] = r02
+            cur_slot_r[r_off + 3] = r10
+            cur_slot_r[r_off + 4] = r11
+            cur_slot_r[r_off + 5] = r12
+            cur_slot_r[r_off + 6] = r20
+            cur_slot_r[r_off + 7] = r21
+            cur_slot_r[r_off + 8] = r22
+
+            if k < 3:
+                tfx = -r02
+                tfz = -r22
+                tfn = _hypot(tfx, tfz)
+                if tfn < 1e-6:
+                    tfn = 1e-6
+                buf_tor_fx[tor_off + k] = tfx / tfn
+                buf_tor_fz[tor_off + k] = tfz / tfn
+
+            diff_ok = is_diff_valid and prev_slot_valid[k]
+            buf_slot_diff_valid[out_idx] = diff_ok
             if diff_ok:
                 # dR = R_t * R_{t-1}^T skew-symmetric extraction -> w_world & w_loc = R_t^T * w_world
-                r00 = cur_slot_r[r_off]
-                r01 = cur_slot_r[r_off + 1]
-                r02 = cur_slot_r[r_off + 2]
-                r10 = cur_slot_r[r_off + 3]
-                r11 = cur_slot_r[r_off + 4]
-                r12 = cur_slot_r[r_off + 5]
-                r20 = cur_slot_r[r_off + 6]
-                r21 = cur_slot_r[r_off + 7]
-                r22 = cur_slot_r[r_off + 8]
-
                 p00 = prev_slot_r[r_off]
                 p01 = prev_slot_r[r_off + 1]
                 p02 = prev_slot_r[r_off + 2]
@@ -834,17 +888,17 @@ class SessionShiftDetector:
                 wy = (dr02 - dr20) * inv_two_dt
                 wz = (dr10 - dr01) * inv_two_dt
 
-                self._buf_w_world_x[out_idx] = wx
-                self._buf_w_world_z[out_idx] = wz
-                self._buf_w_mag[out_idx] = math.hypot(wx, wz)
-                self._buf_w_loc_x[out_idx] = r00 * wx + r10 * wy + r20 * wz
-                self._buf_w_loc_z[out_idx] = r02 * wx + r12 * wy + r22 * wz
+                buf_w_world_x[out_idx] = wx
+                buf_w_world_z[out_idx] = wz
+                buf_w_mag[out_idx] = _hypot(wx, wz)
+                buf_w_loc_x[out_idx] = r00 * wx + r10 * wy + r20 * wz
+                buf_w_loc_z[out_idx] = r02 * wx + r12 * wy + r22 * wz
             else:
-                self._buf_w_world_x[out_idx] = 0.0
-                self._buf_w_world_z[out_idx] = 0.0
-                self._buf_w_mag[out_idx] = 0.0
-                self._buf_w_loc_x[out_idx] = 0.0
-                self._buf_w_loc_z[out_idx] = 0.0
+                buf_w_world_x[out_idx] = 0.0
+                buf_w_world_z[out_idx] = 0.0
+                buf_w_mag[out_idx] = 0.0
+                buf_w_loc_x[out_idx] = 0.0
+                buf_w_loc_z[out_idx] = 0.0
 
         self._prev_slot_valid[:] = self._cur_slot_valid
         self._prev_slot_r[:] = self._cur_slot_r
@@ -917,7 +971,23 @@ class SessionShiftDetector:
         buf_wmag = self._buf_w_mag
         buf_wlx = self._buf_w_loc_x
         buf_wlz = self._buf_w_loc_z
-        y_stand = self._y_stand
+        y_stand_min = self._y_stand - self.MID_SESSION_MAX_DROP_M
+        w_leg_thr = self.MID_SESSION_LOC_W_LEG
+
+        # Single-pass filter over upright straight-forward walking frames
+        wf_bases: list[int] = []
+        end_idx = buf_head + buf_count
+        if end_idx <= cap:
+            for idx in range(buf_head, end_idx):
+                if buf_wf[idx] and buf_t[idx] >= t_min and buf_py[idx] > y_stand_min:
+                    wf_bases.append(idx * ns)
+        else:
+            for idx in range(buf_head, cap):
+                if buf_wf[idx] and buf_t[idx] >= t_min and buf_py[idx] > y_stand_min:
+                    wf_bases.append(idx * ns)
+            for idx in range(0, end_idx - cap):
+                if buf_wf[idx] and buf_t[idx] >= t_min and buf_py[idx] > y_stand_min:
+                    wf_bases.append(idx * ns)
 
         for k in range(self.SLOT_L_TH, self.SLOT_R_SH + 1):
             sxx_loc = 0.0
@@ -925,19 +995,12 @@ class SessionShiftDetector:
             szz_loc = 0.0
             cnt_loc = 0
 
-            for i in range(buf_count):
-                idx = (buf_head + i) % cap
-                if buf_t[idx] < t_min:
-                    continue
-                if not buf_wf[idx]:
-                    continue
-                if (y_stand - buf_py[idx]) >= self.MID_SESSION_MAX_DROP_M:
-                    continue
-                out_idx = idx * ns + k
+            for base in wf_bases:
+                out_idx = base + k
                 if not buf_diff[out_idx]:
                     continue
                 wm = buf_wmag[out_idx]
-                if wm >= self.MID_SESSION_LOC_W_LEG:
+                if wm >= w_leg_thr:
                     lx = buf_wlx[out_idx]
                     lz = buf_wlz[out_idx]
                     sxx_loc += wm * lx * lx

@@ -15,6 +15,7 @@ quaternion layout ``[w, x, y, z]`` matching ``Quaternion.to_numpy()``.
 from __future__ import annotations
 
 import math
+import struct
 from enum import Enum
 from typing import Iterator, Sequence, overload
 
@@ -32,10 +33,25 @@ TWO_PI: float = math.pi * 2.0
 DEG_TO_RAD: float = math.pi / 180.0
 RAD_TO_DEG: float = 180.0 / math.pi
 
+_obj_new = object.__new__
+_sqrt = math.sqrt
+_atan2 = math.atan2
+_sin = math.sin
+_cos = math.cos
+_exp = math.exp
+_log = math.log
+_UNSET = object()
+_F32_STRUCT = struct.Struct("<f")
+_f32_pack = _F32_STRUCT.pack
+_f32_unpack = _F32_STRUCT.unpack
+
 
 def f32(value: float) -> float:
     """Round a Python float to IEEE-754 single precision (Float32)."""
-    return float(np.float32(value))
+    try:
+        return _f32_unpack(_f32_pack(value))[0]
+    except OverflowError:
+        return float(np.float32(value))
 
 
 def is_finite(value: float) -> bool:
@@ -73,9 +89,9 @@ class Vector3:
     ONE: Vector3
 
     def __init__(self, x: float = 0.0, y: float = 0.0, z: float = 0.0) -> None:
-        object.__setattr__(self, "x", float(x))
-        object.__setattr__(self, "y", float(y))
-        object.__setattr__(self, "z", float(z))
+        _v3_x_set(self, x if type(x) is float else float(x))
+        _v3_y_set(self, y if type(y) is float else float(y))
+        _v3_z_set(self, z if type(z) is float else float(z))
 
     def __setattr__(self, name: str, value: object) -> None:
         raise AttributeError("Vector3 is immutable")
@@ -92,7 +108,7 @@ class Vector3:
         return f"Vector3({self.x!r}, {self.y!r}, {self.z!r})"
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, Vector3):
+        if type(other) is not Vector3 and not isinstance(other, Vector3):
             return NotImplemented
         return self.x == other.x and self.y == other.y and self.z == other.z
 
@@ -100,75 +116,96 @@ class Vector3:
         return hash((self.x, self.y, self.z))
 
     def __neg__(self) -> Vector3:
-        return Vector3(-self.x, -self.y, -self.z)
+        return _mk_v3(-self.x, -self.y, -self.z)
 
     def __pos__(self) -> Vector3:
         return self
 
     def __add__(self, other: Vector3) -> Vector3:
-        if not isinstance(other, Vector3):
-            return NotImplemented
-        return Vector3(self.x + other.x, self.y + other.y, self.z + other.z)
+        if type(other) is Vector3 or isinstance(other, Vector3):
+            return _mk_v3(self.x + other.x, self.y + other.y, self.z + other.z)
+        return NotImplemented
 
     def __sub__(self, other: Vector3) -> Vector3:
-        if not isinstance(other, Vector3):
-            return NotImplemented
-        return Vector3(self.x - other.x, self.y - other.y, self.z - other.z)
+        if type(other) is Vector3 or isinstance(other, Vector3):
+            return _mk_v3(self.x - other.x, self.y - other.y, self.z - other.z)
+        return NotImplemented
 
     def __mul__(self, scalar: float) -> Vector3:
-        if isinstance(scalar, (int, float, np.floating, np.integer)):
+        t = type(scalar)
+        if t is float:
+            return _mk_v3(self.x * scalar, self.y * scalar, self.z * scalar)
+        if t is int or isinstance(scalar, (int, float, np.floating, np.integer)):
             s = float(scalar)
-            return Vector3(self.x * s, self.y * s, self.z * s)
+            return _mk_v3(self.x * s, self.y * s, self.z * s)
         return NotImplemented
 
     def __rmul__(self, scalar: float) -> Vector3:
-        if isinstance(scalar, (int, float, np.floating, np.integer)):
+        t = type(scalar)
+        if t is float:
+            return _mk_v3(self.x * scalar, self.y * scalar, self.z * scalar)
+        if t is int or isinstance(scalar, (int, float, np.floating, np.integer)):
             s = float(scalar)
-            return Vector3(self.x * s, self.y * s, self.z * s)
+            return _mk_v3(self.x * s, self.y * s, self.z * s)
         return NotImplemented
 
     def __truediv__(self, scalar: float) -> Vector3:
-        if isinstance(scalar, (int, float, np.floating, np.integer)):
+        t = type(scalar)
+        if t is float:
+            return _mk_v3(self.x / scalar, self.y / scalar, self.z / scalar)
+        if t is int or isinstance(scalar, (int, float, np.floating, np.integer)):
             s = float(scalar)
-            return Vector3(self.x / s, self.y / s, self.z / s)
+            return _mk_v3(self.x / s, self.y / s, self.z / s)
         return NotImplemented
 
     def dot(self, other: Vector3) -> float:
         return self.x * other.x + self.y * other.y + self.z * other.z
 
     def cross(self, other: Vector3) -> Vector3:
-        return Vector3(
+        return _mk_v3(
             self.y * other.z - self.z * other.y,
             self.z * other.x - self.x * other.z,
             self.x * other.y - self.y * other.x,
         )
 
     def hadamard(self, other: Vector3) -> Vector3:
-        return Vector3(self.x * other.x, self.y * other.y, self.z * other.z)
+        return _mk_v3(self.x * other.x, self.y * other.y, self.z * other.z)
 
     def lenSq(self) -> float:
-        return self.x * self.x + self.y * self.y + self.z * self.z
+        x = self.x
+        y = self.y
+        z = self.z
+        return x * x + y * y + z * z
 
     def len(self) -> float:
-        return math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z)
+        x = self.x
+        y = self.y
+        z = self.z
+        return _sqrt(x * x + y * y + z * z)
 
     def unit(self) -> Vector3:
-        m = self.len()
+        x = self.x
+        y = self.y
+        z = self.z
+        m = _sqrt(x * x + y * y + z * z)
         if m == 0.0:
             return Vector3.NULL
-        return Vector3(self.x / m, self.y / m, self.z / m)
+        return _mk_v3(x / m, y / m, z / m)
 
     def lerp(self, other: Vector3, t: float) -> Vector3:
-        tf = float(t)
+        tf = t if type(t) is float else float(t)
         om = 1.0 - tf
-        return Vector3(
+        return _mk_v3(
             om * self.x + tf * other.x,
             om * self.y + tf * other.y,
             om * self.z + tf * other.z,
         )
 
     def angleTo(self, other: Vector3) -> float:
-        return math.atan2(self.cross(other).len(), self.dot(other))
+        cx = self.y * other.z - self.z * other.y
+        cy = self.z * other.x - self.x * other.z
+        cz = self.x * other.y - self.y * other.x
+        return _atan2(_sqrt(cx * cx + cy * cy + cz * cz), self.x * other.x + self.y * other.y + self.z * other.z)
 
     def isNear(self, other: Vector3, maxError: float = EPSILON) -> bool:
         return (
@@ -178,13 +215,13 @@ class Vector3:
         )
 
     def withX(self, x: float) -> Vector3:
-        return Vector3(float(x), self.y, self.z)
+        return _mk_v3(x if type(x) is float else float(x), self.y, self.z)
 
     def withY(self, y: float) -> Vector3:
-        return Vector3(self.x, float(y), self.z)
+        return _mk_v3(self.x, y if type(y) is float else float(y), self.z)
 
     def withZ(self, z: float) -> Vector3:
-        return Vector3(self.x, self.y, float(z))
+        return _mk_v3(self.x, self.y, z if type(z) is float else float(z))
 
     def to_numpy(self) -> np.ndarray:
         return np.array((self.x, self.y, self.z), dtype=np.float64)
@@ -205,15 +242,28 @@ class Vector3:
     with_z = withZ
 
 
-Vector3.NULL = Vector3(0.0, 0.0, 0.0)
+_v3_x_set = Vector3.x.__set__
+_v3_y_set = Vector3.y.__set__
+_v3_z_set = Vector3.z.__set__
+
+
+def _mk_v3(x: float, y: float, z: float) -> Vector3:
+    v = _obj_new(Vector3)
+    _v3_x_set(v, x)
+    _v3_y_set(v, y)
+    _v3_z_set(v, z)
+    return v
+
+
+Vector3.NULL = _mk_v3(0.0, 0.0, 0.0)
 Vector3.ZERO = Vector3.NULL
-Vector3.POS_X = Vector3(1.0, 0.0, 0.0)
-Vector3.NEG_X = Vector3(-1.0, 0.0, 0.0)
-Vector3.POS_Y = Vector3(0.0, 1.0, 0.0)
-Vector3.NEG_Y = Vector3(0.0, -1.0, 0.0)
-Vector3.POS_Z = Vector3(0.0, 0.0, 1.0)
-Vector3.NEG_Z = Vector3(0.0, 0.0, -1.0)
-Vector3.ONE = Vector3(1.0, 1.0, 1.0)
+Vector3.POS_X = _mk_v3(1.0, 0.0, 0.0)
+Vector3.NEG_X = _mk_v3(-1.0, 0.0, 0.0)
+Vector3.POS_Y = _mk_v3(0.0, 1.0, 0.0)
+Vector3.NEG_Y = _mk_v3(0.0, -1.0, 0.0)
+Vector3.POS_Z = _mk_v3(0.0, 0.0, 1.0)
+Vector3.NEG_Z = _mk_v3(0.0, 0.0, -1.0)
+Vector3.ONE = _mk_v3(1.0, 1.0, 1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -886,24 +936,28 @@ class Quaternion:
     @overload
     def __init__(self, w: float, xyz: Vector3) -> None: ...
 
-    def __init__(self, *args: object) -> None:
-        if len(args) == 4:
-            w, x, y, z = args
-            object.__setattr__(self, "w", float(w))  # type: ignore[arg-type]
-            object.__setattr__(self, "x", float(x))  # type: ignore[arg-type]
-            object.__setattr__(self, "y", float(y))  # type: ignore[arg-type]
-            object.__setattr__(self, "z", float(z))  # type: ignore[arg-type]
-        elif len(args) == 2 and isinstance(args[1], Vector3):
-            w, xyz = args
-            object.__setattr__(self, "w", float(w))  # type: ignore[arg-type]
-            object.__setattr__(self, "x", xyz.x)
-            object.__setattr__(self, "y", xyz.y)
-            object.__setattr__(self, "z", xyz.z)
-        elif len(args) == 0:
-            object.__setattr__(self, "w", 1.0)
-            object.__setattr__(self, "x", 0.0)
-            object.__setattr__(self, "y", 0.0)
-            object.__setattr__(self, "z", 0.0)
+    def __init__(
+        self,
+        w: object = _UNSET,
+        x: object = _UNSET,
+        y: object = _UNSET,
+        z: object = _UNSET,
+    ) -> None:
+        if z is not _UNSET:
+            _q_w_set(self, w if type(w) is float else float(w))  # type: ignore[arg-type]
+            _q_x_set(self, x if type(x) is float else float(x))  # type: ignore[arg-type]
+            _q_y_set(self, y if type(y) is float else float(y))  # type: ignore[arg-type]
+            _q_z_set(self, z if type(z) is float else float(z))  # type: ignore[arg-type]
+        elif y is _UNSET and x is not _UNSET and (type(x) is Vector3 or isinstance(x, Vector3)):
+            _q_w_set(self, w if type(w) is float else float(w))  # type: ignore[arg-type]
+            _q_x_set(self, x.x)
+            _q_y_set(self, x.y)
+            _q_z_set(self, x.z)
+        elif w is _UNSET:
+            _q_w_set(self, 1.0)
+            _q_x_set(self, 0.0)
+            _q_y_set(self, 0.0)
+            _q_z_set(self, 0.0)
         else:
             raise TypeError("Quaternion expects (w, x, y, z) or (w, Vector3)")
 
@@ -915,15 +969,15 @@ class Quaternion:
 
     @property
     def xyz(self) -> Vector3:
-        return Vector3(self.x, self.y, self.z)
+        return _mk_v3(self.x, self.y, self.z)
 
     @property
     def re(self) -> Quaternion:
-        return Quaternion(self.w, 0.0, 0.0, 0.0)
+        return _mk_quat(self.w, 0.0, 0.0, 0.0)
 
     @property
     def im(self) -> Quaternion:
-        return Quaternion(0.0, self.x, self.y, self.z)
+        return _mk_quat(0.0, self.x, self.y, self.z)
 
     def __iter__(self) -> Iterator[float]:
         yield self.w
@@ -935,7 +989,7 @@ class Quaternion:
         return f"Quaternion({self.w!r}, {self.x!r}, {self.y!r}, {self.z!r})"
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, Quaternion):
+        if type(other) is not Quaternion and not isinstance(other, Quaternion):
             return NotImplemented
         return (
             self.w == other.w
@@ -948,73 +1002,109 @@ class Quaternion:
         return hash((self.w, self.x, self.y, self.z))
 
     def __neg__(self) -> Quaternion:
-        return Quaternion(-self.w, -self.x, -self.y, -self.z)
+        return _mk_quat(-self.w, -self.x, -self.y, -self.z)
 
     def __pos__(self) -> Quaternion:
         return self
 
     def __add__(self, other: object) -> Quaternion:
-        if isinstance(other, Quaternion):
-            return Quaternion(
+        if type(other) is Quaternion or isinstance(other, Quaternion):
+            return _mk_quat(
                 self.w + other.w,
                 self.x + other.x,
                 self.y + other.y,
                 self.z + other.z,
             )
-        if isinstance(other, (int, float, np.floating, np.integer)):
-            return Quaternion(self.w + float(other), self.x, self.y, self.z)
+        if type(other) is float or isinstance(other, (int, float, np.floating, np.integer)):
+            return _mk_quat(self.w + float(other), self.x, self.y, self.z)
         return NotImplemented
 
     def __radd__(self, scalar: float) -> Quaternion:
-        if isinstance(scalar, (int, float, np.floating, np.integer)):
-            return Quaternion(self.w + float(scalar), self.x, self.y, self.z)
+        if type(scalar) is float or isinstance(scalar, (int, float, np.floating, np.integer)):
+            return _mk_quat(self.w + float(scalar), self.x, self.y, self.z)
         return NotImplemented
 
     def __sub__(self, other: object) -> Quaternion:
-        if isinstance(other, Quaternion):
-            return Quaternion(
+        if type(other) is Quaternion or isinstance(other, Quaternion):
+            return _mk_quat(
                 self.w - other.w,
                 self.x - other.x,
                 self.y - other.y,
                 self.z - other.z,
             )
-        if isinstance(other, (int, float, np.floating, np.integer)):
-            return Quaternion(self.w - float(other), self.x, self.y, self.z)
+        if type(other) is float or isinstance(other, (int, float, np.floating, np.integer)):
+            return _mk_quat(self.w - float(other), self.x, self.y, self.z)
         return NotImplemented
 
     def __rsub__(self, scalar: float) -> Quaternion:
-        if isinstance(scalar, (int, float, np.floating, np.integer)):
-            return Quaternion(float(scalar) - self.w, -self.x, -self.y, -self.z)
+        if type(scalar) is float or isinstance(scalar, (int, float, np.floating, np.integer)):
+            return _mk_quat(float(scalar) - self.w, -self.x, -self.y, -self.z)
         return NotImplemented
 
     def __mul__(self, other: object) -> Quaternion:
-        if isinstance(other, Quaternion):
-            return Quaternion(
-                self.w * other.w - self.x * other.x - self.y * other.y - self.z * other.z,
-                self.x * other.w + self.w * other.x - self.z * other.y + self.y * other.z,
-                self.y * other.w + self.z * other.x + self.w * other.y - self.x * other.z,
-                self.z * other.w - self.y * other.x + self.x * other.y + self.w * other.z,
+        t = type(other)
+        if t is Quaternion or isinstance(other, Quaternion):
+            sw = self.w
+            sx = self.x
+            sy = self.y
+            sz = self.z
+            ow = other.w
+            ox = other.x
+            oy = other.y
+            oz = other.z
+            return _mk_quat(
+                sw * ow - sx * ox - sy * oy - sz * oz,
+                sx * ow + sw * ox - sz * oy + sy * oz,
+                sy * ow + sz * ox + sw * oy - sx * oz,
+                sz * ow - sy * ox + sx * oy + sw * oz,
             )
-        if isinstance(other, (int, float, np.floating, np.integer)):
+        if t is float:
+            return _mk_quat(self.w * other, self.x * other, self.y * other, self.z * other)
+        if t is int or isinstance(other, (int, float, np.floating, np.integer)):
             s = float(other)
-            return Quaternion(self.w * s, self.x * s, self.y * s, self.z * s)
+            return _mk_quat(self.w * s, self.x * s, self.y * s, self.z * s)
         return NotImplemented
 
     def __rmul__(self, scalar: float) -> Quaternion:
-        if isinstance(scalar, (int, float, np.floating, np.integer)):
+        t = type(scalar)
+        if t is float:
+            return _mk_quat(self.w * scalar, self.x * scalar, self.y * scalar, self.z * scalar)
+        if t is int or isinstance(scalar, (int, float, np.floating, np.integer)):
             s = float(scalar)
-            return Quaternion(self.w * s, self.x * s, self.y * s, self.z * s)
+            return _mk_quat(self.w * s, self.x * s, self.y * s, self.z * s)
         return NotImplemented
 
     def __truediv__(self, other: object) -> Quaternion:
-        if isinstance(other, Quaternion):
-            return self * other.inv()
-        if isinstance(other, (int, float, np.floating, np.integer)):
-            return self * (1.0 / float(other))
+        t = type(other)
+        if t is Quaternion or isinstance(other, Quaternion):
+            ow = other.w
+            ox = other.x
+            oy = other.y
+            oz = other.z
+            lsq = ow * ow + ox * ox + oy * oy + oz * oz
+            if lsq == 0.0:
+                return Quaternion.NULL
+            iw = ow / lsq
+            ix = -ox / lsq
+            iy = -oy / lsq
+            iz = -oz / lsq
+            sw = self.w
+            sx = self.x
+            sy = self.y
+            sz = self.z
+            return _mk_quat(
+                sw * iw - sx * ix - sy * iy - sz * iz,
+                sx * iw + sw * ix - sz * iy + sy * iz,
+                sy * iw + sz * ix + sw * iy - sx * iz,
+                sz * iw - sy * ix + sx * iy + sw * iz,
+            )
+        if t is float or t is int or isinstance(other, (int, float, np.floating, np.integer)):
+            inv_s = 1.0 / float(other)
+            return _mk_quat(self.w * inv_s, self.x * inv_s, self.y * inv_s, self.z * inv_s)
         return NotImplemented
 
     def __rtruediv__(self, scalar: float) -> Quaternion:
-        if isinstance(scalar, (int, float, np.floating, np.integer)):
+        if type(scalar) is float or isinstance(scalar, (int, float, np.floating, np.integer)):
             return self.inv() * float(scalar)
         return NotImplemented
 
@@ -1027,57 +1117,103 @@ class Quaternion:
         )
 
     def lenSq(self) -> float:
-        return self.w * self.w + self.x * self.x + self.y * self.y + self.z * self.z
+        w = self.w
+        x = self.x
+        y = self.y
+        z = self.z
+        return w * w + x * x + y * y + z * z
 
     def len(self) -> float:
-        return math.sqrt(self.lenSq())
+        w = self.w
+        x = self.x
+        y = self.y
+        z = self.z
+        return _sqrt(w * w + x * x + y * y + z * z)
 
     def unit(self) -> Quaternion:
-        m = self.len()
+        w = self.w
+        x = self.x
+        y = self.y
+        z = self.z
+        m = _sqrt(w * w + x * x + y * y + z * z)
         if m == 0.0:
             return Quaternion.NULL
         inv_m = 1.0 / m
-        return Quaternion(self.w * inv_m, self.x * inv_m, self.y * inv_m, self.z * inv_m)
+        return _mk_quat(w * inv_m, x * inv_m, y * inv_m, z * inv_m)
 
     def conj(self) -> Quaternion:
-        return Quaternion(self.w, -self.x, -self.y, -self.z)
+        return _mk_quat(self.w, -self.x, -self.y, -self.z)
 
     def inv(self) -> Quaternion:
-        lsq = self.lenSq()
+        w = self.w
+        x = self.x
+        y = self.y
+        z = self.z
+        lsq = w * w + x * x + y * y + z * z
         if lsq == 0.0:
             return Quaternion.NULL
-        return Quaternion(self.w / lsq, -self.x / lsq, -self.y / lsq, -self.z / lsq)
+        return _mk_quat(w / lsq, -x / lsq, -y / lsq, -z / lsq)
 
     def log(self) -> Quaternion:
         """Exact mirror of ``Quaternion.kt:216-227``."""
         co = self.w
-        si = math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z)
-        ln_len = math.log(math.sqrt(co * co + si * si)) if (co != 0.0 or si != 0.0) else -math.inf
+        x = self.x
+        y = self.y
+        z = self.z
+        si = _sqrt(x * x + y * y + z * z)
+        ln_len = _log(_sqrt(co * co + si * si)) if (co != 0.0 or si != 0.0) else -math.inf
         if si == 0.0:
-            return Quaternion(ln_len, 0.0, 0.0, 0.0)
-        ang = math.atan2(si, co)
-        scale = ang / si
-        return Quaternion(ln_len, self.x * scale, self.y * scale, self.z * scale)
+            return _mk_quat(ln_len, 0.0, 0.0, 0.0)
+        scale = _atan2(si, co) / si
+        return _mk_quat(ln_len, x * scale, y * scale, z * scale)
 
     def exp(self) -> Quaternion:
         """Exact mirror of ``Quaternion.kt:233-244``."""
-        ang = math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z)
-        mag = math.exp(self.w)
+        x = self.x
+        y = self.y
+        z = self.z
+        ang = _sqrt(x * x + y * y + z * z)
+        mag = _exp(self.w)
         if ang == 0.0:
-            return Quaternion(mag, mag * self.x, mag * self.y, mag * self.z)
-        co = math.cos(ang)
-        si = math.sin(ang)
-        scale = mag * si / ang
-        return Quaternion(mag * co, self.x * scale, self.y * scale, self.z * scale)
+            return _mk_quat(mag, mag * x, mag * y, mag * z)
+        scale = mag * _sin(ang) / ang
+        return _mk_quat(mag * _cos(ang), x * scale, y * scale, z * scale)
 
     def pow(self, t: float) -> Quaternion:
-        return (self.log() * float(t)).exp()
+        tf = t if type(t) is float else float(t)
+        co = self.w
+        x = self.x
+        y = self.y
+        z = self.z
+        si = _sqrt(x * x + y * y + z * z)
+        ln_len = _log(_sqrt(co * co + si * si)) if (co != 0.0 or si != 0.0) else -math.inf
+        if si == 0.0:
+            mag = _exp(ln_len * tf)
+            return _mk_quat(mag, 0.0, 0.0, 0.0)
+        scale = (_atan2(si, co) / si) * tf
+        lx = x * scale
+        ly = y * scale
+        lz = z * scale
+        ang = _sqrt(lx * lx + ly * ly + lz * lz)
+        mag = _exp(ln_len * tf)
+        if ang == 0.0:
+            return _mk_quat(mag, mag * lx, mag * ly, mag * lz)
+        es = mag * _sin(ang) / ang
+        return _mk_quat(mag * _cos(ang), lx * es, ly * es, lz * es)
 
     def twinNearest(self, other: Quaternion) -> Quaternion:
-        return -self if self.dot(other) < 0.0 else self
+        if (
+            self.w * other.w + self.x * other.x + self.y * other.y + self.z * other.z
+        ) < 0.0:
+            return _mk_quat(-self.w, -self.x, -self.y, -self.z)
+        return self
 
     def twinFurthest(self, other: Quaternion) -> Quaternion:
-        return self if self.dot(other) < 0.0 else -self
+        if (
+            self.w * other.w + self.x * other.x + self.y * other.y + self.z * other.z
+        ) < 0.0:
+            return self
+        return _mk_quat(-self.w, -self.x, -self.y, -self.z)
 
     def twinExtendedBack(self, other: Quaternion) -> Quaternion:
         return self.twinNearest(other * Quaternion._UP_ADJ)
@@ -1098,18 +1234,40 @@ class Quaternion:
         return self.interpQ(other.twinNearest(self), t)
 
     def lerpQ(self, other: Quaternion, t: float) -> Quaternion:
-        tf = float(t)
-        return (1.0 - tf) * self + tf * other
+        tf = t if type(t) is float else float(t)
+        om = 1.0 - tf
+        return _mk_quat(
+            om * self.w + tf * other.w,
+            om * self.x + tf * other.x,
+            om * self.y + tf * other.y,
+            om * self.z + tf * other.z,
+        )
 
     def lerpR(self, other: Quaternion, t: float) -> Quaternion:
-        return self.lerpQ(other.twinNearest(self), t)
+        tf = t if type(t) is float else float(t)
+        om = 1.0 - tf
+        ow = other.w
+        ox = other.x
+        oy = other.y
+        oz = other.z
+        if (self.w * ow + self.x * ox + self.y * oy + self.z * oz) < 0.0:
+            ow = -ow
+            ox = -ox
+            oy = -oy
+            oz = -oz
+        return _mk_quat(
+            om * self.w + tf * ow,
+            om * self.x + tf * ox,
+            om * self.y + tf * oy,
+            om * self.z + tf * oz,
+        )
 
     def angleQ(self) -> float:
-        return math.atan2(math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z), self.w)
+        return _atan2(_sqrt(self.x * self.x + self.y * self.y + self.z * self.z), self.w)
 
     def angleR(self) -> float:
-        return 2.0 * math.atan2(
-            math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z),
+        return 2.0 * _atan2(
+            _sqrt(self.x * self.x + self.y * self.y + self.z * self.z),
             abs(self.w),
         )
 
@@ -1122,18 +1280,21 @@ class Quaternion:
     def angleAboutQ(self, u: Vector3) -> float:
         si = u.x * self.x + u.y * self.y + u.z * self.z
         co = u.len() * self.w
-        return math.atan2(si, co)
+        return _atan2(si, co)
 
     def angleAboutR(self, u: Vector3) -> float:
         return 2.0 * self.twinNearest(Quaternion.IDENTITY).angleAboutQ(u)
 
     def project(self, v: Vector3) -> Quaternion:
         """Exact mirror of ``Quaternion.kt:377`` (twist projection, NOT unitized)."""
-        lsq = v.lenSq()
+        vx = v.x
+        vy = v.y
+        vz = v.z
+        lsq = vx * vx + vy * vy + vz * vz
         if lsq == 0.0:
-            return Quaternion(self.w, 0.0, 0.0, 0.0)
-        scale = (self.x * v.x + self.y * v.y + self.z * v.z) / lsq
-        return Quaternion(self.w, v.x * scale, v.y * scale, v.z * scale)
+            return _mk_quat(self.w, 0.0, 0.0, 0.0)
+        scale = (self.x * vx + self.y * vy + self.z * vz) / lsq
+        return _mk_quat(self.w, vx * scale, vy * scale, vz * scale)
 
     def reject(self, v: Vector3) -> Quaternion:
         """Exact mirror of ``Quaternion.kt:385`` (NOT unitized)."""
@@ -1166,40 +1327,56 @@ class Quaternion:
 
     def sandwich(self, v: Vector3) -> Vector3:
         """Active rotation ``(this * Quaternion(0, v) / this).xyz`` (``Quaternion.kt:425``)."""
-        lsq = self.lenSq()
+        w = self.w
+        x = self.x
+        y = self.y
+        z = self.z
+        lsq = w * w + x * x + y * y + z * z
         if lsq == 0.0:
             return Vector3.NULL
-        w, x, y, z = self.w, self.x, self.y, self.z
+        vx = v.x
+        vy = v.y
+        vz = v.z
         # Fast algebraically identical expansion of (q * (0, v) * conj(q)) / |q|^2
         inv_lsq = 1.0 / lsq
-        pw = -x * v.x - y * v.y - z * v.z
-        px = w * v.x - z * v.y + y * v.z
-        py = z * v.x + w * v.y - x * v.z
-        pz = -y * v.x + x * v.y + w * v.z
-        rx = (px * w - pw * x + pz * y - py * z) * inv_lsq
-        ry = (py * w - pz * x - pw * y + px * z) * inv_lsq
-        rz = (pz * w + py * x - px * y - pw * z) * inv_lsq
-        return Vector3(rx, ry, rz)
+        pw = -x * vx - y * vy - z * vz
+        px = w * vx - z * vy + y * vz
+        py = z * vx + w * vy - x * vz
+        pz = -y * vx + x * vy + w * vz
+        return _mk_v3(
+            (px * w - pw * x + pz * y - py * z) * inv_lsq,
+            (py * w - pz * x - pw * y + px * z) * inv_lsq,
+            (pz * w + py * x - px * y - pw * z) * inv_lsq,
+        )
 
     def sandwichUnitX(self) -> Vector3:
-        w, x, y, z = self.w, self.x, self.y, self.z
-        return Vector3(
+        w = self.w
+        x = self.x
+        y = self.y
+        z = self.z
+        return _mk_v3(
             w * w + x * x - y * y - z * z,
             2.0 * (x * y + w * z),
             2.0 * (x * z - w * y),
         )
 
     def sandwichUnitY(self) -> Vector3:
-        w, x, y, z = self.w, self.x, self.y, self.z
-        return Vector3(
+        w = self.w
+        x = self.x
+        y = self.y
+        z = self.z
+        return _mk_v3(
             2.0 * (x * y - w * z),
             w * w - x * x + y * y - z * z,
             2.0 * (y * z + w * x),
         )
 
     def sandwichUnitZ(self) -> Vector3:
-        w, x, y, z = self.w, self.x, self.y, self.z
-        return Vector3(
+        w = self.w
+        x = self.x
+        y = self.y
+        z = self.z
+        return _mk_v3(
             2.0 * (x * z + w * y),
             2.0 * (y * z - w * x),
             w * w - x * x - y * y + z * z,
@@ -1365,21 +1542,36 @@ class Quaternion:
     rotation_around_z_axis = rotationAroundZAxis
 
 
-Quaternion.NULL = Quaternion(0.0, 0.0, 0.0, 0.0)
-Quaternion.IDENTITY = Quaternion(1.0, 0.0, 0.0, 0.0)
-Quaternion.I = Quaternion(0.0, 1.0, 0.0, 0.0)
-Quaternion.J = Quaternion(0.0, 0.0, 1.0, 0.0)
-Quaternion.K = Quaternion(0.0, 0.0, 0.0, 1.0)
-Quaternion._UP_ADJ = Quaternion(0.707, -0.707, 0.0, 0.0)
+_q_w_set = Quaternion.w.__set__
+_q_x_set = Quaternion.x.__set__
+_q_y_set = Quaternion.y.__set__
+_q_z_set = Quaternion.z.__set__
 
-_SlimeVRMountingConstants.FRONT = Quaternion(0.0, 0.0, 1.0, 0.0)
-_SlimeVRMountingConstants.FRONT_LEFT = Quaternion(0.383, 0.0, 0.924, 0.0)
-_SlimeVRMountingConstants.LEFT = Quaternion(0.707, 0.0, 0.707, 0.0)
-_SlimeVRMountingConstants.BACK_LEFT = Quaternion(0.924, 0.0, 0.383, 0.0)
-_SlimeVRMountingConstants.FRONT_RIGHT = Quaternion(0.383, 0.0, -0.924, 0.0)
-_SlimeVRMountingConstants.RIGHT = Quaternion(0.707, 0.0, -0.707, 0.0)
-_SlimeVRMountingConstants.BACK_RIGHT = Quaternion(0.924, 0.0, -0.383, 0.0)
-_SlimeVRMountingConstants.BACK = Quaternion(1.0, 0.0, 0.0, 0.0)
+
+def _mk_quat(w: float, x: float, y: float, z: float) -> Quaternion:
+    q = _obj_new(Quaternion)
+    _q_w_set(q, w)
+    _q_x_set(q, x)
+    _q_y_set(q, y)
+    _q_z_set(q, z)
+    return q
+
+
+Quaternion.NULL = _mk_quat(0.0, 0.0, 0.0, 0.0)
+Quaternion.IDENTITY = _mk_quat(1.0, 0.0, 0.0, 0.0)
+Quaternion.I = _mk_quat(0.0, 1.0, 0.0, 0.0)
+Quaternion.J = _mk_quat(0.0, 0.0, 1.0, 0.0)
+Quaternion.K = _mk_quat(0.0, 0.0, 0.0, 1.0)
+Quaternion._UP_ADJ = _mk_quat(0.707, -0.707, 0.0, 0.0)
+
+_SlimeVRMountingConstants.FRONT = _mk_quat(0.0, 0.0, 1.0, 0.0)
+_SlimeVRMountingConstants.FRONT_LEFT = _mk_quat(0.383, 0.0, 0.924, 0.0)
+_SlimeVRMountingConstants.LEFT = _mk_quat(0.707, 0.0, 0.707, 0.0)
+_SlimeVRMountingConstants.BACK_LEFT = _mk_quat(0.924, 0.0, 0.383, 0.0)
+_SlimeVRMountingConstants.FRONT_RIGHT = _mk_quat(0.383, 0.0, -0.924, 0.0)
+_SlimeVRMountingConstants.RIGHT = _mk_quat(0.707, 0.0, -0.707, 0.0)
+_SlimeVRMountingConstants.BACK_RIGHT = _mk_quat(0.924, 0.0, -0.383, 0.0)
+_SlimeVRMountingConstants.BACK = _mk_quat(1.0, 0.0, 0.0, 0.0)
 Quaternion.SLIMEVR = _SlimeVRMountingConstants
 
 
@@ -1432,10 +1624,65 @@ class Transform:
 
     def combineWithParent(self, parent: Transform) -> Transform:
         """Exact mirror of ``Transform.kt:27-36``."""
-        self.scale = self.scale.hadamard(parent.scale)
-        self.rotation = parent.rotation * self.rotation
-        scaled_translation = self.translation.hadamard(parent.scale)
-        self.translation = parent.rotation.sandwich(scaled_translation) + parent.translation
+        ps = parent.scale
+        psx = ps.x
+        psy = ps.y
+        psz = ps.z
+        st = self.translation
+        if psx == 1.0 and psy == 1.0 and psz == 1.0:
+            tx = st.x
+            ty = st.y
+            tz = st.z
+        else:
+            ss = self.scale
+            self.scale = _mk_v3(ss.x * psx, ss.y * psy, ss.z * psz)
+            tx = st.x * psx
+            ty = st.y * psy
+            tz = st.z * psz
+
+        pr = parent.rotation
+        pw = pr.w
+        px = pr.x
+        py = pr.y
+        pz = pr.z
+        pt = parent.translation
+        if pw == 1.0 and px == 0.0 and py == 0.0 and pz == 0.0:
+            if tx == 0.0 and ty == 0.0 and tz == 0.0:
+                self.translation = pt
+            else:
+                self.translation = _mk_v3(tx + pt.x, ty + pt.y, tz + pt.z)
+            return self
+
+        sr = self.rotation
+        sw = sr.w
+        sx = sr.x
+        sy = sr.y
+        sz = sr.z
+        self.rotation = _mk_quat(
+            pw * sw - px * sx - py * sy - pz * sz,
+            px * sw + pw * sx - pz * sy + py * sz,
+            py * sw + pz * sx + pw * sy - px * sz,
+            pz * sw - py * sx + px * sy + pw * sz,
+        )
+
+        if tx == 0.0 and ty == 0.0 and tz == 0.0:
+            self.translation = pt
+            return self
+
+        lsq = pw * pw + px * px + py * py + pz * pz
+        if lsq == 0.0:
+            self.translation = pt
+            return self
+        inv_lsq = 1.0 / lsq
+        rw = -px * tx - py * ty - pz * tz
+        rx = pw * tx - pz * ty + py * tz
+        ry = pz * tx + pw * ty - px * tz
+        rz = -py * tx + px * ty + pw * tz
+        self.translation = _mk_v3(
+            (rx * pw - rw * px + rz * py - ry * pz) * inv_lsq + pt.x,
+            (ry * pw - rz * px - rw * py + rx * pz) * inv_lsq + pt.y,
+            (rz * pw + ry * px - rx * py - rw * pz) * inv_lsq + pt.z,
+        )
         return self
 
     combine_with_parent = combineWithParent

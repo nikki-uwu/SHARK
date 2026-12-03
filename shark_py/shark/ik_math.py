@@ -18,8 +18,19 @@ from typing import Any, Sequence
 
 import numpy as np
 from scipy import linalg as sp_linalg
+from scipy.linalg.lapack import dpotrf as _lapack_dpotrf
+from scipy.linalg.lapack import dpotrs as _lapack_dpotrs
+from scipy.linalg.lapack import dtbtrs as _lapack_dtbtrs
+from scipy.linalg.lapack import dtrtrs as _lapack_dtrtrs
 
 from ..slimevr.math_quat import Quaternion, Vector3
+
+# Immutable Fortran-order identity matrices for small-N direct LAPACK triangular solves
+_EYE_F_CACHE: tuple[np.ndarray, ...] = tuple(
+    np.eye(i, dtype=np.float64, order="F") for i in range(17)
+)
+for _eye_arr in _EYE_F_CACHE:
+    _eye_arr.setflags(write=False)
 
 # ---------------------------------------------------------------------------
 # Constants matching IkDefaults & IkMath.kt
@@ -215,7 +226,14 @@ def quatAngleDeg(*args: Any) -> float:
         ax, ay, az, aw = q.x, q.y, q.z, q.w
         bx, by, bz, bw = float(anc[0]), float(anc[1]), float(anc[2]), float(anc[3])
     elif n_args == 8:
-        ax, ay, az, aw, bx, by, bz, bw = (float(v) for v in args)
+        ax = float(args[0])
+        ay = float(args[1])
+        az = float(args[2])
+        aw = float(args[3])
+        bx = float(args[4])
+        by = float(args[5])
+        bz = float(args[6])
+        bw = float(args[7])
     else:
         raise TypeError(
             "quatAngleDeg expects (Quaternion, Quaternion), (Quaternion, anchor4), or 8 floats"
@@ -826,7 +844,7 @@ def solveSpdCholeskyInPlace(
     writes solution into ``xOut``, and returns ``False`` (zeroing ``xOut[:n]``)
     on invalid dims, non-positive ``regEps``, or non-finite inputs/intermediates.
     """
-    # Kotlin IkMath.solveSpdCholeskyInPlace -> scipy.linalg.cho_factor / cho_solve
+    # Kotlin IkMath.solveSpdCholeskyInPlace -> direct LAPACK dpotrf / dpotrs
     n_i = int(n)
     reg = float(regEps)
     if n_i <= 0 or not math.isfinite(reg) or reg <= 0.0:
@@ -835,30 +853,28 @@ def solveSpdCholeskyInPlace(
     if aFlat.size < nn or b.size < n_i or xOut.size < n_i or lFlat.size < nn:
         return False
 
-    b_vec = np.asarray(b[:n_i], dtype=np.float64)
-    a_raw = np.asarray(aFlat[:nn], dtype=np.float64)
-    if not bool(np.all(np.isfinite(b_vec))) or not bool(np.all(np.isfinite(a_raw))):
+    b_vec = b[:n_i] if (isinstance(b, np.ndarray) and b.dtype == np.float64) else np.asarray(b[:n_i], dtype=np.float64)
+    a_raw = aFlat[:nn] if (isinstance(aFlat, np.ndarray) and aFlat.dtype == np.float64) else np.asarray(aFlat[:nn], dtype=np.float64)
+    if not (np.isfinite(b_vec).all() and np.isfinite(a_raw).all()):
         xOut[:n_i] = 0.0
         return False
 
-    lFlat[:nn] = 0.0
     a_mat = a_raw.reshape((n_i, n_i))
     a_sym = 0.5 * (a_mat + a_mat.T)
     sqrt_reg = math.sqrt(reg)
 
-    try:
-        l_mat = sp_linalg.cholesky(a_sym, lower=True, check_finite=False)
-        if bool(np.all(np.isfinite(l_mat))) and float(np.min(np.diag(l_mat))) > sqrt_reg:
-            x = sp_linalg.cho_solve((l_mat, True), b_vec, check_finite=False)
-            if bool(np.all(np.isfinite(x))):
-                lFlat[:nn] = l_mat.ravel()
-                xOut[:n_i] = x
-                return True
-            xOut[:n_i] = 0.0
-            return False
-    except (sp_linalg.LinAlgError, ValueError):
-        pass
+    l_mat, info = _lapack_dpotrf(a_sym, lower=1, clean=1, overwrite_a=0)
+    if info == 0 and np.isfinite(l_mat).all() and float(l_mat.diagonal().min()) > sqrt_reg:
+        x, info2 = _lapack_dpotrs(l_mat, b_vec, lower=1, overwrite_b=0)
+        if info2 == 0 and np.isfinite(x).all():
+            lFlat[:nn] = l_mat.ravel()
+            xOut[:n_i] = x
+            return True
+        lFlat[:nn] = 0.0
+        xOut[:n_i] = 0.0
+        return False
 
+    lFlat[:nn] = 0.0
     return _cholesky_clamped_fallback(n_i, a_sym, b_vec, xOut, lFlat, reg)
 
 
@@ -869,15 +885,20 @@ def invertSpdDiagFromCholesky(
     scratchZ: np.ndarray | None = None,
 ) -> np.ndarray:
     """Exact inverse diagonal ``(A^{-1})_{kk}`` from lower Cholesky ``L`` (``IkMath.kt:865-885``)."""
-    # Kotlin IkMath.invertSpdDiagFromCholesky -> scipy.linalg.solve_triangular
+    # Kotlin IkMath.invertSpdDiagFromCholesky -> direct LAPACK dtrtrs
     n_i = int(n)
     if n_i <= 0:
         return outDiagInv
-    l_mat = np.asarray(lFlat[: n_i * n_i], dtype=np.float64).reshape((n_i, n_i))
-    l_inv = sp_linalg.solve_triangular(
-        l_mat, np.eye(n_i, dtype=np.float64), lower=True, check_finite=False
-    )
-    outDiagInv[:n_i] = np.sum(l_inv * l_inv, axis=0)
+    l_mat = (
+        lFlat[: n_i * n_i]
+        if (isinstance(lFlat, np.ndarray) and lFlat.dtype == np.float64)
+        else np.asarray(lFlat[: n_i * n_i], dtype=np.float64)
+    ).reshape((n_i, n_i))
+    eye_n = _EYE_F_CACHE[n_i] if n_i < len(_EYE_F_CACHE) else np.eye(n_i, dtype=np.float64, order="F")
+    l_inv, _info = _lapack_dtrtrs(l_mat, eye_n, lower=1, trans=0, unitdiag=0, overwrite_b=0)
+    if _info != 0:
+        raise sp_linalg.LinAlgError("Singular triangular matrix in invertSpdDiagFromCholesky")
+    outDiagInv[:n_i] = np.einsum("ij,ij->j", l_inv, l_inv)
     return outDiagInv
 
 
@@ -902,6 +923,8 @@ class ZpFilterScratch:
         "d2_slice",
         "state_y",
         "state_v",
+        "_hs_plan_cache",
+        "_hs_work",
     )
 
     def __init__(self, minCap: int = 0) -> None:
@@ -917,6 +940,8 @@ class ZpFilterScratch:
         self.d2_slice: np.ndarray = np.empty(0, dtype=np.float64)
         self.state_y: np.ndarray = np.zeros(3, dtype=np.float64)
         self.state_v: np.ndarray = np.zeros(3, dtype=np.float64)
+        self._hs_plan_cache: dict[tuple[int, float, float, float], tuple[Any, ...]] = {}
+        self._hs_work: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
 
     def ensureDts(self, n: int) -> np.ndarray:
         cap_dts = max(1, max(int(n), self.min_cap) - 1)
@@ -1005,76 +1030,80 @@ def _damp2_exact_forward_2d(
         c_ve = ex * (-wn2 * dt_c)
         c_vv = ex * (1.0 - wn_dt)
 
-    # Build per-step 2x2 affine operators z_k = M_k * z_{k-1} + r_k
-    m00 = np.empty(n, dtype=np.float64)
-    m01 = np.empty(n, dtype=np.float64)
-    m10 = np.empty(n, dtype=np.float64)
-    m11 = np.empty(n, dtype=np.float64)
-    r0 = np.empty((n, d), dtype=np.float64)
-    r1 = np.empty((n, d), dtype=np.float64)
+    # Exact sequential 2x2 recurrence via LAPACK unit-diagonal lower banded solve (dtbtrs).
+    # Splitting on gap indices guarantees NaN/Inf before a gap reset never propagates
+    # across the reset boundary (0.0 * NaN = NaN).
+    return _solve_damp2_dtbtrs(x_2d, is_gap, c_ee, c_ev, c_ve, c_vv)
 
-    # Initial condition z_0 = [x[0], 0] encoded as M_0 = 0, r_0 = [x[0], 0]
-    m00[0] = 0.0
-    m01[0] = 0.0
-    m10[0] = 0.0
-    m11[0] = 0.0
-    r0[0] = x_2d[0]
-    r1[0] = 0.0
 
+def _solve_damp2_dtbtrs_contiguous(
+    x_2d: np.ndarray,
+    c_ee: np.ndarray,
+    c_ev: np.ndarray,
+    c_ve: np.ndarray,
+    c_vv: np.ndarray,
+) -> np.ndarray:
+    """Run exact gap-free 2x2 ZOH recurrence via LAPACK ``dtbtrs`` (O(n) compiled)."""
+    n, d = x_2d.shape
+    if n <= 1 or d <= 0:
+        return x_2d.copy()
+    ab = np.zeros((4, 2 * n), dtype=np.float64, order="F")
+    ab[0, :] = 1.0
+    ab[2, 0 : 2 * n - 2 : 2] = -c_ee
+    ab[1, 1 : 2 * n - 1 : 2] = -c_ev
+    ab[3, 0 : 2 * n - 2 : 2] = -c_ve
+    ab[2, 1 : 2 * n - 1 : 2] = -c_vv
+    rhs = np.empty((2 * n, d), dtype=np.float64, order="F")
+    rhs[0] = x_2d[0]
+    rhs[1] = 0.0
     uk = 0.5 * (x_2d[:-1] + x_2d[1:])
-    gap_col = is_gap[:, None]
+    rhs[2::2] = (1.0 - c_ee)[:, None] * uk
+    rhs[3::2] = (-c_ve)[:, None] * uk
+    z, _info = _lapack_dtbtrs(ab, rhs, uplo="L", trans="N", diag="U", overwrite_b=1)
+    return z[0::2]
 
-    m00[1:] = np.where(is_gap, 0.0, c_ee)
-    m01[1:] = np.where(is_gap, 0.0, c_ev)
-    m10[1:] = np.where(is_gap, 0.0, c_ve)
-    m11[1:] = np.where(is_gap, 0.0, c_vv)
-    r0[1:] = np.where(gap_col, x_2d[1:], (1.0 - c_ee)[:, None] * uk)
-    r1[1:] = np.where(gap_col, 0.0, (-c_ve)[:, None] * uk)
 
-    # Hillis-Steele doubling scan: (M_b, r_b) o (M_a, r_a) = (M_b M_a, M_b r_a + r_b)
-    # Since M_k is strictly contractive (exp(-sig*dt) < 1), products strictly decay.
-    # Track gap/start resets so NaN/Inf before a gap reset never propagates across
-    # the zero transition matrix (0.0 * NaN = NaN).
-    has_reset = np.zeros(n, dtype=bool)
-    has_reset[0] = True
-    has_reset[1:] = is_gap
-
-    stride = 1
-    while stride < n:
-        a00 = m00[:-stride]
-        a01 = m01[:-stride]
-        a10 = m10[:-stride]
-        a11 = m11[:-stride]
-        b00 = m00[stride:]
-        b01 = m01[stride:]
-        b10 = m10[stride:]
-        b11 = m11[stride:]
-        ar0 = r0[:-stride]
-        ar1 = r1[:-stride]
-        br0 = r0[stride:]
-        br1 = r1[stride:]
-        br_only = has_reset[stride:]
-        ar0_s = np.where(br_only[:, None], 0.0, ar0)
-        ar1_s = np.where(br_only[:, None], 0.0, ar1)
-
-        nr0 = b00[:, None] * ar0_s + b01[:, None] * ar1_s + br0
-        nr1 = b10[:, None] * ar0_s + b11[:, None] * ar1_s + br1
-        nm00 = b00 * a00 + b01 * a10
-        nm01 = b00 * a01 + b01 * a11
-        nm10 = b10 * a00 + b11 * a10
-        nm11 = b10 * a01 + b11 * a11
-        nhas_reset = br_only | has_reset[:-stride]
-
-        r0[stride:] = nr0
-        r1[stride:] = nr1
-        m00[stride:] = nm00
-        m01[stride:] = nm01
-        m10[stride:] = nm10
-        m11[stride:] = nm11
-        has_reset[stride:] = nhas_reset
-        stride <<= 1
-
-    return r0
+def _solve_damp2_dtbtrs(
+    x_2d: np.ndarray,
+    is_gap: np.ndarray,
+    c_ee: np.ndarray,
+    c_ev: np.ndarray,
+    c_ve: np.ndarray,
+    c_vv: np.ndarray,
+) -> np.ndarray:
+    """Exact variable-dt 2x2 ZOH recurrence with NaN-safe gap resets via LAPACK ``dtbtrs``."""
+    n, d = x_2d.shape
+    if n <= 1 or d <= 0:
+        return x_2d.copy()
+    gaps = np.flatnonzero(is_gap)
+    if gaps.size == 0:
+        return _solve_damp2_dtbtrs_contiguous(x_2d, c_ee, c_ev, c_ve, c_vv)
+    out = np.empty((n, d), dtype=np.float64)
+    start = 0
+    for g in gaps:
+        end = int(g) + 1
+        if end - start <= 1:
+            out[start:end] = x_2d[start:end]
+        else:
+            out[start:end] = _solve_damp2_dtbtrs_contiguous(
+                x_2d[start:end],
+                c_ee[start : end - 1],
+                c_ev[start : end - 1],
+                c_ve[start : end - 1],
+                c_vv[start : end - 1],
+            )
+        start = end
+    if n - start <= 1:
+        out[start:n] = x_2d[start:n]
+    else:
+        out[start:n] = _solve_damp2_dtbtrs_contiguous(
+            x_2d[start:n],
+            c_ee[start : n - 1],
+            c_ev[start : n - 1],
+            c_ve[start : n - 1],
+            c_vv[start : n - 1],
+        )
+    return out
 
 
 def _to_2d_view(arr: np.ndarray, n: int, d: int) -> np.ndarray:
@@ -1167,6 +1196,290 @@ def zpFiltFiltExact(
     return res_2d.copy() if x_is_2d else res_2d.ravel().copy()
 
 
+def _build_hillis_steele_plan(
+    t: np.ndarray,
+    n: int,
+    tau_s: float,
+    zeta: float,
+    gap_reset_s: float,
+) -> tuple[bool, np.ndarray, np.ndarray, np.ndarray, list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]]]:
+    """Precompute exact 2x2 Hillis-Steele doubling transitions for fixed ``(t, tau, zeta, gap)``."""
+    wn = 1.0 / tau_s
+    wn2 = wn * wn
+    sig = zeta * wn
+    underdamped = zeta < 0.999
+
+    dt = np.diff(t[:n])
+    is_gap = (dt <= 0.0) | (dt > gap_reset_s)
+    dt_c = np.clip(dt, 1e-6, gap_reset_s)
+
+    if underdamped:
+        wd = wn * math.sqrt(max(1e-8, 1.0 - zeta * zeta))
+        ex = np.exp(-sig * dt_c)
+        cd = np.cos(wd * dt_c)
+        sd = np.sin(wd * dt_c)
+        sig_over_wd = sig / wd
+        c_ee = ex * (cd + sig_over_wd * sd)
+        c_ev = ex * (sd / wd)
+        c_ve = ex * ((-sig * sig_over_wd - wd) * sd)
+        c_vv = ex * (cd - sig_over_wd * sd)
+    else:
+        ex = np.exp(-wn * dt_c)
+        wn_dt = wn * dt_c
+        c_ee = ex * (1.0 + wn_dt)
+        c_ev = ex * dt_c
+        c_ve = ex * (-wn2 * dt_c)
+        c_vv = ex * (1.0 - wn_dt)
+
+    has_any_gap = bool(np.any(is_gap))
+    m00 = np.empty(n, dtype=np.float64)
+    m01 = np.empty(n, dtype=np.float64)
+    m10 = np.empty(n, dtype=np.float64)
+    m11 = np.empty(n, dtype=np.float64)
+    m00[0] = 0.0
+    m01[0] = 0.0
+    m10[0] = 0.0
+    m11[0] = 0.0
+    if has_any_gap:
+        m00[1:] = np.where(is_gap, 0.0, c_ee)
+        m01[1:] = np.where(is_gap, 0.0, c_ev)
+        m10[1:] = np.where(is_gap, 0.0, c_ve)
+        m11[1:] = np.where(is_gap, 0.0, c_vv)
+        has_reset = np.zeros(n, dtype=bool)
+        has_reset[0] = True
+        has_reset[1:] = is_gap
+    else:
+        m00[1:] = c_ee
+        m01[1:] = c_ev
+        m10[1:] = c_ve
+        m11[1:] = c_vv
+        has_reset = None
+
+    steps: list[
+        tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]
+    ] = []
+    stride = 1
+    while stride < n:
+        a00 = m00[:-stride]
+        a01 = m01[:-stride]
+        a10 = m10[:-stride]
+        a11 = m11[:-stride]
+        b00 = m00[stride:].copy()
+        b01 = m01[stride:].copy()
+        b10 = m10[stride:].copy()
+        b11 = m11[stride:].copy()
+        if has_reset is not None:
+            br_only = has_reset[stride:].copy()
+            nhas_reset = br_only | has_reset[:-stride]
+            has_reset[stride:] = nhas_reset
+            br_col: np.ndarray | None = br_only[:, None]
+        else:
+            br_col = None
+        if not has_any_gap:
+            max_b = max(
+                float(np.max(np.abs(b00))),
+                float(np.max(np.abs(b01))),
+                float(np.max(np.abs(b10))),
+                float(np.max(np.abs(b11))),
+            )
+            if max_b < 1e-40:
+                break
+        steps.append((stride, b00[:, None], b01[:, None], b10[:, None], b11[:, None], br_col))
+        nm00 = b00 * a00 + b01 * a10
+        nm01 = b00 * a01 + b01 * a11
+        nm10 = b10 * a00 + b11 * a10
+        nm11 = b10 * a01 + b11 * a11
+        m00[stride:] = nm00
+        m01[stride:] = nm01
+        m10[stride:] = nm10
+        m11[stride:] = nm11
+        stride <<= 1
+
+    one_minus_cee = (1.0 - c_ee)[:, None]
+    neg_cve = (-c_ve)[:, None]
+    return has_any_gap, is_gap[:, None] if has_any_gap else is_gap, one_minus_cee, neg_cve, steps
+
+
+def _apply_hillis_steele_plan(
+    x_2d: np.ndarray,
+    plan: tuple[bool, np.ndarray, np.ndarray, np.ndarray, list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]]],
+    scratch: ZpFilterScratch | None,
+) -> np.ndarray:
+    """Apply precomputed Hillis-Steele transition plan with 0-ULP parity to prefix scan."""
+    n, d = x_2d.shape
+    has_any_gap, gap_col, one_minus_cee, neg_cve, steps = plan
+
+    need = n * d
+    if scratch is not None:
+        work = scratch._hs_work
+        if work is None or work[0].size < need:
+            alloc = max(need, work[0].size if work is not None else 0)
+            work = (
+                np.empty(alloc, dtype=np.float64),
+                np.empty(alloc, dtype=np.float64),
+                np.empty(alloc, dtype=np.float64),
+                np.empty(alloc, dtype=np.float64),
+                np.empty(alloc, dtype=np.float64),
+            )
+            scratch._hs_work = work
+        r0 = work[0][:need].reshape((n, d))
+        r1 = work[1][:need].reshape((n, d))
+        nr0 = work[2][:need].reshape((n, d))
+        nr1 = work[3][:need].reshape((n, d))
+        tmp = work[4][:need].reshape((n, d))
+    else:
+        r0 = np.empty((n, d), dtype=np.float64)
+        r1 = np.empty((n, d), dtype=np.float64)
+        nr0 = np.empty((n, d), dtype=np.float64)
+        nr1 = np.empty((n, d), dtype=np.float64)
+        tmp = np.empty((n, d), dtype=np.float64)
+
+    r0[0] = x_2d[0]
+    r1[0] = 0.0
+    uk = 0.5 * (x_2d[:-1] + x_2d[1:])
+    if has_any_gap:
+        r0[1:] = np.where(gap_col, x_2d[1:], one_minus_cee * uk)
+        r1[1:] = np.where(gap_col, 0.0, neg_cve * uk)
+    else:
+        np.multiply(one_minus_cee, uk, out=r0[1:])
+        np.multiply(neg_cve, uk, out=r1[1:])
+
+    _mul = np.multiply
+    _add = np.add
+    if not has_any_gap:
+        for stride, b00, b01, b10, b11, _ in steps:
+            ns_l = n - stride
+            ar0 = r0[:ns_l]
+            ar1 = r1[:ns_l]
+            br0 = r0[stride:]
+            br1 = r1[stride:]
+            nr0_s = nr0[:ns_l]
+            nr1_s = nr1[:ns_l]
+            tmp_s = tmp[:ns_l]
+            _mul(b00, ar0, out=nr0_s)
+            _mul(b01, ar1, out=tmp_s)
+            _add(nr0_s, tmp_s, out=nr0_s)
+            _add(nr0_s, br0, out=nr0_s)
+            _mul(b10, ar0, out=nr1_s)
+            _mul(b11, ar1, out=tmp_s)
+            _add(nr1_s, tmp_s, out=nr1_s)
+            _add(nr1_s, br1, out=nr1_s)
+            r0[stride:] = nr0_s
+            r1[stride:] = nr1_s
+    else:
+        for stride, b00, b01, b10, b11, br_col in steps:
+            ns_l = n - stride
+            ar0_s = np.where(br_col, 0.0, r0[:ns_l])
+            ar1_s = np.where(br_col, 0.0, r1[:ns_l])
+            br0 = r0[stride:]
+            br1 = r1[stride:]
+            nr0_s = nr0[:ns_l]
+            nr1_s = nr1[:ns_l]
+            tmp_s = tmp[:ns_l]
+            _mul(b00, ar0_s, out=nr0_s)
+            _mul(b01, ar1_s, out=tmp_s)
+            _add(nr0_s, tmp_s, out=nr0_s)
+            _add(nr0_s, br0, out=nr0_s)
+            _mul(b10, ar0_s, out=nr1_s)
+            _mul(b11, ar1_s, out=tmp_s)
+            _add(nr1_s, tmp_s, out=nr1_s)
+            _add(nr1_s, br1, out=nr1_s)
+            r0[stride:] = nr0_s
+            r1[stride:] = nr1_s
+
+    return r0
+
+
+def _zp_filtfilt_exact_hillis(
+    x: np.ndarray,
+    n: int,
+    d: int,
+    t: np.ndarray,
+    tauS: float,
+    zeta: float,
+    gapResetS: float,
+    out: np.ndarray | None,
+    scratch: ZpFilterScratch | None,
+) -> np.ndarray:
+    """Zero-phase continuous-state filter using cached 0-ULP Hillis-Steele plans."""
+    n_i = int(n)
+    d_i = int(d)
+    tau = float(tauS)
+    z = float(zeta)
+    gap = float(gapResetS)
+    x_arr = np.asarray(x, dtype=np.float64)
+    x_is_2d = x_arr.ndim == 2
+
+    if n_i <= 0 or d_i <= 0:
+        if out is not None:
+            return out
+        return np.empty((max(0, n_i), max(0, d_i)) if x_is_2d else 0, dtype=np.float64)
+
+    x_2d = _to_2d_view(x_arr, n_i, d_i)
+    if n_i < 4 or tau <= 1e-6:
+        if out is not None:
+            if out is not x:
+                _write_2d_out(out, x_2d, n_i, d_i)
+            return out
+        return x_2d.copy() if x_is_2d else x_2d.ravel().copy()
+
+    t_arr = np.asarray(t[:n_i], dtype=np.float64)
+    cache_key = (n_i, tau, z, gap)
+    cached = scratch._hs_plan_cache.get(cache_key) if scratch is not None else None
+    if cached is not None and np.array_equal(t_arr, cached[0]):
+        _, pad, left_idx, right_idx, fwd_plan, bwd_plan = cached
+    else:
+        dts = np.maximum(1e-4, np.diff(t_arr))
+        dt_med = float(np.median(dts))
+        pad = int(math.floor(3.0 * tau / dt_med + 0.5))
+        if pad < 1:
+            pad = 1
+        elif pad > n_i - 1:
+            pad = n_i - 1
+
+        n_ext = n_i + 2 * pad
+        left_idx = pad - np.arange(pad, dtype=np.intp)
+        right_idx = (n_i - 2) - np.arange(pad, dtype=np.intp)
+
+        t_ext = np.empty(n_ext, dtype=np.float64)
+        t_first = t_arr[0]
+        t_last = t_arr[n_i - 1]
+        t_ext[:pad] = t_first - (t_arr[left_idx] - t_first)
+        t_ext[pad : pad + n_i] = t_arr
+        t_ext[pad + n_i :] = t_last + (t_last - t_arr[right_idx])
+        t_ext_rev = -t_ext[::-1]
+
+        fwd_plan = _build_hillis_steele_plan(t_ext, n_ext, tau, z, gap)
+        bwd_plan = _build_hillis_steele_plan(t_ext_rev, n_ext, tau, z, gap)
+        if scratch is not None:
+            if len(scratch._hs_plan_cache) >= 4:
+                scratch._hs_plan_cache.clear()
+            scratch._hs_plan_cache[cache_key] = (
+                t_arr.copy(),
+                pad,
+                left_idx,
+                right_idx,
+                fwd_plan,
+                bwd_plan,
+            )
+
+    n_ext = n_i + 2 * pad
+    x_ext = np.empty((n_ext, d_i), dtype=np.float64)
+    x_ext[:pad] = 2.0 * x_2d[0:1] - x_2d[left_idx]
+    x_ext[pad : pad + n_i] = x_2d
+    x_ext[pad + n_i :] = 2.0 * x_2d[n_i - 1 : n_i] - x_2d[right_idx]
+
+    fwd = _apply_hillis_steele_plan(x_ext, fwd_plan, scratch)
+    # Copy reversed view before overwriting scratch._hs_work in backward pass
+    fwd_rev = np.ascontiguousarray(fwd[::-1])
+    bwd = _apply_hillis_steele_plan(fwd_rev, bwd_plan, scratch)
+    res_2d = bwd[::-1][pad : pad + n_i]
+
+    if out is not None:
+        return _write_2d_out(out, res_2d, n_i, d_i)
+    return res_2d.copy() if x_is_2d else res_2d.ravel().copy()
+
+
 def zpFiltFiltExactWithScratch(
     x: np.ndarray,
     n: int,
@@ -1182,7 +1495,7 @@ def zpFiltFiltExactWithScratch(
     paceEpochSource: Any = None,
 ) -> bool:
     """Scratch/pacer-compatible signature mirroring ``IkMath.zpFiltFiltExactWithScratch`` (``IkMath.kt:1051``)."""
-    zpFiltFiltExact(x, n, d, t, tauS, zeta, gapResetS, out)
+    _zp_filtfilt_exact_hillis(x, n, d, t, tauS, zeta, gapResetS, out, scratch)
     return True
 
 
@@ -1430,7 +1743,19 @@ def zpSvf4AndAccelWithScratch(
     paceEpochSource: Any = None,
 ) -> bool:
     """Scratch/pacer-compatible signature mirroring ``IkMath.zpSvf4AndAccelWithScratch`` (``IkMath.kt:1432``)."""
-    zpSvf4AndAccelOptional(x, n, d, t, fcHz, gapResetS, outFilt, outD2)
+    n_i = int(n)
+    d_i = int(d)
+    if n_i <= 0 or d_i <= 0 or (outFilt is None and outD2 is None):
+        return True
+    tau_s = 1.0 / (2.0 * math.pi * float(fcHz))
+    pass1 = _zp_filtfilt_exact_hillis(
+        x, n_i, d_i, t, tau_s, 1.0, float(gapResetS), None, scratch
+    )
+    filt = _zp_filtfilt_exact_hillis(
+        pass1, n_i, d_i, t, tau_s, 1.0, float(gapResetS), outFilt, scratch
+    )
+    if outD2 is not None:
+        centralDiff2NonUniform(filt, n_i, d_i, t, gapResetS=gapResetS, outD2=outD2)
     return True
 
 

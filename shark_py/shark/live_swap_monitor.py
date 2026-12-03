@@ -699,6 +699,7 @@ class LiveSwapMonitor:
 
     def __init__(self, minDtS: float = DEFAULT_MIN_DT_S) -> None:
         self._minDtS: float = float(minDtS)
+        self._minDtNs: int = int(self._minDtS * 1e9)
         cap = self.CAP
         num_t = self.NUM_TRACKERS
 
@@ -729,16 +730,16 @@ class LiveSwapMonitor:
         self._evalHasHandR: np.ndarray = np.zeros(cap, dtype=np.bool_)
         self._evalHandPosR: np.ndarray = np.zeros(cap * 3, dtype=np.float64)
 
-        # Pre-allocated motion tracking state (zero alloc on hot path)
+        # Pre-allocated motion tracking state (plain Python float lists for scalar hot path)
         self._hasPrevMotionSample: bool = False
-        self._prevMotionHmdPos: np.ndarray = np.zeros(3, dtype=np.float64)
-        self._prevMotionHmdRot: np.ndarray = np.zeros(4, dtype=np.float64)
-        self._prevMotionQRaw: np.ndarray = np.zeros(num_t * 4, dtype=np.float64)
+        self._prevMotionHmdPos: list[float] = [0.0, 0.0, 0.0]
+        self._prevMotionHmdRot: list[float] = [0.0, 0.0, 0.0, 0.0]
+        self._prevMotionQRaw: list[float] = [0.0] * (num_t * 4)
 
-        # Pre-allocated skeleton scratch buffers (zero alloc on ingestFromSkeleton)
+        # Pre-allocated skeleton scratch buffers (plain Python float lists for scalar hot path)
         self._scratchTrackers: list[Any] = [None] * num_t
-        self._scratchQRaw36: np.ndarray = np.zeros(num_t * 4, dtype=np.float64)
-        self._scratchARaw27: np.ndarray = np.zeros(num_t * 3, dtype=np.float64)
+        self._scratchQRaw36: list[float] = [0.0] * (num_t * 4)
+        self._scratchARaw27: list[float] = [0.0] * (num_t * 3)
         self._handCache: HandFallbackCache = HandFallbackCache()
         self._startNs: int = 0
         self._lastSkeletonIngestNs: int = 0
@@ -1064,8 +1065,12 @@ class LiveSwapMonitor:
     ) -> bool:
         """Ingest one tick directly from a ``HumanSkeleton`` (L4011-4138)."""
         t_ns = time.monotonic_ns() if nowNs is None else int(nowNs)
+        # Fast lockless 40 Hz cadence check before acquiring RLock
+        last_ns = self._lastSkeletonIngestNs
+        min_dt_ns = self._minDtNs
+        if last_ns != 0 and (t_ns - last_ns) < min_dt_ns:
+            return False
         with self._ringLock:
-            min_dt_ns = int(self._minDtS * 1e9)
             if self._lastSkeletonIngestNs != 0 and (t_ns - self._lastSkeletonIngestNs) < min_dt_ns:
                 return False
             head_tracker = skeleton.headTracker
@@ -1098,48 +1103,51 @@ class LiveSwapMonitor:
             scratch_a = self._scratchARaw27
             scratch_tr = self._scratchTrackers
             stale_ns = self.STALE_IMU_NS
+            is_ext_opt = IkDefaults.isExternal6DofOptical
+            is_phys_imu = IkDefaults.isPhysicalImuWithAccel
+            hard_age_fn = IkDefaults.hardPacketAgeMs
 
-            for k in range(self.NUM_TRACKERS):
+            for k in range(9):
                 tr = scratch_tr[k]
                 q_off = k * 4
                 a_off = k * 3
                 if (
                     tr is not None
                     and tr.status.sendData
-                    and (not IkDefaults.isExternal6DofOptical(tr))
-                    and IkDefaults.isPhysicalImuWithAccel(tr)
+                    and (not is_ext_opt(tr))
+                    and is_phys_imu(tr)
                 ):
                     if not tr.accelPolarityTrusted:
                         q_mask |= 1 << k
-                        scratch_q[q_off + 0] = 0.0
+                        scratch_q[q_off] = 0.0
                         scratch_q[q_off + 1] = 0.0
                         scratch_q[q_off + 2] = 0.0
                         scratch_q[q_off + 3] = 1.0
-                        scratch_a[a_off + 0] = 0.0
+                        scratch_a[a_off] = 0.0
                         scratch_a[a_off + 1] = 0.0
                         scratch_a[a_off + 2] = 0.0
                     else:
                         conn_mask |= 1 << k
-                        tick_ns = int(tr.lastDataTickNs)
-                        hard_ns = int(IkDefaults.hardPacketAgeMs(tr) * 1_000_000.0)
+                        tick_ns = tr.lastDataTickNs
+                        hard_ns = int(hard_age_fn(tr) * 1_000_000.0)
                         max_age_ns = stale_ns if stale_ns >= hard_ns else hard_ns
                         if tick_ns == 0 or (t_ns - tick_ns) <= max_age_ns:
                             fresh_mask |= 1 << k
                         qr = tr.getRawRotation()
-                        scratch_q[q_off + 0] = float(qr.x)
-                        scratch_q[q_off + 1] = float(qr.y)
-                        scratch_q[q_off + 2] = float(qr.z)
-                        scratch_q[q_off + 3] = float(qr.w)
+                        scratch_q[q_off] = qr.x
+                        scratch_q[q_off + 1] = qr.y
+                        scratch_q[q_off + 2] = qr.z
+                        scratch_q[q_off + 3] = qr.w
                         acc = tr.getAcceleration()
-                        scratch_a[a_off + 0] = float(acc.x)
-                        scratch_a[a_off + 1] = float(acc.y)
-                        scratch_a[a_off + 2] = float(acc.z)
+                        scratch_a[a_off] = acc.x
+                        scratch_a[a_off + 1] = acc.y
+                        scratch_a[a_off + 2] = acc.z
                 else:
-                    scratch_q[q_off + 0] = 0.0
+                    scratch_q[q_off] = 0.0
                     scratch_q[q_off + 1] = 0.0
                     scratch_q[q_off + 2] = 0.0
                     scratch_q[q_off + 3] = 1.0
-                    scratch_a[a_off + 0] = 0.0
+                    scratch_a[a_off] = 0.0
                     scratch_a[a_off + 1] = 0.0
                     scratch_a[a_off + 2] = 0.0
 
@@ -1684,44 +1692,45 @@ class LiveSwapMonitor:
         has_prev = self._hasPrevMotionSample
 
         if has_prev:
-            dx = phX - float(prev_hmd_pos[0])
-            dy = phY - float(prev_hmd_pos[1])
-            dz = phZ - float(prev_hmd_pos[2])
+            dx = phX - prev_hmd_pos[0]
+            dy = phY - prev_hmd_pos[1]
+            dz = phZ - prev_hmd_pos[2]
             if dx * dx + dy * dy + dz * dz > 1.6e-5:
                 moving = True
             h_dot = abs(
-                qhX * float(prev_hmd_rot[0])
-                + qhY * float(prev_hmd_rot[1])
-                + qhZ * float(prev_hmd_rot[2])
-                + qhW * float(prev_hmd_rot[3])
+                qhX * prev_hmd_rot[0]
+                + qhY * prev_hmd_rot[1]
+                + qhZ * prev_hmd_rot[2]
+                + qhW * prev_hmd_rot[3]
             )
             if 1.0 - h_dot > 5.0e-6:
                 moving = True
 
         active_mask = connMask & freshMask
-        for k in range(self.NUM_TRACKERS):
+        for k in range(9):
             qo = k * 4
-            qx = float(qRaw36[qo + 0])
-            qy = float(qRaw36[qo + 1])
-            qz = float(qRaw36[qo + 2])
-            qw = float(qRaw36[qo + 3])
+            qx = qRaw36[qo]
+            qy = qRaw36[qo + 1]
+            qz = qRaw36[qo + 2]
+            qw = qRaw36[qo + 3]
             if (active_mask & (1 << k)) != 0:
-                ao = k * 3
-                ax = float(aRaw27[ao + 0])
-                ay = float(aRaw27[ao + 1])
-                az = float(aRaw27[ao + 2])
-                if ax * ax + ay * ay + az * az > 0.09:
-                    moving = True
-                if has_prev:
-                    dot = abs(
-                        qx * float(prev_q_raw[qo + 0])
-                        + qy * float(prev_q_raw[qo + 1])
-                        + qz * float(prev_q_raw[qo + 2])
-                        + qw * float(prev_q_raw[qo + 3])
-                    )
-                    if 1.0 - dot > 5.0e-6:
+                if not moving:
+                    ao = k * 3
+                    ax = aRaw27[ao]
+                    ay = aRaw27[ao + 1]
+                    az = aRaw27[ao + 2]
+                    if ax * ax + ay * ay + az * az > 0.09:
                         moving = True
-            prev_q_raw[qo + 0] = qx
+                    elif has_prev:
+                        dot = abs(
+                            qx * prev_q_raw[qo]
+                            + qy * prev_q_raw[qo + 1]
+                            + qz * prev_q_raw[qo + 2]
+                            + qw * prev_q_raw[qo + 3]
+                        )
+                        if 1.0 - dot > 5.0e-6:
+                            moving = True
+            prev_q_raw[qo] = qx
             prev_q_raw[qo + 1] = qy
             prev_q_raw[qo + 2] = qz
             prev_q_raw[qo + 3] = qw

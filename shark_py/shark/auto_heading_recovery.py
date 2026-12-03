@@ -2300,15 +2300,13 @@ class AutoHeadingRecovery:
         self._trackerPositionEstimator.setActiveTopology(waist, leftArm, rightArm)
 
     def getAppliedYawRad(self, imuIdx: int) -> float:
-        if self.isApplyingLive() and 0 <= imuIdx < NUM_IMUS:
-            with self._applyStateLock:
-                return float(self._appliedYawRad[imuIdx])
+        if self.enabled and (not self.pausedForCalibration) and (self._net is not None) and 0 <= imuIdx < NUM_IMUS:
+            return self._appliedYawRad[imuIdx]
         return 0.0
 
     def getAppliedYawDeg(self, slot: int) -> float:
-        if self.isApplyingLive() and 0 <= slot < NUM_IMUS:
-            with self._applyStateLock:
-                return float(self._appliedYawDeg[slot])
+        if self.enabled and (not self.pausedForCalibration) and (self._net is not None) and 0 <= slot < NUM_IMUS:
+            return self._appliedYawDeg[slot]
         return 0.0
 
     def getOnlineAppliedYawDeg(self, slot: int) -> float:
@@ -2880,72 +2878,133 @@ class AutoHeadingRecovery:
         nowNs: int,
         useRAdjLatest: bool,
     ) -> None:
+        sd_fresh = self._sdFresh
+        sd_qx = self._sdRawQx
+        sd_qy = self._sdRawQy
+        sd_qz = self._sdRawQz
+        sd_qw = self._sdRawQw
+        sd_acc = self._sdAccNorm
+        sd_yaw = self._sdAdjYawDeg
+        sd_upy = self._sdAdjUpY
         if tracker is None:
-            self._sdFresh[slot] = False
-            self._sdRawQx[slot] = 0.0
-            self._sdRawQy[slot] = 0.0
-            self._sdRawQz[slot] = 0.0
-            self._sdRawQw[slot] = 1.0
-            self._sdAccNorm[slot] = 0.0
-            self._sdAdjYawDeg[slot] = 0.0
-            self._sdAdjUpY[slot] = 1.0
+            sd_fresh[slot] = False
+            sd_qx[slot] = 0.0
+            sd_qy[slot] = 0.0
+            sd_qz[slot] = 0.0
+            sd_qw[slot] = 1.0
+            sd_acc[slot] = 0.0
+            sd_yaw[slot] = 0.0
+            sd_upy[slot] = 1.0
             return
+
+        _isfinite = math.isfinite
+        _sqrt = math.sqrt
         q_raw = tracker.getRawRotation()
-        q_raw_ok = self._isFiniteNonZeroQuat(q_raw)
-        fresh = bool(tracker.status.sendData) and self._isFreshPacket(tracker, nowNs) and q_raw_ok
-        self._sdFresh[slot] = fresh
-        if q_raw_ok:
-            self._sdRawQx[slot] = float(q_raw.x)
-            self._sdRawQy[slot] = float(q_raw.y)
-            self._sdRawQz[slot] = float(q_raw.z)
-            self._sdRawQw[slot] = float(q_raw.w)
+        rqx = q_raw.x
+        rqy = q_raw.y
+        rqz = q_raw.z
+        rqw = q_raw.w
+        rn2 = rqx * rqx + rqy * rqy + rqz * rqz + rqw * rqw
+        q_raw_ok = (
+            _isfinite(rqx)
+            and _isfinite(rqy)
+            and _isfinite(rqz)
+            and _isfinite(rqw)
+            and _isfinite(rn2)
+            and rn2 > 1e-12
+        )
+        if tracker.status.sendData and q_raw_ok:
+            ldt = tracker.lastDataTickNs
+            fresh = ldt <= 0 or (nowNs - ldt) * 1e-6 <= tracker.hardPacketAgeMs()
         else:
-            self._sdRawQx[slot] = 0.0
-            self._sdRawQy[slot] = 0.0
-            self._sdRawQz[slot] = 0.0
-            self._sdRawQw[slot] = 1.0
+            fresh = False
+        sd_fresh[slot] = fresh
+        if q_raw_ok:
+            sd_qx[slot] = rqx
+            sd_qy[slot] = rqy
+            sd_qz[slot] = rqz
+            sd_qw[slot] = rqw
+        else:
+            sd_qx[slot] = 0.0
+            sd_qy[slot] = 0.0
+            sd_qz[slot] = 0.0
+            sd_qw[slot] = 1.0
+
         acc = tracker.getAcceleration()
-        acc_len = float(acc.len()) if self._isFiniteVec3(acc) else 0.0
-        self._sdAccNorm[slot] = acc_len if math.isfinite(acc_len) else 0.0
+        ax = acc.x
+        ay = acc.y
+        az = acc.z
+        if _isfinite(ax) and _isfinite(ay) and _isfinite(az):
+            acc_len = _sqrt(ax * ax + ay * ay + az * az)
+            sd_acc[slot] = acc_len if _isfinite(acc_len) else 0.0
+        else:
+            sd_acc[slot] = 0.0
+
         r_off = slot * 9
         r_adj = self._trackerPositionEstimator.rAdjLatest
-        r2 = float(r_adj[r_off + 2])
-        r5 = float(r_adj[r_off + 5])
-        r8 = float(r_adj[r_off + 8])
-        slot_has_r_adj = (
+        r2 = r_adj[r_off + 2]
+        r5 = r_adj[r_off + 5]
+        r8 = r_adj[r_off + 8]
+        if (
             useRAdjLatest
-            and math.isfinite(r2)
-            and math.isfinite(r5)
-            and math.isfinite(r8)
+            and _isfinite(r2)
+            and _isfinite(r5)
+            and _isfinite(r8)
             and (r2 != 0.0 or r5 != 0.0 or r8 != 0.0)
-        )
-        if slot_has_r_adj:
-            up_y = float(r_adj[r_off + 4])
-            yaw_deg = SeatedLyingDriftEstimator.verticalYawDegFromMat3(r_adj, r_off)
-            if math.isfinite(up_y) and math.isfinite(yaw_deg):
-                self._sdAdjUpY[slot] = up_y
-                self._sdAdjYawDeg[slot] = yaw_deg
+        ):
+            up_y = r_adj[r_off + 4]
+            s_v = r2 - r_adj[r_off + 6]
+            c_v = r_adj[r_off] + r8
+            yaw_deg = 0.0 if (s_v * s_v + c_v * c_v < 1e-12) else math.atan2(s_v, c_v) * RAD_TO_DEG
+            if _isfinite(up_y) and _isfinite(yaw_deg):
+                sd_upy[slot] = up_y
+                sd_yaw[slot] = yaw_deg
             else:
-                self._sdAdjUpY[slot] = 1.0
-                self._sdAdjYawDeg[slot] = 0.0
-                self._sdFresh[slot] = False
+                sd_upy[slot] = 1.0
+                sd_yaw[slot] = 0.0
+                sd_fresh[slot] = False
         else:
             q_adj = tracker.getPhysicsRotation()
-            if self._isFiniteNonZeroQuat(q_adj):
-                _quat_to_mat3_list(q_adj, self._sdRAdjTmp, 0)
-                up_y = self._sdRAdjTmp[4]
-                yaw_deg = SeatedLyingDriftEstimator.verticalYawDegFromMat3(self._sdRAdjTmp, 0)
-                if math.isfinite(up_y) and math.isfinite(yaw_deg):
-                    self._sdAdjUpY[slot] = up_y
-                    self._sdAdjYawDeg[slot] = yaw_deg
+            aqx = q_adj.x
+            aqy = q_adj.y
+            aqz = q_adj.z
+            aqw = q_adj.w
+            an2 = aqx * aqx + aqy * aqy + aqz * aqz + aqw * aqw
+            if (
+                _isfinite(aqx)
+                and _isfinite(aqy)
+                and _isfinite(aqz)
+                and _isfinite(aqw)
+                and _isfinite(an2)
+                and an2 > 1e-12
+            ):
+                inv_a = 1.0 / _sqrt(an2)
+                nx = aqx * inv_a
+                ny = aqy * inv_a
+                nz = aqz * inv_a
+                nw = aqw * inv_a
+                xx = nx * nx
+                yy = ny * ny
+                zz = nz * nz
+                r0 = 1.0 - 2.0 * (yy + zz)
+                r2_q = 2.0 * (nx * nz + ny * nw)
+                up_y = 1.0 - 2.0 * (xx + zz)
+                r6_q = 2.0 * (nx * nz - ny * nw)
+                r8_q = 1.0 - 2.0 * (xx + yy)
+                s_v = r2_q - r6_q
+                c_v = r0 + r8_q
+                yaw_deg = 0.0 if (s_v * s_v + c_v * c_v < 1e-12) else math.atan2(s_v, c_v) * RAD_TO_DEG
+                if _isfinite(up_y) and _isfinite(yaw_deg):
+                    sd_upy[slot] = up_y
+                    sd_yaw[slot] = yaw_deg
                 else:
-                    self._sdAdjUpY[slot] = 1.0
-                    self._sdAdjYawDeg[slot] = 0.0
-                    self._sdFresh[slot] = False
+                    sd_upy[slot] = 1.0
+                    sd_yaw[slot] = 0.0
+                    sd_fresh[slot] = False
             else:
-                self._sdAdjUpY[slot] = 1.0
-                self._sdAdjYawDeg[slot] = 0.0
-                self._sdFresh[slot] = False
+                sd_upy[slot] = 1.0
+                sd_yaw[slot] = 0.0
+                sd_fresh[slot] = False
 
     def stepSeatedDriftAndApply(
         self,
@@ -4976,10 +5035,8 @@ class AutoHeadingRecovery:
         fwd25: Optional[Sequence[float]] = None,
         slotMask25: Optional[Sequence[int]] = None,
     ) -> _RawEdgeYaws:
-        n_up = 0
-        for i in range(n25):
-            if up[i]:
-                n_up += 1
+        up_arr = np.asarray(up[:n25], dtype=np.bool_)
+        n_up = int(np.count_nonzero(up_arr))
         d_e = self._wsRawDE
         inf_e = self._wsRawInfE
         r_e = self._wsRawRE
@@ -4990,58 +5047,50 @@ class AutoHeadingRecovery:
         if n_up < 25:
             return _RawEdgeYaws(d_e, inf_e, r_e, 0.0, 0.0)
 
-        ap_x = self._wsApX
-        ap_y = self._wsApY
-        ap_z = self._wsApZ
-        ac_x = self._wsAcX
-        ac_y = self._wsAcY
-        ac_z = self._wsAcZ
+        af_arr = np.asarray(af, dtype=np.float64)[: n25 * 27].reshape((n25, NUM_IMUS, 3))
+        kf_arr = np.asarray(kf, dtype=np.float64)[: n25 * 81].reshape((n25, NUM_IMUS, 3, 3))
+        sm_arr = np.asarray(slotMask25[:n25], dtype=np.int32) if slotMask25 is not None else None
+        fwd_arr = (
+            np.asarray(fwd25, dtype=np.float64)[: n25 * 4].reshape((n25, 2, 2))
+            if fwd25 is not None
+            else None
+        )
+        mag_thresh_sq = 0.25 * 0.25
 
         for ed in ALL_EDGES:
             if not self.isEdgeActiveForTopology(ed.index, dropWaist, dropLeftArm, dropRightArm):
                 continue
-            u6 = edgesU6[ed.index]
-            upx = float(u6[0])
-            upy = float(u6[1])
-            upz = float(u6[2])
-            ucx = float(u6[3])
-            ucy = float(u6[4])
-            ucz = float(u6[5])
-            thigh_sub_idx = ed.parent - IMU_L_THIGH
-            check_shin_fwd = (fwd25 is not None) and (ed.index in (4, 5)) and (thigh_sub_idx in (0, 1))
             req_bits = (1 << ed.parent) | (1 << ed.child)
-            k = 0
-            for i in range(n25):
-                if not up[i]:
-                    continue
-                if slotMask25 is not None and (slotMask25[i] & req_bits) != req_bits:
-                    continue
-                p_a = i * 27 + ed.parent * 3
-                p_k = i * 81 + ed.parent * 9
-                ap_x[k] = af[p_a + 0] + kf[p_k + 0] * upx + kf[p_k + 1] * upy + kf[p_k + 2] * upz
-                ap_y[k] = af[p_a + 1] + kf[p_k + 3] * upx + kf[p_k + 4] * upy + kf[p_k + 5] * upz
-                ap_z[k] = af[p_a + 2] + kf[p_k + 6] * upx + kf[p_k + 7] * upy + kf[p_k + 8] * upz
-
-                c_a = i * 27 + ed.child * 3
-                c_k = i * 81 + ed.child * 9
-                ac_x[k] = af[c_a + 0] + kf[c_k + 0] * ucx + kf[c_k + 1] * ucy + kf[c_k + 2] * ucz
-                ac_y[k] = af[c_a + 1] + kf[c_k + 3] * ucx + kf[c_k + 4] * ucy + kf[c_k + 5] * ucz
-                ac_z[k] = af[c_a + 2] + kf[c_k + 6] * ucx + kf[c_k + 7] * ucy + kf[c_k + 8] * ucz
-                if check_shin_fwd and fwd25 is not None:
-                    f_off = i * 4 + thigh_sub_idx * 2
-                    self._wsPFwdX[k] = float(fwd25[f_off + 0])
-                    self._wsPFwdZ[k] = float(fwd25[f_off + 1])
-                k += 1
+            if sm_arr is not None:
+                mask = up_arr & ((sm_arr & req_bits) == req_bits)
+            else:
+                mask = up_arr
+            idx = np.flatnonzero(mask)
+            k = int(idx.size)
             if k < 25:
                 d_e[ed.index] = 0.0
                 inf_e[ed.index] = 0.0
                 r_e[ed.index] = 0.0
                 continue
+
+            u6 = edgesU6[ed.index]
+            u_p = np.array([float(u6[0]), float(u6[1]), float(u6[2])], dtype=np.float64)
+            u_c = np.array([float(u6[3]), float(u6[4]), float(u6[5])], dtype=np.float64)
+            ap = af_arr[idx, ed.parent] + kf_arr[idx, ed.parent] @ u_p  # (k, 3)
+            ac = af_arr[idx, ed.child] + kf_arr[idx, ed.child] @ u_c  # (k, 3)
+
+            px = ap[:, 0]
+            py = ap[:, 1]
+            pz = ap[:, 2]
+            cx = ac[:, 0]
+            cy = ac[:, 1]
+            cz = ac[:, 2]
+
             IkMath.huber2dYawAlignInto(
-                ap_x,
-                ap_z,
-                ac_x,
-                ac_z,
+                px,
+                pz,
+                cx,
+                cz,
                 k,
                 self._wsActIdx,
                 self._wsHubW,
@@ -5055,39 +5104,41 @@ class AutoHeadingRecovery:
             d_e[ed.index] = th
             ct = math.cos(th)
             st = math.sin(th)
-            num = 0.0
-            np2 = 0.0
-            nc2 = 0.0
-            s_fwd = 0.0
-            s_lat = 0.0
-            mag_thresh_sq = 0.25 * 0.25
-            for m in range(k):
-                px = float(ap_x[m])
-                py = float(ap_y[m])
-                pz = float(ap_z[m])
-                cx = float(ac_x[m])
-                cy = float(ac_y[m])
-                cz = float(ac_z[m])
-                rx = ct * cx + st * cz
-                ry = cy
-                rz = -st * cx + ct * cz
-                num += px * rx + py * ry + pz * rz
-                np2 += px * px + py * py + pz * pz
-                nc2 += rx * rx + ry * ry + rz * rz
-                if check_shin_fwd and (px * px + pz * pz + cx * cx + cz * cz) > mag_thresh_sq:
-                    err_x = rx - px
-                    err_z = rz - pz
-                    w_h = 1.0 / max(0.5, math.sqrt(err_x * err_x + err_z * err_z))
-                    mx = 0.5 * (px + rx)
-                    mz = 0.5 * (pz + rz)
-                    fx = self._wsPFwdX[m]
-                    fz = self._wsPFwdZ[m]
+
+            rx = ct * cx + st * cz
+            rz = -st * cx + ct * cz
+            num = float(np.dot(px, rx) + np.dot(py, cy) + np.dot(pz, rz))
+            np2 = float(np.dot(px, px) + np.dot(py, py) + np.dot(pz, pz))
+            nc2 = float(np.dot(rx, rx) + np.dot(cy, cy) + np.dot(rz, rz))
+
+            eff_inf = inf
+            thigh_sub_idx = ed.parent - IMU_L_THIGH
+            if (
+                eff_inf > 0.0
+                and fwd_arr is not None
+                and (ed.index == 4 or ed.index == 5)
+                and (thigh_sub_idx == 0 or thigh_sub_idx == 1)
+            ):
+                act = (px * px + pz * pz + cx * cx + cz * cz) > mag_thresh_sq
+                if bool(np.any(act)):
+                    px_a = px[act]
+                    pz_a = pz[act]
+                    rx_a = rx[act]
+                    rz_a = rz[act]
+                    ex = rx_a - px_a
+                    ez = rz_a - pz_a
+                    w_h = 1.0 / np.maximum(0.5, np.sqrt(ex * ex + ez * ez))
+                    mx = 0.5 * (px_a + rx_a)
+                    mz = 0.5 * (pz_a + rz_a)
+                    fx = fwd_arr[idx[act], thigh_sub_idx, 0]
+                    fz = fwd_arr[idx[act], thigh_sub_idx, 1]
                     b_fwd = mx * fx + mz * fz
                     b_lat = -mx * fz + mz * fx
-                    s_fwd += w_h * b_fwd * b_fwd
-                    s_lat += w_h * b_lat * b_lat
-            eff_inf = inf
-            if check_shin_fwd and eff_inf > 0.0:
+                    s_fwd = float(np.dot(w_h, b_fwd * b_fwd))
+                    s_lat = float(np.dot(w_h, b_lat * b_lat))
+                else:
+                    s_fwd = 0.0
+                    s_lat = 0.0
                 tr = s_fwd + s_lat
                 if tr > 1e-12:
                     e_fwd = s_fwd / tr
@@ -5096,39 +5147,33 @@ class AutoHeadingRecovery:
                 else:
                     cond_fwd = 0.0
                 eff_inf *= cond_fwd
+
             inf_e[ed.index] = eff_inf
             r_edge_val = num / (math.sqrt(np2) * math.sqrt(nc2) + 1e-12)
             r_e[ed.index] = r_edge_val if math.isfinite(r_edge_val) else 0.0
 
         # CHEST(2) -> HEAD
         ch_hmd_bits = (1 << IMU_CHEST) | (1 << 9)
-        u0 = float(uch[0])
-        u1 = float(uch[1])
-        u2 = float(uch[2])
-        k_ch = 0
-        for i in range(n25):
-            if not up[i]:
-                continue
-            if wh is not None and wh[i] > 180.0:
-                continue
-            if slotMask25 is not None and (slotMask25[i] & ch_hmd_bits) != ch_hmd_bits:
-                continue
-            p_a = i * 27 + 2 * 3
-            p_k = i * 81 + 2 * 9
-            ac_x[k_ch] = af[p_a + 0] + kf[p_k + 0] * u0 + kf[p_k + 1] * u1 + kf[p_k + 2] * u2
-            ac_z[k_ch] = af[p_a + 2] + kf[p_k + 6] * u0 + kf[p_k + 7] * u1 + kf[p_k + 8] * u2
-            ap_x[k_ch] = ahf[i * 3 + 0]
-            ap_z[k_ch] = ahf[i * 3 + 2]
-            k_ch += 1
+        ch_mask = up_arr
+        if wh is not None:
+            wh_arr = np.asarray(wh[:n25], dtype=np.float64)
+            ch_mask = ch_mask & (wh_arr <= 180.0)
+        if sm_arr is not None:
+            ch_mask = ch_mask & ((sm_arr & ch_hmd_bits) == ch_hmd_bits)
+        idx_ch = np.flatnonzero(ch_mask)
+        k_ch = int(idx_ch.size)
         if k_ch < 25:
             d_ch = 0.0
             inf_ch = 0.0
         else:
+            u_ch = np.array([float(uch[0]), float(uch[1]), float(uch[2])], dtype=np.float64)
+            ac_ch = af_arr[idx_ch, IMU_CHEST] + kf_arr[idx_ch, IMU_CHEST] @ u_ch
+            ahf_arr = np.asarray(ahf, dtype=np.float64)[: n25 * 3].reshape((n25, 3))[idx_ch]
             IkMath.huber2dYawAlignInto(
-                ap_x,
-                ap_z,
-                ac_x,
-                ac_z,
+                ahf_arr[:, 0],
+                ahf_arr[:, 2],
+                ac_ch[:, 0],
+                ac_ch[:, 2],
                 k_ch,
                 self._wsActIdx,
                 self._wsHubW,
@@ -5168,42 +5213,100 @@ class AutoHeadingRecovery:
                     self._combinedTargetYawDeg[i] = v
 
     def computeCombinedTargetLocked(self, i: int, tgtOnI: float) -> float:
-        on_i = self._onlineAppliedYawDeg[i] if math.isfinite(self._onlineAppliedYawDeg[i]) else 0.0
-        bg_i = self._bgDeltaDeg[i] if math.isfinite(self._bgDeltaDeg[i]) else 0.0
+        _isfinite = math.isfinite
+        on_raw = self._onlineAppliedYawDeg[i]
+        on_i = on_raw if _isfinite(on_raw) else 0.0
+        bg_raw = self._bgDeltaDeg[i]
+        bg_i = bg_raw if _isfinite(bg_raw) else 0.0
+        bg_tgt_i = self._bgDeltaTargetDeg[i]
         bg_active_for_slot = (
             self._bgFusionActive
             and self._hasBgTarget
             and self._bgAnchored[i]
             and (i >= 7 or not self.liveControl.postSitBurst[i])
-            and math.isfinite(self._bgDeltaTargetDeg[i])
+            and _isfinite(bg_tgt_i)
         )
         if bg_active_for_slot:
-            comb = _wrap_deg(on_i + self._bgDeltaTargetDeg[i])
+            v = on_i + bg_tgt_i
+            comb = (((v + 180.0) % 360.0) - 180.0) if _isfinite(v) else 0.0
         elif i >= 7 and self._armCtrlAnchored[i - 7]:
             comb = bg_i
         else:
-            delta_on = _wrap_deg(tgtOnI - on_i)
+            v_d = tgtOnI - on_i
+            delta_on = (((v_d + 180.0) % 360.0) - 180.0) if _isfinite(v_d) else 0.0
             if bg_i != 0.0 and delta_on * bg_i > 0.0:
-                handoff = min(delta_on, bg_i) if delta_on > 0.0 else max(delta_on, bg_i)
-                bg_rem = _wrap_deg(bg_i - handoff)
+                handoff = (delta_on if delta_on < bg_i else bg_i) if delta_on > 0.0 else (delta_on if delta_on > bg_i else bg_i)
+                v_r = bg_i - handoff
+                bg_rem = (((v_r + 180.0) % 360.0) - 180.0) if _isfinite(v_r) else 0.0
             else:
                 bg_rem = bg_i
-            comb = _wrap_deg(tgtOnI + bg_rem)
-        if not math.isfinite(comb):
+            v_c = tgtOnI + bg_rem
+            comb = (((v_c + 180.0) % 360.0) - 180.0) if _isfinite(v_c) else 0.0
+        if not _isfinite(comb):
             return bg_i if (i >= 7 and self._armCtrlAnchored[i - 7]) else tgtOnI
         if i < 7 and (bg_active_for_slot or abs(bg_i) > 1e-6):
-            cur_app = self._appliedYawDeg[i] if math.isfinite(self._appliedYawDeg[i]) else 0.0
+            cur_raw = self._appliedYawDeg[i]
+            cur_app = cur_raw if _isfinite(cur_raw) else 0.0
             if abs(cur_app) > 1.5 and abs(comb) < 0.15:
                 comb = 0.15 if cur_app >= 0.0 else -0.15
         return comb
 
     def getCombinedTargetYawDegCopy(self) -> list[float]:
+        _isfinite = math.isfinite
         with self._applyStateLock:
-            tgt_on_arr = self.liveControl.targetSafeDeg
+            ctrl = self.liveControl
+            tgt_on_arr = ctrl.targetSafeDeg
+            burst_arr = ctrl.postSitBurst
+            on_arr = self._onlineAppliedYawDeg
+            bg_arr = self._bgDeltaDeg
+            bg_tgt_arr = self._bgDeltaTargetDeg
+            bg_anc = self._bgAnchored
+            arm_anc = self._armCtrlAnchored
+            app_deg = self._appliedYawDeg
+            bg_active_global = self._bgFusionActive and self._hasBgTarget
             out = [0.0] * NUM_IMUS
             for i in range(NUM_IMUS):
-                on_t = tgt_on_arr[i] if math.isfinite(tgt_on_arr[i]) else 0.0
-                out[i] = self.computeCombinedTargetLocked(i, on_t)
+                tgt_r = tgt_on_arr[i]
+                tgt_on_i = tgt_r if _isfinite(tgt_r) else 0.0
+                on_r = on_arr[i]
+                on_i = on_r if _isfinite(on_r) else 0.0
+                bg_r = bg_arr[i]
+                bg_i = bg_r if _isfinite(bg_r) else 0.0
+                bg_t_i = bg_tgt_arr[i]
+                bg_slot = (
+                    bg_active_global
+                    and bg_anc[i]
+                    and (i >= 7 or not burst_arr[i])
+                    and _isfinite(bg_t_i)
+                )
+                if bg_slot:
+                    vc = on_i + bg_t_i
+                    comb = (((vc + 180.0) % 360.0) - 180.0) if _isfinite(vc) else 0.0
+                elif i >= 7 and arm_anc[i - 7]:
+                    comb = bg_i
+                else:
+                    vd = tgt_on_i - on_i
+                    delta_on = (((vd + 180.0) % 360.0) - 180.0) if _isfinite(vd) else 0.0
+                    if bg_i != 0.0 and delta_on * bg_i > 0.0:
+                        handoff = (
+                            (delta_on if delta_on < bg_i else bg_i)
+                            if delta_on > 0.0
+                            else (delta_on if delta_on > bg_i else bg_i)
+                        )
+                        vr = bg_i - handoff
+                        bg_rem = (((vr + 180.0) % 360.0) - 180.0) if _isfinite(vr) else 0.0
+                    else:
+                        bg_rem = bg_i
+                    vc = tgt_on_i + bg_rem
+                    comb = (((vc + 180.0) % 360.0) - 180.0) if _isfinite(vc) else 0.0
+                if not _isfinite(comb):
+                    comb = bg_i if (i >= 7 and arm_anc[i - 7]) else tgt_on_i
+                elif i < 7 and (bg_slot or abs(bg_i) > 1e-6):
+                    cur_r = app_deg[i]
+                    cur_app = cur_r if _isfinite(cur_r) else 0.0
+                    if abs(cur_app) > 1.5 and abs(comb) < 0.15:
+                        comb = 0.15 if cur_app >= 0.0 else -0.15
+                out[i] = comb
             return out
 
     def getBgDeltaDegCopyForTest(self) -> list[float]:
@@ -5318,36 +5421,79 @@ class AutoHeadingRecovery:
             return max(0.0, now_s - self._standSeenClockS) if not math.isnan(self._standSeenClockS) else 999.0
 
     def _recomputeCombinedAppliedLocked(self) -> None:
-        tgt_on_arr = self.liveControl.targetSafeDeg
+        _isfinite = math.isfinite
+        ctrl = self.liveControl
+        tgt_on_arr = ctrl.targetSafeDeg
+        burst_arr = ctrl.postSitBurst
         opt_mask = self.optical6DofMask
         left_arm_ok = self.hasLeftArm
         right_arm_ok = self.hasRightArm
+        on_arr = self._onlineAppliedYawDeg
+        step_arr = self._lastOnlineStepDeg
+        bg_arr = self._bgDeltaDeg
+        bg_tgt_arr = self._bgDeltaTargetDeg
+        bg_anc = self._bgAnchored
+        arm_anc = self._armCtrlAnchored
+        app_deg = self._appliedYawDeg
+        app_rad = self._appliedYawRad
+        comb_tgt = self._combinedTargetYawDeg
+        bg_active_global = self._bgFusionActive and self._hasBgTarget
         for i in range(NUM_IMUS):
-            slot_disabled = (
+            if (
                 ((opt_mask & (1 << i)) != 0)
                 or (i == IMU_L_UA and (not left_arm_ok))
                 or (i == IMU_R_UA and (not right_arm_ok))
-            )
-            if slot_disabled:
-                self._onlineAppliedYawDeg[i] = 0.0
-                self._lastOnlineStepDeg[i] = 0.0
-                self._bgDeltaDeg[i] = 0.0
-                self._bgDeltaTargetDeg[i] = 0.0
-                self._bgAnchored[i] = False
+            ):
+                on_arr[i] = 0.0
+                step_arr[i] = 0.0
+                bg_arr[i] = 0.0
+                bg_tgt_arr[i] = 0.0
+                bg_anc[i] = False
                 if i >= 7:
-                    self._armCtrlAnchored[i - 7] = False
-                self._appliedYawDeg[i] = 0.0
-                self._appliedYawRad[i] = 0.0
-                self._combinedTargetYawDeg[i] = 0.0
+                    arm_anc[i - 7] = False
+                app_deg[i] = 0.0
+                app_rad[i] = 0.0
+                comb_tgt[i] = 0.0
                 continue
-            on_i = self._onlineAppliedYawDeg[i] if math.isfinite(self._onlineAppliedYawDeg[i]) else 0.0
-            bg_i = self._bgDeltaDeg[i] if math.isfinite(self._bgDeltaDeg[i]) else 0.0
-            comb = _wrap_deg(on_i + bg_i)
-            safe = comb if math.isfinite(comb) else 0.0
-            self._appliedYawDeg[i] = safe
-            self._appliedYawRad[i] = safe * DEG_TO_RAD
-            tgt_on_i = tgt_on_arr[i] if math.isfinite(tgt_on_arr[i]) else 0.0
-            self._combinedTargetYawDeg[i] = self.computeCombinedTargetLocked(i, tgt_on_i)
+            on_r = on_arr[i]
+            on_i = on_r if _isfinite(on_r) else 0.0
+            bg_r = bg_arr[i]
+            bg_i = bg_r if _isfinite(bg_r) else 0.0
+            v_sum = on_i + bg_i
+            safe = (((v_sum + 180.0) % 360.0) - 180.0) if _isfinite(v_sum) else 0.0
+            app_deg[i] = safe
+            app_rad[i] = safe * DEG_TO_RAD
+            tgt_r = tgt_on_arr[i]
+            tgt_on_i = tgt_r if _isfinite(tgt_r) else 0.0
+            bg_t_i = bg_tgt_arr[i]
+            bg_slot = (
+                bg_active_global
+                and bg_anc[i]
+                and (i >= 7 or not burst_arr[i])
+                and _isfinite(bg_t_i)
+            )
+            if bg_slot:
+                vc = on_i + bg_t_i
+                comb = (((vc + 180.0) % 360.0) - 180.0) if _isfinite(vc) else 0.0
+            elif i >= 7 and arm_anc[i - 7]:
+                comb = bg_i
+            else:
+                vd = tgt_on_i - on_i
+                delta_on = (((vd + 180.0) % 360.0) - 180.0) if _isfinite(vd) else 0.0
+                if bg_i != 0.0 and delta_on * bg_i > 0.0:
+                    handoff = (delta_on if delta_on < bg_i else bg_i) if delta_on > 0.0 else (delta_on if delta_on > bg_i else bg_i)
+                    vr = bg_i - handoff
+                    bg_rem = (((vr + 180.0) % 360.0) - 180.0) if _isfinite(vr) else 0.0
+                else:
+                    bg_rem = bg_i
+                vc = tgt_on_i + bg_rem
+                comb = (((vc + 180.0) % 360.0) - 180.0) if _isfinite(vc) else 0.0
+            if not _isfinite(comb):
+                comb = bg_i if (i >= 7 and arm_anc[i - 7]) else tgt_on_i
+            elif i < 7 and (bg_slot or abs(bg_i) > 1e-6):
+                if abs(safe) > 1.5 and abs(comb) < 0.15:
+                    comb = 0.15 if safe >= 0.0 else -0.15
+            comb_tgt[i] = comb
 
     def clearBackgroundDelta(self) -> None:
         with self._applyStateLock:
@@ -5793,60 +5939,89 @@ class AutoHeadingRecovery:
         ctrl = self.liveControl
         tgt = ctrl.targetSafeDeg
         burst = ctrl.postSitBurst
+        _isfinite = math.isfinite
+        on_arr = self._onlineAppliedYawDeg
+        step_arr = self._lastOnlineStepDeg
+        bg_arr = self._bgDeltaDeg
+        bg_tgt_arr = self._bgDeltaTargetDeg
+        arm_anc = self._armCtrlAnchored
+        live_gaze = self._liveSidewaysGazeActive
+        burst_slew = self.POST_SIT_BURST_SLEW_DEG_PER_S
+        max_slew = self.MAX_SLEW_DEG_PER_S
+        mhe_gain_dt = self.MHE_GAIN * dtS
         with self._applyStateLock:
             for i in range(NUM_IMUS):
-                if i >= 7 and self._armCtrlAnchored[i - 7]:
-                    on_i = (
-                        self._onlineAppliedYawDeg[i]
-                        if math.isfinite(self._onlineAppliedYawDeg[i])
-                        else 0.0
-                    )
+                if i >= 7 and arm_anc[i - 7]:
+                    on_r = on_arr[i]
+                    on_i = on_r if _isfinite(on_r) else 0.0
                     if on_i != 0.0:
-                        cur_bg = self._bgDeltaDeg[i] if math.isfinite(self._bgDeltaDeg[i]) else 0.0
-                        self._bgDeltaDeg[i] = _wrap_deg(cur_bg + on_i)
-                        if math.isfinite(self._bgDeltaTargetDeg[i]):
-                            self._bgDeltaTargetDeg[i] = _wrap_deg(self._bgDeltaTargetDeg[i] + on_i)
-                        self._onlineAppliedYawDeg[i] = 0.0
-                    self._lastOnlineStepDeg[i] = 0.0
+                        bg_r = bg_arr[i]
+                        cur_bg = bg_r if _isfinite(bg_r) else 0.0
+                        v = cur_bg + on_i
+                        bg_arr[i] = (((v + 180.0) % 360.0) - 180.0) if _isfinite(v) else 0.0
+                        bgt = bg_tgt_arr[i]
+                        if _isfinite(bgt):
+                            vt = bgt + on_i
+                            bg_tgt_arr[i] = (((vt + 180.0) % 360.0) - 180.0) if _isfinite(vt) else 0.0
+                        on_arr[i] = 0.0
+                    step_arr[i] = 0.0
                     continue
-                cur = self._onlineAppliedYawDeg[i]
-                cur_safe = cur if math.isfinite(cur) else 0.0
+                cur = on_arr[i]
+                cur_safe = cur if _isfinite(cur) else 0.0
                 tgt_i = tgt[i]
-                if not math.isfinite(tgt_i):
-                    self._onlineAppliedYawDeg[i] = cur_safe
-                    self._lastOnlineStepDeg[i] = 0.0
+                if not _isfinite(tgt_i):
+                    on_arr[i] = cur_safe
+                    step_arr[i] = 0.0
                     continue
-                diff = _wrap_deg(tgt_i - cur_safe)
+                vd = tgt_i - cur_safe
+                diff = (((vd + 180.0) % 360.0) - 180.0) if _isfinite(vd) else 0.0
                 if (
                     burst[i]
-                    and (not self._liveSidewaysGazeActive)
+                    and (not live_gaze)
                     and abs(diff) >= 6.0
                     and abs(tgt_i) >= 12.0
                 ):
-                    rate_lim = self.POST_SIT_BURST_SLEW_DEG_PER_S
+                    max_step = burst_slew * dtS
                 else:
-                    rate_lim = self.MAX_SLEW_DEG_PER_S
-                max_step = rate_lim * dtS
-                raw_step = self.MHE_GAIN * diff * dtS
-                step = _clamp(raw_step, -max_step, max_step)
-                nxt = _wrap_deg(cur_safe + step)
-                if not math.isfinite(nxt):
-                    self._onlineAppliedYawDeg[i] = cur_safe
-                    self._lastOnlineStepDeg[i] = 0.0
+                    max_step = max_slew * dtS
+                raw_step = mhe_gain_dt * diff
+                if raw_step < -max_step:
+                    step = -max_step
+                elif raw_step > max_step:
+                    step = max_step
+                else:
+                    step = raw_step
+                vn = cur_safe + step
+                nxt = (((vn + 180.0) % 360.0) - 180.0) if _isfinite(vn) else 0.0
+                if not _isfinite(nxt):
+                    on_arr[i] = cur_safe
+                    step_arr[i] = 0.0
                 else:
                     snap_zero = abs(tgt_i) <= 1e-6 and abs(nxt) < 0.05
                     new_on = 0.0 if snap_zero else nxt
-                    actual_step = _wrap_deg(-cur_safe) if snap_zero else step
-                    self._onlineAppliedYawDeg[i] = new_on
-                    cur_bg = self._bgDeltaDeg[i] if math.isfinite(self._bgDeltaDeg[i]) else 0.0
-                    if cur_bg != 0.0 and actual_step * cur_bg > 0.0:
-                        handoff = min(actual_step, cur_bg) if actual_step > 0.0 else max(actual_step, cur_bg)
-                        self._bgDeltaDeg[i] = _wrap_deg(cur_bg - handoff)
-                        if math.isfinite(self._bgDeltaTargetDeg[i]):
-                            self._bgDeltaTargetDeg[i] = _wrap_deg(self._bgDeltaTargetDeg[i] - handoff)
-                        self._lastOnlineStepDeg[i] = actual_step - handoff
+                    if snap_zero:
+                        vs = -cur_safe
+                        actual_step = (((vs + 180.0) % 360.0) - 180.0) if _isfinite(vs) else 0.0
                     else:
-                        self._lastOnlineStepDeg[i] = actual_step
+                        actual_step = step
+                    on_arr[i] = new_on
+                    bg_r = bg_arr[i]
+                    cur_bg = bg_r if _isfinite(bg_r) else 0.0
+                    if cur_bg != 0.0 and actual_step * cur_bg > 0.0:
+                        handoff = (
+                            (actual_step if actual_step < cur_bg else cur_bg)
+                            if actual_step > 0.0
+                            else (actual_step if actual_step > cur_bg else cur_bg)
+                        )
+                        vb = cur_bg - handoff
+                        bg_arr[i] = (((vb + 180.0) % 360.0) - 180.0) if _isfinite(vb) else 0.0
+                        bgt = bg_tgt_arr[i]
+                        if _isfinite(bgt):
+                            vt = bgt - handoff
+                            bg_tgt_arr[i] = (((vt + 180.0) % 360.0) - 180.0) if _isfinite(vt) else 0.0
+                        step_arr[i] = actual_step - handoff
+                    else:
+                        step_arr[i] = actual_step
             self._recomputeCombinedAppliedLocked()
 
     # ------------------------------------------------------------------

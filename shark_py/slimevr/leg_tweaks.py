@@ -29,6 +29,7 @@ from shark_py.slimevr.math_quat import (
     EulerOrder,
     Quaternion,
     Vector3,
+    _mk_v3,
     clamp,
 )
 
@@ -37,6 +38,8 @@ from shark_py.slimevr.math_quat import (
 # ---------------------------------------------------------------------------
 
 _TWO_PI: float = 2.0 * math.pi
+_sqrt = math.sqrt
+_V3_NULL = Vector3.NULL
 
 
 def _ieee_div(num: float, den: float) -> float:
@@ -55,24 +58,32 @@ def _ieee_asin(x: float) -> float:
     return math.asin(x)
 
 
-def _quat_col_z_unit(q: Quaternion) -> Vector3:
-    """Unit third column of R(q), matching ``q.toMatrix().z.unit()``."""
+def _quat_col_z_unit_xyz(q: Quaternion) -> tuple[float, float, float]:
+    """Unit third column of R(q) as plain floats (zero Vector3 alloc)."""
     w = q.w
     x = q.x
     y = q.y
     z = q.z
     d = w * w + x * x + y * y + z * z
     if d == 0.0:
-        return Vector3.NULL
+        return 0.0, 0.0, 0.0
     inv_d = 1.0 / d
     zx = 2.0 * (w * y + x * z) * inv_d
     zy = 2.0 * (y * z - w * x) * inv_d
     zz = (w * w - x * x - y * y + z * z) * inv_d
-    m = math.sqrt(zx * zx + zy * zy + zz * zz)
+    m = _sqrt(zx * zx + zy * zy + zz * zz)
     if m == 0.0:
-        return Vector3.NULL
+        return 0.0, 0.0, 0.0
     inv_m = 1.0 / m
-    return Vector3(zx * inv_m, zy * inv_m, zz * inv_m)
+    return zx * inv_m, zy * inv_m, zz * inv_m
+
+
+def _quat_col_z_unit(q: Quaternion) -> Vector3:
+    """Unit third column of R(q), matching ``q.toMatrix().z.unit()``."""
+    zx, zy, zz = _quat_col_z_unit_xyz(q)
+    if zx == 0.0 and zy == 0.0 and zz == 0.0:
+        return _V3_NULL
+    return _mk_v3(zx, zy, zz)
 
 
 def _get_skeleton_toggle(hpm: Any, toggle_name: str, default: bool) -> bool:
@@ -586,22 +597,32 @@ class LegTweaksBuffer:
     @staticmethod
     def _getFootAngularVelocity(oldRot: Quaternion, rot: Quaternion) -> float:
         # LegTweaksBuffer.kt L423: (rot.toMatrix().z.unit() - oldRot.toMatrix().z.unit()).len()
-        uz = _quat_col_z_unit(rot)
-        ouz = _quat_col_z_unit(oldRot)
-        dx = uz.x - ouz.x
-        dy = uz.y - ouz.y
-        dz = uz.z - ouz.z
-        return math.sqrt(dx * dx + dy * dy + dz * dz)
+        ux, uy, uz = _quat_col_z_unit_xyz(rot)
+        ox, oy, oz = _quat_col_z_unit_xyz(oldRot)
+        dx = ux - ox
+        dy = uy - oy
+        dz = uz - oz
+        return _sqrt(dx * dx + dy * dy + dz * dz)
 
     def _computeVelocity(self) -> None:
         # LegTweaksBuffer.kt L426-434
         parent = self.parent
         if parent is None:
             return
-        self.leftFootVelocity = self.leftFootPosition - parent.leftFootPosition
-        self.leftFootVelocityMagnitude = self.leftFootVelocity.len()
-        self.rightFootVelocity = self.rightFootPosition - parent.rightFootPosition
-        self.rightFootVelocityMagnitude = self.rightFootVelocity.len()
+        lf = self.leftFootPosition
+        plf = parent.leftFootPosition
+        lvx = lf.x - plf.x
+        lvy = lf.y - plf.y
+        lvz = lf.z - plf.z
+        self.leftFootVelocity = _mk_v3(lvx, lvy, lvz)
+        self.leftFootVelocityMagnitude = _sqrt(lvx * lvx + lvy * lvy + lvz * lvz)
+        rf = self.rightFootPosition
+        prf = parent.rightFootPosition
+        rvx = rf.x - prf.x
+        rvy = rf.y - prf.y
+        rvz = rf.z - prf.z
+        self.rightFootVelocity = _mk_v3(rvx, rvy, rvz)
+        self.rightFootVelocityMagnitude = _sqrt(rvx * rvx + rvy * rvy + rvz * rvz)
         self._leftFootAngleDiff = self._getFootAngularVelocity(
             parent.leftFootRotation, self.leftFootRotation
         )
@@ -620,17 +641,23 @@ class LegTweaksBuffer:
 
     def _computeAccelerationMagnitude(self) -> None:
         # LegTweaksBuffer.kt L441-444
-        self.leftFootAccelerationMagnitude = self.leftFootAcceleration.len()
-        self.rightFootAccelerationMagnitude = self.rightFootAcceleration.len()
+        la = self.leftFootAcceleration
+        self.leftFootAccelerationMagnitude = _sqrt(la.x * la.x + la.y * la.y + la.z * la.z)
+        ra = self.rightFootAcceleration
+        self.rightFootAccelerationMagnitude = _sqrt(ra.x * ra.x + ra.y * ra.y + ra.z * ra.z)
 
     def _computeComAttributes(self) -> None:
         # LegTweaksBuffer.kt L447-450
         parent = self.parent
         assert parent is not None
-        self.centerOfMassVelocity = self.centerOfMass - parent.centerOfMass
-        self.centerOfMassAcceleration = (
-            self.centerOfMassVelocity - parent.centerOfMassVelocity
-        )
+        cm = self.centerOfMass
+        pcm = parent.centerOfMass
+        vx = cm.x - pcm.x
+        vy = cm.y - pcm.y
+        vz = cm.z - pcm.z
+        self.centerOfMassVelocity = _mk_v3(vx, vy, vz)
+        pv = parent.centerOfMassVelocity
+        self.centerOfMassAcceleration = _mk_v3(vx - pv.x, vy - pv.y, vz - pv.z)
 
     def _computeAccelerationAboveThresholdFootTrackers(self) -> None:
         # LegTweaksBuffer.kt L453-462
@@ -730,42 +757,83 @@ class LegTweaksBuffer:
         )
 
     def _getPressurePrediction(self) -> tuple[float, float]:
-        # LegTweaksBuffer.kt L603-665
-        left_foot_vec = (self.leftFootPosition - self.centerOfMass).unit()
-        right_foot_vec = (self.rightFootPosition - self.centerOfMass).unit()
+        # LegTweaksBuffer.kt L603-665 (scalarized zero-alloc hot path)
+        cm = self.centerOfMass
+        lf = self.leftFootPosition
+        rf = self.rightFootPosition
+        ldx = lf.x - cm.x
+        ldy = lf.y - cm.y
+        ldz = lf.z - cm.z
+        lm = _sqrt(ldx * ldx + ldy * ldy + ldz * ldz)
+        if lm == 0.0:
+            lvx = lvy = lvz = 0.0
+            llen = 0.0
+        else:
+            lvx = ldx / lm
+            lvy = ldy / lm
+            lvz = ldz / lm
+            llen = _sqrt(lvx * lvx + lvy * lvy + lvz * lvz)
 
-        left_mag = _ieee_div(
-            self.GRAVITY_MAGNITUDE * left_foot_vec.y, left_foot_vec.len()
+        rdx = rf.x - cm.x
+        rdy = rf.y - cm.y
+        rdz = rf.z - cm.z
+        rm = _sqrt(rdx * rdx + rdy * rdy + rdz * rdz)
+        if rm == 0.0:
+            rvx = rvy = rvz = 0.0
+            rlen = 0.0
+        else:
+            rvx = rdx / rm
+            rvy = rdy / rm
+            rvz = rdz / rm
+            rlen = _sqrt(rvx * rvx + rvy * rvy + rvz * rvz)
+
+        grav = self.GRAVITY_MAGNITUDE
+        left_mag_half = _ieee_div(grav * lvy, llen) * 0.5
+        right_mag_half = _ieee_div(grav * rvy, rlen) * 0.5
+
+        lx, ly, lz, rx, ry, rz = self._findForceVectorsScalar(
+            lvx * left_mag_half,
+            lvy * left_mag_half,
+            lvz * left_mag_half,
+            rvx * right_mag_half,
+            rvy * right_mag_half,
+            rvz * right_mag_half,
         )
-        right_mag = _ieee_div(
-            self.GRAVITY_MAGNITUDE * right_foot_vec.y, right_foot_vec.len()
-        )
 
-        left_force = left_foot_vec * (left_mag / 2.0)
-        right_force = right_foot_vec * (right_mag / 2.0)
-
-        mod_left, mod_right = self._findForceVectors(left_force, right_force)
-
-        if self._detectOutsideForces(mod_left, mod_right):
+        cma = self.centerOfMassAcceleration
+        ex = cma.x - (lx + rx)
+        ey = cma.y - (-9.81 + ly + ry)
+        ez = cma.z - (lz + rz)
+        if (ex * ex + ey * ey + ez * ez) > self.FORCE_ERROR_TOLERANCE_SQR:
             self.isStanding = False
             return self.FORCE_VECTOR_FALLBACK
         self.isStanding = True
 
-        left_pressure = mod_left.hadamard(self.FORCE_VECTOR_TO_PRESSURE).len()
-        right_pressure = mod_right.hadamard(self.FORCE_VECTOR_TO_PRESSURE).len()
+        f2p = self.FORCE_VECTOR_TO_PRESSURE
+        fx = f2p.x
+        fy = f2p.y
+        fz = f2p.z
+        lp_x = lx * fx
+        lp_y = ly * fy
+        lp_z = lz * fz
+        left_pressure = _sqrt(lp_x * lp_x + lp_y * lp_y + lp_z * lp_z)
+        rp_x = rx * fx
+        rp_y = ry * fy
+        rp_z = rz * fz
+        right_pressure = _sqrt(rp_x * rp_x + rp_y * rp_y + rp_z * rp_z)
 
         left_cutoff = self._leftFloorLevel + self.FLOOR_DISTANCE_CUTOFF
         left_dist = (
-            self.leftFootPosition.y - left_cutoff
-            if self.leftFootPosition.y > left_cutoff
+            lf.y - left_cutoff
+            if lf.y > left_cutoff
             else LegTweaks.NEARLY_ZERO
         )
         left_pressure *= _ieee_div(1.0, left_dist)
 
         right_cutoff = self._rightFloorLevel + self.FLOOR_DISTANCE_CUTOFF
         right_dist = (
-            self.rightFootPosition.y - right_cutoff
-            if self.rightFootPosition.y > right_cutoff
+            rf.y - right_cutoff
+            if rf.y > right_cutoff
             else LegTweaks.NEARLY_ZERO
         )
         right_pressure *= _ieee_div(1.0, right_dist)
@@ -775,73 +843,76 @@ class LegTweaksBuffer:
         right_pressure = _ieee_div(right_pressure, pressure_sum)
         return (left_pressure, right_pressure)
 
+    def _findForceVectorsScalar(
+        self,
+        lx: float,
+        ly: float,
+        lz: float,
+        rx: float,
+        ry: float,
+        rz: float,
+    ) -> tuple[float, float, float, float, float, float]:
+        # LegTweaksBuffer.kt L669-719: 100-iter 1% multiplicative stepping along l0, r0 rays.
+        # Algebraic reduction: l = a*l0, r = b*r0 -> ||t - (a1*l0 + b*r0)||^2 < ||t - (a*l0 + b*r0)||^2
+        # iff a*(1.005*ll) < tl - b*lr (for a1 = 1.01*a) and a*(0.995*ll) > tl - b*lr (for a2 = 0.99*a).
+        cma = self.centerOfMassAcceleration
+        tx = cma.x
+        ty = cma.y + 9.81
+        tz = cma.z
+
+        ll = lx * lx + ly * ly + lz * lz
+        rr = rx * rx + ry * ry + rz * rz
+        lr = lx * rx + ly * ry + lz * rz
+        tl = tx * lx + ty * ly + tz * lz
+        tr = tx * rx + ty * ry + tz * rz
+
+        ll_sp = 1.005 * ll
+        ll_sm = 0.995 * ll
+        rr_sp = 1.005 * rr
+        rr_sm = 0.995 * rr
+
+        a = 1.0
+        b = 1.0
+        for _ in range(100):
+            rhs_l = tl - b * lr
+            rhs_r = tr - a * lr
+            changed = False
+            if a * ll_sp < rhs_l:
+                na = a * 1.01
+                changed = True
+            elif a * ll_sm > rhs_l:
+                na = a * 0.99
+                changed = True
+            else:
+                na = a
+
+            if b * rr_sp < rhs_r:
+                b *= 1.01
+                changed = True
+            elif b * rr_sm > rhs_r:
+                b *= 0.99
+                changed = True
+
+            if not changed:
+                break
+            a = na
+
+        return lx * a, ly * a, lz * a, rx * b, ry * b, rz * b
+
     def _findForceVectors(
         self,
         leftFootForceInit: Vector3,
         rightFootForceInit: Vector3,
     ) -> tuple[Vector3, Vector3]:
-        # LegTweaksBuffer.kt L669-719: scalarized 100-iter gradient descent (zero alloc)
-        lx = leftFootForceInit.x
-        ly = leftFootForceInit.y
-        lz = leftFootForceInit.z
-        rx = rightFootForceInit.x
-        ry = rightFootForceInit.y
-        rz = rightFootForceInit.z
-
-        # Target = centerOfMassAcceleration - GRAVITY (GRAVITY = (0, -9.81, 0))
-        tx = self.centerOfMassAcceleration.x
-        ty = self.centerOfMassAcceleration.y + 9.81
-        tz = self.centerOfMassAcceleration.z
-
-        sp = 1.01  # 1.0 + stepSize (stepSize = 0.01)
-        sm = 0.99  # 1.0 - stepSize
-        _sqrt = math.sqrt
-
-        for _ in range(100):
-            ex = tx - (lx + rx)
-            ey = ty - (ly + ry)
-            ez = tz - (lz + rz)
-            err_len = _sqrt(ex * ex + ey * ey + ez * ez)
-
-            l1x = lx * sp
-            l1y = ly * sp
-            l1z = lz * sp
-            l2x = lx * sm
-            l2y = ly * sm
-            l2z = lz * sm
-
-            r1x = rx * sp
-            r1y = ry * sp
-            r1z = rz * sp
-            r2x = rx * sm
-            r2y = ry * sm
-            r2z = rz * sm
-
-            e1x = tx - (l1x + rx)
-            e1y = ty - (l1y + ry)
-            e1z = tz - (l1z + rz)
-            e2x = tx - (l2x + rx)
-            e2y = ty - (l2y + ry)
-            e2z = tz - (l2z + rz)
-
-            e3x = tx - (r1x + lx)
-            e3y = ty - (r1y + ly)
-            e3z = tz - (r1z + lz)
-            e4x = tx - (r2x + lx)
-            e4y = ty - (r2y + ly)
-            e4z = tz - (r2z + lz)
-
-            if _sqrt(e1x * e1x + e1y * e1y + e1z * e1z) < err_len:
-                lx, ly, lz = l1x, l1y, l1z
-            elif _sqrt(e2x * e2x + e2y * e2y + e2z * e2z) < err_len:
-                lx, ly, lz = l2x, l2y, l2z
-
-            if _sqrt(e3x * e3x + e3y * e3y + e3z * e3z) < err_len:
-                rx, ry, rz = r1x, r1y, r1z
-            elif _sqrt(e4x * e4x + e4y * e4y + e4z * e4z) < err_len:
-                rx, ry, rz = r2x, r2y, r2z
-
-        return (Vector3(lx, ly, lz), Vector3(rx, ry, rz))
+        lx, ly, lz, rx, ry, rz = self._findForceVectorsScalar(
+            leftFootForceInit.x,
+            leftFootForceInit.y,
+            leftFootForceInit.z,
+            rightFootForceInit.x,
+            rightFootForceInit.y,
+            rightFootForceInit.z,
+        )
+        return (_mk_v3(lx, ly, lz), _mk_v3(rx, ry, rz))
 
     def _detectOutsideForces(self, f1: Vector3, f2: Vector3) -> bool:
         # LegTweaksBuffer.kt L723-727
@@ -2447,8 +2518,11 @@ class LegTweaks:
 
     def _getFootOffset(self, footRotation: Quaternion) -> float:
         # LegTweaks.kt L1366-1369
-        offset = self._computeUnitVector(footRotation).y
-        return clamp(offset, 0.0, self.DYNAMIC_DISPLACEMENT_CUTOFF)
+        _, offset, _ = _quat_col_z_unit_xyz(footRotation)
+        if offset < 0.0:
+            return 0.0
+        cutoff = self.DYNAMIC_DISPLACEMENT_CUTOFF
+        return cutoff if offset > cutoff else offset
 
     def _calculateCorrectionWeight(
         self, foot: Vector3, footCorrected: Vector3

@@ -61,7 +61,7 @@ from ..slimevr.human_skeleton import (
     SkeletonConfigToggles,
 )
 from ..slimevr.leg_tweaks import LegTweaksConfig
-from ..slimevr.math_quat import Quaternion, RAD_TO_DEG, Vector3
+from ..slimevr.math_quat import Quaternion, RAD_TO_DEG, Vector3, f32
 from ..slimevr.tracker import (
     MagnetometerStatus,
     Tracker,
@@ -71,6 +71,7 @@ from ..slimevr.tracker import (
 )
 from .slimebin_feeder import (
     ABSENT_6T_SLOTS,
+    AH_STATE_TO_CODE,
     HR_FLAG_HMD_CONN,
     HR_FLAG_IMU_CONN_BASE,
     HR_FLAG_L_HAND_CONN,
@@ -1189,9 +1190,19 @@ def run_etalon_replay(
         if not is_six_tracker:
             checked_bones.append(skel.leftUpperArmBone)
             checked_bones.append(skel.rightUpperArmBone)
-        expected_bone_lens = [float(b.length) for b in checked_bones]
+        checked_bone_info = tuple(
+            (b.headNode.worldTransform, b.tailNode.worldTransform, float(b.length))
+            for b in checked_bones
+        )
         expected_left_shin_len = float(skel.leftLowerLegBone.length)
         expected_right_shin_len = float(skel.rightLowerLegBone.length)
+        left_shin_bone = skel.leftLowerLegBone
+        right_shin_bone = skel.rightLowerLegBone
+        _isfinite = math.isfinite
+        _sqrt = math.sqrt
+        _isnan = math.isnan
+        _f32 = f32
+        _ah_state_map = AH_STATE_TO_CODE
 
         all_edge_defs = OnlineTrackerPositionEstimator.ALL_EDGES
         edge_name_to_idx: dict[str, int] = {ed.name: ed.index for ed in all_edge_defs}
@@ -1222,22 +1233,13 @@ def run_etalon_replay(
         # Preallocated scratch buffers (zero per-frame large allocations)
         r_adj = np.zeros(N_IMU * 9, dtype=np.float64)
         p_hmd3 = np.zeros(3, dtype=np.float64)
-        dump_bones_buf = np.empty((N_DUMP_BONES, 10), dtype=np.float32)
-        dump_leg_buf = np.empty((5, 3), dtype=np.float32)
-        dump_u_edges8 = np.zeros((N_EDGES, 6), dtype=np.float32)
         dump_u_edges8_f64 = [np.zeros(6, dtype=np.float64) for _ in range(N_EDGES)]
         tmp_u6 = np.zeros(6, dtype=np.float64)
-        cached_edge_min_eig9 = np.zeros(TOTAL_EDGE_SLOTS, dtype=np.float32)
+        cached_edge_min_eig9_list = [0.0] * TOTAL_EDGE_SLOTS
         cached_strap_snap: StrapSnapshot | None = None
         dump_mount_deg7 = [0.0] * N_MOUNT_SLOTS
-        dump_mount_arr7 = np.zeros(N_MOUNT_SLOTS, dtype=np.float32)
         dump_hd_w9 = [0.0] * N_IMU
-        dump_hd_arr9 = np.zeros(N_IMU, dtype=np.float32)
-        dump_svf_info9 = np.zeros(N_IMU, dtype=np.float32)
-        dump_app_arr9 = np.zeros(N_IMU, dtype=np.float32)
-        dump_tgt_arr9 = np.zeros(N_IMU, dtype=np.float32)
-        dump_s_app9 = np.zeros(N_IMU, dtype=np.float32)
-        dump_s_est9 = np.zeros(N_IMU, dtype=np.float32)
+        dump_svf_info9_list = [0.0] * N_IMU
         spine_deltas12 = [0.0] * SPINE_OUT_DIM
 
         # Telemetry & summary accumulators
@@ -1419,17 +1421,40 @@ def run_etalon_replay(
             rc = step.rc
 
             if leg_tweaks_enabled and 0.0 < dt_s < 0.25 and skel.legTweaks is not None:
-                skel.legTweaks.setStepDtOverrideForTest(float(np.float32(dt_s)))
+                skel.legTweaks.setStepDtOverrideForTest(_f32(dt_s))
 
-            hp = head_tracker.getPosition()
-            hq = head_tracker.getRawRotation()
+            hp = head_tracker.position
+            hq = head_tracker._rotation
             p_hmd3[0] = hp.x
             p_hmd3[1] = hp.y
             p_hmd3[2] = hp.z
 
+            # Inline quatToMat3 for all 9 IMUs (identical to IkMath.quatToMat3)
             for j in range(N_IMU):
-                qj = imu_skel[j].getRawRotation()
-                IkMath.quatToMat3(qj.x, qj.y, qj.z, qj.w, r_adj, j * 9)
+                qj = imu_skel[j]._rotation
+                qx = qj.x
+                qy = qj.y
+                qz = qj.z
+                qw = qj.w
+                xx = qx * qx
+                yy = qy * qy
+                zz = qz * qz
+                xy = qx * qy
+                xz = qx * qz
+                yz = qy * qz
+                wx = qw * qx
+                wy = qw * qy
+                wz = qw * qz
+                b9 = j * 9
+                r_adj[b9] = 1.0 - 2.0 * (yy + zz)
+                r_adj[b9 + 1] = 2.0 * (xy - wz)
+                r_adj[b9 + 2] = 2.0 * (xz + wy)
+                r_adj[b9 + 3] = 2.0 * (xy + wz)
+                r_adj[b9 + 4] = 1.0 - 2.0 * (xx + zz)
+                r_adj[b9 + 5] = 2.0 * (yz - wx)
+                r_adj[b9 + 6] = 2.0 * (xz - wy)
+                r_adj[b9 + 7] = 2.0 * (yz + wx)
+                r_adj[b9 + 8] = 1.0 - 2.0 * (xx + yy)
             if is_six_tracker:
                 r_adj[9:18] = r_adj[0:9]
                 for slot_abs in (7, 8):
@@ -1591,16 +1616,18 @@ def run_etalon_replay(
             prof.tic("telemetry_and_checks")
             online_mounting.copyOffsetsDeg(dump_mount_deg7)
             for mk in range(N_MOUNT_SLOTS):
-                mv = float(dump_mount_deg7[mk])
-                dump_mount_arr7[mk] = mv
-                if math.isfinite(mv):
-                    max_abs_mount_offset_deg = max(max_abs_mount_offset_deg, abs(mv))
+                mv = dump_mount_deg7[mk]
+                if _isfinite(mv):
+                    amv = -mv if mv < 0.0 else mv
+                    if amv > max_abs_mount_offset_deg:
+                        max_abs_mount_offset_deg = amv
 
             if pose_guard.isActive:
                 hd_active_ticks += 1
             cur_hd_min_w = float(pose_guard.latestMinW)
-            if math.isfinite(cur_hd_min_w):
-                hd_min_w_seen = min(hd_min_w_seen, cur_hd_min_w)
+            if _isfinite(cur_hd_min_w):
+                if cur_hd_min_w < hd_min_w_seen:
+                    hd_min_w_seen = cur_hd_min_w
                 if pose_guard.latestDampedCount > 0 and cur_hd_min_w < 0.999:
                     hd_damped_ticks += 1
 
@@ -1614,27 +1641,36 @@ def run_etalon_replay(
             s_app_arr = seated_tel.appliedSeatedDeg
             s_est_arr = seated_tel.estDriftDpm
             s_bpcb_arr = seated_tel.bPcbNormDpm
+            n_blk5 = len(blk5_arr) if blk5_arr is not None else 0
+            n_veto = len(veto_arr) if veto_arr is not None else 0
+            n_sapp = len(s_app_arr) if s_app_arr is not None else 0
+            n_sest = len(s_est_arr) if s_est_arr is not None else 0
+            n_sbpcb = len(s_bpcb_arr) if s_bpcb_arr is not None else 0
             for sk in active_slots:
-                if blk5_arr is not None and sk < len(blk5_arr):
+                if sk < n_blk5:
                     v_blk = int(blk5_arr[sk])
                     if v_blk > max_blk5_admitted_count:
                         max_blk5_admitted_count = v_blk
-                if veto_arr is not None and sk < len(veto_arr):
+                if sk < n_veto:
                     v_vet = int(veto_arr[sk])
                     if v_vet > max_stft_veto_count:
                         max_stft_veto_count = v_vet
-                if s_app_arr is not None and sk < len(s_app_arr):
+                if sk < n_sapp:
                     v_sa = float(s_app_arr[sk])
-                    if math.isfinite(v_sa):
-                        max_abs_applied_seated_deg = max(max_abs_applied_seated_deg, abs(v_sa))
-                if s_est_arr is not None and sk < len(s_est_arr):
+                    if _isfinite(v_sa):
+                        av = -v_sa if v_sa < 0.0 else v_sa
+                        if av > max_abs_applied_seated_deg:
+                            max_abs_applied_seated_deg = av
+                if sk < n_sest:
                     v_se = float(s_est_arr[sk])
-                    if math.isfinite(v_se):
-                        max_abs_est_drift_dpm = max(max_abs_est_drift_dpm, abs(v_se))
-                if s_bpcb_arr is not None and sk < len(s_bpcb_arr):
+                    if _isfinite(v_se):
+                        av = -v_se if v_se < 0.0 else v_se
+                        if av > max_abs_est_drift_dpm:
+                            max_abs_est_drift_dpm = av
+                if sk < n_sbpcb:
                     v_bp = float(s_bpcb_arr[sk])
-                    if math.isfinite(v_bp):
-                        max_b_pcb_norm_dpm = max(max_b_pcb_norm_dpm, v_bp)
+                    if _isfinite(v_bp) and v_bp > max_b_pcb_norm_dpm:
+                        max_b_pcb_norm_dpm = v_bp
 
             shift_detected_now = bool(shift_det.shiftDetected)
             if shift_detected_now:
@@ -1643,40 +1679,43 @@ def run_etalon_replay(
 
             frame_max_stretch_mm = 0.0
             frame_nans = 0
-            for b_idx, bone in enumerate(checked_bones):
-                head_p = bone.getPosition()
-                tail_p = bone.getTailPosition()
-                hx, hy, hz = head_p.x, head_p.y, head_p.z
-                tx, ty, tz = tail_p.x, tail_p.y, tail_p.z
+            for hwt, twt, exp_len in checked_bone_info:
+                head_p = hwt.translation
+                tail_p = twt.translation
+                hx = head_p.x
+                hy = head_p.y
+                hz = head_p.z
+                tx = tail_p.x
+                ty = tail_p.y
+                tz = tail_p.z
                 if not (
-                    math.isfinite(hx)
-                    and math.isfinite(hy)
-                    and math.isfinite(hz)
-                    and math.isfinite(tx)
-                    and math.isfinite(ty)
-                    and math.isfinite(tz)
+                    _isfinite(hx)
+                    and _isfinite(hy)
+                    and _isfinite(hz)
+                    and _isfinite(tx)
+                    and _isfinite(ty)
+                    and _isfinite(tz)
                 ):
                     frame_nans += 1
                 else:
                     dx = tx - hx
                     dy = ty - hy
                     dz = tz - hz
-                    blen = math.sqrt(dx * dx + dy * dy + dz * dz)
-                    stretch_mm = abs(blen - expected_bone_lens[b_idx]) * 1000.0
+                    stretch_mm = abs(_sqrt(dx * dx + dy * dy + dz * dz) - exp_len) * 1000.0
                     if stretch_mm > frame_max_stretch_mm:
                         frame_max_stretch_mm = stretch_mm
 
             spine.copyLatestDeltas(spine_deltas12)
             for s_idx in range(SPINE_OUT_DIM):
-                if not math.isfinite(float(spine_deltas12[s_idx])):
+                if not _isfinite(spine_deltas12[s_idx]):
                     frame_nans += 1
             if frame_max_stretch_mm > global_max_bone_stretch_mm:
                 global_max_bone_stretch_mm = frame_max_stretch_mm
             global_nan_count += frame_nans
 
             cur_floor_gain = float(spine.currentFloorTransitionGain)
-            shin_stretch_l = abs(float(skel.leftLowerLegBone.length) - expected_left_shin_len) * 1000.0
-            shin_stretch_r = abs(float(skel.rightLowerLegBone.length) - expected_right_shin_len) * 1000.0
+            shin_stretch_l = abs(left_shin_bone.length - expected_left_shin_len) * 1000.0
+            shin_stretch_r = abs(right_shin_bone.length - expected_right_shin_len) * 1000.0
             if shin_stretch_l > 0.01 or shin_stretch_r > 0.01:
                 anomalies.append(
                     {
@@ -1844,31 +1883,19 @@ def run_etalon_replay(
                 cur_strap_snap = strap.lastSnapshot
                 if cur_strap_snap is not cached_strap_snap:
                     cached_strap_snap = cur_strap_snap
-                    cached_edge_min_eig9[:] = 0.0
+                    for idx_z in range(TOTAL_EDGE_SLOTS):
+                        cached_edge_min_eig9_list[idx_z] = 0.0
                     for es in cur_strap_snap.edges:
                         idx = edge_name_to_idx.get(es.name)
                         if idx is not None and 0 <= idx < TOTAL_EDGE_SLOTS:
-                            cached_edge_min_eig9[idx] = float(es.minEig)
+                            cached_edge_min_eig9_list[idx] = float(es.minEig)
 
-                extract_dump_bones(skel, out=dump_bones_buf)
-                extract_computed_leg_pos(skel, out=dump_leg_buf)
                 for k in range(N_IMU):
-                    dump_app_arr9[k] = float(cur_app[k])
-                    dump_tgt_arr9[k] = float(cur_tgt[k])
-                    dump_s_app9[k] = (
-                        float(s_app_arr[k]) if (s_app_arr is not None and k < len(s_app_arr)) else 0.0
-                    )
-                    dump_s_est9[k] = (
-                        float(s_est_arr[k]) if (s_est_arr is not None and k < len(s_est_arr)) else 0.0
-                    )
-                    dump_svf_info9[k] = float(ah.getSvfNodeInfo(k))
+                    dump_svf_info9_list[k] = float(ah.getSvfNodeInfo(k))
                 pose_guard.copyWeights(dump_hd_w9)
-                for k in range(N_IMU):
-                    dump_hd_arr9[k] = float(dump_hd_w9[k])
-                for e_i in range(N_EDGES):
-                    if not dump_u_already_populated:
+                if not dump_u_already_populated:
+                    for e_i in range(N_EDGES):
                         strap.copyEdgeU(e_i, dump_u_edges8_f64[e_i])
-                    dump_u_edges8[e_i, :] = dump_u_edges8_f64[e_i]
 
                 l_flags = compute_live_flags(
                     spine=spine,
@@ -1887,25 +1914,24 @@ def run_etalon_replay(
                     if skel.legTweaks is not None
                     else 0.0
                 )
-                dump_writer.write_frame(
+                dump_writer.write_replay_frame(
                     t_s=t_s,
                     frame_idx=f_idx,
                     rc=rc,
-                    bones=dump_bones_buf,
-                    applied_yaw_deg=dump_app_arr9,
-                    target_yaw_deg=dump_tgt_arr9,
-                    ah_state_code=encode_ah_state(cur_state),
+                    skeleton=skel,
+                    applied_yaw_deg=cur_app,
+                    target_yaw_deg=cur_tgt,
+                    ah_state_code=_ah_state_map.get(cur_state, -1) if cur_state is not None else -1,
                     live_flags=l_flags,
                     floor_gain=cur_floor_gain,
                     n_green=int(strap.nGreenEdges()),
-                    u_hat_live=dump_u_edges8,
-                    edge_min_eig=cached_edge_min_eig9,
-                    online_mount_deg=dump_mount_arr7,
-                    seated_applied_deg=dump_s_app9,
-                    seated_est_dpm=dump_s_est9,
-                    hd_weight=dump_hd_arr9,
-                    svf_node_info=dump_svf_info9,
-                    computed_leg_pos=dump_leg_buf,
+                    u_hat_edges8=dump_u_edges8_f64,
+                    edge_min_eig=cached_edge_min_eig9_list,
+                    online_mount_deg=dump_mount_deg7,
+                    seated_applied_deg=s_app_arr,
+                    seated_est_dpm=s_est_arr,
+                    hd_weight=dump_hd_w9,
+                    svf_node_info=dump_svf_info9_list,
                     leg_tweaks_blend=lt_blend,
                 )
                 prof.toc("dump_slimelv2")
@@ -2833,7 +2859,7 @@ def run_ref_seeded_replay(
             dt_s = 0.0 if n_frames_out == 1 else max(0.0, t_s - last_t_s)
             last_t_s = t_s
             if leg_tweaks_enabled and 0.0 < dt_s < 0.25 and skel.legTweaks is not None:
-                skel.legTweaks.setStepDtOverrideForTest(float(np.float32(dt_s)))
+                skel.legTweaks.setStepDtOverrideForTest(f32(dt_s))
 
             flags = int(rec["flags"])
             rc = int(rec["reset_counter"])
@@ -3118,21 +3144,7 @@ def run_ref_seeded_replay(
 
             # 5. Write exact SLIMELV2 record (1288 B)
             prof.tic("dump_slimelv2")
-            extract_dump_bones(skel, out=dump_bones_buf)
-            extract_computed_leg_pos(skel, out=dump_leg_buf)
             for k in range(N_IMU):
-                dump_app_arr9[k] = float(cur_app[k])
-                dump_tgt_arr9[k] = float(cur_tgt[k])
-                dump_s_app9[k] = (
-                    float(seated_tel.appliedSeatedDeg[k])
-                    if (seated_tel is not None and k < len(seated_tel.appliedSeatedDeg))
-                    else 0.0
-                )
-                dump_s_est9[k] = (
-                    float(seated_tel.estDriftDpm[k])
-                    if (seated_tel is not None and k < len(seated_tel.estDriftDpm))
-                    else 0.0
-                )
                 dump_svf_info9[k] = float(ah.getSvfNodeInfo(k))
             for e_i in range(N_EDGES):
                 strap.copyEdgeU(e_i, tmp_u6)
@@ -3143,11 +3155,7 @@ def run_ref_seeded_replay(
                 if idx is not None and 0 <= idx < TOTAL_EDGE_SLOTS:
                     tmp_edge_min_eig9[idx] = float(es.minEig)
             online_mounting.copyOffsetsDeg(tmp_mount_deg7)
-            for mk in range(N_MOUNT_SLOTS):
-                dump_mount_arr7[mk] = float(tmp_mount_deg7[mk])
             pose_guard.copyWeights(tmp_hd_w9)
-            for k in range(N_IMU):
-                dump_hd_arr9[k] = float(tmp_hd_w9[k])
 
             l_flags = compute_live_flags(
                 spine=spine,
@@ -3166,25 +3174,24 @@ def run_ref_seeded_replay(
                 if skel.legTweaks is not None
                 else 0.0
             )
-            dump_writer.write_frame(
+            dump_writer.write_replay_frame(
                 t_s=t_s,
                 frame_idx=f_idx,
                 rc=rc,
-                bones=dump_bones_buf,
-                applied_yaw_deg=dump_app_arr9,
-                target_yaw_deg=dump_tgt_arr9,
-                ah_state_code=encode_ah_state(cur_state),
+                skeleton=skel,
+                applied_yaw_deg=cur_app,
+                target_yaw_deg=cur_tgt,
+                ah_state_code=AH_STATE_TO_CODE.get(cur_state, -1) if cur_state is not None else -1,
                 live_flags=l_flags,
                 floor_gain=cur_floor_gain,
                 n_green=int(strap.nGreenEdges()),
-                u_hat_live=dump_u_edges8,
+                u_hat_edges8=dump_u_edges8,
                 edge_min_eig=tmp_edge_min_eig9,
-                online_mount_deg=dump_mount_arr7,
-                seated_applied_deg=dump_s_app9,
-                seated_est_dpm=dump_s_est9,
-                hd_weight=dump_hd_arr9,
+                online_mount_deg=tmp_mount_deg7,
+                seated_applied_deg=seated_tel.appliedSeatedDeg if seated_tel is not None else None,
+                seated_est_dpm=seated_tel.estDriftDpm if seated_tel is not None else None,
+                hd_weight=tmp_hd_w9,
                 svf_node_info=dump_svf_info9,
-                computed_leg_pos=dump_leg_buf,
                 leg_tweaks_blend=lt_blend,
             )
             prof.toc("dump_slimelv2")

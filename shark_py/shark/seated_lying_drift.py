@@ -582,16 +582,19 @@ class SeatedLyingDriftEstimator:
 
     def evalShrinkageLocked(self, slot: int, g3: Sequence[float]) -> float:
         """Empirical-Bayes Wiener shrinkage in pure scalar FP64 (``kt:679-709``)."""
+        _isfinite = math.isfinite
         g0 = g3[0]
         g1 = g3[1]
         g2 = g3[2]
-        if not (math.isfinite(g0) and math.isfinite(g1) and math.isfinite(g2)):
+        if not (_isfinite(g0) and _isfinite(g1) and _isfinite(g2)):
             return 0.0
         b = self._x_cur[slot]
         b0 = b[0]
         b1 = b[1]
         b2 = b[2]
-        if not (math.isfinite(b0) and math.isfinite(b1) and math.isfinite(b2)):
+        if b0 == 0.0 and b1 == 0.0 and b2 == 0.0:
+            return 0.0
+        if not (_isfinite(b0) and _isfinite(b1) and _isfinite(b2)):
             return 0.0
         r_raw = g0 * b0 + g1 * b1 + g2 * b2
         cov = self._cov_b_noise[slot]
@@ -610,7 +613,7 @@ class SeatedLyingDriftEstimator:
         else:
             var_r = var_noise
 
-        if not (math.isfinite(r_raw) and math.isfinite(var_r)):
+        if not (_isfinite(r_raw) and _isfinite(var_r)):
             return 0.0
         sig_r = math.sqrt(var_r) if var_r > 0.0 else 0.0
         z_sig = self.Z_DB * sig_r
@@ -1145,6 +1148,31 @@ class SeatedLyingDriftEstimator:
         hip_walk_now = self._hip_walk_active_now
         r_scr = self._r_cur_scratch
         w_scr = self._omega_scratch
+        _isfinite = math.isfinite
+        _sqrt = math.sqrt
+        prev_slot_active = self._prev_slot_active
+        slot_fresh_this = self._slot_fresh_this_tick
+        est_drift_dpm = self._est_drift_dpm
+        latest_g_pcb = self._latest_g_pcb
+        has_valid_gpcb = self._has_valid_gpcb
+        phi_pcb = self._phi_pcb
+        phi_walk = self._phi_walk
+        x_cur_all = self._x_cur
+        cov_b_all = self._cov_b_noise
+        a_inv_all = self._a_inv_flat
+        blk5_cnt_all = self._blk5_admitted_count
+        last_adm_all = self._last_admitted_blk5_time_s
+        high_mot_all = self._high_motion_since_blk5_s
+        theta_pred_all = self._theta_pred_deg
+        app_seated_all = self._applied_seated_deg
+        z_db = self.Z_DB
+        db_floor = self.DB_FLOOR_DPM
+        cap_rate = self.CAP_RATE_DPM
+        min_blk_arm = self.MIN_BLK5_APPLY_ARM
+        min_blk_body = self.MIN_BLK5_APPLY_BODY_LEG
+        stale_arm = self.ACTIVE_BLK5_STALE_S_ARM
+        stale_body = self.ACTIVE_BLK5_STALE_S_BODY_LEG
+        hm_lim_arm = self.ACTIVE_ARM_HIGH_MOTION_LIMIT_S
 
         for k in range(NUM_IMUS):
             optical_k = ((eff_optical_mask >> k) & 1) != 0
@@ -1160,26 +1188,26 @@ class SeatedLyingDriftEstimator:
                 active = True
 
             if not active:
-                if self._prev_slot_active[k]:
-                    self._prev_slot_active[k] = False
+                if prev_slot_active[k]:
+                    prev_slot_active[k] = False
                     self._has_prev_bin_r[k] = False
                     self._dt_since_prev_r[k] = 0.0
-                    self._high_motion_since_blk5_s[k] = 0.0
+                    high_mot_all[k] = 0.0
                     self._clear_stft_slot_locked(k)
                     self._reset_slot_block_accumulators_locked(k)
                     start_idx = self._initial_blk_sample_idx(k)
                     self._blk_sample_idx[k] = start_idx
                     self._blk_expected_samples[k] = self.BLK_SAMPLES - start_idx
-                self._slot_fresh_this_tick[k] = False
-                self._est_drift_dpm[k] = 0.0
+                slot_fresh_this[k] = False
+                est_drift_dpm[k] = 0.0
                 if optical_k:
                     outDeltaAppliedDeg[k] = 0.0
-                    self._applied_seated_deg[k] = 0.0
-                    self._theta_pred_deg[k] = 0.0
+                    app_seated_all[k] = 0.0
+                    theta_pred_all[k] = 0.0
                 continue
 
-            if not self._prev_slot_active[k]:
-                self._prev_slot_active[k] = True
+            if not prev_slot_active[k]:
+                prev_slot_active[k] = True
                 start_idx = (
                     (hip_phase_base + k * 14) % self.BLK_SAMPLES
                     if self._stagger_blocks
@@ -1188,50 +1216,50 @@ class SeatedLyingDriftEstimator:
                 self._blk_sample_idx[k] = start_idx
                 self._blk_expected_samples[k] = self.BLK_SAMPLES - start_idx
 
-            qx = float(rawQx[k])
-            qy = float(rawQy[k])
-            qz = float(rawQz[k])
-            qw = float(rawQw[k])
+            qx = rawQx[k]
+            qy = rawQy[k]
+            qz = rawQz[k]
+            qw = rawQw[k]
             n2 = qx * qx + qy * qy + qz * qz + qw * qw
             quat_finite = (
-                math.isfinite(qx)
-                and math.isfinite(qy)
-                and math.isfinite(qz)
-                and math.isfinite(qw)
+                _isfinite(qx)
+                and _isfinite(qy)
+                and _isfinite(qz)
+                and _isfinite(qw)
                 and (n2 > 1e-12)
             )
             fresh_k = bool(freshMask[k]) and quat_finite
-            self._slot_fresh_this_tick[k] = fresh_k
+            slot_fresh_this[k] = fresh_k
 
             # Compute g_pcb (row 1 of R_pcb) in pure scalar FP64
             need_full_r = run_bin and fresh_k
-            if fresh_k or (not self._has_valid_gpcb[k]):
+            if fresh_k or (not has_valid_gpcb[k]):
                 if quat_finite:
-                    inv = 1.0 / math.sqrt(n2)
+                    inv = 1.0 / _sqrt(n2)
                     nx = qx * inv
                     ny = qy * inv
                     nz = qz * inv
                     nw = qw * inv
                     xx = nx * nx
-                    yy = ny * ny
                     zz = nz * nz
                     xy = nx * ny
-                    xz = nx * nz
                     yz = ny * nz
                     xw = nx * nw
-                    yw = ny * nw
                     zw = nz * nw
                     r3 = 2.0 * (xy + zw)
                     r4 = 1.0 - 2.0 * (xx + zz)
                     r5 = 2.0 * (yz - xw)
-                    gn = math.sqrt(r3 * r3 + r4 * r4 + r5 * r5)
+                    gn = _sqrt(r3 * r3 + r4 * r4 + r5 * r5)
                     inv_g = 1.0 / (gn if gn > 1e-12 else 1e-12)
-                    g_slot = self._latest_g_pcb[k]
+                    g_slot = latest_g_pcb[k]
                     g_slot[0] = r3 * inv_g
                     g_slot[1] = r4 * inv_g
                     g_slot[2] = r5 * inv_g
-                    self._has_valid_gpcb[k] = True
+                    has_valid_gpcb[k] = True
                     if need_full_r:
+                        yy = ny * ny
+                        xz = nx * nz
+                        yw = ny * nw
                         r_scr[0] = 1.0 - 2.0 * (yy + zz)
                         r_scr[1] = 2.0 * (xy - zw)
                         r_scr[2] = 2.0 * (xz + yw)
@@ -1242,33 +1270,79 @@ class SeatedLyingDriftEstimator:
                         r_scr[7] = 2.0 * (yz + xw)
                         r_scr[8] = 1.0 - 2.0 * (xx + yy)
 
-            if fresh_k and self._has_valid_gpcb[k]:
-                g_slot = self._latest_g_pcb[k]
-                p = self._phi_pcb[k]
-                p[0] += g_slot[0] * dt_min
-                p[1] += g_slot[1] * dt_min
-                p[2] += g_slot[2] * dt_min
+            if fresh_k and has_valid_gpcb[k]:
+                g_slot = latest_g_pcb[k]
+                g0 = g_slot[0]
+                g1 = g_slot[1]
+                g2 = g_slot[2]
+                p = phi_pcb[k]
+                p[0] += g0 * dt_min
+                p[1] += g1 * dt_min
+                p[2] += g2 * dt_min
                 if hip_walk_now:
-                    self._phi_walk[k] += dt_min
-                r_shrunk = self.evalShrinkageLocked(k, g_slot)
-                self._est_drift_dpm[k] = r_shrunk
+                    phi_walk[k] += dt_min
+                # Inline evalShrinkageLocked with zero-bias fast path
+                b = x_cur_all[k]
+                b0 = b[0]
+                b1 = b[1]
+                b2 = b[2]
+                if b0 == 0.0 and b1 == 0.0 and b2 == 0.0:
+                    r_shrunk = 0.0
+                elif _isfinite(b0) and _isfinite(b1) and _isfinite(b2) and _isfinite(g0) and _isfinite(g1) and _isfinite(g2):
+                    r_raw = g0 * b0 + g1 * b1 + g2 * b2
+                    cov = cov_b_all[k]
+                    var_noise = (
+                        g0 * (cov[0] * g0 + cov[1] * g1 + cov[2] * g2)
+                        + g1 * (cov[3] * g0 + cov[4] * g1 + cov[5] * g2)
+                        + g2 * (cov[6] * g0 + cov[7] * g1 + cov[8] * g2)
+                    )
+                    if blk5_cnt_all[k] == 0:
+                        a_inv = a_inv_all[k]
+                        var_post = (
+                            g0 * (a_inv[0] * g0 + a_inv[1] * g1 + a_inv[2] * g2)
+                            + g1 * (a_inv[5] * g0 + a_inv[6] * g1 + a_inv[7] * g2)
+                            + g2 * (a_inv[10] * g0 + a_inv[11] * g1 + a_inv[12] * g2)
+                        )
+                        var_r = var_post if var_post > var_noise else var_noise
+                    else:
+                        var_r = var_noise
+                    if _isfinite(r_raw) and _isfinite(var_r):
+                        z_sig = z_db * (_sqrt(var_r) if var_r > 0.0 else 0.0)
+                        db_eff = z_sig if z_sig > db_floor else db_floor
+                        abs_raw = abs(r_raw)
+                        if abs_raw <= db_eff:
+                            r_shrunk = 0.0
+                        else:
+                            ratio = db_eff / abs_raw
+                            gain = 1.0 - ratio * ratio
+                            if gain < 0.0:
+                                gain = 0.0
+                            mag = abs_raw * gain
+                            if mag > cap_rate:
+                                mag = cap_rate
+                            r_shrunk = mag if r_raw >= 0.0 else -mag
+                    else:
+                        r_shrunk = 0.0
+                else:
+                    r_shrunk = 0.0
+                est_drift_dpm[k] = r_shrunk
 
                 if seated_flag:
                     is_arm = k >= IMU_L_UA
-                    min_blk = self.MIN_BLK5_APPLY_ARM if is_arm else self.MIN_BLK5_APPLY_BODY_LEG
-                    stale_lim = self.ACTIVE_BLK5_STALE_S_ARM if is_arm else self.ACTIVE_BLK5_STALE_S_BODY_LEG
-                    recent_static = (total_time - self._last_admitted_blk5_time_s[k]) <= stale_lim
-                    motion_ok = (not is_arm) or (
-                        self._high_motion_since_blk5_s[k] <= self.ACTIVE_ARM_HIGH_MOTION_LIMIT_S
-                    )
-                    if self._blk5_admitted_count[k] >= min_blk and recent_static and motion_ok:
+                    min_blk = min_blk_arm if is_arm else min_blk_body
+                    stale_lim = stale_arm if is_arm else stale_body
+                    if (
+                        blk5_cnt_all[k] >= min_blk
+                        and (total_time - last_adm_all[k]) <= stale_lim
+                        and ((not is_arm) or high_mot_all[k] <= hm_lim_arm)
+                    ):
                         d_theta_pred = (r_shrunk / 60.0) * dt
-                        self._theta_pred_deg[k] += d_theta_pred
+                        theta_pred_all[k] += d_theta_pred
                         delta_applied = -d_theta_pred
                         outDeltaAppliedDeg[k] = delta_applied
-                        self._applied_seated_deg[k] += delta_applied
+                        app_seated_all[k] += delta_applied
             elif not fresh_k:
-                self._est_drift_dpm[k] = 0.0
+                est_drift_dpm[k] = 0.0
 
             if run_bin:
                 self._blk_dt_sum[k] += bin_dt

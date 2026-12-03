@@ -113,6 +113,8 @@ SLIP_CONSECUTIVE_BOUTS: int = 2
 
 _RAD_TO_DEG: float = 180.0 / math.pi
 _MAX_ACC_SQ: float = MAX_ACC_MPS2 * MAX_ACC_MPS2
+_ZEROS_9: list[float] = [0.0] * 9
+_ZEROS_81: list[float] = [0.0] * 81
 _MAX_K_FROB_SQ: float = MAX_K_FROB * MAX_K_FROB
 _VERIFY_MIN_Y_SQ: float = VERIFY_MIN_Y_MPS2 * VERIFY_MIN_Y_MPS2
 
@@ -1164,14 +1166,19 @@ class OnlineTrackerPositionEstimator:
         self._prevHmdOmegaQ: list[float] = [0.0, 0.0, 0.0, 1.0]
         self.hmdInstOmegaDegS: float = 0.0
 
-        # SVF4 state for 9 trackers x 12 channels (108 floats each, flat lists for fast 200 Hz scalar ticks)
+        # SVF4 state for 9 trackers x 12 channels (108 contiguous float64s for vectorized 200 Hz steady step)
         self._totalCh: int = NUM_TRACKERS * CHANNELS_PER_TRACKER
-        self._xNow: list[float] = [0.0] * self._totalCh
-        self._xPrev: list[float] = [0.0] * self._totalCh
-        self._y1: list[float] = [0.0] * self._totalCh
-        self._y2: list[float] = [0.0] * self._totalCh
-        self._y3: list[float] = [0.0] * self._totalCh
-        self._y4: list[float] = [0.0] * self._totalCh
+        self._xNow: np.ndarray = np.zeros(self._totalCh, dtype=np.float64)
+        self._xPrev: np.ndarray = np.zeros(self._totalCh, dtype=np.float64)
+        self._svfY: np.ndarray = np.zeros((4, self._totalCh), dtype=np.float64)
+        self._y1: np.ndarray = self._svfY[0]
+        self._y2: np.ndarray = self._svfY[1]
+        self._y3: np.ndarray = self._svfY[2]
+        self._y4: np.ndarray = self._svfY[3]
+        self._svfM: np.ndarray = np.zeros((4, 4), dtype=np.float64)
+        self._svfCu: np.ndarray = np.zeros((4, 1), dtype=np.float64)
+        self._svfU: np.ndarray = np.zeros(self._totalCh, dtype=np.float64)
+        self._svfYTmp: np.ndarray = np.zeros((4, self._totalCh), dtype=np.float64)
 
         # SVF4 state for HMD neck-pivot position (3 channels -> ah_f = (s^2 H)[p_neck])
         self._phPrev: list[float] = [0.0, 0.0, 0.0]
@@ -1871,9 +1878,18 @@ class OnlineTrackerPositionEstimator:
         return self._edgeSuspectedSlip[edgeIndex]
 
     def anyActiveEdgeVerifying(self) -> bool:
-        for e in range(self._totalEdges):
-            if self.isEdgeActive(e) and self._edgeVerifying[e]:
+        ev = self._edgeVerifying
+        if ev[2] or ev[3] or ev[4] or ev[5]:
+            return True
+        if self.hasWaist:
+            if ev[0] or ev[1]:
                 return True
+        elif ev[8]:
+            return True
+        if self.hasLeftArm and ev[6]:
+            return True
+        if self.hasRightArm and ev[7]:
+            return True
         return False
 
     def isEdgeActive(self, e: int) -> bool:
@@ -1891,29 +1907,46 @@ class OnlineTrackerPositionEstimator:
         self.lastSnapshot = self._buildSnapshot()
 
     def activeEdgeCount(self) -> int:
-        c = 0
-        for e in range(self._totalEdges):
-            if self.isEdgeActive(e):
-                c += 1
-        return c
+        return (6 if self.hasWaist else 5) + (1 if self.hasLeftArm else 0) + (1 if self.hasRightArm else 0)
 
     def nGreenEdges(self) -> int:
-        c = 0
-        for e in range(self._totalEdges):
-            if self.isEdgeActive(e) and self._edgeGreen[e]:
+        eg = self._edgeGreen
+        c = (1 if eg[2] else 0) + (1 if eg[3] else 0) + (1 if eg[4] else 0) + (1 if eg[5] else 0)
+        if self.hasWaist:
+            if eg[0]:
                 c += 1
+            if eg[1]:
+                c += 1
+        elif eg[8]:
+            c += 1
+        if self.hasLeftArm and eg[6]:
+            c += 1
+        if self.hasRightArm and eg[7]:
+            c += 1
         return c
 
     def isAllGreen(self) -> bool:
-        return self.nGreenEdges() == self.activeEdgeCount()
+        eg = self._edgeGreen
+        if not (eg[2] and eg[3] and eg[4] and eg[5]):
+            return False
+        if self.hasWaist:
+            if not (eg[0] and eg[1]):
+                return False
+        elif not eg[8]:
+            return False
+        if self.hasLeftArm and not eg[6]:
+            return False
+        if self.hasRightArm and not eg[7]:
+            return False
+        return True
 
     def isTorsoLegAllGreen(self) -> bool:
-        for e in range(self._totalEdges):
-            if e == 6 or e == 7:
-                continue
-            if self.isEdgeActive(e) and not self._edgeGreen[e]:
-                return False
-        return True
+        eg = self._edgeGreen
+        if not (eg[2] and eg[3] and eg[4] and eg[5]):
+            return False
+        if self.hasWaist:
+            return bool(eg[0] and eg[1])
+        return bool(eg[8])
 
     def isLockedGreen(self) -> bool:
         return self._sessionLockedGreen and self.isAllGreen() and not self.anyActiveEdgeVerifying()
@@ -2738,7 +2771,7 @@ class OnlineTrackerPositionEstimator:
         xn[base + 1] = float(a_w.y)
         xn[base + 2] = float(a_w.z)
         _quat_to_mat3_into(q.x, q.y, q.z, q.w, xn, base + 3)
-        r_lat[off : off + 9] = xn[base + 3 : base + 12]
+        r_lat[off : off + 9] = xn[base + 3 : base + 12].tolist()
 
     def stepDirect(
         self,
@@ -2810,7 +2843,7 @@ class OnlineTrackerPositionEstimator:
                     r_lat[r_off + m] = 0.0
             else:
                 for m in range(9):
-                    r_lat[r_off + m] = xn[base + 3 + m]
+                    r_lat[r_off + m] = float(xn[base + 3 + m])
 
         if pHmd3 is not None:
             self.pHmdLatest[0] = float(pHmd3[0])
@@ -2846,33 +2879,52 @@ class OnlineTrackerPositionEstimator:
         ageMs9: Optional[Sequence[float] | np.ndarray] = None,
     ) -> bool:
         """Deterministic offline/test tick with full live upright + active-HMD Gram guard enabled."""
-        a_flat = aWorld9x3.ravel() if isinstance(aWorld9x3, np.ndarray) and aWorld9x3.ndim > 1 else aWorld9x3
-        r_flat = rAdj9x9.ravel() if isinstance(rAdj9x9, np.ndarray) and rAdj9x9.ndim > 1 else rAdj9x9
+        slot_max = self._slotMaxAgeMs
+        slot_excl = self._slotExcludedFromRigStale
         for k in range(NUM_TRACKERS):
-            self._slotMaxAgeMs[k] = MAX_AGE_MS
-            self._slotExcludedFromRigStale[k] = False
+            slot_max[k] = MAX_AGE_MS
+            slot_excl[k] = False
         self._hmdMaxAgeMs = MAX_AGE_MS
         self._externalHmdOffHead = False
         self._externalE0Disturbed = False
+
+        _isfinite = math.isfinite
+        px = float(pHmd3[0])
+        py = float(pHmd3[1])
+        pz = float(pHmd3[2])
+        qx = float(qHmd.x)
+        qy = float(qHmd.y)
+        qz = float(qHmd.z)
+        qw = float(qHmd.w)
         has_invalid = (
-            (not _is_finite_nonzero_quat(qHmd))
-            or (not math.isfinite(float(pHmd3[0])))
-            or (not math.isfinite(float(pHmd3[1])))
-            or (not math.isfinite(float(pHmd3[2])))
+            (not (_isfinite(qx) and _isfinite(qy) and _isfinite(qz) and _isfinite(qw)))
+            or (qx * qx + qy * qy + qz * qz + qw * qw) <= 1e-24
+            or (not (_isfinite(px) and _isfinite(py) and _isfinite(pz)))
         )
-        if not has_invalid:
-            for i in range(NUM_TRACKERS * 3):
-                if not math.isfinite(float(a_flat[i])):
+
+        is_np_inputs = isinstance(aWorld9x3, np.ndarray) and isinstance(rAdj9x9, np.ndarray)
+        if is_np_inputs:
+            a_2d = aWorld9x3.reshape((NUM_TRACKERS, 3))
+            r_2d = rAdj9x9.reshape((NUM_TRACKERS, 9))
+            if not has_invalid:
+                if (not bool(np.isfinite(a_2d).all())) or (not bool(np.isfinite(r_2d).all())):
                     has_invalid = True
-                    break
-        if not has_invalid:
-            for i in range(NUM_TRACKERS * 9):
-                if not math.isfinite(float(r_flat[i])):
-                    has_invalid = True
-                    break
+        else:
+            a_flat = aWorld9x3.ravel() if isinstance(aWorld9x3, np.ndarray) and aWorld9x3.ndim > 1 else aWorld9x3
+            r_flat = rAdj9x9.ravel() if isinstance(rAdj9x9, np.ndarray) and rAdj9x9.ndim > 1 else rAdj9x9
+            if not has_invalid:
+                for i in range(NUM_TRACKERS * 3):
+                    if not _isfinite(float(a_flat[i])):
+                        has_invalid = True
+                        break
+            if not has_invalid:
+                for i in range(NUM_TRACKERS * 9):
+                    if not _isfinite(float(r_flat[i])):
+                        has_invalid = True
+                        break
+
         if has_invalid:
-            for i in range(NUM_TRACKERS * 9):
-                self.rAdjLatest[i] = 0.0
+            self.rAdjLatest[:] = _ZEROS_81
             return self.stepPacked(
                 dt=float(dt),
                 agesMs=self._ageScratch,
@@ -2890,36 +2942,57 @@ class OnlineTrackerPositionEstimator:
         xn = self._xNow
         r_lat = self.rAdjLatest
         ages = self._ageScratch
-        for i in range(NUM_TRACKERS):
-            base = i * CHANNELS_PER_TRACKER
-            a_off = i * 3
-            r_off = i * 9
-            xn[base + 0] = float(a_flat[a_off + 0])
-            xn[base + 1] = float(a_flat[a_off + 1])
-            xn[base + 2] = float(a_flat[a_off + 2])
-            for m in range(9):
-                xn[base + 3 + m] = float(r_flat[r_off + m])
-            age_ms = float(ageMs9[i]) if ageMs9 is not None else 0.0
-            ages[i] = age_ms
-            if not (age_ms <= MAX_AGE_MS):
-                for m in range(9):
-                    r_lat[r_off + m] = 0.0
+        if is_np_inputs:
+            xn_2d = xn.reshape((NUM_TRACKERS, CHANNELS_PER_TRACKER))
+            xn_2d[:, 0:3] = a_2d
+            xn_2d[:, 3:12] = r_2d
+            if ageMs9 is None:
+                for i in range(NUM_TRACKERS):
+                    ages[i] = 0.0
+                r_lat[:] = r_2d.ravel().tolist()
             else:
+                ages_list = ageMs9.tolist() if isinstance(ageMs9, np.ndarray) else ageMs9
+                all_fresh = True
+                for i in range(NUM_TRACKERS):
+                    age_ms = float(ages_list[i])
+                    ages[i] = age_ms
+                    if not (age_ms <= MAX_AGE_MS):
+                        all_fresh = False
+                r_lat[:] = r_2d.ravel().tolist()
+                if not all_fresh:
+                    for i in range(NUM_TRACKERS):
+                        if not (ages[i] <= MAX_AGE_MS):
+                            r_off = i * 9
+                            r_lat[r_off : r_off + 9] = _ZEROS_9
+        else:
+            for i in range(NUM_TRACKERS):
+                base = i * CHANNELS_PER_TRACKER
+                a_off = i * 3
+                r_off = i * 9
+                xn[base + 0] = float(a_flat[a_off + 0])
+                xn[base + 1] = float(a_flat[a_off + 1])
+                xn[base + 2] = float(a_flat[a_off + 2])
                 for m in range(9):
-                    r_lat[r_off + m] = xn[base + 3 + m]
+                    xn[base + 3 + m] = float(r_flat[r_off + m])
+                age_ms = float(ageMs9[i]) if ageMs9 is not None else 0.0
+                ages[i] = age_ms
+                if not (age_ms <= MAX_AGE_MS):
+                    r_lat[r_off : r_off + 9] = _ZEROS_9
+                else:
+                    r_lat[r_off : r_off + 9] = xn[base + 3 : base + 12].tolist()
 
-        self.pHmdLatest[0] = float(pHmd3[0])
-        self.pHmdLatest[1] = float(pHmd3[1])
-        self.pHmdLatest[2] = float(pHmd3[2])
+        self.pHmdLatest[0] = px
+        self.pHmdLatest[1] = py
+        self.pHmdLatest[2] = pz
         return self.stepPacked(
             dt=float(dt),
             agesMs=ages,
             enforceLiveGuard=True,
             hasQHmd=True,
-            qhX=float(qHmd.x),
-            qhY=float(qHmd.y),
-            qhZ=float(qHmd.z),
-            qhW=float(qHmd.w),
+            qhX=qx,
+            qhY=qy,
+            qhZ=qz,
+            qhW=qw,
             hmdAgeMs=float(hmdAgeMs),
             hasPositionalHmd=True,
             inputsPrevalidated=True,
@@ -3135,6 +3208,12 @@ class OnlineTrackerPositionEstimator:
 
         if not self.enabled:
             return True
+        has_w = self.hasWaist
+        has_la = self.hasLeftArm
+        has_ra = self.hasRightArm
+        edge_active = (has_w, has_w, True, True, True, True, has_la, has_ra, not has_w)
+        edge_solved = (has_w, has_w, True, True, True, True, has_la, has_ra, True)
+        edge_green = self._edgeGreen
         all_locked_now = self.isLockedGreen()
 
         upright_posture_ok = True
@@ -3147,6 +3226,8 @@ class OnlineTrackerPositionEstimator:
             upright_posture_ok = guard_mode == 2
 
         # Per-slot outlier magnitude gates
+        _isfinite = math.isfinite
+        _sqrt = math.sqrt
         a_f = self.aF
         k_f = self.kF
         su = self._slotUsableScratch
@@ -3161,58 +3242,63 @@ class OnlineTrackerPositionEstimator:
             az = a_f[a_off + 2]
             a_sq = ax * ax + ay * ay + az * az
             k_off = t * 9
-            k_sq = (
-                k_f[k_off + 0] * k_f[k_off + 0]
-                + k_f[k_off + 1] * k_f[k_off + 1]
-                + k_f[k_off + 2] * k_f[k_off + 2]
-                + k_f[k_off + 3] * k_f[k_off + 3]
-                + k_f[k_off + 4] * k_f[k_off + 4]
-                + k_f[k_off + 5] * k_f[k_off + 5]
-                + k_f[k_off + 6] * k_f[k_off + 6]
-                + k_f[k_off + 7] * k_f[k_off + 7]
-                + k_f[k_off + 8] * k_f[k_off + 8]
-            )
+            k0 = k_f[k_off]
+            k1 = k_f[k_off + 1]
+            k2 = k_f[k_off + 2]
+            k3 = k_f[k_off + 3]
+            k4 = k_f[k_off + 4]
+            k5 = k_f[k_off + 5]
+            k6 = k_f[k_off + 6]
+            k7 = k_f[k_off + 7]
+            k8 = k_f[k_off + 8]
+            k_sq = k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3 + k4 * k4 + k5 * k5 + k6 * k6 + k7 * k7 + k8 * k8
             if (
-                (not math.isfinite(a_sq))
+                (not _isfinite(a_sq))
                 or a_sq > _MAX_ACC_SQ
-                or (not math.isfinite(k_sq))
+                or (not _isfinite(k_sq))
                 or k_sq > _MAX_K_FROB_SQ
             ):
                 su[t] = False
                 k_frob[t] = 0.0
                 self.svfUsableSlotMask &= ~(1 << t)
                 continue
-            k_frob[t] = math.sqrt(k_sq)
+            k_frob[t] = _sqrt(k_sq)
 
         # Causal quiet rotational noise floor (||K_f||_F < 0.8) for online BCLS debiasing
         if upright_posture_ok and not all_locked_now:
             q_dt = self._quietDt
             q_ktk = self._quietKtk
             for t in range(NUM_TRACKERS):
-                if not su[t]:
+                if (not su[t]) or k_frob[t] >= BCLS_QUIET_K_FROB_MAX:
                     continue
-                if k_frob[t] < BCLS_QUIET_K_FROB_MAX:
-                    q_dt[t] += step_dt
-                    k_off = t * 9
-                    qk = q_ktk[t]
-                    for i in range(3):
-                        k0i = k_f[k_off + i]
-                        k1i = k_f[k_off + 3 + i]
-                        k2i = k_f[k_off + 6 + i]
-                        for j in range(i, 3):
-                            v = step_dt * (
-                                k0i * k_f[k_off + j]
-                                + k1i * k_f[k_off + 3 + j]
-                                + k2i * k_f[k_off + 6 + j]
-                            )
-                            qk[i * 3 + j] += v
-                            if j != i:
-                                qk[j * 3 + i] += v
+                q_dt[t] += step_dt
+                k_off = t * 9
+                qk = q_ktk[t]
+                k00 = k_f[k_off]
+                k01 = k_f[k_off + 1]
+                k02 = k_f[k_off + 2]
+                k10 = k_f[k_off + 3]
+                k11 = k_f[k_off + 4]
+                k12 = k_f[k_off + 5]
+                k20 = k_f[k_off + 6]
+                k21 = k_f[k_off + 7]
+                k22 = k_f[k_off + 8]
+                qk[0] += step_dt * (k00 * k00 + k10 * k10 + k20 * k20)
+                v01 = step_dt * (k00 * k01 + k10 * k11 + k20 * k21)
+                qk[1] += v01
+                qk[3] += v01
+                v02 = step_dt * (k00 * k02 + k10 * k12 + k20 * k22)
+                qk[2] += v02
+                qk[6] += v02
+                qk[4] += step_dt * (k01 * k01 + k11 * k11 + k21 * k21)
+                v12 = step_dt * (k01 * k02 + k11 * k12 + k21 * k22)
+                qk[5] += v12
+                qk[7] += v12
+                qk[8] += step_dt * (k02 * k02 + k12 * k12 + k22 * k22)
 
         # Rate-invariant dt-weighted Gram updates across solved edges
         a_edge = self._aEdge
         y_edge = self._yEdge
-        edge_green = self._edgeGreen
         edge_ver = self._edgeVerifying
         edge_vlock = self._edgeVerifiedLock
         edge_warm = self._edgeWarmTrusted
@@ -3229,11 +3315,11 @@ class OnlineTrackerPositionEstimator:
             edge_idx = ed.index
             if (not upright_posture_ok) and edge_idx != 0:
                 continue
-            if not self.isEdgeSolved(edge_idx):
+            if not edge_solved[edge_idx]:
                 continue
             if (not su[ed.parent]) or (not su[ed.child]):
                 continue
-            is_reported = self.isEdgeActive(edge_idx)
+            is_reported = edge_active[edge_idx]
             if (not is_reported) and all_locked_now and self._auxE8PostLockRemainingS <= 0.0:
                 continue
             locked_edge = edge_green[edge_idx] and (edge_vlock[edge_idx] or all_locked_now)
@@ -3249,11 +3335,11 @@ class OnlineTrackerPositionEstimator:
             if torso_learning:
                 if k_min < TORSO_CO_MOVE_K_MIN or k_max < TORSO_K_FROB_MIN:
                     continue
-                u_ramp = _clamp(
-                    (k_max - TORSO_K_FROB_MIN) / (TORSO_K_FROB_FULL - TORSO_K_FROB_MIN),
-                    0.0,
-                    1.0,
-                )
+                u_ramp = (k_max - TORSO_K_FROB_MIN) / (TORSO_K_FROB_FULL - TORSO_K_FROB_MIN)
+                if u_ramp < 0.0:
+                    u_ramp = 0.0
+                elif u_ramp > 1.0:
+                    u_ramp = 1.0
                 snr_weight = u_ramp * u_ramp
             else:
                 if k_max < MIN_EDGE_K_FROB:
@@ -3276,29 +3362,44 @@ class OnlineTrackerPositionEstimator:
 
             if cold_yaw[edge_idx]:
                 u0, u1, u2, u3, u4, u5 = u_cur[0], u_cur[1], u_cur[2], u_cur[3], u_cur[4], u_cur[5]
-                vp0 = a_f[ap_off + 0] + k_f[p_off + 0] * u0 + k_f[p_off + 1] * u1 + k_f[p_off + 2] * u2
+                vp0 = a_f[ap_off] + k_f[p_off] * u0 + k_f[p_off + 1] * u1 + k_f[p_off + 2] * u2
                 vp1 = a_f[ap_off + 1] + k_f[p_off + 3] * u0 + k_f[p_off + 4] * u1 + k_f[p_off + 5] * u2
                 vp2 = a_f[ap_off + 2] + k_f[p_off + 6] * u0 + k_f[p_off + 7] * u1 + k_f[p_off + 8] * u2
-                vc0 = a_f[ac_off + 0] + k_f[c_off + 0] * u3 + k_f[c_off + 1] * u4 + k_f[c_off + 2] * u5
+                vc0 = a_f[ac_off] + k_f[c_off] * u3 + k_f[c_off + 1] * u4 + k_f[c_off + 2] * u5
                 vc1 = a_f[ac_off + 1] + k_f[c_off + 3] * u3 + k_f[c_off + 4] * u4 + k_f[c_off + 5] * u5
                 vc2 = a_f[ac_off + 2] + k_f[c_off + 6] * u3 + k_f[c_off + 7] * u4 + k_f[c_off + 8] * u5
                 self._updateColdYawAlign(edge_idx, vp0, vp1, vp2, vc0, vc1, vc2, step_dt)
 
             ce = e_cos[edge_idx]
             se = e_sin[edge_idx]
-            for j in range(3):
-                a_edge[j] = k_f[p_off + j]
-                a_edge[6 + j] = k_f[p_off + 3 + j]
-                a_edge[12 + j] = k_f[p_off + 6 + j]
-                kc0j = k_f[c_off + j]
-                kc2j = k_f[c_off + 6 + j]
-                a_edge[3 + j] = -(ce * kc0j + se * kc2j)
-                a_edge[9 + j] = -k_f[c_off + 3 + j]
-                a_edge[15 + j] = -(-se * kc0j + ce * kc2j)
+            a_edge[0] = k_f[p_off]
+            a_edge[1] = k_f[p_off + 1]
+            a_edge[2] = k_f[p_off + 2]
+            a_edge[6] = k_f[p_off + 3]
+            a_edge[7] = k_f[p_off + 4]
+            a_edge[8] = k_f[p_off + 5]
+            a_edge[12] = k_f[p_off + 6]
+            a_edge[13] = k_f[p_off + 7]
+            a_edge[14] = k_f[p_off + 8]
+            kc00 = k_f[c_off]
+            kc01 = k_f[c_off + 1]
+            kc02 = k_f[c_off + 2]
+            kc20 = k_f[c_off + 6]
+            kc21 = k_f[c_off + 7]
+            kc22 = k_f[c_off + 8]
+            a_edge[3] = -(ce * kc00 + se * kc20)
+            a_edge[4] = -(ce * kc01 + se * kc21)
+            a_edge[5] = -(ce * kc02 + se * kc22)
+            a_edge[9] = -k_f[c_off + 3]
+            a_edge[10] = -k_f[c_off + 4]
+            a_edge[11] = -k_f[c_off + 5]
+            a_edge[15] = se * kc00 - ce * kc20
+            a_edge[16] = se * kc01 - ce * kc21
+            a_edge[17] = se * kc02 - ce * kc22
 
-            ac0 = a_f[ac_off + 0]
+            ac0 = a_f[ac_off]
             ac2 = a_f[ac_off + 2]
-            y0 = (ce * ac0 + se * ac2) - a_f[ap_off + 0]
+            y0 = (ce * ac0 + se * ac2) - a_f[ap_off]
             y1_v = a_f[ac_off + 1] - a_f[ap_off + 1]
             y2_v = (-se * ac0 + ce * ac2) - a_f[ap_off + 2]
             y_edge[0] = y0
@@ -3306,10 +3407,8 @@ class OnlineTrackerPositionEstimator:
             y_edge[2] = y2_v
 
             y_sq = y0 * y0 + y1_v * y1_v + y2_v * y2_v
-            d_scale = (
-                max(CAUCHY_FLOOR_MPS2, CAUCHY_EDGE_LEN_COEFF * edge_clen[edge_idx])
-                + CAUCHY_Y_ALPHA * math.sqrt(y_sq)
-            )
+            cl_c = CAUCHY_EDGE_LEN_COEFF * edge_clen[edge_idx]
+            d_scale = (CAUCHY_FLOOR_MPS2 if CAUCHY_FLOOR_MPS2 >= cl_c else cl_c) + CAUCHY_Y_ALPHA * _sqrt(y_sq)
             posture_weight = 1.0 if upright_posture_ok else E0_NON_UPRIGHT_WEIGHT
             snr_dt = step_dt * snr_weight * posture_weight
             dt_w = self._computeCauchy4Weight(u_cur, d_scale, snr_dt, writeResidual=True)
@@ -3331,8 +3430,8 @@ class OnlineTrackerPositionEstimator:
             self._auxE8PostLockRemainingS = max(0.0, self._auxE8PostLockRemainingS - step_dt)
         dir_idx = EDGE_HIP_CHEST_DIRECT
         aux_e8_needs_solve = (
-            (not self.isEdgeActive(dir_idx))
-            and self.isEdgeSolved(dir_idx)
+            (not edge_active[dir_idx])
+            and edge_solved[dir_idx]
             and ((not edge_green[dir_idx]) or edge_ver[dir_idx])
             and (self._auxE8PostLockRemainingS > 0.0)
         )
@@ -3398,12 +3497,12 @@ class OnlineTrackerPositionEstimator:
                 continue
             mask |= 1 << t
             base = t * CHANNELS_PER_TRACKER
-            a_f[a_off + 0] = y4[base + 0]
-            a_f[a_off + 1] = y4[base + 1]
-            a_f[a_off + 2] = y4[base + 2]
+            a_f[a_off + 0] = float(y4[base + 0])
+            a_f[a_off + 1] = float(y4[base + 1])
+            a_f[a_off + 2] = float(y4[base + 2])
             for m in range(9):
                 c = base + 3 + m
-                k_f[k_off + m] = wc2 * (y2[c] - 2.0 * y3[c] + y4[c])
+                k_f[k_off + m] = wc2 * (float(y2[c]) - 2.0 * float(y3[c]) + float(y4[c]))
         return mask
 
     def stepContiguousSteadySvf4(
@@ -3414,52 +3513,56 @@ class OnlineTrackerPositionEstimator:
         a2: float,
         a3: float,
     ) -> int:
-        """Tight 200 Hz contiguous steady-state SVF4 filter step (pure Python scalar FP64)."""
+        """Vectorized 200 Hz contiguous steady-state SVF4 filter step (exact 4x108 transition)."""
         active_ch = activeSlots * CHANNELS_PER_TRACKER
-        x_now = self._xNow
-        x_prev = self._xPrev
-        y1 = self._y1
-        y2 = self._y2
-        y3 = self._y3
-        y4 = self._y4
-        for i in range(active_ch):
-            xn = x_now[i]
-            u = 0.5 * (x_prev[i] + xn)
-            x_prev[i] = xn
-            e1 = y1[i] - u
-            e2 = y2[i] - u
-            e3 = y3[i] - u
-            e4 = y4[i] - u
-            y1[i] = u + e * e1
-            y2[i] = u + e * (e2 + a * e1)
-            y3[i] = u + e * (e3 + a * e2 + a2 * e1)
-            y4[i] = u + e * (e4 + a * e3 + a2 * e2 + a3 * e1)
+        x_now = self._xNow[:active_ch]
+        x_prev = self._xPrev[:active_ch]
+        u = self._svfU[:active_ch]
+        np.add(x_prev, x_now, out=u)
+        u *= 0.5
+        x_prev[:] = x_now
+
+        m_mat = self._svfM
+        cu = self._svfCu
+        ea = e * a
+        ea2 = e * a2
+        ea3 = e * a3
+        m_mat[0, 0] = e
+        m_mat[1, 0] = ea
+        m_mat[1, 1] = e
+        m_mat[2, 0] = ea2
+        m_mat[2, 1] = ea
+        m_mat[2, 2] = e
+        m_mat[3, 0] = ea3
+        m_mat[3, 1] = ea2
+        m_mat[3, 2] = ea
+        m_mat[3, 3] = e
+        cu[0, 0] = 1.0 - e
+        cu[1, 0] = 1.0 - e - ea
+        cu[2, 0] = 1.0 - e - ea - ea2
+        cu[3, 0] = 1.0 - e - ea - ea2 - ea3
+
+        y_view = self._svfY[:, :active_ch]
+        y_tmp = self._svfYTmp[:, :active_ch]
+        np.matmul(m_mat, y_view, out=y_tmp)
+        np.multiply(cu, u, out=y_view)
+        y_view += y_tmp
 
         su = self._slotUsableScratch
-        a_f = self.aF
-        k_f = self.kF
-        wc2 = WC2
         for t in range(activeSlots):
             su[t] = True
-            base = t * CHANNELS_PER_TRACKER
-            a_off = t * 3
-            k_off = t * 9
-            a_f[a_off + 0] = y4[base + 0]
-            a_f[a_off + 1] = y4[base + 1]
-            a_f[a_off + 2] = y4[base + 2]
-            c0 = base + 3
-            for m in range(9):
-                c = c0 + m
-                k_f[k_off + m] = wc2 * (y2[c] - 2.0 * y3[c] + y4[c])
-        for t in range(activeSlots, NUM_TRACKERS):
-            su[t] = False
-            a_off = t * 3
-            k_off = t * 9
-            a_f[a_off + 0] = 0.0
-            a_f[a_off + 1] = 0.0
-            a_f[a_off + 2] = 0.0
-            for m in range(9):
-                k_f[k_off + m] = 0.0
+        y_slots = y_view.reshape((4, activeSlots, CHANNELS_PER_TRACKER))
+        self.aF[: activeSlots * 3] = y_slots[3, :, 0:3].ravel().tolist()
+        k_block = WC2 * (y_slots[1, :, 3:12] - 2.0 * y_slots[2, :, 3:12] + y_slots[3, :, 3:12])
+        self.kF[: activeSlots * 9] = k_block.ravel().tolist()
+
+        if activeSlots < NUM_TRACKERS:
+            for t in range(activeSlots, NUM_TRACKERS):
+                su[t] = False
+            rem_a = (NUM_TRACKERS - activeSlots) * 3
+            rem_k = (NUM_TRACKERS - activeSlots) * 9
+            self.aF[activeSlots * 3 :] = [0.0] * rem_a
+            self.kF[activeSlots * 9 :] = [0.0] * rem_k
         return (1 << activeSlots) - 1
 
     def _updateHmdNeckPivot(
@@ -3490,11 +3593,17 @@ class OnlineTrackerPositionEstimator:
         xn = self._xNow
         cx = self._comXNow
         ps = self._pHmdSvf
-        for i in range(3):
-            av = xn[ch_base + i]
-            cx[i] = av if math.isfinite(av) else 0.0
-            cx[3 + i] = ps[i]
-        cx[6:15] = xn[ch_base + 3 : ch_base + 12]
+        a0 = float(xn[ch_base])
+        a1 = float(xn[ch_base + 1])
+        a2 = float(xn[ch_base + 2])
+        _isfinite = math.isfinite
+        cx[0] = a0 if _isfinite(a0) else 0.0
+        cx[1] = a1 if _isfinite(a1) else 0.0
+        cx[2] = a2 if _isfinite(a2) else 0.0
+        cx[3] = ps[0]
+        cx[4] = ps[1]
+        cx[5] = ps[2]
+        cx[6:15] = xn[ch_base + 3 : ch_base + 12].tolist()
 
     def _seedComBandpassState(self) -> None:
         cx = self._comXNow
@@ -3797,7 +3906,7 @@ class OnlineTrackerPositionEstimator:
         ah_com = self.ahCom
         k_com = self.kComCh
         wc2 = COM_LP_WC2
-        for i in range(self._comChCount):
+        for i in range(3):
             xn = cx[i]
             u = 0.5 * (cx_prev[i] + xn)
             cx_prev[i] = xn
@@ -3805,28 +3914,61 @@ class OnlineTrackerPositionEstimator:
             e2 = cy2[i] - u
             e3 = cy3[i] - u
             e4 = cy4[i] - u
-            ny1 = u + ec * e1
+            cy1[i] = u + ec * e1
+            cy2[i] = u + ec * (e2 + ac * e1)
+            cy3[i] = u + ec * (e3 + ac * e2 + ac2 * e1)
+            ny4 = u + ec * (e4 + ac * e3 + ac2 * e2 + ac3 * e1)
+            cy4[i] = ny4
+            hp1 = eh * hp1_arr[i] + one_minus_eh * ny4
+            h1 = ny4 - hp1
+            hp2 = eh * hp2_arr[i] + one_minus_eh * h1
+            hp1_arr[i] = hp1
+            hp2_arr[i] = hp2
+            a_com[i] = h1 - hp2
+        for i in range(3, 6):
+            xn = cx[i]
+            u = 0.5 * (cx_prev[i] + xn)
+            cx_prev[i] = xn
+            e1 = cy1[i] - u
+            e2 = cy2[i] - u
+            e3 = cy3[i] - u
+            e4 = cy4[i] - u
+            cy1[i] = u + ec * e1
             ny2 = u + ec * (e2 + ac * e1)
             ny3 = u + ec * (e3 + ac * e2 + ac2 * e1)
             ny4 = u + ec * (e4 + ac * e3 + ac2 * e2 + ac3 * e1)
-            cy1[i] = ny1
             cy2[i] = ny2
             cy3[i] = ny3
             cy4[i] = ny4
-
-            hp_in = ny4 if i < 3 else wc2 * (ny2 - 2.0 * ny3 + ny4)
+            hp_in = wc2 * (ny2 - 2.0 * ny3 + ny4)
             hp1 = eh * hp1_arr[i] + one_minus_eh * hp_in
             h1 = hp_in - hp1
             hp2 = eh * hp2_arr[i] + one_minus_eh * h1
             hp1_arr[i] = hp1
             hp2_arr[i] = hp2
-            bp = h1 - hp2
-            if i < 3:
-                a_com[i] = bp
-            elif i < 6:
-                ah_com[i - 3] = bp
-            else:
-                k_com[i - 6] = bp
+            ah_com[i - 3] = h1 - hp2
+        for i in range(6, 15):
+            xn = cx[i]
+            u = 0.5 * (cx_prev[i] + xn)
+            cx_prev[i] = xn
+            e1 = cy1[i] - u
+            e2 = cy2[i] - u
+            e3 = cy3[i] - u
+            e4 = cy4[i] - u
+            cy1[i] = u + ec * e1
+            ny2 = u + ec * (e2 + ac * e1)
+            ny3 = u + ec * (e3 + ac * e2 + ac2 * e1)
+            ny4 = u + ec * (e4 + ac * e3 + ac2 * e2 + ac3 * e1)
+            cy2[i] = ny2
+            cy3[i] = ny3
+            cy4[i] = ny4
+            hp_in = wc2 * (ny2 - 2.0 * ny3 + ny4)
+            hp1 = eh * hp1_arr[i] + one_minus_eh * hp_in
+            h1 = hp_in - hp1
+            hp2 = eh * hp2_arr[i] + one_minus_eh * h1
+            hp1_arr[i] = hp1
+            hp2_arr[i] = hp2
+            k_com[i - 6] = h1 - hp2
 
     def _evaluateLiveUprightGuard(
         self,
@@ -4853,21 +4995,89 @@ class OnlineTrackerPositionEstimator:
         return snrDt / (1.0 + ratio_sq * ratio_sq)
 
     def _accumulateEdgeGram6(self, g: list[float], r: list[float], dtW: float) -> None:
-        ae = self._aEdge
-        y0 = self._yEdge[0]
-        y1 = self._yEdge[1]
-        y2 = self._yEdge[2]
-        for i in range(6):
-            a0i = ae[i]
-            a1i = ae[6 + i]
-            a2i = ae[12 + i]
-            r[i] += dtW * (a0i * y0 + a1i * y1 + a2i * y2)
-            i6 = i * 6
-            for j in range(i, 6):
-                v = dtW * (a0i * ae[j] + a1i * ae[6 + j] + a2i * ae[12 + j])
-                g[i6 + j] += v
-                if j != i:
-                    g[j * 6 + i] += v
+        a00, a01, a02, a03, a04, a05, a10, a11, a12, a13, a14, a15, a20, a21, a22, a23, a24, a25 = self._aEdge
+        y0, y1, y2 = self._yEdge
+        wy0 = dtW * y0
+        wy1 = dtW * y1
+        wy2 = dtW * y2
+        r[0] += a00 * wy0 + a10 * wy1 + a20 * wy2
+        r[1] += a01 * wy0 + a11 * wy1 + a21 * wy2
+        r[2] += a02 * wy0 + a12 * wy1 + a22 * wy2
+        r[3] += a03 * wy0 + a13 * wy1 + a23 * wy2
+        r[4] += a04 * wy0 + a14 * wy1 + a24 * wy2
+        r[5] += a05 * wy0 + a15 * wy1 + a25 * wy2
+
+        w00 = dtW * a00
+        w10 = dtW * a10
+        w20 = dtW * a20
+        g[0] += w00 * a00 + w10 * a10 + w20 * a20
+        v = w00 * a01 + w10 * a11 + w20 * a21
+        g[1] += v
+        g[6] += v
+        v = w00 * a02 + w10 * a12 + w20 * a22
+        g[2] += v
+        g[12] += v
+        v = w00 * a03 + w10 * a13 + w20 * a23
+        g[3] += v
+        g[18] += v
+        v = w00 * a04 + w10 * a14 + w20 * a24
+        g[4] += v
+        g[24] += v
+        v = w00 * a05 + w10 * a15 + w20 * a25
+        g[5] += v
+        g[30] += v
+
+        w01 = dtW * a01
+        w11 = dtW * a11
+        w21 = dtW * a21
+        g[7] += w01 * a01 + w11 * a11 + w21 * a21
+        v = w01 * a02 + w11 * a12 + w21 * a22
+        g[8] += v
+        g[13] += v
+        v = w01 * a03 + w11 * a13 + w21 * a23
+        g[9] += v
+        g[19] += v
+        v = w01 * a04 + w11 * a14 + w21 * a24
+        g[10] += v
+        g[25] += v
+        v = w01 * a05 + w11 * a15 + w21 * a25
+        g[11] += v
+        g[31] += v
+
+        w02 = dtW * a02
+        w12 = dtW * a12
+        w22 = dtW * a22
+        g[14] += w02 * a02 + w12 * a12 + w22 * a22
+        v = w02 * a03 + w12 * a13 + w22 * a23
+        g[15] += v
+        g[20] += v
+        v = w02 * a04 + w12 * a14 + w22 * a24
+        g[16] += v
+        g[26] += v
+        v = w02 * a05 + w12 * a15 + w22 * a25
+        g[17] += v
+        g[32] += v
+
+        w03 = dtW * a03
+        w13 = dtW * a13
+        w23 = dtW * a23
+        g[21] += w03 * a03 + w13 * a13 + w23 * a23
+        v = w03 * a04 + w13 * a14 + w23 * a24
+        g[22] += v
+        g[27] += v
+        v = w03 * a05 + w13 * a15 + w23 * a25
+        g[23] += v
+        g[33] += v
+
+        w04 = dtW * a04
+        w14 = dtW * a14
+        w24 = dtW * a24
+        g[28] += w04 * a04 + w14 * a14 + w24 * a24
+        v = w04 * a05 + w14 * a15 + w24 * a25
+        g[29] += v
+        g[34] += v
+
+        g[35] += dtW * (a05 * a05 + a15 * a15 + a25 * a25)
 
     def _buildEdgeNoiseBias6(self, ed: EdgeDef, wDt: Optional[float] = None) -> None:
         w = self._edgeWeightedDt[ed.index] if wDt is None else float(wDt)

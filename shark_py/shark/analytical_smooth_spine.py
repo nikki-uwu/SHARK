@@ -1687,45 +1687,84 @@ class AnalyticalSmoothSpine:
         guard_slot: int,
         out_quat4: Optional[list[float]],
     ) -> bool:
+        _isfinite = math.isfinite
+        _sqrt = math.sqrt
         if pg is not None and pg.isSlotDamped(guard_slot):
             q_damped = pg.getEffectiveSlotQuat(guard_slot)
-            if not _is_finite_non_zero_quat(q_damped):
+            qx = q_damped.x
+            qy = q_damped.y
+            qz = q_damped.z
+            qw = q_damped.w
+            n2 = qx * qx + qy * qy + qz * qz + qw * qw
+            if not (
+                _isfinite(qx)
+                and _isfinite(qy)
+                and _isfinite(qz)
+                and _isfinite(qw)
+                and n2 > 1e-24
+            ):
                 return False
-            _quat_to_mat3_into(
-                q_damped.x, q_damped.y, q_damped.z, q_damped.w, self._curRsl, idx * 9
-            )
-            if out_quat4 is not None:
-                if not _norm_quat(q_damped.w, q_damped.x, q_damped.y, q_damped.z, out_quat4, 0):
-                    return False
-            return True
-
-        yaw_rad = float(ah.getAppliedYawRad(yaw_slot)) if ah is not None else 0.0
-        q_base = tracker.getRotation()
-        if (not math.isfinite(yaw_rad)) or (not _is_finite_non_zero_quat(q_base)):
-            return False
-
-        if yaw_rad != 0.0:
-            half = 0.5 * yaw_rad
-            cw = math.cos(half)
-            sy = math.sin(half)
-            qw = cw * q_base.w - sy * q_base.y
-            qx = cw * q_base.x + sy * q_base.z
-            qy = cw * q_base.y + sy * q_base.w
-            qz = cw * q_base.z - sy * q_base.x
-            n2 = qw * qw + qx * qx + qy * qy + qz * qz
-            if (not math.isfinite(n2)) or n2 <= 1e-24:
-                return False
-            _quat_to_mat3_into(qx, qy, qz, qw, self._curRsl, idx * 9)
-            if out_quat4 is not None:
-                if not _norm_quat(qw, qx, qy, qz, out_quat4, 0):
-                    return False
         else:
-            _quat_to_mat3_into(
-                q_base.x, q_base.y, q_base.z, q_base.w, self._curRsl, idx * 9
-            )
-            if out_quat4 is not None:
-                if not _norm_quat(q_base.w, q_base.x, q_base.y, q_base.z, out_quat4, 0):
+            yaw_rad = ah.getAppliedYawRad(yaw_slot) if ah is not None else 0.0
+            q_base = tracker.getRotation()
+            bx = q_base.x
+            by = q_base.y
+            bz = q_base.z
+            bw = q_base.w
+            bn2 = bx * bx + by * by + bz * bz + bw * bw
+            if not (
+                _isfinite(yaw_rad)
+                and _isfinite(bx)
+                and _isfinite(by)
+                and _isfinite(bz)
+                and _isfinite(bw)
+                and bn2 > 1e-24
+            ):
+                return False
+            if yaw_rad != 0.0:
+                half = 0.5 * yaw_rad
+                cw = math.cos(half)
+                sy = math.sin(half)
+                qw = cw * bw - sy * by
+                qx = cw * bx + sy * bz
+                qy = cw * by + sy * bw
+                qz = cw * bz - sy * bx
+                n2 = qw * qw + qx * qx + qy * qy + qz * qz
+                if (not _isfinite(n2)) or n2 <= 1e-24:
                     return False
+            else:
+                qx, qy, qz, qw, n2 = bx, by, bz, bw, bn2
+
+        inv = 1.0 / _sqrt(n2)
+        nx = qx * inv
+        ny = qy * inv
+        nz = qz * inv
+        nw = qw * inv
+        xx = nx * nx
+        yy = ny * ny
+        zz = nz * nz
+        xy = nx * ny
+        xz = nx * nz
+        yz = ny * nz
+        xw = nx * nw
+        yw = ny * nw
+        zw = nz * nw
+        rsl = self._curRsl
+        off = idx * 9
+        rsl[off] = 1.0 - 2.0 * (yy + zz)
+        rsl[off + 1] = 2.0 * (xy - zw)
+        rsl[off + 2] = 2.0 * (xz + yw)
+        rsl[off + 3] = 2.0 * (xy + zw)
+        rsl[off + 4] = 1.0 - 2.0 * (xx + zz)
+        rsl[off + 5] = 2.0 * (yz - xw)
+        rsl[off + 6] = 2.0 * (xz - yw)
+        rsl[off + 7] = 2.0 * (yz + xw)
+        rsl[off + 8] = 1.0 - 2.0 * (xx + yy)
+        if out_quat4 is not None:
+            out_quat4[0] = nw
+            out_quat4[1] = nx
+            out_quat4[2] = ny
+            out_quat4[3] = nz
         return True
 
     # Snake-case method aliases matching Kotlin API

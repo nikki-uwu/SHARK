@@ -22,7 +22,14 @@ from typing import Any, Callable, Optional, Sequence, TYPE_CHECKING
 
 import numpy as np
 from scipy import linalg as sp_linalg
+from scipy.linalg.lapack import dpotrf as _lapack_dpotrf
+from scipy.linalg.lapack import dpotrs as _lapack_dpotrs
+from scipy.linalg.lapack import dtbtrs as _lapack_dtbtrs
+from scipy.linalg.lapack import dtrtrs as _lapack_dtrtrs
 from scipy.special import logsumexp
+
+_EYE9_F: np.ndarray = np.eye(9, dtype=np.float64, order="F")
+_EYE9_F.setflags(write=False)
 
 from shark_py.shark.ik_capture_buffer import resolveControllerTracker
 from shark_py.shark.ik_math import (
@@ -728,36 +735,37 @@ class _CompanionAndPubMixin:
         Computes ``L_pred = L_post - Y^T Y`` where ``M = I + D L_post D = L_m L_m^T``,
         ``D = diag(sqrt(max(0, qDiag)))``, and ``L_m Y = D L_post``.
         """
-        # Kotlin woodburyInfoPredict9x9 -> scipy.linalg.cho_factor / solve_triangular
-        l_arr = np.asarray(lPost81[:81], dtype=np.float64)
-        max_l = float(np.max(np.abs(l_arr)))
-        if max_l < 1e-12:
-            _fill_buf(outLPred81, 0.0, 81)
+        # Kotlin woodburyInfoPredict9x9 -> direct LAPACK dpotrf / dtrtrs
+        l_arr = (
+            lPost81[:81]
+            if (isinstance(lPost81, np.ndarray) and lPost81.dtype == np.float64)
+            else np.asarray(lPost81[:81], dtype=np.float64)
+        )
+        if float(np.max(np.abs(l_arr))) < 1e-12:
+            if isinstance(outLPred81, np.ndarray):
+                outLPred81[:81] = 0.0
+            else:
+                _fill_buf(outLPred81, 0.0, 81)
             return
 
         l_mat = l_arr.reshape((9, 9))
         l_sym = 0.5 * (l_mat + l_mat.T)
-        q_arr = np.asarray(qDiag9[:9], dtype=np.float64)
+        q_arr = (
+            qDiag9[:9]
+            if (isinstance(qDiag9, np.ndarray) and qDiag9.dtype == np.float64)
+            else np.asarray(qDiag9[:9], dtype=np.float64)
+        )
         d_vec = np.sqrt(np.maximum(0.0, q_arr))
 
         b_mat = d_vec[:, None] * l_sym
         m_mat = b_mat * d_vec[None, :]
         m_mat = 0.5 * (m_mat + m_mat.T)
-        m_mat[np.diag_indices(9)] += 1.0
+        m_mat.flat[0::10] += 1.0
 
-        l_m: Optional[np.ndarray] = None
-        try:
-            c_mat, _ = sp_linalg.cho_factor(m_mat, lower=True, check_finite=False)
-            l_cand = np.tril(c_mat)
-            if (
-                bool(np.all(np.isfinite(l_cand)))
-                and float(np.min(np.diag(l_cand))) > 1e-6
-            ):
-                l_m = l_cand
-        except (sp_linalg.LinAlgError, ValueError):
-            l_m = None
-
-        if l_m is None:
+        l_cand, info = _lapack_dpotrf(m_mat, lower=1, clean=1, overwrite_a=0)
+        if info == 0 and np.isfinite(l_cand).all() and float(l_cand.diagonal().min()) > 1e-6:
+            l_m = l_cand
+        else:
             # Exact Kotlin clamped-diagonal Cholesky fallback (min diag = 1e-12)
             l_m = np.zeros((9, 9), dtype=np.float64)
             for i in range(9):
@@ -770,7 +778,7 @@ class _CompanionAndPubMixin:
                     s_vec = l_m[i + 1 :, :i] @ l_m[i, :i]
                     l_m[i + 1 :, i] = (m_mat[i + 1 :, i] - s_vec) * inv_l
 
-        y_mat = sp_linalg.solve_triangular(l_m, b_mat, lower=True, check_finite=False)
+        y_mat, _info2 = _lapack_dtrtrs(l_m, b_mat, lower=1, trans=0, unitdiag=0, overwrite_b=0)
         l_pred = l_sym - (y_mat.T @ y_mat)
         l_pred = 0.5 * (l_pred + l_pred.T)
 
@@ -1244,39 +1252,43 @@ class _CompanionAndPubMixin:
         lLoc81: Any,
         a: Any,
     ) -> None:
-        loc_arr = np.asarray(lLoc81[:81], dtype=np.float64)
-        cur_arr = np.asarray(curL[:81], dtype=np.float64)
-        max_loc = float(np.max(np.abs(loc_arr)))
-        tr_pred = float(np.trace(cur_arr.reshape((9, 9))))
-        tr_loc = float(np.trace(loc_arr.reshape((9, 9))))
+        loc_arr = lLoc81[:81] if isinstance(lLoc81, np.ndarray) else np.asarray(lLoc81[:81], dtype=np.float64)
+        cur_arr = curL[:81] if isinstance(curL, np.ndarray) else np.asarray(curL[:81], dtype=np.float64)
         sum_l = cur_arr + loc_arr
-        _copy_slice(sum_l, 0, a.mat9H, 0, 81)
-        if max_loc < 1e-12:
-            _copy_slice(a.mat9H, 0, curL, 0, 81)
+        a.mat9H[:81] = sum_l
+        if float(np.max(np.abs(loc_arr))) < 1e-12:
+            curL[:81] = sum_l
             return
+        tr_pred = float(cur_arr[0::10].sum())
+        tr_loc = float(loc_arr[0::10].sum())
         base_pred = tr_pred >= tr_loc
         t_off = int(thLocOff)
-        for k in range(self.NUM_IMUS):
-            if base_pred:
-                a.vec9H[k] = float(
-                    IkMath.wrapRad(float(thLocArr[t_off + k]) - float(curMu[k]))
-                )
-            else:
-                a.vec9H[k] = float(
-                    IkMath.wrapRad(float(curMu[k]) - float(thLocArr[t_off + k]))
-                )
+        th_loc = thLocArr[t_off : t_off + 9]
+        mu_cur = curMu[:9]
+        diff = (th_loc - mu_cur) if base_pred else (mu_cur - th_loc)
+        diff = ((diff + math.pi) % (2.0 * math.pi)) - math.pi
         weight_mat = loc_arr.reshape((9, 9)) if base_pred else cur_arr.reshape((9, 9))
-        rhs_vec = weight_mat @ np.asarray(a.vec9H[:9], dtype=np.float64)
-        _copy_slice(rhs_vec, 0, a.vec9I, 0, 9)
+        rhs_vec = weight_mat @ diff
 
-        _copy_slice(a.mat9H, 0, a.mat9B, 0, 81)
-        for k in range(self.NUM_IMUS):
-            a.mat9B[k * 9 + k] = float(a.mat9B[k * 9 + k]) + 1e-9
-        if IkMath.solveSpdCholeskyInPlace(9, a.mat9B, a.vec9I, a.vec9J, a.mat9C):
-            for k in range(self.NUM_IMUS):
-                base = float(curMu[k]) if base_pred else float(thLocArr[t_off + k])
-                curMu[k] = float(IkMath.wrapRad(base + float(a.vec9J[k])))
-        _copy_slice(a.mat9H, 0, curL, 0, 81)
+        a_mat = sum_l.reshape((9, 9)).copy()
+        a_sym = 0.5 * (a_mat + a_mat.T)
+        a_sym.flat[0::10] += 1e-9
+        l_mat, info = _lapack_dpotrf(a_sym, lower=1, clean=1, overwrite_a=0)
+        solved = False
+        if info == 0 and np.isfinite(l_mat).all() and float(l_mat.diagonal().min()) > 1e-6:
+            sol, info2 = _lapack_dpotrs(l_mat, rhs_vec, lower=1, overwrite_b=0)
+            if info2 == 0 and np.isfinite(sol).all():
+                base = mu_cur if base_pred else th_loc
+                curMu[:9] = ((base + sol + math.pi) % (2.0 * math.pi)) - math.pi
+                solved = True
+        if not solved:
+            a.mat9B[:81] = sum_l
+            a.mat9B[0:81:10] += 1e-9
+            a.vec9I[:9] = rhs_vec
+            if IkMath.solveSpdCholeskyInPlace(9, a.mat9B, a.vec9I, a.vec9J, a.mat9C):
+                base = mu_cur if base_pred else th_loc
+                curMu[:9] = ((base + a.vec9J[:9] + math.pi) % (2.0 * math.pi)) - math.pi
+        curL[:81] = sum_l
 
     def fusePairToGrid(
         self,
@@ -1291,61 +1303,70 @@ class _CompanionAndPubMixin:
     ) -> None:
         gm_i = int(gm)
         f_off = int(muFwdOff)
-        lf_arr = np.asarray(lFwd81[:81], dtype=np.float64)
-        lb_arr = np.asarray(lBwd81[:81], dtype=np.float64)
-        tr_f = float(np.trace(lf_arr.reshape((9, 9))))
-        tr_b = float(np.trace(lb_arr.reshape((9, 9))))
+        lf_arr = lFwd81[:81] if isinstance(lFwd81, np.ndarray) else np.asarray(lFwd81[:81], dtype=np.float64)
+        lb_arr = lBwd81[:81] if isinstance(lBwd81, np.ndarray) else np.asarray(lBwd81[:81], dtype=np.float64)
         sum_l = lf_arr + lb_arr
-        _copy_slice(sum_l, 0, a.mat9H, 0, 81)
+        a.mat9H[:81] = sum_l
+        sum_m = sum_l.reshape((9, 9))
+        sum_sym = 0.5 * (sum_m + sum_m.T)
 
         if writeSig:
-            self.packSym9(a.mat9H, a.gridLf, gm_i * self.GRID_LF_STRIDE)
+            o = gm_i * self.GRID_LF_STRIDE
+            a.gridLf[o : o + 45] = sum_sym[_SYM9_TRI_R, _SYM9_TRI_C]
 
+        tr_f = float(lf_arr[0::10].sum())
+        tr_b = float(lb_arr[0::10].sum())
         use_fwd_base = tr_f >= tr_b
-        for k in range(self.NUM_IMUS):
-            if use_fwd_base:
-                a.vec9H[k] = float(
-                    IkMath.wrapRad(float(muBwd[k]) - float(muFwdArr[f_off + k]))
+        mu_f = muFwdArr[f_off : f_off + 9]
+        mu_b = muBwd[:9]
+        diff = (mu_b - mu_f) if use_fwd_base else (mu_f - mu_b)
+        diff = ((diff + math.pi) % (2.0 * math.pi)) - math.pi
+        w_mat = lb_arr.reshape((9, 9)) if use_fwd_base else lf_arr.reshape((9, 9))
+        rhs_vec = w_mat @ diff
+        base = mu_f if use_fwd_base else mu_b
+
+        a_mat = sum_sym.copy()
+        a_mat.flat[0::10] += 1e-4
+        v_off = gm_i * self.GRID_VEC64_STRIDE + self.GV_THSM
+        l_mat, info = _lapack_dpotrf(a_mat, lower=1, clean=1, overwrite_a=0)
+        solved = False
+        if info == 0 and np.isfinite(l_mat).all() and float(l_mat.diagonal().min()) > 1e-6:
+            sol, info2 = _lapack_dpotrs(l_mat, rhs_vec, lower=1, overwrite_b=0)
+            if info2 == 0 and np.isfinite(sol).all():
+                a.gridVec64[v_off : v_off + 9] = ((base + sol + math.pi) % (2.0 * math.pi)) - math.pi
+                solved = True
+        if not solved:
+            a.mat9B[:81] = sum_l
+            a.mat9B[0:81:10] += 1e-4
+            a.vec9I[:9] = rhs_vec
+            if IkMath.solveSpdCholeskyInPlace(9, a.mat9B, a.vec9I, a.vec9J, a.mat9C):
+                a.gridVec64[v_off : v_off + 9] = (
+                    ((base + a.vec9J[:9] + math.pi) % (2.0 * math.pi)) - math.pi
                 )
             else:
-                a.vec9H[k] = float(
-                    IkMath.wrapRad(float(muFwdArr[f_off + k]) - float(muBwd[k]))
-                )
-        w_mat = lb_arr.reshape((9, 9)) if use_fwd_base else lf_arr.reshape((9, 9))
-        rhs_vec = w_mat @ np.asarray(a.vec9H[:9], dtype=np.float64)
-        _copy_slice(rhs_vec, 0, a.vec9I, 0, 9)
-
-        _copy_slice(a.mat9H, 0, a.mat9B, 0, 81)
-        for k in range(self.NUM_IMUS):
-            a.mat9B[k * 9 + k] = float(a.mat9B[k * 9 + k]) + 1e-4
-        v_off = gm_i * self.GRID_VEC64_STRIDE + self.GV_THSM
-        if IkMath.solveSpdCholeskyInPlace(9, a.mat9B, a.vec9I, a.vec9J, a.mat9C):
-            for k in range(self.NUM_IMUS):
-                base = (
-                    float(muFwdArr[f_off + k]) if use_fwd_base else float(muBwd[k])
-                )
-                a.gridVec64[v_off + k] = float(
-                    IkMath.wrapRad(base + float(a.vec9J[k]))
-                )
-        else:
-            for k in range(self.NUM_IMUS):
-                a.gridVec64[v_off + k] = (
-                    float(muFwdArr[f_off + k]) if use_fwd_base else float(muBwd[k])
-                )
+                a.gridVec64[v_off : v_off + 9] = base
 
         if writeSig:
-            _copy_slice(a.mat9H, 0, a.mat9B, 0, 81)
             sig_reg = 1.0 / ((90.0 * self.DEG_TO_RAD) * (90.0 * self.DEG_TO_RAD))
-            for k in range(self.NUM_IMUS):
-                a.mat9B[k * 9 + k] = float(a.mat9B[k * 9 + k]) + sig_reg
-            _fill_buf(a.vec9H, 0.0, 9)
-            if IkMath.solveSpdCholeskyInPlace(9, a.mat9B, a.vec9H, a.vec9I, a.mat9C):
-                IkMath.invertSpdDiagFromCholesky(9, a.mat9C, a.vec9J, a.vec9H)
-                d_off = gm_i * self.GRID_DIAG32_STRIDE + self.GD_SIGSM
-                for k in range(self.NUM_IMUS):
-                    a.gridDiag32[d_off + k] = np.float32(
-                        math.sqrt(max(0.0, float(a.vec9J[k]))) * self.RAD_TO_DEG
-                    )
+            s_mat = sum_sym.copy()
+            s_mat.flat[0::10] += sig_reg
+            l_s, info_s = _lapack_dpotrf(s_mat, lower=1, clean=1, overwrite_a=0)
+            d_off = gm_i * self.GRID_DIAG32_STRIDE + self.GD_SIGSM
+            if info_s == 0 and np.isfinite(l_s).all() and float(l_s.diagonal().min()) > 1e-6:
+                l_inv, _ = _lapack_dtrtrs(l_s, _EYE9_F, lower=1, trans=0, unitdiag=0, overwrite_b=0)
+                diag_var = np.einsum("ij,ij->j", l_inv, l_inv)
+                a.gridDiag32[d_off : d_off + 9] = (
+                    np.sqrt(np.maximum(0.0, diag_var)) * self.RAD_TO_DEG
+                ).astype(np.float32)
+            else:
+                a.mat9B[:81] = sum_l
+                a.mat9B[0:81:10] += sig_reg
+                a.vec9H[:9] = 0.0
+                if IkMath.solveSpdCholeskyInPlace(9, a.mat9B, a.vec9H, a.vec9I, a.mat9C):
+                    IkMath.invertSpdDiagFromCholesky(9, a.mat9C, a.vec9J, a.vec9H)
+                    a.gridDiag32[d_off : d_off + 9] = (
+                        np.sqrt(np.maximum(0.0, a.vec9J[:9])) * self.RAD_TO_DEG
+                    ).astype(np.float32)
 
     def marginalVar9x9(
         self,
@@ -1357,9 +1378,20 @@ class _CompanionAndPubMixin:
         scratch9: Any,
     ) -> None:
         off = int(lOff)
+        a_m = (
+            lArr[off : off + 81]
+            if isinstance(lArr, np.ndarray)
+            else np.asarray(lArr[off : off + 81], dtype=np.float64)
+        ).reshape((9, 9))
+        a_sym = 0.5 * (a_m + a_m.T)
+        a_sym.flat[0::10] += 1e-4
+        l_s, info_s = _lapack_dpotrf(a_sym, lower=1, clean=1, overwrite_a=0)
+        if info_s == 0 and np.isfinite(l_s).all() and float(l_s.diagonal().min()) > 1e-6:
+            l_inv, _ = _lapack_dtrtrs(l_s, _EYE9_F, lower=1, trans=0, unitdiag=0, overwrite_b=0)
+            outVar9[:9] = np.einsum("ij,ij->j", l_inv, l_inv)
+            return
         _copy_slice(lArr, off, work81A, 0, 81)
-        for k in range(self.NUM_IMUS):
-            work81A[k * 9 + k] = float(work81A[k * 9 + k]) + 1e-4
+        work81A[0:81:10] += 1e-4
         _fill_buf(scratch9, 0.0, 9)
         if IkMath.solveSpdCholeskyInPlace(9, work81A, scratch9, outVar9, work81L):
             IkMath.invertSpdDiagFromCholesky(9, work81L, outVar9, scratch9)
@@ -1996,8 +2028,7 @@ class _AtomicLong:
         self._value: int = int(initial)
 
     def get(self) -> int:
-        with self._lock:
-            return self._value
+        return self._value
 
     def set(self, value: int) -> None:
         with self._lock:
@@ -2030,8 +2061,7 @@ class _AtomicInt:
         self._value: int = int(initial)
 
     def get(self) -> int:
-        with self._lock:
-            return self._value
+        return self._value
 
     def set(self, value: int) -> None:
         with self._lock:
@@ -2408,129 +2438,14 @@ class _Arena:
         )
 
     def exactBytes(self) -> int:
-        b: int = 0
-        # Ring
-        b += (
-            self.ringTSec.size * 8
-            + self.ringImuQ3.size * 4
-            + self.ringImuAcc.size * 4
-        )
-        b += (
-            self.ringHmdPos.size * 4
-            + self.ringHmdQ3.size * 4
-            + self.ringHandPos.size * 4
-        )
-        b += self.ringRc.size * 4 + self.ringFlags.size * 4
-        # Seg + Filter + Cache
-        b += self.segFlags.size + self.segUpY7.size * 2
-        b += (self.filtTExt.size + self.filtXExt.size + self.filtFwd.size) * 8
-        b += (self.trkBufA.size + self.trkBufB.size + self.hmdAhf.size) * 4
-        # Grid
-        b += (
-            self.gridTG.size
-            + self.gridObs.size
-            + self.gridLocW.size
-            + self.gridLf.size
-            + self.gridVec64.size
-        ) * 8
-        b += self.gridDiag32.size * 4 + self.gridByte.size
-        # AA + Huber
-        b += (self.aaY.size + self.aaV.size + self.aaPrevX.size + self.aaPrevQ.size) * 8
-        b += (
-            self.huberTx.size
-            + self.huberTz.size
-            + self.huberSx.size
-            + self.huberSz.size
-            + self.huberW.size
-        ) * 8 + self.huberActIdx.size * 4
-        # LinAlg
-        b += (8 * 81 + 10 * 9 + 4 * 36 + 4 * 6) * 8
-        # Strap + Seg/Chain + Arm + ResetRing
-        b += (
-            self.uPass0.size
-            + self.uPass1.size
-            + self.uChPass0.size
-            + self.uChPass1.size
-            + self.gDataSeg.size
-            + self.rhsDataSeg.size
-            + self.gRun.size
-            + self.rhsRun.size
-            + self.gExitNext.size
-            + self.rhsExitNext.size
-            + self.gPrior.size
-            + self.rhsPrior.size
-            + self.segMinEig.size
-            + self.calEdgeYaw.size
-        ) * 8 + self.segSlipFound.size + self.calEdgeLocked.size
-        b += (
-            (
-                self.segStartIdx.size
-                + self.segEndIdx.size
-                + self.segRc.size
-                + self.segRstType.size
-                + self.segGridOff.size
-                + self.segGridLen.size
-                + self.chainId.size
+        return int(
+            sum(
+                v.nbytes
+                for v in self.__dict__.values()
+                if isinstance(v, np.ndarray) and v.base is None
             )
-            * 4
-            + self.segAtRcStart.size
-            + self.segValid.size
-            + (
-                self.segTSess0.size
-                + self.segTSess1.size
-                + self.segDtMed.size
-                + self.chainDhw.size
-                + self.chainLDiff.size
-                + self.chainQRob.size
-                + self.chainMuPre.size
-                + self.chainLPre.size
-                + self.chainMuPost.size
-                + self.chainLPost.size
-            )
-            * 8
+            + 29
         )
-        b += (
-            (
-                self.logPExitArm.size
-                + self.armPriorTSec.size
-                + self.armDeffPrev.size
-                + self.armCandTSec.size
-                + self.armCandDeff.size
-                + self.sortBuf.size
-            )
-            * 8
-            + (
-                self.armPriorRc.size
-                + self.armCandRc.size
-                + self.armOutDeff.size
-                + self.armOutSigmaDeg.size
-                + self.slipCandIdx.size
-                + 1
-            )
-            * 4
-            + self.armPriorValid.size
-            + self.armCandValid.size
-            + self.slipUsed.size
-        )
-        b += (
-            (self.rstRcOld.size + self.rstRcNew.size + self.rstType.size) * 4
-            + (self.rstTSec.size + self.rstDeltaHw.size + self.rstLDiff.size) * 8
-        )
-        b += (
-            (
-                self.snapYawPriorMu.size
-                + self.snapYawPriorL.size
-                + self.snapMountPriorC.size
-                + self.snapMountPriorS.size
-                + self.snapMountPriorF.size
-                + self.snapCalPriorEdgeYaw.size
-            )
-            * 8
-            + self.snapCalPriorRc.size * 4
-            + self.snapCalPriorEdgeLocked.size
-            + 25
-        )
-        return int(b)
 
 class _LifecycleMixin:
     """Constructor, state fields, buffer lifecycle, resets, topology masking, and bone offsets."""
@@ -2630,6 +2545,16 @@ class _LifecycleMixin:
         self.ingHmdPosScratch: np.ndarray = np.zeros(3, dtype=np.float64)
         self.ingHmdQ4Scratch: np.ndarray = np.zeros(4, dtype=np.float64)
         self.ingXNow70: np.ndarray = np.zeros(AA_CHANNELS, dtype=np.float64)
+        self._aaUk70: np.ndarray = np.empty(AA_CHANNELS, dtype=np.float64)
+        self._aaE070: np.ndarray = np.empty(AA_CHANNELS, dtype=np.float64)
+        self._aaTmp70: np.ndarray = np.empty(AA_CHANNELS, dtype=np.float64)
+        self._ingQ4_9x4: np.ndarray = self.ingQ4Scratch.reshape((NUM_IMUS, 4))
+        self._ingAcc_9x3: np.ndarray = self.ingAccScratch.reshape((NUM_IMUS, 3))
+        self._lastFreshQ4_9x4: np.ndarray = self.lastFreshQ4.reshape((NUM_IMUS, 4))
+        self._xNowQ10: np.ndarray = self.ingXNow70[30:70].reshape((10, 4))
+        self._qSqBuf10: np.ndarray = np.empty((10, 4), dtype=np.float64)
+        self._hmdPrevPosTuple: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._hmdPrevQ4Tuple: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
 
         # Skeleton bone geometry & nominal strap priors (updated on skeleton bind)
         self.headShiftM: float = DEFAULT_HEAD_SHIFT
@@ -3459,6 +3384,43 @@ def _round_pos_int_clamp(val: float, lo: int, hi: int) -> int:
         return hi
     return iv
 
+def _build_banded_2x2_ab(
+    c_ee: np.ndarray,
+    c_ev: np.ndarray,
+    c_ve: np.ndarray,
+    c_vv: np.ndarray,
+) -> np.ndarray:
+    """Build unit-diagonal lower-banded matrix `ab` (4, 2*n) for gap-free 2x2 ZOH recurrence."""
+    n = int(c_ee.shape[0]) + 1
+    ab = np.zeros((4, 2 * n), dtype=np.float64, order="F")
+    ab[0, :] = 1.0
+    ab[2, 0 : 2 * n - 2 : 2] = -c_ee
+    ab[1, 1 : 2 * n - 1 : 2] = -c_ev
+    ab[3, 0 : 2 * n - 2 : 2] = -c_ve
+    ab[2, 1 : 2 * n - 1 : 2] = -c_vv
+    return ab
+
+
+def _run_banded_2x2_contiguous(
+    x_2d: np.ndarray,
+    ab: np.ndarray,
+    one_m_cee: np.ndarray,
+    neg_cve: np.ndarray,
+    rhs: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Solve gap-free 2x2 ZOH recurrence via compiled LAPACK `dtbtrs` (O(n), exact sequential)."""
+    n, d = x_2d.shape
+    if rhs is None or rhs.shape != (2 * n, d):
+        rhs = np.empty((2 * n, d), dtype=np.float64, order="F")
+    rhs[0] = x_2d[0]
+    rhs[1] = 0.0
+    uk = 0.5 * (x_2d[:-1] + x_2d[1:])
+    rhs[2::2] = one_m_cee[:, None] * uk
+    rhs[3::2] = neg_cve[:, None] * uk
+    z, _info = _lapack_dtbtrs(ab, rhs, uplo="L", trans="N", diag="U", overwrite_b=1)
+    return z[0::2]
+
+
 def _affine_scan_2x2_2d(
     x_2d: np.ndarray,
     is_gap: np.ndarray,
@@ -3467,7 +3429,7 @@ def _affine_scan_2x2_2d(
     c_ve: np.ndarray,
     c_vv: np.ndarray,
 ) -> np.ndarray:
-    """Exact O(log n) Hillis-Steele associative prefix scan for 2x2 ZOH filter.
+    """Exact O(n) LAPACK `dtbtrs` solver for 2x2 ZOH filter with NaN-safe gap resets.
 
     Computes for every column `c in 0..d-1` the exact FP64 recurrence:
       y[0] = x[0], v[0] = 0
@@ -3481,62 +3443,30 @@ def _affine_scan_2x2_2d(
     n, d = x_2d.shape
     if n <= 1 or d <= 0:
         return x_2d.copy()
-
-    m00 = np.empty(n, dtype=np.float64)
-    m01 = np.empty(n, dtype=np.float64)
-    m10 = np.empty(n, dtype=np.float64)
-    m11 = np.empty(n, dtype=np.float64)
-    r0 = np.empty((n, d), dtype=np.float64)
-    r1 = np.empty((n, d), dtype=np.float64)
-
-    m00[0] = 0.0
-    m01[0] = 0.0
-    m10[0] = 0.0
-    m11[0] = 0.0
-    r0[0] = x_2d[0]
-    r1[0] = 0.0
-
-    uk = 0.5 * (x_2d[:-1] + x_2d[1:])
-    gap_col = is_gap[:, None]
-
-    m00[1:] = np.where(is_gap, 0.0, c_ee)
-    m01[1:] = np.where(is_gap, 0.0, c_ev)
-    m10[1:] = np.where(is_gap, 0.0, c_ve)
-    m11[1:] = np.where(is_gap, 0.0, c_vv)
-    r0[1:] = np.where(gap_col, x_2d[1:], (1.0 - c_ee)[:, None] * uk)
-    r1[1:] = np.where(gap_col, 0.0, (-c_ve)[:, None] * uk)
-
-    stride = 1
-    while stride < n:
-        a00 = m00[:-stride]
-        a01 = m01[:-stride]
-        a10 = m10[:-stride]
-        a11 = m11[:-stride]
-        b00 = m00[stride:]
-        b01 = m01[stride:]
-        b10 = m10[stride:]
-        b11 = m11[stride:]
-        ar0 = r0[:-stride]
-        ar1 = r1[:-stride]
-        br0 = r0[stride:]
-        br1 = r1[stride:]
-
-        nr0 = b00[:, None] * ar0 + b01[:, None] * ar1 + br0
-        nr1 = b10[:, None] * ar0 + b11[:, None] * ar1 + br1
-        nm00 = b00 * a00 + b01 * a10
-        nm01 = b00 * a01 + b01 * a11
-        nm10 = b10 * a00 + b11 * a10
-        nm11 = b10 * a01 + b11 * a11
-
-        r0[stride:] = nr0
-        r1[stride:] = nr1
-        m00[stride:] = nm00
-        m01[stride:] = nm01
-        m10[stride:] = nm10
-        m11[stride:] = nm11
-        stride <<= 1
-
-    return r0
+    gaps = np.flatnonzero(is_gap)
+    if gaps.size == 0:
+        ab = _build_banded_2x2_ab(c_ee, c_ev, c_ve, c_vv)
+        return _run_banded_2x2_contiguous(x_2d, ab, 1.0 - c_ee, -c_ve)
+    out = np.empty((n, d), dtype=np.float64)
+    start = 0
+    for g in gaps:
+        end = int(g) + 1
+        if end - start <= 1:
+            out[start:end] = x_2d[start:end]
+        else:
+            ce = c_ee[start : end - 1]
+            cv = c_ve[start : end - 1]
+            ab = _build_banded_2x2_ab(ce, c_ev[start : end - 1], cv, c_vv[start : end - 1])
+            out[start:end] = _run_banded_2x2_contiguous(x_2d[start:end], ab, 1.0 - ce, -cv)
+        start = end
+    if n - start <= 1:
+        out[start:n] = x_2d[start:n]
+    else:
+        ce = c_ee[start : n - 1]
+        cv = c_ve[start : n - 1]
+        ab = _build_banded_2x2_ab(ce, c_ev[start : n - 1], cv, c_vv[start : n - 1])
+        out[start:n] = _run_banded_2x2_contiguous(x_2d[start:n], ab, 1.0 - ce, -cv)
+    return out
 
 def _damp2_coeffs_from_dt(
     dt: np.ndarray,
@@ -3628,6 +3558,30 @@ def _run_precomputed_zp_svf4_2d(
     c_ev_rev = c_ev[::-1]
     c_ve_rev = c_ve[::-1]
     c_vv_rev = c_vv[::-1]
+
+    # Fast gap-free path: build forward/backward banded matrices once and reuse across both stages
+    if not bool(is_gap.any()):
+        ab_fwd = _build_banded_2x2_ab(c_ee, c_ev, c_ve, c_vv)
+        ab_rev = _build_banded_2x2_ab(c_ee_rev, c_ev_rev, c_ve_rev, c_vv_rev)
+        om_fwd = 1.0 - c_ee
+        nv_fwd = -c_ve
+        om_rev = om_fwd[::-1]
+        nv_rev = nv_fwd[::-1]
+        rhs_fwd = np.empty((2 * n_ext, x_2d.shape[1]), dtype=np.float64, order="F")
+        rhs_bwd = np.empty((2 * n_ext, x_2d.shape[1]), dtype=np.float64, order="F")
+
+        # Stage 1: reflect -> forward -> backward
+        _reflection_pad_2d_inplace(x_2d, pad, m)
+        y1 = _run_banded_2x2_contiguous(x_2d, ab_fwd, om_fwd, nv_fwd, rhs_fwd)
+        y1 = _run_banded_2x2_contiguous(y1[::-1], ab_rev, om_rev, nv_rev, rhs_bwd)[::-1]
+
+        # Stage 2: re-reflect stage-1 interior -> forward -> backward
+        x_2d[pad : pad + m] = y1[pad : pad + m]
+        _reflection_pad_2d_inplace(x_2d, pad, m)
+        y2 = _run_banded_2x2_contiguous(x_2d, ab_fwd, om_fwd, nv_fwd, rhs_fwd)
+        y2 = _run_banded_2x2_contiguous(y2[::-1], ab_rev, om_rev, nv_rev, rhs_bwd)[::-1]
+        x_2d[:n_ext] = y2
+        return x_2d
 
     # Stage 1: reflect -> forward -> backward
     _reflection_pad_2d_inplace(x_2d, pad, m)
@@ -3725,18 +3679,17 @@ class _IngestAndZpCacheMixin:
         """Pose-thread 200 Hz live ingest from `HumanSkeleton` (Kotlin L1309-1440)."""
         if nowNs is None:
             nowNs = time.monotonic_ns()
-        pause_fn = getattr(skeleton, "getPauseTracking", None)
-        skel_paused = bool(pause_fn()) if callable(pause_fn) else bool(
-            getattr(skeleton, "_pauseTracking", False)
-        )
         if (
             (not self.enabled)
             or self.pausedForCalibration
             or self.pausedForTracking
             or self.hmdStabilizing
             or hmdStabilizingFlag
-            or skel_paused
         ):
+            self.aaNeedReset = True
+            return False
+        pause_fn = getattr(skeleton, "getPauseTracking", None)
+        if (bool(pause_fn()) if pause_fn is not None else bool(getattr(skeleton, "_pauseTracking", False))):
             self.aaNeedReset = True
             return False
         if not hasCleanResetFlag:
@@ -3744,8 +3697,8 @@ class _IngestAndZpCacheMixin:
 
         hip_t = getattr(skeleton, "hipTracker", None)
         waist_t = getattr(skeleton, "waistTracker", None)
-        hipLive = self.liveTracker(hip_t)
-        waistLive = self.liveTracker(waist_t)
+        hipLive = hip_t if (hip_t is not None and _tracker_send_data(hip_t)) else None
+        waistLive = waist_t if (waist_t is not None and _tracker_send_data(waist_t)) else None
         pelvis = hipLive or waistLive or hip_t or waist_t
         if pelvis is None:
             return False
@@ -3753,8 +3706,8 @@ class _IngestAndZpCacheMixin:
 
         chest_t = getattr(skeleton, "chestTracker", None)
         upper_chest_t = getattr(skeleton, "upperChestTracker", None)
-        chestLive = self.liveTracker(chest_t)
-        upperChestLive = self.liveTracker(upper_chest_t)
+        chestLive = chest_t if (chest_t is not None and _tracker_send_data(chest_t)) else None
+        upperChestLive = upper_chest_t if (upper_chest_t is not None and _tracker_send_data(upper_chest_t)) else None
         chest = chestLive or upperChestLive or chest_t or upper_chest_t
         if chest is None:
             return False
@@ -3778,42 +3731,38 @@ class _IngestAndZpCacheMixin:
         rUa = getattr(skeleton, "rightUpperArmTracker", None)
 
         hasSeparateWaist = waist is not None
+        opt0 = bool(getattr(pelvis, "isExternal6DofOpticalFlag", False))
+        opt1 = bool(getattr(waist, "isExternal6DofOpticalFlag", False)) if hasSeparateWaist else opt0
+        opt2 = bool(getattr(chest, "isExternal6DofOpticalFlag", False))
+        opt3 = bool(getattr(lTh, "isExternal6DofOpticalFlag", False))
+        opt4 = bool(getattr(rTh, "isExternal6DofOpticalFlag", False))
+        opt5 = bool(getattr(lSh, "isExternal6DofOpticalFlag", False))
+        opt6 = bool(getattr(rSh, "isExternal6DofOpticalFlag", False))
         if (
-            (_tracker_send_data(pelvis) and not _is_external_6dof_optical(pelvis) and bool(getattr(pelvis, "needReset", False)))
-            or (hasSeparateWaist and not _is_external_6dof_optical(waist) and bool(getattr(waist, "needReset", False)))
-            or (_tracker_send_data(chest) and not _is_external_6dof_optical(chest) and bool(getattr(chest, "needReset", False)))
-            or (_tracker_send_data(lTh) and not _is_external_6dof_optical(lTh) and bool(getattr(lTh, "needReset", False)))
-            or (_tracker_send_data(rTh) and not _is_external_6dof_optical(rTh) and bool(getattr(rTh, "needReset", False)))
-            or (_tracker_send_data(lSh) and not _is_external_6dof_optical(lSh) and bool(getattr(lSh, "needReset", False)))
-            or (_tracker_send_data(rSh) and not _is_external_6dof_optical(rSh) and bool(getattr(rSh, "needReset", False)))
+            (not opt0 and bool(getattr(pelvis, "needReset", False)) and _tracker_send_data(pelvis))
+            or (hasSeparateWaist and not opt1 and bool(getattr(waist, "needReset", False)))
+            or (not opt2 and bool(getattr(chest, "needReset", False)) and _tracker_send_data(chest))
+            or (not opt3 and bool(getattr(lTh, "needReset", False)) and _tracker_send_data(lTh))
+            or (not opt4 and bool(getattr(rTh, "needReset", False)) and _tracker_send_data(rTh))
+            or (not opt5 and bool(getattr(lSh, "needReset", False)) and _tracker_send_data(lSh))
+            or (not opt6 and bool(getattr(rSh, "needReset", False)) and _tracker_send_data(rSh))
         ):
             return False
 
         hasL = lUa is not None and (not bool(getattr(lUa, "needReset", False))) and _tracker_send_data(lUa)
         hasR = rUa is not None and (not bool(getattr(rUa, "needReset", False))) and _tracker_send_data(rUa)
 
-        optMask = 0
-        if _is_external_6dof_optical(pelvis):
-            optMask |= 1 << 0
-        if hasSeparateWaist:
-            if _is_external_6dof_optical(waist):
-                optMask |= 1 << 1
-        elif (optMask & (1 << 0)) != 0:
-            optMask |= 1 << 1
-        if _is_external_6dof_optical(chest):
-            optMask |= 1 << 2
-        if _is_external_6dof_optical(lTh):
-            optMask |= 1 << 3
-        if _is_external_6dof_optical(rTh):
-            optMask |= 1 << 4
-        if _is_external_6dof_optical(lSh):
-            optMask |= 1 << 5
-        if _is_external_6dof_optical(rSh):
-            optMask |= 1 << 6
-        if hasL and _is_external_6dof_optical(lUa):
-            optMask |= 1 << 7
-        if hasR and _is_external_6dof_optical(rUa):
-            optMask |= 1 << 8
+        optMask = (
+            (1 if opt0 else 0)
+            | (2 if opt1 else 0)
+            | (4 if opt2 else 0)
+            | (8 if opt3 else 0)
+            | (16 if opt4 else 0)
+            | (32 if opt5 else 0)
+            | (64 if opt6 else 0)
+            | (128 if (hasL and bool(getattr(lUa, "isExternal6DofOpticalFlag", False))) else 0)
+            | (256 if (hasR and bool(getattr(rUa, "isExternal6DofOpticalFlag", False))) else 0)
+        )
         self.latestOpticalSlotMask = optMask
 
         # Pack 9 physical IMU slots without allocating arrays or lists
@@ -3934,38 +3883,52 @@ class _IngestAndZpCacheMixin:
     def packSkeletonTracker(self, slot: int, tracker: Any, nowNs: int) -> None:
         """Pack one physical IMU tracker into ingest scratch buffers (Kotlin L1447-1473)."""
         if (
-            (not _tracker_send_data(tracker))
-            or (not _is_physical_imu_with_accel(tracker))
-            or (not bool(getattr(tracker, "accelPolarityTrusted", True)))
+            tracker is None
+            or not _tracker_send_data(tracker)
+            or not bool(getattr(tracker, "isPhysicalImuWithAccelFlag", False))
+            or not bool(getattr(tracker, "accelPolarityTrusted", True))
         ):
             self.ingFreshScratch[slot] = False
             return
         q = tracker.getPhysicsRotation()
         acc = tracker.getAcceleration()
         rh = getattr(tracker, "resetsHandler", None)
-        if rh is not None and hasattr(rh, "getWorldAdjustedAccel"):
-            aW = rh.getWorldAdjustedAccel(acc)
+        if rh is not None:
+            fn = getattr(rh, "getWorldAdjustedAccel", None)
+            aW = fn(acc) if fn is not None else acc
         else:
             aW = acc
-        ageMs = self.trackerAgeMs(tracker, nowNs)
+        ldt = int(getattr(tracker, "lastDataTickNs", 0))
+        ageMs = ((nowNs - ldt) * 1e-6) if (ldt > 0 and nowNs > ldt) else 0.0
+        qx = float(q.x)
+        qy = float(q.y)
+        qz = float(q.z)
+        qw = float(q.w)
+        qn2 = qx * qx + qy * qy + qz * qz + qw * qw
+        ax = float(aW.x)
+        ay = float(aW.y)
+        az = float(aW.z)
         ok = (
             ageMs <= _hard_packet_age_ms(tracker)
-            and isFiniteNonZeroQuat(q)
-            and isFiniteVec3(aW)
+            and math.isfinite(qn2)
+            and qn2 > 1e-24
+            and math.isfinite(ax)
+            and math.isfinite(ay)
+            and math.isfinite(az)
         )
         self.ingFreshScratch[slot] = ok
         if ok:
             qOff = slot * 4
             ingQ4 = self.ingQ4Scratch
-            ingQ4[qOff + 0] = float(q.x)
-            ingQ4[qOff + 1] = float(q.y)
-            ingQ4[qOff + 2] = float(q.z)
-            ingQ4[qOff + 3] = float(q.w)
+            ingQ4[qOff] = qx
+            ingQ4[qOff + 1] = qy
+            ingQ4[qOff + 2] = qz
+            ingQ4[qOff + 3] = qw
             aOff = slot * 3
             ingAcc = self.ingAccScratch
-            ingAcc[aOff + 0] = float(aW.x)
-            ingAcc[aOff + 1] = float(aW.y)
-            ingAcc[aOff + 2] = float(aW.z)
+            ingAcc[aOff] = ax
+            ingAcc[aOff + 1] = ay
+            ingAcc[aOff + 2] = az
 
     def mirrorSlotToAbsent(self, dstSlot: int, srcSlot: int) -> None:
         """Mirror an active slot into an absent topology slot (Kotlin L1475-1479)."""
@@ -4051,23 +4014,63 @@ class _IngestAndZpCacheMixin:
         ingFresh = self.ingFreshScratch
         ingQ4 = self.ingQ4Scratch
         ingAcc = self.ingAccScratch
-        for k in range(NUM_IMUS):
-            qOff = k * 4
-            aOff = k * 3
-            ok = (
-                (fresh9 is None or bool(fresh9[k]))
-                and _is_finite_quat4(qImuXyzw9x4, qOff)
-                and _is_finite_vec3_arr(aWorld9x3, aOff)
-            )
-            ingFresh[k] = ok
-            if ok:
-                ingQ4[qOff + 0] = float(qImuXyzw9x4[qOff + 0])
-                ingQ4[qOff + 1] = float(qImuXyzw9x4[qOff + 1])
-                ingQ4[qOff + 2] = float(qImuXyzw9x4[qOff + 2])
-                ingQ4[qOff + 3] = float(qImuXyzw9x4[qOff + 3])
-                ingAcc[aOff + 0] = float(aWorld9x3[aOff + 0])
-                ingAcc[aOff + 1] = float(aWorld9x3[aOff + 1])
-                ingAcc[aOff + 2] = float(aWorld9x3[aOff + 2])
+        if (
+            isinstance(qImuXyzw9x4, np.ndarray)
+            and isinstance(aWorld9x3, np.ndarray)
+            and qImuXyzw9x4.size >= 36
+            and aWorld9x3.size >= 27
+        ):
+            q_flat = qImuXyzw9x4[:36]
+            a_flat = aWorld9x3[:27]
+            if (
+                (fresh9 is None or (isinstance(fresh9, np.ndarray) and bool(fresh9[:9].all())))
+                and bool(np.isfinite(q_flat).all())
+                and bool(np.isfinite(a_flat).all())
+            ):
+                q9 = q_flat.reshape((9, 4))
+                qn2 = (q9 * q9).sum(axis=1)
+                if float(qn2.min()) > 1e-24:
+                    ingFresh[:] = True
+                    ingQ4[:] = q_flat
+                    ingAcc[:] = a_flat
+                else:
+                    ok9 = qn2 > 1e-24
+                    ingFresh[:] = ok9
+                    if bool(ok9.any()):
+                        self._ingQ4_9x4[ok9] = q9[ok9]
+                        self._ingAcc_9x3[ok9] = a_flat.reshape((9, 3))[ok9]
+            else:
+                q9 = q_flat.reshape((9, 4))
+                a9 = a_flat.reshape((9, 3))
+                qn2 = (q9 * q9).sum(axis=1)
+                ok9 = np.isfinite(qn2) & (qn2 > 1e-24) & np.isfinite(a9).all(axis=1)
+                if fresh9 is not None:
+                    ok9 &= np.asarray(fresh9[:9], dtype=np.bool_)
+                ingFresh[:] = ok9
+                if bool(ok9.all()):
+                    ingQ4[:] = q_flat
+                    ingAcc[:] = a_flat
+                elif bool(ok9.any()):
+                    self._ingQ4_9x4[ok9] = q9[ok9]
+                    self._ingAcc_9x3[ok9] = a9[ok9]
+        else:
+            for k in range(NUM_IMUS):
+                qOff = k * 4
+                aOff = k * 3
+                ok = (
+                    (fresh9 is None or bool(fresh9[k]))
+                    and _is_finite_quat4(qImuXyzw9x4, qOff)
+                    and _is_finite_vec3_arr(aWorld9x3, aOff)
+                )
+                ingFresh[k] = ok
+                if ok:
+                    ingQ4[qOff + 0] = float(qImuXyzw9x4[qOff + 0])
+                    ingQ4[qOff + 1] = float(qImuXyzw9x4[qOff + 1])
+                    ingQ4[qOff + 2] = float(qImuXyzw9x4[qOff + 2])
+                    ingQ4[qOff + 3] = float(qImuXyzw9x4[qOff + 3])
+                    ingAcc[aOff + 0] = float(aWorld9x3[aOff + 0])
+                    ingAcc[aOff + 1] = float(aWorld9x3[aOff + 1])
+                    ingAcc[aOff + 2] = float(aWorld9x3[aOff + 2])
         if mode6T:
             self.mirrorSlotToAbsent(1, 0)
         if not hasLeftArm:
@@ -4075,48 +4078,70 @@ class _IngestAndZpCacheMixin:
         if not hasRightArm:
             self.mirrorSlotToAbsent(8, 2)
 
-        hOk = natOk and _is_finite_vec3_arr(pHmd3, 0) and _is_finite_quat4(qHmdXyzw4, 0)
-        if hOk:
-            hPos = self.ingHmdPosScratch
-            hPos[0] = float(pHmd3[0])
-            hPos[1] = float(pHmd3[1])
-            hPos[2] = float(pHmd3[2])
-            hQ4 = self.ingHmdQ4Scratch
-            hQ4[0] = float(qHmdXyzw4[0])
-            hQ4[1] = float(qHmdXyzw4[1])
-            hQ4[2] = float(qHmdXyzw4[2])
-            hQ4[3] = float(qHmdXyzw4[3])
+        hOk = False
+        if natOk:
+            px = float(pHmd3[0])
+            py = float(pHmd3[1])
+            pz = float(pHmd3[2])
+            qx = float(qHmdXyzw4[0])
+            qy = float(qHmdXyzw4[1])
+            qz = float(qHmdXyzw4[2])
+            qw = float(qHmdXyzw4[3])
+            qn2 = qx * qx + qy * qy + qz * qz + qw * qw
+            if (
+                math.isfinite(px)
+                and math.isfinite(py)
+                and math.isfinite(pz)
+                and math.isfinite(qn2)
+                and qn2 > 1e-24
+            ):
+                hOk = True
+                hPos = self.ingHmdPosScratch
+                hPos[0] = px
+                hPos[1] = py
+                hPos[2] = pz
+                hQ4 = self.ingHmdQ4Scratch
+                hQ4[0] = qx
+                hQ4[1] = qy
+                hQ4[2] = qz
+                hQ4[3] = qw
 
-        hScratch = self.ingHandPosScratch
+        duePushNow = (
+            self.pendingRcJump
+            or self.lastPushNs == 0
+            or (nowNs - self.lastPushNs) >= PUSH_INTERVAL_NS
+        )
         lhValid = False
-        if lHandOk and pLeftHand3 is not None and _is_finite_vec3_arr(pLeftHand3, 0):
-            lx = float(pLeftHand3[0])
-            ly = float(pLeftHand3[1])
-            lz = float(pLeftHand3[2])
-            if lx * lx + ly * ly + lz * lz > 1e-8:
-                hScratch[0] = lx
-                hScratch[1] = ly
-                hScratch[2] = lz
-                lhValid = True
-        if not lhValid:
-            hScratch[0] = 0.0
-            hScratch[1] = 0.0
-            hScratch[2] = 0.0
-
         rhValid = False
-        if rHandOk and pRightHand3 is not None and _is_finite_vec3_arr(pRightHand3, 0):
-            rx = float(pRightHand3[0])
-            ry = float(pRightHand3[1])
-            rz = float(pRightHand3[2])
-            if rx * rx + ry * ry + rz * rz > 1e-8:
-                hScratch[3] = rx
-                hScratch[4] = ry
-                hScratch[5] = rz
-                rhValid = True
-        if not rhValid:
-            hScratch[3] = 0.0
-            hScratch[4] = 0.0
-            hScratch[5] = 0.0
+        if duePushNow:
+            hScratch = self.ingHandPosScratch
+            if lHandOk and pLeftHand3 is not None:
+                lx = float(pLeftHand3[0])
+                ly = float(pLeftHand3[1])
+                lz = float(pLeftHand3[2])
+                if math.isfinite(lx) and math.isfinite(ly) and math.isfinite(lz) and (lx * lx + ly * ly + lz * lz > 1e-8):
+                    hScratch[0] = lx
+                    hScratch[1] = ly
+                    hScratch[2] = lz
+                    lhValid = True
+            if not lhValid:
+                hScratch[0] = 0.0
+                hScratch[1] = 0.0
+                hScratch[2] = 0.0
+
+            if rHandOk and pRightHand3 is not None:
+                rx = float(pRightHand3[0])
+                ry = float(pRightHand3[1])
+                rz = float(pRightHand3[2])
+                if math.isfinite(rx) and math.isfinite(ry) and math.isfinite(rz) and (rx * rx + ry * ry + rz * rz > 1e-8):
+                    hScratch[3] = rx
+                    hScratch[4] = ry
+                    hScratch[5] = rz
+                    rhValid = True
+            if not rhValid:
+                hScratch[3] = 0.0
+                hScratch[4] = 0.0
+                hScratch[5] = 0.0
 
         return self.ingestInternal(
             nowNs, mode6T, hasLeftArm, hasRightArm, hOk, lhValid, rhValid, pauseFlag
@@ -4153,8 +4178,6 @@ class _IngestAndZpCacheMixin:
         hmdJump = False
         ingHmdPos = self.ingHmdPosScratch
         ingHmdQ4 = self.ingHmdQ4Scratch
-        prevRawHmdPos = self.prevRawHmdPos
-        prevRawHmdQ4 = self.prevRawHmdQ4
         if natOk:
             hx0 = float(ingHmdPos[0])
             hy0 = float(ingHmdPos[1])
@@ -4164,21 +4187,28 @@ class _IngestAndZpCacheMixin:
             hqz0 = float(ingHmdQ4[2])
             hqw0 = float(ingHmdQ4[3])
             if self.hasPrevRawHmd:
-                dx = hx0 - float(prevRawHmdPos[0])
-                dy = hy0 - float(prevRawHmdPos[1])
-                dz = hz0 - float(prevRawHmdPos[2])
-                dp = math.sqrt(dx * dx + dy * dy + dz * dz)
-                dq = quatAngleDeg(
-                    hqx0,
-                    hqy0,
-                    hqz0,
-                    hqw0,
-                    float(prevRawHmdQ4[0]),
-                    float(prevRawHmdQ4[1]),
-                    float(prevRawHmdQ4[2]),
-                    float(prevRawHmdQ4[3]),
-                )
-                if dp < 1e-7 and dq < 1e-7:
+                px0, py0, pz0 = self._hmdPrevPosTuple
+                dx = hx0 - px0
+                dy = hy0 - py0
+                dz = hz0 - pz0
+                dp2 = dx * dx + dy * dy + dz * dz
+                pqx, pqy, pqz, pqw = self._hmdPrevQ4Tuple
+                # Fast geodesic angle deg matching quatAngleDeg
+                na = math.sqrt(hqx0 * hqx0 + hqy0 * hqy0 + hqz0 * hqz0 + hqw0 * hqw0)
+                nb = math.sqrt(pqx * pqx + pqy * pqy + pqz * pqz + pqw * pqw)
+                if na > 1e-12 and nb > 1e-12:
+                    ia = 1.0 / na
+                    ib = 1.0 / nb
+                    ax, ay, az, aw = hqx0 * ia, hqy0 * ia, hqz0 * ia, hqw0 * ia
+                    bx, by, bz, bw = pqx * ib, pqy * ib, pqz * ib, pqw * ib
+                    rw = abs(aw * bw + ax * bx + ay * by + az * bz)
+                    rx = aw * bx - ax * bw - ay * bz + az * by
+                    ry = aw * by + ax * bz - ay * bw - az * bx
+                    rz = aw * bz - ax * by + ay * bx - az * bw
+                    dq = 2.0 * math.atan2(math.sqrt(rx * rx + ry * ry + rz * rz), rw) * RAD_TO_DEG
+                else:
+                    dq = 0.0
+                if dp2 < 1e-14 and dq < 1e-7:
                     if (not gapJump) and dt > 0.0:
                         acc_s = self.hmdFrozenAccumS + dt
                         self.hmdFrozenAccumS = 10.0 if acc_s > 10.0 else acc_s
@@ -4186,13 +4216,17 @@ class _IngestAndZpCacheMixin:
                         self.hmdFrozenAccumS = 0.0
                 else:
                     self.hmdFrozenAccumS = 0.0
-                if dp > 0.25 or dq > 30.0:
+                if dp2 > 0.0625 or dq > 30.0:
                     hmdJump = True
             else:
                 self.hmdFrozenAccumS = 0.0
+            self._hmdPrevPosTuple = (hx0, hy0, hz0)
+            self._hmdPrevQ4Tuple = (hqx0, hqy0, hqz0, hqw0)
+            prevRawHmdPos = self.prevRawHmdPos
             prevRawHmdPos[0] = hx0
             prevRawHmdPos[1] = hy0
             prevRawHmdPos[2] = hz0
+            prevRawHmdQ4 = self.prevRawHmdQ4
             prevRawHmdQ4[0] = hqx0
             prevRawHmdQ4[1] = hqy0
             prevRawHmdQ4[2] = hqz0
@@ -4210,26 +4244,50 @@ class _IngestAndZpCacheMixin:
         lastFreshHmdPos = self.lastFreshHmdPos
         lastFreshHmdQ4 = self.lastFreshHmdQ4
         if natOk and not hmdFrozen:
-            lastFreshHmdPos[0] = float(ingHmdPos[0])
-            lastFreshHmdPos[1] = float(ingHmdPos[1])
-            lastFreshHmdPos[2] = float(ingHmdPos[2])
-            _normalize_quat4_into(ingHmdQ4, 0, lastFreshHmdQ4, 0)
+            lastFreshHmdPos[0] = hx0
+            lastFreshHmdPos[1] = hy0
+            lastFreshHmdPos[2] = hz0
+            hn = math.sqrt(hqx0 * hqx0 + hqy0 * hqy0 + hqz0 * hqz0 + hqw0 * hqw0)
+            if hn > 1e-12:
+                ih = 1.0 / hn
+                lastFreshHmdQ4[0] = hqx0 * ih
+                lastFreshHmdQ4[1] = hqy0 * ih
+                lastFreshHmdQ4[2] = hqz0 * ih
+                lastFreshHmdQ4[3] = hqw0 * ih
+            else:
+                lastFreshHmdQ4[0] = 0.0
+                lastFreshHmdQ4[1] = 0.0
+                lastFreshHmdQ4[2] = 0.0
+                lastFreshHmdQ4[3] = 1.0
             self.hasLastFreshHmd = True
 
-        freshMask = 0
         ingFresh = self.ingFreshScratch
         ingQ4 = self.ingQ4Scratch
         ingAcc = self.ingAccScratch
         lastFreshQ4 = self.lastFreshQ4
         lastFreshAcc3 = self.lastFreshAcc3
-        for k in range(NUM_IMUS):
-            if ingFresh[k]:
-                freshMask |= 1 << k
-                _normalize_quat4_into(ingQ4, k * 4, lastFreshQ4, k * 4)
-                aOff = k * 3
-                lastFreshAcc3[aOff + 0] = float(ingAcc[aOff + 0])
-                lastFreshAcc3[aOff + 1] = float(ingAcc[aOff + 1])
-                lastFreshAcc3[aOff + 2] = float(ingAcc[aOff + 2])
+        if bool(ingFresh.all()):
+            freshMask = 0x1FF
+            q9 = self._ingQ4_9x4
+            sq9 = self._qSqBuf10[:9]
+            np.multiply(q9, q9, out=sq9)
+            n9 = np.sqrt(sq9.sum(axis=1))
+            if float(n9.min()) > 1e-12:
+                np.divide(q9, n9[:, None], out=self._lastFreshQ4_9x4)
+            else:
+                good9 = n9 > 1e-12
+                q_norm = q9 / np.where(good9, n9, 1.0)[:, None]
+                q_norm[~good9] = (0.0, 0.0, 0.0, 1.0)
+                self._lastFreshQ4_9x4[:] = q_norm
+            lastFreshAcc3[:] = ingAcc
+        else:
+            freshMask = 0
+            for k in range(NUM_IMUS):
+                if ingFresh[k]:
+                    freshMask |= 1 << k
+                    _normalize_quat4_into(ingQ4, k * 4, lastFreshQ4, k * 4)
+                    aOff = k * 3
+                    lastFreshAcc3[aOff : aOff + 3] = ingAcc[aOff : aOff + 3]
 
         self.lastFreshValidMask = freshMask
         self.lastTopology6T = mode6T
@@ -4251,79 +4309,33 @@ class _IngestAndZpCacheMixin:
             self.pendingYawDeltaHwCapture = False
             self.pendingResetSlotIdx = -1
 
-        # Pack 70 scalar AA channels (27 acc + 3 hmdPos + 36 hemisphere-aligned imuQ + 4 hmdQ)
+        # Pack 70 AA channels (27 acc + 3 hmdPos + 36 hemisphere-aligned imuQ + 4 hmdQ)
         xNow = self.ingXNow70
-        for c in range(27):
-            xNow[c] = float(lastFreshAcc3[c])
-        xNow[27] = float(lastFreshHmdPos[0])
-        xNow[28] = float(lastFreshHmdPos[1])
-        xNow[29] = float(lastFreshHmdPos[2])
+        xNow[:27] = lastFreshAcc3
+        xNow[27:30] = lastFreshHmdPos
+        xNow[30:66] = lastFreshQ4
+        xNow[66:70] = lastFreshHmdQ4
 
         resetFilter = discont or self.aaNeedReset
         aaPrevQ = a.aaPrevQ
-        for k in range(NUM_IMUS):
-            qOff = k * 4
-            qx = float(lastFreshQ4[qOff + 0])
-            qy = float(lastFreshQ4[qOff + 1])
-            qz = float(lastFreshQ4[qOff + 2])
-            qw = float(lastFreshQ4[qOff + 3])
-            if not resetFilter:
-                dot = (
-                    qx * float(aaPrevQ[qOff + 0])
-                    + qy * float(aaPrevQ[qOff + 1])
-                    + qz * float(aaPrevQ[qOff + 2])
-                    + qw * float(aaPrevQ[qOff + 3])
-                )
-                if dot < 0.0:
-                    qx = -qx
-                    qy = -qy
-                    qz = -qz
-                    qw = -qw
-            aaPrevQ[qOff + 0] = qx
-            aaPrevQ[qOff + 1] = qy
-            aaPrevQ[qOff + 2] = qz
-            aaPrevQ[qOff + 3] = qw
-            dst = 30 + qOff
-            xNow[dst + 0] = qx
-            xNow[dst + 1] = qy
-            xNow[dst + 2] = qz
-            xNow[dst + 3] = qw
-
-        hqx = float(lastFreshHmdQ4[0])
-        hqy = float(lastFreshHmdQ4[1])
-        hqz = float(lastFreshHmdQ4[2])
-        hqw = float(lastFreshHmdQ4[3])
+        q10_now = self._xNowQ10
+        q10_prev = aaPrevQ.reshape((10, 4))
         if not resetFilter:
-            dot = (
-                hqx * float(aaPrevQ[36])
-                + hqy * float(aaPrevQ[37])
-                + hqz * float(aaPrevQ[38])
-                + hqw * float(aaPrevQ[39])
-            )
-            if dot < 0.0:
-                hqx = -hqx
-                hqy = -hqy
-                hqz = -hqz
-                hqw = -hqw
-        aaPrevQ[36] = hqx
-        aaPrevQ[37] = hqy
-        aaPrevQ[38] = hqz
-        aaPrevQ[39] = hqw
-        xNow[66] = hqx
-        xNow[67] = hqy
-        xNow[68] = hqz
-        xNow[69] = hqw
+            np.multiply(q10_now, q10_prev, out=self._qSqBuf10)
+            dots = self._qSqBuf10.sum(axis=1)
+            if float(dots.min()) < 0.0:
+                flip = dots < 0.0
+                q10_now[flip] = -q10_now[flip]
+        q10_prev[:] = q10_now
 
-        # Step exact 12 Hz 2nd-order Butterworth AA LPF (scalar FP64, zero tiny NumPy ops)
+        # Step exact 12 Hz 2nd-order Butterworth AA LPF (zero-alloc in-place 70-ch FP64)
         aaY = a.aaY
         aaV = a.aaV
         aaPrevX = a.aaPrevX
         if resetFilter:
-            for c in range(AA_CHANNELS):
-                xv = float(xNow[c])
-                aaY[c] = xv
-                aaV[c] = 0.0
-                aaPrevX[c] = xv
+            aaY[:] = xNow
+            aaV[:] = 0.0
+            aaPrevX[:] = xNow
             self.aaNeedReset = False
         else:
             dtC = 1e-6 if dt < 1e-6 else (GAP_RESET_S if dt > GAP_RESET_S else dt)
@@ -4340,14 +4352,20 @@ class _IngestAndZpCacheMixin:
             cEv = self.cachedCEv
             cVe = self.cachedCVe
             cVv = self.cachedCVv
-            for c in range(AA_CHANNELS):
-                xNew = float(xNow[c])
-                uk = 0.5 * (float(aaPrevX[c]) + xNew)
-                e0 = float(aaY[c]) - uk
-                v0 = float(aaV[c])
-                aaY[c] = uk + cEe * e0 + cEv * v0
-                aaV[c] = cVe * e0 + cVv * v0
-                aaPrevX[c] = xNew
+            uk = self._aaUk70
+            e0 = self._aaE070
+            tmp = self._aaTmp70
+            np.add(aaPrevX, xNow, out=uk)
+            uk *= 0.5
+            np.subtract(aaY, uk, out=e0)
+            np.multiply(cEe, e0, out=aaY)
+            np.multiply(cEv, aaV, out=tmp)
+            aaY += tmp
+            aaY += uk
+            np.multiply(cVe, e0, out=tmp)
+            aaV *= cVv
+            aaV += tmp
+            aaPrevX[:] = xNow
 
         self.poolBadBase = self.poolBadBase or badBase
         self.poolDiscont = self.poolDiscont or discont
@@ -4396,84 +4414,37 @@ class _IngestAndZpCacheMixin:
         hasLeftArm: bool,
         hasRightArm: bool,
     ) -> None:
-        """50 Hz Seqlock SPSC push (Kotlin L1806-1998, pure scalar FP64)."""
-        seq = int(_get_atomic(self.writeCommitSeq))
-        _set_atomic(self, "writeStartSeq", seq + 1)
+        """50 Hz Seqlock SPSC push (Kotlin L1806-1998)."""
+        seq = self.writeCommitSeq._value
+        self.writeStartSeq.set(seq + 1)
         idx = seq & RING_MASK
         tSim = (nowNs - self.firstTickNs) * 1e-9
         a.ringTSec[idx] = tSim
 
         aaY = a.aaY
-        ringAcc = a.ringImuAcc
         accBase = idx * 27
-        for c in range(27):
-            ringAcc[accBase + c] = float(aaY[c])
+        a.ringImuAcc[accBase : accBase + 27] = aaY[:27]
 
-        ringQ3 = a.ringImuQ3
-        qBase = idx * 27
-        for k in range(NUM_IMUS):
-            src = 30 + k * 4
-            qx = float(aaY[src + 0])
-            qy = float(aaY[src + 1])
-            qz = float(aaY[src + 2])
-            qw = float(aaY[src + 3])
-            n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-            if n > 1e-12:
-                inv = 1.0 / n
-                qx *= inv
-                qy *= inv
-                qz *= inv
-                qw *= inv
-            else:
-                qx = 0.0
-                qy = 0.0
-                qz = 0.0
-                qw = 1.0
-            if qw < 0.0:
-                qx = -qx
-                qy = -qy
-                qz = -qz
-            dst = qBase + k * 3
-            ringQ3[dst + 0] = qx
-            ringQ3[dst + 1] = qy
-            ringQ3[dst + 2] = qz
+        q10 = aaY[30:70].reshape((10, 4))
+        n10 = np.sqrt(np.einsum("ij,ij->i", q10, q10))
+        good10 = n10 > 1e-12
+        if bool(good10.all()):
+            qn10 = q10 / n10[:, None]
+        else:
+            qn10 = np.divide(q10, np.where(good10, n10, 1.0)[:, None])
+            qn10[~good10] = (0.0, 0.0, 0.0, 1.0)
+        neg_w = qn10[:, 3] < 0.0
+        if bool(neg_w.any()):
+            qn10[neg_w] = -qn10[neg_w]
+        a.ringImuQ3[accBase : accBase + 27] = qn10[:9, :3].ravel()
 
         hBase = idx * 3
-        ringHmdPos = a.ringHmdPos
-        ringHmdPos[hBase + 0] = float(aaY[27])
-        ringHmdPos[hBase + 1] = float(aaY[28])
-        ringHmdPos[hBase + 2] = float(aaY[29])
-
-        hqx = float(aaY[66])
-        hqy = float(aaY[67])
-        hqz = float(aaY[68])
-        hqw = float(aaY[69])
-        hn = math.sqrt(hqx * hqx + hqy * hqy + hqz * hqz + hqw * hqw)
-        if hn > 1e-12:
-            inv = 1.0 / hn
-            hqx *= inv
-            hqy *= inv
-            hqz *= inv
-            hqw *= inv
-        else:
-            hqx = 0.0
-            hqy = 0.0
-            hqz = 0.0
-            hqw = 1.0
-        if hqw < 0.0:
-            hqx = -hqx
-            hqy = -hqy
-            hqz = -hqz
-        ringHmdQ3 = a.ringHmdQ3
-        ringHmdQ3[hBase + 0] = hqx
-        ringHmdQ3[hBase + 1] = hqy
-        ringHmdQ3[hBase + 2] = hqz
+        a.ringHmdPos[hBase : hBase + 3] = aaY[27:30]
+        a.ringHmdQ3[hBase : hBase + 3] = qn10[9, :3]
 
         handBase = idx * 6
-        ringHandPos = a.ringHandPos
         ingHand = self.ingHandPosScratch
-        for c in range(6):
-            ringHandPos[handBase + c] = float(ingHand[c])
+        a.ringHandPos[handBase : handBase + 6] = ingHand[:6]
 
         # G1: Per-hand 50 Hz bit-identical optical freeze detector
         prevHandNs = self.prevHandPushNs
@@ -4724,47 +4695,44 @@ class _IngestAndZpCacheMixin:
     # -----------------------------------------------------------------------
 
     def checkAbortActive(self) -> bool:
-        return self.checkAbort(self.curSolvePaced, self.curSolveEpoch, self.curSolveStartSeq)
+        if not self.curSolvePaced:
+            return (
+                self.solveEpoch._value != self.curSolveEpoch
+                or (self.writeStartSeq._value - self.curSolveStartSeq) >= (RING_CAP - GUARD_SLOTS)
+            )
+        return self.checkAbort(True, self.curSolveEpoch, self.curSolveStartSeq)
 
     def checkAbortActiveNow(self) -> bool:
-        return self.checkAbortNow(self.curSolvePaced, self.curSolveEpoch, self.curSolveStartSeq)
+        if not self.curSolvePaced:
+            return (
+                self.solveEpoch._value != self.curSolveEpoch
+                or (self.writeStartSeq._value - self.curSolveStartSeq) >= (RING_CAP - GUARD_SLOTS)
+            )
+        return self.checkAbortNow(True, self.curSolveEpoch, self.curSolveStartSeq)
 
     def isRingOverwritten(self, startSeq: int) -> bool:
-        return (int(_get_atomic(self.writeStartSeq)) - startSeq) >= (RING_CAP - GUARD_SLOTS)
+        return (self.writeStartSeq._value - startSeq) >= (RING_CAP - GUARD_SLOTS)
 
     def checkAbort(self, paced: bool, epoch: int, startSeq: int) -> bool:
         """Direct-clock abort & cooperative pacing check (Kotlin L2108-2118)."""
         if not paced:
             return (
-                int(_get_atomic(self.solveEpoch)) != epoch
-                or self.isRingOverwritten(startSeq)
+                self.solveEpoch._value != epoch
+                or (self.writeStartSeq._value - startSeq) >= (RING_CAP - GUARD_SLOTS)
             )
-        if self.isRingOverwritten(startSeq):
+        if (self.writeStartSeq._value - startSeq) >= (RING_CAP - GUARD_SLOTS):
             return True
         pacer = getattr(self, "pacer", None)
         if pacer is None:
-            return int(_get_atomic(self.solveEpoch)) != epoch
+            return self.solveEpoch._value != epoch
         yieldsBefore = pacer.yieldCount
         if pacer.maybeYieldNow(self.solveEpoch):
             return True
-        return pacer.yieldCount != yieldsBefore and self.isRingOverwritten(startSeq)
+        return pacer.yieldCount != yieldsBefore and (self.writeStartSeq._value - startSeq) >= (RING_CAP - GUARD_SLOTS)
 
     def checkAbortNow(self, paced: bool, epoch: int, startSeq: int) -> bool:
         """Direct-clock abort & cooperative pacing check for outer loops (Kotlin L2125-2135)."""
-        if not paced:
-            return (
-                int(_get_atomic(self.solveEpoch)) != epoch
-                or self.isRingOverwritten(startSeq)
-            )
-        if self.isRingOverwritten(startSeq):
-            return True
-        pacer = getattr(self, "pacer", None)
-        if pacer is None:
-            return int(_get_atomic(self.solveEpoch)) != epoch
-        yieldsBefore = pacer.yieldCount
-        if pacer.maybeYieldNow(self.solveEpoch):
-            return True
-        return pacer.yieldCount != yieldsBefore and self.isRingOverwritten(startSeq)
+        return self.checkAbort(paced, epoch, startSeq)
 
     def ringIdx(self, seq: int) -> int:
         return int(seq) & RING_MASK
@@ -5325,13 +5293,70 @@ class _IngestAndZpCacheMixin:
         paced: bool,
         startSeq: int,
     ) -> bool:
-        """Stream one tracker (`slot in 0..8`) through 4.2 Hz `zpSVF4` + `d2` -> 25 Hz `dstBuf` (Kotlin L2851-2936).
-
-        Vectorizes all 12 channels `(a_f[3], R[9])` simultaneously per clean
-        sub-segment using the exact precomputed `(dtC, exp(-wn * dtC))` scan.
-        """
+        """Stream one tracker (`slot in 0..8`) through 4.2 Hz `zpSVF4` + `d2` -> 25 Hz `dstBuf` (Kotlin L2851-2936)."""
         if nSeg <= 0:
             return True
+        cache = getattr(self, "_solveTrkCache", None)
+        if cache is not None:
+            cached = cache.get((segSeq0, nSeg, slot))
+            if cached is not None:
+                if paced and self.checkAbort(paced, epoch, startSeq):
+                    return False
+                dstBuf[: cached.size] = cached
+                return True
+        nCache = (nSeg + 1) >> 1
+        out_arr = self._streamSlotsToCacheArrays(
+            a, segSeq0, nSeg, dtMed, (slot,), epoch, paced, startSeq
+        )
+        if out_arr is None:
+            return False
+        flat = np.ascontiguousarray(out_arr[0]).ravel()
+        dstBuf[: nCache * 12] = flat
+        if cache is not None:
+            cache[(segSeq0, nSeg, slot)] = flat
+        return True
+
+    def _prestreamSegmentTrackers(
+        self,
+        a: Any,
+        segSeq0: int,
+        nSeg: int,
+        dtMed: float,
+        slots: tuple[int, ...],
+        epoch: int,
+        paced: bool,
+        startSeq: int,
+    ) -> bool:
+        """Batch-stream all active tracker slots for one segment in a single zpSVF4 pass."""
+        cache = getattr(self, "_solveTrkCache", None)
+        if cache is None or nSeg <= 0 or not slots:
+            return True
+        missing = tuple(s for s in slots if (segSeq0, nSeg, s) not in cache)
+        if not missing:
+            return True
+        out_all = self._streamSlotsToCacheArrays(
+            a, segSeq0, nSeg, dtMed, missing, epoch, paced, startSeq
+        )
+        if out_all is None:
+            return False
+        for si, slot in enumerate(missing):
+            cache[(segSeq0, nSeg, slot)] = np.ascontiguousarray(out_all[si]).ravel()
+        return True
+
+    def _streamSlotsToCacheArrays(
+        self,
+        a: Any,
+        segSeq0: int,
+        nSeg: int,
+        dtMed: float,
+        slots: tuple[int, ...],
+        epoch: int,
+        paced: bool,
+        startSeq: int,
+    ) -> Optional[np.ndarray]:
+        """Vectorized 4.2 Hz `zpSVF4` + `d2` -> 25 Hz cache builder for 1..9 slots simultaneously."""
+        nCache = (nSeg + 1) >> 1
+        nSlots = len(slots)
         tau = 1.0 / (2.0 * math.pi * SVF4_FC_HZ)
         wn = 1.0 / tau
         wn2 = wn * wn
@@ -5340,17 +5365,15 @@ class _IngestAndZpCacheMixin:
         t0Abs = float(t_all[0])
         t_rel = t_all - t0Abs
 
-        accSlotOff = slot * 3
-        qSlotOff = slot * 3
         ring_acc_2d = a.ringImuAcc.reshape((-1, 27))
         ring_q3_2d = a.ringImuQ3.reshape((-1, 27))
-        dst_2d = dstBuf.reshape((-1, 12))
+        out_all = np.zeros((nSlots, nCache, 12), dtype=np.float32)
 
         subsegs = _find_contiguous_subsegs(t_rel, GAP_RESET_S)
         dt_den = dtMed if dtMed > 1e-4 else 1e-4
         for subStart, subEnd in subsegs:
             if self.checkAbort(paced, epoch, startSeq):
-                return False
+                return None
             m = subEnd - subStart
             doFilter = nSeg >= 4 and m >= 8
             pad = (
@@ -5362,43 +5385,43 @@ class _IngestAndZpCacheMixin:
                 if not self.precomputeCrit2SubsegDtAndExp(
                     a, segSeq0, subStart, m, pad, t0Abs, wn, GAP_RESET_S, epoch, paced, startSeq
                 ):
-                    return False
+                    return None
 
             nExt = m + (pad << 1)
             sub_idxs = all_idxs[subStart:subEnd]
-            x12 = np.empty((nExt, 12), dtype=np.float64)
-            # 3 world acceleration channels
-            x12[pad : pad + m, 0:3] = ring_acc_2d[sub_idxs, accSlotOff : accSlotOff + 3]
-
-            # 9 rotation matrix entries from unit quat3
-            q3 = ring_q3_2d[sub_idxs, qSlotOff : qSlotOff + 3].astype(np.float64)
-            qx = q3[:, 0]
-            qy = q3[:, 1]
-            qz = q3[:, 2]
-            qw = np.sqrt(np.maximum(0.0, 1.0 - qx * qx - qy * qy - qz * qz))
-            x12[pad : pad + m, 3] = 1.0 - 2.0 * (qy * qy + qz * qz)
-            x12[pad : pad + m, 4] = 2.0 * (qx * qy - qz * qw)
-            x12[pad : pad + m, 5] = 2.0 * (qx * qz + qy * qw)
-            x12[pad : pad + m, 6] = 2.0 * (qx * qy + qz * qw)
-            x12[pad : pad + m, 7] = 1.0 - 2.0 * (qx * qx + qz * qz)
-            x12[pad : pad + m, 8] = 2.0 * (qy * qz - qx * qw)
-            x12[pad : pad + m, 9] = 2.0 * (qx * qz - qy * qw)
-            x12[pad : pad + m, 10] = 2.0 * (qy * qz + qx * qw)
-            x12[pad : pad + m, 11] = 1.0 - 2.0 * (qx * qx + qy * qy)
+            x_all = np.empty((nExt, nSlots * 12), dtype=np.float64)
+            for si, slot in enumerate(slots):
+                col0 = si * 12
+                off3 = slot * 3
+                x_all[pad : pad + m, col0 : col0 + 3] = ring_acc_2d[sub_idxs, off3 : off3 + 3]
+                q3 = ring_q3_2d[sub_idxs, off3 : off3 + 3].astype(np.float64)
+                qx, qy, qz = q3[:, 0], q3[:, 1], q3[:, 2]
+                qw = np.sqrt(np.maximum(0.0, 1.0 - qx * qx - qy * qy - qz * qz))
+                x_all[pad : pad + m, col0 + 3] = 1.0 - 2.0 * (qy * qy + qz * qz)
+                x_all[pad : pad + m, col0 + 4] = 2.0 * (qx * qy - qz * qw)
+                x_all[pad : pad + m, col0 + 5] = 2.0 * (qx * qz + qy * qw)
+                x_all[pad : pad + m, col0 + 6] = 2.0 * (qx * qy + qz * qw)
+                x_all[pad : pad + m, col0 + 7] = 1.0 - 2.0 * (qx * qx + qz * qz)
+                x_all[pad : pad + m, col0 + 8] = 2.0 * (qy * qz - qx * qw)
+                x_all[pad : pad + m, col0 + 9] = 2.0 * (qx * qz - qy * qw)
+                x_all[pad : pad + m, col0 + 10] = 2.0 * (qy * qz + qx * qw)
+                x_all[pad : pad + m, col0 + 11] = 1.0 - 2.0 * (qx * qx + qy * qy)
 
             if doFilter:
-                _run_precomputed_zp_svf4_2d(x12, a.filtTExt, a.filtFwd, pad, m, wn, wn2)
+                _run_precomputed_zp_svf4_2d(x_all, a.filtTExt, a.filtFwd, pad, m, wn, wn2)
                 if paced and self.checkAbort(paced, epoch, startSeq):
-                    return False
+                    return None
 
             firstEven = (subStart + 1) & (~1)
             if firstEven < subEnd:
                 even_is = np.arange(firstEven, subEnd, 2, dtype=np.intp)
                 out_rows = even_is >> 1
-                dst_2d[out_rows, 0:3] = x12[pad + (even_is - subStart), 0:3].astype(np.float32)
-
+                x_view = x_all.reshape((nExt, nSlots, 12))
+                out_all[:, out_rows, 0:3] = (
+                    x_view[pad + (even_is - subStart), :, 0:3].transpose(1, 0, 2).astype(np.float32)
+                )
                 if m < 3:
-                    dst_2d[out_rows, 3:12] = 0.0
+                    out_all[:, out_rows, 3:12] = 0.0
                 else:
                     ic = np.where(
                         even_is == subStart,
@@ -5413,17 +5436,18 @@ class _IngestAndZpCacheMixin:
                         t_cur = t_all[ic]
                         h1 = np.maximum(1e-4, t_cur - t_all[ic - 1])
                         h2 = np.maximum(1e-4, t_all[ic + 1] - t_cur)
-                    y0 = x12[loc, 3:12]
+                    y0 = x_view[loc, :, 3:12]
                     d2 = (
                         2.0
                         * (
-                            (x12[loc + 1, 3:12] - y0) / h2[:, None]
-                            - (y0 - x12[loc - 1, 3:12]) / h1[:, None]
+                            (x_view[loc + 1, :, 3:12] - y0) / h2[:, None, None]
+                            - (y0 - x_view[loc - 1, :, 3:12]) / h1[:, None, None]
                         )
-                        / (h1 + h2)[:, None]
+                        / (h1 + h2)[:, None, None]
                     )
-                    dst_2d[out_rows, 3:12] = d2.astype(np.float32)
-        return True
+                    out_all[:, out_rows, 3:12] = d2.transpose(1, 0, 2).astype(np.float32)
+
+        return out_all
 
     def streamHmdToCache(
         self,
@@ -5821,6 +5845,125 @@ def _compute_kfrob_gate_and_ramp(
         (np.sqrt(k_kept) - TORSO_K_FROB_MIN) * inv_span,
     )
     return keep, k_ramp
+
+def _huber2d_yaw_align_windows_batch(
+    all_tx: np.ndarray,
+    all_tz: np.ndarray,
+    all_sx: np.ndarray,
+    all_sz: np.ndarray,
+    is_valid: np.ndarray,
+    win_mask: np.ndarray,
+    j0_arr: np.ndarray,
+    j1_arr: np.ndarray,
+    delta_h: float,
+    n_iter: int,
+    mag_thresh: float,
+    fs_scale: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Batched FP64 Huber-2D yaw alignment over all grid windows in one vectorized pass."""
+    m_len = int(win_mask.shape[0])
+    out_th = np.zeros(m_len, dtype=np.float64)
+    out_inf = np.zeros(m_len, dtype=np.float64)
+    out_r2 = np.zeros(m_len, dtype=np.float64)
+    n_cache = int(all_tx.shape[0])
+    if m_len <= 0 or n_cache <= 0:
+        return out_th, out_inf, out_r2
+
+    # Clamp j1 per window if more than HUBER_CAP valid frames fall in [j0, j1)
+    j1_eff = j1_arr
+    valid_cs = np.empty(n_cache + 1, dtype=np.int64)
+    valid_cs[0] = 0
+    np.cumsum(is_valid, out=valid_cs[1:])
+    v_cnt = valid_cs[j1_arr] - valid_cs[j0_arr]
+    if int(v_cnt.max()) > HUBER_CAP:
+        j1_eff = j1_arr.copy()
+        valid_pos = np.flatnonzero(is_valid)
+        over = np.flatnonzero(win_mask & (v_cnt > HUBER_CAP))
+        for w in over:
+            j1_eff[w] = int(valid_pos[int(valid_cs[int(j0_arr[w])]) + HUBER_CAP - 1]) + 1
+
+    mag_sq = mag_thresh * mag_thresh
+    elem_ok = (
+        is_valid
+        & np.isfinite(all_tx)
+        & np.isfinite(all_tz)
+        & np.isfinite(all_sx)
+        & np.isfinite(all_sz)
+        & ((all_tx * all_tx + all_tz * all_tz + all_sx * all_sx + all_sz * all_sz) > mag_sq)
+    )
+    ok_idx = np.flatnonzero(elem_ok)
+    n_ok = int(ok_idx.size)
+    if n_ok < 8:
+        return out_th, out_inf, out_r2
+
+    ok_cs = np.empty(n_cache + 1, dtype=np.int64)
+    ok_cs[0] = 0
+    np.cumsum(elem_ok, out=ok_cs[1:])
+    c0 = ok_cs[j0_arr]
+    c1 = ok_cs[j1_eff]
+    n_act = c1 - c0
+    act_w = np.flatnonzero(win_mask & (n_act >= 8))
+    if act_w.size == 0:
+        return out_th, out_inf, out_r2
+
+    comp_tx = all_tx[ok_idx]
+    comp_tz = all_tz[ok_idx]
+    comp_sx = all_sx[ok_idx]
+    comp_sz = all_sz[ok_idx]
+
+    c0_w = c0[act_w]
+    n_act_w = n_act[act_w]
+    l_max = int(n_act_w.max())
+    offs = np.arange(l_max, dtype=np.int64)[None, :]
+    m = offs < n_act_w[:, None]
+    pos = np.minimum(c0_w[:, None] + offs, n_ok - 1)
+
+    tx = np.where(m, comp_tx[pos], 0.0)
+    tz = np.where(m, comp_tz[pos], 0.0)
+    sx = np.where(m, comp_sx[pos], 0.0)
+    sz = np.where(m, comp_sz[pos], 0.0)
+
+    ts_dot = tx * sx + tz * sz
+    ts_crs = sz * tx - sx * tz
+
+    w_cnt = int(act_w.size)
+    wk = m.astype(np.float64)
+    th = np.zeros(w_cnt, dtype=np.float64)
+    alive = np.ones(w_cnt, dtype=np.bool_)
+    for _ in range(int(n_iter)):
+        dot = np.einsum("ij,ij->i", wk, ts_dot)
+        crs = np.einsum("ij,ij->i", wk, ts_crs)
+        good = (dot * dot + crs * crs) >= 1e-18
+        stop_now = alive & (~good)
+        if bool(stop_now.any()):
+            th = np.where(stop_now, 0.0, th)
+            alive = alive & good
+            if not bool(alive.any()):
+                break
+        th = np.where(alive, np.arctan2(crs, dot), th)
+        c = np.cos(th)[:, None]
+        s = np.sin(th)[:, None]
+        rx = (c * sx + s * sz) - tx
+        rz = (-s * sx + c * sz) - tz
+        wk_new = np.where(m, 1.0 / np.maximum(delta_h, np.hypot(rx, rz)), 0.0)
+        wk = np.where(alive[:, None], wk_new, wk)
+
+    c = np.cos(th)[:, None]
+    s = np.sin(th)[:, None]
+    rx = c * sx + s * sz
+    rz = -s * sx + c * sz
+    d = tx * rx + tz * rz
+    info = np.einsum("ij,ij->i", wk, d)
+    num = np.sum(d, axis=1)
+    s_t = np.sum(tx * tx + tz * tz, axis=1)
+    s_r = np.sum(rx * rx + rz * rz, axis=1)
+
+    inv_fs = 1.0 / max(float(fs_scale), 1e-6)
+    out_th[act_w] = ((th + math.pi) % (2.0 * math.pi)) - math.pi
+    out_inf[act_w] = np.maximum(0.0, info * inv_fs)
+    out_r2[act_w] = num / (np.sqrt(s_t * s_r) + 1e-12)
+    return out_th, out_inf, out_r2
+
 
 class _StrapAndSpatialGraphMixin:
     """Slice 3B methods from BackgroundReferenceEstimator.kt L3146-4414."""
@@ -6544,50 +6687,34 @@ class _StrapAndSpatialGraphMixin:
             j0_arr = np.zeros(mLen, dtype=np.int64)
             j1_arr = np.zeros(mLen, dtype=np.int64)
 
-        for lm in range(mLen):
-            if self.checkAbortActiveNow():
-                return False
-            gm = mOff + lm
-            oOff = gm * GRID_OBS_STRIDE
-            if int(a.gridByte[gm * GRID_BYTE_STRIDE + GB_HIP_OK]) == 0:
-                a.gridObs[oOff + GOBS_DNET + edgeIdx] = 0.0
-                a.gridObs[oOff + GOBS_INFE + edgeIdx] = 0.0
-                a.gridObs[oOff + GOBS_RE + edgeIdx] = 0.0
-                continue
+        if self.checkAbortActiveNow():
+            return False
+        obs_slice = a.gridObs[
+            mOff * GRID_OBS_STRIDE : (mOff + mLen) * GRID_OBS_STRIDE
+        ].reshape(mLen, GRID_OBS_STRIDE)
+        byte_slice = a.gridByte[
+            mOff * GRID_BYTE_STRIDE : (mOff + mLen) * GRID_BYTE_STRIDE
+        ].reshape(mLen, GRID_BYTE_STRIDE)
+        hip_ok = byte_slice[:, GB_HIP_OK] != 0
 
-            j0 = int(j0_arr[lm])
-            j1 = int(j1_arr[lm])
-            if j1 > j0:
-                rel_up = np.flatnonzero(is_up[j0:j1])[:HUBER_CAP]
-                cnt = int(rel_up.size)
-                if cnt > 0:
-                    idx = j0 + rel_up
-                    a.huberTx[:cnt] = all_tx[idx]
-                    a.huberTz[:cnt] = all_tz[idx]
-                    a.huberSx[:cnt] = all_sx[idx]
-                    a.huberSz[:cnt] = all_sz[idx]
-            else:
-                cnt = 0
-
-            self.huber2dYawAlign3Out(
-                a.huberTx,
-                a.huberTz,
-                a.huberSx,
-                a.huberSz,
-                cnt,
-                a.huberActIdx,
-                a.huberW,
-                0.5,
-                6,
-                0.25,
-                1.0,
-                a.vec9A,
-            )
-            a.gridObs[oOff + GOBS_DNET + edgeIdx] = IkMath.wrapRad(
-                float(a.vec9A[0]) - calYaw
-            )
-            a.gridObs[oOff + GOBS_INFE + edgeIdx] = a.vec9A[1]
-            a.gridObs[oOff + GOBS_RE + edgeIdx] = a.vec9A[2]
+        th_b, inf_b, r2_b = _huber2d_yaw_align_windows_batch(
+            all_tx,
+            all_tz,
+            all_sx,
+            all_sz,
+            is_up,
+            hip_ok,
+            j0_arr,
+            j1_arr,
+            0.5,
+            6,
+            0.25,
+            1.0,
+        )
+        dnet = ((th_b - calYaw + math.pi) % (2.0 * math.pi)) - math.pi
+        obs_slice[:, GOBS_DNET + edgeIdx] = np.where(hip_ok, dnet, 0.0)
+        obs_slice[:, GOBS_INFE + edgeIdx] = np.where(hip_ok, inf_b, 0.0)
+        obs_slice[:, GOBS_RE + edgeIdx] = np.where(hip_ok, r2_b, 0.0)
         return True
 
     def extractChestWindowObsFromCache(
@@ -6653,117 +6780,62 @@ class _StrapAndSpatialGraphMixin:
             j0_arr = np.zeros(mLen, dtype=np.int64)
             j1_arr = np.zeros(mLen, dtype=np.int64)
 
-        for lm in range(mLen):
-            if self.checkAbortActiveNow():
-                return False
-            gm = mOff + lm
-            oOff = gm * GRID_OBS_STRIDE
-            bOff = gm * GRID_BYTE_STRIDE
-            if int(a.gridByte[bOff + GB_HIP_OK]) == 0:
-                a.gridByte[bOff + GB_WIN_ACT] = 0
-                a.gridObs[oOff + GOBS_DCH] = 0.0
-                a.gridObs[oOff + GOBS_INFCH] = 0.0
-                a.gridObs[oOff + GOBS_RCH] = 0.0
-                continue
+        if self.checkAbortActiveNow():
+            return False
+        obs_slice = a.gridObs[
+            mOff * GRID_OBS_STRIDE : (mOff + mLen) * GRID_OBS_STRIDE
+        ].reshape(mLen, GRID_OBS_STRIDE)
+        byte_slice = a.gridByte[
+            mOff * GRID_BYTE_STRIDE : (mOff + mLen) * GRID_BYTE_STRIDE
+        ].reshape(mLen, GRID_BYTE_STRIDE)
+        hip_ok = byte_slice[:, GB_HIP_OK] != 0
 
-            # Torso coherence gate across active {E0, E1, E8} with inf >= 20 (exclude E0/E1 on 6T)
-            torsoCnt = 0
-            torsoMinR = 1.0
-            for te in TORSO_CHECK_EDGES:
-                if mode6T and (te == 0 or te == 1):
-                    continue
-                if float(a.gridObs[oOff + GOBS_INFE + te]) >= 20.0:
-                    torsoCnt += 1
-                    re_val = float(a.gridObs[oOff + GOBS_RE + te])
-                    if re_val < torsoMinR:
-                        torsoMinR = re_val
-            if torsoCnt >= 2 and torsoMinR < 0.70:
-                a.gridByte[bOff + GB_WIN_ACT] = 0
-                continue
+        # Torso coherence gate across active {E0, E1, E8} with inf >= 20 (exclude E0/E1 on 6T)
+        if mode6T:
+            torso_fail = np.zeros(mLen, dtype=np.bool_)
+        else:
+            te_inf = obs_slice[:, [GOBS_INFE + te for te in TORSO_CHECK_EDGES]]
+            te_re = obs_slice[:, [GOBS_RE + te for te in TORSO_CHECK_EDGES]]
+            te_act = te_inf >= 20.0
+            torso_cnt = np.sum(te_act, axis=1)
+            torso_min_r = np.min(np.where(te_act, te_re, 1.0), axis=1)
+            torso_fail = (torso_cnt >= 2) & (torso_min_r < 0.70)
 
-            a.gridByte[bOff + GB_WIN_ACT] = 1
-            j0 = int(j0_arr[lm])
-            j1 = int(j1_arr[lm])
-            if j1 > j0:
-                rel_v = np.flatnonzero(is_valid[j0:j1])[:HUBER_CAP]
-                cnt = int(rel_v.size)
-            else:
-                rel_v = np.empty(0, dtype=np.int64)
-                cnt = 0
+        win_act = hip_ok & (~torso_fail)
+        byte_slice[:, GB_WIN_ACT] = win_act.astype(np.uint8)
 
-            effD = 0.0
-            effI = 0.0
-            effR = 0.0
-            if cnt >= 5:
-                idx = j0 + rel_v
-                a.huberTx[:cnt] = all_tx[idx]
-                a.huberTz[:cnt] = all_tz[idx]
-                a.huberSx[:cnt] = all_sx[idx]
-                a.huberSz[:cnt] = all_sz[idx]
-                self.huber2dYawAlign3Out(
-                    a.huberTx,
-                    a.huberTz,
-                    a.huberSx,
-                    a.huberSz,
-                    cnt,
-                    a.huberActIdx,
-                    a.huberW,
-                    0.5,
-                    6,
-                    0.25,
-                    1.0,
-                    a.vec9A,
-                )
-                dch = float(a.vec9A[0])
-                ich = float(a.vec9A[1])
-                rch = float(a.vec9A[2])
+        # Zero DCH/INFCH/RCH on hip_ok == 0 (preserve prior values on torso_fail as Kotlin does)
+        no_hip = ~hip_ok
+        obs_slice[no_hip, GOBS_DCH] = 0.0
+        obs_slice[no_hip, GOBS_INFCH] = 0.0
+        obs_slice[no_hip, GOBS_RCH] = 0.0
 
-                # CoM [0.25, 0.90] Hz anchor fusion from trkBufB (same valid indices)
-                a.huberTx[:cnt] = com_tx[idx]
-                a.huberTz[:cnt] = com_tz[idx]
-                a.huberSx[:cnt] = com_sx[idx]
-                a.huberSz[:cnt] = com_sz[idx]
-                self.huber2dYawAlign3Out(
-                    a.huberTx,
-                    a.huberTz,
-                    a.huberSx,
-                    a.huberSz,
-                    cnt,
-                    a.huberActIdx,
-                    a.huberW,
-                    0.15,
-                    6,
-                    0.10,
-                    1.0,
-                    a.vec9B,
-                )
-                dcom = float(a.vec9B[0])
-                icom = float(a.vec9B[1])
-                rcom = float(a.vec9B[2])
+        dch_b, ich_b, rch_b = _huber2d_yaw_align_windows_batch(
+            all_tx, all_tz, all_sx, all_sz, is_valid, win_act, j0_arr, j1_arr, 0.5, 6, 0.25, 1.0
+        )
+        dcom_b, icom_b, rcom_b = _huber2d_yaw_align_windows_batch(
+            com_tx, com_tz, com_sx, com_sz, is_valid, win_act, j0_arr, j1_arr, 0.15, 6, 0.10, 1.0
+        )
 
-                effD = dch
-                effI = ich
-                effR = rch
-                if icom >= 15.0 and rcom >= 0.90:
-                    wl = 2.0 * icom
-                    if ich >= 0.5 * MIN_EDGE_INFO_BG:
-                        diffDeg = abs(float(IkMath.wrapDeg((dcom - dch) * RAD_TO_DEG)))
-                        if diffDeg <= 12.0:
-                            effD = float(
-                                IkMath.wrapRad(
-                                    dch
-                                    + (wl / (ich + wl)) * float(IkMath.wrapRad(dcom - dch))
-                                )
-                            )
-                            effI = ich + wl
-                    elif rcom >= 0.94 and icom >= 25.0:
-                        effD = dcom
-                        effI = wl
-                        effR = rcom
+        effD = dch_b.copy()
+        effI = ich_b.copy()
+        effR = rch_b.copy()
+        com_ok = win_act & (icom_b >= 15.0) & (rcom_b >= 0.90)
+        if bool(com_ok.any()):
+            wl = 2.0 * icom_b
+            diff_rad = ((dcom_b - dch_b + math.pi) % (2.0 * math.pi)) - math.pi
+            diff_deg = np.abs(((diff_rad * RAD_TO_DEG + 180.0) % 360.0) - 180.0)
+            has_ch = ich_b >= (0.5 * MIN_EDGE_INFO_BG)
+            fuse_both = com_ok & has_ch & (diff_deg <= 12.0)
+            use_com_only = com_ok & (~has_ch) & (rcom_b >= 0.94) & (icom_b >= 25.0)
+            fused_d = ((dch_b + (wl / np.maximum(ich_b + wl, 1e-12)) * diff_rad + math.pi) % (2.0 * math.pi)) - math.pi
+            effD = np.where(fuse_both, fused_d, np.where(use_com_only, dcom_b, effD))
+            effI = np.where(fuse_both, ich_b + wl, np.where(use_com_only, wl, effI))
+            effR = np.where(use_com_only, rcom_b, effR)
 
-            a.gridObs[oOff + GOBS_DCH] = effD
-            a.gridObs[oOff + GOBS_INFCH] = effI
-            a.gridObs[oOff + GOBS_RCH] = effR
+        obs_slice[win_act, GOBS_DCH] = effD[win_act]
+        obs_slice[win_act, GOBS_INFCH] = effI[win_act]
+        obs_slice[win_act, GOBS_RCH] = effR[win_act]
         return True
 
     def runEdgeGroupsForPass(
@@ -6801,6 +6873,47 @@ class _StrapAndSpatialGraphMixin:
         rhsOut = a.rhsDataSeg if passIdx == 1 else None
         exitFrames = 0
 
+        # Pre-stream all active tracker slots for this segment in one batched zpSVF4 pass
+        if passIdx == 0 and getattr(self, "_solveTrkCache", None) is not None:
+            active_slots_list = [0, 2, 3, 4, 5, 6]
+            if not mode6T:
+                active_slots_list.append(1)
+            if hasLeftArm:
+                active_slots_list.append(7)
+            if hasRightArm:
+                active_slots_list.append(8)
+            if not self._prestreamSegmentTrackers(
+                a, segSeq0, nSeg, dtMed, tuple(active_slots_list), epoch, paced, startSeq
+            ):
+                return -1
+
+        def _run_edge(e_idx: int) -> int:
+            eig = self.solveEdgeStrapFromCache(
+                a, e_idx, segOff, segSeq0, nSeg, nCache, useAlign, mOff, mLen,
+                usePrior, uDst, e_idx * 6, gOut, e_idx * 36, rhsOut, e_idx * 6,
+            )
+            if eig < 0.0:
+                return -1
+            ef_add = 0
+            if passIdx == 1:
+                a.segMinEig[e_idx] = eig
+                if doComputeCal:
+                    self.computeCalEdgeYawFromCache(
+                        a, e_idx, segOff, segSeq0, nSeg, nCache, durS, e_idx * 6
+                    )
+                if accumExit:
+                    ef_val = self.accumulateExitingEdgeGram(
+                        a, e_idx, segOff, segSeq0, nSeg, nCache, mOff, mLen, e_idx * 6
+                    )
+                    if ef_val < 0:
+                        return -1
+                    ef_add = ef_val
+            if not self.extractEdgeWindowObsFromCache(
+                a, e_idx, segOff, segSeq0, nCache, mOff, mLen, uDst, e_idx * 6, applyCal
+            ):
+                return -1
+            return ef_add
+
         # Group 1: parent HIP=0 in trkBufA -> E0(0,1), E2(0,3), E3(0,4), E8(0,2)
         if not self.streamTrackerToCache(
             a, segSeq0, nSeg, dtMed, 0, a.trkBufA, epoch, paced, startSeq
@@ -6812,48 +6925,14 @@ class _StrapAndSpatialGraphMixin:
             if not self.isEdgeActiveForTopology(e, mode6T, hasLeftArm, hasRightArm):
                 self.clearInactiveEdgeBuffers(a, e, passIdx, mOff, mLen, uDst)
                 continue
-            child = EDGE_CHILD[e]
             if not self.streamTrackerToCache(
-                a, segSeq0, nSeg, dtMed, child, a.trkBufB, epoch, paced, startSeq
+                a, segSeq0, nSeg, dtMed, EDGE_CHILD[e], a.trkBufB, epoch, paced, startSeq
             ):
                 return -1
-            eig = self.solveEdgeStrapFromCache(
-                a,
-                e,
-                segOff,
-                segSeq0,
-                nSeg,
-                nCache,
-                useAlign,
-                mOff,
-                mLen,
-                usePrior,
-                uDst,
-                e * 6,
-                gOut,
-                e * 36,
-                rhsOut,
-                e * 6,
-            )
-            if eig < 0.0:
+            ef = _run_edge(e)
+            if ef < 0:
                 return -1
-            if passIdx == 1:
-                a.segMinEig[e] = eig
-                if doComputeCal:
-                    self.computeCalEdgeYawFromCache(
-                        a, e, segOff, segSeq0, nSeg, nCache, durS, e * 6
-                    )
-                if accumExit:
-                    ef = self.accumulateExitingEdgeGram(
-                        a, e, segOff, segSeq0, nSeg, nCache, mOff, mLen, e * 6
-                    )
-                    if ef < 0:
-                        return -1
-                    exitFrames += ef
-            if not self.extractEdgeWindowObsFromCache(
-                a, e, segOff, segSeq0, nCache, mOff, mLen, uDst, e * 6, applyCal
-            ):
-                return -1
+            exitFrames += ef
 
         # Group 2: E1(1,2) [skipped on 6T], then CHEST=2 in trkBufA -> E6(2,7), E7(2,8), CH->HMD
         if not mode6T:
@@ -6865,44 +6944,10 @@ class _StrapAndSpatialGraphMixin:
                 a, segSeq0, nSeg, dtMed, 2, a.trkBufB, epoch, paced, startSeq
             ):
                 return -1
-            e = 1
-            eig = self.solveEdgeStrapFromCache(
-                a,
-                e,
-                segOff,
-                segSeq0,
-                nSeg,
-                nCache,
-                useAlign,
-                mOff,
-                mLen,
-                usePrior,
-                uDst,
-                e * 6,
-                gOut,
-                e * 36,
-                rhsOut,
-                e * 6,
-            )
-            if eig < 0.0:
+            ef = _run_edge(1)
+            if ef < 0:
                 return -1
-            if passIdx == 1:
-                a.segMinEig[e] = eig
-                if doComputeCal:
-                    self.computeCalEdgeYawFromCache(
-                        a, e, segOff, segSeq0, nSeg, nCache, durS, e * 6
-                    )
-                if accumExit:
-                    ef = self.accumulateExitingEdgeGram(
-                        a, e, segOff, segSeq0, nSeg, nCache, mOff, mLen, e * 6
-                    )
-                    if ef < 0:
-                        return -1
-                    exitFrames += ef
-            if not self.extractEdgeWindowObsFromCache(
-                a, e, segOff, segSeq0, nCache, mOff, mLen, uDst, e * 6, applyCal
-            ):
-                return -1
+            exitFrames += ef
             # Copy cached CHEST(2) from trkBufB into trkBufA (saves 1 full 12-ch filter pass)
             a.trkBufA[: nCache * 12] = a.trkBufB[: nCache * 12]
         else:
@@ -6916,48 +6961,14 @@ class _StrapAndSpatialGraphMixin:
             if not self.isEdgeActiveForTopology(e, mode6T, hasLeftArm, hasRightArm):
                 self.clearInactiveEdgeBuffers(a, e, passIdx, mOff, mLen, uDst)
                 continue
-            child = EDGE_CHILD[e]
             if not self.streamTrackerToCache(
-                a, segSeq0, nSeg, dtMed, child, a.trkBufB, epoch, paced, startSeq
+                a, segSeq0, nSeg, dtMed, EDGE_CHILD[e], a.trkBufB, epoch, paced, startSeq
             ):
                 return -1
-            eig = self.solveEdgeStrapFromCache(
-                a,
-                e,
-                segOff,
-                segSeq0,
-                nSeg,
-                nCache,
-                useAlign,
-                mOff,
-                mLen,
-                usePrior,
-                uDst,
-                e * 6,
-                gOut,
-                e * 36,
-                rhsOut,
-                e * 6,
-            )
-            if eig < 0.0:
+            ef = _run_edge(e)
+            if ef < 0:
                 return -1
-            if passIdx == 1:
-                a.segMinEig[e] = eig
-                if doComputeCal:
-                    self.computeCalEdgeYawFromCache(
-                        a, e, segOff, segSeq0, nSeg, nCache, durS, e * 6
-                    )
-                if accumExit:
-                    ef = self.accumulateExitingEdgeGram(
-                        a, e, segOff, segSeq0, nSeg, nCache, mOff, mLen, e * 6
-                    )
-                    if ef < 0:
-                        return -1
-                    exitFrames += ef
-            if not self.extractEdgeWindowObsFromCache(
-                a, e, segOff, segSeq0, nCache, mOff, mLen, uDst, e * 6, applyCal
-            ):
-                return -1
+            exitFrames += ef
 
         # CHEST=2 is already hot in trkBufA -> solve CH->HMD right here
         if passIdx == 0 and not self.streamHmdToCache(
@@ -6987,43 +6998,10 @@ class _StrapAndSpatialGraphMixin:
                 a, segSeq0, nSeg, dtMed, EDGE_CHILD[e], a.trkBufB, epoch, paced, startSeq
             ):
                 return -1
-            eig = self.solveEdgeStrapFromCache(
-                a,
-                e,
-                segOff,
-                segSeq0,
-                nSeg,
-                nCache,
-                useAlign,
-                mOff,
-                mLen,
-                usePrior,
-                uDst,
-                e * 6,
-                gOut,
-                e * 36,
-                rhsOut,
-                e * 6,
-            )
-            if eig < 0.0:
+            ef = _run_edge(e)
+            if ef < 0:
                 return -1
-            if passIdx == 1:
-                a.segMinEig[e] = eig
-                if doComputeCal:
-                    self.computeCalEdgeYawFromCache(
-                        a, e, segOff, segSeq0, nSeg, nCache, durS, e * 6
-                    )
-                if accumExit:
-                    ef = self.accumulateExitingEdgeGram(
-                        a, e, segOff, segSeq0, nSeg, nCache, mOff, mLen, e * 6
-                    )
-                    if ef < 0:
-                        return -1
-                    exitFrames += ef
-            if not self.extractEdgeWindowObsFromCache(
-                a, e, segOff, segSeq0, nCache, mOff, mLen, uDst, e * 6, applyCal
-            ):
-                return -1
+            exitFrames += ef
 
         return exitFrames
 
@@ -7862,27 +7840,14 @@ class _ArmHmmMixin:
 
                 # Pass D: enforce clean contiguous sub-segment length >= 25 samples (0.50 s)
                 cleanCount = 0
-                runStart = 0
-                while runStart < nSeg:
-                    while runStart < nSeg and not bool(mask_clean[runStart]):
-                        runStart += 1
-                    if runStart >= nSeg:
-                        break
-                    runEnd = runStart + 1
-                    prevT = float(t_seg[runStart])
-                    while runEnd < nSeg and bool(mask_clean[runEnd]):
-                        curT = float(t_seg[runEnd])
-                        dt_r = curT - prevT
-                        if dt_r <= 0.0 or dt_r > GAP_RESET_S:
-                            break
-                        prevT = curT
-                        runEnd += 1
-                    runLen = runEnd - runStart
-                    if runLen < ARM_MIN_CLEAN_SUBSEG:
-                        mask_clean[runStart:runEnd] = False
-                    else:
-                        cleanCount += runLen
-                    runStart = runEnd
+                if bool(mask_clean.any()):
+                    subsegs_c = _find_masked_subsegs(t_seg, mask_clean, GAP_RESET_S)
+                    for r_s, r_e in subsegs_c:
+                        r_len = r_e - r_s
+                        if r_len < ARM_MIN_CLEAN_SUBSEG:
+                            mask_clean[r_s:r_e] = False
+                        else:
+                            cleanCount += r_len
                 a.segUpY7[segOff:segEnd] = mask_clean.astype(np.int16)
                 if cleanCount < ARM_MIN_CLEAN_SUBSEG:
                     a.gridLocW[LOCW_SEG_OK_END + s] = float(nOk)
@@ -7931,105 +7896,113 @@ class _ArmHmmMixin:
                         a.trkBufB[ARM_UARM_OFF + j_idx * 3 + axis] = a.filtFwd[dec_idx].astype(np.float32)
 
                 # Pack valid 25 Hz geometry into trkBufA (12 floats/sample) with initial G3 reach & filtered speed gate
-                prevValidT = -1e9
-                prevPhx = 0.0
-                prevPhy = 0.0
-                prevPhz = 0.0
-                req_fresh = armFreshBit | chFreshBit
-                for j in range(jStart, jEnd):
-                    if (j & 31) == 0 and self.checkAbortNow(paced, epoch, startSeq):
+                if j_idx.size > 0 and nOk < MAX_CACHE:
+                    if self.checkAbortNow(paced, epoch, startSeq):
                         return -1
-                    winI = j << 1
-                    if int(a.segUpY7[winI]) == 0:
-                        continue
-                    rIdx = self.ringIdx(startSeq + winI)
-                    rfl_j = int(a.ringFlags[rIdx])
-                    sfl_j = int(a.segFlags[winI]) & 0xFF
-                    if (rfl_j & req_fresh) != req_fresh:
-                        continue
-                    if (sfl_j & _SFLAG_NON_STAND_MASK) != 0:
-                        continue
-
-                    j3 = j * 3
-                    pnkx = float(a.hmdAhf[j3 + 0])
-                    pnky = float(a.hmdAhf[j3 + 1])
-                    pnkz = float(a.hmdAhf[j3 + 2])
-                    phx = float(a.trkBufB[ARM_PHF_OFF + j3 + 0])
-                    phy = float(a.trkBufB[ARM_PHF_OFF + j3 + 1])
-                    phz = float(a.trkBufB[ARM_PHF_OFF + j3 + 2])
-                    dnx = phx - pnkx
-                    dny = phy - pnky
-                    dnz = phz - pnkz
-                    if math.sqrt(dnx * dnx + dny * dny + dnz * dnz) > maxNeckReach:
-                        continue
-
-                    sgn_ws = sgn * ws
-                    pshx = pnkx + sgn_ws * float(a.trkBufB[j3 + 0]) - sd * float(a.trkBufB[ARM_CH_COL1_OFF + j3 + 0])
-                    pshy = pnky + sgn_ws * float(a.trkBufB[j3 + 1]) - sd * float(a.trkBufB[ARM_CH_COL1_OFF + j3 + 1])
-                    pshz = pnkz + sgn_ws * float(a.trkBufB[j3 + 2]) - sd * float(a.trkBufB[ARM_CH_COL1_OFF + j3 + 2])
-                    hrx = phx - pshx
-                    hry = phy - pshy
-                    hrz = phz - pshz
-                    dShH = math.sqrt(hrx * hrx + hry * hry + hrz * hrz)
-                    if dShH < 0.10 or dShH > maxShReachInit:
-                        continue
-
-                    tAbs = float(a.ringTSec[rIdx])
-                    dtH = tAbs - prevValidT
-                    okSpd = True
-                    if prevValidT > -1e8 and dtH > 1e-4 and dtH <= 0.25:
-                        sdx = phx - prevPhx
-                        sdy = phy - prevPhy
-                        sdz = phz - prevPhz
-                        if math.sqrt(sdx * sdx + sdy * sdy + sdz * sdz) / dtH > ARM_HMM_MAX_HAND_SPD_MS:
-                            okSpd = False
-                    prevValidT = tAbs
-                    prevPhx = phx
-                    prevPhy = phy
-                    prevPhz = phz
-                    if not okSpd:
-                        continue
-
-                    ux = float(a.trkBufB[ARM_UARM_OFF + j3 + 0])
-                    uy = float(a.trkBufB[ARM_UARM_OFF + j3 + 1])
-                    uz = float(a.trkBufB[ARM_UARM_OFF + j3 + 2])
-                    un = math.sqrt(ux * ux + uy * uy + uz * uz)
-                    if un > 1e-6:
-                        inv_u = 1.0 / un
-                        ux *= inv_u
-                        uy *= inv_u
-                        uz *= inv_u
-                    else:
-                        ux = 0.0
-                        uy = 1.0
-                        uz = 0.0
-                    uy_c = -1.0 if uy < -1.0 else (1.0 if uy > 1.0 else uy)
-                    tiltDeg = math.acos(uy_c) * RAD_TO_DEG
-                    uax = -ux
-                    uay = -uy
-                    uaz = -uz
-                    aVal = hrx * uax + hrz * uaz
-                    bVal = hrx * uaz - hrz * uax
-                    cVal = hrx * hrx + hry * hry + hrz * hrz + lUa * lUa - 2.0 * lUa * (hry * uay)
-                    rAmp = math.hypot(aVal, bVal)
-                    dMin = math.sqrt(max(1e-12, cVal - 2.0 * lUa * rAmp))
-                    dMax = math.sqrt(max(1e-12, cVal + 2.0 * lUa * rAmp))
-
-                    if nOk < MAX_CACHE:
-                        dst = nOk * ARM_PACK_STRIDE
-                        a.trkBufA[dst + 0] = tAbs - tWinStart
-                        a.trkBufA[dst + 1] = aVal
-                        a.trkBufA[dst + 2] = bVal
-                        a.trkBufA[dst + 3] = cVal
-                        a.trkBufA[dst + 4] = tiltDeg
-                        a.trkBufA[dst + 5] = dShH
-                        a.trkBufA[dst + 6] = phx
-                        a.trkBufA[dst + 7] = phy
-                        a.trkBufA[dst + 8] = phz
-                        a.trkBufA[dst + 9] = float(j)
-                        a.trkBufA[dst + 10] = dMin
-                        a.trkBufA[dst + 11] = dMax
-                        nOk += 1
+                    win_i = j_idx << 1
+                    r_idx_j = (startSeq + win_i) & RING_MASK
+                    req_fresh = armFreshBit | chFreshBit
+                    gate0 = (
+                        (a.segUpY7[win_i] != 0)
+                        & ((a.ringFlags[r_idx_j] & req_fresh) == req_fresh)
+                        & (((a.segFlags[win_i].astype(np.int32) & 0xFF) & _SFLAG_NON_STAND_MASK) == 0)
+                    )
+                    if bool(gate0.any()):
+                        jg = j_idx[gate0]
+                        rg = r_idx_j[gate0]
+                        j3_off = jg * 3
+                        pnk = np.column_stack((
+                            a.hmdAhf[j3_off],
+                            a.hmdAhf[j3_off + 1],
+                            a.hmdAhf[j3_off + 2],
+                        )).astype(np.float64)
+                        ph = np.column_stack((
+                            a.trkBufB[ARM_PHF_OFF + j3_off],
+                            a.trkBufB[ARM_PHF_OFF + j3_off + 1],
+                            a.trkBufB[ARM_PHF_OFF + j3_off + 2],
+                        )).astype(np.float64)
+                        d_nk = np.sqrt(np.sum((ph - pnk) ** 2, axis=1))
+                        sgn_ws = sgn * ws
+                        c0 = np.column_stack((
+                            a.trkBufB[j3_off],
+                            a.trkBufB[j3_off + 1],
+                            a.trkBufB[j3_off + 2],
+                        )).astype(np.float64)
+                        c1 = np.column_stack((
+                            a.trkBufB[ARM_CH_COL1_OFF + j3_off],
+                            a.trkBufB[ARM_CH_COL1_OFF + j3_off + 1],
+                            a.trkBufB[ARM_CH_COL1_OFF + j3_off + 2],
+                        )).astype(np.float64)
+                        psh = pnk + sgn_ws * c0 - sd * c1
+                        hr = ph - psh
+                        d_sh_h = np.sqrt(np.sum(hr * hr, axis=1))
+                        reach_ok = (d_nk <= maxNeckReach) & (d_sh_h >= 0.10) & (d_sh_h <= maxShReachInit)
+                        if bool(reach_ok.any()):
+                            jg = jg[reach_ok]
+                            rg = rg[reach_ok]
+                            ph = ph[reach_ok]
+                            hr = hr[reach_ok]
+                            d_sh_h = d_sh_h[reach_ok]
+                            t_abs = a.ringTSec[rg]
+                            n_r = int(jg.size)
+                            if n_r > 1:
+                                dt_h = t_abs[1:] - t_abs[:-1]
+                                dp_h = np.sqrt(np.sum((ph[1:] - ph[:-1]) ** 2, axis=1))
+                                ok_spd = np.ones(n_r, dtype=np.bool_)
+                                chk = (dt_h > 1e-4) & (dt_h <= 0.25)
+                                safe_dth = np.where(chk, dt_h, 1.0)
+                                ok_spd[1:] = ~(chk & ((dp_h / safe_dth) > ARM_HMM_MAX_HAND_SPD_MS))
+                                jg = jg[ok_spd]
+                                ph = ph[ok_spd]
+                                hr = hr[ok_spd]
+                                d_sh_h = d_sh_h[ok_spd]
+                                t_abs = t_abs[ok_spd]
+                            n_keep = min(int(jg.size), MAX_CACHE - nOk)
+                            if n_keep > 0:
+                                jg = jg[:n_keep]
+                                ph = ph[:n_keep]
+                                hr = hr[:n_keep]
+                                d_sh_h = d_sh_h[:n_keep]
+                                t_abs = t_abs[:n_keep]
+                                j3_k = jg * 3
+                                ux = a.trkBufB[ARM_UARM_OFF + j3_k].astype(np.float64)
+                                uy = a.trkBufB[ARM_UARM_OFF + j3_k + 1].astype(np.float64)
+                                uz = a.trkBufB[ARM_UARM_OFF + j3_k + 2].astype(np.float64)
+                                un = np.sqrt(ux * ux + uy * uy + uz * uz)
+                                good_u = un > 1e-6
+                                inv_u = np.where(good_u, 1.0 / np.where(good_u, un, 1.0), 0.0)
+                                ux = np.where(good_u, ux * inv_u, 0.0)
+                                uy = np.where(good_u, uy * inv_u, 1.0)
+                                uz = np.where(good_u, uz * inv_u, 0.0)
+                                tilt_deg = np.arccos(np.clip(uy, -1.0, 1.0)) * RAD_TO_DEG
+                                uax = -ux
+                                uay = -uy
+                                uaz = -uz
+                                hrx = hr[:, 0]
+                                hry = hr[:, 1]
+                                hrz = hr[:, 2]
+                                a_val = hrx * uax + hrz * uaz
+                                b_val = hrx * uaz - hrz * uax
+                                c_val = hrx * hrx + hry * hry + hrz * hrz + lUa * lUa - 2.0 * lUa * (hry * uay)
+                                r_amp = np.hypot(a_val, b_val)
+                                d_min = np.sqrt(np.maximum(1e-12, c_val - 2.0 * lUa * r_amp))
+                                d_max = np.sqrt(np.maximum(1e-12, c_val + 2.0 * lUa * r_amp))
+                                pack = a.trkBufA[nOk * ARM_PACK_STRIDE : (nOk + n_keep) * ARM_PACK_STRIDE].reshape(
+                                    (n_keep, ARM_PACK_STRIDE)
+                                )
+                                pack[:, 0] = (t_abs - tWinStart).astype(np.float32)
+                                pack[:, 1] = a_val.astype(np.float32)
+                                pack[:, 2] = b_val.astype(np.float32)
+                                pack[:, 3] = c_val.astype(np.float32)
+                                pack[:, 4] = tilt_deg.astype(np.float32)
+                                pack[:, 5] = d_sh_h.astype(np.float32)
+                                pack[:, 6] = ph[:, 0].astype(np.float32)
+                                pack[:, 7] = ph[:, 1].astype(np.float32)
+                                pack[:, 8] = ph[:, 2].astype(np.float32)
+                                pack[:, 9] = jg.astype(np.float32)
+                                pack[:, 10] = d_min.astype(np.float32)
+                                pack[:, 11] = d_max.astype(np.float32)
+                                nOk += n_keep
                 a.gridLocW[LOCW_SEG_OK_END + s] = float(nOk)
 
             rstCodeHead = int(a.segRstType[chainHead])
@@ -9726,173 +9699,161 @@ class _MountingPassMixin:
         epSeq0 = startSeq + epOff
         dtMed = float(a.segDtMed[epSegStart])
         t0Abs = float(a.ringTSec[self.ringIdx(epSeq0)])
+        ep_idxs = (epSeq0 + np.arange(ns, dtype=np.int64)) & RING_MASK
+        t_ep = a.ringTSec[ep_idxs]
+        t_rel = t_ep - t0Abs
+        ring_hpos_2d = a.ringHmdPos.reshape((-1, 3))
+        ring_acc_2d = a.ringImuAcc.reshape((-1, 27))
+        ring_q3_2d = a.ringImuQ3.reshape((-1, 27))
+        ring_hq3_2d = a.ringHmdQ3.reshape((-1, 3))
 
         # 1. Zero-phase 3.0 Hz HMD position -> trkBufA[0 .. ns*3)
         tau3 = 1.0 / (2.0 * math.pi * 3.0)
         for axis in range(3):
-            for i in range(ns):
-                if (i & 63) == 0 and self.checkAbort(paced, epoch, startSeq):
-                    return -1
-                a.filtFwd[i] = float(a.ringHmdPos[self.ringIdx(epSeq0 + i) * 3 + axis])
+            if self.checkAbort(paced, epoch, startSeq):
+                return -1
+            a.filtFwd[:ns] = ring_hpos_2d[ep_idxs, axis].astype(np.float64)
             if not self.zpFiltFilt1ChPaced(
                 a, epSeq0, ns, dtMed, tau3, Z_BUTTER, GAP_RESET_S, epoch, paced, startSeq
             ):
                 return -1
-            for i in range(ns):
-                if (i & 63) == 0 and self.checkAbort(paced, epoch, startSeq):
-                    return -1
-                a.trkBufA[i * 3 + axis] = float(a.filtFwd[i])
+            a.trkBufA[axis : ns * 3 : 3] = a.filtFwd[:ns].astype(np.float32)
 
         # 2. Zero-phase CHEST 4.2 Hz accel XZ envelope (0.35 s fwd-bwd EMA) -> trkBufB[0 .. ns),
         #    followed by chest Y |accel| kept in a.filtFwd[0 .. ns) (never overwritten during mounting!)
+        th2_ep = np.zeros(ns, dtype=np.float64)
+        for s in range(epSegStart, nSegs):
+            s0 = int(a.segStartIdx[s])
+            s1 = int(a.segEndIdx[s])
+            lo = max(epOff, s0)
+            hi = min(epEnd, s1)
+            if hi > lo:
+                t_seg0 = float(a.ringTSec[self.ringIdx(startSeq + s0)])
+                t_loc = t_ep[lo - epOff : hi - epOff] - t_seg0
+                th2_ep[lo - epOff : hi - epOff] = _interp_grid_yaw_vec(
+                    a, int(a.segGridOff[s]), int(a.segGridLen[s]), t_loc, 2
+                )
+        c2_ep = np.cos(th2_ep)
+        s2_ep = np.sin(th2_ep)
+        ch_ax = ring_acc_2d[ep_idxs, 6].astype(np.float64)
+        ch_az = ring_acc_2d[ep_idxs, 8].astype(np.float64)
+
         a.trkBufB[0:ns] = 0.0
         for axisIdx in range(2):
-            axis = 0 if axisIdx == 0 else 2
-            for i in range(ns):
-                if (i & 31) == 0 and self.checkAbortNow(paced, epoch, startSeq):
-                    return -1
-                rIdx = self.ringIdx(epSeq0 + i)
-                ax = float(a.ringImuAcc[rIdx * 27 + 2 * 3 + 0])
-                az = float(a.ringImuAcc[rIdx * 27 + 2 * 3 + 2])
-                th2 = self.interpWindowYawRad(a, epSegStart, nSegs, epOff + i, startSeq, 2)
-                c2 = math.cos(th2)
-                s2 = math.sin(th2)
-                a.filtFwd[i] = (c2 * ax + s2 * az) if axis == 0 else (-s2 * ax + c2 * az)
+            if self.checkAbortNow(paced, epoch, startSeq):
+                return -1
+            a.filtFwd[:ns] = (c2_ep * ch_ax + s2_ep * ch_az) if axisIdx == 0 else (-s2_ep * ch_ax + c2_ep * ch_az)
             if not self.zpSvf41ChPaced(
                 a, epSeq0, ns, dtMed, SVF4_FC_HZ, GAP_RESET_S, epoch, paced, startSeq
             ):
                 return -1
-            for i in range(ns):
-                if (i & 63) == 0 and self.checkAbort(paced, epoch, startSeq):
-                    return -1
-                v = float(a.filtFwd[i])
-                a.trkBufB[i] = float(a.trkBufB[i]) + v * v
-        for i in range(ns):
-            if (i & 63) == 0 and self.checkAbort(paced, epoch, startSeq):
-                return -1
-            tb = float(a.trkBufB[i])
-            a.filtFwd[i] = math.sqrt(tb if tb > 0.0 else 0.0)
+            v_sq = a.filtFwd[:ns] * a.filtFwd[:ns]
+            a.trkBufB[:ns] = (a.trkBufB[:ns].astype(np.float64) + v_sq).astype(np.float32)
+        a.filtFwd[:ns] = np.sqrt(np.maximum(0.0, a.trkBufB[:ns].astype(np.float64)))
         self.emaSmoothFwdBwdInPlace(a, epSeq0, ns, 0.35)
         if self.checkAbortNow(paced, epoch, startSeq):
             return -1
-        for i in range(ns):
-            if (i & 63) == 0 and self.checkAbort(paced, epoch, startSeq):
-                return -1
-            a.trkBufB[i] = float(a.filtFwd[i])
+        a.trkBufB[:ns] = a.filtFwd[:ns].astype(np.float32)
         # Now filter chest Y accel LAST so |a_ch_y| remains intact in a.filtFwd[0 .. ns)
-        for i in range(ns):
-            if (i & 63) == 0 and self.checkAbort(paced, epoch, startSeq):
-                return -1
-            a.filtFwd[i] = float(a.ringImuAcc[self.ringIdx(epSeq0 + i) * 27 + 2 * 3 + 1])
+        a.filtFwd[:ns] = ring_acc_2d[ep_idxs, 7].astype(np.float64)
         if not self.zpSvf41ChPaced(
             a, epSeq0, ns, dtMed, SVF4_FC_HZ, GAP_RESET_S, epoch, paced, startSeq
         ):
             return -1
-        for i in range(ns):
-            if (i & 63) == 0 and self.checkAbort(paced, epoch, startSeq):
-                return -1
-            a.filtFwd[i] = abs(float(a.filtFwd[i]))
+        a.filtFwd[:ns] = np.abs(a.filtFwd[:ns])
 
         # 3. HMD yaw (zenith -r[5]>0 branch), centered +-0.20 s speed/wdir/vy, h_ratio, strict_up & dist_up_s
-        sumStandY = 0.0
-        nStandY = 0
+        if self.checkAbortNow(paced, epoch, startSeq):
+            return -1
+        hq3 = ring_hq3_2d[ep_idxs].astype(np.float64)
+        hx, hy, hz = hq3[:, 0], hq3[:, 1], hq3[:, 2]
+        hw = np.sqrt(np.maximum(0.0, 1.0 - hx * hx - hy * hy - hz * hz))
+        r1 = 2.0 * (hx * hy - hz * hw)
+        r2 = 2.0 * (hx * hz + hy * hw)
+        r5 = 2.0 * (hy * hz - hx * hw)
+        r7 = 2.0 * (hy * hz + hx * hw)
+        r8 = 1.0 - 2.0 * (hx * hx + hy * hy)
+        fx = -r2
+        fz = -r8
+        hn = np.hypot(fx, fz)
+        yf = np.arctan2(-fx, -fz)
+        yb = np.where((-r5) > 0.0, np.arctan2(r1, r7), np.arctan2(-r1, -r7))
+        hyaw = np.where(hn >= 0.25, yf, yb)
+        hyaw = ((hyaw + math.pi) % (2.0 * math.pi)) - math.pi
+        a.trkBufA[MNT_HY_OFF : MNT_HY_OFF + ns] = hyaw.astype(np.float32)
+
         reqAllMountMask = 0x7D if mode6T else 0x7F
-        segFlagsSigned = a.segFlags.dtype == np.int8
         badPostureMask = SFLAG_BAD_GLOBAL | SFLAG_SIT | SFLAG_KNEEL | SFLAG_LIE
-        for i in range(ns):
-            # Heavy per-frame 7-slot angular-rate check: check clock every 16 frames to cap slice <= 0.37 ms.
-            if (i & 15) == 0 and self.checkAbortNow(paced, epoch, startSeq):
-                return -1
-            rIdx = self.ringIdx(epSeq0 + i)
-            self.unpackQuat3ToMat3(a.ringHmdQ3, rIdx * 3, a.vec9A, 0)
-            a.trkBufA[MNT_HY_OFF + i] = self.hmdYawRadFromMat3(a.vec9A, 0)
-            fl = int(a.segFlags[epOff + i]) & 0xFF
-            rfl = int(a.ringFlags[rIdx])
-            hmdOk = (
-                (fl & badPostureMask) == 0
-                and (rfl & RFLAG_NAT_OK) != 0
-                and (rfl & RFLAG_PAUSE) == 0
-                and (rfl & reqAllMountMask) == reqAllMountMask
-            )
-            minRy = 1.0
-            maxOmDeg = 0.0
-            if hmdOk:
-                uBase = (epOff + i) * MOUNT_SLOTS
-                for k in range(MOUNT_SLOTS):
-                    if mode6T and k == 1:
-                        continue
-                    ryVal = float(a.segUpY7[uBase + k]) * INV_I16
-                    if ryVal < minRy:
-                        minRy = ryVal
-                    omK = self.slotOmMagDegAt(a, epSeq0, i, k)
-                    if omK > maxOmDeg:
-                        maxOmDeg = omK
-            px = float(a.trkBufA[i * 3 + 0])
-            py = float(a.trkBufA[i * 3 + 1])
-            pz = float(a.trkBufA[i * 3 + 2])
-            hmdPosNz = (px * px + py * py + pz * pz) > 1e-6
-            strictUp = hmdOk and hmdPosNz and minRy > 0.86 and maxOmDeg < 60.0 and py > 0.80
-            if strictUp:
-                sumStandY += py
-                nStandY += 1
-                nv = (fl | SFLAG_STRICT_UP) & 0xFF
-            else:
-                nv = fl & (~SFLAG_STRICT_UP & 0xFF)
-            if segFlagsSigned and nv >= 128:
-                nv -= 256
-            a.segFlags[epOff + i] = nv
+        fl_arr = a.segFlags[epOff : epOff + ns].astype(np.int32) & 0xFF
+        rfl_arr = a.ringFlags[ep_idxs].astype(np.int32)
+        hmd_ok = (
+            ((fl_arr & badPostureMask) == 0)
+            & ((rfl_arr & RFLAG_NAT_OK) != 0)
+            & ((rfl_arr & RFLAG_PAUSE) == 0)
+            & ((rfl_arr & reqAllMountMask) == reqAllMountMask)
+        )
+        active_k = (0, 2, 3, 4, 5, 6) if mode6T else (0, 1, 2, 3, 4, 5, 6)
+        up_y7 = a.segUpY7[epOff * MOUNT_SLOTS : (epOff + ns) * MOUNT_SLOTS].reshape((ns, MOUNT_SLOTS))
+        min_ry = up_y7[:, active_k].astype(np.float64).min(axis=1) * INV_I16
+
+        max_om_deg = np.zeros(ns, dtype=np.float64)
+        if ns > 1:
+            dt_step = t_ep[1:] - t_ep[:-1]
+            dt_ok = (dt_step > 1e-4) & (dt_step <= 0.12)
+            q_act = ring_q3_2d[ep_idxs].reshape((ns, 9, 3))[:, active_k, :].astype(np.float64)
+            qa = q_act[:-1]
+            qb = q_act[1:]
+            ax, ay, az = qa[:, :, 0], qa[:, :, 1], qa[:, :, 2]
+            bx, by, bz = qb[:, :, 0], qb[:, :, 1], qb[:, :, 2]
+            aw = np.sqrt(np.maximum(0.0, 1.0 - ax * ax - ay * ay - az * az))
+            bw = np.sqrt(np.maximum(0.0, 1.0 - bx * bx - by * by - bz * bz))
+            rw = np.abs(aw * bw + ax * bx + ay * by + az * bz)
+            rx = aw * bx - ax * bw - ay * bz + az * by
+            ry = aw * by + ax * bz - ay * bw - az * bx
+            rz = aw * bz - ax * by + ay * bx - az * bw
+            ang_deg = 2.0 * np.arctan2(np.sqrt(rx * rx + ry * ry + rz * rz), rw) * RAD_TO_DEG
+            safe_dt = np.where(dt_ok, dt_step, 1.0)
+            om_all = np.where(dt_ok[:, None], ang_deg / safe_dt[:, None], 0.0)
+            max_om_deg[1:] = om_all.max(axis=1)
+
+        p_f = a.trkBufA[: ns * 3].reshape((ns, 3)).astype(np.float64)
+        px_arr = p_f[:, 0]
+        py_arr = p_f[:, 1]
+        pz_arr = p_f[:, 2]
+        hmd_pos_nz = (px_arr * px_arr + py_arr * py_arr + pz_arr * pz_arr) > 1e-6
+        strict_up = hmd_ok & hmd_pos_nz & (min_ry > 0.86) & (max_om_deg < 60.0) & (py_arr > 0.80)
+        nStandY = int(np.count_nonzero(strict_up))
+        sumStandY = float(py_arr[strict_up].sum()) if nStandY > 0 else 0.0
+        nv_arr = np.where(strict_up, fl_arr | SFLAG_STRICT_UP, fl_arr & (~SFLAG_STRICT_UP & 0xFF))
+        a.segFlags[epOff : epOff + ns] = nv_arr.astype(a.segFlags.dtype)
 
         yStandRef = (sumStandY / nStandY) if nStandY >= 15 else max(0.85, float(standHmdY))
         bh = float(self.expectedBodyHeightM)
         bodyH = 1.00 if bh < 1.00 else (2.20 if bh > 2.20 else bh)
-        for i in range(ns):
-            if (i & 63) == 0 and self.checkAbort(paced, epoch, startSeq):
-                return -1
-            py = float(a.trkBufA[i * 3 + 1])
-            a.trkBufB[MNT_HRAT_OFF + i] = 1.0 - (yStandRef - py) / bodyH
+        a.trkBufB[MNT_HRAT_OFF : MNT_HRAT_OFF + ns] = (1.0 - (yStandRef - py_arr) / bodyH).astype(np.float32)
 
         # Nearest upright distance (forward + backward) -> trkBufB[MNT_DISTUP_OFF..]
-        lastUpT = -1e9
-        for i in range(ns):
-            if (i & 63) == 0 and self.checkAbort(paced, epoch, startSeq):
-                return -1
-            ti = float(a.ringTSec[self.ringIdx(epSeq0 + i)]) - t0Abs
-            if (int(a.segFlags[epOff + i]) & SFLAG_STRICT_UP) != 0:
-                lastUpT = ti
-            a.trkBufB[MNT_DISTUP_OFF + i] = ti - lastUpT
-        nextUpT = 1e9
-        for i in range(ns - 1, -1, -1):
-            if (i & 63) == 0 and self.checkAbort(paced, epoch, startSeq):
-                return -1
-            ti = float(a.ringTSec[self.ringIdx(epSeq0 + i)]) - t0Abs
-            if (int(a.segFlags[epOff + i]) & SFLAG_STRICT_UP) != 0:
-                nextUpT = ti
-            bwd = nextUpT - ti
-            if bwd < float(a.trkBufB[MNT_DISTUP_OFF + i]):
-                a.trkBufB[MNT_DISTUP_OFF + i] = bwd
+        idx_ns = np.arange(ns, dtype=np.int64)
+        up_fwd = np.maximum.accumulate(np.where(strict_up, idx_ns, -1))
+        last_up_t = np.where(up_fwd >= 0, t_rel[np.maximum(up_fwd, 0)], -1e9)
+        up_bwd = np.minimum.accumulate(np.where(strict_up, idx_ns, ns)[::-1])[::-1]
+        next_up_t = np.where(up_bwd < ns, t_rel[np.minimum(up_bwd, ns - 1)], 1e9)
+        dist_up = np.minimum(t_rel - last_up_t, next_up_t - t_rel)
+        a.trkBufB[MNT_DISTUP_OFF : MNT_DISTUP_OFF + ns] = dist_up.astype(np.float32)
 
         # Centered +-0.20 s HMD velocity (spd, wdir, vy)
         hLag = max(1, int(math.floor(0.20 / max(dtMed, 1e-3) + 0.5)))
-        for i in range(ns):
-            if (i & 31) == 0 and self.checkAbortActiveNow():
-                return -1
-            i0 = i - hLag if i > hLag else 0
-            i1 = i + hLag if (i + hLag) < ns else (ns - 1)
-            dtv = float(a.ringTSec[self.ringIdx(epSeq0 + i1)]) - float(
-                a.ringTSec[self.ringIdx(epSeq0 + i0)]
-            )
-            if dtv >= 0.15:
-                invDt = 1.0 / dtv
-                vx = (float(a.trkBufA[i1 * 3 + 0]) - float(a.trkBufA[i0 * 3 + 0])) * invDt
-                vy = (float(a.trkBufA[i1 * 3 + 1]) - float(a.trkBufA[i0 * 3 + 1])) * invDt
-                vz = (float(a.trkBufA[i1 * 3 + 2]) - float(a.trkBufA[i0 * 3 + 2])) * invDt
-                a.trkBufA[MNT_SPD_OFF + i] = math.hypot(vx, vz)
-                a.trkBufA[MNT_WDIR_OFF + i] = math.atan2(-vx, -vz)
-                a.hmdAhf[i] = vy
-            else:
-                a.trkBufA[MNT_SPD_OFF + i] = 0.0
-                a.trkBufA[MNT_WDIR_OFF + i] = 0.0
-                a.hmdAhf[i] = 0.0
+        i0_arr = np.maximum(0, idx_ns - hLag)
+        i1_arr = np.minimum(ns - 1, idx_ns + hLag)
+        dtv_arr = t_ep[i1_arr] - t_ep[i0_arr]
+        dtv_ok = dtv_arr >= 0.15
+        inv_dtv = np.where(dtv_ok, 1.0 / np.where(dtv_ok, dtv_arr, 1.0), 0.0)
+        vx_arr = (px_arr[i1_arr] - px_arr[i0_arr]) * inv_dtv
+        vy_arr = (py_arr[i1_arr] - py_arr[i0_arr]) * inv_dtv
+        vz_arr = (pz_arr[i1_arr] - pz_arr[i0_arr]) * inv_dtv
+        a.trkBufA[MNT_SPD_OFF : MNT_SPD_OFF + ns] = np.where(dtv_ok, np.hypot(vx_arr, vz_arr), 0.0).astype(np.float32)
+        a.trkBufA[MNT_WDIR_OFF : MNT_WDIR_OFF + ns] = np.where(dtv_ok, np.arctan2(-vx_arr, -vz_arr), 0.0).astype(np.float32)
+        a.hmdAhf[:ns] = np.where(dtv_ok, vy_arr, 0.0).astype(np.float32)
 
         # Compute Cue C and Cue B contiguous walk bout durations into trkBufB
         self.computeMountWalkBouts(a, epOff, epSeq0, ns, hLag)
@@ -9902,10 +9863,20 @@ class _MountingPassMixin:
         # Evaluate Cue A + Cue C (slots 0..2) and Cue B (slots 3..6) every 0.20 s -> pool via Cauchy IRLS + Fisher
         sigWRad = 3.5 * DEG_TO_RAD
         fScale = (1.0 / 0.20) / (sigWRad * sigWRad)
-        durS = float(a.ringTSec[self.ringIdx(epSeq0 + ns - 1)]) - t0Abs
+        durS = float(t_ep[ns - 1]) - t0Abs
         nTicks = min(1501, int(durS / 0.20) + 1)
         useMp = useWarmStart and (not mountClearedInWin)
         lim30Rad = 30.0 * DEG_TO_RAD
+
+        # Precompute binary-search tick bounds once across all slots
+        tc_ticks = np.arange(nTicks, dtype=np.float64) * 0.20
+        hi_clamp = max(0, ns - 1)
+        cIdx_ticks = np.clip(np.searchsorted(t_rel, tc_ticks, side="left"), 0, hi_clamp)
+        a0_ticks = np.clip(np.searchsorted(t_rel, tc_ticks - 1.25, side="left"), 0, hi_clamp)
+        a1_ticks = np.searchsorted(t_rel, tc_ticks + 1.25, side="right")
+        b0_ticks = np.clip(np.searchsorted(t_rel, tc_ticks - 1.50, side="left"), 0, hi_clamp)
+        b1_ticks = np.searchsorted(t_rel, tc_ticks + 1.50, side="right")
+        exit_ticks = (a.segFlags[epOff + cIdx_ticks].astype(np.int32) & SFLAG_EXIT_SLICE) != 0
 
         # Clear exiting accumulators (read by Step 13 atomic arenaLock commit!)
         exC = a.vec9E
@@ -9918,6 +9889,7 @@ class _MountingPassMixin:
         # Torso slots 0..2: Cue A (full-torso bends) + Cue C (walk torso), pooled SEPARATELY (okA / okC)
         nBMin = max(14, int(math.floor(0.70 / max(dtMed, 1e-3) + 0.5)))
         cueCBase = 4600  # disjoint slice inside gridObs (18,910 doubles)
+        boutC_ticks = a.trkBufB[MNT_BOUTC_OFF + cIdx_ticks]
         for k in range(3):
             if mode6T and k == 1:
                 continue
@@ -9932,12 +9904,12 @@ class _MountingPassMixin:
             for ti in range(nTicks):
                 if self.checkAbortActiveNow():
                     return -1
-                tc = ti * 0.20
-                cIdx = self.lowerBoundRingT(a, epSeq0, ns, t0Abs, tc)
-                isExit = (int(a.segFlags[epOff + cIdx]) & SFLAG_EXIT_SLICE) != 0
+                tc = float(tc_ticks[ti])
+                cIdx = int(cIdx_ticks[ti])
+                isExit = bool(exit_ticks[ti])
                 # Cue A centered 2.5 s bend window (center-tick gated: a_valid[c_idx, k])
-                a0 = self.lowerBoundRingT(a, epSeq0, ns, t0Abs, tc - 1.25)
-                a1 = self.upperBoundRingT(a, epSeq0, ns, t0Abs, tc + 1.25)
+                a0 = int(a0_ticks[ti])
+                a1 = int(a1_ticks[ti])
                 if (a1 - a0) >= 4 and self.evalCueATorsoWindow(
                     a,
                     epSegStart,
@@ -9965,14 +9937,14 @@ class _MountingPassMixin:
                             nExitA += 1
                 # Cue C centered 3.0 s walk torso window (center-tick gated on walk step + sharp obs on 3, 4, k)
                 if (
-                    float(a.trkBufB[MNT_BOUTC_OFF + cIdx]) >= 0.80
+                    float(boutC_ticks[ti]) >= 0.80
                     and self.isMountWalkStep(a, epOff, epSeq0, ns, hLag, cIdx, 0, 3)
                     and self.isGridObsAndSharp(a, epSegStart, nSegs, epOff + cIdx, startSeq, 3)
                     and self.isGridObsAndSharp(a, epSegStart, nSegs, epOff + cIdx, startSeq, 4)
                     and self.isGridObsAndSharp(a, epSegStart, nSegs, epOff + cIdx, startSeq, k)
                 ):
-                    b0 = self.lowerBoundRingT(a, epSeq0, ns, t0Abs, tc - 1.50)
-                    b1 = self.upperBoundRingT(a, epSeq0, ns, t0Abs, tc + 1.50)
+                    b0 = int(b0_ticks[ti])
+                    b1 = int(b1_ticks[ti])
                     if (b1 - b0) >= nBMin and self.evalCueCWalkTorsoWindow(
                         a,
                         epSegStart,
@@ -10051,6 +10023,7 @@ class _MountingPassMixin:
             thK = 3 if zIdx == 0 else 4
             shK = 5 if zIdx == 0 else 6
             boutOff = MNT_BOUTZ0_OFF if zIdx == 0 else MNT_BOUTZ1_OFF
+            boutZ_ticks = a.trkBufB[boutOff + cIdx_ticks]
             nTh = 0
             nSh = 0
             nExTh = 0
@@ -10059,15 +10032,15 @@ class _MountingPassMixin:
             for ti in range(nTicks):
                 if self.checkAbortActiveNow():
                     return -1
-                tc = ti * 0.20
-                cIdx = self.lowerBoundRingT(a, epSeq0, ns, t0Abs, tc)
-                if float(a.trkBufB[boutOff + cIdx]) < 0.80:
+                if float(boutZ_ticks[ti]) < 0.80:
                     continue
-                b0 = self.lowerBoundRingT(a, epSeq0, ns, t0Abs, tc - 1.50)
-                b1 = self.upperBoundRingT(a, epSeq0, ns, t0Abs, tc + 1.50)
+                b0 = int(b0_ticks[ti])
+                b1 = int(b1_ticks[ti])
                 if (b1 - b0) < nBMin:
                     continue
-                isExit = (int(a.segFlags[epOff + cIdx]) & SFLAG_EXIT_SLICE) != 0
+                tc = float(tc_ticks[ti])
+                cIdx = int(cIdx_ticks[ti])
+                isExit = bool(exit_ticks[ti])
                 maskOk = self.evalCueBLegZoneWindow(
                     a,
                     epSegStart,
@@ -10243,48 +10216,115 @@ class _MountingPassMixin:
     def computeMountWalkBouts(
         self, a: Any, epOff: int, epSeq0: int, ns: int, hLag: int
     ) -> None:
+        if ns <= 0:
+            return
+        ep_idxs = (epSeq0 + np.arange(ns, dtype=np.int64)) & RING_MASK
+        t_ep = a.ringTSec[ep_idxs]
+        fl_arr = a.segFlags[epOff : epOff + ns].astype(np.int32) & 0xFF
+        rfl_arr = a.ringFlags[ep_idxs].astype(np.int32)
+        base_ok = (
+            ((fl_arr & (SFLAG_BAD_GLOBAL | SFLAG_SIT | SFLAG_KNEEL | SFLAG_LIE)) == 0)
+            & ((rfl_arr & RFLAG_NAT_OK) != 0)
+            & ((rfl_arr & RFLAG_PAUSE) == 0)
+        )
+        idx_ns = np.arange(ns, dtype=np.int64)
+        i0_arr = np.maximum(0, idx_ns - hLag)
+        i1_arr = np.minimum(ns - 1, idx_ns + hLag)
+        dt_c = t_ep[i1_arr] - t_ep[i0_arr]
+        dt_ok = dt_c >= 0.15
+        safe_dt = np.where(dt_ok, dt_c, 1.0)
+
+        hy = a.trkBufA[MNT_HY_OFF : MNT_HY_OFF + ns].astype(np.float64)
+        d_hy = ((hy[i1_arr] - hy[i0_arr] + math.pi) % (2.0 * math.pi)) - math.pi
+        hmd_turn = np.where(dt_ok, np.abs(d_hy * RAD_TO_DEG / safe_dt), 999.0)
+
+        # Hip vertical yaw from ringImuQ3 slot 0
+        q0 = a.ringImuQ3.reshape((-1, 27))[ep_idxs, 0:3].astype(np.float64)
+        qx, qy, qz = q0[:, 0], q0[:, 1], q0[:, 2]
+        qw = np.sqrt(np.maximum(0.0, 1.0 - qx * qx - qy * qy - qz * qz))
+        r0 = 1.0 - 2.0 * (qy * qy + qz * qz)
+        r2 = 2.0 * (qx * qz + qy * qw)
+        r6 = 2.0 * (qx * qz - qy * qw)
+        r8 = 1.0 - 2.0 * (qx * qx + qy * qy)
+        sv = r2 - r6
+        cv = r0 + r8
+        hip_yaw = np.where((sv * sv + cv * cv) < 1e-12, 0.0, np.arctan2(sv, cv))
+        d_hip = ((hip_yaw[i1_arr] - hip_yaw[i0_arr] + math.pi) % (2.0 * math.pi)) - math.pi
+        hip_turn = np.where(dt_ok, np.abs(d_hip * RAD_TO_DEG / safe_dt), 999.0)
+
+        spd = a.trkBufA[MNT_SPD_OFF : MNT_SPD_OFF + ns].astype(np.float64)
+        wdir = a.trkBufA[MNT_WDIR_OFF : MNT_WDIR_OFF + ns].astype(np.float64)
+        hrat = a.trkBufB[MNT_HRAT_OFF : MNT_HRAT_OFF + ns].astype(np.float64)
+        vy = a.hmdAhf[:ns].astype(np.float64)
+        ac_xz = a.trkBufB[:ns].astype(np.float64)
+        ac_y = a.filtFwd[:ns]
+        up_y7 = a.segUpY7[epOff * MOUNT_SLOTS : (epOff + ns) * MOUNT_SLOTS].reshape((ns, MOUNT_SLOTS))
+        hp_y = up_y7[:, 0].astype(np.float64) * INV_I16
+        ch_y = up_y7[:, 2].astype(np.float64) * INV_I16
+        dw_deg = np.abs((((wdir - hy) * RAD_TO_DEG + 180.0) % 360.0) - 180.0)
+
+        soft_mask = base_ok & (spd >= 0.38) & (hmd_turn <= 26.0)
+        step_common = (
+            base_ok
+            & ((rfl_arr & (1 << 0)) != 0)
+            & ((rfl_arr & (1 << 2)) != 0)
+            & (hrat >= 0.80)
+            & (vy >= -0.15)
+            & (np.abs(vy) <= 0.25)
+            & (ac_xz >= 0.12)
+            & (ac_xz <= 1.35)
+            & (ac_y <= 2.8)
+            & (spd >= 0.48)
+            & (hmd_turn <= 26.0)
+            & (hip_turn <= 34.0)
+            & (hp_y >= 0.80)
+            & (ch_y >= 0.78)
+        )
+        dt_gap_arr = np.zeros(ns, dtype=np.float64)
+        if ns > 1:
+            dt_gap_arr[1:] = np.clip(t_ep[1:] - t_ep[:-1], 0.0, 0.25)
+
+        soft_list = soft_mask.tolist()
+        dt_gap_list = dt_gap_arr.tolist()
+        t_ep_list = t_ep.tolist()
         for z in range(3):
             if z == 0:
                 dstOff = MNT_BOUTC_OFF
-            elif z == 1:
-                dstOff = MNT_BOUTZ0_OFF
+                step_mask = step_common & ((dw_deg <= 16.0) | (dw_deg >= 164.0))
             else:
-                dstOff = MNT_BOUTZ1_OFF
+                thK = 3 if z == 1 else 4
+                dstOff = MNT_BOUTZ0_OFF if z == 1 else MNT_BOUTZ1_OFF
+                th_y = up_y7[:, thK].astype(np.float64) * INV_I16
+                step_mask = (
+                    step_common
+                    & (dw_deg <= 16.0)
+                    & ((rfl_arr & (1 << thK)) != 0)
+                    & (th_y >= 0.58)
+                )
             a.trkBufB[dstOff : dstOff + ns] = 0.0
-            thK = 3 if z == 1 else 4
+            if not bool(step_mask.any()):
+                continue
+            step_list = step_mask.tolist()
             ir = 0
             while ir < ns:
-                if (ir & 31) == 0 and self.checkAbortActiveNow():
-                    return
-                if not self.isMountWalkStep(a, epOff, epSeq0, ns, hLag, ir, z, thK):
+                if not step_list[ir]:
                     ir += 1
                     continue
                 jr = ir
                 ga = 0.0
                 lt = ir
                 while jr < ns and ga <= 0.25:
-                    if (jr & 31) == 0 and self.checkAbortActiveNow():
-                        return
-                    step = self.isMountWalkStep(a, epOff, epSeq0, ns, hLag, jr, z, thK)
-                    soft = step or self.isMountWalkSoft(a, epOff, epSeq0, ns, hLag, jr)
-                    if not soft:
+                    st = step_list[jr]
+                    if not (st or soft_list[jr]):
                         break
-                    if step:
+                    if st:
                         lt = jr
                         ga = 0.0
                     elif jr > ir:
-                        dtGap = float(a.ringTSec[self.ringIdx(epSeq0 + jr)]) - float(
-                            a.ringTSec[self.ringIdx(epSeq0 + jr - 1)]
-                        )
-                        ga += 0.0 if dtGap < 0.0 else (0.25 if dtGap > 0.25 else dtGap)
+                        ga += dt_gap_list[jr]
                     jr += 1
-                dur = float(a.ringTSec[self.ringIdx(epSeq0 + lt)]) - float(
-                    a.ringTSec[self.ringIdx(epSeq0 + ir)]
-                )
-                for i in range(ir, lt + 1):
-                    if (i & 63) == 0 and self.checkAbortActive():
-                        return
-                    a.trkBufB[dstOff + i] = dur
+                dur = t_ep_list[lt] - t_ep_list[ir]
+                a.trkBufB[dstOff + ir : dstOff + lt + 1] = np.float32(dur)
                 ir = jr if jr > (lt + 1) else (lt + 1)
 
     def isMountWalkSoft(
@@ -11198,30 +11238,28 @@ class _MountingPassMixin:
     def emaSmoothFwdBwdInPlace(self, a: Any, segSeq0: int, ns: int, tauS: float) -> None:
         if ns < 2 or tauS <= 1e-6:
             return
-        yf = float(a.filtFwd[0])
-        a.filtXExt[0] = yf
-        for i in range(1, ns):
-            if (i & 63) == 0 and self.checkAbortActive():
-                return
-            dtRaw = float(a.ringTSec[self.ringIdx(segSeq0 + i)]) - float(
-                a.ringTSec[self.ringIdx(segSeq0 + i - 1)]
-            )
-            dt = 1e-4 if dtRaw < 1e-4 else (0.25 if dtRaw > 0.25 else dtRaw)
-            al = 1.0 if dt > 0.15 else (1.0 - math.exp(-dt / tauS))
-            yf += al * (float(a.filtFwd[i]) - yf)
-            a.filtXExt[i] = yf
-        yb = float(a.filtXExt[ns - 1])
-        a.filtFwd[ns - 1] = yb
-        for i in range(ns - 2, -1, -1):
-            if (i & 63) == 0 and self.checkAbortActive():
-                return
-            dtRaw = float(a.ringTSec[self.ringIdx(segSeq0 + i + 1)]) - float(
-                a.ringTSec[self.ringIdx(segSeq0 + i)]
-            )
-            dt = 1e-4 if dtRaw < 1e-4 else (0.25 if dtRaw > 0.25 else dtRaw)
-            al = 1.0 if dt > 0.15 else (1.0 - math.exp(-dt / tauS))
-            yb += al * (float(a.filtXExt[i]) - yb)
-            a.filtFwd[i] = yb
+        ep_idxs = (segSeq0 + np.arange(ns, dtype=np.int64)) & RING_MASK
+        t_ep = a.ringTSec[ep_idxs]
+        dt = np.clip(t_ep[1:] - t_ep[:-1], 1e-4, 0.25)
+        al = np.where(dt > 0.15, 1.0, 1.0 - np.exp(-dt / tauS))
+
+        # Forward 1st-order recurrence: y[i] - (1 - al[i-1]) * y[i-1] = al[i-1] * x[i]
+        ab = np.ones((2, ns), dtype=np.float64, order="F")
+        ab[1, :-1] = -(1.0 - al)
+        ab[1, -1] = 0.0
+        rhs = np.empty((ns, 1), dtype=np.float64, order="F")
+        rhs[0, 0] = float(a.filtFwd[0])
+        rhs[1:, 0] = al * a.filtFwd[1:ns]
+        yf, _ = _lapack_dtbtrs(ab, rhs, uplo="L", trans="N", diag="U", overwrite_b=1)
+        a.filtXExt[:ns] = yf[:, 0]
+
+        # Backward 1st-order recurrence on reversed sequence
+        al_rev = al[::-1]
+        ab[1, :-1] = -(1.0 - al_rev)
+        rhs[0, 0] = float(a.filtXExt[ns - 1])
+        rhs[1:, 0] = al_rev * a.filtXExt[ns - 2 :: -1]
+        yb, _ = _lapack_dtbtrs(ab, rhs, uplo="L", trans="N", diag="U", overwrite_b=1)
+        a.filtFwd[:ns] = yb[::-1, 0]
 
     def isGridObsAndSharp(
         self, a: Any, epSegStart: int, nSegs: int, winIdx: int, startSeq: int, k: int
@@ -11639,6 +11677,7 @@ class _SolvePipelineMixin:
         wallStartNs = time.monotonic_ns()
         if paced:
             self.pacer.beginPass(epoch)
+        self._solveTrkCache = {}
         try:
             floorSeq = self.validFloorSeq.get()
             if endSeq <= floorSeq:
@@ -12244,6 +12283,7 @@ class _SolvePipelineMixin:
             )
             return True
         finally:
+            self._solveTrkCache = None
             if paced:
                 self.pacer.endPass()
 
