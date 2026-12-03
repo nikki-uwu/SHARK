@@ -382,6 +382,46 @@ def run_live_jar_replay(
     live = load_live_pose_bin(dump_out_path, gate_mode=gate_mode)
     live["replay_wall_s"] = float(time.perf_counter() - t0)
     live["runner_stdout"] = stdout.strip()
+    live["engine"] = "java"
+    return live
+
+
+def run_live_python_replay(
+    slimebin_path: Path,
+    dump_out_path: Path,
+    layout: int = 9,
+    stride: int = 1,
+    gate_mode: bool = False,
+    bg_ref_enabled: bool = True,
+    no_leg_tweaks: bool = False,
+) -> dict[str, Any]:
+    """Run in-process `shark_py` Etalon replay (zero Java subprocess) and load `SLIMELV2` dump."""
+    if str(PROJ_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJ_ROOT))
+    from shark_py.io.replay_runner import EtalonReplayConfig, run_etalon_replay
+
+    dump_out_path.parent.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+    cfg = EtalonReplayConfig(
+        slimebin_path=slimebin_path,
+        dump_live_pose_path=dump_out_path,
+        stride=int(stride),
+        layout=int(layout),
+        no_leg_tweaks=bool(no_leg_tweaks),
+        bg_ref_enabled=bool(bg_ref_enabled),
+        profile_stages=False,
+    )
+    report = run_etalon_replay(cfg)
+    wall_s = float(time.perf_counter() - t0)
+    if not dump_out_path.is_file():
+        raise FileNotFoundError(f"Expected python live pose dump missing: {dump_out_path}")
+    live = load_live_pose_bin(dump_out_path, gate_mode=gate_mode)
+    live["replay_wall_s"] = wall_s
+    server_ver = str(report.get("server_version", "shark_py"))
+    live["runner_stdout"] = (
+        f"ETALON_OK engine=python ver={server_ver} frames={int(live['n_frames'])} wall={wall_s:.2f}s"
+    )
+    live["engine"] = "python"
     return live
 
 
@@ -2298,6 +2338,7 @@ def compare_live_and_reference(
         "layout": layout,
         "stride": int(live["stride"]),
         "live_dump_version": int(live.get("version", 1)),
+        "engine": str(live.get("engine", "java")),
         "n_frames": n,
         "dur_s": float(t_s[-1] - t_s[0]) if n > 1 else 0.0,
         "ref_algo_hash": ref["ref_algo_hash"],
@@ -2372,10 +2413,12 @@ def _fmt_lock(blk: dict[str, Any]) -> str:
 def format_comparison_report(res: dict[str, Any]) -> str:
     """Render concise Radar-SNR scorecard + Top-K ranked anomaly windows + Continuous KPIs."""
     sf = res["stretch_and_floor"]
+    eng = str(res.get("engine", "java"))
+    replay_lbl = "py_replay" if eng == "python" else "jar_replay"
     lines = [
-        f"=== Live-vs-Reference 6-Metric Radar Scorecard: {res['rec_id']} ({res['layout']}T, stride={res['stride']}, SLIMELV{res.get('live_dump_version', 1)}) ===",
+        f"=== Live-vs-Reference 6-Metric Radar Scorecard: {res['rec_id']} ({res['layout']}T, stride={res['stride']}, SLIMELV{res.get('live_dump_version', 1)}, engine={eng}) ===",
         f"Frames={res['n_frames']:,d} | dur={res['dur_s']:.2f}s | props={res['proportions_source']} | "
-        f"ref_hash={res['ref_algo_hash'][:12]} | jar_replay={res['replay_wall_s']:.2f}s",
+        f"ref_hash={res['ref_algo_hash'][:12]} | {replay_lbl}={res['replay_wall_s']:.2f}s",
         f"[4] Stretch & Floor: liveMaxStretch={sf['live_max_stretch_mm']:.6f} mm | "
         f"refMaxStretch={sf['ref_max_stretch_mm']:.6f} mm | yFloor={sf['y_floor_m']:.3f}m | "
         f"floorPen(up p95/all max): live={sf['live_floor_pen_upright_p95_cm']:.1f}/{sf['live_floor_pen_max_cm']:.1f}cm, "
@@ -2469,10 +2512,217 @@ def format_comparison_report(res: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _abs_diff_stats(arr: np.ndarray) -> dict[str, float | int]:
+    a = np.asarray(arr, dtype=np.float64)
+    fin = a[np.isfinite(a)]
+    if fin.size == 0:
+        return {"n": 0, "mean": 0.0, "p95": 0.0, "max": 0.0}
+    return {
+        "n": int(fin.size),
+        "mean": round(float(np.mean(fin)), 6),
+        "p95": round(float(np.percentile(fin, 95)), 6),
+        "max": round(float(np.max(fin)), 6),
+    }
+
+
+def _extract_kpi_flat_rows(res: dict[str, Any]) -> list[tuple[str, str, float | None, str]]:
+    """Extract ordered (kpi_id, label, value, unit) rows covering all 11 KPIs."""
+    kpis = res.get("kpis") or {}
+    pa = kpis.get("pillar_a", {})
+    pb = kpis.get("pillar_b", {})
+    pc = kpis.get("pillar_c", {})
+    pd = kpis.get("pillar_d", {})
+
+    def _g(d: Any, *keys: str) -> float | None:
+        cur = d
+        for k in keys:
+            if not isinstance(cur, dict):
+                return None
+            cur = cur.get(k)
+        if cur is None:
+            return None
+        try:
+            v = float(cur)
+            return v if math.isfinite(v) else None
+        except (TypeError, ValueError):
+            return None
+
+    return [
+        ("KPI-1", "E_yaw(causal) p95", _g(pa, "E_yaw", "causal_walk", "p95"), "deg"),
+        ("KPI-1", "E_yaw(causal) max", _g(pa, "E_yaw", "causal_walk", "max"), "deg"),
+        ("KPI-1", "E_yaw(upright) p95", _g(pa, "E_yaw", "all_upright", "p95"), "deg"),
+        ("KPI-1", "E_yaw(reset dPsi) p95", _g(pa, "E_yaw", "resets", "stats", "p95"), "deg"),
+        ("KPI-2", "E_drift(sit/lie) p95", _g(pa, "E_drift", "slope_err_dpm", "p95"), "dpm"),
+        ("KPI-3", "E_mount p95", _g(pa, "E_mount", "overall", "p95"), "deg"),
+        ("KPI-4", "E_strap(euclid) p95", _g(pa, "E_strap", "euclid_cm", "p95"), "cm"),
+        ("KPI-5", "E_pose(local rot) p95", _g(pa, "E_pose", "E_local_rot_deg", "overall", "p95"), "deg"),
+        ("KPI-5", "E_pose(end xyz) p95", _g(pa, "E_pose", "E_end_xyz_cm", "overall", "p95"), "cm"),
+        ("KPI-5", "E_floor p95", _g(pa, "E_pose", "E_floor_cm", "p95"), "cm"),
+        ("KPI-6", "R_lock(yaw_walk)", _g(pb, "yaw_walk", "r_lock_pct"), "%"),
+        ("KPI-6", "T_lock(yaw_walk) p95", _g(pb, "yaw_walk", "t_lock_s", "p95"), "s"),
+        ("KPI-6", "R_lock(strap)", _g(pb, "strap", "r_lock_pct"), "%"),
+        ("KPI-6", "R_lock(mount)", _g(pb, "mount", "r_lock_pct"), "%"),
+        ("KPI-7", "target_zero_bleed", _g(pc, "F_pull", "target_zero_bleed", "rate_pct"), "%"),
+        ("KPI-7", "F_pull(hold) max", _g(pc, "F_pull", "non_upright_hold", "max_abs_d_app_deg"), "deg"),
+        ("KPI-7", "F_pull(qStand) max", _g(pc, "F_pull", "quiet_stand", "max_abs_d_app_deg"), "deg"),
+        ("KPI-7", "F_pull(gaze) max", _g(pc, "F_pull", "sideways_gaze", "max_abs_d_app_deg"), "deg"),
+        ("KPI-8", "FPR slip unmatched", _g(pc, "supervisory_fpr", "slip_unmatched_triggers"), "cnt"),
+        ("KPI-8", "FPR recenter FP", _g(pc, "supervisory_fpr", "recenter_fp_on_freeze"), "cnt"),
+        ("KPI-8", "FPR shift events", _g(pc, "supervisory_fpr", "shift_rising_events"), "cnt"),
+        ("KPI-8", "FPR swap events", _g(pc, "supervisory_fpr", "swap_rising_events"), "cnt"),
+        ("KPI-9", "D_dropout peak pose", _g(pc, "recovery", "D_dropout_freeze", "peak_pose_err_deg"), "deg"),
+        ("KPI-9", "D_dropout peak pos", _g(pc, "recovery", "D_dropout_freeze", "peak_pos_err_cm"), "cm"),
+        ("KPI-9", "T_rec(w) p95", _g(pc, "recovery", "T_rec", "t_unlock_w_s", "p95"), "s"),
+        ("KPI-10", "Anom windows total", float(res.get("total_anomaly_windows", 0)), "cnt"),
+        ("KPI-11", "Max stretch (vs ref)", _g(pd, "max_stretch_mm"), "mm"),
+        ("KPI-11", "Max stretch (int)", _g(pd, "live_internal_stretch_mm"), "mm"),
+        ("KPI-11", "Live NaNs", _g(pd, "nans"), "cnt"),
+        ("KPI-11", "C0 spike rate", _g(pd, "c0_spike_rate", "rate_pct"), "%"),
+    ]
+
+
+def compare_python_vs_java(
+    live_java: dict[str, Any],
+    live_py: dict[str, Any],
+    res_java: dict[str, Any],
+    res_py: dict[str, Any],
+) -> dict[str, Any]:
+    """Compute frame-level telemetry diff + side-by-side 11-KPI diff between Java and Python."""
+    n_java = int(live_java["n_frames"])
+    n_py = int(live_py["n_frames"])
+    n_cmp = min(n_java, n_py)
+
+    yaw_app_diff = np.abs(wrap_deg(live_py["applied_yaw_deg"][:n_cmp] - live_java["applied_yaw_deg"][:n_cmp]))
+    yaw_tgt_diff = np.abs(wrap_deg(live_py["target_yaw_deg"][:n_cmp] - live_java["target_yaw_deg"][:n_cmp]))
+    head_pos_mm = np.linalg.norm(live_py["head_pos"][:n_cmp] - live_java["head_pos"][:n_cmp], axis=-1) * 1000.0
+    tail_pos_mm = np.linalg.norm(live_py["tail_pos"][:n_cmp] - live_java["tail_pos"][:n_cmp], axis=-1) * 1000.0
+
+    qj = live_java["quat_xyzw"][:n_cmp]
+    qp = live_py["quat_xyzw"][:n_cmp]
+    qj_n = qj / np.maximum(np.linalg.norm(qj, axis=-1, keepdims=True), 1e-12)
+    qp_n = qp / np.maximum(np.linalg.norm(qp, axis=-1, keepdims=True), 1e-12)
+    dots = np.clip(np.abs(np.sum(qj_n * qp_n, axis=-1)), 0.0, 1.0)
+    quat_deg = np.degrees(2.0 * np.arccos(dots))
+
+    frame_diff: dict[str, Any] = {
+        "n_frames_java": n_java,
+        "n_frames_python": n_py,
+        "n_frames_compared": n_cmp,
+        "applied_yaw_abs_deg": _abs_diff_stats(yaw_app_diff),
+        "target_yaw_abs_deg": _abs_diff_stats(yaw_tgt_diff),
+        "bone_head_pos_mm": _abs_diff_stats(head_pos_mm),
+        "bone_tail_pos_mm": _abs_diff_stats(tail_pos_mm),
+        "bone_quat_deg": _abs_diff_stats(quat_deg),
+        "ah_state_match_pct": round(
+            float(np.mean(live_py["ah_state_code"][:n_cmp] == live_java["ah_state_code"][:n_cmp]) * 100.0), 4
+        ) if n_cmp > 0 else 100.0,
+        "live_flags_match_pct": round(
+            float(np.mean(live_py["live_flags"][:n_cmp] == live_java["live_flags"][:n_cmp]) * 100.0), 4
+        ) if n_cmp > 0 else 100.0,
+    }
+
+    if live_java.get("has_v2") and live_py.get("has_v2"):
+        for key, label, scale in (
+            ("online_mount_deg", "online_mount_abs_deg", 1.0),
+            ("seated_applied_deg", "seated_applied_abs_deg", 1.0),
+            ("hd_weight", "hd_weight_abs", 1.0),
+            ("u_hat_live", "u_hat_abs_mm", 1000.0),
+        ):
+            aj = live_java.get(key)
+            ap_arr = live_py.get(key)
+            if aj is not None and ap_arr is not None:
+                frame_diff[label] = _abs_diff_stats(np.abs(ap_arr[:n_cmp] - aj[:n_cmp]) * scale)
+
+    j_rows = _extract_kpi_flat_rows(res_java)
+    p_rows = _extract_kpi_flat_rows(res_py)
+    kpi_rows: list[dict[str, Any]] = []
+    for (kid, lbl, jv, unit), (_, _, pv, _) in zip(j_rows, p_rows):
+        delta = (pv - jv) if (jv is not None and pv is not None) else None
+        kpi_rows.append({
+            "kpi": kid,
+            "metric": lbl,
+            "unit": unit,
+            "java": None if jv is None else round(jv, 5),
+            "python": None if pv is None else round(pv, 5),
+            "delta_py_minus_java": None if delta is None else round(delta, 5),
+        })
+
+    return {
+        "rec_id": res_java["rec_id"],
+        "layout": res_java["layout"],
+        "stride": res_java["stride"],
+        "java_wall_s": round(float(live_java.get("replay_wall_s", 0.0)), 3),
+        "python_wall_s": round(float(live_py.get("replay_wall_s", 0.0)), 3),
+        "java_server_version": (live_java.get("status_json") or {}).get("server_version", "java"),
+        "python_server_version": (live_py.get("status_json") or {}).get("server_version", "shark_py"),
+        "frame_diff": frame_diff,
+        "kpi_diff": kpi_rows,
+    }
+
+
+def format_engine_diff_report(diff_obj: dict[str, Any]) -> str:
+    """Render side-by-side frame-level & 11-KPI diff table between Java and Python."""
+    fd = diff_obj["frame_diff"]
+    lines = [
+        f"=== Python (shark_py) vs Java ({diff_obj['java_server_version']}) Diff: "
+        f"{diff_obj['rec_id']} ({diff_obj['layout']}T, stride={diff_obj['stride']}) ===",
+        f"Frames: java={fd['n_frames_java']:,d} python={fd['n_frames_python']:,d} "
+        f"compared={fd['n_frames_compared']:,d} | "
+        f"wall: java={diff_obj['java_wall_s']:.2f}s python={diff_obj['python_wall_s']:.2f}s | "
+        f"ah_state_match={fd['ah_state_match_pct']:.2f}% flags_match={fd['live_flags_match_pct']:.2f}%",
+        "",
+        "[Frame-Level Telemetry Diff (Python vs Java)]",
+        "Channel                  |      Mean |       p95 |       Max | Unit",
+        "-" * 67,
+    ]
+    chan_specs = (
+        ("applied_yaw_abs_deg", "applied_yaw_deg", "deg"),
+        ("target_yaw_abs_deg", "target_yaw_deg", "deg"),
+        ("bone_quat_deg", "bone_quat (18 bones)", "deg"),
+        ("bone_head_pos_mm", "bone_head_pos (18)", "mm"),
+        ("bone_tail_pos_mm", "bone_tail_pos (18)", "mm"),
+        ("online_mount_abs_deg", "online_mount_deg", "deg"),
+        ("seated_applied_abs_deg", "seated_applied_deg", "deg"),
+        ("hd_weight_abs", "hd_weight", "1"),
+        ("u_hat_abs_mm", "u_hat_live", "mm"),
+    )
+    for key, lbl, unit in chan_specs:
+        st = fd.get(key)
+        if not isinstance(st, dict):
+            continue
+        lines.append(
+            f"{lbl:24s} | {st['mean']:9.4f} | {st['p95']:9.4f} | {st['max']:9.4f} | {unit}"
+        )
+
+    lines.append("")
+    lines.append("[11-KPI Side-by-Side Diff (Python - Java)]")
+    lines.append("KPI    | Metric                   |      Java |    Python | Delta(P-J) | Unit")
+    lines.append("-" * 78)
+
+    def _fval(v: float | None) -> str:
+        return "        -" if v is None else f"{v:9.4f}"
+
+    def _fdel(v: float | None) -> str:
+        return "         -" if v is None else f"{v:+10.4f}"
+
+    for row in diff_obj["kpi_diff"]:
+        lines.append(
+            f"{row['kpi']:6s} | {row['metric']:24s} | {_fval(row['java'])} | "
+            f"{_fval(row['python'])} | {_fdel(row['delta_py_minus_java'])} | {row['unit']}"
+        )
+    return "\n".join(lines)
+
+
 def main() -> None:
     _install_sigterm_handler()
     ap = argparse.ArgumentParser(description="Whole-Skeleton Live-vs-Reference Z-Score Anomaly & Continuous KPI Comparator")
     ap.add_argument("slimebin", help="Path to .slimebin recording")
+    ap.add_argument(
+        "--engine",
+        default="java",
+        choices=("java", "python", "diff"),
+        help="Replay engine: 'java' (default, EtalonReplayRunner), 'python' (in-process shark_py), or 'diff' (both side-by-side)",
+    )
     ap.add_argument("--layout", default="auto", choices=("auto", "9", "6"), help="Replay tracker layout (default: auto)")
     ap.add_argument("--stride", type=int, default=1, help="Replay frame stride (default: 1)")
     ap.add_argument("--cache-dir", type=Path, default=None, help="Offline reference cache directory")
@@ -2503,27 +2753,14 @@ def main() -> None:
         verbose=True,
     )
     layout = (6 if ref["mode_6t"] else 9) if args.layout == "auto" else int(args.layout)
-
     jar_path = resolve_input_path(args.jar) if args.jar != DEFAULT_JAR else DEFAULT_JAR
-    if args.live_dump is not None:
-        live = load_live_pose_bin(resolve_input_path(args.live_dump))
-    elif args.save_dump is not None:
-        args.save_dump.parent.mkdir(parents=True, exist_ok=True)
-        live = run_live_jar_replay(
-            slime_path,
-            args.save_dump,
-            layout=layout,
-            stride=args.stride,
-            jar_path=jar_path,
-            replay_threads=args.replay_threads,
-            concurrent_jvms=1,
-        )
-    else:
+
+    def _resolve_tmp_parent() -> Path:
         env_tmp = os.environ.get("SLIMEVR_TMP_DIR", "").strip()
         if env_tmp:
-            tmp_parent = Path(env_tmp)
+            tp = Path(env_tmp)
         elif os.name == "nt":
-            tmp_parent = PROJ_ROOT / "to_delete" / "_tmp_live_pose"
+            tp = PROJ_ROOT / "to_delete" / "_tmp_live_pose"
         else:
             shm_dir = Path("/dev/shm")
             est_bytes = max(128 * 1024 * 1024, int(slime_path.stat().st_size * 2))
@@ -2533,12 +2770,45 @@ def main() -> None:
                     use_shm = shutil.disk_usage(shm_dir).free >= max(4 * (1024 ** 3), 2 * est_bytes)
                 except Exception:
                     use_shm = False
-            tmp_parent = shm_dir if use_shm else (PROJ_ROOT / "to_delete" / "_tmp_live_pose")
-        tmp_parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="slimevr_live_cmp_", dir=tmp_parent) as tmpdir:
-            tmp_bin = Path(tmpdir) / f"{slime_path.stem}_{layout}t.slimepose"
+            tp = shm_dir if use_shm else (PROJ_ROOT / "to_delete" / "_tmp_live_pose")
+        tp.mkdir(parents=True, exist_ok=True)
+        return tp
+
+    def _obtain_live(engine_name: str, allow_live_dump: bool, save_path: Path | None) -> dict[str, Any]:
+        if allow_live_dump and args.live_dump is not None:
+            loaded = load_live_pose_bin(resolve_input_path(args.live_dump))
+            loaded["engine"] = engine_name
+            return loaded
+        if save_path is not None:
+            save_path.parent.mkdir(parents=True, exist_ok=True)
+            if engine_name == "python":
+                return run_live_python_replay(
+                    slime_path,
+                    save_path,
+                    layout=layout,
+                    stride=args.stride,
+                )
+            return run_live_jar_replay(
+                slime_path,
+                save_path,
+                layout=layout,
+                stride=args.stride,
+                jar_path=jar_path,
+                replay_threads=args.replay_threads,
+                concurrent_jvms=1,
+            )
+        tmp_parent = _resolve_tmp_parent()
+        with tempfile.TemporaryDirectory(prefix=f"slimevr_live_cmp_{engine_name}_", dir=tmp_parent) as tmpdir:
+            tmp_bin = Path(tmpdir) / f"{slime_path.stem}_{layout}t_{engine_name}.slimepose"
             try:
-                live = run_live_jar_replay(
+                if engine_name == "python":
+                    return run_live_python_replay(
+                        slime_path,
+                        tmp_bin,
+                        layout=layout,
+                        stride=args.stride,
+                    )
+                return run_live_jar_replay(
                     slime_path,
                     tmp_bin,
                     layout=layout,
@@ -2556,6 +2826,36 @@ def main() -> None:
                         pass
 
     events = _load_events_for_recording(args.events, ref["rec_id"])
+
+    if args.engine == "diff":
+        java_save = args.save_dump
+        py_save = (
+            args.save_dump.with_name(args.save_dump.stem + ".python" + args.save_dump.suffix)
+            if args.save_dump is not None
+            else None
+        )
+        live_java = _obtain_live("java", allow_live_dump=True, save_path=java_save)
+        live_py = _obtain_live("python", allow_live_dump=False, save_path=py_save)
+        res_java = compare_live_and_reference(ref, live_java, events=events, top_k=args.top_k)
+        res_py = compare_live_and_reference(ref, live_py, events=events, top_k=args.top_k)
+        diff_obj = compare_python_vs_java(live_java, live_py, res_java, res_py)
+
+        print()
+        print(format_engine_diff_report(diff_obj))
+
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            out_payload = {
+                "engine": "diff",
+                "engine_diff": diff_obj,
+                "java": res_java,
+                "python": res_py,
+            }
+            args.json_out.write_text(json.dumps(out_payload, indent=2, allow_nan=False) + "\n", encoding="ascii")
+            print(f"\nSaved diff scorecard JSON: {args.json_out}")
+        return
+
+    live = _obtain_live(args.engine, allow_live_dump=(args.engine == "java"), save_path=args.save_dump)
     res = compare_live_and_reference(ref, live, events=events, top_k=args.top_k)
 
     print()

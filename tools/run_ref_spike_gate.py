@@ -21,11 +21,12 @@ from __future__ import annotations
 
 import os
 
-# Keep BLAS/SciPy single-threaded per worker process so ProcessPoolExecutor scales cleanly.
+# Keep BLAS/SciPy/Torch single-threaded per worker process so ProcessPoolExecutor scales cleanly.
 for _env_key in (
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
     "MKL_NUM_THREADS",
+    "TORCH_NUM_THREADS",
     "BLIS_NUM_THREADS",
     "NUMEXPR_NUM_THREADS",
 ):
@@ -41,6 +42,7 @@ import gc
 import json
 import math
 from pathlib import Path
+import platform
 import secrets
 import shutil
 import struct
@@ -66,6 +68,7 @@ from compare_live_vs_reference import (  # noqa: E402
     compute_bone_snr_masks,
     load_live_pose_dump,
     run_live_jar_replay,
+    run_live_python_replay,
 )
 from forensic_reconstruct import RAD2DEG, geodesic_deg, q_to_mat  # noqa: E402
 import offline_pose_reconstructor as _opr  # noqa: E402
@@ -612,9 +615,18 @@ def _exit_if_pool_worker_aborted(exc: BaseException) -> None:
 
 
 def _pin_worker_cpus(cpu_mask: list[int] | None = None) -> None:
-    """ProcessPoolExecutor initializer installing SIGTERM unwind + optional Linux CPU affinity mask."""
+    """ProcessPoolExecutor initializer enforcing 1-thread BLAS/Torch, SIGTERM unwind, and Linux CPU pin."""
     global _IN_POOL_WORKER
     _IN_POOL_WORKER = True
+    for _k in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "TORCH_NUM_THREADS",
+        "BLIS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        os.environ[_k] = "1"
     _install_sigterm_handler()
     if os.name == "nt" or not cpu_mask or not hasattr(os, "sched_setaffinity"):
         return
@@ -622,6 +634,135 @@ def _pin_worker_cpus(cpu_mask: list[int] | None = None) -> None:
         os.sched_setaffinity(0, set(int(c) for c in cpu_mask))
     except Exception:
         pass
+
+
+def _compute_python_engine_worker_plan(
+    requested: int | None,
+    n_tasks: int,
+    max_speed: bool,
+    bin_sizes_mb: list[float] | None,
+    topo: dict[str, Any],
+) -> tuple[int, dict[str, Any], list[int] | None]:
+    """Host-aware worker sizing for `--engine python` (zero Java subprocess).
+
+    - Windows (e.g. 9950X3D): default W = min(12..15, phys_cores - 1), leaving
+      >= 1 physical core and >= 6.0 GB RAM free.
+    - Linux ARM64 (GB10 / Spark 20 cores): reserve cores [0, 10] (:8002 untouched),
+      pinning up to W = 18 workers to 1-9,11-19.
+    """
+    n_tasks_eff = max(1, int(n_tasks))
+    res = get_system_resources()
+    logical_cpus = max(1, int(res.get("logical_cpus") or 1))
+    effective_cpus = max(1, int(res.get("effective_cpus") or logical_cpus))
+    avail_ram_gb = res.get("avail_ram_gb")
+    total_ram_gb = res.get("total_ram_gb")
+    avail_vram_gb = res.get("avail_vram_gb")
+    total_vram_gb = res.get("total_vram_gb")
+    reserve_ram_gb = 6.0
+    reserve_vram_gb = 6.0
+
+    phys_cores = logical_cpus
+    try:
+        import psutil
+        pc = psutil.cpu_count(logical=False)
+        if pc is not None and pc >= 1:
+            phys_cores = int(pc)
+    except Exception:
+        if os.name == "nt" and logical_cpus >= 2:
+            phys_cores = max(1, logical_cpus // 2)
+
+    pin_cpus: list[int] | None = None
+    arch = platform.machine().lower()
+    if os.name == "nt":
+        core_cap = max(1, phys_cores - 1)
+        default_w = min(15 if max_speed else 12, core_cap)
+        cpu_cap = core_cap
+    elif arch in ("aarch64", "arm64") and logical_cpus == 20:
+        # GB10 / Spark: strictly reserve cores [0, 10] (:8002 untouched), pin 1-9,11-19.
+        gb10_allowed = [c for c in range(20) if c not in (0, 10)]
+        if hasattr(os, "sched_getaffinity"):
+            try:
+                cur_aff = set(os.sched_getaffinity(0))
+                gb10_allowed = [c for c in gb10_allowed if c in cur_aff]
+            except Exception:
+                pass
+        pin_cpus = gb10_allowed if gb10_allowed else None
+        cpu_cap = max(1, len(gb10_allowed)) if gb10_allowed else 18
+        default_w = cpu_cap
+    else:
+        if topo.get("usable_cpus") and topo.get("reserved_cpus"):
+            pin_cpus = list(topo["usable_cpus"])
+            cpu_cap = max(1, len(pin_cpus))
+        else:
+            already_reserved = max(0, logical_cpus - effective_cpus)
+            need_reserve = max(0, 2 - already_reserved)
+            cpu_cap = max(1, effective_cpus - need_reserve)
+        default_w = cpu_cap
+
+    target = default_w if requested is None else max(1, int(requested))
+    workers = min(target, cpu_cap, n_tasks_eff)
+
+    ram_cap: int | None = None
+    usable_ram_gb: float | None = None
+    est_ram_per_worker = 1.5
+    if avail_ram_gb is not None:
+        usable_ram_gb = max(0.0, float(avail_ram_gb) - reserve_ram_gb)
+        if bin_sizes_mb:
+            top_sizes = sorted((float(x) for x in bin_sizes_mb), reverse=True)
+            best_w = 1
+            for cand_w in range(workers, 0, -1):
+                active_sizes = top_sizes[: min(cand_w, len(top_sizes))]
+                peak_sum = sum(_estimate_worker_peak_ram_gb("scan", mb) for mb in active_sizes)
+                if peak_sum <= usable_ram_gb:
+                    best_w = cand_w
+                    break
+            ram_cap = best_w
+            est_ram_per_worker = round(
+                sum(_estimate_worker_peak_ram_gb("scan", mb) for mb in top_sizes[:best_w])
+                / max(1, min(best_w, len(top_sizes))),
+                2,
+            )
+        else:
+            ram_cap = max(1, int(usable_ram_gb // est_ram_per_worker))
+        workers = min(workers, ram_cap)
+
+    vram_cap: int | None = None
+    usable_vram_gb: float | None = None
+    if not max_speed and os.name == "nt" and avail_vram_gb is not None:
+        usable_vram_gb = max(0.0, float(avail_vram_gb) - reserve_vram_gb)
+        if float(avail_vram_gb) < reserve_vram_gb:
+            # Protect interactive GPU workloads/games when < 6.0 GB VRAM remains free.
+            vram_cap = 1
+        else:
+            vram_cap = cpu_cap
+        workers = min(workers, vram_cap)
+
+    workers = max(1, min(workers, n_tasks_eff))
+    info = {
+        "os_name": str(res.get("os_name", os.name)),
+        "arch": arch,
+        "engine": "python",
+        "phys_cores": phys_cores,
+        "logical_cpus": logical_cpus,
+        "effective_cpus": effective_cpus,
+        "cpu_cap": cpu_cap,
+        "requested": requested,
+        "max_speed": bool(max_speed),
+        "reserve_ram_gb": reserve_ram_gb,
+        "avail_ram_gb": None if avail_ram_gb is None else round(float(avail_ram_gb), 2),
+        "total_ram_gb": None if total_ram_gb is None else round(float(total_ram_gb), 2),
+        "usable_ram_gb": None if usable_ram_gb is None else round(float(usable_ram_gb), 2),
+        "est_ram_per_worker_gb": est_ram_per_worker,
+        "ram_cap": ram_cap,
+        "reserve_vram_gb": reserve_vram_gb,
+        "avail_vram_gb": None if avail_vram_gb is None else round(float(avail_vram_gb), 2),
+        "total_vram_gb": None if total_vram_gb is None else round(float(total_vram_gb), 2),
+        "usable_vram_gb": None if usable_vram_gb is None else round(float(usable_vram_gb), 2),
+        "vram_cap": vram_cap,
+        "pinned_cpus": pin_cpus,
+        "workers": workers,
+    }
+    return workers, info, pin_cpus
 
 
 def _candidate_live_pose_tmp_parents(cache_dir: Path) -> list[Path]:
@@ -1863,9 +2004,12 @@ def scan_whole_frame_invariants(
 
 
 def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
-    """Worker: run live jar replay first, then selective mmap ref load, compare, and clean up."""
+    """Worker: run live replay (Java JAR or in-process shark_py), selective mmap ref load, compare, and clean up."""
     _install_sigterm_handler()
-    if len(task) >= 11:
+    engine = "java"
+    if len(task) >= 12:
+        bin_str, cache_str, jar_str, events_str, layout, stride, top_k, replay_threads, concurrent_jvms, phase1_ref_nan, tmp_prefix, engine = task[:12]
+    elif len(task) >= 11:
         bin_str, cache_str, jar_str, events_str, layout, stride, top_k, replay_threads, concurrent_jvms, phase1_ref_nan, tmp_prefix = task[:11]
     elif len(task) >= 10:
         bin_str, cache_str, jar_str, events_str, layout, stride, top_k, replay_threads, concurrent_jvms, phase1_ref_nan = task[:10]
@@ -1878,6 +2022,7 @@ def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
         tmp_prefix = f"slime_spike_gate_{os.getpid()}_"
     if not tmp_prefix:
         tmp_prefix = f"slime_spike_gate_{os.getpid()}_"
+    engine = str(engine or "java").lower()
 
     bin_path = Path(bin_str)
     cache_dir = Path(cache_str)
@@ -1887,23 +2032,32 @@ def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
         events_path = None
 
     t0 = time.perf_counter()
-    # O1b + O2: Run Java replay FIRST (zero .ref.npz held in RAM during Java) into E: or /dev/shm.
+    # O1b + O2: Run live replay FIRST (zero .ref.npz held in RAM during replay) into E: or /dev/shm.
     est_frames = estimate_slimebin_frames(bin_path)
     est_dump_bytes = max(32 * 1024 * 1024, est_frames * 1288 + 65536)
     tmp_parent = _choose_live_pose_tmp_parent(est_dump_bytes, cache_dir)
     tmpdir = Path(tempfile.mkdtemp(prefix=str(tmp_prefix), dir=tmp_parent))
-    tmp_bin = tmpdir / f"{bin_path.stem}_{layout}t.slimepose"
+    tmp_bin = tmpdir / f"{bin_path.stem}_{layout}t_{engine}.slimepose"
     try:
-        live = run_live_jar_replay(
-            bin_path,
-            tmp_bin,
-            layout=layout,
-            stride=stride,
-            jar_path=jar_path,
-            replay_threads=int(replay_threads),
-            concurrent_jvms=int(concurrent_jvms),
-            gate_mode=True,
-        )
+        if engine == "python":
+            live = run_live_python_replay(
+                bin_path,
+                tmp_bin,
+                layout=layout,
+                stride=stride,
+                gate_mode=True,
+            )
+        else:
+            live = run_live_jar_replay(
+                bin_path,
+                tmp_bin,
+                layout=layout,
+                stride=stride,
+                jar_path=jar_path,
+                replay_threads=int(replay_threads),
+                concurrent_jvms=int(concurrent_jvms),
+                gate_mode=True,
+            )
     finally:
         for leftover in (tmp_bin, Path(str(tmp_bin) + ".status.json")):
             try:
@@ -3198,6 +3352,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Deprecated compatibility flag (all sessions_highrate/ captures are included by default).",
     )
+    ap.add_argument(
+        "--engine",
+        default="java",
+        choices=("java", "python"),
+        help="Replay engine: 'java' (default, EtalonReplayRunner JAR) or 'python' (in-process shark_py, zero Java subprocess).",
+    )
     ap.add_argument("--layout", type=int, default=9, choices=(9, 6), help="Tracker layout (default: 9).")
     ap.add_argument("--stride", type=int, default=1, help="Replay frame stride (default: 1).")
     ap.add_argument(
@@ -3548,26 +3708,36 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 0 if cache_struct_ok else 1
 
-    # Phase 2: Compile EtalonReplayRunner once, then run continuous live-vs-ref spike scan
-    if not jar_path.is_file():
-        raise FileNotFoundError(f"Compiled slimevr.jar not found: {jar_path}")
-    javac_path, _, _ = find_jdk_tools(DEFAULT_SLIMEVR_DIR)
-    ensure_runner_compiled(DEFAULT_RUNNER_JAVA, jar_path, DEFAULT_JAVA_CLASS_CACHE, javac_path)
+    # Phase 2: Compile EtalonReplayRunner once (Java only), then run continuous live-vs-ref spike scan
+    if args.engine == "java":
+        if not jar_path.is_file():
+            raise FileNotFoundError(f"Compiled slimevr.jar not found: {jar_path}")
+        javac_path, _, _ = find_jdk_tools(DEFAULT_SLIMEVR_DIR)
+        ensure_runner_compiled(DEFAULT_RUNNER_JAVA, jar_path, DEFAULT_JAVA_CLASS_CACHE, javac_path)
+        n_scan_workers, scan_res_info = compute_safe_worker_cap(
+            requested=args.workers,
+            n_tasks=len(rec_paths_work),
+            phase="scan",
+            max_speed=bool(args.max_speed),
+            bin_sizes_mb=bin_sizes_mb,
+        )
+        phase2_pin_cpus = usable_pin_cpus
+    else:
+        n_scan_workers, scan_res_info, phase2_pin_cpus = _compute_python_engine_worker_plan(
+            requested=args.workers,
+            n_tasks=len(rec_paths_work),
+            max_speed=bool(args.max_speed),
+            bin_sizes_mb=bin_sizes_mb,
+            topo=topo,
+        )
 
-    n_scan_workers, scan_res_info = compute_safe_worker_cap(
-        requested=args.workers,
-        n_tasks=len(rec_paths_work),
-        phase="scan",
-        max_speed=bool(args.max_speed),
-        bin_sizes_mb=bin_sizes_mb,
-    )
     clip_items = [
         {"path": p, "est_frames": estimate_slimebin_frames(p), "layout": args.layout}
         for p in rec_paths_work
     ]
 
     topo_desc = ""
-    if topo["asymmetric"]:
+    if args.engine == "java" and topo["asymmetric"]:
         plan = build_spark_partitioned_plan(
             clip_items,
             big_cpus=topo["big_cpus"],
@@ -3582,11 +3752,14 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         plan = None
+        if args.engine == "python" and phase2_pin_cpus:
+            topo_desc = f" | pinned_cpus={len(phase2_pin_cpus)} (0,10 reserved)"
 
+    engine_src_desc = "engine=python(shark_py)" if args.engine == "python" else f"engine=java jar={jar_path}"
     print(
         f"[RefSpikeGate] Phase 2 Live-vs-Reference Scan: layout={args.layout}T stride={args.stride} "
         f"workers={n_scan_workers} (ram_cap={scan_res_info['ram_cap']}, "
-        f"est_rss={scan_res_info['est_ram_per_worker_gb']}GB, reserve={scan_res_info['reserve_ram_gb']}GB){topo_desc} jar={jar_path}"
+        f"est_rss={scan_res_info['est_ram_per_worker_gb']}GB, reserve={scan_res_info['reserve_ram_gb']}GB){topo_desc} {engine_src_desc}"
     )
     t_scan0 = time.perf_counter()
     scan_results: list[dict[str, Any]] = []
@@ -3638,6 +3811,7 @@ def main(argv: list[str] | None = None) -> int:
                             int(it["replay_threads"]), total_conc,
                             phase1_ref_nan_by_stem.get(p.stem, 0),
                             run_tmp_prefix,
+                            args.engine,
                         )
                         all_futs.append(big_ex.submit(_spike_worker, task))
                 if lit_ex is not None:
@@ -3649,6 +3823,7 @@ def main(argv: list[str] | None = None) -> int:
                             int(it["replay_threads"]), total_conc,
                             phase1_ref_nan_by_stem.get(p.stem, 0),
                             run_tmp_prefix,
+                            args.engine,
                         )
                         all_futs.append(lit_ex.submit(_spike_worker, task))
                 for fut in as_completed(all_futs):
@@ -3666,13 +3841,16 @@ def main(argv: list[str] | None = None) -> int:
                     if lit_ex is not None:
                         lit_ex.shutdown(wait=True)
         else:
-            thread_list = assign_homogeneous_replay_threads(
-                clip_items,
-                workers=n_scan_workers,
-                cpu_cap=int(scan_res_info["cpu_cap"]),
-                long_frame_thresh=LONG_CLIP_FRAME_THRESH,
-                top_k_long=7,
-            )
+            if args.engine == "python":
+                thread_list = [1] * len(clip_items)
+            else:
+                thread_list = assign_homogeneous_replay_threads(
+                    clip_items,
+                    workers=n_scan_workers,
+                    cpu_cap=int(scan_res_info["cpu_cap"]),
+                    long_frame_thresh=LONG_CLIP_FRAME_THRESH,
+                    top_k_long=7,
+                )
             scan_tasks = [
                 (
                     str(it["path"]), str(cache_dir), str(jar_path), str(events_path),
@@ -3680,14 +3858,18 @@ def main(argv: list[str] | None = None) -> int:
                     int(t_req), n_scan_workers,
                     phase1_ref_nan_by_stem.get(it["path"].stem, 0),
                     run_tmp_prefix,
+                    args.engine,
                 )
                 for it, t_req in zip(clip_items, thread_list)
             ]
-            ex = ProcessPoolExecutor(
-                max_workers=n_scan_workers,
-                initializer=_pin_worker_cpus,
-                initargs=(usable_pin_cpus,),
-            )
+            pool_kwargs: dict[str, Any] = {
+                "max_workers": n_scan_workers,
+                "initializer": _pin_worker_cpus,
+                "initargs": (phase2_pin_cpus,),
+            }
+            if args.engine == "python":
+                pool_kwargs["max_tasks_per_child"] = 1
+            ex = ProcessPoolExecutor(**pool_kwargs)
             aborted = False
             try:
                 futs = [ex.submit(_spike_worker, t) for t in scan_tasks]
@@ -3705,6 +3887,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         _sweep_run_tmp_dirs(run_tmp_prefix, cache_dir)
         atexit.unregister(_atexit_sweep)
+        gc.collect()
     scan_results.sort(key=lambda x: x["recording"])
     scan_wall_s = time.perf_counter() - t_scan0
     total_wall_s = time.perf_counter() - t_wall0
@@ -3812,6 +3995,7 @@ def main(argv: list[str] | None = None) -> int:
         payload: dict[str, Any] = {
             "schema_version": 2,
             "generated_utc": datetime.now(timezone.utc).isoformat(),
+            "engine": args.engine,
             "mode": mode_name,
             "layout": args.layout,
             "stride": args.stride,

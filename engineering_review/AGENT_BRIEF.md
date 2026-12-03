@@ -3,9 +3,10 @@
 Read this card first when starting a delegated task. It is a practical working guide - adapt when a task genuinely needs something else, and escalate when in doubt.
 
 ## 1. The 30-Second System Map
-- **Recordings (`sessions_highrate/`):** 28 curated real VR captures (`~160-200 Hz` `.slimebin` + `.meta.json` + `_resets.jsonl`, `10.5545 hr` / `5,992,214` frames; frozen `etalon/baseline_shark_v1.json` covers all `28/28` captures on `b6df2f9d1` + `ref_v3_2`).
+- **Recordings (`sessions_highrate/`):** 28 curated real VR captures (`~160-200 Hz` `.slimebin` + `.meta.json` + `_resets.jsonl`, `10.5545 hr` / `5,992,214` frames; frozen `etalon/baseline_shark_v1.json` covers all `28/28` captures on `0b6adc1a4` + `ref_v3_2`).
 - **Offline Reference (`tools/offline_pose_reconstructor.py` -> `.ref.npz`):** Heavier non-causal forward-backward solver used as our ground-truth yardstick.
-- **Live Server (`../SlimeVR-Server/` -> `slimevr.jar`):** One single real-time Kotlin/Java codebase that runs live in VR, builds the portables, and replays headlessly via `tools/EtalonReplayRunner.java` (bit-exact same code; batch calibrations run identically via `--calib-eval`).
+- **Canonical Python Reference (`shark_py/` -> `python -m shark_py`, `--engine python`):** Permanent 1-to-1 Python mirror of `SlimeVR-Server alpha/v1 @ 0b6adc1a4` (`40` `.py` files, `verify-clean`, `calib-eval`, `cmu-sil`, `replay`, `equalize`, `spike-gate`). **Standing `MATLAB -> C` Rule:** Design, verify, and pass full-dataset parity gates in `shark_py/` FIRST before porting 1-to-1 into Kotlin (`SlimeVR-Server/`).
+- **Live Server (`../SlimeVR-Server/` -> `slimevr.jar`):** One single real-time Kotlin/Java codebase that runs live in VR, builds the portables, and replays headlessly via `tools/EtalonReplayRunner.java` (`--engine java`, default; batch calibrations run identically via `--calib-eval`).
 - **Fast Orientation:** Jump to files and line ranges via `CODE_MAP.md` or `Select-String` / `git grep --untracked` before opening large files.
 - **Keep Untouched Unless Asked:** `Bone.kt`, `server/core/build.gradle.kts`, stock SlimeVR install, real `%APPDATA%\dev.slimevr.SlimeVR\vrconfig.yml`, and DGX Spark `speech-to-text` (port `8002`).
 

@@ -33,6 +33,7 @@ import tarfile
 import threading
 import time
 from typing import Any
+import zipfile
 
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -99,6 +100,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import zipfile
 
 ROOT = Path(sys.argv[1])
 ROOT.mkdir(parents=True, exist_ok=True)
@@ -480,6 +482,26 @@ def handle_status(req):
     else:
         lines.append(f"PortableJDK: NOT FOUND at {ROOT / '.tooling' / 'jdk17'}")
 
+    jar_path = ROOT / "dist" / "slimevr.jar"
+    if jar_path.is_file():
+        has_weights = False
+        try:
+            with zipfile.ZipFile(jar_path, "r") as zf:
+                zf.getinfo("ik/auto_heading_ori_weights.bin")
+                has_weights = True
+        except Exception:
+            has_weights = False
+        w_note = (
+            "embedded TinyOri weights OK"
+            if has_weights
+            else "MISSING ik/auto_heading_ori_weights.bin"
+        )
+        lines.append(
+            f"SlimeVR JAR: {jar_path.stat().st_size / (1024 ** 2):.2f} MB ({w_note}, {jar_path})"
+        )
+    else:
+        lines.append(f"SlimeVR JAR: NOT FOUND at {jar_path}")
+
     rc_s2t, out_s2t, _ = run_cmd_capture([
         "docker", "ps",
         "--filter", "name=^/speech-to-text$",
@@ -819,9 +841,12 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_SKIP_DIR_PARTS = frozenset(("__pycache__", ".pytest_cache", "to_delete"))
+
+
 def _should_skip_rel(rel_parts: tuple[str, ...]) -> bool:
     for part in rel_parts:
-        if part == "__pycache__" or part.endswith(".pyc"):
+        if part in _SKIP_DIR_PARTS or part.endswith(".pyc") or part.endswith(".pyo"):
             return True
     return False
 
@@ -885,10 +910,20 @@ def collect_local_manifest(include_full: bool) -> dict[str, dict[str, Any]]:
 
     # (size, mtime_ns) fast-path by default; pass --verify-hashes for full SHA-256 check.
     add_tree(TOOLS_DIR, "tools", always_hash=False)
+    shark_py_dir = PROJ_ROOT / "shark_py"
+    if shark_py_dir.is_dir():
+        add_tree(shark_py_dir, "shark_py", always_hash=False)
     add_tree(PROJ_ROOT / "etalon", "etalon", always_hash=False)
 
     if not DEFAULT_JAR.is_file():
         raise FileNotFoundError(f"Missing SlimeVR jar: {DEFAULT_JAR}")
+    try:
+        with zipfile.ZipFile(DEFAULT_JAR, "r") as zf:
+            zf.getinfo("ik/auto_heading_ori_weights.bin")
+    except (OSError, KeyError, zipfile.BadZipFile) as exc:
+        raise FileNotFoundError(
+            f"SlimeVR jar is missing embedded ik/auto_heading_ori_weights.bin: {DEFAULT_JAR}"
+        ) from exc
     jar_st = DEFAULT_JAR.stat()
     items["dist/slimevr.jar"] = {
         "local_path": DEFAULT_JAR,
@@ -1130,7 +1165,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     mode.add_argument(
         "--code-only",
         action="store_true",
-        help="Fast incremental sync of tools/, etalon/, and SlimeVR-Server/dist/slimevr.jar.",
+        help="Fast incremental sync of tools/, shark_py/, etalon/, and SlimeVR-Server/dist/slimevr.jar.",
     )
     mode.add_argument(
         "--full",

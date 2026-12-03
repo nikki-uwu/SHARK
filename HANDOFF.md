@@ -1,11 +1,16 @@
-# Master Handoff - SHARK `alpha/v1` (`0b6adc1a4` + `ref_v3_2` / Wave 2.5 Privacy, Safe Defaults & Support Controls)
+# Master Handoff - SHARK `alpha/v1` (`0b6adc1a4` + `ref_v3_2` + Phase 39 Canonical Python Reference `shark_py/`)
 
-**Date:** `2026-12-02 CET` | **Workspace:** `E:\Development\SlimeVR\` (`SlimeVR-Server` + `Inverse Kinematic Heading Recovery\`)
-Read this file + [CODE_MAP.md](CODE_MAP.md) + [engineering_review/AGENT_BRIEF.md](engineering_review/AGENT_BRIEF.md) to orient fast. Full phase history (`Phase 0-38` incl. Wave 1 `ref_v3_2`, Wave 2 `73ed1f5b4`, & Wave 2.5 `0b6adc1a4`) and falsified experiments live in [progress.md](progress.md) and [LESSONS_LEARNED.md](LESSONS_LEARNED.md).
+**Date:** `2026-12-03 CET` | **Workspace:** `E:\Development\SlimeVR\` (`SlimeVR-Server` + `Inverse Kinematic Heading Recovery\`)
+Read this file + [CODE_MAP.md](CODE_MAP.md) + [engineering_review/AGENT_BRIEF.md](engineering_review/AGENT_BRIEF.md) to orient fast. Full phase history (`Phase 0-39` incl. Wave 1 `ref_v3_2`, Wave 2 `73ed1f5b4`, Wave 2.5 `0b6adc1a4`, & Phase 39 `shark_py/`) and falsified experiments live in [progress.md](progress.md) and [LESSONS_LEARNED.md](LESSONS_LEARNED.md).
 
 ---
 
-## 1. Executive Snapshot (`alpha/v1 @ 0b6adc1a4` + `ref_v3_2`, Official Portable Release `0b6adc1a`)
+## 1. Executive Snapshot (`alpha/v1 @ 0b6adc1a4` + `ref_v3_2` + `shark_py/` Phase 1)
+
+- **Phase 39 Canonical Python Reference (`SHARK/shark_py/`, 1-to-1 Mirror of Untouched `SlimeVR-Server @ 0b6adc1a4`):**
+  - Permanent `40`-file pure-ASCII package (`~88k` LOC / `94,059` lines, `0` bytes > 127, `0` Kotlin edits in `SlimeVR-Server/`, `"torch" not in sys.modules` on CPU, lazy CUDA batch offload for `TinyOri` & circular HMM, `user1`/`user2` anonymized only): `shark_py/slimevr/` (`math_quat`, `tracker`, `bone`, `human_skeleton`, `stay_aligned`, `leg_tweaks`), `shark_py/shark/` (`ik_math`, `ik_capture_buffer`, `blind_tracker_auto_id`, `live_swap_monitor`, `calib_mounting`, `calib_proportions`, `calib_first_time_setup`, `analytical_smooth_spine`, `hmd_recenter_guard`, `tracker_accel_polarity`, `otpe`, `seated_lying_drift`, `tiny_ori` [in-memory `dist/slimevr.jar` fallback], `auto_heading_recovery`, `online_mounting`, `high_disturbance_filter`, `session_shift_detector`, `bg_reference_estimator` [deterministic replay schedule], `ik_heading_manager`), `shark_py/io/` (`slimebin_feeder`, `calib_eval`, `replay_runner` with `StageProfile` `tic`/`toc`), CLI (`python -m shark_py {replay,equalize,calib-eval,cmu-sil,spike-gate,verify-clean}`), and `shark_py/tests/`.
+  - `tools/` wired with `--engine {java,python[,diff]}` (`--engine java` default): `compare_live_vs_reference.py`, `run_ref_spike_gate.py`, `run_cmu_sil_check.py`, `shark_replay_viewer.{py,html}`, and `sync_to_spark.py`.
+  - **Verified 1-to-1 Parity vs Compiled Kotlin `0b6adc1a4`:** `pytest shark_py/tests` **`66 passed, 7 gated-rung skipped, 0 failed, 0 warnings`** (all 7 gated Rungs 2-5 separately verified green); progressive E2E ladder `5 s` (`<= 0.000423 mm`, `<= 0.000021 deg`), `5/10 min` (`023041 <= 0.001207 mm / 0.000323 deg`, `065729 <= 0.000608 mm / 0.000035 deg`, `0` flag diffs), full `023041` (`430,327` f: `<= 0.001526 mm`, `<= 0.000323 deg`, `0` discrete mismatches, `11/11` KPIs `<= 0.0001`), full `065729` (`358,373` f: `<= 0.001206 mm`, `<= 0.000213 deg`), `Equalize` (`14,446` f: `<= 0.000478 mm`, `0.000000 deg` yaw diff); `calib-eval` (`1,021/1,117` exact `0.000`, `19/19` real `FA=0, FR=0`, `15/15` synth, `cv_prop_mean 2.626% == 2.626%`, `cv_prop_max 10.276% == 10.276%`, `120851 0.11 == 0.11`, `044516 0.046 == 0.046`, `0.02 MB` ballast RSS delta; Spark **`4.671 s`** vs `7.34 s` JVM, Win `7.924 s`); `27/27` CMU `120 Hz` SIL PASS (Win `21.35 s`, Spark `13.74 s`, `0.000000 mm` stretch; `--quick` `8/8` `7.20 s`); DGX Spark `28/28` (`5,992,214` f / `10.5545 hr`, `--engine python --max-speed`, `W=18` pinned `1-9,11-19`, `:8002` untouched) **`377` UNCHANGED (`100%` of `KPI-1..KPI-7`, `KPI-9`, `KPI-10` `<= 0.0002 deg` / `0.0001 mm`)**, `0` NaNs, `0` lockups, `0.000626 mm` max stretch (`3` KPI-11 unmounted `rc0` improvements, `1` passive `065729` ARM64 `LiveSwapMonitor` alert threshold `15/16/17` zero-pose-impact boundary; baseline wall `43.80 min` -> queued for Phase 2 `StageProfile` speedup pass); `verify-clean` PASS on Win + Spark (`40` files, `0` non-ASCII, `0` zombies/lingering threads/GPU allocs, `:8002` healthy). Independent 4-shard `Model: "pro"` PR review: Shards 2 & 3 `APPROVE`; Shards 1 & 4 `4` P1 fixes applied + regression-tested + final hunk re-review in progress.
 
 - **Current `alpha/v1` Tip & Official Release:** **`SlimeVR-Server alpha/v1 @ 0b6adc1a4`** (`0b6adc1a4f91d29a1ba416365c39284afbb9a820`, `27` files `+3,470/-571`, net prod LOC `+769` backend / `+451` GUI, atop CI-only `upstream/main` sync `09882576c` [9 commits, 0 conflicts] and Wave 2 `73ed1f5b4`; `Bone.kt` and `server/core/build.gradle.kts` untouched, Android API 26 clean, pure ASCII, `0` methods `> 8,000 B`, Pass-2 & Pass-3 fresh `Model: "pro"` PR **`APPROVE`** `0 P0 / 0 P1 / 0 P2`; synchronous `handleProportionsAction("stop")` accepted by `nikki`) ships Wave 2.5:
   1. **CI-only `upstream/main` sync** (`09882576c`, 9 Crowdin/workflow/gitignore commits, 0 conflicts).
@@ -90,6 +95,16 @@ python tools\compare_live_vs_reference.py sessions_highrate\rec_2026-11-30_02304
 python tools\run_replay_check.py --junit-only --junit-full
 python tools\test_offline_ref_v32.py
 python tools\slice_slimebin.py --help
+
+# Canonical Python reference (shark_py/, 1-to-1 mirror of 0b6adc1a4)
+python -m pytest shark_py\tests
+python -m shark_py verify-clean
+python -m shark_py calib-eval
+python -m shark_py cmu-sil --quick
+python -m shark_py replay sessions_highrate\rec_2026-11-30_023041.slimebin --layout 9
+python -m shark_py equalize sessions_highrate\rec_2026-11-30_023041.slimebin --start-frame 0
+python -m shark_py spike-gate --all --layout 9 --max-speed
+python tools\run_ref_spike_gate.py --all --layout 9 --engine python --max-speed
 ```
 
 Single heavy Gradle gate (inside `E:\Development\SlimeVR\SlimeVR-Server\`):
@@ -116,6 +131,8 @@ Single heavy Gradle gate (inside `E:\Development\SlimeVR\SlimeVR-Server\`):
 ## 6. Active Open Items (Immediate Post-Round & `alpha/v2` Queue)
 
 0. **Immediate Post-Round Queue (Next Priority):**
+   - **Standing Python-First Rule (`shark_py/` -> Full-Dataset Parity Gate -> 1-to-1 Kotlin Port):** Prototype, verify, and prove all new algorithmic features and fixes in canonical `shark_py/` across the full corpus first before porting 1-to-1 into Kotlin (`SlimeVR-Server`).
+   - **Phase 2 `shark_py/` `StageProfile` Speedup Pass:** Target the three measured `StageProfile` hotspots (`skeleton_bones_and_constraints` `32-34%` + `shift_and_swap` `17-28%` + `bg_ref_solve` `11-20%` = `69-73%` of `43.80 min` Spark `28/28` baseline) using scalar FP64 hot-path optimization + selective batched CUDA (`TinyOri` `178x`/`42.8x` at `B=64` with `allow_tf32=False`, 2D circular HMM `236x`/`32x` at `B=28`) while keeping `200 Hz` sequential ticks strictly CPU scalar FP64 (`NO-GO` on GPU `11-53x` slower and tiny per-tick NumPy `3.1-3.3x` slower).
    - ~~**(a) Mandatory Post-Round Fix #1 - Close the 3 remaining 6T / spine gaps from the shoulder-sync audit (plus `P2` dual-chest `else` arm-restore):**~~ **DONE in `1bf8bc88f` + `2e5b10da0`** (exact stock-FK `waistSlot` priority + true `hasSeparateWaist`, `chestTrackerBone.setRotation()` offset preservation, 12-bone pre-Pass-1 spine+lower-body save/restore, and `P2` `AnalyticalSmoothSpine.kt:679` `8T+` dual-chest `else` `syncUpperChestDerivedArmBonesFromUpperChest(restorePreConstraintArms = true)` completed in `2e5b10da0`).
    - **(b) Full `LESSONS_LEARNED.md` cross-module audit:** Per the mandatory standing rule in [LESSONS_LEARNED.md](LESSONS_LEARNED.md) Sec 18, systematically sweep every SHARK and server IK module against all recorded failure modes in `LESSONS_LEARNED.md` so known bug classes do not linger or creep back into untouched modules.
 1. ~~**`023041` live `AutoHeadingRecovery` divergence:**~~ **RESOLVED in `86f57c0e3`** (sagittal shin `eFwd` gate, strap-locked `TinyOri` guard, and `CHEST` oppose/unwind fixes; `023041` full `CHEST` `19.27 -> 10.86 deg`; added interactive replay viewer `tools/shark_replay_viewer.{py,html}`, `tools/Launch_SHARK_Replay_Viewer.cmd`, and reference-seeded tools `tools/RefSeededReplayRunner.java`, `tools/plot_ref_seeded_divergence.py`).
@@ -143,12 +160,12 @@ Single heavy Gradle gate (inside `E:\Development\SlimeVR\SlimeVR-Server\`):
 
 ## 7. Archive File Map
 
-- [CODE_MAP.md](CODE_MAP.md) - Exact `:server:core`, `:server:desktop`, `gui/`, and `tools/` symbol & line map
-- [progress.md](progress.md) - Full chronological engineering log (`Phase 0-38` incl. Wave 1 `ref_v3_2`, Wave 2 `73ed1f5b4`, & Wave 2.5 `0b6adc1a4`)
-- [LESSONS_LEARNED.md](LESSONS_LEARNED.md) - Hard physics laws, falsified experiments, proven pillars, and standing cross-module audit rule
-- [README.md](README.md) - Upfront references link, launch, recording, Etalon / CMU SIL / spike-gate commands, and Python setup
+- [CODE_MAP.md](CODE_MAP.md) - Exact `:server:core`, `:server:desktop`, `gui/`, `shark_py/`, and `tools/` symbol & line map
+- [progress.md](progress.md) - Full chronological engineering log (`Phase 0-39` incl. Wave 1 `ref_v3_2`, Wave 2 `73ed1f5b4`, Wave 2.5 `0b6adc1a4`, & Phase 39 `shark_py/`)
+- [LESSONS_LEARNED.md](LESSONS_LEARNED.md) - Hard physics laws, falsified experiments, proven pillars, Python-first reference rules, and standing cross-module audit rule
+- [README.md](README.md) - Upfront references link, launch, recording, Etalon / CMU SIL / spike-gate / `shark_py` commands, and Python setup
 - [references/REFERENCES.md](references/REFERENCES.md) - Categorized `300`-entry prior-art & attribution index (`247` live-verified external links)
-- [DEVELOPMENT_STORY.md](DEVELOPMENT_STORY.md) - Plain-English narrative of architecture pivots and live fixes through Phase 38 / Wave 2.5 (`0b6adc1a4`)
+- [DEVELOPMENT_STORY.md](DEVELOPMENT_STORY.md) - Plain-English narrative of architecture pivots and live fixes through Phase 38 / Wave 2.5 (`0b6adc1a4`) and Phase 39 (`shark_py/`)
 - [engineering_review/AGENT_BRIEF.md](engineering_review/AGENT_BRIEF.md) - Shared team roles, scope, summary-only manager & handoff rules
 - [engineering_review/CHECKLIST.md](engineering_review/CHECKLIST.md) - Permanent 5-lens IK engineering review checklist
 - [engineering_review/REVIEWER_PLAYBOOK.md](engineering_review/REVIEWER_PLAYBOOK.md) - Pre-gate, PR review, Gradle/Spark speedup, and dispatch playbook

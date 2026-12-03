@@ -201,6 +201,10 @@ ETALON_RUNNER_JAVA = TOOLS_DIR / "EtalonReplayRunner.java"
 REF_SEEDED_RUNNER_JAVA = TOOLS_DIR / "RefSeededReplayRunner.java"
 OFFLINE_REF_SCRIPT = TOOLS_DIR / "offline_pose_reconstructor.py"
 VIEWER_HTML_PATH = TOOLS_DIR / "shark_replay_viewer.html"
+SHARK_PY_DIR = PROJ_ROOT / "shark_py"
+SHARK_PY_REPLAY_RUNNER = SHARK_PY_DIR / "io" / "replay_runner.py"
+VALID_ENGINES: tuple[str, ...] = ("java", "python")
+_DEFAULT_ENGINE: str = "java"
 
 SLIMEBIN_MAGIC = b"SLIMEHR1"
 SLIMEBIN_HEADER_BYTES = 32
@@ -754,6 +758,13 @@ def _ref_build_cache_dir(src_id: str) -> Path:
     return REF_CACHE_DIR / src_id
 
 
+def _normalize_engine(engine: str | None = None) -> str:
+    val = str(engine if engine is not None else _DEFAULT_ENGINE).strip().lower()
+    if val in VALID_ENGINES:
+        return val
+    return _DEFAULT_ENGINE
+
+
 def _min_etalon_mtime_ns() -> int:
     mtimes: list[int] = []
     if DEFAULT_JAR.is_file():
@@ -761,6 +772,29 @@ def _min_etalon_mtime_ns() -> int:
     if ETALON_RUNNER_JAVA.is_file():
         mtimes.append(ETALON_RUNNER_JAVA.stat().st_mtime_ns)
     return max(mtimes) if mtimes else 0
+
+
+def _min_python_replay_mtime_ns() -> int:
+    if not SHARK_PY_DIR.is_dir():
+        return 0
+    best = 0
+    for p in SHARK_PY_DIR.rglob("*.py"):
+        if "__pycache__" in p.parts:
+            continue
+        try:
+            mt = p.stat().st_mtime_ns
+            if mt > best:
+                best = mt
+        except OSError:
+            continue
+    return best
+
+
+def _live_pose_dump_path(cache_key: str, engine: str = "java") -> Path:
+    eng = _normalize_engine(engine)
+    if eng == "python":
+        return VIEWER_CACHE_DIR / f"{cache_key}.py.full.live_pose.bin"
+    return VIEWER_CACHE_DIR / f"{cache_key}.full.live_pose.bin"
 
 
 def _read_status_json(live_path: Path) -> dict[str, Any] | None:
@@ -785,10 +819,17 @@ def _extract_status_fields(status_json: dict[str, Any] | None) -> tuple[str | No
     return (str(server_ver) if server_ver is not None else None), False, None
 
 
-def _find_live_pose_path(rec_or_key: str) -> Path | None:
-    """Return cached full live replay ONLY if freshly built on current JAR and EtalonReplayRunner."""
-    if not DEFAULT_JAR.is_file() or not ETALON_RUNNER_JAVA.is_file():
-        return None
+def _find_live_pose_path(rec_or_key: str, engine: str | None = None) -> Path | None:
+    """Return cached full live replay ONLY if freshly built on current engine artifacts."""
+    eng = _normalize_engine(engine)
+    if eng == "python":
+        if not SHARK_PY_REPLAY_RUNNER.is_file():
+            return None
+        min_mtime_ns = _min_python_replay_mtime_ns()
+    else:
+        if not DEFAULT_JAR.is_file() or not ETALON_RUNNER_JAVA.is_file():
+            return None
+        min_mtime_ns = _min_etalon_mtime_ns()
     if "/" in rec_or_key:
         try:
             _, _, _, cache_key = _parse_rec_id(rec_or_key)
@@ -796,8 +837,7 @@ def _find_live_pose_path(rec_or_key: str) -> Path | None:
             return None
     else:
         cache_key = rec_or_key
-    min_mtime_ns = _min_etalon_mtime_ns()
-    cand = VIEWER_CACHE_DIR / f"{cache_key}.full.live_pose.bin"
+    cand = _live_pose_dump_path(cache_key, engine=eng)
     status_path = Path(str(cand) + ".status.json")
     if not cand.is_file() or not status_path.is_file():
         return None
@@ -1356,7 +1396,9 @@ def _quick_scan_slimebin(
     source_info: dict[str, Any],
     dir_manifest: dict[str, dict[str, Any]] | None = None,
     tag_index: dict[str, Any] | None = None,
+    engine: str | None = None,
 ) -> dict[str, Any]:
+    eng = _normalize_engine(engine)
     src_id = str(source_info["id"])
     stem = slimebin_path.stem
     norm_rec = stem if source_info["legacy_unprefixed"] else f"{src_id}/{stem}"
@@ -1390,7 +1432,7 @@ def _quick_scan_slimebin(
         tag_index=tag_index,
     )
     ref_path = _find_ref_path(src_id, stem, slimebin_path)
-    live_path = _find_live_pose_path(cache_key)
+    live_path = _find_live_pose_path(cache_key, engine=eng)
     ref_rel: str | None = None
     if ref_path is not None:
         try:
@@ -1425,7 +1467,8 @@ def _quick_scan_slimebin(
     }
 
 
-def list_recordings_grouped() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def list_recordings_grouped(engine: str | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    eng = _normalize_engine(engine)
     tag_index = _load_recording_tags_index()
     all_recs: list[dict[str, Any]] = []
     sources_meta: list[dict[str, Any]] = []
@@ -1439,7 +1482,9 @@ def list_recordings_grouped() -> tuple[list[dict[str, Any]], list[dict[str, Any]
             for p in files:
                 try:
                     group_recs.append(
-                        _quick_scan_slimebin(p, src, dir_manifest=dir_manifest, tag_index=tag_index)
+                        _quick_scan_slimebin(
+                            p, src, dir_manifest=dir_manifest, tag_index=tag_index, engine=eng
+                        )
                     )
                 except OSError:
                     continue
@@ -1597,6 +1642,56 @@ def _build_etalon_cmd(slimebin_path: Path, dump_out_path: Path, layout: int = 9)
         "--stride", "1",
         "--layout", str(layout),
     ]
+
+
+def _build_python_etalon_cmd(slimebin_path: Path, dump_out_path: Path, layout: int = 9) -> list[str]:
+    return [
+        sys.executable,
+        "-m",
+        "shark_py.io.replay_runner",
+        "--slimebin", str(slimebin_path),
+        "--dump-live-pose", str(dump_out_path),
+        "--stride", "1",
+        "--layout", str(layout),
+        "--no-profile",
+    ]
+
+
+def _run_python_etalon_inprocess(slimebin_path: Path, dump_out_path: Path, layout: int = 9) -> dict[str, Any]:
+    if str(PROJ_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJ_ROOT))
+    from shark_py.io.replay_runner import EtalonReplayConfig, run_etalon_replay
+
+    dump_out_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg = EtalonReplayConfig(
+        slimebin_path=slimebin_path,
+        dump_live_pose_path=dump_out_path,
+        stride=1,
+        layout=int(layout),
+        profile_stages=False,
+    )
+    return run_etalon_replay(cfg)
+
+
+def _run_python_equalize_inprocess(
+    slimebin_path: Path,
+    seed: dict[str, Any],
+    dump_bin: Path,
+    dump_status: Path,
+) -> dict[str, Any]:
+    if str(PROJ_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJ_ROOT))
+    from shark_py.io.replay_runner import RefSeededReplayConfig, run_ref_seeded_replay
+
+    dump_bin.parent.mkdir(parents=True, exist_ok=True)
+    cfg = RefSeededReplayConfig(
+        slimebin_path=slimebin_path,
+        dump_live_pose_path=dump_bin,
+        seed_data=seed,
+        dump_status_json_path=dump_status,
+        profile_stages=False,
+    )
+    return run_ref_seeded_replay(cfg)
 
 
 # ---------------------------------------------------------------------------
@@ -2407,9 +2502,28 @@ def _extract_resets_from_ref(ref_rc: np.ndarray, ref_t_s: np.ndarray, slimebin_p
     return out
 
 
-def _bundle_cache_key(cache_key: str, max_hz: float, ref_path: Path, live_path: Path) -> Path:
+def _bundle_cache_key(
+    cache_key: str,
+    max_hz: float,
+    ref_path: Path,
+    live_path: Path,
+    engine: str = "java",
+) -> Path:
+    eng = _normalize_engine(engine)
     r_st = ref_path.stat()
     l_st = live_path.stat()
+    if eng == "python":
+        py_mt = _min_python_replay_mtime_ns()
+        sig = (
+            f"v{BUNDLE_SCHEMA_VERSION}:engine=python:{cache_key}:{max_hz:.2f}:"
+            f"{r_st.st_size}:{r_st.st_mtime_ns}:"
+            f"{l_st.st_size}:{l_st.st_mtime_ns}:"
+            f"py:{py_mt}"
+        )
+        h = hashlib.sha256(sig.encode("ascii")).hexdigest()[:12]
+        BUNDLES_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        return BUNDLES_CACHE_DIR / f"{cache_key}_py_{int(round(max_hz))}hz_{h}.npz"
+
     j_st = DEFAULT_JAR.stat()
     e_st = ETALON_RUNNER_JAVA.stat()
     sig = (
@@ -2424,9 +2538,28 @@ def _bundle_cache_key(cache_key: str, max_hz: float, ref_path: Path, live_path: 
     return BUNDLES_CACHE_DIR / f"{cache_key}_{int(round(max_hz))}hz_{h}.npz"
 
 
-def _bundle_cache_key_live_only(cache_key: str, max_hz: float, slimebin_path: Path, live_path: Path) -> Path:
+def _bundle_cache_key_live_only(
+    cache_key: str,
+    max_hz: float,
+    slimebin_path: Path,
+    live_path: Path,
+    engine: str = "java",
+) -> Path:
+    eng = _normalize_engine(engine)
     b_st = slimebin_path.stat()
     l_st = live_path.stat()
+    if eng == "python":
+        py_mt = _min_python_replay_mtime_ns()
+        sig = (
+            f"v{BUNDLE_SCHEMA_VERSION}:engine=python:noref:{cache_key}:{max_hz:.2f}:"
+            f"{b_st.st_size}:{b_st.st_mtime_ns}:"
+            f"{l_st.st_size}:{l_st.st_mtime_ns}:"
+            f"py:{py_mt}"
+        )
+        h = hashlib.sha256(sig.encode("ascii")).hexdigest()[:12]
+        BUNDLES_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        return BUNDLES_CACHE_DIR / f"{cache_key}_py_noref_{int(round(max_hz))}hz_{h}.npz"
+
     j_st = DEFAULT_JAR.stat()
     e_st = ETALON_RUNNER_JAVA.stat()
     sig = (
@@ -2523,8 +2656,10 @@ def _augment_bundle_meta(
     topology: str,
     slice_meta: dict[str, Any] | None,
     meta_obj: dict[str, Any] | None = None,
+    engine: str = "java",
 ) -> dict[str, Any]:
     out = dict(meta)
+    out["engine"] = _normalize_engine(engine)
     out["rec"] = info["rec"]
     out["stem"] = info["stem"]
     out["source"] = info["source"]
@@ -2589,23 +2724,25 @@ def _get_session(session_key: str) -> dict[str, Any] | None:
         return entry
 
 
-def _build_or_load_original_bundle(rec: str, max_hz: float) -> dict[str, Any]:
+def _build_or_load_original_bundle(rec: str, max_hz: float, engine: str | None = None) -> dict[str, Any]:
+    eng = _normalize_engine(engine)
     info = _resolve_recording(rec)
     norm_rec = info["rec"]
     cache_key = info["cache_key"]
     slimebin_path: Path = info["slimebin_path"]
     ref_path = _find_ref_path(info["source"], info["stem"], slimebin_path)
-    live_path = _find_live_pose_path(cache_key)
+    live_path = _find_live_pose_path(cache_key, engine=eng)
     if live_path is None:
-        raise FileNotFoundError(f"Missing live pose dump for {norm_rec}")
+        raise FileNotFoundError(f"Missing live pose dump ({eng}) for {norm_rec}")
 
+    eng_pfx = "py_" if eng == "python" else ""
     # Fast in-memory session hit before disk I/O or lock contention
     if ref_path is not None:
-        cache_file = _bundle_cache_key(cache_key, max_hz, ref_path, live_path)
-        session_key = f"orig_{cache_key}_{int(round(max_hz))}hz_{cache_file.stem[-12:]}"
+        cache_file = _bundle_cache_key(cache_key, max_hz, ref_path, live_path, engine=eng)
+        session_key = f"orig_{eng_pfx}{cache_key}_{int(round(max_hz))}hz_{cache_file.stem[-12:]}"
     else:
-        cache_file = _bundle_cache_key_live_only(cache_key, max_hz, slimebin_path, live_path)
-        session_key = f"live_{cache_key}_{int(round(max_hz))}hz_{cache_file.stem[-12:]}"
+        cache_file = _bundle_cache_key_live_only(cache_key, max_hz, slimebin_path, live_path, engine=eng)
+        session_key = f"live_{eng_pfx}{cache_key}_{int(round(max_hz))}hz_{cache_file.stem[-12:]}"
 
     cached_entry = _get_session(session_key)
     if cached_entry is not None:
@@ -2625,6 +2762,7 @@ def _build_or_load_original_bundle(rec: str, max_hz: float) -> dict[str, Any]:
             max_hz=max_hz,
             cache_file=cache_file,
             session_key=session_key,
+            engine=eng,
         )
 
 
@@ -2639,7 +2777,9 @@ def _build_or_load_original_bundle_locked(
     max_hz: float,
     cache_file: Path,
     session_key: str,
+    engine: str = "java",
 ) -> dict[str, Any]:
+    eng = _normalize_engine(engine)
     meta_obj = _read_companion_meta_json(slimebin_path)
     slot_present, topology, _, detected_mode_6t = _detect_topology(slimebin_path, meta_obj)
     dir_manifest = _load_dir_slice_manifest(info["source_dir"])
@@ -2662,6 +2802,7 @@ def _build_or_load_original_bundle_locked(
                     slot_present=slot_present,
                     topology=topology,
                     slice_meta=slice_meta,
+                    engine=eng,
                 )
                 blob, manifest = _pack_binary_bundle(arrays)
                 entry = {
@@ -2818,6 +2959,7 @@ def _build_or_load_original_bundle_locked(
             slot_present=slot_present,
             topology=topology,
             slice_meta=slice_meta,
+            engine=eng,
         )
 
         # Save bundle cache atomically
@@ -2874,6 +3016,7 @@ def _build_or_load_original_bundle_locked(
                 slot_present=slot_present,
                 topology=topology,
                 slice_meta=slice_meta,
+                engine=eng,
             )
             blob, manifest = _pack_binary_bundle(arrays)
             entry = {
@@ -2991,6 +3134,7 @@ def _build_or_load_original_bundle_locked(
         slot_present=slot_present,
         topology=topology,
         slice_meta=slice_meta,
+        engine=eng,
     )
 
     tmp_npz = cache_file.with_suffix(
@@ -3192,7 +3336,9 @@ def run_equalize_for_recording(
     t_start: float,
     duration_s: float,
     max_hz: float = DEFAULT_MAX_HZ,
+    engine: str | None = None,
 ) -> dict[str, Any]:
+    eng = _normalize_engine(engine)
     info = _resolve_recording(rec)
     norm_rec = info["rec"]
     cache_key = info["cache_key"]
@@ -3204,7 +3350,7 @@ def run_equalize_for_recording(
         )
 
     # Ensure we have the original base bundle to clone (Reference stays 100% untouched!)
-    base_entry = _build_or_load_original_bundle(norm_rec, max_hz)
+    base_entry = _build_or_load_original_bundle(norm_rec, max_hz, engine=eng)
 
     with np.load(ref_path, allow_pickle=False) as ref_z:
         ref_dict = {k: ref_z[k] for k in ref_z.files}
@@ -3222,19 +3368,31 @@ def run_equalize_for_recording(
 
     EQUALIZE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     seed_json_text = json.dumps(seed, indent=2, sort_keys=True)
-    j_st = DEFAULT_JAR.stat()
-    rs_st = REF_SEEDED_RUNNER_JAVA.stat()
+    seed_hash = hashlib.sha256(seed_json_text.encode("utf-8")).hexdigest()[:12]
     rf_st = ref_path.stat()
-    min_eq_mtime_ns = max(j_st.st_mtime_ns, rs_st.st_mtime_ns, rf_st.st_mtime_ns)
-    eq_sig = (
-        f"v{BUNDLE_SCHEMA_VERSION}:eqv{EQUALIZE_SCHEMA_VERSION}:{cache_key}:{f_start}:{int(round(clamped_dur))}:"
-        f"{j_st.st_size}:{j_st.st_mtime_ns}:"
-        f"{rs_st.st_size}:{rs_st.st_mtime_ns}:"
-        f"{rf_st.st_size}:{rf_st.st_mtime_ns}:"
-        f"{hashlib.sha256(seed_json_text.encode('utf-8')).hexdigest()[:12]}"
-    )
-    eq_hash = hashlib.sha256(eq_sig.encode("ascii")).hexdigest()[:10]
-    tag = f"{cache_key}_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
+    if eng == "python":
+        py_mt = _min_python_replay_mtime_ns()
+        min_eq_mtime_ns = max(py_mt, rf_st.st_mtime_ns)
+        eq_sig = (
+            f"v{BUNDLE_SCHEMA_VERSION}:eqv{EQUALIZE_SCHEMA_VERSION}:engine=python:{cache_key}:"
+            f"{f_start}:{int(round(clamped_dur))}:py:{py_mt}:"
+            f"{rf_st.st_size}:{rf_st.st_mtime_ns}:{seed_hash}"
+        )
+        eq_hash = hashlib.sha256(eq_sig.encode("ascii")).hexdigest()[:10]
+        tag = f"{cache_key}_py_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
+    else:
+        j_st = DEFAULT_JAR.stat()
+        rs_st = REF_SEEDED_RUNNER_JAVA.stat()
+        min_eq_mtime_ns = max(j_st.st_mtime_ns, rs_st.st_mtime_ns, rf_st.st_mtime_ns)
+        eq_sig = (
+            f"v{BUNDLE_SCHEMA_VERSION}:eqv{EQUALIZE_SCHEMA_VERSION}:{cache_key}:{f_start}:{int(round(clamped_dur))}:"
+            f"{j_st.st_size}:{j_st.st_mtime_ns}:"
+            f"{rs_st.st_size}:{rs_st.st_mtime_ns}:"
+            f"{rf_st.st_size}:{rf_st.st_mtime_ns}:"
+            f"{seed_hash}"
+        )
+        eq_hash = hashlib.sha256(eq_sig.encode("ascii")).hexdigest()[:10]
+        tag = f"{cache_key}_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
     seed_json = EQUALIZE_CACHE_DIR / f"{tag}.seed.json"
     dump_bin = EQUALIZE_CACHE_DIR / f"{tag}.live_pose.bin"
     dump_status = Path(str(dump_bin) + ".status.json")
@@ -3264,24 +3422,29 @@ def run_equalize_for_recording(
                 dump_status.unlink()
             except OSError:
                 pass
-        cls_dir, java = ensure_ref_seeded_compiled()
-        cp = f"{cls_dir}{os.pathsep}{DEFAULT_JAR}"
-        cmd = [
-            str(java),
-            "-XX:+UseParallelGC",
-            "-Xms256m",
-            "-Xmx512m",
-            "-cp", cp,
-            "RefSeededReplayRunner",
-            "--slimebin", str(slimebin_path),
-            "--seed-json", str(seed_json),
-            "--dump-live-pose", str(dump_bin),
-        ]
-        t0 = time.perf_counter()
-        rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=180.0)
-        wall_s = time.perf_counter() - t0
-        if rc != 0:
-            raise RuntimeError(f"RefSeededReplayRunner failed (rc={rc}):\n{out}\n{err}")
+        if eng == "python":
+            t0 = time.perf_counter()
+            _run_python_equalize_inprocess(slimebin_path, seed, dump_bin, dump_status)
+            wall_s = time.perf_counter() - t0
+        else:
+            cls_dir, java = ensure_ref_seeded_compiled()
+            cp = f"{cls_dir}{os.pathsep}{DEFAULT_JAR}"
+            cmd = [
+                str(java),
+                "-XX:+UseParallelGC",
+                "-Xms256m",
+                "-Xmx512m",
+                "-cp", cp,
+                "RefSeededReplayRunner",
+                "--slimebin", str(slimebin_path),
+                "--seed-json", str(seed_json),
+                "--dump-live-pose", str(dump_bin),
+            ]
+            t0 = time.perf_counter()
+            rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=180.0)
+            wall_s = time.perf_counter() - t0
+            if rc != 0:
+                raise RuntimeError(f"RefSeededReplayRunner failed (rc={rc}):\n{out}\n{err}")
 
     eq_live = load_live_pose_bin(dump_bin)
     eq_f = eq_live["frame_idx"]
@@ -3350,17 +3513,20 @@ def run_equalize_for_recording(
         "n_eq_frames": int(len(eq_f)),
         "patched_samples": int(len(patch_indices)),
         "server_version": eq_server_ver,
+        "engine": eng,
         "bg_ref_enabled": bool(eq_bg_ref_enabled),
         "background_reference": eq_bg_ref_obj,
     }
     meta = dict(base_entry["meta"])
     meta["mode"] = "equalized"
+    meta["engine"] = eng
     meta["eq_info"] = eq_info
     meta["server_version"] = eq_server_ver
     meta["bg_ref_enabled"] = bool(eq_bg_ref_enabled)
     meta["background_reference"] = eq_bg_ref_obj
 
-    session_key = f"eq_{cache_key}_{f_start}_{int(round(clamped_dur))}_{uuid.uuid4().hex[:6]}"
+    eng_pfx = "py_" if eng == "python" else ""
+    session_key = f"eq_{eng_pfx}{cache_key}_{f_start}_{int(round(clamped_dur))}_{uuid.uuid4().hex[:6]}"
     entry = {
         "session_key": session_key,
         "rec": norm_rec,
@@ -3569,8 +3735,9 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/recordings":
+                req_engine = _normalize_engine(qs.get("engine", [None])[0])
                 tag_index = _load_recording_tags_index()
-                all_recs, all_sources = list_recordings_grouped()
+                all_recs, all_sources = list_recordings_grouped(engine=req_engine)
                 tag_catalog, tag_counts = _build_tag_catalog_and_counts(
                     all_recs,
                     all_sources,
@@ -3631,6 +3798,9 @@ class ViewerHandler(BaseHTTPRequestHandler):
                         "recordings": recs,
                         "count": len(recs),
                         "total_count": len(all_recs),
+                        "engine": req_engine,
+                        "default_engine": _DEFAULT_ENGINE,
+                        "available_engines": list(VALID_ENGINES),
                         "sources": sources_out,
                         "tag_catalog": tag_catalog,
                         "tag_counts": tag_counts,
@@ -3723,6 +3893,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 auto_ref = bool(body.get("auto_ref", False))
                 async_live = bool(body.get("async_live", False))
                 allow_live_only = bool(body.get("allow_live_only", True))
+                engine = _normalize_engine(body.get("engine"))
 
                 info = _resolve_recording(rec)
                 norm_rec = info["rec"]
@@ -3761,35 +3932,19 @@ class ViewerHandler(BaseHTTPRequestHandler):
                         )
                         return
 
-                running_live_job = _find_running_bg_job("full_replay", norm_rec) if async_live else None
+                live_job_kind = "full_replay_py" if engine == "python" else "full_replay"
+                running_live_job = _find_running_bg_job(live_job_kind, norm_rec) if async_live else None
                 if running_live_job is not None:
                     self._send_json(
                         HTTPStatus.ACCEPTED,
-                        {"status": "building_live", "rec": norm_rec, "job_id": running_live_job},
+                        {"status": "building_live", "rec": norm_rec, "engine": engine, "job_id": running_live_job},
                     )
                     return
 
-                live_path = _find_live_pose_path(cache_key)
+                live_path = _find_live_pose_path(cache_key, engine=engine)
                 if live_path is None:
-                    java_ok = (
-                        DEFAULT_JAR.is_file()
-                        and ETALON_RUNNER_JAVA.is_file()
-                        and (DEFAULT_JDK_DIR / "bin" / "java.exe").is_file()
-                    )
-                    if not java_ok:
-                        self._send_json(
-                            HTTPStatus.OK,
-                            {
-                                "status": "missing_ref",
-                                "rec": norm_rec,
-                                "message": (
-                                    f"No cached live replay or JDK/slimevr.jar available to build replay for {norm_rec}."
-                                ),
-                            },
-                        )
-                        return
                     VIEWER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                    out_dump = VIEWER_CACHE_DIR / f"{cache_key}.full.live_pose.bin"
+                    out_dump = _live_pose_dump_path(cache_key, engine=engine)
                     # Detect 6T/9T layout from ref metadata if cached, else from .meta.json / .slimebin flags
                     layout = 9
                     if ref_path is not None:
@@ -3800,34 +3955,97 @@ class ViewerHandler(BaseHTTPRequestHandler):
                         meta_obj = _read_companion_meta_json(slimebin_path)
                         _, _, layout, _ = _detect_topology(slimebin_path, meta_obj)
 
-                    def _prepare_etalon_cmd() -> list[str]:
+                    if engine == "python":
+                        if not SHARK_PY_REPLAY_RUNNER.is_file():
+                            self._send_json(
+                                HTTPStatus.OK,
+                                {
+                                    "status": "missing_ref",
+                                    "rec": norm_rec,
+                                    "message": f"shark_py replay runner not available for {norm_rec}.",
+                                },
+                            )
+                            return
+
+                        def _prepare_py_cmd() -> list[str]:
+                            stale_status = Path(str(out_dump) + ".status.json")
+                            if stale_status.is_file():
+                                try:
+                                    stale_status.unlink()
+                                except OSError:
+                                    pass
+                            return _build_python_etalon_cmd(slimebin_path, out_dump, layout=layout)
+
+                        if async_live:
+                            job_id = _start_bg_job(
+                                live_job_kind,
+                                norm_rec,
+                                _prepare_py_cmd,
+                                on_success=lambda r=norm_rec: _invalidate_bundles_for_rec(r),
+                            )
+                            self._send_json(
+                                HTTPStatus.ACCEPTED,
+                                {"status": "building_live", "rec": norm_rec, "engine": engine, "job_id": job_id},
+                            )
+                            return
                         stale_status = Path(str(out_dump) + ".status.json")
                         if stale_status.is_file():
                             try:
                                 stale_status.unlink()
                             except OSError:
                                 pass
-                        return _build_etalon_cmd(slimebin_path, out_dump, layout=layout)
-
-                    if async_live:
-                        job_id = _start_bg_job(
-                            "full_replay",
-                            norm_rec,
-                            _prepare_etalon_cmd,
-                            on_success=lambda r=norm_rec: _invalidate_bundles_for_rec(r),
+                        _run_python_etalon_inprocess(slimebin_path, out_dump, layout=layout)
+                    else:
+                        java_ok = (
+                            DEFAULT_JAR.is_file()
+                            and ETALON_RUNNER_JAVA.is_file()
+                            and (DEFAULT_JDK_DIR / "bin" / "java.exe").is_file()
                         )
-                        self._send_json(HTTPStatus.ACCEPTED, {"status": "building_live", "rec": norm_rec, "job_id": job_id})
-                        return
-                    cmd = _prepare_etalon_cmd()
-                    rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=300.0)
-                    if rc != 0:
-                        raise RuntimeError(f"EtalonReplayRunner failed (rc={rc}):\n{out}\n{err}")
+                        if not java_ok:
+                            self._send_json(
+                                HTTPStatus.OK,
+                                {
+                                    "status": "missing_ref",
+                                    "rec": norm_rec,
+                                    "message": (
+                                        f"No cached live replay or JDK/slimevr.jar available to build replay for {norm_rec}."
+                                    ),
+                                },
+                            )
+                            return
 
-                entry = _build_or_load_original_bundle(norm_rec, max_hz)
+                        def _prepare_etalon_cmd() -> list[str]:
+                            stale_status = Path(str(out_dump) + ".status.json")
+                            if stale_status.is_file():
+                                try:
+                                    stale_status.unlink()
+                                except OSError:
+                                    pass
+                            return _build_etalon_cmd(slimebin_path, out_dump, layout=layout)
+
+                        if async_live:
+                            job_id = _start_bg_job(
+                                live_job_kind,
+                                norm_rec,
+                                _prepare_etalon_cmd,
+                                on_success=lambda r=norm_rec: _invalidate_bundles_for_rec(r),
+                            )
+                            self._send_json(
+                                HTTPStatus.ACCEPTED,
+                                {"status": "building_live", "rec": norm_rec, "engine": engine, "job_id": job_id},
+                            )
+                            return
+                        cmd = _prepare_etalon_cmd()
+                        rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=300.0)
+                        if rc != 0:
+                            raise RuntimeError(f"EtalonReplayRunner failed (rc={rc}):\n{out}\n{err}")
+
+                entry = _build_or_load_original_bundle(norm_rec, max_hz, engine=engine)
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "status": "ready",
+                        "engine": engine,
                         "session_key": entry["session_key"],
                         "data_url": f"/api/data/{entry['session_key']}",
                         "total_bytes": len(entry["blob"]),
@@ -3843,11 +4061,13 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 t_start = float(body.get("t_start", 0.0))
                 duration_s = float(body.get("duration_s", 300.0))
                 max_hz = float(body.get("max_hz", DEFAULT_MAX_HZ))
-                entry = run_equalize_for_recording(rec, t_start, duration_s, max_hz=max_hz)
+                engine = _normalize_engine(body.get("engine"))
+                entry = run_equalize_for_recording(rec, t_start, duration_s, max_hz=max_hz, engine=engine)
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "status": "ready",
+                        "engine": engine,
                         "session_key": entry["session_key"],
                         "data_url": f"/api/data/{entry['session_key']}",
                         "total_bytes": len(entry["blob"]),
@@ -3985,14 +4205,21 @@ def _bind_server(start_port: int, max_tries: int = 50) -> tuple[ReusableThreadin
 
 
 def main() -> int:
-    global _AUTO_EXIT_ENABLED, _HTTP_SERVER_REF, _SERVER_START_TS
+    global _AUTO_EXIT_ENABLED, _HTTP_SERVER_REF, _SERVER_START_TS, _DEFAULT_ENGINE
 
     ap = argparse.ArgumentParser(description="SHARK Interactive Replay & Divergence Viewer Server")
     ap.add_argument("--port", type=int, default=8765, help="Starting port on 127.0.0.1 (default: 8765)")
+    ap.add_argument(
+        "--engine",
+        default="java",
+        choices=VALID_ENGINES,
+        help="Default replay & equalize engine: 'java' (default) or 'python' (shark_py)",
+    )
     ap.add_argument("--no-browser", action="store_true", help="Do not auto-open browser window")
     ap.add_argument("--no-auto-exit", action="store_true", help="Disable tab-close / idle auto-exit")
     args = ap.parse_args()
 
+    _DEFAULT_ENGINE = _normalize_engine(args.engine)
     VIEWER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     _AUTO_EXIT_ENABLED = not args.no_auto_exit
     _SERVER_START_TS = time.monotonic()
@@ -4009,7 +4236,10 @@ def main() -> int:
     srv, bound_port = _bind_server(args.port)
     _HTTP_SERVER_REF = srv
     url = f"http://127.0.0.1:{bound_port}/"
-    print(f"[SHARK Viewer] Serving at {url} (PID={os.getpid()}, auto_exit={_AUTO_EXIT_ENABLED})", flush=True)
+    print(
+        f"[SHARK Viewer] Serving at {url} (PID={os.getpid()}, engine={_DEFAULT_ENGINE}, auto_exit={_AUTO_EXIT_ENABLED})",
+        flush=True,
+    )
 
     wd = threading.Thread(target=_watchdog_loop, daemon=True)
     wd.start()

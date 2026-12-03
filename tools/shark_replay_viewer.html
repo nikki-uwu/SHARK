@@ -1212,6 +1212,12 @@ select.sel {
         <span class="tb-sep"></span>
         <div id="resetBtns" style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;"></div>
         <span class="tb-spacer"></span>
+        <label style="font-size:11px;color:var(--text-muted);">Engine:
+          <select class="sel" id="selEngine" title="Select replay and equalize engine (caches are isolated per engine)">
+            <option value="java" selected>Java</option>
+            <option value="python">Python</option>
+          </select>
+        </label>
         <label style="font-size:11px;color:var(--text-muted);">Rate:
           <select class="sel" id="selHz">
             <option value="10">10 Hz</option>
@@ -1526,6 +1532,7 @@ const state = {
   calInspectorOpen: false,
   calInspectorUserSet: false,
   activeRec: null,
+  engine: null,
   maxHz: 30.0,
   meta: null,
   data: null,           // Object of Float32Array views
@@ -1901,7 +1908,15 @@ function renderSourcePills() {
 }
 
 async function refreshRecordings(autoSelectFirst) {
-  const res = await apiJson("/api/recordings");
+  const url = state.engine ? ("/api/recordings?engine=" + encodeURIComponent(state.engine)) : "/api/recordings";
+  const res = await apiJson(url);
+  if (!state.engine) {
+    state.engine = res.engine || res.default_engine || "java";
+  }
+  const elSelEngine = document.getElementById("selEngine");
+  if (elSelEngine && elSelEngine.value !== state.engine) {
+    elSelEngine.value = state.engine;
+  }
   state.recordings = res.recordings || [];
   state.sources = (Array.isArray(res.sources) && res.sources.length > 0) ? res.sources : DEFAULT_SOURCES.slice();
   state.tagCatalog = (Array.isArray(res.tag_catalog) && res.tag_catalog.length > 0) ? res.tag_catalog : DEFAULT_TAG_CATALOG.slice();
@@ -2319,6 +2334,8 @@ function setBusy(isBusy, label) {
 
   document.getElementById("btnAddComment").disabled = isBusy || !hasData;
   document.getElementById("btnResetOrig").disabled = isBusy || !hasData || !(state.meta && state.meta.mode === "equalized");
+  const elSelEngine = document.getElementById("selEngine");
+  if (elSelEngine) elSelEngine.disabled = isBusy;
   if (isBusy) {
     elStatusPill.className = "status-pill busy";
     elStatusPill.textContent = label || "WORKING...";
@@ -2460,6 +2477,7 @@ async function loadRecording(rec, opts = {}) {
       signal: ac ? ac.signal : undefined,
       body: JSON.stringify({
         rec,
+        engine: state.engine || "java",
         max_hz: state.maxHz,
         auto_ref: !!opts.autoRef,
         async_live: true,
@@ -2558,6 +2576,7 @@ async function runEqualize(tStart, durationS) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         rec: state.activeRec,
+        engine: state.engine || "java",
         t_start: tStart,
         duration_s: durationS,
         max_hz: state.maxHz,
@@ -3861,6 +3880,14 @@ document.getElementById("btnCancelJob").onclick = async () => {
 document.querySelectorAll("[data-zoom]").forEach((btn) => {
   btn.onclick = () => zoomPreset(btn.getAttribute("data-zoom"));
 });
+
+document.getElementById("selEngine").onchange = (e) => {
+  const nextEng = (e.target.value === "python") ? "python" : "java";
+  if (nextEng === state.engine) return;
+  state.engine = nextEng;
+  refreshRecordings(false).catch(() => {});
+  if (state.activeRec) loadRecording(state.activeRec, { preserveWindow: true });
+};
 
 document.getElementById("selHz").onchange = (e) => {
   state.maxHz = Number(e.target.value) || 30.0;
