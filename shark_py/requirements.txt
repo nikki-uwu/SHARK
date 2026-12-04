@@ -1,0 +1,8 @@
+# Pip requirements for shark_py on Linux / DGX Spark aarch64 .venv.
+# On DGX Spark, install with prebuilt wheels only to keep existing CUDA torch untouched:
+#   pip install --only-binary=:all: -r shark_py/requirements.txt
+numpy>=2.4,<2.6
+scipy>=1.14
+numba>=0.65
+pytest
+psutil

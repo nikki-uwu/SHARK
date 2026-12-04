@@ -1,1931 +1,1381 @@
-# Mirrors SlimeVR-Server @ 0b6adc1a4:
-#   - dev/slimevr/tracking/trackers/TrackerStatus.kt
-#   - dev/slimevr/tracking/trackers/TrackerRole.kt
-#   - dev/slimevr/tracking/trackers/TrackerPosition.kt
-#   - dev/slimevr/tracking/trackers/TrackerUtils.kt
-#   - dev/slimevr/tracking/trackers/Tracker.kt
-#   - dev/slimevr/tracking/trackers/TrackerResetsHandler.kt
-#   - dev/slimevr/tracking/trackers/TrackerFilteringHandler.kt
-#   - dev/slimevr/filtering/QuaternionMovingAverage.kt
-#   - dev/slimevr/util/InterpolationHandler.kt
-#   - dev/slimevr/config/ResetsConfig.kt
-#   - dev/slimevr/tracking/trackers/udp/FirmwareConstants.kt
-#   - dev/slimevr/tracking/processor/ik/IkDefaults.kt (O_24 table L49-182)
+# Flat SoA TrackerSoA, O_24 table, and @njit(nogil=True) kernels (SlimeVR @ 0b6adc1a4).
 
 from __future__ import annotations
 
 import math
-import time
-from collections import deque
-from enum import Enum
-from typing import Iterable, Optional
+from enum import IntEnum
+from typing import Iterable, NamedTuple, Optional
 
 import numpy as np
+from numba import njit
 
-from shark_py.slimevr.bone import BodyPart
+from shark_py.slimevr.bone import _FINGER_PART_NAMES
 from shark_py.slimevr.math_quat import (
-    EulerAngles,
-    EulerOrder,
-    Matrix3,
-    Quaternion,
-    Vector3,
-    _mk_quat,
-    _mk_v3,
+    EulerOrder, mat3_to_euler_s, q_from_euler_s, qinv_s, qmul_s, qnorm_s,
+    qrot_s, qrot_y_s, qto_mat3_s, qtwin_nearest_s,
 )
-from shark_py.slimevr.stay_aligned import Angle, StayAlignedTrackerState
 
-_ANGLE_ZERO = Angle.ZERO
-_V3_NULL = Vector3.NULL
-_monotonic_ns = time.monotonic_ns
+_EULER_YZX: int = int(EulerOrder.YZX)
+_HALF_PI, _PI = 0.5 * math.pi, math.pi
+_DEFAULT_IMU_YAW_RATE_RAD_S: float = 0.20 * math.pi / 180.0
+TIMEOUT_MS, DISCONNECT_MS = 2_000, 5_000
 
-TIMEOUT_MS: int = 2_000
-DISCONNECT_MS: int = 3_000 + TIMEOUT_MS
-DRIFT_COOLDOWN_MS: int = 50_000
+SLOT_HIP, SLOT_WAIST, SLOT_CHEST, SLOT_L_TH, SLOT_R_TH, SLOT_L_SH, SLOT_R_SH, SLOT_L_UA, SLOT_R_UA = range(9)
+SLOT_HEAD, SLOT_L_HAND, SLOT_R_HAND = 9, 10, 11
+N_SLOTS: int = 12
+IMU_SLOTS: dict[str, int] = {"HIP": 0, "WAIST": 1, "CHEST": 2, "L_TH": 3, "R_TH": 4, "L_SH": 5, "R_SH": 6, "L_UA": 7, "R_UA": 8}
+NUM_IMUS, NUM_EDGES, EDGE_HIP_CHEST_DIRECT, TOTAL_EDGE_SLOTS, SPINE_OUT_DIM = 9, 8, 8, 9, 12
 
-_HALF_PI: float = 0.5 * math.pi
-_PI: float = math.pi
+# Slot -> TrackerPosition int mapping (0..8 IMUs, 9=HEAD, 10=L_HAND, 11=R_HAND)
+SLOT_TO_TPOS: tuple[int, ...] = (6, 5, 4, 7, 8, 9, 10, 15, 16, 1, 17, 18)
+SLOT_TO_TPOS_ARR: np.ndarray = np.array(SLOT_TO_TPOS, dtype=np.int32)
+TPOS_TO_SLOT: dict[int, int] = {tp: s for s, tp in enumerate(SLOT_TO_TPOS)}
+TPOS_TO_SLOT_ARR: np.ndarray = np.full(51, -1, dtype=np.int32)
+for _s_i, _tp_i in enumerate(SLOT_TO_TPOS):
+    TPOS_TO_SLOT_ARR[_tp_i] = _s_i
 
-# SlimeVR static mounting presets (ktmath/Quaternion.kt L88-97)
-SLIMEVR_MOUNT_FRONT: Quaternion = Quaternion(0.0, 0.0, 1.0, 0.0)
-SLIMEVR_MOUNT_FRONT_LEFT: Quaternion = Quaternion(0.383, 0.0, 0.924, 0.0)
-SLIMEVR_MOUNT_LEFT: Quaternion = Quaternion(0.707, 0.0, 0.707, 0.0)
-SLIMEVR_MOUNT_BACK_LEFT: Quaternion = Quaternion(0.924, 0.0, 0.383, 0.0)
-SLIMEVR_MOUNT_FRONT_RIGHT: Quaternion = Quaternion(0.383, 0.0, -0.924, 0.0)
-SLIMEVR_MOUNT_RIGHT: Quaternion = Quaternion(0.707, 0.0, -0.707, 0.0)
-SLIMEVR_MOUNT_BACK_RIGHT: Quaternion = Quaternion(0.924, 0.0, -0.383, 0.0)
-SLIMEVR_MOUNT_BACK: Quaternion = Quaternion(1.0, 0.0, 0.0, 0.0)
+# TrackerSoA uint8 bitmask constants
+F_SEND: int = 1 << 0
+F_ROT: int = 1 << 1
+F_POS: int = 1 << 2
+F_ACC: int = 1 << 3
+F_IMU: int = 1 << 4
+F_EXT6: int = 1 << 5
+F_NEED_RST: int = 1 << 6
+F_POL_OK: int = 1 << 7
+
+F2_COMPUTED: int = 1 << 0
+F2_INTERNAL: int = 1 << 1
+F2_HMD: int = 1 << 2
+F2_ALLOW_RST: int = 1 << 3
+F2_ALLOW_MNT: int = 1 << 4
+F2_ALLOW_VEL: int = 1 << 5
+F2_NEED_MNT: int = 1 << 6
+F2_LEFT_IS_ID: int = 1 << 7
+
+F3_RST_HMD_PITCH: int = 1 << 0
+F3_USES_TIMEOUT: int = 1 << 1
+F3_USES_SLEEP: int = 1 << 2
+F3_HAS_RST_APPLIED: int = 1 << 3
+F3_MAG_ENABLED: int = 1 << 4
+F3_PRESENT: int = 1 << 5
 
 # Proper octahedral rotation group O_24 (IkDefaults.kt L56-123)
 O24_COUNT: int = 24
-O24_PERM: np.ndarray = np.array(
-    [
-        [0, 1, 2], [1, 0, 2], [0, 1, 2], [1, 0, 2],
-        [0, 1, 2], [0, 1, 2],
-        [1, 2, 0], [1, 2, 0], [1, 2, 0], [1, 2, 0],
-        [2, 0, 1], [2, 0, 1], [2, 0, 1], [2, 0, 1],
-        [1, 0, 2], [1, 0, 2],
-        [0, 2, 1], [0, 2, 1], [0, 2, 1], [0, 2, 1],
-        [2, 1, 0], [2, 1, 0], [2, 1, 0], [2, 1, 0],
-    ],
-    dtype=np.int8,
-)
-O24_SIGN: np.ndarray = np.array(
-    [
-        [1, 1, 1], [-1, 1, 1], [-1, -1, 1], [1, -1, 1],
-        [1, -1, -1], [-1, 1, -1],
-        [1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1],
-        [1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1],
-        [1, 1, -1], [-1, -1, -1],
-        [1, -1, 1], [1, 1, -1], [-1, 1, 1], [-1, -1, -1],
-        [1, 1, -1], [-1, 1, 1], [1, -1, 1], [-1, -1, -1],
-    ],
-    dtype=np.int8,
+O24_PERM: np.ndarray = np.array([
+    [0,1,2],[1,0,2],[0,1,2],[1,0,2],[0,1,2],[0,1,2],[1,2,0],[1,2,0],[1,2,0],[1,2,0],[2,0,1],[2,0,1],
+    [2,0,1],[2,0,1],[1,0,2],[1,0,2],[0,2,1],[0,2,1],[0,2,1],[0,2,1],[2,1,0],[2,1,0],[2,1,0],[2,1,0],
+], dtype=np.int8)
+O24_SIGN: np.ndarray = np.array([
+    [1,1,1],[-1,1,1],[-1,-1,1],[1,-1,1],[1,-1,-1],[-1,1,-1],[1,1,1],[1,-1,-1],[-1,1,-1],[-1,-1,1],[1,1,1],[1,-1,-1],
+    [-1,1,-1],[-1,-1,1],[1,1,-1],[-1,-1,-1],[1,-1,1],[1,1,-1],[-1,1,1],[-1,-1,-1],[1,1,-1],[-1,1,1],[1,-1,1],[-1,-1,-1],
+], dtype=np.int8)
+
+ALL_BODY_PARTS_BUT_FINGERS: tuple[int, ...] = (1, 2, 22, 3, 4, 5, 6, 7, 8, 9, 14, 15, 16, 17, 18, 19, 20, 21, 10, 11)
+ALL_BODY_PARTS_BUT_FINGERS_AND_FEET: tuple[int, ...] = (1, 2, 22, 3, 4, 5, 6, 7, 8, 9, 14, 15, 16, 17, 18, 19, 20, 21)
+FEET_BODY_PARTS: tuple[int, ...] = (10, 11)
+
+_MOUNT_FRONT, _MOUNT_FRONT_LEFT, _MOUNT_LEFT = (0.0, 0.0, 1.0, 0.0), (0.383, 0.0, 0.924, 0.0), (0.707, 0.0, 0.707, 0.0)
+_MOUNT_FRONT_RIGHT, _MOUNT_RIGHT = (0.383, 0.0, -0.924, 0.0), (0.707, 0.0, -0.707, 0.0)
+
+ArmsResetModes = IntEnum("ArmsResetModes", ["BACK", "FORWARD", "TPOSE_UP", "TPOSE_DOWN"], start=0)
+TrackerDataType = IntEnum("TrackerDataType", ["ROTATION", "FLEX_RESISTANCE", "FLEX_ANGLE"], start=0)
+
+
+class _TrackerStatusBase(IntEnum):
+    @property
+    def send_data(self) -> bool: return self == 1 or self == 2
+    @property
+    def reset(self) -> bool: return self == 0 or self == 3
+
+
+TrackerStatus = _TrackerStatusBase("TrackerStatus", ["DISCONNECTED", "OK", "BUSY", "ERROR", "OCCLUDED", "TIMED_OUT"], start=0)
+
+TRACKER_POS_BODY_PART: np.ndarray = np.array(
+    [0, 1, 2, 22, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 15, 16, 17, 18, 19, 20, 21, *range(25, 55)], dtype=np.int8
 )
 
 
-def apply_o24_to_vec3(op: int, v: Vector3) -> Vector3:
-    """Applies proper O_24 axis permutation+sign (IkDefaults.kt L157-182)."""
-    if op <= 0 or op >= O24_COUNT:
-        return v
-    comps = (v.x, v.y, v.z)
-    p0, p1, p2 = int(O24_PERM[op, 0]), int(O24_PERM[op, 1]), int(O24_PERM[op, 2])
+class _TrackerPositionBase(IntEnum):
+    @property
+    def body_part(self) -> int: return int(TRACKER_POS_BODY_PART[self])
+    def is_thigh(self) -> bool: return self == 7 or self == 8
+    def is_left_arm(self) -> bool: return self in (13, 15, 17, 19)
+    def is_right_arm(self) -> bool: return self in (14, 16, 18, 20)
+    def is_left_lower_arm(self) -> bool: return self == 13 or self == 17
+    def is_right_lower_arm(self) -> bool: return self == 14 or self == 18
+    def is_foot(self) -> bool: return self == 11 or self == 12
+    def is_left_finger(self) -> bool: return 21 <= self <= 35
+    def is_right_finger(self) -> bool: return 36 <= self <= 50
+    def default_mounting(self) -> tuple[float, float, float, float]:
+        if self in (13, 17) or (24 <= self <= 35): return _MOUNT_LEFT
+        if self in (14, 18) or (39 <= self <= 50): return _MOUNT_RIGHT
+        if self in (15, 9): return _MOUNT_FRONT_LEFT
+        return _MOUNT_FRONT_RIGHT if self in (16, 10) else _MOUNT_FRONT
+
+
+_TP_NAMES = (
+    "NONE", "HEAD", "NECK", "UPPER_CHEST", "CHEST", "WAIST", "HIP",
+    "LEFT_UPPER_LEG", "RIGHT_UPPER_LEG", "LEFT_LOWER_LEG", "RIGHT_LOWER_LEG",
+    "LEFT_FOOT", "RIGHT_FOOT", "LEFT_LOWER_ARM", "RIGHT_LOWER_ARM",
+    "LEFT_UPPER_ARM", "RIGHT_UPPER_ARM", "LEFT_HAND", "RIGHT_HAND", "LEFT_SHOULDER", "RIGHT_SHOULDER",
+    *(f"LEFT_{n}" for n in _FINGER_PART_NAMES), *(f"RIGHT_{n}" for n in _FINGER_PART_NAMES),
+)
+TrackerPosition = _TrackerPositionBase(
+    "TrackerPosition", {**{n: i for i, n in enumerate(_TP_NAMES)}, "LEFT_CONTROLLER": 17, "RIGHT_CONTROLLER": 18}
+)
+
+_STATUS_ENUM: tuple[TrackerStatus, ...] = tuple(TrackerStatus)
+_TPOS_ENUM: tuple[TrackerPosition, ...] = tuple(TrackerPosition)
+_ARMS_ENUM: tuple[ArmsResetModes, ...] = tuple(ArmsResetModes)
+_DTYPE_ENUM: tuple[TrackerDataType, ...] = tuple(TrackerDataType)
+
+
+class TrackerSoA(NamedTuple):
+    """Numba-native flat SoA for 12 tracker slots (0..8 IMUs, 9=HEAD, 10=L_HAND, 11=R_HAND) + 9 raw body slots."""
+    rot: np.ndarray              # (N, 4) float64
+    phys_rot: np.ndarray         # (N, 4) float64
+    raw_rot: np.ndarray          # (N, 4) float64
+    left_fix: np.ndarray         # (N, 4) float64
+    mount_fix: np.ndarray        # (N, 4) float64
+    yaw_fix: np.ndarray          # (N, 4) float64
+    gyro_fix: np.ndarray         # (N, 4) float64
+    tpose_fix: np.ndarray        # (N, 4) float64
+    constraint_fix: np.ndarray   # (N, 4) float64
+    world_fix: np.ndarray        # (N, 4) float64
+    attach_fix: np.ndarray       # (N, 4) float64
+    mount_ori: np.ndarray        # (N, 4) float64
+    last_reset_rot: np.ndarray   # (N, 4) float64
+    nm_fixes: np.ndarray         # (N, 3, 4) float64
+    phys_raw_cache: np.ndarray   # (N, 4) float64
+    acc: np.ndarray              # (N, 3) float64
+    pos: np.ndarray              # (N, 3) float64
+    vel: np.ndarray              # (N, 3) float64
+    vel_prev_pos: np.ndarray     # (N, 3) float64
+    age_ms: np.ndarray           # (N,) float64
+    nom_dt_ms: np.ndarray        # (N,) float64
+    sa_yaw_rad: np.ndarray       # (N,) float64
+    imu_yaw_rate_rad_s: np.ndarray  # (N,) float64
+    last_ns: np.ndarray          # (N,) int64
+    rc: np.ndarray               # (N,) int64
+    prev_nom_ns: np.ndarray      # (N,) int64
+    last_upd_ms: np.ndarray      # (N,) int64
+    sleep_ms: np.ndarray         # (N,) int64
+    vel_prev_ns: np.ndarray      # (N,) int64
+    fix_gen: np.ndarray          # (N,) int64
+    phys_fix_gen: np.ndarray     # (N,) int64
+    tpos: np.ndarray             # (N,) int32
+    tid: np.ndarray              # (N,) int32
+    pol_op: np.ndarray           # (N,) int8
+    arms_mode: np.ndarray        # (N,) int8
+    data_type: np.ndarray        # (N,) int8
+    status: np.ndarray           # (N,) uint8
+    sa_hide: np.ndarray          # (N,) uint8
+    flags: np.ndarray            # (N,) uint8
+    flags2: np.ndarray           # (N,) uint8
+    flags3: np.ndarray           # (N,) uint8
+    raw_body_rot: np.ndarray     # (9, 4) float64
+    raw_body_acc: np.ndarray     # (9, 3) float64
+    raw_body_last_ns: np.ndarray # (9,) int64
+    raw_body_flags: np.ndarray   # (9,) uint8
+
+
+def _id_q(n: int) -> np.ndarray:
+    a = np.zeros((n, 4), dtype=np.float64)
+    a[:, 0] = 1.0
+    return a
+
+
+def make_tracker_soa(n_slots: int = N_SLOTS) -> TrackerSoA:
+    """Allocate a clean C-contiguous TrackerSoA (n_slots >= 1; 0..8 IMUs, 9=HEAD, 10=L_HAND, 11=R_HAND, 12.. extra)."""
+    n = int(n_slots)
+    mount_ori = np.zeros((n, 4), dtype=np.float64)
+    mount_ori[:, 2] = 1.0
+    nm = np.zeros((n, 3, 4), dtype=np.float64)
+    nm[:, :, 0] = 1.0
+    tpos = np.zeros(n, dtype=np.int32)
+    if n >= N_SLOTS:
+        tpos[:N_SLOTS] = SLOT_TO_TPOS_ARR
+    return TrackerSoA(
+        rot=_id_q(n),
+        phys_rot=_id_q(n),
+        raw_rot=_id_q(n),
+        left_fix=_id_q(n),
+        mount_fix=_id_q(n),
+        yaw_fix=_id_q(n),
+        gyro_fix=_id_q(n),
+        tpose_fix=_id_q(n),
+        constraint_fix=_id_q(n),
+        world_fix=_id_q(n),
+        attach_fix=_id_q(n),
+        mount_ori=mount_ori,
+        last_reset_rot=_id_q(n),
+        nm_fixes=nm,
+        phys_raw_cache=_id_q(n),
+        acc=np.zeros((n, 3), dtype=np.float64),
+        pos=np.zeros((n, 3), dtype=np.float64),
+        vel=np.zeros((n, 3), dtype=np.float64),
+        vel_prev_pos=np.zeros((n, 3), dtype=np.float64),
+        age_ms=np.zeros(n, dtype=np.float64),
+        nom_dt_ms=np.zeros(n, dtype=np.float64),
+        sa_yaw_rad=np.zeros(n, dtype=np.float64),
+        imu_yaw_rate_rad_s=np.full(n, _DEFAULT_IMU_YAW_RATE_RAD_S, dtype=np.float64),
+        last_ns=np.zeros(n, dtype=np.int64),
+        rc=np.zeros(n, dtype=np.int64),
+        prev_nom_ns=np.zeros(n, dtype=np.int64),
+        last_upd_ms=np.zeros(n, dtype=np.int64),
+        sleep_ms=np.full(n, 1 << 62, dtype=np.int64),
+        vel_prev_ns=np.full(n, -1, dtype=np.int64),
+        fix_gen=np.zeros(n, dtype=np.int64),
+        phys_fix_gen=np.full(n, -1, dtype=np.int64),
+        tpos=tpos,
+        tid=np.zeros(n, dtype=np.int32),
+        pol_op=np.zeros(n, dtype=np.int8),
+        arms_mode=np.zeros(n, dtype=np.int8),
+        data_type=np.zeros(n, dtype=np.int8),
+        status=np.zeros(n, dtype=np.uint8),
+        sa_hide=np.zeros(n, dtype=np.uint8),
+        flags=np.full(n, F_POL_OK, dtype=np.uint8),
+        flags2=np.full(n, F2_LEFT_IS_ID, dtype=np.uint8),
+        flags3=np.zeros(n, dtype=np.uint8),
+        raw_body_rot=_id_q(NUM_IMUS),
+        raw_body_acc=np.zeros((NUM_IMUS, 3), dtype=np.float64),
+        raw_body_last_ns=np.zeros(NUM_IMUS, dtype=np.int64),
+        raw_body_flags=np.zeros(NUM_IMUS, dtype=np.uint8),
+    )
+
+
+def _copy_soa_slot(src: TrackerSoA, s0: int, dst: TrackerSoA, s1: int) -> None:
+    dst.rot[s1] = src.rot[s0]
+    dst.phys_rot[s1] = src.phys_rot[s0]
+    dst.raw_rot[s1] = src.raw_rot[s0]
+    dst.left_fix[s1] = src.left_fix[s0]
+    dst.mount_fix[s1] = src.mount_fix[s0]
+    dst.yaw_fix[s1] = src.yaw_fix[s0]
+    dst.gyro_fix[s1] = src.gyro_fix[s0]
+    dst.tpose_fix[s1] = src.tpose_fix[s0]
+    dst.constraint_fix[s1] = src.constraint_fix[s0]
+    dst.world_fix[s1] = src.world_fix[s0]
+    dst.attach_fix[s1] = src.attach_fix[s0]
+    dst.mount_ori[s1] = src.mount_ori[s0]
+    dst.last_reset_rot[s1] = src.last_reset_rot[s0]
+    dst.nm_fixes[s1] = src.nm_fixes[s0]
+    dst.phys_raw_cache[s1] = src.phys_raw_cache[s0]
+    dst.acc[s1] = src.acc[s0]
+    dst.pos[s1] = src.pos[s0]
+    dst.vel[s1] = src.vel[s0]
+    dst.vel_prev_pos[s1] = src.vel_prev_pos[s0]
+    dst.age_ms[s1] = src.age_ms[s0]
+    dst.nom_dt_ms[s1] = src.nom_dt_ms[s0]
+    dst.sa_yaw_rad[s1] = src.sa_yaw_rad[s0]
+    dst.imu_yaw_rate_rad_s[s1] = src.imu_yaw_rate_rad_s[s0]
+    dst.last_ns[s1] = src.last_ns[s0]
+    dst.rc[s1] = src.rc[s0]
+    dst.prev_nom_ns[s1] = src.prev_nom_ns[s0]
+    dst.last_upd_ms[s1] = src.last_upd_ms[s0]
+    dst.sleep_ms[s1] = src.sleep_ms[s0]
+    dst.vel_prev_ns[s1] = src.vel_prev_ns[s0]
+    dst.fix_gen[s1] = src.fix_gen[s0]
+    dst.phys_fix_gen[s1] = src.phys_fix_gen[s0]
+    dst.tpos[s1] = src.tpos[s0]
+    dst.tid[s1] = src.tid[s0]
+    dst.pol_op[s1] = src.pol_op[s0]
+    dst.arms_mode[s1] = src.arms_mode[s0]
+    dst.data_type[s1] = src.data_type[s0]
+    dst.status[s1] = src.status[s0]
+    dst.sa_hide[s1] = src.sa_hide[s0]
+    dst.flags[s1] = src.flags[s0]
+    dst.flags2[s1] = src.flags2[s0]
+    dst.flags3[s1] = src.flags3[s0]
+
+
+@njit(nogil=True, cache=True)
+def apply_o24_vec3(op, vx, vy, vz):
+    if op <= 0 or op >= 24: return vx, vy, vz
+    p0, p1, p2 = O24_PERM[op, 0], O24_PERM[op, 1], O24_PERM[op, 2]
     s0, s1, s2 = float(O24_SIGN[op, 0]), float(O24_SIGN[op, 1]), float(O24_SIGN[op, 2])
-    return Vector3(comps[p0] * s0, comps[p1] * s1, comps[p2] * s2)
+    c0 = vx if p0 == 0 else (vy if p0 == 1 else vz)
+    c1 = vx if p1 == 0 else (vy if p1 == 1 else vz)
+    c2 = vx if p2 == 0 else (vy if p2 == 1 else vz)
+    return c0 * s0, c1 * s1, c2 * s2
 
 
-def _quat_rot_y(angle_rad: float) -> Quaternion:
-    """Pure rotation around +Y (ktmath Quaternion.rotationAroundYAxis L75)."""
-    half = 0.5 * angle_rad
-    return Quaternion(math.cos(half), 0.0, math.sin(half), 0.0)
+@njit(nogil=True, cache=True)
+def _yaw_quat_yzx_s(rw, rx, ry, rz):
+    m9 = np.empty(9, dtype=np.float64)
+    qto_mat3_s(rw, rx, ry, rz, m9, 0)
+    _, ey, _ = mat3_to_euler_s(_EULER_YZX, m9, 0)
+    yw, yx, yy, yz = qrot_y_s(ey)
+    return qtwin_nearest_s(yw, yx, yy, yz, rw, rx, ry, rz)
 
 
-def _quat_pow(q: Quaternion, t: float) -> Quaternion:
-    """Exact ktmath Quaternion.pow(t) = (q.log() * t).exp() (Quaternion.kt L216-251)."""
-    n_sq = q.lenSq()
-    if n_sq <= 0.0:
-        return Quaternion.IDENTITY
-    n = math.sqrt(n_sq)
-    v_norm = math.sqrt(q.x * q.x + q.y * q.y + q.z * q.z)
-    log_w = math.log(n) * t
-    if v_norm > 0.0:
-        theta = math.atan2(v_norm, q.w) * t
-        s = math.exp(log_w)
-        k = s * math.sin(theta) / v_norm
-        return Quaternion(s * math.cos(theta), q.x * k, q.y * k, q.z * k)
-    return Quaternion(math.exp(log_w), 0.0, 0.0, 0.0)
+@njit(nogil=True, cache=True)
+def _proj_y_unit_s(w, x, y, z):
+    m = math.sqrt(w * w + y * y)
+    return (0.0, 0.0, 0.0, 0.0) if m == 0.0 else (w / m, 0.0, y / m, 0.0)
 
 
-def _animate_ease(t: float) -> float:
-    """Cubic ease (io.eiren.math.FloatMath.animateEase L124-127)."""
-    return (3.0 - 2.0 * t) * t * t
+@njit(nogil=True, cache=True)
+def _update_left_fix_slot_njit(trk: TrackerSoA, slot: int) -> None:
+    imw, imx, imy, imz = qinv_s(
+        trk.mount_fix[slot, 0], trk.mount_fix[slot, 1], trk.mount_fix[slot, 2], trk.mount_fix[slot, 3]
+    )
+    w, x, y, z = qmul_s(
+        trk.constraint_fix[slot, 0], trk.constraint_fix[slot, 1], trk.constraint_fix[slot, 2], trk.constraint_fix[slot, 3],
+        trk.yaw_fix[slot, 0], trk.yaw_fix[slot, 1], trk.yaw_fix[slot, 2], trk.yaw_fix[slot, 3],
+    )
+    w, x, y, z = qmul_s(w, x, y, z, imw, imx, imy, imz)
+    w, x, y, z = qmul_s(
+        w, x, y, z,
+        trk.gyro_fix[slot, 0], trk.gyro_fix[slot, 1], trk.gyro_fix[slot, 2], trk.gyro_fix[slot, 3],
+    )
+    trk.left_fix[slot, 0], trk.left_fix[slot, 1], trk.left_fix[slot, 2], trk.left_fix[slot, 3] = w, x, y, z
+    trk.world_fix[slot, 0], trk.world_fix[slot, 1], trk.world_fix[slot, 2], trk.world_fix[slot, 3] = w, x, y, z
+    f2 = int(trk.flags2[slot])
+    if w == 1.0 and x == 0.0 and y == 0.0 and z == 0.0:
+        trk.flags2[slot] = np.uint8(f2 | F2_LEFT_IS_ID)
+    else:
+        trk.flags2[slot] = np.uint8(f2 & (0xFF ^ F2_LEFT_IS_ID))
+    trk.fix_gen[slot] += 1
 
 
-class IMUType(Enum):
-    """Firmware IMU type enum (FirmwareConstants.kt L3-35)."""
-
-    UNKNOWN = 0
-    MPU9250 = 1
-    MPU6500 = 2
-    BNO080 = 3
-    BNO085 = 4
-    BNO055 = 5
-    MPU6050 = 6
-    BNO086 = 7
-    BMI160 = 8
-    ICM20948 = 9
-    ICM42688 = 10
-    BMI270 = 11
-    LSM6DS3TRC = 12
-    LSM6DSV = 13
-    LSM6DSO = 14
-    LSM6DSR = 15
-    ICM45686 = 16
-    ICM45605 = 17
-    ADC_RESISTANCE = 18
-    ICM55686 = 19
-    DEV_RESERVED = 250
-
-    @classmethod
-    def getById(cls, id_val: int) -> Optional[IMUType]:
-        for m in cls:
-            if m.value == id_val:
-                return m
-        return None
+@njit(nogil=True, cache=True)
+def tracker_sync_left_fix_njit(trk: TrackerSoA, slot: int) -> None:
+    _update_left_fix_slot_njit(trk, slot)
 
 
-class TrackerDataType(Enum):
-    """Tracker sensor data type (FirmwareConstants.kt L134-148)."""
+@njit(nogil=True, cache=True)
+def _adjust_rot_core_s(trk: TrackerSoA, slot: int, sa_yaw_rad: float):
+    rw, rx, ry, rz = trk.raw_rot[slot, 0], trk.raw_rot[slot, 1], trk.raw_rot[slot, 2], trk.raw_rot[slot, 3]
+    f2 = int(trk.flags2[slot])
+    allow_rst = (f2 & F2_ALLOW_RST) != 0
+    is_comp_int = ((f2 & F2_COMPUTED) != 0) and ((f2 & F2_INTERNAL) != 0)
+    if allow_rst and (not is_comp_int) and trk.data_type[slot] == 0:
+        if sa_yaw_rad != 0.0:
+            sw, sx, sy, sz = qrot_y_s(sa_yaw_rad)
+            rw, rx, ry, rz = qmul_s(sw, sx, sy, sz, rw, rx, ry, rz)
+        if not (((f2 & F2_HMD) != 0) and trk.tpos[slot] == 1):
+            rw, rx, ry, rz = qmul_s(
+                rw, rx, ry, rz,
+                trk.mount_ori[slot, 0], trk.mount_ori[slot, 1], trk.mount_ori[slot, 2], trk.mount_ori[slot, 3],
+            )
+        rw, rx, ry, rz = qmul_s(
+            trk.gyro_fix[slot, 0], trk.gyro_fix[slot, 1], trk.gyro_fix[slot, 2], trk.gyro_fix[slot, 3],
+            rw, rx, ry, rz,
+        )
+        rw, rx, ry, rz = qmul_s(
+            rw, rx, ry, rz,
+            trk.attach_fix[slot, 0], trk.attach_fix[slot, 1], trk.attach_fix[slot, 2], trk.attach_fix[slot, 3],
+        )
+        mfw, mfx, mfy, mfz = trk.mount_fix[slot, 0], trk.mount_fix[slot, 1], trk.mount_fix[slot, 2], trk.mount_fix[slot, 3]
+        imw, imx, imy, imz = qinv_s(mfw, mfx, mfy, mfz)
+        tw, tx, ty, tz = qmul_s(rw, rx, ry, rz, mfw, mfx, mfy, mfz)
+        rw, rx, ry, rz = qmul_s(imw, imx, imy, imz, tw, tx, ty, tz)
+        rw, rx, ry, rz = qmul_s(
+            rw, rx, ry, rz,
+            trk.tpose_fix[slot, 0], trk.tpose_fix[slot, 1], trk.tpose_fix[slot, 2], trk.tpose_fix[slot, 3],
+        )
+        rw, rx, ry, rz = qmul_s(
+            trk.yaw_fix[slot, 0], trk.yaw_fix[slot, 1], trk.yaw_fix[slot, 2], trk.yaw_fix[slot, 3],
+            rw, rx, ry, rz,
+        )
+        rw, rx, ry, rz = qmul_s(
+            trk.constraint_fix[slot, 0], trk.constraint_fix[slot, 1], trk.constraint_fix[slot, 2], trk.constraint_fix[slot, 3],
+            rw, rx, ry, rz,
+        )
+    elif sa_yaw_rad != 0.0:
+        sw, sx, sy, sz = qrot_y_s(sa_yaw_rad)
+        rw, rx, ry, rz = qmul_s(sw, sx, sy, sz, rw, rx, ry, rz)
+    return rw, rx, ry, rz
 
-    ROTATION = 0
-    FLEX_RESISTANCE = 1
-    FLEX_ANGLE = 2
+
+@njit(nogil=True, cache=True)
+def _fix_yaw_slot_s(trk: TrackerSoA, slot: int, mw: float, mx: float, my: float, mz: float, ref_w: float, ref_x: float, ref_y: float, ref_z: float):
+    rw, rx, ry, rz = qmul_s(
+        trk.gyro_fix[slot, 0], trk.gyro_fix[slot, 1], trk.gyro_fix[slot, 2], trk.gyro_fix[slot, 3],
+        mw, mx, my, mz,
+    )
+    rw, rx, ry, rz = qmul_s(
+        rw, rx, ry, rz,
+        trk.attach_fix[slot, 0], trk.attach_fix[slot, 1], trk.attach_fix[slot, 2], trk.attach_fix[slot, 3],
+    )
+    mfw, mfx, mfy, mfz = trk.mount_fix[slot, 0], trk.mount_fix[slot, 1], trk.mount_fix[slot, 2], trk.mount_fix[slot, 3]
+    imw, imx, imy, imz = qinv_s(mfw, mfx, mfy, mfz)
+    tw, tx, ty, tz = qmul_s(rw, rx, ry, rz, mfw, mfx, mfy, mfz)
+    rw, rx, ry, rz = qmul_s(imw, imx, imy, imz, tw, tx, ty, tz)
+    yw, yx, yy, yz = _yaw_quat_yzx_s(rw, rx, ry, rz)
+    iyw, iyx, iyy, iyz = qinv_s(yw, yx, yy, yz)
+    pw, px, py, pz = _proj_y_unit_s(ref_w, ref_x, ref_y, ref_z)
+    return qmul_s(iyw, iyx, iyy, iyz, pw, px, py, pz)
 
 
-class MagnetometerStatus(Enum):
-    """Magnetometer status (FirmwareConstants.kt L153-167)."""
-
-    NOT_SUPPORTED = 0
-    DISABLED = 1
-    ENABLED = 2
-
-
-class ArmsResetModes(Enum):
-    """Arms reset pose mode (ResetsConfig.kt L5-30)."""
-
-    BACK = 0
-    FORWARD = 1
-    TPOSE_UP = 2
-    TPOSE_DOWN = 3
-
-    @classmethod
-    def fromId(cls, id_val: int) -> Optional[ArmsResetModes]:
-        for m in cls:
-            if m.value == id_val:
-                return m
-        return None
+@njit(nogil=True, cache=True)
+def _set_nm_fixes_slot_njit(trk: TrackerSoA, slot: int, sw: float, sx: float, sy: float, sz: float) -> None:
+    yw, yx, yy, yz = _yaw_quat_yzx_s(sw, sx, sy, sz)
+    n0w, n0x, n0y, n0z = qinv_s(yw, yx, yy, yz)
+    trk.nm_fixes[slot, 0, 0], trk.nm_fixes[slot, 0, 1], trk.nm_fixes[slot, 0, 2], trk.nm_fixes[slot, 0, 3] = n0w, n0x, n0y, n0z
+    tw, tx, ty, tz = qmul_s(n0w, n0x, n0y, n0z, sw, sx, sy, sz)
+    trk.nm_fixes[slot, 1, 0], trk.nm_fixes[slot, 1, 1], trk.nm_fixes[slot, 1, 2], trk.nm_fixes[slot, 1, 3] = qinv_s(tw, tx, ty, tz)
+    trk.nm_fixes[slot, 2, 0], trk.nm_fixes[slot, 2, 1], trk.nm_fixes[slot, 2, 2], trk.nm_fixes[slot, 2, 3] = 1.0, 0.0, 0.0, 0.0
 
 
-class MountingMethods(Enum):
-    """Mounting reset method (ResetsConfig.kt L32-48)."""
+@njit(nogil=True, cache=True)
+def tracker_get_adjusted_rot_s_njit(trk: TrackerSoA, slot: int):
+    sa_yaw = 0.0 if trk.sa_hide[slot] != 0 else trk.sa_yaw_rad[slot]
+    w, x, y, z = _adjust_rot_core_s(trk, slot, sa_yaw)
+    trk.rot[slot, 0], trk.rot[slot, 1], trk.rot[slot, 2], trk.rot[slot, 3] = w, x, y, z
+    return w, x, y, z
 
-    MANUAL = 0
-    AUTOMATIC = 1
+
+@njit(nogil=True, cache=True)
+def tracker_get_adjusted_rot_njit(trk: TrackerSoA, slot: int, out4: np.ndarray) -> None:
+    w, x, y, z = tracker_get_adjusted_rot_s_njit(trk, slot)
+    out4[0], out4[1], out4[2], out4[3] = w, x, y, z
 
 
-class ResetsConfig:
-    """Reset configuration (ResetsConfig.kt L50-78)."""
+@njit(nogil=True, cache=True)
+def tracker_get_phys_rot_s_njit(trk: TrackerSoA, slot: int):
+    f2 = int(trk.flags2[slot])
+    allow_rst = (f2 & F2_ALLOW_RST) != 0
+    is_comp_int = ((f2 & F2_COMPUTED) != 0) and ((f2 & F2_INTERNAL) != 0)
+    rw, rx, ry, rz = trk.raw_rot[slot, 0], trk.raw_rot[slot, 1], trk.raw_rot[slot, 2], trk.raw_rot[slot, 3]
+    if (not allow_rst) or is_comp_int or trk.data_type[slot] != 0:
+        trk.phys_rot[slot, 0], trk.phys_rot[slot, 1], trk.phys_rot[slot, 2], trk.phys_rot[slot, 3] = rw, rx, ry, rz
+        return rw, rx, ry, rz
+    if (
+        trk.phys_fix_gen[slot] != trk.fix_gen[slot]
+        or rw != trk.phys_raw_cache[slot, 0]
+        or rx != trk.phys_raw_cache[slot, 1]
+        or ry != trk.phys_raw_cache[slot, 2]
+        or rz != trk.phys_raw_cache[slot, 3]
+    ):
+        w, x, y, z = _adjust_rot_core_s(trk, slot, 0.0)
+        trk.phys_rot[slot, 0], trk.phys_rot[slot, 1], trk.phys_rot[slot, 2], trk.phys_rot[slot, 3] = w, x, y, z
+        trk.phys_raw_cache[slot, 0], trk.phys_raw_cache[slot, 1], trk.phys_raw_cache[slot, 2], trk.phys_raw_cache[slot, 3] = rw, rx, ry, rz
+        trk.phys_fix_gen[slot] = trk.fix_gen[slot]
+        return w, x, y, z
+    return trk.phys_rot[slot, 0], trk.phys_rot[slot, 1], trk.phys_rot[slot, 2], trk.phys_rot[slot, 3]
 
-    __slots__ = (
-        "resetMountingFeet",
-        "mode",
-        "yawResetSmoothTime",
-        "saveMountingReset",
-        "resetHmdPitch",
-        "lastMountingMethod",
-        "yawResetDelay",
-        "fullResetDelay",
-        "mountingResetDelay",
+
+@njit(nogil=True, cache=True)
+def tracker_get_phys_rot_njit(trk: TrackerSoA, slot: int, out4: np.ndarray) -> None:
+    w, x, y, z = tracker_get_phys_rot_s_njit(trk, slot)
+    out4[0], out4[1], out4[2], out4[3] = w, x, y, z
+
+
+@njit(nogil=True, cache=True)
+def tracker_get_ref_accel_njit(trk: TrackerSoA, slot: int, out3: np.ndarray, apply_pol: bool = True) -> None:
+    ax, ay, az = trk.acc[slot, 0], trk.acc[slot, 1], trk.acc[slot, 2]
+    if (int(trk.flags2[slot]) & F2_ALLOW_RST) == 0:
+        out3[0], out3[1], out3[2] = ax, ay, az
+        return
+    if ax == 0.0 and ay == 0.0 and az == 0.0:
+        out3[0], out3[1], out3[2] = 0.0, 0.0, 0.0
+        return
+    op = int(trk.pol_op[slot])
+    if apply_pol and op != 0:
+        ax, ay, az = apply_o24_vec3(op, ax, ay, az)
+    out3[0], out3[1], out3[2] = qrot_s(
+        trk.raw_rot[slot, 0], trk.raw_rot[slot, 1], trk.raw_rot[slot, 2], trk.raw_rot[slot, 3],
+        ax, ay, az,
     )
 
-    def __init__(self) -> None:
-        self.resetMountingFeet: bool = False
-        self.mode: ArmsResetModes = ArmsResetModes.BACK
-        self.yawResetSmoothTime: float = 0.0
-        self.saveMountingReset: bool = False
-        self.resetHmdPitch: bool = False
-        self.lastMountingMethod: MountingMethods = MountingMethods.AUTOMATIC
-        self.yawResetDelay: float = 0.0
-        self.fullResetDelay: float = 3.0
-        self.mountingResetDelay: float = 3.0
 
-
-class DriftCompensationConfig:
-    """Drift compensation settings."""
-
-    __slots__ = ("enabled", "prediction", "amount", "maxResets")
-
-    def __init__(
-        self,
-        enabled: bool = False,
-        prediction: bool = False,
-        amount: float = 0.8,
-        maxResets: int = 6,
-    ) -> None:
-        self.enabled: bool = enabled
-        self.prediction: bool = prediction
-        self.amount: float = float(amount)
-        self.maxResets: int = int(maxResets)
-
-
-class TrackerFilters(Enum):
-    NONE = (0, "none")
-    SMOOTHING = (1, "smoothing")
-    PREDICTION = (2, "prediction")
-
-    def __init__(self, filter_id: int, config_key: str) -> None:
-        self.id: int = filter_id
-        self.configKey: str = config_key
-
-    @classmethod
-    def getByConfigkey(cls, key: Optional[str]) -> Optional[TrackerFilters]:
-        if key is None:
-            return None
-        lk = key.lower()
-        for m in cls:
-            if m.configKey == lk:
-                return m
-        return None
-
-
-class FiltersConfig:
-    """Filtering config."""
-
-    __slots__ = ("type", "amount")
-
-    def __init__(self, filter_type: str = "none", amount: float = 0.0) -> None:
-        self.type: str = filter_type
-        self.amount: float = float(amount)
-
-
-class TrackerStatus(Enum):
-    """Tracker connection & data status (TrackerStatus.kt L3-20)."""
-
-    DISCONNECTED = (0, False, True)
-    OK = (1, True, False)
-    BUSY = (2, True, False)
-    ERROR = (3, False, True)
-    OCCLUDED = (4, False, False)
-    TIMED_OUT = (5, False, False)
-
-    def __init__(self, status_id: int, send_data: bool, reset: bool) -> None:
-        self.id: int = status_id
-        self.sendData: bool = send_data
-        self.reset: bool = reset
-
-    @classmethod
-    def getById(cls, status_id: int) -> Optional[TrackerStatus]:
-        for m in cls:
-            if m.id == status_id:
-                return m
-        return None
-
-
-class TrackerRole(Enum):
-    """Virtual/SteamVR tracker role hint (TrackerRole.kt L10-42)."""
-
-    NONE = (0, "", "")
-    WAIST = (1, "vive_tracker_waist", "TrackerRole_Waist")
-    LEFT_FOOT = (2, "vive_tracker_left_foot", "TrackerRole_LeftFoot")
-    RIGHT_FOOT = (3, "vive_tracker_right_foot", "TrackerRole_RightFoot")
-    CHEST = (4, "vive_tracker_chest", "TrackerRole_Chest")
-    LEFT_KNEE = (5, "vive_tracker_left_knee", "TrackerRole_LeftKnee")
-    RIGHT_KNEE = (6, "vive_tracker_right_knee", "TrackerRole_RightKnee")
-    LEFT_ELBOW = (7, "vive_tracker_left_elbow", "TrackerRole_LeftElbow")
-    RIGHT_ELBOW = (8, "vive_tracker_right_elbow", "TrackerRole_RightElbow")
-    LEFT_SHOULDER = (9, "vive_tracker_left_shoulder", "TrackerRole_LeftShoulder")
-    RIGHT_SHOULDER = (10, "vive_tracker_right_shoulder", "TrackerRole_RightShoulder")
-    LEFT_HAND = (11, "vive_tracker_handed", "TrackerRole_Handed")
-    RIGHT_HAND = (12, "vive_tracker_handed", "TrackerRole_Handed")
-    LEFT_CONTROLLER = (13, "vive_tracker_handed", "TrackerRole_Handed")
-    RIGHT_CONTROLLER = (14, "vive_tracker_handed", "TrackerRole_Handed")
-    HEAD = (15, "", "")
-    NECK = (16, "", "")
-    CAMERA = (17, "vive_tracker_camera", "TrackerRole_Camera")
-    KEYBOARD = (18, "vive_tracker_keyboard", "TrackerRole_Keyboard")
-    HMD = (19, "", "")
-    BEACON = (20, "", "")
-    GENERIC_CONTROLLER = (21, "vive_tracker_handed", "TrackerRole_Handed")
-
-    def __init__(self, role_id: int, role_hint: str, vive_role: str) -> None:
-        self.id: int = role_id
-        self.roleHint: str = role_hint
-        self.viveRole: str = vive_role
-
-    @classmethod
-    def getById(cls, role_id: int) -> Optional[TrackerRole]:
-        for m in cls:
-            if m.id == role_id:
-                return m
-        return None
-
-
-class TrackerPosition(Enum):
-    """Body position of a tracker (TrackerPosition.kt L109-236)."""
-
-    NONE = ("", TrackerRole.NONE, BodyPart.NONE, 0)
-    HEAD = ("body:head", TrackerRole.HMD, BodyPart.HEAD, 1)
-    NECK = ("body:neck", TrackerRole.NECK, BodyPart.NECK, 2)
-    UPPER_CHEST = ("body:upper_chest", TrackerRole.CHEST, BodyPart.UPPER_CHEST, 3)
-    CHEST = ("body:chest", None, BodyPart.CHEST, 4)
-    WAIST = ("body:waist", None, BodyPart.WAIST, 5)
-    HIP = ("body:hip", TrackerRole.WAIST, BodyPart.HIP, 6)
-    LEFT_UPPER_LEG = ("body:left_upper_leg", TrackerRole.LEFT_KNEE, BodyPart.LEFT_UPPER_LEG, 7)
-    RIGHT_UPPER_LEG = ("body:right_upper_leg", TrackerRole.RIGHT_KNEE, BodyPart.RIGHT_UPPER_LEG, 8)
-    LEFT_LOWER_LEG = ("body:left_lower_leg", None, BodyPart.LEFT_LOWER_LEG, 9)
-    RIGHT_LOWER_LEG = ("body:right_lower_leg", None, BodyPart.RIGHT_LOWER_LEG, 10)
-    LEFT_FOOT = ("body:left_foot", TrackerRole.LEFT_FOOT, BodyPart.LEFT_FOOT, 11)
-    RIGHT_FOOT = ("body:right_foot", TrackerRole.RIGHT_FOOT, BodyPart.RIGHT_FOOT, 12)
-    LEFT_LOWER_ARM = ("body:left_lower_arm", None, BodyPart.LEFT_LOWER_ARM, 13)
-    RIGHT_LOWER_ARM = ("body:right_lower_arm", None, BodyPart.RIGHT_LOWER_ARM, 14)
-    LEFT_UPPER_ARM = ("body:left_upper_arm", TrackerRole.LEFT_ELBOW, BodyPart.LEFT_UPPER_ARM, 15)
-    RIGHT_UPPER_ARM = ("body:right_upper_arm", TrackerRole.RIGHT_ELBOW, BodyPart.RIGHT_UPPER_ARM, 16)
-    LEFT_HAND = ("body:left_hand", TrackerRole.LEFT_HAND, BodyPart.LEFT_HAND, 17)
-    RIGHT_HAND = ("body:right_hand", TrackerRole.RIGHT_HAND, BodyPart.RIGHT_HAND, 18)
-    LEFT_SHOULDER = ("body:left_shoulder", TrackerRole.LEFT_SHOULDER, BodyPart.LEFT_SHOULDER, 19)
-    RIGHT_SHOULDER = ("body:right_shoulder", TrackerRole.RIGHT_SHOULDER, BodyPart.RIGHT_SHOULDER, 20)
-    LEFT_THUMB_METACARPAL = ("body:left_thumb_metacarpal", None, BodyPart.LEFT_THUMB_METACARPAL, 21)
-    LEFT_THUMB_PROXIMAL = ("body:left_thumb_proximal", None, BodyPart.LEFT_THUMB_PROXIMAL, 22)
-    LEFT_THUMB_DISTAL = ("body:left_thumb_distal", None, BodyPart.LEFT_THUMB_DISTAL, 23)
-    LEFT_INDEX_PROXIMAL = ("body:left_index_proximal", None, BodyPart.LEFT_INDEX_PROXIMAL, 24)
-    LEFT_INDEX_INTERMEDIATE = ("body:left_index_intermediate", None, BodyPart.LEFT_INDEX_INTERMEDIATE, 25)
-    LEFT_INDEX_DISTAL = ("body:left_index_distal", None, BodyPart.LEFT_INDEX_DISTAL, 26)
-    LEFT_MIDDLE_PROXIMAL = ("body:left_middle_proximal", None, BodyPart.LEFT_MIDDLE_PROXIMAL, 27)
-    LEFT_MIDDLE_INTERMEDIATE = ("body:left_middle_intermediate", None, BodyPart.LEFT_MIDDLE_INTERMEDIATE, 28)
-    LEFT_MIDDLE_DISTAL = ("body:left_middle_distal", None, BodyPart.LEFT_MIDDLE_DISTAL, 29)
-    LEFT_RING_PROXIMAL = ("body:left_ring_proximal", None, BodyPart.LEFT_RING_PROXIMAL, 30)
-    LEFT_RING_INTERMEDIATE = ("body:left_ring_intermediate", None, BodyPart.LEFT_RING_INTERMEDIATE, 31)
-    LEFT_RING_DISTAL = ("body:left_ring_distal", None, BodyPart.LEFT_RING_DISTAL, 32)
-    LEFT_LITTLE_PROXIMAL = ("body:left_little_proximal", None, BodyPart.LEFT_LITTLE_PROXIMAL, 33)
-    LEFT_LITTLE_INTERMEDIATE = ("body:left_little_intermediate", None, BodyPart.LEFT_LITTLE_INTERMEDIATE, 34)
-    LEFT_LITTLE_DISTAL = ("body:left_little_distal", None, BodyPart.LEFT_LITTLE_DISTAL, 35)
-    RIGHT_THUMB_METACARPAL = ("body:right_thumb_metacarpal", None, BodyPart.RIGHT_THUMB_METACARPAL, 36)
-    RIGHT_THUMB_PROXIMAL = ("body:right_thumb_proximal", None, BodyPart.RIGHT_THUMB_PROXIMAL, 37)
-    RIGHT_THUMB_DISTAL = ("body:right_thumb_distal", None, BodyPart.RIGHT_THUMB_DISTAL, 38)
-    RIGHT_INDEX_PROXIMAL = ("body:right_index_proximal", None, BodyPart.RIGHT_INDEX_PROXIMAL, 39)
-    RIGHT_INDEX_INTERMEDIATE = ("body:right_index_intermediate", None, BodyPart.RIGHT_INDEX_INTERMEDIATE, 40)
-    RIGHT_INDEX_DISTAL = ("body:right_index_distal", None, BodyPart.RIGHT_INDEX_DISTAL, 41)
-    RIGHT_MIDDLE_PROXIMAL = ("body:right_middle_proximal", None, BodyPart.RIGHT_MIDDLE_PROXIMAL, 42)
-    RIGHT_MIDDLE_INTERMEDIATE = ("body:right_middle_intermediate", None, BodyPart.RIGHT_MIDDLE_INTERMEDIATE, 43)
-    RIGHT_MIDDLE_DISTAL = ("body:right_middle_distal", None, BodyPart.RIGHT_MIDDLE_DISTAL, 44)
-    RIGHT_RING_PROXIMAL = ("body:right_ring_proximal", None, BodyPart.RIGHT_RING_PROXIMAL, 45)
-    RIGHT_RING_INTERMEDIATE = ("body:right_ring_intermediate", None, BodyPart.RIGHT_RING_INTERMEDIATE, 46)
-    RIGHT_RING_DISTAL = ("body:right_ring_distal", None, BodyPart.RIGHT_RING_DISTAL, 47)
-    RIGHT_LITTLE_PROXIMAL = ("body:right_little_proximal", None, BodyPart.RIGHT_LITTLE_PROXIMAL, 48)
-    RIGHT_LITTLE_INTERMEDIATE = ("body:right_little_intermediate", None, BodyPart.RIGHT_LITTLE_INTERMEDIATE, 49)
-    RIGHT_LITTLE_DISTAL = ("body:right_little_distal", None, BodyPart.RIGHT_LITTLE_DISTAL, 50)
-    # Controller aliases bound to hands (TrackerPosition.kt L221-226)
-    LEFT_CONTROLLER = LEFT_HAND
-    RIGHT_CONTROLLER = RIGHT_HAND
-
-    def __init__(
-        self,
-        designation: str,
-        tracker_role: Optional[TrackerRole],
-        body_part: BodyPart,
-        pos_id: int,
-    ) -> None:
-        self.designation: str = designation
-        self.trackerRole: Optional[TrackerRole] = tracker_role
-        self.bodyPart: int = int(body_part)
-        self.id: int = pos_id
-
-    def isThigh(self) -> bool:
-        return self in (TrackerPosition.LEFT_UPPER_LEG, TrackerPosition.RIGHT_UPPER_LEG)
-
-    def isLeftArm(self) -> bool:
-        return self in (
-            TrackerPosition.LEFT_SHOULDER,
-            TrackerPosition.LEFT_UPPER_ARM,
-            TrackerPosition.LEFT_LOWER_ARM,
-            TrackerPosition.LEFT_HAND,
+@njit(nogil=True, cache=True)
+def tracker_get_world_accel_njit(trk: TrackerSoA, slot: int, out3: np.ndarray) -> None:
+    tracker_get_ref_accel_njit(trk, slot, out3, True)
+    if ((int(trk.flags2[slot]) & F2_LEFT_IS_ID) == 0) and not (out3[0] == 0.0 and out3[1] == 0.0 and out3[2] == 0.0):
+        out3[0], out3[1], out3[2] = qrot_s(
+            trk.world_fix[slot, 0], trk.world_fix[slot, 1], trk.world_fix[slot, 2], trk.world_fix[slot, 3],
+            out3[0], out3[1], out3[2],
         )
 
-    def isRightArm(self) -> bool:
-        return self in (
-            TrackerPosition.RIGHT_SHOULDER,
-            TrackerPosition.RIGHT_UPPER_ARM,
-            TrackerPosition.RIGHT_LOWER_ARM,
-            TrackerPosition.RIGHT_HAND,
-        )
 
-    def isLeftLowerArm(self) -> bool:
-        return self in (TrackerPosition.LEFT_LOWER_ARM, TrackerPosition.LEFT_HAND)
-
-    def isRightLowerArm(self) -> bool:
-        return self in (TrackerPosition.RIGHT_LOWER_ARM, TrackerPosition.RIGHT_HAND)
-
-    def isFoot(self) -> bool:
-        return self in (TrackerPosition.LEFT_FOOT, TrackerPosition.RIGHT_FOOT)
-
-    def isLeftFinger(self) -> bool:
-        return 21 <= self.id <= 35
-
-    def isRightFinger(self) -> bool:
-        return 36 <= self.id <= 50
-
-    def defaultMounting(self) -> Quaternion:
-        # TrackerPosition.kt L172-196
-        if self == TrackerPosition.LEFT_LOWER_ARM or self == TrackerPosition.LEFT_HAND or (
-            24 <= self.id <= 35
-        ):
-            return SLIMEVR_MOUNT_LEFT
-        if self == TrackerPosition.RIGHT_LOWER_ARM or self == TrackerPosition.RIGHT_HAND or (
-            39 <= self.id <= 50
-        ):
-            return SLIMEVR_MOUNT_RIGHT
-        if self in (TrackerPosition.LEFT_UPPER_ARM, TrackerPosition.LEFT_LOWER_LEG):
-            return SLIMEVR_MOUNT_FRONT_LEFT
-        if self in (TrackerPosition.RIGHT_UPPER_ARM, TrackerPosition.RIGHT_LOWER_LEG):
-            return SLIMEVR_MOUNT_FRONT_RIGHT
-        return SLIMEVR_MOUNT_FRONT
-
-    @classmethod
-    def getByDesignation(cls, designation: str) -> Optional[TrackerPosition]:
-        return _TP_BY_DESIGNATION.get(designation.lower())
-
-    @classmethod
-    def getByTrackerRole(cls, role: TrackerRole) -> Optional[TrackerPosition]:
-        if role == TrackerRole.LEFT_CONTROLLER:
-            return cls.LEFT_HAND
-        if role == TrackerRole.RIGHT_CONTROLLER:
-            return cls.RIGHT_HAND
-        return _TP_BY_ROLE.get(role)
-
-    @classmethod
-    def getByBodyPart(cls, bodyPart: int) -> Optional[TrackerPosition]:
-        return _TP_BY_BODY_PART.get(int(bodyPart))
-
-    @classmethod
-    def getById(cls, pos_id: int) -> Optional[TrackerPosition]:
-        return _TP_BY_ID.get(int(pos_id))
-
-
-_TP_BY_DESIGNATION: dict[str, TrackerPosition] = {
-    p.designation.lower(): p for p in TrackerPosition if p.id > 0
-}
-_TP_BY_ROLE: dict[TrackerRole, TrackerPosition] = {
-    p.trackerRole: p for p in TrackerPosition if p.id > 0 and p.trackerRole is not None
-}
-_TP_BY_BODY_PART: dict[int, TrackerPosition] = {
-    p.bodyPart: p for p in TrackerPosition if p.id > 0
-}
-_TP_BY_ID: dict[int, TrackerPosition] = {p.id: p for p in TrackerPosition if p.id > 0}
-
-
-class InterpolationHandler:
-    """Smooth quaternion interpolation handler (InterpolationHandler.kt)."""
-
-    __slots__ = ("start", "end", "remainingTime", "totalTime", "curRotation")
-
-    def __init__(self) -> None:
-        self.start: Quaternion = Quaternion.IDENTITY
-        self.end: Quaternion = Quaternion.IDENTITY
-        self.remainingTime: float = 0.0
-        self.totalTime: float = 0.0
-        self.curRotation: Quaternion = Quaternion.IDENTITY
-
-    def interpolate(
-        self,
-        start: Optional[Quaternion] = None,
-        end: Quaternion = Quaternion.IDENTITY,
-        interval: float = 0.0,
-        shortestDistance: bool = True,
-    ) -> None:
-        s = self.curRotation if start is None else start
-        self.totalTime = float(interval)
-        self.remainingTime = float(interval)
-        self.start = s.twinNearest(end) if shortestDistance else s
-        self.end = end
-        self.curRotation = self.start
-
-    def tick(self, delta: float) -> None:
-        if self.remainingTime > 0.0:
-            self.remainingTime -= float(delta)
-            if self.remainingTime > 0.0 and self.totalTime > 0.0:
-                self.curRotation = self.end.interpR(
-                    self.start, _animate_ease(self.remainingTime / self.totalTime)
-                )
-            else:
-                self.remainingTime = 0.0
-                self.curRotation = self.end
-
-    def reset(self) -> None:
-        self.remainingTime = 0.0
-        self.totalTime = 0.0
-        self.start = Quaternion.IDENTITY
-        self.end = Quaternion.IDENTITY
-        self.curRotation = Quaternion.IDENTITY
-
-
-class QuaternionMovingAverage:
-    """Quaternion smoothing / prediction / >180 deg continuity (QuaternionMovingAverage.kt)."""
-
-    _SMOOTH_MULTIPLIER: float = 42.0
-    _SMOOTH_MIN: float = 11.0
-    _PREDICT_MULTIPLIER: float = 15.0
-    _PREDICT_MIN: float = 10.0
-    _PREDICT_BUFFER: int = 6
-
-    __slots__ = (
-        "type",
-        "amount",
-        "filteredQuaternion",
-        "filteringImpact",
-        "_smoothFactor",
-        "_predictFactor",
-        "_rotBuffer",
-        "_latestQuaternion",
-        "_smoothingQuaternion",
-        "_timeSinceUpdate",
+@njit(nogil=True, cache=True)
+def tracker_is_phys_imu_njit(trk: TrackerSoA, slot: int) -> bool:
+    f1 = int(trk.flags[slot])
+    f2 = int(trk.flags2[slot])
+    return (
+        ((f2 & F2_ALLOW_RST) != 0)
+        and ((f1 & F_SEND) != 0)
+        and ((f2 & F2_INTERNAL) == 0)
+        and ((f2 & F2_HMD) == 0)
+        and ((f2 & F2_COMPUTED) == 0)
+        and ((f1 & F_POS) == 0)
+        and ((f1 & F_ROT) != 0)
+        and trk.data_type[slot] == 0
     )
 
-    def __init__(
-        self,
-        filter_type: TrackerFilters = TrackerFilters.NONE,
-        amount: float = 0.0,
-        initialRotation: Quaternion = Quaternion.IDENTITY,
-    ) -> None:
-        self.type: TrackerFilters = filter_type
-        self.amount: float = max(0.0, float(amount))
-        self.filteredQuaternion: Quaternion = Quaternion.IDENTITY
-        self.filteringImpact: float = 0.0
-        self._smoothFactor: float = 0.0
-        self._predictFactor: float = 0.0
-        self._rotBuffer: Optional[deque[Quaternion]] = None
-        self._latestQuaternion: Quaternion = Quaternion.IDENTITY
-        self._smoothingQuaternion: Quaternion = Quaternion.IDENTITY
-        self._timeSinceUpdate: float = 0.0
 
-        if self.type == TrackerFilters.SMOOTHING:
-            self._smoothFactor = (
-                self._SMOOTH_MULTIPLIER * (1.0 - min(1.0, self.amount)) + self._SMOOTH_MIN
-            )
-            if self.amount > 1.0:
-                self._smoothFactor /= self.amount
-        elif self.type == TrackerFilters.PREDICTION:
-            self._predictFactor = self._PREDICT_MULTIPLIER * self.amount + self._PREDICT_MIN
-            self._rotBuffer = deque(maxlen=self._PREDICT_BUFFER)
-
-        self.resetQuats(initialRotation, initialRotation)
-
-    def update(self, timePerFrameSec: float = 0.001) -> None:
-        if self.type == TrackerFilters.PREDICTION:
-            if self._rotBuffer:
-                predict_rot = self._latestQuaternion
-                for rot in self._rotBuffer:
-                    predict_rot = predict_rot * rot
-                amt = min(1.0, self._predictFactor * timePerFrameSec)
-                self.filteredQuaternion = self.filteredQuaternion.interpQ(predict_rot, amt)
-        elif self.type == TrackerFilters.SMOOTHING:
-            self._timeSinceUpdate += timePerFrameSec
-            amt = min(1.0, self._smoothFactor * self._timeSinceUpdate)
-            self.filteredQuaternion = self._smoothingQuaternion.interpQ(
-                self._latestQuaternion, amt
-            )
-        self.filteringImpact = self._latestQuaternion.angleToR(self.filteredQuaternion)
-
-    def addQuaternion(self, q: Quaternion) -> None:
-        old_q = self._latestQuaternion
-        new_q = q.twinNearest(old_q)
-        self._latestQuaternion = new_q
-
-        if self.type == TrackerFilters.PREDICTION and self._rotBuffer is not None:
-            self._rotBuffer.append(old_q.inv() * new_q)
-        elif self.type == TrackerFilters.SMOOTHING:
-            self._timeSinceUpdate = 0.0
-            self._smoothingQuaternion = self.filteredQuaternion
-        else:
-            self.filteredQuaternion = new_q
-
-    def resetQuats(self, q: Quaternion, reference: Quaternion) -> None:
-        rot = q.twinNearest(reference)
-        if self._rotBuffer is not None:
-            self._rotBuffer.clear()
-        self._latestQuaternion = rot
-        self.filteredQuaternion = rot
-        self.addQuaternion(rot)
-
-
-class TrackerFilteringHandler:
-    """Tracker filtering wrapper (TrackerFilteringHandler.kt)."""
-
-    __slots__ = ("_movingAverage", "filteringEnabled")
-
-    def __init__(self) -> None:
-        self._movingAverage: QuaternionMovingAverage = QuaternionMovingAverage(
-            TrackerFilters.NONE
-        )
-        self.filteringEnabled: bool = False
-
-    def readFilteringConfig(
-        self, config: FiltersConfig, currentRotation: Quaternion
-    ) -> None:
-        ftype = TrackerFilters.getByConfigkey(config.type)
-        if ftype in (TrackerFilters.SMOOTHING, TrackerFilters.PREDICTION):
-            self._movingAverage = QuaternionMovingAverage(ftype, config.amount, currentRotation)
-            self.filteringEnabled = True
-        else:
-            self._movingAverage = QuaternionMovingAverage(
-                TrackerFilters.NONE, 0.0, currentRotation
-            )
-            self.filteringEnabled = False
-
-    def update(self, timePerFrameSec: float = 0.001) -> None:
-        self._movingAverage.update(timePerFrameSec)
-
-    def dataTick(self, currentRawRotation: Quaternion) -> None:
-        self._movingAverage.addQuaternion(currentRawRotation)
-
-    def resetMovingAverage(self, currentRotation: Quaternion, reference: Quaternion) -> None:
-        self._movingAverage.resetQuats(currentRotation, reference)
-
-    def getFilteredRotation(self) -> Quaternion:
-        return self._movingAverage.filteredQuaternion
-
-    def getFilteringImpact(self) -> float:
-        return self._movingAverage.filteringImpact
-
-
-class TrackerFlexHandler:
-    """Minimal headless flex handler stub for FLEX_RESISTANCE / FLEX_ANGLE trackers."""
-
-    __slots__ = ("tracker", "flexMin", "flexMax")
-
-    def __init__(self, tracker: Tracker) -> None:
-        self.tracker: Tracker = tracker
-        self.flexMin: float = 0.0
-        self.flexMax: float = 1.0
-
-    def resetMin(self) -> None:
-        self.flexMin = 0.0
-
-    def resetMax(self) -> None:
-        self.flexMax = 1.0
-
-
-class TrackerResetsHandler:
-    """Full reset, yaw reset, mounting reset, and drift compensation (TrackerResetsHandler.kt)."""
-
-    _HALF_HORIZONTAL: Quaternion = EulerAngles(EulerOrder.YZX, 0.0, _PI, 0.0).toQuaternion()
-
-    __slots__ = (
-        "tracker",
-        "_driftAmount",
-        "_averagedDriftQuat",
-        "_rotationSinceReset",
-        "_driftQuats",
-        "_driftTimes",
-        "_driftCapacity",
-        "_totalDriftTime",
-        "_driftSince",
-        "_timeAtLastReset",
-        "_compensateDrift",
-        "_driftPrediction",
-        "_driftCompensationEnabled",
-        "armsResetMode",
-        "yawResetSmoothTime",
-        "saveMountingReset",
-        "resetHmdPitch",
-        "allowDriftCompensation",
-        "lastResetQuaternion",
-        "_mountingOrientation",
-        "_gyroFix",
-        "_attachmentFix",
-        "_mountRotFix",
-        "_yawFix",
-        "_constraintFix",
-        "_tposeDownFix",
-        "_gyroFixNoMounting",
-        "_attachmentFixNoMounting",
-        "_yawFixZeroReference",
-        "_cachedLeftFix",
-        "_cachedLeftIsIdentity",
-        "referenceFixGeneration",
+@njit(nogil=True, cache=True)
+def tracker_apply_playspace_yaw_njit(trk: TrackerSoA, slot: int, dyaw_rad: float) -> None:
+    if (not math.isfinite(dyaw_rad)) or abs(dyaw_rad) < 1e-6 or trk.data_type[slot] != 0:
+        return
+    sw, sx, sy, sz = qrot_y_s(dyaw_rad)
+    yw, yx, yy, yz = qmul_s(
+        sw, sx, sy, sz,
+        trk.yaw_fix[slot, 0], trk.yaw_fix[slot, 1], trk.yaw_fix[slot, 2], trk.yaw_fix[slot, 3],
     )
+    nw, nx, ny, nz = qnorm_s(yw, yx, yy, yz)
+    trk.yaw_fix[slot, 0], trk.yaw_fix[slot, 1], trk.yaw_fix[slot, 2], trk.yaw_fix[slot, 3] = nw, nx, ny, nz
+    _update_left_fix_slot_njit(trk, slot)
 
-    def __init__(self, tracker: Tracker) -> None:
-        self.tracker: Tracker = tracker
-        self._driftAmount: float = 0.0
-        self._averagedDriftQuat: Quaternion = Quaternion.IDENTITY
-        self._rotationSinceReset: Quaternion = Quaternion.IDENTITY
-        self._driftQuats: list[Quaternion] = []
-        self._driftTimes: list[int] = []
-        self._driftCapacity: int = 0
 
-        self._totalDriftTime: int = 0
-        self._driftSince: int = 0
-        self._timeAtLastReset: int = 0
-        self._compensateDrift: bool = False
-        self._driftPrediction: bool = False
-        self._driftCompensationEnabled: bool = False
+@njit(nogil=True, cache=True)
+def tracker_apply_playspace_yaw_all_imus_njit(trk: TrackerSoA, dyaw_rad: float) -> None:
+    if (not math.isfinite(dyaw_rad)) or abs(dyaw_rad) < 1e-6:
+        return
+    n = NUM_IMUS if trk.tpos.shape[0] >= NUM_IMUS else trk.tpos.shape[0]
+    for s in range(n):
+        if tracker_is_phys_imu_njit(trk, s):
+            tracker_apply_playspace_yaw_njit(trk, s, dyaw_rad)
 
-        self.armsResetMode: ArmsResetModes = ArmsResetModes.BACK
-        self.yawResetSmoothTime: float = 0.0
-        self.saveMountingReset: bool = False
-        self.resetHmdPitch: bool = False
-        self.allowDriftCompensation: bool = False
-        self.lastResetQuaternion: Optional[Quaternion] = None
 
-        self._mountingOrientation: Quaternion = self._HALF_HORIZONTAL
-        self._gyroFix: Quaternion = Quaternion.IDENTITY
-        self._attachmentFix: Quaternion = Quaternion.IDENTITY
-        self._mountRotFix: Quaternion = Quaternion.IDENTITY
-        self._yawFix: Quaternion = Quaternion.IDENTITY
-        self._constraintFix: Quaternion = Quaternion.IDENTITY
-        self._tposeDownFix: Quaternion = Quaternion.IDENTITY
-
-        self._gyroFixNoMounting: Quaternion = Quaternion.IDENTITY
-        self._attachmentFixNoMounting: Quaternion = Quaternion.IDENTITY
-        self._yawFixZeroReference: Quaternion = Quaternion.IDENTITY
-
-        self._cachedLeftFix: Quaternion = Quaternion.IDENTITY
-        self._cachedLeftIsIdentity: bool = True
-        self.referenceFixGeneration: int = 0
-
-    @property
-    def hasResetApplied(self) -> bool:
-        # TrackerResetsHandler.kt L54-55
-        return self.lastResetQuaternion is not None
-
-    @property
-    def isDriftCompensationActive(self) -> bool:
-        # TrackerResetsHandler.kt L212-213
-        return self._driftCompensationEnabled and self._totalDriftTime > 0
-
-    @staticmethod
-    def _is_exact_identity(q: Quaternion) -> bool:
-        return q.w == 1.0 and q.x == 0.0 and q.y == 0.0 and q.z == 0.0
-
-    def _update_cached_left_fix(self) -> None:
-        # TrackerResetsHandler.kt L221-226
-        left = self._constraintFix * self._yawFix * self._mountRotFix.inv() * self._gyroFix
-        self._cachedLeftFix = left
-        self._cachedLeftIsIdentity = self._is_exact_identity(left)
-        self.referenceFixGeneration += 1
-
-    @property
-    def mountingOrientation(self) -> Quaternion:
-        return self._mountingOrientation
-
-    @mountingOrientation.setter
-    def mountingOrientation(self, value: Quaternion) -> None:
-        # TrackerResetsHandler.kt L58-71
-        self._mountingOrientation = value
-        self.referenceFixGeneration += 1
-        self.clearMounting()
-
-    @property
-    def gyroFix(self) -> Quaternion:
-        return self._gyroFix
-
-    @gyroFix.setter
-    def gyroFix(self, value: Quaternion) -> None:
-        self._gyroFix = value
-        self._update_cached_left_fix()
-
-    @property
-    def attachmentFix(self) -> Quaternion:
-        return self._attachmentFix
-
-    @attachmentFix.setter
-    def attachmentFix(self, value: Quaternion) -> None:
-        self._attachmentFix = value
-        self.referenceFixGeneration += 1
-
-    @property
-    def mountRotFix(self) -> Quaternion:
-        return self._mountRotFix
-
-    @mountRotFix.setter
-    def mountRotFix(self, value: Quaternion) -> None:
-        self._mountRotFix = value
-        self._update_cached_left_fix()
-
-    @property
-    def yawFix(self) -> Quaternion:
-        return self._yawFix
-
-    @yawFix.setter
-    def yawFix(self, value: Quaternion) -> None:
-        self._yawFix = value
-        self._update_cached_left_fix()
-
-    @property
-    def constraintFix(self) -> Quaternion:
-        return self._constraintFix
-
-    @constraintFix.setter
-    def constraintFix(self, value: Quaternion) -> None:
-        self._constraintFix = value
-        self._update_cached_left_fix()
-
-    @property
-    def tposeDownFix(self) -> Quaternion:
-        return self._tposeDownFix
-
-    @tposeDownFix.setter
-    def tposeDownFix(self, value: Quaternion) -> None:
-        self._tposeDownFix = value
-        self.referenceFixGeneration += 1
-
-    def readDriftCompensationConfig(
-        self,
-        config: DriftCompensationConfig,
-        allTrackers: Optional[Iterable[Tracker]] = None,
-    ) -> None:
-        # TrackerResetsHandler.kt L231-250 (note Kotlin L232 disables compensateDrift=false)
-        self._compensateDrift = False
-        self._driftPrediction = config.prediction
-        self._driftAmount = config.amount
-        if self._compensateDrift and config.maxResets != self._driftCapacity:
-            self._driftCapacity = config.maxResets
-            self._driftQuats = []
-            self._driftTimes = []
-        self.refreshDriftCompensationEnabled(allTrackers)
-
-    def clearDriftCompensation(self) -> None:
-        # TrackerResetsHandler.kt L255-268
-        self._driftSince = 0
-        self._totalDriftTime = 0
-        self._timeAtLastReset = 0
-        self._driftQuats.clear()
-        self._driftTimes.clear()
-
-    def refreshDriftCompensationEnabled(
-        self, allTrackers: Optional[Iterable[Tracker]] = None
-    ) -> None:
-        # TrackerResetsHandler.kt L274-289
-        has_non_imu_head = False
-        if allTrackers is not None:
-            has_non_imu_head = (
-                TrackerUtils.getNonInternalNonImuTrackerForBodyPosition(
-                    allTrackers, TrackerPosition.HEAD
-                )
-                is not None
-            )
-        self._driftCompensationEnabled = (
-            self._compensateDrift and self.allowDriftCompensation and has_non_imu_head
-        )
-
-    def readResetConfig(self, config: ResetsConfig) -> None:
-        # TrackerResetsHandler.kt L294-299
-        self.armsResetMode = config.mode
-        self.yawResetSmoothTime = config.yawResetSmoothTime
-        self.saveMountingReset = config.saveMountingReset
-        self.resetHmdPitch = config.resetHmdPitch
-
-    def trySetMountingReset(self, quat: Quaternion) -> None:
-        if self.saveMountingReset:
-            self.mountRotFix = quat
-
-    def getReferenceAdjustedDriftRotationFrom(
-        self, rotation: Quaternion, now_ms: Optional[int] = None
-    ) -> Quaternion:
-        # TrackerResetsHandler.kt L311
-        return self._adjust_to_drift(self._adjust_to_reference(rotation), now_ms)
-
-    def getIdentityAdjustedDriftRotationFrom(
-        self, rotation: Quaternion, now_ms: Optional[int] = None
-    ) -> Quaternion:
-        # TrackerResetsHandler.kt L317
-        return self._adjust_to_drift(self._adjust_to_identity(rotation), now_ms)
-
-    def getReferenceAdjustedAccel(self, rawRot: Quaternion, accel: Vector3) -> Vector3:
-        # TrackerResetsHandler.kt L327
-        return rawRot.sandwich(accel)
-
-    def getWorldHeadingFix(self, now_ms: Optional[int] = None) -> Quaternion:
-        # TrackerResetsHandler.kt L334-349
-        return self._adjust_to_drift(self._cachedLeftFix, now_ms)
-
-    def getWorldAdjustedAccel(
-        self, accel: Vector3, now_ms: Optional[int] = None
-    ) -> Vector3:
-        # TrackerResetsHandler.kt L364-382
-        if accel.x == 0.0 and accel.y == 0.0 and accel.z == 0.0:
-            return Vector3.NULL
-        if self._cachedLeftIsIdentity and not self.isDriftCompensationActive:
-            return accel
-        return self._adjust_to_drift(self._cachedLeftFix, now_ms).sandwich(accel)
-
-    def applyPlayspaceYawShift(
-        self, deltaYawRad: float, reference: Quaternion = Quaternion.IDENTITY
-    ) -> None:
-        # TrackerResetsHandler.kt L403-415
-        if not math.isfinite(deltaYawRad) or abs(deltaYawRad) < 1e-6:
-            return
-        if self.tracker.trackerDataType in (
-            TrackerDataType.FLEX_RESISTANCE,
-            TrackerDataType.FLEX_ANGLE,
-        ):
-            return
-        q_shift = _quat_rot_y(deltaYawRad)
-        self.yawFix = (q_shift * self._yawFix).unit()
-        self.tracker.resetFilteringQuats(reference)
-
-    def _adjust_to_reference(self, rotation: Quaternion) -> Quaternion:
-        is_hmd_head = (
-            self.tracker.isHmd and self.tracker.trackerPosition == TrackerPosition.HEAD
-        )
-        return self.adjustToReferenceWithHmdFlag(rotation, is_hmd_head)
-
-    def adjustToReferenceWithHmdFlag(
-        self, rotation: Quaternion, isHmdHead: bool
-    ) -> Quaternion:
-        # TrackerResetsHandler.kt L424-448 (exact multiplication order!)
-        rot = rotation
-        if not isHmdHead:
-            rot = rot * self._mountingOrientation
-        rot = self._gyroFix * rot
-        rot = rot * self._attachmentFix
-        rot = self._mountRotFix.inv() * (rot * self._mountRotFix)
-        rot = rot * self._tposeDownFix
-        rot = self._yawFix * rot
-        rot = self._constraintFix * rot
-        return rot
-
-    def _adjust_to_identity(self, rotation: Quaternion) -> Quaternion:
-        # TrackerResetsHandler.kt L496-503
-        rot = self._gyroFixNoMounting * rotation
-        rot = rot * self._attachmentFixNoMounting
-        rot = self._yawFixZeroReference * rot
-        rot = self._constraintFix * rot
-        return rot
-
-    def _adjust_to_drift(
-        self, rotation: Quaternion, now_ms: Optional[int] = None
-    ) -> Quaternion:
-        # TrackerResetsHandler.kt L509-535
-        if not self._driftCompensationEnabled or self._totalDriftTime <= 0:
-            return rotation
-        t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-        drift_ratio = float(t_ms - self._driftSince) / float(self._totalDriftTime)
-        if not self._driftPrediction:
-            drift_ratio = min(1.0, drift_ratio)
-        return _quat_pow(self._averagedDriftQuat, self._driftAmount * drift_ratio) * rotation
-
-    def resetFull(self, reference: Quaternion, now_ms: Optional[int] = None) -> None:
-        # TrackerResetsHandler.kt L567-647
-        self.constraintFix = Quaternion.IDENTITY
-
-        if self.tracker.trackerDataType == TrackerDataType.FLEX_RESISTANCE:
-            self.tracker.trackerFlexHandler.resetMin()
-            self._post_process_reset_full(reference)
-            return
-        if self.tracker.trackerDataType == TrackerDataType.FLEX_ANGLE:
-            self._post_process_reset_full(reference)
-            return
-
-        pos = self.tracker.trackerPosition
-        if (
-            pos is not None
-            and (pos.isLeftArm() or pos.isLeftFinger())
-            and self.armsResetMode == ArmsResetModes.TPOSE_DOWN
-        ):
-            self.tposeDownFix = EulerAngles(EulerOrder.YZX, 0.0, 0.0, -_HALF_PI).toQuaternion()
-        elif (
-            pos is not None
-            and (pos.isRightArm() or pos.isRightFinger())
-            and self.armsResetMode == ArmsResetModes.TPOSE_DOWN
-        ):
-            self.tposeDownFix = EulerAngles(EulerOrder.YZX, 0.0, 0.0, _HALF_PI).toQuaternion()
+@njit(nogil=True, cache=True)
+def tracker_reset_full_njit(trk: TrackerSoA, slot: int, ref_w: float, ref_x: float, ref_y: float, ref_z: float) -> None:
+    if trk.data_type[slot] != 0:
+        trk.flags[slot] = np.uint8(int(trk.flags[slot]) & (0xFF ^ F_NEED_RST))
+        return
+    pw0, px0, py0, pz0 = tracker_get_phys_rot_s_njit(trk, slot)
+    trk.last_reset_rot[slot, 0], trk.last_reset_rot[slot, 1], trk.last_reset_rot[slot, 2], trk.last_reset_rot[slot, 3] = pw0, px0, py0, pz0
+    trk.constraint_fix[slot, 0], trk.constraint_fix[slot, 1], trk.constraint_fix[slot, 2], trk.constraint_fix[slot, 3] = 1.0, 0.0, 0.0, 0.0
+    pos_i = int(trk.tpos[slot])
+    arms_mode = int(trk.arms_mode[slot])
+    f2 = int(trk.flags2[slot])
+    is_hmd = (f2 & F2_HMD) != 0
+    is_comp = (f2 & F2_COMPUTED) != 0
+    allow_mnt = (f2 & F2_ALLOW_MNT) != 0
+    reset_pitch = (int(trk.flags3[slot]) & F3_RST_HMD_PITCH) != 0
+    is_la = (pos_i == 13 or pos_i == 15 or pos_i == 17 or pos_i == 19 or (21 <= pos_i <= 35))
+    is_ra = (pos_i == 14 or pos_i == 16 or pos_i == 18 or pos_i == 20 or (36 <= pos_i <= 50))
+    if arms_mode == 3 and is_la:
+        tw, tx, ty, tz = q_from_euler_s(_EULER_YZX, 0.0, 0.0, -_HALF_PI)
+    elif arms_mode == 3 and is_ra:
+        tw, tx, ty, tz = q_from_euler_s(_EULER_YZX, 0.0, 0.0, _HALF_PI)
+    else:
+        tw, tx, ty, tz = 1.0, 0.0, 0.0, 0.0
+    trk.tpose_fix[slot, 0], trk.tpose_fix[slot, 1], trk.tpose_fix[slot, 2], trk.tpose_fix[slot, 3] = tw, tx, ty, tz
+    rw, rx, ry, rz = trk.raw_rot[slot, 0], trk.raw_rot[slot, 1], trk.raw_rot[slot, 2], trk.raw_rot[slot, 3]
+    mw, mx, my, mz = qmul_s(
+        rw, rx, ry, rz,
+        trk.mount_ori[slot, 0], trk.mount_ori[slot, 1], trk.mount_ori[slot, 2], trk.mount_ori[slot, 3],
+    )
+    if allow_mnt or (pos_i == 1 and not is_hmd):
+        if is_comp:
+            yw, yx, yy, yz = _yaw_quat_yzx_s(rw, rx, ry, rz)
         else:
-            self.tposeDownFix = Quaternion.IDENTITY
-
-        raw_rot = self.tracker.getRawRotation()
-        old_rot = self._adjust_to_reference(raw_rot)
-        self.lastResetQuaternion = old_rot
-
-        mounting_adjusted_rot = raw_rot * self._mountingOrientation
-
-        if self.tracker.allowMounting or (
-            pos == TrackerPosition.HEAD and not self.tracker.isHmd
-        ):
-            if self.tracker.isComputed:
-                self.gyroFix = self._fix_gyroscope(raw_rot)
-            else:
-                self.gyroFix = self._fix_gyroscope(mounting_adjusted_rot * self._tposeDownFix)
-
-        if self.tracker.isComputed and pos != TrackerPosition.HEAD:
-            self.mountRotFix = self._get_yaw_quaternion(reference)
-
-        if pos == TrackerPosition.HEAD and self.tracker.isHmd:
-            if self.resetHmdPitch:
-                rot_buf = self._get_yaw_quaternion(raw_rot).inv() * raw_rot
-                self.attachmentFix = Quaternion(rot_buf.w, -rot_buf.x, 0.0, 0.0).unit()
-            else:
-                self.attachmentFix = Quaternion.IDENTITY
+            pw, px, py, pz = qmul_s(mw, mx, my, mz, tw, tx, ty, tz)
+            yw, yx, yy, yz = _yaw_quat_yzx_s(pw, px, py, pz)
+        trk.gyro_fix[slot, 0], trk.gyro_fix[slot, 1], trk.gyro_fix[slot, 2], trk.gyro_fix[slot, 3] = qinv_s(yw, yx, yy, yz)
+    if is_comp and pos_i != 1:
+        trk.mount_fix[slot, 0], trk.mount_fix[slot, 1], trk.mount_fix[slot, 2], trk.mount_fix[slot, 3] = _yaw_quat_yzx_s(ref_w, ref_x, ref_y, ref_z)
+    if pos_i == 1 and is_hmd:
+        if reset_pitch:
+            yw, yx, yy, yz = _yaw_quat_yzx_s(rw, rx, ry, rz)
+            iyw, iyx, iyy, iyz = qinv_s(yw, yx, yy, yz)
+            rbw, rbx, _, _ = qmul_s(iyw, iyx, iyy, iyz, rw, rx, ry, rz)
+            trk.attach_fix[slot, 0], trk.attach_fix[slot, 1], trk.attach_fix[slot, 2], trk.attach_fix[slot, 3] = qnorm_s(rbw, -rbx, 0.0, 0.0)
         else:
-            self.attachmentFix = self._fix_attachment(mounting_adjusted_rot)
-
-        if self._tposeDownFix != Quaternion.IDENTITY and self.tracker.allowMounting:
-            self.attachmentFix = self._attachmentFix * self._HALF_HORIZONTAL
-
-        self.makeIdentityAdjustmentQuatsFull()
-
-        if pos != TrackerPosition.HEAD or not self.tracker.isComputed:
-            self.yawFix = self._fix_yaw(mounting_adjusted_rot, reference)
-            self.tracker.yawResetSmoothing.reset()
-
-        self._calculate_drift(old_rot, now_ms)
-        self.tracker.stayAligned.reset()
-        self._post_process_reset_full(reference)
-
-    def _post_process_reset_full(self, reference: Quaternion) -> None:
-        if self.tracker.needReset:
-            self.tracker.needReset = False
-        self.tracker.resetFilteringQuats(reference)
-
-    def resetYaw(self, reference: Quaternion, now_ms: Optional[int] = None) -> None:
-        # TrackerResetsHandler.kt L663-701
-        self.constraintFix = Quaternion.IDENTITY
-
-        if self.tracker.trackerDataType in (
-            TrackerDataType.FLEX_RESISTANCE,
-            TrackerDataType.FLEX_ANGLE,
-        ):
-            return
-
-        raw_rot = self.tracker.getRawRotation()
-        old_rot = self._adjust_to_reference(raw_rot)
-        self.lastResetQuaternion = old_rot
-
-        yaw_fix_old = self._yawFix
-        self.yawFix = self._fix_yaw(raw_rot * self._mountingOrientation, reference)
-        self.tracker.yawResetSmoothing.reset()
-
-        self.makeIdentityAdjustmentQuatsYaw()
-        self._calculate_drift(old_rot, now_ms)
-
-        if self.yawResetSmoothTime > 0.0:
-            self.tracker.yawResetSmoothing.interpolate(
-                start=yaw_fix_old / self._yawFix,
-                end=Quaternion.IDENTITY,
-                interval=self.yawResetSmoothTime,
-            )
-
-        self.tracker.stayAligned.reset()
-        self.tracker.resetFilteringQuats(reference)
-
-    def resetMounting(
-        self, reference: Quaternion, now_ms: Optional[int] = None
-    ) -> None:
-        # TrackerResetsHandler.kt L707-764
-        if self.tracker.trackerDataType == TrackerDataType.FLEX_RESISTANCE:
-            self.tracker.trackerFlexHandler.resetMax()
-            self.tracker.resetFilteringQuats(reference)
-            return
-        if self.tracker.trackerDataType == TrackerDataType.FLEX_ANGLE:
-            return
-
-        self.constraintFix = Quaternion.IDENTITY
-
-        rot_buf = self._adjust_to_drift(
-            self.tracker.getRawRotation() * self._mountingOrientation, now_ms
+            trk.attach_fix[slot, 0], trk.attach_fix[slot, 1], trk.attach_fix[slot, 2], trk.attach_fix[slot, 3] = 1.0, 0.0, 0.0, 0.0
+    else:
+        gw, gx, gy, gz = qmul_s(
+            trk.gyro_fix[slot, 0], trk.gyro_fix[slot, 1], trk.gyro_fix[slot, 2], trk.gyro_fix[slot, 3],
+            mw, mx, my, mz,
         )
-        rot_buf = self._gyroFix * rot_buf
-        rot_buf = rot_buf * self._attachmentFix
-        rot_buf = self._yawFix * rot_buf
-
-        rot_buf = reference.project(Vector3.POS_Y).inv().unit() * rot_buf
-        rot_vector = rot_buf.sandwich(Vector3.POS_Y)
-        yaw_angle = math.atan2(rot_vector.x, rot_vector.z)
-
-        pos = self.tracker.trackerPosition
-        is_left_arm = pos.isLeftArm() if pos is not None else False
-        is_right_arm = pos.isRightArm() if pos is not None else False
-        is_left_lower = pos.isLeftLowerArm() if pos is not None else False
-        is_right_lower = pos.isRightLowerArm() if pos is not None else False
-        is_left_finger = pos.isLeftFinger() if pos is not None else False
-        is_right_finger = pos.isRightFinger() if pos is not None else False
-        is_thigh = pos.isThigh() if pos is not None else False
-
-        if (
-            (is_left_arm and self.armsResetMode == ArmsResetModes.TPOSE_DOWN)
-            or (is_right_arm and self.armsResetMode == ArmsResetModes.TPOSE_UP)
-            or is_left_finger
-        ):
-            yaw_angle -= _HALF_PI
-        if (
-            (is_left_arm and self.armsResetMode == ArmsResetModes.TPOSE_UP)
-            or (is_right_arm and self.armsResetMode == ArmsResetModes.TPOSE_DOWN)
-            or is_right_finger
-        ):
-            yaw_angle += _HALF_PI
-
-        is_lower_arm_back = self.armsResetMode == ArmsResetModes.BACK and (
-            is_left_lower or is_right_lower
+        trk.attach_fix[slot, 0], trk.attach_fix[slot, 1], trk.attach_fix[slot, 2], trk.attach_fix[slot, 3] = qinv_s(gw, gx, gy, gz)
+    if not (tw == 1.0 and tx == 0.0 and ty == 0.0 and tz == 0.0) and allow_mnt:
+        hhw, hhx, hhy, hhz = qrot_y_s(_PI)
+        aw, ax, ay, az = qmul_s(
+            trk.attach_fix[slot, 0], trk.attach_fix[slot, 1], trk.attach_fix[slot, 2], trk.attach_fix[slot, 3],
+            hhw, hhx, hhy, hhz,
         )
-        is_arm_forward = self.armsResetMode == ArmsResetModes.FORWARD and (
-            is_left_arm or is_right_arm
+        trk.attach_fix[slot, 0], trk.attach_fix[slot, 1], trk.attach_fix[slot, 2], trk.attach_fix[slot, 3] = aw, ax, ay, az
+    _set_nm_fixes_slot_njit(trk, slot, rw, rx, ry, rz)
+    if pos_i != 1 or not is_comp:
+        trk.yaw_fix[slot, 0], trk.yaw_fix[slot, 1], trk.yaw_fix[slot, 2], trk.yaw_fix[slot, 3] = _fix_yaw_slot_s(
+            trk, slot, mw, mx, my, mz, ref_w, ref_x, ref_y, ref_z
         )
-        if not is_thigh and not is_arm_forward and not is_lower_arm_back:
-            yaw_angle -= _PI
+    _update_left_fix_slot_njit(trk, slot)
+    trk.flags3[slot] = np.uint8(int(trk.flags3[slot]) | F3_HAS_RST_APPLIED)
+    trk.flags[slot] = np.uint8(int(trk.flags[slot]) & (0xFF ^ F_NEED_RST))
+    trk.rc[slot] += 1
+    trk.sa_yaw_rad[slot] = 0.0
 
-        self.mountRotFix = EulerAngles(EulerOrder.YZX, 0.0, yaw_angle, 0.0).toQuaternion()
-        self.tracker.resetFilteringQuats(reference)
 
-    def applyContinuousMountingFromStand(
-        self,
-        qRawStand: Quaternion,
-        hmdYawStandRad: float,
-        mountPhiRad: float,
-        now_ms: Optional[int] = None,
-    ) -> None:
-        # TrackerResetsHandler.kt L777-841
-        if self.tracker.trackerDataType in (
-            TrackerDataType.FLEX_RESISTANCE,
-            TrackerDataType.FLEX_ANGLE,
-        ):
-            return
+@njit(nogil=True, cache=True)
+def tracker_reset_yaw_njit(trk: TrackerSoA, slot: int, ref_w: float, ref_x: float, ref_y: float, ref_z: float) -> None:
+    if trk.data_type[slot] != 0:
+        return
+    pw0, px0, py0, pz0 = tracker_get_phys_rot_s_njit(trk, slot)
+    trk.last_reset_rot[slot, 0], trk.last_reset_rot[slot, 1], trk.last_reset_rot[slot, 2], trk.last_reset_rot[slot, 3] = pw0, px0, py0, pz0
+    trk.constraint_fix[slot, 0], trk.constraint_fix[slot, 1], trk.constraint_fix[slot, 2], trk.constraint_fix[slot, 3] = 1.0, 0.0, 0.0, 0.0
+    rw, rx, ry, rz = trk.raw_rot[slot, 0], trk.raw_rot[slot, 1], trk.raw_rot[slot, 2], trk.raw_rot[slot, 3]
+    mw, mx, my, mz = qmul_s(
+        rw, rx, ry, rz,
+        trk.mount_ori[slot, 0], trk.mount_ori[slot, 1], trk.mount_ori[slot, 2], trk.mount_ori[slot, 3],
+    )
+    trk.yaw_fix[slot, 0], trk.yaw_fix[slot, 1], trk.yaw_fix[slot, 2], trk.yaw_fix[slot, 3] = _fix_yaw_slot_s(
+        trk, slot, mw, mx, my, mz, ref_w, ref_x, ref_y, ref_z
+    )
+    sw, sx, sy, sz = qmul_s(
+        trk.nm_fixes[slot, 0, 0], trk.nm_fixes[slot, 0, 1], trk.nm_fixes[slot, 0, 2], trk.nm_fixes[slot, 0, 3],
+        rw, rx, ry, rz,
+    )
+    sw, sx, sy, sz = qmul_s(
+        sw, sx, sy, sz,
+        trk.nm_fixes[slot, 1, 0], trk.nm_fixes[slot, 1, 1], trk.nm_fixes[slot, 1, 2], trk.nm_fixes[slot, 1, 3],
+    )
+    yw, yx, yy, yz = _yaw_quat_yzx_s(sw, sx, sy, sz)
+    trk.nm_fixes[slot, 2, 0], trk.nm_fixes[slot, 2, 1], trk.nm_fixes[slot, 2, 2], trk.nm_fixes[slot, 2, 3] = qinv_s(yw, yx, yy, yz)
+    _update_left_fix_slot_njit(trk, slot)
+    trk.flags3[slot] = np.uint8(int(trk.flags3[slot]) | F3_HAS_RST_APPLIED)
+    trk.rc[slot] += 1
+    trk.sa_yaw_rad[slot] = 0.0
 
-        self.constraintFix = Quaternion.IDENTITY
-        self.tposeDownFix = Quaternion.IDENTITY
 
-        q_stand_unit = qRawStand.unit()
-        mounting_adjusted_stand = q_stand_unit * self._mountingOrientation
-        pos = self.tracker.trackerPosition
+@njit(nogil=True, cache=True)
+def tracker_reset_mounting_njit(trk: TrackerSoA, slot: int, ref_w: float, ref_x: float, ref_y: float, ref_z: float) -> None:
+    if trk.data_type[slot] != 0:
+        return
+    trk.constraint_fix[slot, 0], trk.constraint_fix[slot, 1], trk.constraint_fix[slot, 2], trk.constraint_fix[slot, 3] = 1.0, 0.0, 0.0, 0.0
+    rw, rx, ry, rz = qmul_s(
+        trk.raw_rot[slot, 0], trk.raw_rot[slot, 1], trk.raw_rot[slot, 2], trk.raw_rot[slot, 3],
+        trk.mount_ori[slot, 0], trk.mount_ori[slot, 1], trk.mount_ori[slot, 2], trk.mount_ori[slot, 3],
+    )
+    rw, rx, ry, rz = qmul_s(
+        trk.gyro_fix[slot, 0], trk.gyro_fix[slot, 1], trk.gyro_fix[slot, 2], trk.gyro_fix[slot, 3],
+        rw, rx, ry, rz,
+    )
+    rw, rx, ry, rz = qmul_s(
+        rw, rx, ry, rz,
+        trk.attach_fix[slot, 0], trk.attach_fix[slot, 1], trk.attach_fix[slot, 2], trk.attach_fix[slot, 3],
+    )
+    rw, rx, ry, rz = qmul_s(
+        trk.yaw_fix[slot, 0], trk.yaw_fix[slot, 1], trk.yaw_fix[slot, 2], trk.yaw_fix[slot, 3],
+        rw, rx, ry, rz,
+    )
+    pw, px, py, pz = _proj_y_unit_s(ref_w, ref_x, ref_y, ref_z)
+    ipw, ipx, ipy, ipz = qinv_s(pw, px, py, pz)
+    rw, rx, ry, rz = qmul_s(ipw, ipx, ipy, ipz, rw, rx, ry, rz)
+    vx, _, vz = qrot_s(rw, rx, ry, rz, 0.0, 1.0, 0.0)
+    yaw = math.atan2(vx, vz)
+    pos_i = int(trk.tpos[slot])
+    arms_mode = int(trk.arms_mode[slot])
+    is_la = (pos_i == 13 or pos_i == 15 or pos_i == 17 or pos_i == 19)
+    is_ra = (pos_i == 14 or pos_i == 16 or pos_i == 18 or pos_i == 20)
+    is_lla = (pos_i == 13 or pos_i == 17)
+    is_rla = (pos_i == 14 or pos_i == 18)
+    is_lf = (21 <= pos_i <= 35)
+    is_rf = (36 <= pos_i <= 50)
+    is_th = (pos_i == 7 or pos_i == 8)
+    if (is_la and arms_mode == 3) or (is_ra and arms_mode == 2) or is_lf:
+        yaw -= _HALF_PI
+    if (is_la and arms_mode == 2) or (is_ra and arms_mode == 3) or is_rf:
+        yaw += _HALF_PI
+    if not is_th and not (arms_mode == 1 and (is_la or is_ra)) and not (arms_mode == 0 and (is_lla or is_rla)):
+        yaw -= _PI
+    trk.mount_fix[slot, 0], trk.mount_fix[slot, 1], trk.mount_fix[slot, 2], trk.mount_fix[slot, 3] = qrot_y_s(yaw)
+    _update_left_fix_slot_njit(trk, slot)
 
-        if self.tracker.allowMounting or (
-            pos == TrackerPosition.HEAD and not self.tracker.isHmd
-        ):
-            if self.tracker.isComputed:
-                self.gyroFix = self._fix_gyroscope(q_stand_unit)
-            else:
-                self.gyroFix = self._fix_gyroscope(mounting_adjusted_stand)
 
-        self.attachmentFix = self._fix_attachment(mounting_adjusted_stand)
-        self.mountRotFix = (
-            self._gyroFix
-            * EulerAngles(EulerOrder.YZX, 0.0, -mountPhiRad, 0.0).toQuaternion()
-        ).unit()
-
-        self._gyroFixNoMounting = self._fix_gyroscope(q_stand_unit)
-        self._attachmentFixNoMounting = (self._gyroFixNoMounting * q_stand_unit).inv()
-        self._yawFixZeroReference = Quaternion.IDENTITY
-
-        ref_stand = EulerAngles(EulerOrder.YZX, 0.0, hmdYawStandRad, 0.0).toQuaternion()
-        if pos != TrackerPosition.HEAD or not self.tracker.isComputed:
-            self.yawFix = self._fix_yaw(mounting_adjusted_stand, ref_stand)
-            self.tracker.yawResetSmoothing.reset()
-
-        t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-        self._timeAtLastReset = t_ms
-        self._driftSince = t_ms
-        self.lastResetQuaternion = self._adjust_to_reference(self.tracker.getRawRotation())
-
-        self.tracker.stayAligned.reset()
-        if self.tracker.needReset:
-            self.tracker.needReset = False
-        self.tracker.resetFilteringQuats(ref_stand)
-
-    def updateConstraintFix(self, correctedRotation: Quaternion) -> None:
-        # TrackerResetsHandler.kt L846-850
-        self.constraintFix = self._constraintFix * correctedRotation
-
-    def clearMounting(self) -> None:
-        # TrackerResetsHandler.kt L852-854
-        self.mountRotFix = Quaternion.IDENTITY
-
-    def makeIdentityFix(self) -> None:
-        """Convenience alias for makeIdentityAdjustmentQuatsFull."""
-        self.makeIdentityAdjustmentQuatsFull()
-
-    def makeIdentityAdjustmentQuatsFull(self) -> None:
-        # TrackerResetsHandler.kt L876-881
-        sensor_rot = self.tracker.getRawRotation()
-        self._gyroFixNoMounting = self._fix_gyroscope(sensor_rot)
-        self._attachmentFixNoMounting = (self._gyroFixNoMounting * sensor_rot).inv()
-        self._yawFixZeroReference = Quaternion.IDENTITY
-
-    def makeIdentityAdjustmentQuatsYaw(self) -> None:
-        # TrackerResetsHandler.kt L883-888
-        sensor_rot = self._gyroFixNoMounting * self.tracker.getRawRotation()
-        sensor_rot = sensor_rot * self._attachmentFixNoMounting
-        self._yawFixZeroReference = self._fix_gyroscope(sensor_rot)
-
-    def _fix_gyroscope(self, sensorRotation: Quaternion) -> Quaternion:
-        # TrackerResetsHandler.kt L856
-        return self._get_yaw_quaternion(sensorRotation).inv()
-
-    def _fix_attachment(self, sensorRotation: Quaternion) -> Quaternion:
-        # TrackerResetsHandler.kt L858
-        return (self._gyroFix * sensorRotation).inv()
-
-    def _fix_yaw(self, sensorRotation: Quaternion, reference: Quaternion) -> Quaternion:
-        # TrackerResetsHandler.kt L860-866
-        rot = self._gyroFix * sensorRotation
-        rot = rot * self._attachmentFix
-        rot = self._mountRotFix.inv() * (rot * self._mountRotFix)
-        rot = self._get_yaw_quaternion(rot)
-        return rot.inv() * reference.project(Vector3.POS_Y).unit()
-
-    @staticmethod
-    def _get_yaw_quaternion(rot: Quaternion) -> Quaternion:
-        # TrackerResetsHandler.kt L874
-        return (
-            EulerAngles(EulerOrder.YZX, 0.0, rot.toEulerAngles(EulerOrder.YZX).y, 0.0)
-            .toQuaternion()
-            .twinNearest(rot)
-        )
-
-    def _calculate_drift(
-        self, beforeQuat: Quaternion, now_ms: Optional[int] = None
-    ) -> None:
-        # TrackerResetsHandler.kt L894-998
-        if not self._driftCompensationEnabled:
-            return
-        t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-        rot_quat = self._adjust_to_reference(self.tracker.getRawRotation())
-
-        if self._driftSince > 0 and (t_ms - self._timeAtLastReset) > DRIFT_COOLDOWN_MS:
-            if self._driftCapacity > 0 and len(self._driftQuats) == self._driftCapacity:
-                self._driftQuats.pop(0)
-                self._driftTimes.pop(0)
-            self._driftQuats.append(
-                self._get_yaw_quaternion(rot_quat) / self._get_yaw_quaternion(beforeQuat)
-            )
-            self._driftTimes.append(t_ms - self._driftSince)
-            new_total = sum(self._driftTimes)
-            weights = self._compute_drift_weights(self._driftTimes, new_total)
-            self._totalDriftTime = new_total
-            self._averagedDriftQuat = self._from_averaged_quaternions(
-                self._driftQuats, weights
-            )
-            self._driftSince = t_ms
-            self._rotationSinceReset = self._driftQuats[-1]
-            self._timeAtLastReset = t_ms
-        elif (t_ms - self._timeAtLastReset) < DRIFT_COOLDOWN_MS and len(self._driftQuats) > 0:
-            self._rotationSinceReset = self._rotationSinceReset * (
-                self._get_yaw_quaternion(rot_quat) / self._get_yaw_quaternion(beforeQuat)
-            )
-            self._driftQuats[-1] = self._rotationSinceReset
-            self._driftTimes[-1] = self._driftTimes[-1] + (t_ms - self._driftSince)
-            new_total = sum(self._driftTimes)
-            weights = self._compute_drift_weights(self._driftTimes, new_total)
-            self._totalDriftTime = new_total
-            self._averagedDriftQuat = self._from_averaged_quaternions(
-                self._driftQuats, weights
-            )
-            self._driftSince = t_ms
+@njit(nogil=True, cache=True)
+def tracker_continuous_mount_njit(
+    trk: TrackerSoA, slot: int,
+    q_stand_w: float, q_stand_x: float, q_stand_y: float, q_stand_z: float,
+    hmd_yaw_rad: float, mount_phi_rad: float,
+) -> None:
+    if trk.data_type[slot] != 0:
+        return
+    trk.constraint_fix[slot, 0], trk.constraint_fix[slot, 1], trk.constraint_fix[slot, 2], trk.constraint_fix[slot, 3] = 1.0, 0.0, 0.0, 0.0
+    trk.tpose_fix[slot, 0], trk.tpose_fix[slot, 1], trk.tpose_fix[slot, 2], trk.tpose_fix[slot, 3] = 1.0, 0.0, 0.0, 0.0
+    sw, sx, sy, sz = qnorm_s(q_stand_w, q_stand_x, q_stand_y, q_stand_z)
+    mw, mx, my, mz = qmul_s(
+        sw, sx, sy, sz,
+        trk.mount_ori[slot, 0], trk.mount_ori[slot, 1], trk.mount_ori[slot, 2], trk.mount_ori[slot, 3],
+    )
+    pos_i = int(trk.tpos[slot])
+    f2 = int(trk.flags2[slot])
+    is_hmd = (f2 & F2_HMD) != 0
+    is_comp = (f2 & F2_COMPUTED) != 0
+    allow_mnt = (f2 & F2_ALLOW_MNT) != 0
+    if allow_mnt or (pos_i == 1 and not is_hmd):
+        if is_comp:
+            yw, yx, yy, yz = _yaw_quat_yzx_s(sw, sx, sy, sz)
         else:
-            self._timeAtLastReset = t_ms
-            self._driftSince = t_ms
+            yw, yx, yy, yz = _yaw_quat_yzx_s(mw, mx, my, mz)
+        trk.gyro_fix[slot, 0], trk.gyro_fix[slot, 1], trk.gyro_fix[slot, 2], trk.gyro_fix[slot, 3] = qinv_s(yw, yx, yy, yz)
+    tw, tx, ty, tz = qmul_s(
+        trk.gyro_fix[slot, 0], trk.gyro_fix[slot, 1], trk.gyro_fix[slot, 2], trk.gyro_fix[slot, 3],
+        mw, mx, my, mz,
+    )
+    trk.attach_fix[slot, 0], trk.attach_fix[slot, 1], trk.attach_fix[slot, 2], trk.attach_fix[slot, 3] = qinv_s(tw, tx, ty, tz)
+    pw, px, py, pz = qrot_y_s(-mount_phi_rad)
+    m0w, m0x, m0y, m0z = qmul_s(
+        trk.gyro_fix[slot, 0], trk.gyro_fix[slot, 1], trk.gyro_fix[slot, 2], trk.gyro_fix[slot, 3],
+        pw, px, py, pz,
+    )
+    trk.mount_fix[slot, 0], trk.mount_fix[slot, 1], trk.mount_fix[slot, 2], trk.mount_fix[slot, 3] = qnorm_s(m0w, m0x, m0y, m0z)
+    _set_nm_fixes_slot_njit(trk, slot, sw, sx, sy, sz)
+    ref_w, ref_x, ref_y, ref_z = qrot_y_s(hmd_yaw_rad)
+    if pos_i != 1 or not is_comp:
+        trk.yaw_fix[slot, 0], trk.yaw_fix[slot, 1], trk.yaw_fix[slot, 2], trk.yaw_fix[slot, 3] = _fix_yaw_slot_s(
+            trk, slot, mw, mx, my, mz, ref_w, ref_x, ref_y, ref_z
+        )
+    _update_left_fix_slot_njit(trk, slot)
+    pw0, px0, py0, pz0 = tracker_get_phys_rot_s_njit(trk, slot)
+    trk.last_reset_rot[slot, 0], trk.last_reset_rot[slot, 1], trk.last_reset_rot[slot, 2], trk.last_reset_rot[slot, 3] = pw0, px0, py0, pz0
+    trk.flags3[slot] = np.uint8(int(trk.flags3[slot]) | F3_HAS_RST_APPLIED)
+    trk.flags[slot] = np.uint8(int(trk.flags[slot]) & (0xFF ^ F_NEED_RST))
+    trk.rc[slot] += 1
+    trk.sa_yaw_rad[slot] = 0.0
 
-    @staticmethod
-    def _compute_drift_weights(driftTimes: list[int], total: int) -> np.ndarray:
-        n = len(driftTimes)
-        w = np.array(driftTimes, dtype=np.float64) / float(max(total, 1))
-        for i in range(n - 1, 0, -1):
-            delta = w[i - 1] / float(n)
-            w[i] += delta
-            w[i - 1] -= delta
-        return w
 
-    @staticmethod
-    def _from_averaged_quaternions(
-        qn: list[Quaternion], weights: np.ndarray
-    ) -> Quaternion:
-        # TrackerResetsHandler.kt L1004-1013
-        total = np.zeros((3, 3), dtype=np.float64)
-        for i, q in enumerate(qn):
-            total += q.to_mat3().to_numpy() * float(weights[i])
-        return Matrix3.from_numpy(total).toQuaternion()
+@njit(nogil=True, cache=True)
+def tracker_clear_mounting_njit(trk: TrackerSoA, slot: int) -> None:
+    trk.mount_fix[slot, 0], trk.mount_fix[slot, 1], trk.mount_fix[slot, 2], trk.mount_fix[slot, 3] = 1.0, 0.0, 0.0, 0.0
+    _update_left_fix_slot_njit(trk, slot)
+
+
+@njit(nogil=True, cache=True)
+def tracker_update_constraint_fix_njit(trk: TrackerSoA, slot: int, dw: float, dx: float, dy: float, dz: float) -> None:
+    w, x, y, z = qmul_s(
+        trk.constraint_fix[slot, 0], trk.constraint_fix[slot, 1], trk.constraint_fix[slot, 2], trk.constraint_fix[slot, 3],
+        dw, dx, dy, dz,
+    )
+    trk.constraint_fix[slot, 0], trk.constraint_fix[slot, 1], trk.constraint_fix[slot, 2], trk.constraint_fix[slot, 3] = w, x, y, z
+    _update_left_fix_slot_njit(trk, slot)
+
+
+@njit(nogil=True, cache=True)
+def tracker_set_status_njit(trk: TrackerSoA, slot: int, new_status: int) -> None:
+    old = int(trk.status[slot])
+    if old == new_status:
+        return
+    trk.status[slot] = np.uint8(new_status)
+    f = int(trk.flags[slot])
+    if new_status == 1 or new_status == 2:
+        f = f | F_SEND
+    else:
+        f = f & (0xFF ^ F_SEND)
+    old_rst = (old == 0) or (old == 3)
+    new_rst = (new_status == 0) or (new_status == 3)
+    if ((int(trk.flags2[slot]) & F2_ALLOW_RST) != 0) and (not old_rst) and new_rst and ((f & F_NEED_RST) == 0):
+        f = f | F_NEED_RST
+    trk.flags[slot] = np.uint8(f)
+
+
+@njit(nogil=True, cache=True)
+def tracker_tick_njit(trk: TrackerSoA, slot: int, now_ns: int) -> None:
+    f3 = int(trk.flags3[slot])
+    use_to = (f3 & F3_USES_TIMEOUT) != 0
+    use_sl = (f3 & F3_USES_SLEEP) != 0
+    if not (use_to or use_sl):
+        return
+    t_ms = now_ns // 1_000_000
+    last_ms = trk.last_upd_ms[slot]
+    if use_to:
+        if t_ms - last_ms > DISCONNECT_MS:
+            tracker_set_status_njit(trk, slot, 0)
+        elif t_ms - last_ms > TIMEOUT_MS:
+            tracker_set_status_njit(trk, slot, 5)
+    if use_sl and trk.status[slot] != 0:
+        if t_ms > trk.sleep_ms[slot] or t_ms - last_ms > TIMEOUT_MS:
+            tracker_set_status_njit(trk, slot, 5)
+
+
+@njit(nogil=True, cache=True)
+def tracker_data_tick_njit(trk: TrackerSoA, slot: int, now_ns: int) -> None:
+    trk.last_upd_ms[slot] = now_ns // 1_000_000
+    prev = trk.prev_nom_ns[slot]
+    trk.prev_nom_ns[slot] = now_ns
+    trk.last_ns[slot] = now_ns
+    if prev > 0:
+        dt_ms = (now_ns - prev) * 1e-6
+        if 1.0 <= dt_ms <= 40.0:
+            cur = trk.nom_dt_ms[slot]
+            trk.nom_dt_ms[slot] = dt_ms if cur <= 0.0 else cur + 0.05 * (dt_ms - cur)
+
+
+@njit(nogil=True, cache=True)
+def tracker_soft_packet_age_ms_njit(trk: TrackerSoA, slot: int) -> float:
+    dt = trk.nom_dt_ms[slot]
+    if dt <= 0.0:
+        return 20.0
+    v = 1.8 * dt + 8.0
+    if v < 20.0:
+        return 20.0
+    return 55.0 if v > 55.0 else v
+
+
+@njit(nogil=True, cache=True)
+def tracker_hard_packet_age_ms_njit(trk: TrackerSoA, slot: int) -> float:
+    dt = trk.nom_dt_ms[slot]
+    if dt <= 0.0:
+        return 50.0
+    v = 3.0 * dt + 20.0
+    if v < 50.0:
+        return 50.0
+    return 120.0 if v > 120.0 else v
+
+
+@njit(nogil=True, cache=True)
+def tracker_has_fresh_data_njit(trk: TrackerSoA, slot: int, now_ns: int, max_age_ms: float = -1.0) -> bool:
+    if (int(trk.flags[slot]) & F_SEND) == 0:
+        return False
+    lns = trk.last_ns[slot]
+    if lns <= 0:
+        return False
+    lim = tracker_hard_packet_age_ms_njit(trk, slot) if max_age_ms < 0.0 else max_age_ms
+    return (now_ns - lns) * 1e-6 <= lim
+
+
+@njit(nogil=True, cache=True)
+def tracker_update_derived_velocity_njit(trk: TrackerSoA, slot: int, now_ns: int) -> None:
+    if ((int(trk.flags2[slot]) & F2_ALLOW_VEL) == 0) or ((int(trk.flags[slot]) & F_POS) == 0):
+        trk.vel_prev_ns[slot] = -1
+        trk.vel[slot, 0], trk.vel[slot, 1], trk.vel[slot, 2] = 0.0, 0.0, 0.0
+        return
+    prev = trk.vel_prev_ns[slot]
+    if prev >= 0:
+        dt_ns = now_ns - prev
+        if 100_000 <= dt_ns <= 250_000_000:
+            inv = 1e9 / float(dt_ns)
+            trk.vel[slot, 0] = (trk.pos[slot, 0] - trk.vel_prev_pos[slot, 0]) * inv
+            trk.vel[slot, 1] = (trk.pos[slot, 1] - trk.vel_prev_pos[slot, 1]) * inv
+            trk.vel[slot, 2] = (trk.pos[slot, 2] - trk.vel_prev_pos[slot, 2]) * inv
+        else:
+            trk.vel[slot, 0], trk.vel[slot, 1], trk.vel[slot, 2] = 0.0, 0.0, 0.0
+    trk.vel_prev_ns[slot] = now_ns
+    trk.vel_prev_pos[slot, 0] = trk.pos[slot, 0]
+    trk.vel_prev_pos[slot, 1] = trk.pos[slot, 1]
+    trk.vel_prev_pos[slot, 2] = trk.pos[slot, 2]
+
+
+def _set_flag_bit(arr: np.ndarray, slot: int, bit: int, val: bool) -> None:
+    cur = int(arr[slot])
+    arr[slot] = np.uint8((cur | bit) if val else (cur & (0xFF ^ bit)))
 
 
 class Tracker:
-    """Generic input/output tracker mirroring dev.slimevr.tracking.trackers.Tracker (Tracker.kt)."""
-
+    """Thin slot-backed facade over TrackerSoA delegating hot math to @njit(nogil=True) kernels."""
     __slots__ = (
-        "device",
-        "id",
-        "name",
-        "displayName",
-        "_trackerPosition",
-        "trackerNum",
-        "hasPosition",
-        "hasRotation",
-        "hasAcceleration",
-        "userEditable",
-        "isInternal",
-        "isComputed",
-        "imuType",
-        "usesTimeout",
-        "allowFiltering",
-        "allowReset",
-        "allowMounting",
-        "allowVelocity",
-        "isHmd",
-        "needReset",
-        "trackRotDirection",
-        "magStatus",
-        "trackerDataType",
-        "usesSleep",
-        "hasAdjustedRotation",
-        "isExternal6DofOpticalFlag",
-        "isPhysicalBodyImuBaseFlag",
-        "isPhysicalImuWithAccelFlag",
-        "accelPolarityOp",
-        "accelPolarityTrusted",
-        "lastDataTickNs",
-        "nominalDataIntervalMs",
-        "_prevNominalTickNs",
-        "_timeAtLastUpdateMs",
-        "_timeScheduledSleepMs",
-        "_rotation",
-        "_cachedPhysRawRot",
-        "_cachedPhysRot",
-        "_cachedPhysFixGen",
-        "_cachedPhysIsHmdHead",
-        "_acceleration",
-        "_velocity",
-        "_magVector",
-        "_velPrevNs",
-        "_velPrevPos",
-        "position",
-        "resetsHandler",
-        "filteringHandler",
-        "trackerFlexHandler",
-        "stayAligned",
-        "yawResetSmoothing",
-        "_status",
-        "batteryVoltage",
-        "batteryLevel",
-        "batteryRemainingRuntime",
-        "ping",
-        "signalStrength",
-        "temperature",
-        "button",
-        "packetsReceived",
-        "packetsLost",
-        "packetLoss",
-        "customName",
-        "hasCompletedRestCalibration",
+        "_soa", "_slot", "name", "stay_aligned",
+        "_v_rot", "_v_phys_rot", "_v_raw_rot", "_v_acc", "_v_pos", "_v_vel",
+        "_v_mount_fix", "_v_tpose_fix", "_v_yaw_fix", "_v_gyro_fix",
+        "_v_constraint_fix", "_v_world_fix", "_v_attach_fix", "_v_left_fix",
+        "_v_mount_ori", "_v_last_reset_rot", "_v_nm_fixes",
+        "_v_phys_raw_cache", "_v_vel_prev_pos",
     )
 
     def __init__(
         self,
-        device: Optional[object] = None,
         id: int = 0,
         name: str = "",
-        displayName: Optional[str] = None,
-        trackerPosition: Optional[TrackerPosition] = None,
-        trackerNum: Optional[int] = None,
-        hasPosition: bool = False,
-        hasRotation: bool = False,
-        hasAcceleration: bool = False,
-        userEditable: bool = False,
-        isInternal: bool = False,
-        isComputed: bool = False,
-        imuType: Optional[IMUType] = None,
-        usesTimeout: bool = False,
-        allowFiltering: bool = False,
-        allowReset: bool = False,
-        allowMounting: bool = False,
-        allowVelocity: bool = False,
-        isHmd: bool = False,
-        needReset: bool = False,
-        trackRotDirection: bool = True,
-        magStatus: MagnetometerStatus = MagnetometerStatus.NOT_SUPPORTED,
-        trackerDataType: TrackerDataType = TrackerDataType.ROTATION,
-        usesSleep: bool = False,
+        position: TrackerPosition = TrackerPosition.NONE,
         status: TrackerStatus = TrackerStatus.DISCONNECTED,
+        has_rot: bool = False,
+        has_pos: bool = False,
+        has_acc: bool = False,
+        is_imu: bool = False,
+        is_external_6dof: Optional[bool] = None,
+        is_computed: bool = False,
+        is_internal: bool = False,
+        is_hmd: bool = False,
+        allow_reset: bool = False,
+        allow_mounting: bool = False,
+        allow_velocity: bool = False,
+        send_data: Optional[bool] = None,
+        needs_reset: bool = False,
+        needs_mounting: bool = False,
+        age_ms: float = 0.0,
+        last_data_tick_ns: int = 0,
+        nominal_data_interval_ms: float = 0.0,
+        reset_counter: int = 0,
+        accel_polarity_op: int = 0,
+        accel_polarity_trusted: bool = True,
+        arms_reset_mode: ArmsResetModes = ArmsResetModes.BACK,
+        reset_hmd_pitch: bool = False,
+        data_type: TrackerDataType = TrackerDataType.ROTATION,
+        uses_timeout: bool = False,
+        uses_sleep: bool = False,
+        has_reset_applied: bool = False,
+        stay_aligned: Optional[object] = None,
+        *,
+        soa: Optional[TrackerSoA] = None,
+        slot: int = 0,
+        _init_slot: bool = True,
     ) -> None:
-        if allowReset and not hasRotation:
-            raise ValueError("If allowReset is True, then hasRotation must also be True")
-        if allowMounting and not allowReset:
-            raise ValueError("If allowMounting is True, then allowReset must also be True")
-        if isHmd and not hasPosition:
-            raise ValueError("If isHmd is True, then hasPosition must also be True")
-
-        self.device: Optional[object] = device
-        self.id: int = int(id)
-        self.name: str = name
-        self.displayName: str = f"Tracker #{self.id}" if displayName is None else displayName
-        self._trackerPosition: Optional[TrackerPosition] = trackerPosition
-        self.trackerNum: int = self.id if trackerNum is None else int(trackerNum)
-
-        self.hasPosition: bool = bool(hasPosition)
-        self.hasRotation: bool = bool(hasRotation)
-        self.hasAcceleration: bool = bool(hasAcceleration)
-        self.userEditable: bool = bool(userEditable)
-        self.isInternal: bool = bool(isInternal)
-        self.isComputed: bool = bool(isComputed)
-        self.imuType: Optional[IMUType] = imuType
-        self.usesTimeout: bool = bool(usesTimeout)
-        self.allowFiltering: bool = bool(allowFiltering)
-        self.allowReset: bool = bool(allowReset)
-        self.allowMounting: bool = bool(allowMounting)
-        self.allowVelocity: bool = bool(allowVelocity)
-        self.isHmd: bool = bool(isHmd)
-        self.needReset: bool = bool(needReset)
-        self.trackRotDirection: bool = bool(trackRotDirection)
-        self.magStatus: MagnetometerStatus = magStatus
-        self.trackerDataType: TrackerDataType = trackerDataType
-        self.usesSleep: bool = bool(usesSleep)
-
-        # Tracker.kt L253
-        self.hasAdjustedRotation: bool = self.hasRotation and (
-            self.allowFiltering or self.allowReset
+        self.name: str = str(name)
+        self.stay_aligned: Optional[object] = stay_aligned
+        self._soa: TrackerSoA = make_tracker_soa(1) if soa is None else soa
+        self._slot: int = int(slot)
+        self._refresh_views()
+        if not _init_slot:
+            return
+        s = self._slot
+        st_enum = _STATUS_ENUM[int(status)]
+        send_ok = st_enum.send_data if send_data is None else bool(send_data)
+        if is_external_6dof is None:
+            ext6 = (not is_internal) and (not is_hmd) and bool(has_rot) and (bool(has_pos) or bool(is_computed)) and (not is_imu)
+        else:
+            ext6 = bool(is_external_6dof)
+        f1 = (
+            (F_SEND if send_ok else 0)
+            | (F_ROT if has_rot else 0)
+            | (F_POS if has_pos else 0)
+            | (F_ACC if has_acc else 0)
+            | (F_IMU if is_imu else 0)
+            | (F_EXT6 if ext6 else 0)
+            | (F_NEED_RST if needs_reset else 0)
+            | (F_POL_OK if accel_polarity_trusted else 0)
         )
-
-        # Precomputed immutable capability flags (Tracker.kt L145-162)
-        self.isExternal6DofOpticalFlag: bool = (
-            (not self.isInternal)
-            and (not self.isHmd)
-            and self.hasRotation
-            and (self.hasPosition or self.isComputed)
-            and not (self.imuType is not None and self.trackerDataType == TrackerDataType.ROTATION)
+        f2 = (
+            (F2_COMPUTED if is_computed else 0)
+            | (F2_INTERNAL if is_internal else 0)
+            | (F2_HMD if is_hmd else 0)
+            | (F2_ALLOW_RST if allow_reset else 0)
+            | (F2_ALLOW_MNT if allow_mounting else 0)
+            | (F2_ALLOW_VEL if allow_velocity else 0)
+            | (F2_NEED_MNT if needs_mounting else 0)
+            | F2_LEFT_IS_ID
         )
-        self.isPhysicalBodyImuBaseFlag: bool = (
-            (not self.isInternal)
-            and (not self.isHmd)
-            and (not self.isComputed)
-            and (not self.hasPosition)
-            and self.hasRotation
-            and self.trackerDataType == TrackerDataType.ROTATION
-            and (self.device is None or self.imuType is not None)
+        f3 = (
+            (F3_RST_HMD_PITCH if reset_hmd_pitch else 0)
+            | (F3_USES_TIMEOUT if uses_timeout else 0)
+            | (F3_USES_SLEEP if uses_sleep else 0)
+            | (F3_HAS_RST_APPLIED if has_reset_applied else 0)
+            | F3_PRESENT
         )
-        self.isPhysicalImuWithAccelFlag: bool = (
-            self.isPhysicalBodyImuBaseFlag and self.hasAcceleration
-        )
+        soa_ref = self._soa
+        soa_ref.tid[s] = int(id)
+        soa_ref.tpos[s] = int(position)
+        soa_ref.status[s] = np.uint8(int(st_enum))
+        soa_ref.flags[s] = np.uint8(f1)
+        soa_ref.flags2[s] = np.uint8(f2)
+        soa_ref.flags3[s] = np.uint8(f3)
+        soa_ref.age_ms[s] = float(age_ms)
+        soa_ref.last_ns[s] = int(last_data_tick_ns)
+        soa_ref.nom_dt_ms[s] = float(nominal_data_interval_ms)
+        soa_ref.rc[s] = int(reset_counter)
+        soa_ref.pol_op[s] = np.int8(int(accel_polarity_op))
+        soa_ref.arms_mode[s] = np.int8(int(arms_reset_mode))
+        soa_ref.data_type[s] = np.int8(int(data_type))
+        soa_ref.sa_yaw_rad[s] = 0.0
+        soa_ref.sa_hide[s] = np.uint8(0)
+        soa_ref.imu_yaw_rate_rad_s[s] = _DEFAULT_IMU_YAW_RATE_RAD_S
 
-        # Runtime polarity normalization state (Tracker.kt L135-142)
-        self.accelPolarityOp: int = 0
-        self.accelPolarityTrusted: bool = True
+    @classmethod
+    def from_soa(cls, soa: TrackerSoA, slot: int, name: str = "", stay_aligned: Optional[object] = None) -> Tracker:
+        """Create a thin Tracker view over an already-initialized slot in a shared TrackerSoA."""
+        return cls(name=name, stay_aligned=stay_aligned, soa=soa, slot=slot, _init_slot=False)
 
-        # Packet timing & rate-adaptive staleness (Tracker.kt L119-128)
-        self.lastDataTickNs: int = 0
-        self.nominalDataIntervalMs: float = 0.0
-        self._prevNominalTickNs: int = 0
-        self._timeAtLastUpdateMs: int = int(time.time() * 1000)
-        self._timeScheduledSleepMs: int = (1 << 63) - 1
+    def _refresh_views(self) -> None:
+        a, s = self._soa, self._slot
+        self._v_rot = a.rot[s]
+        self._v_phys_rot = a.phys_rot[s]
+        self._v_raw_rot = a.raw_rot[s]
+        self._v_acc = a.acc[s]
+        self._v_pos = a.pos[s]
+        self._v_vel = a.vel[s]
+        self._v_mount_fix = a.mount_fix[s]
+        self._v_tpose_fix = a.tpose_fix[s]
+        self._v_yaw_fix = a.yaw_fix[s]
+        self._v_gyro_fix = a.gyro_fix[s]
+        self._v_constraint_fix = a.constraint_fix[s]
+        self._v_world_fix = a.world_fix[s]
+        self._v_attach_fix = a.attach_fix[s]
+        self._v_left_fix = a.left_fix[s]
+        self._v_mount_ori = a.mount_ori[s]
+        self._v_last_reset_rot = a.last_reset_rot[s]
+        self._v_nm_fixes = a.nm_fixes[s]
+        self._v_phys_raw_cache = a.phys_raw_cache[s]
+        self._v_vel_prev_pos = a.vel_prev_pos[s]
 
-        # Pose & physics cache (Tracker.kt L167-195)
-        self._rotation: Quaternion = Quaternion.IDENTITY
-        self._cachedPhysRawRot: Quaternion = Quaternion.IDENTITY
-        self._cachedPhysRot: Quaternion = Quaternion.IDENTITY
-        self._cachedPhysFixGen: int = -1
-        self._cachedPhysIsHmdHead: bool = False
+    def bind_to_soa(self, soa: TrackerSoA, slot: int, *, copy_existing: bool = True) -> None:
+        """Rebind this Tracker facade to slot `slot` of `soa` (copying state by default)."""
+        dst_slot = int(slot)
+        if self._soa is soa and self._slot == dst_slot:
+            _set_flag_bit(soa.flags3, dst_slot, F3_PRESENT, True)
+            return
+        if copy_existing:
+            _copy_soa_slot(self._soa, self._slot, soa, dst_slot)
+        _set_flag_bit(soa.flags3, dst_slot, F3_PRESENT, True)
+        self._soa = soa
+        self._slot = dst_slot
+        self._refresh_views()
 
-        self._acceleration: Vector3 = Vector3.NULL
-        self._velocity: Vector3 = Vector3.NULL
-        self._magVector: Vector3 = Vector3.NULL
-        self._velPrevNs: Optional[int] = None
-        self._velPrevPos: Vector3 = Vector3.NULL
-        self.position: Vector3 = Vector3.NULL
-
-        self.resetsHandler: TrackerResetsHandler = TrackerResetsHandler(self)
-        self.filteringHandler: TrackerFilteringHandler = TrackerFilteringHandler()
-        self.trackerFlexHandler: TrackerFlexHandler = TrackerFlexHandler(self)
-        self.stayAligned: StayAlignedTrackerState = StayAlignedTrackerState(self)
-        self.yawResetSmoothing: InterpolationHandler = InterpolationHandler()
-
-        self._status: TrackerStatus = status
-
-        self.batteryVoltage: Optional[float] = None
-        self.batteryLevel: Optional[float] = None
-        self.batteryRemainingRuntime: Optional[int] = None
-        self.ping: Optional[int] = None
-        self.signalStrength: Optional[int] = None
-        self.temperature: Optional[float] = None
-        self.button: Optional[int] = None
-        self.packetsReceived: Optional[int] = None
-        self.packetsLost: Optional[int] = None
-        self.packetLoss: Optional[float] = None
-        self.customName: Optional[str] = None
-        self.hasCompletedRestCalibration: Optional[bool] = None
+    bind_slot = bind_to_soa
 
     @property
-    def status(self) -> TrackerStatus:
-        return self._status
+    def soa(self) -> TrackerSoA: return self._soa
+    @property
+    def slot(self) -> int: return self._slot
 
+    # Array view properties (in-place mutations write directly into self._soa[self._slot])
+    @property
+    def rot(self) -> np.ndarray: return self._v_rot
+    @rot.setter
+    def rot(self, v: np.ndarray) -> None: self._v_rot[:] = v
+    @property
+    def physics_rot(self) -> np.ndarray: return self._v_phys_rot
+    @physics_rot.setter
+    def physics_rot(self, v: np.ndarray) -> None: self._v_phys_rot[:] = v
+    @property
+    def raw_rot(self) -> np.ndarray: return self._v_raw_rot
+    @raw_rot.setter
+    def raw_rot(self, v: np.ndarray) -> None: self._v_raw_rot[:] = v
+    @property
+    def acc(self) -> np.ndarray: return self._v_acc
+    @acc.setter
+    def acc(self, v: np.ndarray) -> None: self._v_acc[:] = v
+    @property
+    def pos(self) -> np.ndarray: return self._v_pos
+    @pos.setter
+    def pos(self, v: np.ndarray) -> None: self._v_pos[:] = v
+    @property
+    def vel(self) -> np.ndarray: return self._v_vel
+    @vel.setter
+    def vel(self, v: np.ndarray) -> None: self._v_vel[:] = v
+    @property
+    def mount_rot_fix(self) -> np.ndarray: return self._v_mount_fix
+    @mount_rot_fix.setter
+    def mount_rot_fix(self, v: np.ndarray) -> None: self._v_mount_fix[:] = v
+    @property
+    def tpose_down_fix(self) -> np.ndarray: return self._v_tpose_fix
+    @tpose_down_fix.setter
+    def tpose_down_fix(self, v: np.ndarray) -> None: self._v_tpose_fix[:] = v
+    @property
+    def yaw_fix(self) -> np.ndarray: return self._v_yaw_fix
+    @yaw_fix.setter
+    def yaw_fix(self, v: np.ndarray) -> None: self._v_yaw_fix[:] = v
+    @property
+    def gyro_fix(self) -> np.ndarray: return self._v_gyro_fix
+    @gyro_fix.setter
+    def gyro_fix(self, v: np.ndarray) -> None: self._v_gyro_fix[:] = v
+    @property
+    def constraint_fix(self) -> np.ndarray: return self._v_constraint_fix
+    @constraint_fix.setter
+    def constraint_fix(self, v: np.ndarray) -> None: self._v_constraint_fix[:] = v
+    @property
+    def world_heading_fix(self) -> np.ndarray: return self._v_world_fix
+    @world_heading_fix.setter
+    def world_heading_fix(self, v: np.ndarray) -> None: self._v_world_fix[:] = v
+    @property
+    def attachment_fix(self) -> np.ndarray: return self._v_attach_fix
+    @attachment_fix.setter
+    def attachment_fix(self, v: np.ndarray) -> None: self._v_attach_fix[:] = v
+    @property
+    def left_fix(self) -> np.ndarray: return self._v_left_fix
+    @left_fix.setter
+    def left_fix(self, v: np.ndarray) -> None: self._v_left_fix[:] = v
+    @property
+    def mounting_orientation(self) -> np.ndarray: return self._v_mount_ori
+    @mounting_orientation.setter
+    def mounting_orientation(self, v: np.ndarray) -> None: self._v_mount_ori[:] = v
+    @property
+    def last_reset_rot(self) -> np.ndarray: return self._v_last_reset_rot
+    @last_reset_rot.setter
+    def last_reset_rot(self, v: np.ndarray) -> None: self._v_last_reset_rot[:] = v
+    @property
+    def _nm_fixes(self) -> np.ndarray: return self._v_nm_fixes
+    @_nm_fixes.setter
+    def _nm_fixes(self, v: np.ndarray) -> None: self._v_nm_fixes[:] = v
+    @property
+    def _phys_raw_cache(self) -> np.ndarray: return self._v_phys_raw_cache
+    @property
+    def _vel_prev_pos(self) -> np.ndarray: return self._v_vel_prev_pos
+
+    # Scalar / enum / flag properties backed by TrackerSoA
+    @property
+    def id(self) -> int: return int(self._soa.tid[self._slot])
+    @id.setter
+    def id(self, v: int) -> None: self._soa.tid[self._slot] = int(v)
+    @property
+    def position(self) -> TrackerPosition: return _TPOS_ENUM[int(self._soa.tpos[self._slot])]
+    @position.setter
+    def position(self, v: TrackerPosition) -> None: self._soa.tpos[self._slot] = int(v)
+    @property
+    def status(self) -> TrackerStatus: return _STATUS_ENUM[int(self._soa.status[self._slot])]
     @status.setter
-    def status(self, new: TrackerStatus) -> None:
-        # Tracker.kt L222-228
-        old = self._status
-        if old == new:
+    def status(self, v: TrackerStatus) -> None: self._soa.status[self._slot] = np.uint8(int(v))
+    @property
+    def arms_reset_mode(self) -> ArmsResetModes: return _ARMS_ENUM[int(self._soa.arms_mode[self._slot])]
+    @arms_reset_mode.setter
+    def arms_reset_mode(self, v: ArmsResetModes) -> None: self._soa.arms_mode[self._slot] = np.int8(int(v))
+    @property
+    def data_type(self) -> TrackerDataType: return _DTYPE_ENUM[int(self._soa.data_type[self._slot])]
+    @data_type.setter
+    def data_type(self, v: TrackerDataType) -> None: self._soa.data_type[self._slot] = np.int8(int(v))
+
+    @property
+    def send_data(self) -> bool: return (int(self._soa.flags[self._slot]) & F_SEND) != 0
+    @send_data.setter
+    def send_data(self, v: bool) -> None: _set_flag_bit(self._soa.flags, self._slot, F_SEND, bool(v))
+    @property
+    def has_rot(self) -> bool: return (int(self._soa.flags[self._slot]) & F_ROT) != 0
+    @has_rot.setter
+    def has_rot(self, v: bool) -> None: _set_flag_bit(self._soa.flags, self._slot, F_ROT, bool(v))
+    @property
+    def has_pos(self) -> bool: return (int(self._soa.flags[self._slot]) & F_POS) != 0
+    @has_pos.setter
+    def has_pos(self, v: bool) -> None: _set_flag_bit(self._soa.flags, self._slot, F_POS, bool(v))
+    @property
+    def has_acc(self) -> bool: return (int(self._soa.flags[self._slot]) & F_ACC) != 0
+    @has_acc.setter
+    def has_acc(self, v: bool) -> None: _set_flag_bit(self._soa.flags, self._slot, F_ACC, bool(v))
+    @property
+    def is_imu(self) -> bool: return (int(self._soa.flags[self._slot]) & F_IMU) != 0
+    @is_imu.setter
+    def is_imu(self, v: bool) -> None: _set_flag_bit(self._soa.flags, self._slot, F_IMU, bool(v))
+    @property
+    def is_external_6dof(self) -> bool: return (int(self._soa.flags[self._slot]) & F_EXT6) != 0
+    @is_external_6dof.setter
+    def is_external_6dof(self, v: bool) -> None: _set_flag_bit(self._soa.flags, self._slot, F_EXT6, bool(v))
+    @property
+    def needs_reset(self) -> bool: return (int(self._soa.flags[self._slot]) & F_NEED_RST) != 0
+    @needs_reset.setter
+    def needs_reset(self, v: bool) -> None: _set_flag_bit(self._soa.flags, self._slot, F_NEED_RST, bool(v))
+    @property
+    def accel_polarity_trusted(self) -> bool: return (int(self._soa.flags[self._slot]) & F_POL_OK) != 0
+    @accel_polarity_trusted.setter
+    def accel_polarity_trusted(self, v: bool) -> None: _set_flag_bit(self._soa.flags, self._slot, F_POL_OK, bool(v))
+
+    @property
+    def is_computed(self) -> bool: return (int(self._soa.flags2[self._slot]) & F2_COMPUTED) != 0
+    @is_computed.setter
+    def is_computed(self, v: bool) -> None: _set_flag_bit(self._soa.flags2, self._slot, F2_COMPUTED, bool(v))
+    @property
+    def is_internal(self) -> bool: return (int(self._soa.flags2[self._slot]) & F2_INTERNAL) != 0
+    @is_internal.setter
+    def is_internal(self, v: bool) -> None: _set_flag_bit(self._soa.flags2, self._slot, F2_INTERNAL, bool(v))
+    @property
+    def is_hmd(self) -> bool: return (int(self._soa.flags2[self._slot]) & F2_HMD) != 0
+    @is_hmd.setter
+    def is_hmd(self, v: bool) -> None: _set_flag_bit(self._soa.flags2, self._slot, F2_HMD, bool(v))
+    @property
+    def allow_reset(self) -> bool: return (int(self._soa.flags2[self._slot]) & F2_ALLOW_RST) != 0
+    @allow_reset.setter
+    def allow_reset(self, v: bool) -> None: _set_flag_bit(self._soa.flags2, self._slot, F2_ALLOW_RST, bool(v))
+    @property
+    def allow_mounting(self) -> bool: return (int(self._soa.flags2[self._slot]) & F2_ALLOW_MNT) != 0
+    @allow_mounting.setter
+    def allow_mounting(self, v: bool) -> None: _set_flag_bit(self._soa.flags2, self._slot, F2_ALLOW_MNT, bool(v))
+    @property
+    def allow_velocity(self) -> bool: return (int(self._soa.flags2[self._slot]) & F2_ALLOW_VEL) != 0
+    @allow_velocity.setter
+    def allow_velocity(self, v: bool) -> None: _set_flag_bit(self._soa.flags2, self._slot, F2_ALLOW_VEL, bool(v))
+    @property
+    def needs_mounting(self) -> bool: return (int(self._soa.flags2[self._slot]) & F2_NEED_MNT) != 0
+    @needs_mounting.setter
+    def needs_mounting(self, v: bool) -> None: _set_flag_bit(self._soa.flags2, self._slot, F2_NEED_MNT, bool(v))
+    @property
+    def _left_is_id(self) -> bool: return (int(self._soa.flags2[self._slot]) & F2_LEFT_IS_ID) != 0
+    @_left_is_id.setter
+    def _left_is_id(self, v: bool) -> None: _set_flag_bit(self._soa.flags2, self._slot, F2_LEFT_IS_ID, bool(v))
+
+    @property
+    def reset_hmd_pitch(self) -> bool: return (int(self._soa.flags3[self._slot]) & F3_RST_HMD_PITCH) != 0
+    @reset_hmd_pitch.setter
+    def reset_hmd_pitch(self, v: bool) -> None: _set_flag_bit(self._soa.flags3, self._slot, F3_RST_HMD_PITCH, bool(v))
+    @property
+    def uses_timeout(self) -> bool: return (int(self._soa.flags3[self._slot]) & F3_USES_TIMEOUT) != 0
+    @uses_timeout.setter
+    def uses_timeout(self, v: bool) -> None: _set_flag_bit(self._soa.flags3, self._slot, F3_USES_TIMEOUT, bool(v))
+    @property
+    def uses_sleep(self) -> bool: return (int(self._soa.flags3[self._slot]) & F3_USES_SLEEP) != 0
+    @uses_sleep.setter
+    def uses_sleep(self, v: bool) -> None: _set_flag_bit(self._soa.flags3, self._slot, F3_USES_SLEEP, bool(v))
+    @property
+    def has_reset_applied(self) -> bool: return (int(self._soa.flags3[self._slot]) & F3_HAS_RST_APPLIED) != 0
+    @has_reset_applied.setter
+    def has_reset_applied(self, v: bool) -> None: _set_flag_bit(self._soa.flags3, self._slot, F3_HAS_RST_APPLIED, bool(v))
+    @property
+    def mag_enabled(self) -> bool: return (int(self._soa.flags3[self._slot]) & F3_MAG_ENABLED) != 0
+    @mag_enabled.setter
+    def mag_enabled(self, v: bool) -> None: _set_flag_bit(self._soa.flags3, self._slot, F3_MAG_ENABLED, bool(v))
+    @property
+    def sa_yaw_rad(self) -> float: return float(self._soa.sa_yaw_rad[self._slot])
+    @sa_yaw_rad.setter
+    def sa_yaw_rad(self, v: float) -> None: self._soa.sa_yaw_rad[self._slot] = float(v)
+    @property
+    def sa_hide(self) -> bool: return bool(self._soa.sa_hide[self._slot] != 0)
+    @sa_hide.setter
+    def sa_hide(self, v: bool) -> None: self._soa.sa_hide[self._slot] = np.uint8(1 if v else 0)
+    @property
+    def imu_yaw_rate_rad_s(self) -> float: return float(self._soa.imu_yaw_rate_rad_s[self._slot])
+    @imu_yaw_rate_rad_s.setter
+    def imu_yaw_rate_rad_s(self, v: float) -> None: self._soa.imu_yaw_rate_rad_s[self._slot] = float(v)
+
+    @property
+    def age_ms(self) -> float: return float(self._soa.age_ms[self._slot])
+    @age_ms.setter
+    def age_ms(self, v: float) -> None: self._soa.age_ms[self._slot] = float(v)
+    @property
+    def last_data_tick_ns(self) -> int: return int(self._soa.last_ns[self._slot])
+    @last_data_tick_ns.setter
+    def last_data_tick_ns(self, v: int) -> None: self._soa.last_ns[self._slot] = int(v)
+    @property
+    def nominal_data_interval_ms(self) -> float: return float(self._soa.nom_dt_ms[self._slot])
+    @nominal_data_interval_ms.setter
+    def nominal_data_interval_ms(self, v: float) -> None: self._soa.nom_dt_ms[self._slot] = float(v)
+    @property
+    def reset_counter(self) -> int: return int(self._soa.rc[self._slot])
+    @reset_counter.setter
+    def reset_counter(self, v: int) -> None: self._soa.rc[self._slot] = int(v)
+    @property
+    def accel_polarity_op(self) -> int: return int(self._soa.pol_op[self._slot])
+    @accel_polarity_op.setter
+    def accel_polarity_op(self, v: int) -> None: self._soa.pol_op[self._slot] = np.int8(int(v))
+    @property
+    def _fix_gen(self) -> int: return int(self._soa.fix_gen[self._slot])
+    @_fix_gen.setter
+    def _fix_gen(self, v: int) -> None: self._soa.fix_gen[self._slot] = int(v)
+    @property
+    def _phys_fix_gen(self) -> int: return int(self._soa.phys_fix_gen[self._slot])
+    @_phys_fix_gen.setter
+    def _phys_fix_gen(self, v: int) -> None: self._soa.phys_fix_gen[self._slot] = int(v)
+    @property
+    def _prev_nominal_tick_ns(self) -> int: return int(self._soa.prev_nom_ns[self._slot])
+    @_prev_nominal_tick_ns.setter
+    def _prev_nominal_tick_ns(self, v: int) -> None: self._soa.prev_nom_ns[self._slot] = int(v)
+    @property
+    def _last_update_ms(self) -> int: return int(self._soa.last_upd_ms[self._slot])
+    @_last_update_ms.setter
+    def _last_update_ms(self, v: int) -> None: self._soa.last_upd_ms[self._slot] = int(v)
+    @property
+    def _scheduled_sleep_ms(self) -> int: return int(self._soa.sleep_ms[self._slot])
+    @_scheduled_sleep_ms.setter
+    def _scheduled_sleep_ms(self, v: int) -> None: self._soa.sleep_ms[self._slot] = int(v)
+    @property
+    def _vel_prev_ns(self) -> int: return int(self._soa.vel_prev_ns[self._slot])
+    @_vel_prev_ns.setter
+    def _vel_prev_ns(self, v: int) -> None: self._soa.vel_prev_ns[self._slot] = int(v)
+
+    def set_status(self, new_status: TrackerStatus) -> None:
+        tracker_set_status_njit(self._soa, self._slot, int(new_status))
+
+    def set_position_role(self, new_pos: TrackerPosition) -> None:
+        s = self._slot
+        if int(self._soa.tpos[s]) == int(new_pos):
             return
-        self._status = new
-        if self.allowReset and (not old.reset) and new.reset and (not self.needReset):
-            self.needReset = True
+        self._soa.tpos[s] = int(new_pos)
+        if self.allow_reset and not self.needs_reset:
+            self.needs_reset = True
+        if (not self.is_internal) and new_pos != TrackerPosition.NONE:
+            self._v_mount_ori[:] = new_pos.default_mounting()
+            self._soa.fix_gen[s] += 1
 
-    @property
-    def trackerPosition(self) -> Optional[TrackerPosition]:
-        return self._trackerPosition
+    def set_raw_rot(self, w: float, x: float, y: float, z: float) -> None:
+        self._v_raw_rot[0], self._v_raw_rot[1], self._v_raw_rot[2], self._v_raw_rot[3] = w, x, y, z
 
-    @trackerPosition.setter
-    def trackerPosition(self, new: Optional[TrackerPosition]) -> None:
-        # Tracker.kt L239-250
-        old = self._trackerPosition
-        if old == new:
-            return
-        self._trackerPosition = new
-        if self.allowReset and not self.needReset:
-            self.needReset = True
-        if not self.isInternal and new is not None and new != TrackerPosition.NONE:
-            self.resetsHandler.mountingOrientation = new.defaultMounting()
+    def set_pos(self, x: float, y: float, z: float) -> None:
+        self._v_pos[0], self._v_pos[1], self._v_pos[2] = x, y, z
 
-    @property
-    def needsReset(self) -> bool:
-        """Alias for Kotlin `needReset`."""
-        return self.needReset
+    def set_acc(self, x: float, y: float, z: float) -> None:
+        self._v_acc[0], self._v_acc[1], self._v_acc[2] = x, y, z
 
-    @needsReset.setter
-    def needsReset(self, value: bool) -> None:
-        self.needReset = bool(value)
+    def tick(self, now_ns: int) -> None:
+        tracker_tick_njit(self._soa, self._slot, int(now_ns))
 
-    @property
-    def needsMounting(self) -> bool:
-        """Alias for Kotlin `allowMounting`."""
-        return self.allowMounting
+    def data_tick(self, now_ns: int) -> None:
+        tracker_data_tick_njit(self._soa, self._slot, int(now_ns))
 
-    @needsMounting.setter
-    def needsMounting(self, value: bool) -> None:
-        self.allowMounting = bool(value)
+    def heartbeat(self, now_ns: int) -> None:
+        self._soa.last_upd_ms[self._slot] = int(now_ns) // 1_000_000
 
-    @property
-    def hasVelocity(self) -> bool:
-        # Tracker.kt L730-731
-        return self.allowVelocity and self._velocity != Vector3.NULL
+    def soft_packet_age_ms(self) -> float:
+        return float(tracker_soft_packet_age_ms_njit(self._soa, self._slot))
 
-    def tick(
-        self,
-        deltaTime: float,
-        now_ms: Optional[int] = None,
-        now_ns: Optional[int] = None,
-    ) -> None:
-        # Tracker.kt L342-363
-        if self.usesTimeout or self.usesSleep:
-            t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-            if self.usesTimeout:
-                if t_ms - self._timeAtLastUpdateMs > DISCONNECT_MS:
-                    self.status = TrackerStatus.DISCONNECTED
-                elif t_ms - self._timeAtLastUpdateMs > TIMEOUT_MS:
-                    self.status = TrackerStatus.TIMED_OUT
-            if self.usesSleep and self._status != TrackerStatus.DISCONNECTED:
-                if (
-                    t_ms > self._timeScheduledSleepMs
-                    or t_ms - self._timeAtLastUpdateMs > TIMEOUT_MS
-                ):
-                    self.status = TrackerStatus.TIMED_OUT
+    def hard_packet_age_ms(self) -> float:
+        return float(tracker_hard_packet_age_ms_njit(self._soa, self._slot))
 
-        self.filteringHandler.update(deltaTime)
-        self.yawResetSmoothing.tick(deltaTime)
-        self.stayAligned.update(now_ns=now_ns)
+    def has_fresh_data(self, now_ns: int, max_age_ms: Optional[float] = None) -> bool:
+        return bool(tracker_has_fresh_data_njit(self._soa, self._slot, int(now_ns), -1.0 if max_age_ms is None else float(max_age_ms)))
 
-    def dataTick(
-        self, now_ns: Optional[int] = None, now_ms: Optional[int] = None
-    ) -> None:
-        # Tracker.kt L369-387
-        t_ns = _monotonic_ns() if now_ns is None else (now_ns if type(now_ns) is int else int(now_ns))
-        self._timeAtLastUpdateMs = (
-            (t_ns // 1_000_000) if now_ms is None else int(now_ms)
+    def update_derived_velocity(self, now_ns: int) -> None:
+        tracker_update_derived_velocity_njit(self._soa, self._slot, int(now_ns))
+
+    def get_adjusted_rot(self, out4: Optional[np.ndarray] = None) -> np.ndarray:
+        sa = self.stay_aligned
+        if sa is not None:
+            s = self._slot
+            self._soa.sa_hide[s] = np.uint8(1 if getattr(sa, "hide_correction", False) else 0)
+            self._soa.sa_yaw_rad[s] = float(getattr(sa, "yaw_correction_rad", 0.0))
+        dst = self._v_rot if out4 is None else out4
+        tracker_get_adjusted_rot_njit(self._soa, self._slot, dst)
+        return dst
+
+    def get_physics_rot(self, out4: Optional[np.ndarray] = None) -> np.ndarray:
+        dst = self._v_phys_rot if out4 is None else out4
+        tracker_get_phys_rot_njit(self._soa, self._slot, dst)
+        return dst
+
+    def get_reference_adjusted_accel(self, out3: np.ndarray, apply_polarity: bool = True) -> np.ndarray:
+        tracker_get_ref_accel_njit(self._soa, self._slot, out3, bool(apply_polarity))
+        return out3
+
+    def get_world_adjusted_accel(self, out3: np.ndarray) -> np.ndarray:
+        tracker_get_world_accel_njit(self._soa, self._slot, out3)
+        return out3
+
+    def _sync_left_fix(self) -> None:
+        tracker_sync_left_fix_njit(self._soa, self._slot)
+
+    def reset_full(self, ref_q4: np.ndarray, now_ms: Optional[int] = None) -> None:
+        tracker_reset_full_njit(self._soa, self._slot, float(ref_q4[0]), float(ref_q4[1]), float(ref_q4[2]), float(ref_q4[3]))
+        if self.data_type == TrackerDataType.ROTATION and self.stay_aligned is not None and hasattr(self.stay_aligned, "reset"):
+            self.stay_aligned.reset()
+
+    def reset_yaw(self, ref_q4: np.ndarray, now_ms: Optional[int] = None) -> None:
+        tracker_reset_yaw_njit(self._soa, self._slot, float(ref_q4[0]), float(ref_q4[1]), float(ref_q4[2]), float(ref_q4[3]))
+        if self.data_type == TrackerDataType.ROTATION and self.stay_aligned is not None and hasattr(self.stay_aligned, "reset"):
+            self.stay_aligned.reset()
+
+    def reset_mounting(self, ref_q4: np.ndarray, now_ms: Optional[int] = None) -> None:
+        tracker_reset_mounting_njit(self._soa, self._slot, float(ref_q4[0]), float(ref_q4[1]), float(ref_q4[2]), float(ref_q4[3]))
+
+    def apply_continuous_mounting_from_stand(self, q_raw_stand4: np.ndarray, hmd_yaw_stand_rad: float, mount_phi_rad: float, now_ms: Optional[int] = None) -> None:
+        tracker_continuous_mount_njit(
+            self._soa, self._slot,
+            float(q_raw_stand4[0]), float(q_raw_stand4[1]), float(q_raw_stand4[2]), float(q_raw_stand4[3]),
+            float(hmd_yaw_stand_rad), float(mount_phi_rad),
         )
-        prev_ns = self._prevNominalTickNs
-        self._prevNominalTickNs = t_ns
-        self.lastDataTickNs = t_ns
-        if prev_ns > 0:
-            dt_ms = (t_ns - prev_ns) * 1e-6
-            if 1.0 <= dt_ms <= 40.0:
-                cur = self.nominalDataIntervalMs
-                self.nominalDataIntervalMs = (
-                    dt_ms if cur <= 0.0 else cur + 0.05 * (dt_ms - cur)
-                )
-        if self.trackRotDirection:
-            self.filteringHandler.dataTick(self.getAdjustedRotation())
+        if self.data_type == TrackerDataType.ROTATION and self.stay_aligned is not None and hasattr(self.stay_aligned, "reset"):
+            self.stay_aligned.reset()
 
-    def heartbeat(
-        self, now_ns: Optional[int] = None, now_ms: Optional[int] = None
-    ) -> None:
-        # Tracker.kt L418-420: updates keepalive timestamp without touching lastDataTickNs
-        if now_ms is not None:
-            self._timeAtLastUpdateMs = int(now_ms)
-        elif now_ns is not None:
-            self._timeAtLastUpdateMs = int(now_ns) // 1_000_000
-        else:
-            self._timeAtLastUpdateMs = int(time.time() * 1000)
+    def clear_mounting(self) -> None:
+        tracker_clear_mounting_njit(self._soa, self._slot)
 
-    def softPacketAgeMs(self) -> float:
-        # Tracker.kt L392-396
-        dt_ms = float(self.nominalDataIntervalMs)
-        if dt_ms <= 0.0:
-            return 20.0
-        val = 1.8 * dt_ms + 8.0
-        if val < 20.0:
-            return 20.0
-        if val > 55.0:
-            return 55.0
-        return val
+    def update_constraint_fix(self, delta_q4: np.ndarray) -> None:
+        tracker_update_constraint_fix_njit(self._soa, self._slot, float(delta_q4[0]), float(delta_q4[1]), float(delta_q4[2]), float(delta_q4[3]))
 
-    def hardPacketAgeMs(self) -> float:
-        # Tracker.kt L401-405
-        dt_ms = float(self.nominalDataIntervalMs)
-        if dt_ms <= 0.0:
-            return 50.0
-        val = 3.0 * dt_ms + 20.0
-        if val < 50.0:
-            return 50.0
-        if val > 120.0:
-            return 120.0
-        return val
+    def apply_playspace_yaw_shift(self, dyaw_rad: float) -> None:
+        tracker_apply_playspace_yaw_njit(self._soa, self._slot, float(dyaw_rad))
 
-    def hasFreshData(
-        self, now_ns: Optional[int] = None, max_age_ms: Optional[float] = None
-    ) -> bool:
-        """True iff status.sendData and latest packet age is within threshold."""
-        if not self._status.sendData:
-            return False
-        if self.lastDataTickNs <= 0:
-            return False
-        t_ns = time.monotonic_ns() if now_ns is None else int(now_ns)
-        age_ms = (t_ns - self.lastDataTickNs) * 1e-6
-        limit_ms = self.hardPacketAgeMs() if max_age_ms is None else float(max_age_ms)
-        return age_ms <= limit_ms
-
-    def resetAccelPolarity(self) -> None:
-        # Tracker.kt L410-413
-        self.accelPolarityOp = 0
-        self.accelPolarityTrusted = True
-
-    def getAdjustedRotation(self) -> Quaternion:
-        # Tracker.kt L477-492
-        rot = self._rotation
-        sa = self.stayAligned
-        if not sa.hideCorrection:
-            yc = sa.yawCorrection
-            if yc is not _ANGLE_ZERO and yc != _ANGLE_ZERO:
-                rot = _quat_rot_y(yc.toRad()) * rot
-        if (
-            self.allowReset
-            and not (self.isComputed and self.isInternal)
-            and self.trackerDataType == TrackerDataType.ROTATION
-        ):
-            return self.resetsHandler.getReferenceAdjustedDriftRotationFrom(rot)
-        return rot
-
-    def getAdjustedRotationForceStayAligned(self) -> Quaternion:
-        # Tracker.kt L499-512
-        rot = _quat_rot_y(self.stayAligned.yawCorrection.toRad()) * self._rotation
-        if (
-            self.allowReset
-            and not (self.isComputed and self.isInternal)
-            and self.trackerDataType == TrackerDataType.ROTATION
-        ):
-            return self.resetsHandler.getReferenceAdjustedDriftRotationFrom(rot)
-        return rot
-
-    def updateDerivedVelocity(self, now_ns: Optional[int] = None) -> None:
-        # Tracker.kt L519-545
-        if not self.allowVelocity or not self.hasPosition:
-            self._velPrevNs = None
-            self._velocity = _V3_NULL
-            return
-        pos = self.position
-        t_ns = _monotonic_ns() if now_ns is None else (now_ns if type(now_ns) is int else int(now_ns))
-        prev_ns = self._velPrevNs
-        if prev_ns is not None:
-            dt_ns = t_ns - prev_ns
-            if 100_000 <= dt_ns <= 250_000_000:
-                inv_dt_s = 1e9 / dt_ns
-                pp = self._velPrevPos
-                self._velocity = _mk_v3(
-                    (pos.x - pp.x) * inv_dt_s,
-                    (pos.y - pp.y) * inv_dt_s,
-                    (pos.z - pp.z) * inv_dt_s,
-                )
-            else:
-                self._velocity = _V3_NULL
-        self._velPrevNs = t_ns
-        self._velPrevPos = pos
-
-    def getIdentityAdjustedRotation(self) -> Quaternion:
-        # Tracker.kt L552-567
-        rot = self._rotation
-        if not self.stayAligned.hideCorrection:
-            rot = _quat_rot_y(self.stayAligned.yawCorrection.toRad()) * rot
-        if (
-            self.allowReset
-            and not (self.isComputed and self._trackerPosition != TrackerPosition.HEAD)
-            and self.trackerDataType == TrackerDataType.ROTATION
-        ):
-            return self.resetsHandler.getIdentityAdjustedDriftRotationFrom(rot)
-        return rot
-
-    def getRotation(self) -> Quaternion:
-        # Tracker.kt L573-581 (fast path for unfiltered, non-reset trackers)
-        if not self.trackRotDirection:
-            rot = self._rotation
-            sa = self.stayAligned
-            if not sa.hideCorrection:
-                yc = sa.yawCorrection
-                if yc is not _ANGLE_ZERO and yc != _ANGLE_ZERO:
-                    rot = _quat_rot_y(yc.toRad()) * rot
-            if (
-                self.allowReset
-                and not (self.isComputed and self.isInternal)
-                and self.trackerDataType == TrackerDataType.ROTATION
-            ):
-                rot = self.resetsHandler.getReferenceAdjustedDriftRotationFrom(rot)
-        else:
-            rot = self.filteringHandler.getFilteredRotation()
-        if self.yawResetSmoothing.remainingTime > 0.0:
-            rot = self.yawResetSmoothing.curRotation * rot
-        return rot
-
-    def getRotationNoResetSmooth(self) -> Quaternion:
-        # Tracker.kt L587-592
-        if self.trackRotDirection:
-            return self.filteringHandler.getFilteredRotation()
-        return self.getAdjustedRotation()
-
-    def getPhysicsRotation(self) -> Quaternion:
-        # Tracker.kt L600-648: unfiltered, unsmoothed, bypasses StayAligned/filtering/yawResetSmoothing
-        raw = self._rotation
-        if not self.allowReset:
-            return raw
-        if (self.isComputed and self.isInternal) or self.trackerDataType != TrackerDataType.ROTATION:
-            return raw
-        rh = self.resetsHandler
-        if not rh.isDriftCompensationActive:
-            is_hmd_head = self.isHmd and self._trackerPosition == TrackerPosition.HEAD
-            fix_gen = rh.referenceFixGeneration
-            cpr = self._cachedPhysRawRot
-            if (
-                fix_gen == self._cachedPhysFixGen
-                and is_hmd_head == self._cachedPhysIsHmdHead
-                and (
-                    raw is cpr
-                    or (
-                        raw.w == cpr.w
-                        and raw.x == cpr.x
-                        and raw.y == cpr.y
-                        and raw.z == cpr.z
-                    )
-                )
-            ):
-                return self._cachedPhysRot
-            computed = rh.adjustToReferenceWithHmdFlag(raw, is_hmd_head)
-            self._cachedPhysRawRot = raw
-            self._cachedPhysFixGen = fix_gen
-            self._cachedPhysIsHmdHead = is_hmd_head
-            self._cachedPhysRot = computed
-            return computed
-        return rh.getReferenceAdjustedDriftRotationFrom(raw)
-
-    def getAcceleration(self) -> Vector3:
-        # Tracker.kt L653-660
-        acc = self._acceleration
-        if not self.allowReset:
-            return acc
-        if acc.x == 0.0 and acc.y == 0.0 and acc.z == 0.0:
-            return Vector3.NULL
-        op = self.accelPolarityOp
-        local_acc = acc if op == 0 else apply_o24_to_vec3(op, acc)
-        return self.resetsHandler.getReferenceAdjustedAccel(self._rotation, local_acc)
-
-    def getRawAcceleration(self) -> Vector3:
-        # Tracker.kt L666-673
-        acc = self._acceleration
-        if self.allowReset:
-            return self.resetsHandler.getReferenceAdjustedAccel(self._rotation, acc)
-        return acc
-
-    def getRawSensorAcceleration(self) -> Vector3:
-        # Tracker.kt L679
-        return self._acceleration
-
-    def getRawRotation(self) -> Quaternion:
-        # Tracker.kt L685
-        return self._rotation
-
-    def setRotation(self, rotation: Quaternion) -> None:
-        # Tracker.kt L690-699
-        self._rotation = rotation
-
-    def getPosition(self) -> Vector3:
-        return self.position
-
-    def setPosition(self, pos: Vector3) -> None:
-        self.position = pos
-
-    def setAcceleration(self, vec: Vector3) -> None:
-        # Tracker.kt L704-713
-        self._acceleration = vec
-
-    def setVelocity(self, vec: Vector3) -> None:
-        # Tracker.kt L718-720
-        self._velocity = vec if self.allowVelocity else Vector3.NULL
-
-    def getVelocity(self) -> Vector3:
-        # Tracker.kt L725
-        return self._velocity
-
-    def isImu(self) -> bool:
-        # Tracker.kt L737
-        return self.imuType is not None and self.trackerDataType == TrackerDataType.ROTATION
-
-    def isExternalOptical(self) -> bool:
-        return self.isExternal6DofOpticalFlag
-
-    def getMagVector(self) -> Vector3:
-        if self.allowReset:
-            return self.resetsHandler.getReferenceAdjustedAccel(self._rotation, self._magVector)
-        return self._magVector
-
-    def setMagVector(self, vec: Vector3) -> None:
-        self._magVector = vec
-
-    def resetFilteringQuats(self, reference: Quaternion) -> None:
-        # Tracker.kt L764-766
-        self.filteringHandler.resetMovingAverage(self.getAdjustedRotation(), reference)
-
-    def setSleepTime(self, time_ms: int) -> None:
-        self._timeScheduledSleepMs = int(time_ms)
+    def reset_accel_polarity(self) -> None:
+        self._soa.pol_op[self._slot] = np.int8(0)
+        _set_flag_bit(self._soa.flags, self._slot, F_POL_OK, True)
 
 
-class TrackerUtils:
-    """Tracker selection utilities mirroring dev.slimevr.tracking.trackers.TrackerUtils."""
-
-    allBodyPartsButFingers: tuple[int, ...] = (
-        int(BodyPart.HEAD), int(BodyPart.NECK), int(BodyPart.UPPER_CHEST),
-        int(BodyPart.CHEST), int(BodyPart.WAIST), int(BodyPart.HIP),
-        int(BodyPart.LEFT_UPPER_LEG), int(BodyPart.RIGHT_UPPER_LEG),
-        int(BodyPart.LEFT_LOWER_LEG), int(BodyPart.RIGHT_LOWER_LEG),
-        int(BodyPart.LEFT_LOWER_ARM), int(BodyPart.RIGHT_LOWER_ARM),
-        int(BodyPart.LEFT_UPPER_ARM), int(BodyPart.RIGHT_UPPER_ARM),
-        int(BodyPart.LEFT_HAND), int(BodyPart.RIGHT_HAND),
-        int(BodyPart.LEFT_SHOULDER), int(BodyPart.RIGHT_SHOULDER),
-        int(BodyPart.LEFT_FOOT), int(BodyPart.RIGHT_FOOT),
-    )
-
-    allBodyPartsButFingersAndFeets: tuple[int, ...] = (
-        int(BodyPart.HEAD), int(BodyPart.NECK), int(BodyPart.UPPER_CHEST),
-        int(BodyPart.CHEST), int(BodyPart.WAIST), int(BodyPart.HIP),
-        int(BodyPart.LEFT_UPPER_LEG), int(BodyPart.RIGHT_UPPER_LEG),
-        int(BodyPart.LEFT_LOWER_LEG), int(BodyPart.RIGHT_LOWER_LEG),
-        int(BodyPart.LEFT_LOWER_ARM), int(BodyPart.RIGHT_LOWER_ARM),
-        int(BodyPart.LEFT_UPPER_ARM), int(BodyPart.RIGHT_UPPER_ARM),
-        int(BodyPart.LEFT_HAND), int(BodyPart.RIGHT_HAND),
-        int(BodyPart.LEFT_SHOULDER), int(BodyPart.RIGHT_SHOULDER),
-    )
-
-    feetsBodyParts: tuple[int, ...] = (
-        int(BodyPart.LEFT_FOOT),
-        int(BodyPart.RIGHT_FOOT),
-    )
-
-    @staticmethod
-    def getTrackerForSkeleton(
-        allTrackers: Iterable[Tracker], position: TrackerPosition
-    ) -> Optional[Tracker]:
-        # TrackerUtils.kt L18-41
-        first_timed_out: Optional[Tracker] = None
-        for t in allTrackers:
-            if t.trackerPosition == position and (not t.isInternal) and (not t.status.reset):
-                if t.status != TrackerStatus.TIMED_OUT:
-                    return t
-                if first_timed_out is None:
-                    first_timed_out = t
-        return first_timed_out
-
-    @staticmethod
-    def getNonInternalNonImuTrackerForBodyPosition(
-        allTrackers: Iterable[Tracker], position: TrackerPosition
-    ) -> Optional[Tracker]:
-        # TrackerUtils.kt L72-83
-        first_timed_out: Optional[Tracker] = None
-        for t in allTrackers:
-            if (
-                t.trackerPosition == position
-                and (not t.isImu())
-                and (not t.isInternal)
-                and (not t.status.reset)
-            ):
-                if t.status != TrackerStatus.TIMED_OUT:
-                    return t
-                if first_timed_out is None:
-                    first_timed_out = t
-        return first_timed_out
-
-    @staticmethod
-    def getFirstAvailableTracker(*trackers: Optional[Tracker]) -> Optional[Tracker]:
-        # TrackerUtils.kt L93-107
-        for t in trackers:
-            if t is not None:
-                return t
-        return None
+def get_tracker_for_skeleton(trackers: Iterable[Tracker], position: TrackerPosition) -> Optional[Tracker]:
+    first_timed_out: Optional[Tracker] = None
+    for t in trackers:
+        if t.position == position and (not t.is_internal) and (not t.status.reset):
+            if t.status != TrackerStatus.TIMED_OUT: return t
+            if first_timed_out is None: first_timed_out = t
+    return first_timed_out
 
 
-get_tracker_for_skeleton = TrackerUtils.getTrackerForSkeleton
-get_first_available_tracker = TrackerUtils.getFirstAvailableTracker
+def get_non_internal_non_imu_tracker(trackers: Iterable[Tracker], position: TrackerPosition) -> Optional[Tracker]:
+    first_timed_out: Optional[Tracker] = None
+    for t in trackers:
+        if t.position == position and (not t.is_imu) and (not t.is_internal) and (not t.status.reset):
+            if t.status != TrackerStatus.TIMED_OUT: return t
+            if first_timed_out is None: first_timed_out = t
+    return first_timed_out
+
+
+def get_first_available_tracker(*trackers: Optional[Tracker]) -> Optional[Tracker]:
+    for t in trackers:
+        if t is not None: return t
+    return None

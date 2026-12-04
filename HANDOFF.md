@@ -1,11 +1,17 @@
 # Master Handoff - SHARK `alpha/v1` (`0b6adc1a4` + `ref_v3_2` + Phase 39 Canonical Python Reference `shark_py/`)
 
+## December 4 compiled-loop release
+
+The shipping Python replay uses the direct native frame loop. Windows `023041` took 55.27 s at three threads and 87.22 s at one. `065729` took 55.67 s and 71.46 s respectively. Both pairs produced byte-identical pose dumps. Windows pytest passed 66/66, CMU SIL passed 27/27, and calibration passed 19 real and 15 synthetic cases. Equalize, Viewer full replay, repeated in-process replay and `verify-clean` also passed. Independent review closed the test, CLI and scheduling findings.
+
+Spark processed all 28 captures in 181.98 s. The sole regressed KPI row was the documented passive swap-warning count. The raw verifier still reports failure. The known shin step on `074153` also occurs in the pinned Kotlin replay. See the [backlog](BACKLOG.md) for the warning and deferred build work.
+
 **Date:** `2026-12-03 CET` | **Workspace:** `E:\Development\SlimeVR\` (`SlimeVR-Server` + `Inverse Kinematic Heading Recovery\`)
 Read this file + [CODE_MAP.md](CODE_MAP.md) + [engineering_review/AGENT_BRIEF.md](engineering_review/AGENT_BRIEF.md) to orient fast. Full phase history (`Phase 0-39` incl. Wave 1 `ref_v3_2`, Wave 2 `73ed1f5b4`, Wave 2.5 `0b6adc1a4`, & Phase 39 `shark_py/`) and falsified experiments live in [progress.md](progress.md) and [LESSONS_LEARNED.md](LESSONS_LEARNED.md).
 
 ---
 
-## 1. Executive Snapshot (`alpha/v1 @ 0b6adc1a4` + `ref_v3_2` + `shark_py/` Phase 39B)
+## 1. Previous Phase 39B snapshot (`alpha/v1 @ 0b6adc1a4` + `ref_v3_2`)
 
 - **Phase 39 + 39B Canonical Python Reference (`SHARK/shark_py/`, 1-to-1 Mirror of Untouched `SlimeVR-Server @ 0b6adc1a4`):**
   - Permanent `40`-file pure-ASCII package (`97,005` lines, `3.64 MiB`, `0` bytes > 127, `0` Kotlin edits in `SlimeVR-Server/`, `"torch" not in sys.modules` on CPU, lazy CUDA batch offload for `TinyOri` & circular HMM, `user1`/`user2` anonymized only): `shark_py/slimevr/`, `shark_py/shark/`, `shark_py/io/` (`StageProfile` `tic`/`toc`), CLI (`python -m shark_py {replay,equalize,calib-eval,cmu-sil,spike-gate,verify-clean}`), and `shark_py/tests/`. Phase 39B optimized `17` files (`+5,943 / -2,997`, `-1,229` L scratch/wrapper cleanup in `bg_reference_estimator.py`, inlined zero-alloc scalar kinematics/constraints in `bone.py`/`math_quat.py`, vectorized LAPACK/Hillis-Steele/NumPy kernels in `ik_math.py`/`bg_reference_estimator.py`/`blind_tracker_auto_id.py`/`otpe.py`/`auto_heading_recovery.py`, and precompiled struct I/O in `slimebin_feeder.py`) with zero public API changes and zero new package installs; fresh `Model: "pro"` 2-shard PR review + 6 fixes + fresh `Model: "pro"` hunk re-review **`APPROVE (0 P0 / 0 P1)`**.

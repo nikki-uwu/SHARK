@@ -25,10 +25,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.gridspec as gridspec
-import matplotlib.pyplot as plt
 import numpy as np
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -359,6 +355,12 @@ def render_divergence_figure(
         float(t_rel[int(np.argmax(np.abs(err_signed[:, k])))])
         for k in range(9)
     ])
+
+    # Lazy-import matplotlib so headless/viewer consumers stay matplotlib-free
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.gridspec as gridspec
+    import matplotlib.pyplot as plt
 
     # Build figure with GridSpec:
     # Top panel ~35% height; 10 stacked jet heatmaps below with clear section break

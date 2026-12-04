@@ -17,6 +17,8 @@ NIKKI_LISTEN_STORY_AND_REFLECTION.txt
 venv/
 __pycache__/
 *.py[cod]
+*.nbc
+*.nbi
 *.class
 *.jar
 *.ref.npz

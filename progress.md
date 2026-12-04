@@ -1,5 +1,7 @@
 # Project Progress Log - Inverse Kinematic Heading Recovery (`Phase 0 -> alpha/v1`)
 
+On 2026-12-04 the compiled-loop replay check isolated two passive tracker-swap warning differences on `065729`. Their reproduction and release decision are recorded in the [backlog](BACKLOG.md).
+
 Concise internal engineering log covering the full evolution from initial 25 Hz orientation trials to the clean, commercial-safe, Android-safe `SlimeVR-Server` `alpha/v1` (`d43de082e`) stack, `7.64-hr` `18`-capture `etalon/` regression suite, offline 18-bone reference/comparator suite, and offline `M5` `PoseGuard` prototype (`2026-11-27 10:21 CET`). Start at [HANDOFF.md](HANDOFF.md) for the 60-second snapshot, [CODE_MAP.md](CODE_MAP.md) for exact Kotlin/tool line anchors, [DEVELOPMENT_STORY.md](DEVELOPMENT_STORY.md) for plain-English context, and [LESSONS_LEARNED.md](LESSONS_LEARNED.md) for hard rules and failures.
 
 ---
@@ -792,3 +794,11 @@ Ordered to minimize rework and keep every code change diff-gated against a froze
 | Combined `pytest` (`66/66` PASS, `0` failed, `0` warnings) | `134.88 s` | **`60.67 s`** | **`2.22x`** | Rungs 2-3 `12/12` PASS; `Equalize` PASS (`0` diffs, `0.000463 mm`) |
 
 - **Clean Shutdown (Win & Spark):** `verify-clean --json` PASS (`40` files, `0` non-ASCII, `0` scratch tokens, `torch_in_sys_modules=false`, `0` zombies/threads/GPU allocs, Win `78.28 MB` RSS, Spark `:8002` healthy).
+
+## Compiled Python replay verification (2026-12-04 CET)
+
+The compiled frame loop takes per-module state and reuses scratch arrays. On Windows, the profiled `023041` replay took 55.27 s with three threads and 87.22 s with one. Both produced the same 554,261,208-byte pose dump. About 35 s was spent in the frame loop in either run. The three-thread scheduling overlaps the background reference, tracker-swap evaluation and TinyOri work.
+
+The first Spark scan flagged 39 regressed KPI rows. Comparing Python and Kotlin at the first differing background publication showed that the Python runner stamped jobs with the headset guard's recenter counter and validated them against the background estimator's counter. Correcting the stamp brought the maximum applied-heading difference on `072652` from 7.39 to 0.00181 degrees. The regression test exercises both valid publication and rejection after a real generation change.
+
+The next Spark scan covered all 5,992,214 frames in 181.98 s. Of 384 KPI rows, 371 were unchanged, 11 improved, one was a trade-off and one regressed: `065729` had one extra passive-warning frame relative to the frozen summary. The flagged shin step on `074153` also occurs at the same instant in the pinned Kotlin replay and is counted in the frozen baseline. See the [backlog](BACKLOG.md) for the warning discrepancy. This direct-call build is the December 4 release. Windows pytest passed 66/66, CMU SIL passed 27/27, and calibration passed 19 real and 15 synthetic cases. Equalize, the Viewer and repeated in-process replay passed. The separate build-script and fast-recompile prototypes are deferred.

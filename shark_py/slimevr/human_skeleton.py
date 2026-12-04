@@ -1,3706 +1,1746 @@
-# Mirrors SlimeVR-Server @ 0b6adc1a4:
-#   - dev/slimevr/tracking/processor/config/SkeletonConfigOffsets.java
-#   - dev/slimevr/tracking/processor/config/SkeletonConfigToggles.java
-#   - dev/slimevr/tracking/processor/config/SkeletonConfigValues.java
-#   - dev/slimevr/tracking/processor/config/SkeletonConfigManager.kt
-#   - dev/slimevr/tracking/processor/HumanPoseManager.kt (headless subset)
-#   - dev/slimevr/tracking/processor/skeleton/HumanSkeleton.kt
+# Flat SoA 65-bone SkeletonState, HumanSkeleton facade & @njit(nogil=True) kernels (SlimeVR @ 0b6adc1a4).
 
 from __future__ import annotations
 
 import math
 import time
-from enum import Enum
-from typing import Mapping, Optional, Sequence
+from enum import IntEnum
+from typing import Mapping, NamedTuple, Optional, Sequence
 
 import numpy as np
+from numba import njit
 
-from shark_py.slimevr.bone import BodyPart, Bone, BoneType, Constraint, ConstraintType
-from shark_py.slimevr.math_quat import Quaternion, Vector3, _mk_quat
-
-_Q_ID = Quaternion.IDENTITY
-_Q_NULL = Quaternion.NULL
-_sqrt = math.sqrt
-_monotonic_ns = time.monotonic_ns
-from shark_py.slimevr.stay_aligned import (
-    StayAligned,
-    StayAlignedConfig,
-    TrackerSkeleton,
-    stepStayAlignedForSkeleton,
+from shark_py.slimevr.bone import (
+    BONE_IS_UPPER_CHEST, LEFT_FINGER_BONES_15, N_BONES, RIGHT_FINGER_BONES_15,
+    SPINE_LOWER_BONES_12, BodyPart, BoneType, build_default_constraints,
+    build_topology, copy_local_rots_njit, fk_constraints_njit, fk_update_njit,
+    quat_from_neg_y_to_njit, restore_local_rots_njit, set_bone_rot_njit,
+    set_bone_rot_raw_njit, set_bones_rot_batch_njit,
 )
+from shark_py.slimevr.math_quat import qinterp_r_s, qinv_s, qlerp_r_s, qmul_s, qnorm_s, qpow_s
 from shark_py.slimevr.tracker import (
-    Tracker,
-    TrackerDataType,
-    TrackerPosition,
-    TrackerRole,
-    TrackerStatus,
-    TrackerUtils,
-    get_first_available_tracker,
-    get_tracker_for_skeleton,
+    ALL_BODY_PARTS_BUT_FINGERS, F_POS, F_ROT, F_SEND, N_SLOTS, TPOS_TO_SLOT,
+    Tracker, TrackerDataType, TrackerPosition, TrackerSoA, TrackerStatus,
+    _copy_soa_slot, get_first_available_tracker, get_tracker_for_skeleton,
+    make_tracker_soa, tracker_get_adjusted_rot_s_njit,
+    tracker_update_constraint_fix_njit,
 )
 
-_NUM_OM_SLOTS: int = 7  # OnlineMountingEstimator.NUM_SLOTS
+_monotonic_ns = time.monotonic_ns
+_NUM_OM_SLOTS: int = 7
+_PHALANX_SUM: float = 4.6
+_SHARK_BODY_PARTS: frozenset[int] = frozenset((3, 4, 5, 6, 7, 8, 9, 16, 17, 22))
 
+# Lower-body computed tracker indices (matching SkeletonState.comp_pos (5,3) / comp_rot (5,4))
+COMP_HIP: int = 0
+COMP_L_KNEE: int = 1
+COMP_R_KNEE: int = 2
+COMP_L_FOOT: int = 3
+COMP_R_FOOT: int = 4
+N_COMP_LOWER: int = 5
+N_COMP_TOTAL: int = 11
 
-class SkeletonConfigOffsets(Enum):
-    """21 bone length/offset keys and defaults (SkeletonConfigOffsets.java L9-172)."""
-
-    HEAD = (1, "headShift", 0.1, (BoneType.HEAD,))
-    NECK = (2, "neckLength", 0.1, (BoneType.NECK,))
-    UPPER_CHEST = (21, "upperChestLength", 0.16, (BoneType.UPPER_CHEST, BoneType.CHEST_TRACKER))
-    CHEST = (3, "chestLength", 0.16, (BoneType.CHEST, BoneType.CHEST_TRACKER))
-    CHEST_OFFSET = (4, "chestOffset", 0.0, (BoneType.CHEST_TRACKER,))
-    WAIST = (5, "waistLength", 0.20, (BoneType.WAIST,))
-    HIP = (6, "hipLength", 0.04, (BoneType.HIP,))
-    HIP_OFFSET = (7, "hipOffset", 0.0, (BoneType.HIP_TRACKER,))
-    HIPS_WIDTH = (8, "hipsWidth", 0.26, (BoneType.LEFT_HIP, BoneType.RIGHT_HIP))
-    UPPER_LEG = (9, "upperLegLength", 0.42, (BoneType.LEFT_UPPER_LEG, BoneType.RIGHT_UPPER_LEG))
-    LOWER_LEG = (10, "lowerLegLength", 0.50, (BoneType.LEFT_LOWER_LEG, BoneType.RIGHT_LOWER_LEG))
-    FOOT_LENGTH = (11, "footLength", 0.05, (BoneType.LEFT_FOOT, BoneType.RIGHT_FOOT))
-    FOOT_SHIFT = (12, "footShift", -0.05, (BoneType.LEFT_LOWER_LEG, BoneType.RIGHT_LOWER_LEG))
-    SKELETON_OFFSET = (
-        13,
-        "skeletonOffset",
-        0.0,
-        (
-            BoneType.CHEST_TRACKER,
-            BoneType.HIP_TRACKER,
-            BoneType.LEFT_KNEE_TRACKER,
-            BoneType.RIGHT_KNEE_TRACKER,
-            BoneType.LEFT_FOOT_TRACKER,
-            BoneType.RIGHT_FOOT_TRACKER,
-        ),
-    )
-    SHOULDERS_DISTANCE = (
-        14,
-        "shouldersDistance",
-        0.08,
-        (BoneType.LEFT_SHOULDER, BoneType.RIGHT_SHOULDER),
-    )
-    SHOULDERS_WIDTH = (
-        15,
-        "shouldersWidth",
-        0.35,
-        (BoneType.LEFT_SHOULDER, BoneType.RIGHT_SHOULDER),
-    )
-    UPPER_ARM = (16, "upperArmLength", 0.26, (BoneType.LEFT_UPPER_ARM, BoneType.RIGHT_UPPER_ARM))
-    LOWER_ARM = (17, "lowerArmLength", 0.26, (BoneType.LEFT_LOWER_ARM, BoneType.RIGHT_LOWER_ARM))
-    HAND_Y = (18, "handDistanceY", 0.035, (BoneType.LEFT_HAND, BoneType.RIGHT_HAND))
-    HAND_Z = (19, "handDistanceZ", 0.13, (BoneType.LEFT_HAND, BoneType.RIGHT_HAND))
-    ELBOW_OFFSET = (
-        20,
-        "elbowOffset",
-        0.0,
-        (BoneType.LEFT_ELBOW_TRACKER, BoneType.RIGHT_ELBOW_TRACKER),
-    )
-
-    def __init__(
-        self,
-        offset_id: int,
-        config_key: str,
-        default_value: float,
-        affected_offsets: tuple[BoneType, ...],
-    ) -> None:
-        self.id: int = offset_id
-        self.configKey: str = config_key
-        self.defaultValue: float = float(default_value)
-        self.affectedOffsets: tuple[BoneType, ...] = affected_offsets
-
-    @classmethod
-    def getById(cls, offset_id: int) -> Optional[SkeletonConfigOffsets]:
-        return _OFFSETS_BY_ID.get(int(offset_id))
-
-    @classmethod
-    def getByConfigKey(cls, config_key: str) -> Optional[SkeletonConfigOffsets]:
-        return _OFFSETS_BY_KEY.get(config_key)
-
-
-_OFFSETS_BY_ID: dict[int, SkeletonConfigOffsets] = {o.id: o for o in SkeletonConfigOffsets}
-_OFFSETS_BY_KEY: dict[str, SkeletonConfigOffsets] = {
-    o.configKey: o for o in SkeletonConfigOffsets
+# Ordered so indices 0..4 are the 5 lower-body computed trackers (HIP, L_KNEE, R_KNEE, L_FOOT, R_FOOT)
+# and indices 5..10 are the 6 extra computed trackers (HEAD, UCHEST, L_UA, R_UA, L_HAND, R_HAND).
+_COMPUTED_SLOTS: tuple[tuple[int, int], ...] = (
+    (6, 8), (7, 13), (8, 14), (11, 19), (12, 20),
+    (1, 1), (3, 4), (15, 23), (16, 24), (17, 33), (18, 34),
+)
+_COMP_BONES_11: tuple[int, ...] = (8, 13, 14, 19, 20, 1, 4, 23, 24, 33, 34)
+_IMU_POSITIONS: tuple[int, ...] = (6, 5, 4, 7, 8, 9, 10, 15, 16)
+_BONE_TO_TPOS: dict[int, int] = {
+    0: 1, 2: 2, 3: 3, 5: 4, 6: 5, 7: 6, 11: 7, 12: 8, 15: 9, 16: 10,
+    17: 11, 18: 12, 27: 19, 28: 20, 25: 15, 26: 16, 21: 13, 22: 14, 31: 17, 32: 18,
 }
 
+# SkeletonState.i64 scalar indices
+I_N_HEAD_BONES: int = 0
+I_PRE_ARM_MASK: int = 1
+I_WAIST_SLOT: int = 2
+I_HIP_SLOT: int = 3
+N_SKEL_I64: int = 8
 
-class SkeletonConfigToggles(Enum):
-    """12 boolean skeleton toggles and defaults (SkeletonConfigToggles.java L7-54)."""
+# SkeletonState.u8 flag indices
+U_PAUSE_TRACKING: int = 0
+U_PRE_SPINE_SAVED: int = 1
+U_HAS_SPINE: int = 2
+U_HAS_KNEES: int = 3
+U_HAS_WAIST: int = 4
+U_HAS_UPPER_CHEST: int = 5
+U_HAS_SEPARATE_WAIST: int = 6
+U_HAS_LEFT_ARM: int = 7
+U_HAS_RIGHT_ARM: int = 8
+U_HAS_LEFT_FINGERS: int = 9
+U_HAS_RIGHT_FINGERS: int = 10
+U_ASSEMBLED_L_CTRL: int = 11
+U_ASSEMBLED_R_CTRL: int = 12
+U_ENFORCE_C: int = 13
+N_SKEL_U8: int = 16
 
-    EXTENDED_SPINE_MODEL = (1, "Extended spine model", "extendedSpine", True)
-    EXTENDED_PELVIS_MODEL = (2, "Extended pelvis model", "extendedPelvis", True)
-    EXTENDED_KNEE_MODEL = (3, "Extended knee model", "extendedKnee", True)
-    FORCE_ARMS_FROM_HMD = (4, "Force arms from HMD", "forceArmsFromHMD", True)
-    FLOOR_CLIP = (5, "Floor clip", "floorClip", True)
-    SKATING_CORRECTION = (6, "Skating correction", "skatingCorrection", True)
-    TOE_SNAP = (8, "Toe Snap", "toeSnap", False)
-    FOOT_PLANT = (9, "Foot Plant", "footPlant", True)
-    SELF_LOCALIZATION = (10, "Self Localization", "selfLocalization", False)
-    USE_POSITION = (11, "Use Position", "usePosition", True)
-    ENFORCE_CONSTRAINTS = (12, "Enforce Constraints", "enforceConstraints", True)
-    CORRECT_CONSTRAINTS = (13, "Correct Constraints", "correctConstraints", True)
-
-    def __init__(
-        self,
-        toggle_id: int,
-        string_val: str,
-        config_key: str,
-        default_value: bool,
-    ) -> None:
-        self.id: int = toggle_id
-        self.stringVal: str = string_val
-        self.configKey: str = config_key
-        self.defaultValue: bool = bool(default_value)
-
-    @classmethod
-    def getByStringValue(cls, string_val: Optional[str]) -> Optional[SkeletonConfigToggles]:
-        if string_val is None:
-            return None
-        return _TOGGLES_BY_STR.get(string_val.lower())
-
-    @classmethod
-    def getById(cls, toggle_id: int) -> Optional[SkeletonConfigToggles]:
-        return _TOGGLES_BY_ID.get(int(toggle_id))
-
-    @classmethod
-    def getByConfigKey(cls, config_key: str) -> Optional[SkeletonConfigToggles]:
-        return _TOGGLES_BY_KEY.get(config_key)
-
-
-_TOGGLES_BY_ID: dict[int, SkeletonConfigToggles] = {t.id: t for t in SkeletonConfigToggles}
-_TOGGLES_BY_STR: dict[str, SkeletonConfigToggles] = {
-    t.stringVal.lower(): t for t in SkeletonConfigToggles
-}
-_TOGGLES_BY_KEY: dict[str, SkeletonConfigToggles] = {
-    t.configKey: t for t in SkeletonConfigToggles
-}
+OFFSET_DEFAULTS: np.ndarray = np.array([
+    0.1, 0.1, 0.16, 0.16, 0.0, 0.20, 0.04, 0.0, 0.26, 0.42, 0.50,
+    0.05, -0.05, 0.0, 0.08, 0.35, 0.26, 0.26, 0.035, 0.13, 0.0,
+], dtype=np.float64)
+OFFSET_KEYS: tuple[str, ...] = (
+    "headShift", "neckLength", "upperChestLength", "chestLength", "chestOffset", "waistLength",
+    "hipLength", "hipOffset", "hipsWidth", "upperLegLength", "lowerLegLength", "footLength",
+    "footShift", "skeletonOffset", "shouldersDistance", "shouldersWidth", "upperArmLength",
+    "lowerArmLength", "handDistanceY", "handDistanceZ", "elbowOffset",
+)
+TOGGLE_DEFAULTS: np.ndarray = np.array([1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 1, 1], dtype=np.uint8)
+TOGGLE_KEYS: tuple[str, ...] = (
+    "extendedSpine", "extendedPelvis", "extendedKnee", "forceArmsFromHMD", "floorClip", "skatingCorrection",
+    "toeSnap", "footPlant", "selfLocalization", "usePosition", "enforceConstraints", "correctConstraints",
+)
+VALUE_DEFAULTS: np.ndarray = np.array([0.30, 0.30, 0.50, 0.40, 0.25, 0.85, 0.00], dtype=np.float64)
+VALUE_KEYS: tuple[str, ...] = (
+    "waistFromChestHipAveraging", "waistFromChestLegsAveraging", "hipFromChestLegsAveraging",
+    "hipFromWaistLegsAveraging", "hipLegsAveraging", "kneeTrackerAnkleAveraging", "kneeAnkleAveraging",
+)
 
 
-class SkeletonConfigValues(Enum):
-    """7 float averaging ratios and defaults (SkeletonConfigValues.java L7-45)."""
-
-    WAIST_FROM_CHEST_HIP_AVERAGING = (1, "waistFromChestHipAveraging", 0.30)
-    WAIST_FROM_CHEST_LEGS_AVERAGING = (2, "waistFromChestLegsAveraging", 0.30)
-    HIP_FROM_CHEST_LEGS_AVERAGING = (3, "hipFromChestLegsAveraging", 0.50)
-    HIP_FROM_WAIST_LEGS_AVERAGING = (4, "hipFromWaistLegsAveraging", 0.40)
-    HIP_LEGS_AVERAGING = (5, "hipLegsAveraging", 0.25)
-    KNEE_TRACKER_ANKLE_AVERAGING = (6, "kneeTrackerAnkleAveraging", 0.85)
-    KNEE_ANKLE_AVERAGING = (7, "kneeAnkleAveraging", 0.00)
-
-    def __init__(self, value_id: int, config_key: str, default_value: float) -> None:
-        self.id: int = value_id
-        self.configKey: str = config_key
-        self.defaultValue: float = float(default_value)
-
-    @classmethod
-    def getById(cls, value_id: int) -> Optional[SkeletonConfigValues]:
-        return _VALUES_BY_ID.get(int(value_id))
-
-    @classmethod
-    def getByConfigKey(cls, config_key: str) -> Optional[SkeletonConfigValues]:
-        return _VALUES_BY_KEY.get(config_key)
-
-
-_VALUES_BY_ID: dict[int, SkeletonConfigValues] = {v.id: v for v in SkeletonConfigValues}
-_VALUES_BY_KEY: dict[str, SkeletonConfigValues] = {
-    v.configKey: v for v in SkeletonConfigValues
-}
-
-
-class SkeletonConfigManager:
-    """Computes per-bone offsets and manages toggles/values (SkeletonConfigManager.kt)."""
-
-    PHALANX_SUM: float = 4.6
-    DISTAL_RATIO: float = 1.0
-    INTERMEDIATE_RATIO: float = 1.3
-    PROXIMAL_RATIO: float = 2.3
-    FLOOR_OFFSET: float = 0.05
-
-    HEIGHT_OFFSETS: tuple[SkeletonConfigOffsets, ...] = (
-        SkeletonConfigOffsets.NECK,
-        SkeletonConfigOffsets.UPPER_CHEST,
-        SkeletonConfigOffsets.CHEST,
-        SkeletonConfigOffsets.WAIST,
-        SkeletonConfigOffsets.HIP,
-        SkeletonConfigOffsets.UPPER_LEG,
-        SkeletonConfigOffsets.LOWER_LEG,
-    )
-
-    def __init__(
-        self,
-        autoUpdateOffsets: bool = True,
-        humanPoseManager: Optional[HumanPoseManager] = None,
-    ) -> None:
-        self._autoUpdateOffsets: bool = bool(autoUpdateOffsets)
-        self._humanPoseManager: Optional[HumanPoseManager] = humanPoseManager
-        self._configOffsets: dict[SkeletonConfigOffsets, float] = {}
-        self._configToggles: dict[SkeletonConfigToggles, bool] = {}
-        self._configValues: dict[SkeletonConfigValues, float] = {}
-        self._nodeOffsets: dict[BoneType, Vector3] = {}
-
-        self.userHeightFromOffsets: float = self._calculate_user_height()
-        self.userNeckHeightFromOffsets: float = self.userHeightFromOffsets
-
-        if self._humanPoseManager is None or self._humanPoseManager.isSkeletonPresent:
-            self.updateSettingsInSkeleton()
-            if self._autoUpdateOffsets:
-                self.computeAllNodeOffsets()
-
-    def updateSettingsInSkeleton(self) -> None:
-        if self._humanPoseManager is None:
-            return
-        for cfg in SkeletonConfigToggles:
-            self._humanPoseManager.updateToggleState(
-                cfg, self._configToggles.get(cfg, cfg.defaultValue)
-            )
-        for cfg in SkeletonConfigValues:
-            self._humanPoseManager.updateValueState(
-                cfg, self._configValues.get(cfg, cfg.defaultValue)
-            )
-
-    def updateNodeOffsetsInSkeleton(self) -> None:
-        if self._humanPoseManager is None:
-            return
-        for bt in BoneType:
-            off = self._nodeOffsets.get(bt)
-            if off is not None:
-                self._humanPoseManager.updateNodeOffset(bt, off)
-
-    def setOffset(
-        self,
-        config: SkeletonConfigOffsets,
-        newValue: Optional[float],
-        computeOffsets: bool = True,
-    ) -> None:
-        if newValue is not None:
-            self._configOffsets[config] = float(newValue)
-        else:
-            self._configOffsets.pop(config, None)
-
-        if computeOffsets and self._autoUpdateOffsets:
-            for bt in config.affectedOffsets:
-                self.computeNodeOffset(bt)
-
-        self.userHeightFromOffsets = self._calculate_user_height()
-        self.userNeckHeightFromOffsets = self.userHeightFromOffsets - self.getOffset(
-            SkeletonConfigOffsets.NECK
-        )
-
-    def getOffset(self, config: Optional[SkeletonConfigOffsets]) -> float:
-        if config is None:
-            return 0.0
-        return self._configOffsets.get(config, config.defaultValue)
-
-    def setOffsets(
-        self,
-        configOffsets: Optional[Mapping[SkeletonConfigOffsets, float]],
-        computeOffsets: bool = True,
-    ) -> None:
-        if configOffsets is not None:
-            for key, value in configOffsets.items():
-                self.setOffset(key, value, computeOffsets=False)
-        if computeOffsets and self._autoUpdateOffsets:
-            self.computeAllNodeOffsets()
-
-    def setToggle(
-        self, config: SkeletonConfigToggles, newValue: Optional[bool]
-    ) -> None:
-        if newValue is not None:
-            self._configToggles[config] = bool(newValue)
-        else:
-            self._configToggles.pop(config, None)
-        if self._humanPoseManager is not None:
-            self._humanPoseManager.updateToggleState(
-                config, config.defaultValue if newValue is None else bool(newValue)
-            )
-
-    def getToggle(self, config: Optional[SkeletonConfigToggles]) -> bool:
-        if config is None:
-            return False
-        return self._configToggles.get(config, config.defaultValue)
-
-    def setValue(
-        self, config: SkeletonConfigValues, newValue: Optional[float]
-    ) -> None:
-        if newValue is not None:
-            self._configValues[config] = float(newValue)
-        else:
-            self._configValues.pop(config, None)
-        if self._humanPoseManager is not None:
-            self._humanPoseManager.updateValueState(
-                config, config.defaultValue if newValue is None else float(newValue)
-            )
-
-    def getValue(self, config: Optional[SkeletonConfigValues]) -> float:
-        if config is None:
-            return 0.0
-        return self._configValues.get(config, config.defaultValue)
-
-    def getNodeOffset(self, boneType: BoneType) -> Vector3:
-        return self._nodeOffsets.get(boneType, Vector3.NULL)
-
-    def _calculate_user_height(self) -> float:
-        return sum(self.getOffset(o) for o in self.HEIGHT_OFFSETS)
-
-    def _set_node_offset(self, nodeOffset: BoneType, x: float, y: float, z: float) -> None:
-        offset = Vector3(x, y, z)
-        self._nodeOffsets[nodeOffset] = offset
-        if self._humanPoseManager is not None:
-            self._humanPoseManager.updateNodeOffset(nodeOffset, offset)
-
-    @classmethod
-    def _phalanx_length_divider(cls, thirdOfTotal: float, ratio: float) -> float:
-        phalanx_total = thirdOfTotal * 3.0
-        unit = phalanx_total / cls.PHALANX_SUM
-        return unit * ratio
-
-    def computeNodeOffset(self, nodeOffset: BoneType) -> None:
-        # SkeletonConfigManager.kt L181-393
-        O = SkeletonConfigOffsets
-        B = BoneType
-        if nodeOffset == B.HEAD:
-            self._set_node_offset(nodeOffset, 0.0, 0.0, self.getOffset(O.HEAD))
-        elif nodeOffset == B.NECK:
-            self._set_node_offset(nodeOffset, 0.0, -self.getOffset(O.NECK), 0.0)
-        elif nodeOffset == B.UPPER_CHEST:
-            self._set_node_offset(nodeOffset, 0.0, -self.getOffset(O.UPPER_CHEST), 0.0)
-        elif nodeOffset == B.CHEST_TRACKER:
-            self._set_node_offset(
-                nodeOffset,
-                0.0,
-                -self.getOffset(O.CHEST_OFFSET) - self.getOffset(O.CHEST),
-                -self.getOffset(O.SKELETON_OFFSET),
-            )
-        elif nodeOffset == B.CHEST:
-            self._set_node_offset(nodeOffset, 0.0, -self.getOffset(O.CHEST), 0.0)
-        elif nodeOffset == B.WAIST:
-            self._set_node_offset(nodeOffset, 0.0, -self.getOffset(O.WAIST), 0.0)
-        elif nodeOffset == B.HIP:
-            self._set_node_offset(nodeOffset, 0.0, -self.getOffset(O.HIP), 0.0)
-        elif nodeOffset == B.HIP_TRACKER:
-            self._set_node_offset(
-                nodeOffset,
-                0.0,
-                -self.getOffset(O.HIP_OFFSET),
-                -self.getOffset(O.SKELETON_OFFSET),
-            )
-        elif nodeOffset == B.LEFT_HIP:
-            self._set_node_offset(nodeOffset, -self.getOffset(O.HIPS_WIDTH) / 2.0, 0.0, 0.0)
-        elif nodeOffset == B.RIGHT_HIP:
-            self._set_node_offset(nodeOffset, self.getOffset(O.HIPS_WIDTH) / 2.0, 0.0, 0.0)
-        elif nodeOffset in (B.LEFT_UPPER_LEG, B.RIGHT_UPPER_LEG):
-            self._set_node_offset(nodeOffset, 0.0, -self.getOffset(O.UPPER_LEG), 0.0)
-        elif nodeOffset in (
-            B.LEFT_KNEE_TRACKER,
-            B.RIGHT_KNEE_TRACKER,
-            B.LEFT_FOOT_TRACKER,
-            B.RIGHT_FOOT_TRACKER,
-        ):
-            self._set_node_offset(nodeOffset, 0.0, 0.0, -self.getOffset(O.SKELETON_OFFSET))
-        elif nodeOffset in (B.LEFT_LOWER_LEG, B.RIGHT_LOWER_LEG):
-            self._set_node_offset(
-                nodeOffset,
-                0.0,
-                -self.getOffset(O.LOWER_LEG),
-                -self.getOffset(O.FOOT_SHIFT),
-            )
-        elif nodeOffset in (B.LEFT_FOOT, B.RIGHT_FOOT):
-            self._set_node_offset(nodeOffset, 0.0, 0.0, -self.getOffset(O.FOOT_LENGTH))
-        elif nodeOffset in (B.LEFT_UPPER_SHOULDER, B.RIGHT_UPPER_SHOULDER):
-            self._set_node_offset(nodeOffset, 0.0, 0.0, 0.0)
-        elif nodeOffset == B.LEFT_SHOULDER:
-            self._set_node_offset(
-                nodeOffset,
-                -self.getOffset(O.SHOULDERS_WIDTH) / 2.0,
-                -self.getOffset(O.SHOULDERS_DISTANCE),
-                0.0,
-            )
-        elif nodeOffset == B.RIGHT_SHOULDER:
-            self._set_node_offset(
-                nodeOffset,
-                self.getOffset(O.SHOULDERS_WIDTH) / 2.0,
-                -self.getOffset(O.SHOULDERS_DISTANCE),
-                0.0,
-            )
-        elif nodeOffset in (B.LEFT_UPPER_ARM, B.RIGHT_UPPER_ARM):
-            self._set_node_offset(nodeOffset, 0.0, -self.getOffset(O.UPPER_ARM), 0.0)
-        elif nodeOffset in (B.LEFT_LOWER_ARM, B.RIGHT_LOWER_ARM):
-            self._set_node_offset(nodeOffset, 0.0, -self.getOffset(O.LOWER_ARM), 0.0)
-        elif nodeOffset in (B.LEFT_HAND, B.RIGHT_HAND):
-            self._set_node_offset(
-                nodeOffset, 0.0, -self.getOffset(O.HAND_Y), -self.getOffset(O.HAND_Z)
-            )
-        elif nodeOffset in (B.LEFT_ELBOW_TRACKER, B.RIGHT_ELBOW_TRACKER):
-            self._set_node_offset(nodeOffset, 0.0, -self.getOffset(O.ELBOW_OFFSET), 0.0)
-        elif nodeOffset in (B.LEFT_THUMB_METACARPAL, B.RIGHT_THUMB_METACARPAL):
-            seg_y = self._phalanx_length_divider(
-                self.getOffset(O.HAND_Y) * 0.2, self.PROXIMAL_RATIO
-            )
-            self._set_node_offset(nodeOffset, 0.0, -seg_y, -(seg_y * 0.5))
-        elif nodeOffset in (B.LEFT_THUMB_PROXIMAL, B.RIGHT_THUMB_PROXIMAL):
-            seg_y = self._phalanx_length_divider(
-                self.getOffset(O.HAND_Y) * 0.2, self.INTERMEDIATE_RATIO
-            )
-            self._set_node_offset(nodeOffset, 0.0, -seg_y, -(seg_y * 0.5))
-        elif nodeOffset in (B.LEFT_THUMB_DISTAL, B.RIGHT_THUMB_DISTAL):
-            seg_y = self._phalanx_length_divider(
-                self.getOffset(O.HAND_Y) * 0.2, self.DISTAL_RATIO
-            )
-            self._set_node_offset(nodeOffset, 0.0, -seg_y, -(seg_y * 0.5))
-        elif nodeOffset in (B.LEFT_INDEX_PROXIMAL, B.RIGHT_INDEX_PROXIMAL):
-            self._set_node_offset(
-                nodeOffset,
-                0.0,
-                -self._phalanx_length_divider(
-                    self.getOffset(O.HAND_Y) * 0.25, self.PROXIMAL_RATIO
-                ),
-                0.0,
-            )
-        elif nodeOffset in (B.LEFT_INDEX_INTERMEDIATE, B.RIGHT_INDEX_INTERMEDIATE):
-            self._set_node_offset(
-                nodeOffset,
-                0.0,
-                -self._phalanx_length_divider(
-                    self.getOffset(O.HAND_Y) * 0.25, self.INTERMEDIATE_RATIO
-                ),
-                0.0,
-            )
-        elif nodeOffset in (B.LEFT_INDEX_DISTAL, B.RIGHT_INDEX_DISTAL):
-            self._set_node_offset(
-                nodeOffset,
-                0.0,
-                -self._phalanx_length_divider(
-                    self.getOffset(O.HAND_Y) * 0.25, self.DISTAL_RATIO
-                ),
-                0.0,
-            )
-        elif nodeOffset in (B.LEFT_MIDDLE_PROXIMAL, B.RIGHT_MIDDLE_PROXIMAL):
-            self._set_node_offset(
-                nodeOffset,
-                0.0,
-                -self._phalanx_length_divider(
-                    self.getOffset(O.HAND_Y) * 0.3, self.PROXIMAL_RATIO
-                ),
-                0.0,
-            )
-        elif nodeOffset in (B.LEFT_MIDDLE_INTERMEDIATE, B.RIGHT_MIDDLE_INTERMEDIATE):
-            self._set_node_offset(
-                nodeOffset,
-                0.0,
-                -self._phalanx_length_divider(
-                    self.getOffset(O.HAND_Y) * 0.3, self.INTERMEDIATE_RATIO
-                ),
-                0.0,
-            )
-        elif nodeOffset in (B.LEFT_MIDDLE_DISTAL, B.RIGHT_MIDDLE_DISTAL):
-            self._set_node_offset(
-                nodeOffset,
-                0.0,
-                -self._phalanx_length_divider(
-                    self.getOffset(O.HAND_Y) * 0.3, self.DISTAL_RATIO
-                ),
-                0.0,
-            )
-        elif nodeOffset in (B.LEFT_RING_PROXIMAL, B.RIGHT_RING_PROXIMAL):
-            self._set_node_offset(
-                nodeOffset,
-                0.0,
-                -self._phalanx_length_divider(
-                    self.getOffset(O.HAND_Y) * 0.28, self.PROXIMAL_RATIO
-                ),
-                0.0,
-            )
-        elif nodeOffset in (B.LEFT_RING_INTERMEDIATE, B.RIGHT_RING_INTERMEDIATE):
-            self._set_node_offset(
-                nodeOffset,
-                0.0,
-                -self._phalanx_length_divider(
-                    self.getOffset(O.HAND_Y) * 0.28, self.INTERMEDIATE_RATIO
-                ),
-                0.0,
-            )
-        elif nodeOffset in (B.LEFT_RING_DISTAL, B.RIGHT_RING_DISTAL):
-            self._set_node_offset(
-                nodeOffset,
-                0.0,
-                -self._phalanx_length_divider(
-                    self.getOffset(O.HAND_Y) * 0.28, self.DISTAL_RATIO
-                ),
-                0.0,
-            )
-        elif nodeOffset in (B.LEFT_LITTLE_PROXIMAL, B.RIGHT_LITTLE_PROXIMAL):
-            self._set_node_offset(
-                nodeOffset,
-                0.0,
-                -self._phalanx_length_divider(
-                    self.getOffset(O.HAND_Y) * 0.2, self.PROXIMAL_RATIO
-                ),
-                0.0,
-            )
-        elif nodeOffset in (B.LEFT_LITTLE_INTERMEDIATE, B.RIGHT_LITTLE_INTERMEDIATE):
-            self._set_node_offset(
-                nodeOffset,
-                0.0,
-                -self._phalanx_length_divider(
-                    self.getOffset(O.HAND_Y) * 0.2, self.INTERMEDIATE_RATIO
-                ),
-                0.0,
-            )
-        elif nodeOffset in (B.LEFT_LITTLE_DISTAL, B.RIGHT_LITTLE_DISTAL):
-            self._set_node_offset(
-                nodeOffset,
-                0.0,
-                -self._phalanx_length_divider(
-                    self.getOffset(O.HAND_Y) * 0.2, self.DISTAL_RATIO
-                ),
-                0.0,
-            )
-
-    def computeAllNodeOffsets(self) -> None:
-        for bt in BoneType:
-            self.computeNodeOffset(bt)
-
-
-class HumanPoseManager:
-    """Headless facade bridging SkeletonConfigManager and HumanSkeleton (HumanPoseManager.kt)."""
-
-    def __init__(
-        self,
-        trackers: Optional[Sequence[Tracker]] = None,
-        offsetConfigs: Optional[Mapping[SkeletonConfigOffsets, float]] = None,
-        altOffsetConfigs: Optional[Mapping[SkeletonConfigOffsets, float]] = None,
-        *,
-        _create_skeleton: bool = True,
-    ) -> None:
-        self.server: Optional[object] = None
-        self.computedTrackers: list[Tracker] = []
-        self._next_local_tracker_id: int = 1000
-        self.skeleton: Optional[HumanSkeleton] = None
-        self.skeletonConfigManager: SkeletonConfigManager = SkeletonConfigManager(
-            autoUpdateOffsets=True, humanPoseManager=self
-        )
-        self._initialize_computed_human_pose_trackers()
-
-        if _create_skeleton:
-            self.skeleton = HumanSkeleton(self, trackers=trackers)
-            if altOffsetConfigs is not None:
-                self.skeletonConfigManager.setOffsets(altOffsetConfigs)
-            if offsetConfigs is not None:
-                self.skeletonConfigManager.setOffsets(offsetConfigs)
-            else:
-                self.skeletonConfigManager.computeAllNodeOffsets()
-            self.skeletonConfigManager.updateSettingsInSkeleton()
-
+class _OffBase(IntEnum):
     @property
-    def isSkeletonPresent(self) -> bool:
-        return self.skeleton is not None
+    def config_key(self) -> str: return OFFSET_KEYS[self]
+    @property
+    def default_value(self) -> float: return float(OFFSET_DEFAULTS[self])
 
-    def _make_computed_tracker(
-        self, name: str, display: str, pos: TrackerPosition
-    ) -> Tracker:
-        tid = self._next_local_tracker_id
-        self._next_local_tracker_id += 1
-        return Tracker(
-            device=None,
-            id=tid,
-            name=name,
-            displayName=display,
-            trackerPosition=pos,
-            hasPosition=True,
-            hasRotation=True,
-            isInternal=True,
-            isComputed=True,
-            allowFiltering=False,
-            trackRotDirection=False,
-            status=TrackerStatus.OK,
-        )
 
-    def _initialize_computed_human_pose_trackers(self) -> None:
-        # HumanPoseManager.kt L134-224
-        specs = (
-            ("human://HEAD", "Computed head", TrackerPosition.HEAD),
-            ("human://CHEST", "Computed chest", TrackerPosition.UPPER_CHEST),
-            ("human://WAIST", "Computed hip", TrackerPosition.HIP),
-            ("human://LEFT_KNEE", "Computed left knee", TrackerPosition.LEFT_UPPER_LEG),
-            ("human://RIGHT_KNEE", "Computed right knee", TrackerPosition.RIGHT_UPPER_LEG),
-            ("human://LEFT_FOOT", "Computed left foot", TrackerPosition.LEFT_FOOT),
-            ("human://RIGHT_FOOT", "Computed right foot", TrackerPosition.RIGHT_FOOT),
-            ("human://LEFT_ELBOW", "Computed left elbow", TrackerPosition.LEFT_UPPER_ARM),
-            ("human://RIGHT_ELBOW", "Computed right elbow", TrackerPosition.RIGHT_UPPER_ARM),
-            ("human://LEFT_HAND", "Computed left hand", TrackerPosition.LEFT_HAND),
-            ("human://RIGHT_HAND", "Computed right hand", TrackerPosition.RIGHT_HAND),
-        )
-        for name, display, pos in specs:
-            self.computedTrackers.append(self._make_computed_tracker(name, display, pos))
+class _TogBase(IntEnum):
+    @property
+    def config_key(self) -> str: return TOGGLE_KEYS[self]
+    @property
+    def default_value(self) -> bool: return bool(TOGGLE_DEFAULTS[self])
 
-    def getOffset(self, config: SkeletonConfigOffsets) -> float:
-        return self.skeletonConfigManager.getOffset(config)
 
-    def setOffset(
-        self,
-        config: SkeletonConfigOffsets,
-        newValue: Optional[float],
-        computeOffsets: bool = True,
-    ) -> None:
-        self.skeletonConfigManager.setOffset(config, newValue, computeOffsets)
+class _ValBase(IntEnum):
+    @property
+    def config_key(self) -> str: return VALUE_KEYS[self]
+    @property
+    def default_value(self) -> float: return float(VALUE_DEFAULTS[self])
 
-    def setOffsets(
-        self,
-        configOffsets: Optional[Mapping[SkeletonConfigOffsets, float]],
-        computeOffsets: bool = True,
-    ) -> None:
-        self.skeletonConfigManager.setOffsets(configOffsets, computeOffsets)
 
-    def getToggle(self, config: SkeletonConfigToggles) -> bool:
-        return self.skeletonConfigManager.getToggle(config)
+SkeletonConfigOffsets = _OffBase("SkeletonConfigOffsets", [
+    "HEAD", "NECK", "UPPER_CHEST", "CHEST", "CHEST_OFFSET", "WAIST", "HIP", "HIP_OFFSET",
+    "HIPS_WIDTH", "UPPER_LEG", "LOWER_LEG", "FOOT_LENGTH", "FOOT_SHIFT", "SKELETON_OFFSET",
+    "SHOULDERS_DISTANCE", "SHOULDERS_WIDTH", "UPPER_ARM", "LOWER_ARM", "HAND_Y", "HAND_Z", "ELBOW_OFFSET",
+], start=0)
+SkeletonConfigToggles = _TogBase("SkeletonConfigToggles", [
+    "EXTENDED_SPINE_MODEL", "EXTENDED_PELVIS_MODEL", "EXTENDED_KNEE_MODEL", "FORCE_ARMS_FROM_HMD",
+    "FLOOR_CLIP", "SKATING_CORRECTION", "TOE_SNAP", "FOOT_PLANT",
+    "SELF_LOCALIZATION", "USE_POSITION", "ENFORCE_CONSTRAINTS", "CORRECT_CONSTRAINTS",
+], start=0)
+SkeletonConfigValues = _ValBase("SkeletonConfigValues", [
+    "WAIST_FROM_CHEST_HIP_AVERAGING", "WAIST_FROM_CHEST_LEGS_AVERAGING", "HIP_FROM_CHEST_LEGS_AVERAGING",
+    "HIP_FROM_WAIST_LEGS_AVERAGING", "HIP_LEGS_AVERAGING", "KNEE_TRACKER_ANKLE_AVERAGING", "KNEE_ANKLE_AVERAGING",
+], start=0)
+OFFSET_BY_KEY: dict[str, SkeletonConfigOffsets] = {k: SkeletonConfigOffsets(i) for i, k in enumerate(OFFSET_KEYS)}
+TOGGLE_BY_KEY: dict[str, SkeletonConfigToggles] = {k: SkeletonConfigToggles(i) for i, k in enumerate(TOGGLE_KEYS)}
+VALUE_BY_KEY: dict[str, SkeletonConfigValues] = {k: SkeletonConfigValues(i) for i, k in enumerate(VALUE_KEYS)}
 
-    def setToggle(
-        self, config: SkeletonConfigToggles, newValue: Optional[bool]
-    ) -> None:
-        self.skeletonConfigManager.setToggle(config, newValue)
 
-    def getValue(self, config: SkeletonConfigValues) -> float:
-        return self.skeletonConfigManager.getValue(config)
+class SkeletonState(NamedTuple):
+    """Numba-native flat SoA for the 65-bone SlimeVR HumanSkeleton (C-contiguous arrays only)."""
+    bone_local_rot: np.ndarray     # (65, 4) float64
+    bone_rot_offset: np.ndarray    # (65, 4) float64
+    bone_global_rot: np.ndarray    # (65, 4) float64
+    bone_head: np.ndarray          # (65, 3) float64
+    bone_tail: np.ndarray          # (65, 3) float64
+    bone_local_pos: np.ndarray     # (65, 3) float64
+    bone_len: np.ndarray           # (65,) float64
+    bone_parent: np.ndarray        # (65,) int32
+    bone_order: np.ndarray         # (65,) int32
+    bone_attach: np.ndarray        # (65,) int8
+    bone_ctype: np.ndarray         # (65,) int8
+    bone_is_uc: np.ndarray         # (65,) bool_
+    cparams: np.ndarray            # (65, 8) float64
+    pre_spine_rot: np.ndarray      # (12, 4) float64
+    pre_arm_rot: np.ndarray        # (12, 4) float64
+    spine_save_idx: np.ndarray     # (12,) int32
+    corr_idx: np.ndarray           # (65,) int32
+    corr_delta: np.ndarray         # (65, 4) float64
+    comp_pos: np.ndarray           # (5, 3) float64  [HIP, L_KNEE, R_KNEE, L_FOOT, R_FOOT]
+    comp_rot: np.ndarray           # (5, 4) float64  [HIP, L_KNEE, R_KNEE, L_FOOT, R_FOOT]
+    comp_extra_pos: np.ndarray     # (6, 3) float64  [HEAD, UCHEST, L_UA, R_UA, L_HAND, R_HAND]
+    comp_extra_rot: np.ndarray     # (6, 4) float64  [HEAD, UCHEST, L_UA, R_UA, L_HAND, R_HAND]
+    comp_raw_rot: np.ndarray       # (11, 4) float64
+    comp_vel: np.ndarray           # (11, 3) float64
+    comp_prev_pos: np.ndarray      # (11, 3) float64
+    comp_prev_ns: np.ndarray       # (11,) int64
+    comp_last_ns: np.ndarray       # (11,) int64
+    comp_prev_nom_ns: np.ndarray   # (11,) int64
+    comp_last_upd_ms: np.ndarray   # (11,) int64
+    comp_nom_ms: np.ndarray        # (11,) float64
+    comp_present: np.ndarray       # (11,) uint8
+    offsets: np.ndarray            # (21,) float64
+    values: np.ndarray             # (7,) float64
+    toggles: np.ndarray            # (12,) uint8
+    pos_slot_map: np.ndarray       # (51,) int32
+    om_w7: np.ndarray              # (7,) float64
+    om_y7: np.ndarray              # (7,) float64
+    k9_eff_scratch: np.ndarray     # (9, 4) float64
+    i64: np.ndarray                # (8,) int64
+    u8: np.ndarray                 # (16,) uint8
 
-    def setValue(
-        self, config: SkeletonConfigValues, newValue: Optional[float]
-    ) -> None:
-        self.skeletonConfigManager.setValue(config, newValue)
 
-    def computeNodeOffset(self, boneType: BoneType) -> None:
-        self.skeletonConfigManager.computeNodeOffset(boneType)
+def _make_skeleton_state_with_comp_soa(comp_soa: Optional[TrackerSoA] = None) -> tuple[SkeletonState, TrackerSoA]:
+    """Allocate a clean C-contiguous SkeletonState backed by an 11-slot computed TrackerSoA."""
+    csoa = make_tracker_soa(N_COMP_TOTAL) if comp_soa is None else comp_soa
+    bone_local_rot = np.zeros((N_BONES, 4), dtype=np.float64); bone_local_rot[:, 0] = 1.0
+    bone_rot_offset = np.zeros((N_BONES, 4), dtype=np.float64); bone_rot_offset[:, 0] = 1.0
+    bone_global_rot = np.zeros((N_BONES, 4), dtype=np.float64); bone_global_rot[:, 0] = 1.0
+    ctype, cparams = build_default_constraints()
+    parent, attach, order, n_head = build_topology(False, False)
+    i64 = np.zeros(N_SKEL_I64, dtype=np.int64)
+    i64[I_N_HEAD_BONES] = int(n_head)
+    u8 = np.zeros(N_SKEL_U8, dtype=np.uint8)
+    u8[U_ENFORCE_C] = np.uint8(TOGGLE_DEFAULTS[10])
+    state = SkeletonState(
+        bone_local_rot=bone_local_rot,
+        bone_rot_offset=bone_rot_offset,
+        bone_global_rot=bone_global_rot,
+        bone_head=np.zeros((N_BONES, 3), dtype=np.float64),
+        bone_tail=np.zeros((N_BONES, 3), dtype=np.float64),
+        bone_local_pos=np.zeros((N_BONES, 3), dtype=np.float64),
+        bone_len=np.zeros(N_BONES, dtype=np.float64),
+        bone_parent=np.ascontiguousarray(parent, dtype=np.int32),
+        bone_order=np.ascontiguousarray(order, dtype=np.int32),
+        bone_attach=np.ascontiguousarray(attach, dtype=np.int8),
+        bone_ctype=np.ascontiguousarray(ctype, dtype=np.int8),
+        bone_is_uc=np.ascontiguousarray(BONE_IS_UPPER_CHEST.copy(), dtype=np.bool_),
+        cparams=np.ascontiguousarray(cparams, dtype=np.float64),
+        pre_spine_rot=np.zeros((12, 4), dtype=np.float64),
+        pre_arm_rot=np.zeros((12, 4), dtype=np.float64),
+        spine_save_idx=np.ascontiguousarray(SPINE_LOWER_BONES_12.copy(), dtype=np.int32),
+        corr_idx=np.zeros(N_BONES, dtype=np.int32),
+        corr_delta=np.zeros((N_BONES, 4), dtype=np.float64),
+        comp_pos=csoa.pos[:N_COMP_LOWER],
+        comp_rot=csoa.rot[:N_COMP_LOWER],
+        comp_extra_pos=csoa.pos[N_COMP_LOWER:],
+        comp_extra_rot=csoa.rot[N_COMP_LOWER:],
+        comp_raw_rot=csoa.raw_rot,
+        comp_vel=csoa.vel,
+        comp_prev_pos=csoa.vel_prev_pos,
+        comp_prev_ns=csoa.vel_prev_ns,
+        comp_last_ns=csoa.last_ns,
+        comp_prev_nom_ns=csoa.prev_nom_ns,
+        comp_last_upd_ms=csoa.last_upd_ms,
+        comp_nom_ms=csoa.nom_dt_ms,
+        comp_present=np.ones(N_COMP_TOTAL, dtype=np.uint8),
+        offsets=OFFSET_DEFAULTS.copy(),
+        values=VALUE_DEFAULTS.copy(),
+        toggles=TOGGLE_DEFAULTS.copy(),
+        pos_slot_map=np.full(51, -1, dtype=np.int32),
+        om_w7=np.ones(_NUM_OM_SLOTS, dtype=np.float64),
+        om_y7=np.zeros(_NUM_OM_SLOTS, dtype=np.float64),
+        k9_eff_scratch=np.zeros((9, 4), dtype=np.float64),
+        i64=i64,
+        u8=u8,
+    )
+    return state, csoa
 
-    def updateNodeOffset(self, boneType: BoneType, offset: Vector3) -> None:
-        if self.skeleton is not None:
-            self.skeleton.updateNodeOffset(boneType, offset)
 
-    def updateToggleState(
-        self, configToggle: SkeletonConfigToggles, newValue: bool
-    ) -> None:
-        if self.skeleton is not None:
-            self.skeleton.updateToggleState(configToggle, newValue)
+def make_skeleton_state() -> SkeletonState:
+    """Allocate a standalone C-contiguous SkeletonState for @njit pipelines."""
+    state, _ = _make_skeleton_state_with_comp_soa()
+    compute_all_node_offsets_njit(state.offsets, False, False, False, state.bone_len, state.bone_rot_offset)
+    return state
 
-    def updateValueState(
-        self, configValue: SkeletonConfigValues, newValue: float
-    ) -> None:
-        if self.skeleton is not None:
-            self.skeleton.updateValueState(configValue, newValue)
 
-    def updateNodeOffsetsInSkeleton(self) -> None:
-        self.skeletonConfigManager.updateNodeOffsetsInSkeleton()
+@njit(nogil=True, cache=True)
+def _proj_y_unit_s(w: float, x: float, y: float, z: float):
+    m = math.sqrt(w * w + y * y)
+    return (0.0, 0.0, 0.0, 0.0) if m == 0.0 else (w / m, 0.0, y / m, 0.0)
 
-    def checkTrackersRequiringReset(self) -> None:
-        pass
+
+@njit(nogil=True, cache=True)
+def _qinterp_q_s(aw: float, ax: float, ay: float, az: float, bw: float, bx: float, by: float, bz: float, t: float):
+    if t == 0.0:
+        return aw, ax, ay, az
+    if t == 1.0:
+        return bw, bx, by, bz
+    if t < 0.5:
+        iw, ix, iy, iz = qinv_s(aw, ax, ay, az)
+        dw, dx, dy, dz = qmul_s(bw, bx, by, bz, iw, ix, iy, iz)
+        pw, px, py, pz = qpow_s(dw, dx, dy, dz, t)
+        return qmul_s(pw, px, py, pz, aw, ax, ay, az)
+    iw, ix, iy, iz = qinv_s(bw, bx, by, bz)
+    dw, dx, dy, dz = qmul_s(aw, ax, ay, az, iw, ix, iy, iz)
+    pw, px, py, pz = qpow_s(dw, dx, dy, dz, 1.0 - t)
+    return qmul_s(pw, px, py, pz, bw, bx, by, bz)
+
+
+@njit(nogil=True, cache=True)
+def extended_knee_yaw_roll_njit(kw: float, kx: float, ky: float, kz: float, aw: float, ax: float, ay: float, az: float):
+    klsq = kw * kw + kx * kx + ky * ky + kz * kz
+    if klsq == 0.0:
+        return 0.0, 0.0, 0.0, 0.0
+    rw, rx, ry, rz = qmul_s(kw / klsq, -kx / klsq, -ky / klsq, -kz / klsq, aw, ax, ay, az)
+    krw, krx, kry, krz = qmul_s(kw, kx, ky, kz, rw, rx, ry, rz)
+    cx = -rx
+    return qnorm_s(krw * rw - krx * cx, krx * rw + krw * cx, kry * rw + krz * cx, krz * rw - kry * cx)
+
+
+@njit(nogil=True, cache=True)
+def extended_pelvis_yaw_roll_njit(
+    lw: float, lx: float, ly: float, lz: float,
+    rw0: float, rx0: float, ry0: float, rz0: float,
+    hw: float, hx: float, hy: float, hz: float,
+):
+    if (rw0 * lw + rx0 * lx + ry0 * ly + rz0 * lz) < 0.0:
+        aw, ax, ay, az = lw - rw0, lx - rx0, ly - ry0, lz - rz0
+    else:
+        aw, ax, ay, az = lw + rw0, lx + rx0, ly + ry0, lz + rz0
+    hlsq = hw * hw + hx * hx + hy * hy + hz * hz
+    if hlsq == 0.0:
+        return 0.0, 0.0, 0.0, 0.0
+    rw, rx, ry, rz = qmul_s(hw / hlsq, -hx / hlsq, -hy / hlsq, -hz / hlsq, aw, ax, ay, az)
+    hrw, hrx, hry, hrz = qmul_s(hw, hx, hy, hz, rw, rx, ry, rz)
+    cx = -rx
+    return qnorm_s(hrw * rw - hrx * cx, hrx * rw + hrw * cx, hry * rw + hrz * cx, hrz * rw - hry * cx)
+
+
+@njit(nogil=True, cache=True)
+def _apply_slot_yaw_mount_njit(
+    w: float, x: float, y: float, z: float,
+    slot: int, yaw_slot: int, use_ah_yaw: bool,
+    yaw_w7: np.ndarray, yaw_y7: np.ndarray,
+    om_mask: int, om_w7: np.ndarray, om_y7: np.ndarray, damped: bool,
+):
+    if 0 <= slot < _NUM_OM_SLOTS and (om_mask & (1 << slot)) != 0:
+        mw, my = np.float64(om_w7[slot]), np.float64(om_y7[slot])
+        tw, tx, ty, tz = w * mw - y * my, x * mw - z * my, y * mw + w * my, z * mw + x * my
+        n2 = tw * tw + tx * tx + ty * ty + tz * tz
+        inv = (1.0 / math.sqrt(n2)) if n2 > 1e-24 else 1.0
+        w, x, y, z = tw * inv, tx * inv, ty * inv, tz * inv
+    if (not damped) and use_ah_yaw and 0 <= yaw_slot < yaw_w7.shape[0]:
+        yw, yy = np.float64(yaw_w7[yaw_slot]), np.float64(yaw_y7[yaw_slot])
+        if yw != 1.0 or yy != 0.0:
+            tw, tx, ty, tz = yw * w - yy * y, yw * x + yy * z, yw * y + yy * w, yw * z - yy * x
+            n2 = tw * tw + tx * tx + ty * ty + tz * tz
+            inv = (1.0 / math.sqrt(n2)) if n2 > 1e-24 else 1.0
+            w, x, y, z = tw * inv, tx * inv, ty * inv, tz * inv
+    return w, x, y, z
+
+
+@njit(nogil=True, cache=True)
+def _set_off_b(b: int, vx: float, vy: float, vz: float, blen: np.ndarray, roff: np.ndarray) -> None:
+    length, rw, rx, ry, rz = quat_from_neg_y_to_njit(vx, vy, vz)
+    blen[b] = length
+    roff[b, 0], roff[b, 1], roff[b, 2], roff[b, 3] = rw, rx, ry, rz
+
+
+@njit(nogil=True, cache=True)
+def compute_all_node_offsets_njit(
+    o: np.ndarray, head_has_pos_rot: bool, left_ctrl: bool, right_ctrl: bool,
+    blen: np.ndarray, roff: np.ndarray,
+) -> None:
+    for i in range(N_BONES):
+        blen[i] = 0.0
+        roff[i, 0], roff[i, 1], roff[i, 2], roff[i, 3] = 1.0, 0.0, 0.0, 0.0
+    if head_has_pos_rot:
+        _set_off_b(0, 0.0, 0.0, o[0], blen, roff)
+        _set_off_b(2, 0.0, -o[1], 0.0, blen, roff)
+    _set_off_b(3, 0.0, -o[2], 0.0, blen, roff)
+    _set_off_b(4, 0.0, -o[4] - o[3], -o[13], blen, roff)
+    _set_off_b(5, 0.0, -o[3], 0.0, blen, roff)
+    _set_off_b(6, 0.0, -o[5], 0.0, blen, roff)
+    _set_off_b(7, 0.0, -o[6], 0.0, blen, roff)
+    _set_off_b(8, 0.0, -o[7], -o[13], blen, roff)
+    _set_off_b(9, -o[8] * 0.5, 0.0, 0.0, blen, roff)
+    _set_off_b(10, o[8] * 0.5, 0.0, 0.0, blen, roff)
+    _set_off_b(11, 0.0, -o[9], 0.0, blen, roff)
+    _set_off_b(12, 0.0, -o[9], 0.0, blen, roff)
+    for b in (13, 14, 19, 20):
+        _set_off_b(b, 0.0, 0.0, -o[13], blen, roff)
+    _set_off_b(15, 0.0, -o[10], -o[12], blen, roff)
+    _set_off_b(16, 0.0, -o[10], -o[12], blen, roff)
+    _set_off_b(17, 0.0, 0.0, -o[11], blen, roff)
+    _set_off_b(18, 0.0, 0.0, -o[11], blen, roff)
+    _set_off_b(27, -o[15] * 0.5, -o[14], 0.0, blen, roff)
+    _set_off_b(28, o[15] * 0.5, -o[14], 0.0, blen, roff)
+    _set_off_b(25, 0.0, -o[16], 0.0, blen, roff)
+    _set_off_b(26, 0.0, -o[16], 0.0, blen, roff)
+    ls = -1.0 if left_ctrl else 1.0
+    rs = -1.0 if right_ctrl else 1.0
+    _set_off_b(21, 0.0, -o[17] * ls, 0.0, blen, roff)
+    _set_off_b(22, 0.0, -o[17] * rs, 0.0, blen, roff)
+    _set_off_b(23, 0.0, -o[20], 0.0, blen, roff)
+    _set_off_b(24, 0.0, -o[20], 0.0, blen, roff)
+    _set_off_b(31, 0.0, -o[18] * ls, -o[19] * ls, blen, roff)
+    _set_off_b(32, 0.0, -o[18] * rs, -o[19] * rs, blen, roff)
+    hy = o[18]
+    scales = (0.2, 0.25, 0.3, 0.28, 0.2)
+    ratios = (2.3, 1.3, 1.0)
+    for side_base in (35, 50):
+        for f_i in range(5):
+            unit = (hy * scales[f_i] * 3.0) / _PHALANX_SUM
+            for seg in range(3):
+                sy = unit * ratios[seg]
+                _set_off_b(side_base + f_i * 3 + seg, 0.0, -sy, -(sy * 0.5) if f_i == 0 else 0.0, blen, roff)
+
+
+@njit(nogil=True, cache=True)
+def _link_topo(p: int, c: int, parent: np.ndarray, attach: np.ndarray, ch: np.ndarray, cnt: np.ndarray) -> None:
+    parent[c] = p
+    attach[c] = np.int8(1)
+    k = cnt[p]
+    ch[p, k] = c
+    cnt[p] = k + 1
+
+
+@njit(nogil=True, cache=True)
+def skel_rebuild_topology_njit(skel: SkeletonState, left_ctrl: bool, right_ctrl: bool) -> None:
+    """Rebuild bone_parent, bone_attach, bone_order, and n_head_bones in-place matching bone.build_topology."""
+    parent = skel.bone_parent
+    attach = skel.bone_attach
+    order = skel.bone_order
+    for i in range(N_BONES):
+        parent[i] = -1
+        attach[i] = np.int8(0)
+    ch = np.empty((N_BONES, 8), dtype=np.int32)
+    cnt = np.zeros(N_BONES, dtype=np.int32)
+
+    # BASE_SKELETON_LINKS (exact order from bone.py)
+    _link_topo(0, 2, parent, attach, ch, cnt)
+    _link_topo(2, 3, parent, attach, ch, cnt)
+    _link_topo(3, 5, parent, attach, ch, cnt)
+    _link_topo(5, 6, parent, attach, ch, cnt)
+    _link_topo(6, 7, parent, attach, ch, cnt)
+    _link_topo(7, 9, parent, attach, ch, cnt)
+    _link_topo(7, 10, parent, attach, ch, cnt)
+    _link_topo(9, 11, parent, attach, ch, cnt)
+    _link_topo(10, 12, parent, attach, ch, cnt)
+    _link_topo(11, 15, parent, attach, ch, cnt)
+    _link_topo(12, 16, parent, attach, ch, cnt)
+    _link_topo(15, 17, parent, attach, ch, cnt)
+    _link_topo(16, 18, parent, attach, ch, cnt)
+    _link_topo(2, 1, parent, attach, ch, cnt)
+    _link_topo(3, 4, parent, attach, ch, cnt)
+    _link_topo(7, 8, parent, attach, ch, cnt)
+    _link_topo(11, 13, parent, attach, ch, cnt)
+    _link_topo(12, 14, parent, attach, ch, cnt)
+    _link_topo(17, 19, parent, attach, ch, cnt)
+    _link_topo(18, 20, parent, attach, ch, cnt)
+
+    roots = np.empty(3, dtype=np.int32)
+    roots[0] = 0
+    n_roots = 1
+
+    # Left arm (29, 27, 25, 21, 23, 31, 33, 35)
+    _link_topo(2, 29, parent, attach, ch, cnt)
+    _link_topo(29, 27, parent, attach, ch, cnt)
+    _link_topo(27, 25, parent, attach, ch, cnt)
+    if left_ctrl:
+        roots[n_roots] = 33
+        n_roots += 1
+        _link_topo(33, 31, parent, attach, ch, cnt)
+        _link_topo(31, 21, parent, attach, ch, cnt)
+        _link_topo(21, 23, parent, attach, ch, cnt)
+    else:
+        _link_topo(25, 21, parent, attach, ch, cnt)
+        _link_topo(25, 23, parent, attach, ch, cnt)
+        _link_topo(21, 31, parent, attach, ch, cnt)
+        _link_topo(31, 33, parent, attach, ch, cnt)
+    for k in range(0, 15, 3):
+        _link_topo(31, 35 + k, parent, attach, ch, cnt)
+        _link_topo(35 + k, 36 + k, parent, attach, ch, cnt)
+        _link_topo(36 + k, 37 + k, parent, attach, ch, cnt)
+
+    # Right arm (30, 28, 26, 22, 24, 32, 34, 50)
+    _link_topo(2, 30, parent, attach, ch, cnt)
+    _link_topo(30, 28, parent, attach, ch, cnt)
+    _link_topo(28, 26, parent, attach, ch, cnt)
+    if right_ctrl:
+        roots[n_roots] = 34
+        n_roots += 1
+        _link_topo(34, 32, parent, attach, ch, cnt)
+        _link_topo(32, 22, parent, attach, ch, cnt)
+        _link_topo(22, 24, parent, attach, ch, cnt)
+    else:
+        _link_topo(26, 22, parent, attach, ch, cnt)
+        _link_topo(26, 24, parent, attach, ch, cnt)
+        _link_topo(22, 32, parent, attach, ch, cnt)
+        _link_topo(32, 34, parent, attach, ch, cnt)
+    for k in range(0, 15, 3):
+        _link_topo(32, 50 + k, parent, attach, ch, cnt)
+        _link_topo(50 + k, 51 + k, parent, attach, ch, cnt)
+        _link_topo(51 + k, 52 + k, parent, attach, ch, cnt)
+
+    stack = np.empty(N_BONES, dtype=np.int32)
+    pos = 0
+    n_head = 0
+    for r_i in range(n_roots):
+        sp = 1
+        stack[0] = roots[r_i]
+        while sp > 0:
+            sp -= 1
+            u = stack[sp]
+            order[pos] = u
+            pos += 1
+            c_n = cnt[u]
+            for j in range(c_n - 1, -1, -1):
+                stack[sp] = ch[u, j]
+                sp += 1
+        if r_i == 0:
+            n_head = pos
+    skel.i64[I_N_HEAD_BONES] = n_head
+    skel.u8[U_ASSEMBLED_L_CTRL] = np.uint8(1 if left_ctrl else 0)
+    skel.u8[U_ASSEMBLED_R_CTRL] = np.uint8(1 if right_ctrl else 0)
+
+
+@njit(nogil=True, cache=True)
+def skel_is_ctrl_arm_njit(skel: SkeletonState, trk: TrackerSoA, is_left: bool) -> bool:
+    s = int(skel.pos_slot_map[17 if is_left else 18])
+    if s < 0 or skel.toggles[3] != 0:
+        return False
+    f = int(trk.flags[s])
+    return ((f & F_POS) != 0) and ((f & F_SEND) != 0)
+
+
+@njit(nogil=True, cache=True)
+def skel_resolve_waist_slot_njit(skel: SkeletonState) -> int:
+    """Stock-FK waist slot priority: waist -> chest -> hip -> upperChest."""
+    psm = skel.pos_slot_map
+    if psm[5] >= 0:
+        return 1 if psm[6] >= 0 else 0
+    if psm[4] >= 0:
+        return 2
+    if psm[6] >= 0:
+        return 0
+    return 2 if psm[3] >= 0 else 0
+
+
+@njit(nogil=True, cache=True)
+def skel_sync_tracker_flags_njit(skel: SkeletonState) -> None:
+    """Recompute cached presence flags and stock-FK waist/hip slot indices from pos_slot_map."""
+    psm = skel.pos_slot_map
+    u8 = skel.u8
+    has_spine = (psm[3] >= 0) or (psm[4] >= 0) or (psm[5] >= 0) or (psm[6] >= 0)
+    has_knees = (psm[7] >= 0) and (psm[8] >= 0)
+    has_waist = psm[5] >= 0
+    has_uc = psm[3] >= 0
+    has_sep_w = (psm[5] >= 0) and (psm[6] >= 0)
+    has_la = (psm[13] >= 0) or (psm[15] >= 0)
+    has_ra = (psm[14] >= 0) or (psm[16] >= 0)
+    has_lf = False
+    for p in range(21, 36):
+        if psm[p] >= 0:
+            has_lf = True
+            break
+    has_rf = False
+    for p in range(36, 51):
+        if psm[p] >= 0:
+            has_rf = True
+            break
+    u8[U_HAS_SPINE] = np.uint8(1 if has_spine else 0)
+    u8[U_HAS_KNEES] = np.uint8(1 if has_knees else 0)
+    u8[U_HAS_WAIST] = np.uint8(1 if has_waist else 0)
+    u8[U_HAS_UPPER_CHEST] = np.uint8(1 if has_uc else 0)
+    u8[U_HAS_SEPARATE_WAIST] = np.uint8(1 if has_sep_w else 0)
+    u8[U_HAS_LEFT_ARM] = np.uint8(1 if has_la else 0)
+    u8[U_HAS_RIGHT_ARM] = np.uint8(1 if has_ra else 0)
+    u8[U_HAS_LEFT_FINGERS] = np.uint8(1 if has_lf else 0)
+    u8[U_HAS_RIGHT_FINGERS] = np.uint8(1 if has_rf else 0)
+    u8[U_ENFORCE_C] = np.uint8(1 if skel.toggles[10] != 0 else 0)
+    skel.i64[I_WAIST_SLOT] = skel_resolve_waist_slot_njit(skel)
+    if psm[6] >= 0 or psm[5] >= 0:
+        skel.i64[I_HIP_SLOT] = 0
+    elif psm[4] >= 0 or psm[3] >= 0:
+        skel.i64[I_HIP_SLOT] = 2
+    else:
+        skel.i64[I_HIP_SLOT] = 0
+
+
+@njit(nogil=True, cache=True)
+def _first_slot4(a: int, b: int, c: int, d: int) -> int:
+    if a >= 0: return a
+    if b >= 0: return b
+    if c >= 0: return c
+    return d
+
+
+@njit(nogil=True, cache=True)
+def _first_slot5(a: int, b: int, c: int, d: int, e: int) -> int:
+    if a >= 0: return a
+    if b >= 0: return b
+    if c >= 0: return c
+    if d >= 0: return d
+    return e
+
+
+@njit(nogil=True, cache=True)
+def _resolve_slot_njit(
+    trk: TrackerSoA, t_slot: int, slot: int, yslot: int,
+    use_ah: bool, yw7: np.ndarray, yy7: np.ndarray,
+    k9_damped_mask: int, k9_eff: np.ndarray,
+    om_mask: int, om_w7: np.ndarray, om_y7: np.ndarray,
+):
+    damped = (0 <= slot < 9) and ((k9_damped_mask & (1 << slot)) != 0)
+    if damped:
+        w = np.float64(k9_eff[slot, 0])
+        x = np.float64(k9_eff[slot, 1])
+        y = np.float64(k9_eff[slot, 2])
+        z = np.float64(k9_eff[slot, 3])
+    else:
+        if t_slot < 0:
+            return 1.0, 0.0, 0.0, 0.0
+        w, x, y, z = tracker_get_adjusted_rot_s_njit(trk, t_slot)
+    return _apply_slot_yaw_mount_njit(w, x, y, z, slot, yslot, use_ah, yw7, yy7, om_mask, om_w7, om_y7, damped)
+
+
+@njit(nogil=True, cache=True)
+def _apply_extended_spine_pelvis_njit(
+    skel: SkeletonState, trk: TrackerSoA,
+    use_ah: bool, yw7: np.ndarray, yy7: np.ndarray,
+    k9_damped_mask: int, k9_eff: np.ndarray,
+    om_mask: int, om_w7: np.ndarray, om_y7: np.ndarray, pre_ah: bool,
+) -> None:
+    psm = skel.pos_slot_map
+    t = skel.toggles
+    v = skel.values
+    lrot = skel.bone_local_rot
+    roff = skel.bone_rot_offset
+    lu, ru, wa, hi, ch, uch = int(psm[7]), int(psm[8]), int(psm[5]), int(psm[6]), int(psm[4]), int(psm[3])
+    has_spine = skel.u8[U_HAS_SPINE] != 0
+    has_knees = skel.u8[U_HAS_KNEES] != 0
+
+    if lu >= 0:
+        lw, lx, ly, lz = _resolve_slot_njit(trk, lu, 3, 3, use_ah, yw7, yy7, k9_damped_mask, k9_eff, om_mask, om_w7, om_y7)
+    else:
+        lw, lx, ly, lz = 1.0, 0.0, 0.0, 0.0
+    if ru >= 0:
+        rw, rx, ry, rz = _resolve_slot_njit(trk, ru, 4, 4, use_ah, yw7, yy7, k9_damped_mask, k9_eff, om_mask, om_w7, om_y7)
+    else:
+        rw, rx, ry, rz = 1.0, 0.0, 0.0, 0.0
+
+    hip_recomp = False
+    if t[0] != 0 and has_spine:
+        if wa < 0:
+            chest = ch if ch >= 0 else uch
+            if chest >= 0:
+                cw, cx, cy, cz = _resolve_slot_njit(trk, chest, 2, 2, use_ah, yw7, yy7, k9_damped_mask, k9_eff, om_mask, om_w7, om_y7)
+                if hi >= 0:
+                    hw, hx, hy, hz = _resolve_slot_njit(trk, hi, 0, 0, use_ah, yw7, yy7, k9_damped_mask, k9_eff, om_mask, om_w7, om_y7)
+                    qw, qx, qy, qz = qinterp_r_s(cw, cx, cy, cz, hw, hx, hy, hz, v[0])
+                    set_bone_rot_njit(lrot, roff, 6, qw, qx, qy, qz)
+                elif has_knees:
+                    aw, ax, ay, az = qlerp_r_s(lw, lx, ly, lz, rw, rx, ry, rz, 0.5)
+                    iw, ix, iy, iz = qinterp_r_s(cw, cx, cy, cz, aw, ax, ay, az, v[1])
+                    qw, qx, qy, qz = qnorm_s(iw, ix, iy, iz)
+                    set_bone_rot_njit(lrot, roff, 6, qw, qx, qy, qz)
+        if hi < 0 and has_knees:
+            aw, ax, ay, az = qlerp_r_s(lw, lx, ly, lz, rw, rx, ry, rz, 0.5)
+            if wa >= 0:
+                ww, wx, wy, wz = _resolve_slot_njit(trk, wa, 0, 1, use_ah, yw7, yy7, k9_damped_mask, k9_eff, om_mask, om_w7, om_y7)
+                iw, ix, iy, iz = qinterp_r_s(ww, wx, wy, wz, aw, ax, ay, az, v[3])
+                qw, qx, qy, qz = qnorm_s(iw, ix, iy, iz)
+                set_bone_rot_njit(lrot, roff, 7, qw, qx, qy, qz)
+                set_bone_rot_njit(lrot, roff, 8, qw, qx, qy, qz)
+                hip_recomp = True
+            else:
+                chest = ch if ch >= 0 else uch
+                if chest >= 0:
+                    cw, cx, cy, cz = _resolve_slot_njit(trk, chest, 2, 2, use_ah, yw7, yy7, k9_damped_mask, k9_eff, om_mask, om_w7, om_y7)
+                    iw, ix, iy, iz = qinterp_r_s(cw, cx, cy, cz, aw, ax, ay, az, v[2])
+                    qw, qx, qy, qz = qnorm_s(iw, ix, iy, iz)
+                    set_bone_rot_njit(lrot, roff, 7, qw, qx, qy, qz)
+                    set_bone_rot_njit(lrot, roff, 8, qw, qx, qy, qz)
+                    hip_recomp = True
+
+    if t[1] != 0 and has_knees and hi < 0:
+        hlw, hlx, hly, hlz = lrot[7, 0], lrot[7, 1], lrot[7, 2], lrot[7, 3]
+        how, hox, hoy, hoz = roff[7, 0], roff[7, 1], roff[7, 2], roff[7, 3]
+        if pre_ah:
+            hw, hx, hy, hz = hlw, hlx, hly, hlz
+        elif hip_recomp or (not has_spine):
+            iow, iox, ioy, ioz = qinv_s(how, hox, hoy, hoz)
+            mw, mx, my, mz = qmul_s(hlw, hlx, hly, hlz, iow, iox, ioy, ioz)
+            hw, hx, hy, hz = qnorm_s(mw, mx, my, mz)
+        else:
+            base_s = wa if wa >= 0 else (ch if ch >= 0 else uch)
+            if base_s >= 0:
+                is_w = base_s == wa
+                hw, hx, hy, hz = _resolve_slot_njit(
+                    trk, base_s, 0 if is_w else 2, 1 if is_w else 2,
+                    use_ah, yw7, yy7, k9_damped_mask, k9_eff, om_mask, om_w7, om_y7,
+                )
+            else:
+                iow, iox, ioy, ioz = qinv_s(how, hox, hoy, hoz)
+                mw, mx, my, mz = qmul_s(hlw, hlx, hly, hlz, iow, iox, ioy, ioz)
+                hw, hx, hy, hz = qnorm_s(mw, mx, my, mz)
+        ew, ex, ey, ez = extended_pelvis_yaw_roll_njit(lw, lx, ly, lz, rw, rx, ry, rz, hw, hx, hy, hz)
+        if ew == 0.0 and ex == 0.0 and ey == 0.0 and ez == 0.0:
+            ew = 1.0
+        qw, qx, qy, qz = qinterp_r_s(hw, hx, hy, hz, ew, ex, ey, ez, v[4])
+        set_bone_rot_njit(lrot, roff, 7, qw, qx, qy, qz)
+        set_bone_rot_njit(lrot, roff, 8, qw, qx, qy, qz)
+        hip_recomp = True
+
+    if pre_ah or hip_recomp:
+        hlw, hlx, hly, hlz = lrot[7, 0], lrot[7, 1], lrot[7, 2], lrot[7, 3]
+        set_bone_rot_njit(lrot, roff, 9, hlw, hlx, hly, hlz)
+        set_bone_rot_njit(lrot, roff, 10, hlw, hlx, hly, hlz)
+
+
+@njit(nogil=True, cache=True)
+def _apply_extended_knee_njit(
+    skel: SkeletonState, trk: TrackerSoA,
+    ul_b: int, kt_b: int, ul_t: int, ll_t: int, u_s: int, l_s: int,
+    use_ah: bool, yw7: np.ndarray, yy7: np.ndarray,
+    k9_damped_mask: int, k9_eff: np.ndarray,
+    om_mask: int, om_w7: np.ndarray, om_y7: np.ndarray, only_rot: bool,
+) -> None:
+    if skel.toggles[2] == 0 or ul_t < 0 or ll_t < 0:
+        return
+    if only_rot:
+        ah_rot = use_ah and (yw7[u_s] != 1.0 or yy7[u_s] != 0.0 or yw7[l_s] != 1.0 or yy7[l_s] != 0.0)
+        bit_ul = (1 << u_s) | (1 << l_s)
+        if not (ah_rot or ((om_mask & bit_ul) != 0) or ((k9_damped_mask & bit_ul) != 0)):
+            return
+    uw, ux, uy, uz = _resolve_slot_njit(trk, ul_t, u_s, u_s, use_ah, yw7, yy7, k9_damped_mask, k9_eff, om_mask, om_w7, om_y7)
+    lw, lx, ly, lz = _resolve_slot_njit(trk, ll_t, l_s, l_s, use_ah, yw7, yy7, k9_damped_mask, k9_eff, om_mask, om_w7, om_y7)
+    ew, ex, ey, ez = extended_knee_yaw_roll_njit(uw, ux, uy, uz, lw, lx, ly, lz)
+    lrot, roff, vals = skel.bone_local_rot, skel.bone_rot_offset, skel.values
+    q0w, q0x, q0y, q0z = qinterp_r_s(uw, ux, uy, uz, ew, ex, ey, ez, vals[6])
+    q1w, q1x, q1y, q1z = qinterp_r_s(uw, ux, uy, uz, ew, ex, ey, ez, vals[5])
+    set_bone_rot_njit(lrot, roff, ul_b, q0w, q0x, q0y, q0z)
+    set_bone_rot_njit(lrot, roff, kt_b, q1w, q1x, q1y, q1z)
+
+
+@njit(nogil=True, cache=True)
+def _update_leg_njit(
+    skel: SkeletonState, trk: TrackerSoA,
+    ul_b: int, kt_b: int, ll_b: int, f_b: int, ft_b: int,
+    ul_t: int, ll_t: int, f_t: int,
+) -> None:
+    lrot, roff = skel.bone_local_rot, skel.bone_rot_offset
+    if ul_t >= 0:
+        qw, qx, qy, qz = tracker_get_adjusted_rot_s_njit(trk, ul_t)
+    else:
+        qw, qx, qy, qz = _proj_y_unit_s(lrot[7, 0], lrot[7, 1], lrot[7, 2], lrot[7, 3])
+    set_bone_rot_njit(lrot, roff, ul_b, qw, qx, qy, qz)
+    set_bone_rot_njit(lrot, roff, kt_b, qw, qx, qy, qz)
+    if ll_t >= 0:
+        qw, qx, qy, qz = tracker_get_adjusted_rot_s_njit(trk, ll_t)
+    else:
+        qw, qx, qy, qz = _proj_y_unit_s(qw, qx, qy, qz)
+    set_bone_rot_njit(lrot, roff, ll_b, qw, qx, qy, qz)
+    if f_t >= 0:
+        qw, qx, qy, qz = tracker_get_adjusted_rot_s_njit(trk, f_t)
+    set_bone_rot_njit(lrot, roff, f_b, qw, qx, qy, qz)
+    set_bone_rot_njit(lrot, roff, ft_b, qw, qx, qy, qz)
+    _apply_extended_knee_njit(
+        skel, trk, ul_b, kt_b, ul_t, ll_t, -1, -1,
+        False, skel.om_w7, skel.om_y7, 0, skel.k9_eff_scratch, 0, skel.om_w7, skel.om_y7, False,
+    )
+
+
+@njit(nogil=True, cache=True)
+def _update_arm_njit(
+    skel: SkeletonState, trk: TrackerSoA, from_ctrl: bool,
+    us_b: int, sh_b: int, ua_b: int, el_b: int, la_b: int, ha_b: int, ht_b: int,
+    sh_t: int, ua_t: int, la_t: int, ha_t: int,
+) -> None:
+    lrot, roff = skel.bone_local_rot, skel.bone_rot_offset
+    if from_ctrl:
+        if ha_t >= 0:
+            skel.bone_local_pos[ht_b, 0] = trk.pos[ha_t, 0]
+            skel.bone_local_pos[ht_b, 1] = trk.pos[ha_t, 1]
+            skel.bone_local_pos[ht_b, 2] = trk.pos[ha_t, 2]
+            qw, qx, qy, qz = tracker_get_adjusted_rot_s_njit(trk, ha_t)
+            set_bone_rot_njit(lrot, roff, ht_b, qw, qx, qy, qz)
+            set_bone_rot_njit(lrot, roff, ha_b, qw, qx, qy, qz)
+        tr = la_t if la_t >= 0 else ua_t
+        if tr >= 0:
+            qw, qx, qy, qz = tracker_get_adjusted_rot_s_njit(trk, tr)
+        else:
+            qw, qx, qy, qz = 1.0, 0.0, 0.0, 0.0
+        set_bone_rot_njit(lrot, roff, la_b, qw, qx, qy, qz)
+        tr = ua_t if ua_t >= 0 else la_t
+        if tr >= 0:
+            qw, qx, qy, qz = tracker_get_adjusted_rot_s_njit(trk, tr)
+        else:
+            qw, qx, qy, qz = 1.0, 0.0, 0.0, 0.0
+        set_bone_rot_njit(lrot, roff, el_b, qw, qx, qy, qz)
+        return
+
+    uqw, uqx, uqy, uqz = lrot[3, 0], lrot[3, 1], lrot[3, 2], lrot[3, 3]
+    set_bone_rot_njit(lrot, roff, us_b, uqw, uqx, uqy, uqz)
+    if sh_t >= 0:
+        qw, qx, qy, qz = tracker_get_adjusted_rot_s_njit(trk, sh_t)
+    else:
+        qw, qx, qy, qz = uqw, uqx, uqy, uqz
+    set_bone_rot_njit(lrot, roff, sh_b, qw, qx, qy, qz)
+    if ua_t >= 0 or la_t >= 0:
+        tr = ua_t if ua_t >= 0 else la_t
+        if tr >= 0:
+            qw, qx, qy, qz = tracker_get_adjusted_rot_s_njit(trk, tr)
+        set_bone_rot_njit(lrot, roff, ua_b, qw, qx, qy, qz)
+        set_bone_rot_njit(lrot, roff, el_b, qw, qx, qy, qz)
+        tr = la_t if la_t >= 0 else ua_t
+        if tr >= 0:
+            qw, qx, qy, qz = tracker_get_adjusted_rot_s_njit(trk, tr)
+        set_bone_rot_njit(lrot, roff, la_b, qw, qx, qy, qz)
+    else:
+        qw, qx, qy, qz = uqw, uqx, uqy, uqz
+        set_bone_rot_njit(lrot, roff, ua_b, qw, qx, qy, qz)
+        set_bone_rot_njit(lrot, roff, el_b, qw, qx, qy, qz)
+        set_bone_rot_njit(lrot, roff, la_b, qw, qx, qy, qz)
+    if ha_t >= 0:
+        qw, qx, qy, qz = tracker_get_adjusted_rot_s_njit(trk, ha_t)
+    set_bone_rot_njit(lrot, roff, ha_b, qw, qx, qy, qz)
+    set_bone_rot_njit(lrot, roff, ht_b, qw, qx, qy, qz)
+
+
+@njit(nogil=True, cache=True)
+def _update_fingers_njit(
+    skel: SkeletonState, trk: TrackerSoA,
+    ht_b: int, pos0: int, bone0: int, has_any: bool,
+) -> None:
+    lrot, roff = skel.bone_local_rot, skel.bone_rot_offset
+    hw = skel.bone_global_rot[ht_b, 0]
+    hx = skel.bone_global_rot[ht_b, 1]
+    hy = skel.bone_global_rot[ht_b, 2]
+    hz = skel.bone_global_rot[ht_b, 3]
+    if not has_any:
+        for k in range(15):
+            set_bone_rot_njit(lrot, roff, bone0 + k, hw, hx, hy, hz)
+        return
+    psm = skel.pos_slot_map
+    for k in range(0, 15, 3):
+        b0, b1, b2 = bone0 + k, bone0 + k + 1, bone0 + k + 2
+        t0, t1, t2 = int(psm[pos0 + k]), int(psm[pos0 + k + 1]), int(psm[pos0 + k + 2])
+        if t0 < 0 and t1 < 0 and t2 < 0:
+            set_bone_rot_njit(lrot, roff, b0, hw, hx, hy, hz)
+            set_bone_rot_njit(lrot, roff, b1, hw, hx, hy, hz)
+            set_bone_rot_njit(lrot, roff, b2, hw, hx, hy, hz)
+            continue
+        if t0 >= 0:
+            rw, rx, ry, rz = tracker_get_adjusted_rot_s_njit(trk, t0)
+            if trk.data_type[t0] != 0:
+                rw, rx, ry, rz = qmul_s(hw, hx, hy, hz, rw, rx, ry, rz)
+            set_bone_rot_njit(lrot, roff, b0, rw, rx, ry, rz)
+            if t1 < 0:
+                q1w, q1x, q1y, q1z = _qinterp_q_s(hw, hx, hy, hz, rw, rx, ry, rz, 2.12)
+                set_bone_rot_njit(lrot, roff, b1, q1w, q1x, q1y, q1z)
+            if t2 < 0:
+                q2w, q2x, q2y, q2z = _qinterp_q_s(hw, hx, hy, hz, rw, rx, ry, rz, 3.03)
+                set_bone_rot_njit(lrot, roff, b2, q2w, q2x, q2y, q2z)
+        if t1 >= 0:
+            rw, rx, ry, rz = tracker_get_adjusted_rot_s_njit(trk, t1)
+            if trk.data_type[t1] != 0:
+                rw, rx, ry, rz = qmul_s(hw, hx, hy, hz, rw, rx, ry, rz)
+            if t0 < 0:
+                q0w, q0x, q0y, q0z = _qinterp_q_s(hw, hx, hy, hz, rw, rx, ry, rz, 0.47)
+                set_bone_rot_njit(lrot, roff, b0, q0w, q0x, q0y, q0z)
+            set_bone_rot_njit(lrot, roff, b1, rw, rx, ry, rz)
+            if t2 < 0:
+                q2w, q2x, q2y, q2z = _qinterp_q_s(hw, hx, hy, hz, rw, rx, ry, rz, 1.43)
+                set_bone_rot_njit(lrot, roff, b2, q2w, q2x, q2y, q2z)
+        if t2 >= 0:
+            rw, rx, ry, rz = tracker_get_adjusted_rot_s_njit(trk, t2)
+            if trk.data_type[t2] != 0:
+                rw, rx, ry, rz = qmul_s(hw, hx, hy, hz, rw, rx, ry, rz)
+            if t0 < 0 and t1 < 0:
+                q0w, q0x, q0y, q0z = _qinterp_q_s(hw, hx, hy, hz, rw, rx, ry, rz, 0.33)
+                set_bone_rot_njit(lrot, roff, b0, q0w, q0x, q0y, q0z)
+            if t1 < 0:
+                q1w, q1x, q1y, q1z = _qinterp_q_s(hw, hx, hy, hz, rw, rx, ry, rz, 0.7)
+                set_bone_rot_njit(lrot, roff, b1, q1w, q1x, q1y, q1z)
+            set_bone_rot_njit(lrot, roff, b2, rw, rx, ry, rz)
+
+
+@njit(nogil=True, cache=True)
+def skel_update_transforms_njit(skel: SkeletonState, trk: TrackerSoA) -> None:
+    """Update all 65 bone local transforms from TrackerSoA (HumanSkeleton.updateTransforms)."""
+    skel.i64[I_PRE_ARM_MASK] = 0
+    skel.u8[U_PRE_SPINE_SAVED] = np.uint8(0)
+    skel.u8[U_ENFORCE_C] = np.uint8(1 if skel.toggles[10] != 0 else 0)
+
+    lc = skel_is_ctrl_arm_njit(skel, trk, True)
+    rc = skel_is_ctrl_arm_njit(skel, trk, False)
+    if (skel.u8[U_ASSEMBLED_L_CTRL] != 0) != lc or (skel.u8[U_ASSEMBLED_R_CTRL] != 0) != rc:
+        skel_rebuild_topology_njit(skel, lc, rc)
+        h_s = int(skel.pos_slot_map[1])
+        h_pr = (h_s >= 0) and ((int(trk.flags[h_s]) & F_POS) != 0) and ((int(trk.flags[h_s]) & F_ROT) != 0)
+        compute_all_node_offsets_njit(skel.offsets, h_pr, lc, rc, skel.bone_len, skel.bone_rot_offset)
+
+    psm = skel.pos_slot_map
+    lrot, roff = skel.bone_local_rot, skel.bone_rot_offset
+
+    # Head
+    ht = int(psm[1])
+    if ht >= 0:
+        if (int(trk.flags[ht]) & F_POS) != 0:
+            skel.bone_local_pos[0, 0] = trk.pos[ht, 0]
+            skel.bone_local_pos[0, 1] = trk.pos[ht, 1]
+            skel.bone_local_pos[0, 2] = trk.pos[ht, 2]
+        qw, qx, qy, qz = tracker_get_adjusted_rot_s_njit(trk, ht)
+        set_bone_rot_njit(lrot, roff, 0, qw, qx, qy, qz)
+        set_bone_rot_njit(lrot, roff, 1, qw, qx, qy, qz)
+        nt = int(psm[2])
+        if nt >= 0:
+            nw, nx, ny, nz = tracker_get_adjusted_rot_s_njit(trk, nt)
+            set_bone_rot_njit(lrot, roff, 2, nw, nx, ny, nz)
+        else:
+            set_bone_rot_njit(lrot, roff, 2, qw, qx, qy, qz)
+    else:
+        skel.bone_local_pos[0, 0], skel.bone_local_pos[0, 1], skel.bone_local_pos[0, 2] = 0.0, 0.0, 0.0
+        tr = _first_slot5(int(psm[2]), int(psm[3]), int(psm[4]), int(psm[5]), int(psm[6]))
+        if tr >= 0:
+            qw, qx, qy, qz = tracker_get_adjusted_rot_s_njit(trk, tr)
+        else:
+            qw, qx, qy, qz = 1.0, 0.0, 0.0, 0.0
+        set_bone_rot_njit(lrot, roff, 0, qw, qx, qy, qz)
+        set_bone_rot_njit(lrot, roff, 1, qw, qx, qy, qz)
+        set_bone_rot_njit(lrot, roff, 2, qw, qx, qy, qz)
+
+    if skel.u8[U_PAUSE_TRACKING] != 0:
+        return
+
+    # Spine (with exact HIP->WAIST dropout logic)
+    uch, ch, wa, hi = int(psm[3]), int(psm[4]), int(psm[5]), int(psm[6])
+    if skel.u8[U_HAS_SPINE] != 0:
+        tr = _first_slot4(uch, ch, wa, hi)
+        if tr >= 0:
+            qw, qx, qy, qz = tracker_get_adjusted_rot_s_njit(trk, tr)
+            set_bone_rot_njit(lrot, roff, 3, qw, qx, qy, qz)
+            set_bone_rot_njit(lrot, roff, 4, qw, qx, qy, qz)
+        tr = _first_slot4(ch, uch, wa, hi)
+        if tr >= 0:
+            qw, qx, qy, qz = tracker_get_adjusted_rot_s_njit(trk, tr)
+            set_bone_rot_njit(lrot, roff, 5, qw, qx, qy, qz)
+        tr = _first_slot4(wa, ch, hi, uch)
+        if tr >= 0:
+            qw, qx, qy, qz = tracker_get_adjusted_rot_s_njit(trk, tr)
+            set_bone_rot_njit(lrot, roff, 6, qw, qx, qy, qz)
+        if hi >= 0 and ((int(trk.flags[hi]) & F_SEND) == 0) and wa >= 0 and ((int(trk.flags[wa]) & F_SEND) != 0):
+            active_hip = wa
+        else:
+            active_hip = _first_slot4(hi, wa, ch, uch)
+        if active_hip >= 0:
+            qw, qx, qy, qz = tracker_get_adjusted_rot_s_njit(trk, active_hip)
+            set_bone_rot_njit(lrot, roff, 7, qw, qx, qy, qz)
+            set_bone_rot_njit(lrot, roff, 8, qw, qx, qy, qz)
+    elif ht >= 0:
+        g2 = skel.bone_global_rot
+        qw, qx, qy, qz = _proj_y_unit_s(g2[2, 0], g2[2, 1], g2[2, 2], g2[2, 3])
+        for b in range(3, 9):
+            set_bone_rot_njit(lrot, roff, b, qw, qx, qy, qz)
+
+    _apply_extended_spine_pelvis_njit(
+        skel, trk, False, skel.om_w7, skel.om_y7, 0, skel.k9_eff_scratch, 0, skel.om_w7, skel.om_y7, True,
+    )
+
+    # Legs
+    _update_leg_njit(skel, trk, 11, 13, 15, 17, 19, int(psm[7]), int(psm[9]), int(psm[11]))
+    _update_leg_njit(skel, trk, 12, 14, 16, 18, 20, int(psm[8]), int(psm[10]), int(psm[12]))
+
+    # Arms
+    _update_arm_njit(skel, trk, lc, 29, 27, 25, 23, 21, 31, 33, int(psm[19]), int(psm[15]), int(psm[13]), int(psm[17]))
+    _update_arm_njit(skel, trk, rc, 30, 28, 26, 24, 22, 32, 34, int(psm[20]), int(psm[16]), int(psm[14]), int(psm[18]))
+
+    # Fingers
+    _update_fingers_njit(skel, trk, 33, 21, 35, skel.u8[U_HAS_LEFT_FINGERS] != 0)
+    _update_fingers_njit(skel, trk, 34, 36, 50, skel.u8[U_HAS_RIGHT_FINGERS] != 0)
+
+
+@njit(nogil=True, cache=True)
+def skel_recompute_post_ah_raw_njit(
+    skel: SkeletonState, trk: TrackerSoA,
+    use_ah: bool, yaw_w7: np.ndarray, yaw_y7: np.ndarray,
+    k9_damped_mask: int, k9_eff: np.ndarray,
+    om_mask: int, om_w7: np.ndarray, om_y7: np.ndarray,
+) -> None:
+    """Recompute extended spine/pelvis/knee models post-AH/K9/OM using precomputed masks & sin/cos."""
+    if skel.u8[U_PAUSE_TRACKING] != 0:
+        return
+    psm = skel.pos_slot_map
+    t = skel.toggles
+    if skel.u8[U_HAS_SPINE] != 0 and (t[0] != 0 or t[1] != 0) and (psm[5] < 0 or psm[6] < 0):
+        need_sp = ((om_mask & 0x1F) != 0) or ((k9_damped_mask & 0x1F) != 0)
+        if (not need_sp) and use_ah:
+            for s in range(5):
+                if yaw_w7[s] != 1.0 or yaw_y7[s] != 0.0:
+                    need_sp = True
+                    break
+        if need_sp:
+            _apply_extended_spine_pelvis_njit(
+                skel, trk, use_ah, yaw_w7, yaw_y7, k9_damped_mask, k9_eff, om_mask, om_w7, om_y7, False,
+            )
+    _apply_extended_knee_njit(
+        skel, trk, 11, 13, int(psm[7]), int(psm[9]), 3, 5,
+        use_ah, yaw_w7, yaw_y7, k9_damped_mask, k9_eff, om_mask, om_w7, om_y7, True,
+    )
+    _apply_extended_knee_njit(
+        skel, trk, 12, 14, int(psm[8]), int(psm[10]), 4, 6,
+        use_ah, yaw_w7, yaw_y7, k9_damped_mask, k9_eff, om_mask, om_w7, om_y7, True,
+    )
+
+
+@njit(nogil=True, cache=True)
+def skel_recompute_post_ah_njit(
+    skel: SkeletonState, trk: TrackerSoA,
+    use_ah: bool, yaw_w7: np.ndarray, yaw_y7: np.ndarray,
+    k9_eff: np.ndarray, om_off: np.ndarray,
+) -> None:
+    """Recompute extended models post-AH/K9/OM (CONTRACT_V3 Sec 2 entrypoint).
+
+    Conventions:
+    - k9_eff: float64 (9, 4) [w, x, y, z]; damped slots have norm2 > 0.5, undamped slots are [0, 0, 0, 0].
+    - om_off: float64 (7,) applied mount offset in radians (online_mounting.sf[s, 3]; 0.0 = inactive).
+      Compensated downstream by right-multiplying qrot_y(-om_off[s]) when abs(om_off[s]) > 1e-5.
+    """
+    if skel.u8[U_PAUSE_TRACKING] != 0:
+        return
+    k9_mask = 0
+    if k9_eff.shape[0] >= 7:
+        for s in range(7):
+            w0, x0, y0, z0 = np.float64(k9_eff[s, 0]), np.float64(k9_eff[s, 1]), np.float64(k9_eff[s, 2]), np.float64(k9_eff[s, 3])
+            if w0 * w0 + x0 * x0 + y0 * y0 + z0 * z0 > 0.5:
+                k9_mask |= (1 << s)
+    om_mask = 0
+    om_w7 = skel.om_w7
+    om_y7 = skel.om_y7
+    if om_off.shape[0] >= _NUM_OM_SLOTS:
+        for s in range(_NUM_OM_SLOTS):
+            off_rad = np.float64(om_off[s])
+            if abs(off_rad) > 1e-5:
+                rad = -off_rad
+                om_w7[s] = math.cos(0.5 * rad)
+                om_y7[s] = math.sin(0.5 * rad)
+                om_mask |= (1 << s)
+            else:
+                om_w7[s] = 1.0
+                om_y7[s] = 0.0
+    else:
+        for s in range(_NUM_OM_SLOTS):
+            om_w7[s] = 1.0
+            om_y7[s] = 0.0
+    skel_recompute_post_ah_raw_njit(skel, trk, use_ah, yaw_w7, yaw_y7, k9_mask, k9_eff, om_mask, om_w7, om_y7)
+
+
+@njit(nogil=True, cache=True)
+def _save_pre_constraint_arms_njit(skel: SkeletonState) -> None:
+    mask = 0
+    psm = skel.pos_slot_map
+    dst = skel.pre_arm_rot
+    lr = skel.bone_local_rot
+    # Left arm (base=0)
+    if skel.u8[U_ASSEMBLED_L_CTRL] == 0:
+        if psm[19] >= 0:
+            dst[0, 0], dst[0, 1], dst[0, 2], dst[0, 3] = lr[27, 0], lr[27, 1], lr[27, 2], lr[27, 3]
+            mask |= 1
+        if psm[15] >= 0 or psm[13] >= 0:
+            dst[1, 0], dst[1, 1], dst[1, 2], dst[1, 3] = lr[25, 0], lr[25, 1], lr[25, 2], lr[25, 3]
+            dst[2, 0], dst[2, 1], dst[2, 2], dst[2, 3] = lr[21, 0], lr[21, 1], lr[21, 2], lr[21, 3]
+            dst[3, 0], dst[3, 1], dst[3, 2], dst[3, 3] = lr[31, 0], lr[31, 1], lr[31, 2], lr[31, 3]
+            mask |= (1 << 1) | (1 << 2) | (1 << 3)
+        elif psm[17] >= 0:
+            dst[3, 0], dst[3, 1], dst[3, 2], dst[3, 3] = lr[31, 0], lr[31, 1], lr[31, 2], lr[31, 3]
+            mask |= (1 << 3)
+    # Right arm (base=4)
+    if skel.u8[U_ASSEMBLED_R_CTRL] == 0:
+        if psm[20] >= 0:
+            dst[4, 0], dst[4, 1], dst[4, 2], dst[4, 3] = lr[28, 0], lr[28, 1], lr[28, 2], lr[28, 3]
+            mask |= (1 << 4)
+        if psm[16] >= 0 or psm[14] >= 0:
+            dst[5, 0], dst[5, 1], dst[5, 2], dst[5, 3] = lr[26, 0], lr[26, 1], lr[26, 2], lr[26, 3]
+            dst[6, 0], dst[6, 1], dst[6, 2], dst[6, 3] = lr[22, 0], lr[22, 1], lr[22, 2], lr[22, 3]
+            dst[7, 0], dst[7, 1], dst[7, 2], dst[7, 3] = lr[32, 0], lr[32, 1], lr[32, 2], lr[32, 3]
+            mask |= (1 << 5) | (1 << 6) | (1 << 7)
+        elif psm[18] >= 0:
+            dst[7, 0], dst[7, 1], dst[7, 2], dst[7, 3] = lr[32, 0], lr[32, 1], lr[32, 2], lr[32, 3]
+            mask |= (1 << 7)
+    skel.i64[I_PRE_ARM_MASK] = mask
+
+
+@njit(nogil=True, cache=True)
+def skel_update_bones_njit(skel: SkeletonState) -> None:
+    """Save pre-Pass-1 spine/arm rotations if constraints enabled, then run 65-bone FK propagation."""
+    if skel.toggles[10] != 0:
+        _save_pre_constraint_arms_njit(skel)
+        copy_local_rots_njit(skel.bone_local_rot, skel.spine_save_idx, skel.pre_spine_rot)
+        skel.u8[U_PRE_SPINE_SAVED] = np.uint8(1)
+    else:
+        skel.i64[I_PRE_ARM_MASK] = 0
+        skel.u8[U_PRE_SPINE_SAVED] = np.uint8(0)
+    fk_update_njit(
+        skel.bone_order, 0, N_BONES, skel.bone_parent, skel.bone_attach,
+        skel.bone_local_rot, skel.bone_global_rot, skel.bone_head,
+        skel.bone_tail, skel.bone_local_pos, skel.bone_len,
+    )
+
+
+@njit(nogil=True, cache=True)
+def skel_update_head_bones_njit(skel: SkeletonState) -> None:
+    """Propagate FK over the head-rooted bone tree (0 .. n_head_bones)."""
+    fk_update_njit(
+        skel.bone_order, 0, int(skel.i64[I_N_HEAD_BONES]), skel.bone_parent, skel.bone_attach,
+        skel.bone_local_rot, skel.bone_global_rot, skel.bone_head,
+        skel.bone_tail, skel.bone_local_pos, skel.bone_len,
+    )
+
+
+@njit(nogil=True, cache=True)
+def skel_apply_constraints_njit(skel: SkeletonState, to_init: bool) -> int:
+    """Apply SlimeVR bone constraints over the head-rooted tree. Returns n_corr."""
+    return fk_constraints_njit(
+        skel.bone_order, 0, int(skel.i64[I_N_HEAD_BONES]), skel.bone_parent, skel.bone_attach,
+        skel.bone_ctype, skel.cparams, skel.bone_local_rot, skel.bone_rot_offset,
+        skel.bone_global_rot, skel.bone_head, skel.bone_tail,
+        skel.bone_local_pos, skel.bone_len, to_init, skel.bone_is_uc,
+        skel.corr_idx, skel.corr_delta,
+    )
+
+
+@njit(nogil=True, cache=True)
+def _bone_to_tpos_njit(b: int) -> int:
+    if b == 0: return 1
+    if b == 2: return 2
+    if b == 3: return 3
+    if b == 5: return 4
+    if b == 6: return 5
+    if b == 7: return 6
+    if b == 11: return 7
+    if b == 12: return 8
+    if b == 15: return 9
+    if b == 16: return 10
+    if b == 17: return 11
+    if b == 18: return 12
+    if b == 27: return 19
+    if b == 28: return 20
+    if b == 25: return 15
+    if b == 26: return 16
+    if b == 21: return 13
+    if b == 22: return 14
+    if b == 31: return 17
+    if b == 32: return 18
+    return -1
+
+
+@njit(nogil=True, cache=True)
+def skel_apply_constraints_to_trackers_njit(skel: SkeletonState, trk: TrackerSoA, n_corr: int) -> None:
+    """Apply recorded constraint-to-init deltas to bound TrackerSoA slots."""
+    psm = skel.pos_slot_map
+    for k in range(n_corr):
+        tp = _bone_to_tpos_njit(int(skel.corr_idx[k]))
+        if tp >= 0:
+            s = int(psm[tp])
+            if s >= 0:
+                tracker_update_constraint_fix_njit(
+                    trk, s,
+                    skel.corr_delta[k, 0], skel.corr_delta[k, 1],
+                    skel.corr_delta[k, 2], skel.corr_delta[k, 3],
+                )
+
+
+@njit(nogil=True, cache=True)
+def skel_copy_pre_spine_rot_njit(skel: SkeletonState, slot: int, bone_i: int, out4: np.ndarray, off: int = 0) -> None:
+    if skel.toggles[10] != 0 and skel.u8[U_PRE_SPINE_SAVED] != 0:
+        out4[off + 0] = skel.pre_spine_rot[slot, 0]
+        out4[off + 1] = skel.pre_spine_rot[slot, 1]
+        out4[off + 2] = skel.pre_spine_rot[slot, 2]
+        out4[off + 3] = skel.pre_spine_rot[slot, 3]
+    else:
+        out4[off + 0] = skel.bone_local_rot[bone_i, 0]
+        out4[off + 1] = skel.bone_local_rot[bone_i, 1]
+        out4[off + 2] = skel.bone_local_rot[bone_i, 2]
+        out4[off + 3] = skel.bone_local_rot[bone_i, 3]
+
+
+@njit(nogil=True, cache=True)
+def skel_restore_pre_spine_rot_njit(skel: SkeletonState, slot: int, bone_i: int) -> None:
+    if skel.toggles[10] != 0 and skel.u8[U_PRE_SPINE_SAVED] != 0:
+        skel.bone_local_rot[bone_i, 0] = skel.pre_spine_rot[slot, 0]
+        skel.bone_local_rot[bone_i, 1] = skel.pre_spine_rot[slot, 1]
+        skel.bone_local_rot[bone_i, 2] = skel.pre_spine_rot[slot, 2]
+        skel.bone_local_rot[bone_i, 3] = skel.pre_spine_rot[slot, 3]
+
+
+@njit(nogil=True, cache=True)
+def skel_restore_pre_lower_body_njit(skel: SkeletonState) -> None:
+    if skel.toggles[10] == 0 or skel.u8[U_PRE_SPINE_SAVED] == 0:
+        return
+    skel.u8[U_PRE_SPINE_SAVED] = np.uint8(0)
+    restore_local_rots_njit(skel.bone_local_rot, skel.spine_save_idx, skel.pre_spine_rot, 3)
+
+
+@njit(nogil=True, cache=True)
+def skel_sync_upper_chest_arms_njit(skel: SkeletonState, trk: TrackerSoA, restore_pre_arms: bool = False) -> None:
+    lr = skel.bone_local_rot
+    roff = skel.bone_rot_offset
+    ulw, ulx, uly, ulz = lr[3, 0], lr[3, 1], lr[3, 2], lr[3, 3]
+    uow, uox, uoy, uoz = roff[3, 0], roff[3, 1], roff[3, 2], roff[3, 3]
+    if uow == 1.0 and uox == 0.0 and uoy == 0.0 and uoz == 0.0:
+        uqw, uqx, uqy, uqz = ulw, ulx, uly, ulz
+    else:
+        iow, iox, ioy, ioz = qinv_s(uow, uox, uoy, uoz)
+        mw, mx, my, mz = qmul_s(ulw, ulx, uly, ulz, iow, iox, ioy, ioz)
+        uqw, uqx, uqy, uqz = qnorm_s(mw, mx, my, mz)
+
+    cur_mask = int(skel.i64[I_PRE_ARM_MASK])
+    rmask = cur_mask if (restore_pre_arms and skel.toggles[10] != 0 and cur_mask != 0) else 0
+    if rmask != 0:
+        skel.i64[I_PRE_ARM_MASK] = 0
+
+    psm = skel.pos_slot_map
+    pa = skel.pre_arm_rot
+
+    # Left arm (base=0: sh=19, ua=15, la=13, ha=17; bones us=29, sh=27, ua=25, el=23, la=21, ha=31, ht=33)
+    if not skel_is_ctrl_arm_njit(skel, trk, True):
+        set_bone_rot_njit(lr, roff, 29, uqw, uqx, uqy, uqz)
+        if psm[19] < 0:
+            set_bone_rot_njit(lr, roff, 27, uqw, uqx, uqy, uqz)
+        elif (rmask & 1) != 0:
+            lr[27, 0], lr[27, 1], lr[27, 2], lr[27, 3] = pa[0, 0], pa[0, 1], pa[0, 2], pa[0, 3]
+        if psm[15] < 0 and psm[13] < 0:
+            set_bone_rot_njit(lr, roff, 25, uqw, uqx, uqy, uqz)
+            set_bone_rot_njit(lr, roff, 23, uqw, uqx, uqy, uqz)
+            set_bone_rot_njit(lr, roff, 21, uqw, uqx, uqy, uqz)
+            if psm[17] < 0:
+                set_bone_rot_njit(lr, roff, 31, uqw, uqx, uqy, uqz)
+                set_bone_rot_njit(lr, roff, 33, uqw, uqx, uqy, uqz)
+            elif (rmask & (1 << 3)) != 0:
+                lr[31, 0], lr[31, 1], lr[31, 2], lr[31, 3] = pa[3, 0], pa[3, 1], pa[3, 2], pa[3, 3]
+        else:
+            if (rmask & (1 << 1)) != 0:
+                lr[25, 0], lr[25, 1], lr[25, 2], lr[25, 3] = pa[1, 0], pa[1, 1], pa[1, 2], pa[1, 3]
+            if (rmask & (1 << 2)) != 0:
+                lr[21, 0], lr[21, 1], lr[21, 2], lr[21, 3] = pa[2, 0], pa[2, 1], pa[2, 2], pa[2, 3]
+            if (rmask & (1 << 3)) != 0:
+                lr[31, 0], lr[31, 1], lr[31, 2], lr[31, 3] = pa[3, 0], pa[3, 1], pa[3, 2], pa[3, 3]
+
+    # Right arm (base=4: sh=20, ua=16, la=14, ha=18; bones us=30, sh=28, ua=26, el=24, la=22, ha=32, ht=34)
+    if not skel_is_ctrl_arm_njit(skel, trk, False):
+        set_bone_rot_njit(lr, roff, 30, uqw, uqx, uqy, uqz)
+        if psm[20] < 0:
+            set_bone_rot_njit(lr, roff, 28, uqw, uqx, uqy, uqz)
+        elif (rmask & (1 << 4)) != 0:
+            lr[28, 0], lr[28, 1], lr[28, 2], lr[28, 3] = pa[4, 0], pa[4, 1], pa[4, 2], pa[4, 3]
+        if psm[16] < 0 and psm[14] < 0:
+            set_bone_rot_njit(lr, roff, 26, uqw, uqx, uqy, uqz)
+            set_bone_rot_njit(lr, roff, 24, uqw, uqx, uqy, uqz)
+            set_bone_rot_njit(lr, roff, 22, uqw, uqx, uqy, uqz)
+            if psm[18] < 0:
+                set_bone_rot_njit(lr, roff, 32, uqw, uqx, uqy, uqz)
+                set_bone_rot_njit(lr, roff, 34, uqw, uqx, uqy, uqz)
+            elif (rmask & (1 << 7)) != 0:
+                lr[32, 0], lr[32, 1], lr[32, 2], lr[32, 3] = pa[7, 0], pa[7, 1], pa[7, 2], pa[7, 3]
+        else:
+            if (rmask & (1 << 5)) != 0:
+                lr[26, 0], lr[26, 1], lr[26, 2], lr[26, 3] = pa[5, 0], pa[5, 1], pa[5, 2], pa[5, 3]
+            if (rmask & (1 << 6)) != 0:
+                lr[22, 0], lr[22, 1], lr[22, 2], lr[22, 3] = pa[6, 0], pa[6, 1], pa[6, 2], pa[6, 3]
+            if (rmask & (1 << 7)) != 0:
+                lr[32, 0], lr[32, 1], lr[32, 2], lr[32, 3] = pa[7, 0], pa[7, 1], pa[7, 2], pa[7, 3]
+
+
+@njit(nogil=True, cache=True)
+def _comp_bone_for_slot(k: int) -> int:
+    if k == 0: return 8
+    if k == 1: return 13
+    if k == 2: return 14
+    if k == 3: return 19
+    if k == 4: return 20
+    if k == 5: return 1
+    if k == 6: return 4
+    if k == 7: return 23
+    if k == 8: return 24
+    if k == 9: return 33
+    return 34
+
+
+@njit(nogil=True, cache=True)
+def skel_update_computed_njit(skel: SkeletonState, now_ns: int) -> None:
+    """Update all 11 computed tracker positions, rotations, ticks, and derived velocities."""
+    skel.i64[I_PRE_ARM_MASK] = 0
+    skel.u8[U_PRE_SPINE_SAVED] = np.uint8(0)
+    gr = skel.bone_global_rot
+    ro = skel.bone_rot_offset
+    tp = skel.bone_tail
+    t_ms = now_ns // 1_000_000
+
+    for k in range(N_COMP_TOTAL):
+        if skel.comp_present[k] == 0:
+            continue
+        b_i = _comp_bone_for_slot(k)
+        px, py, pz = tp[b_i, 0], tp[b_i, 1], tp[b_i, 2]
+        ow, ox, oy, oz = ro[b_i, 0], ro[b_i, 1], ro[b_i, 2], ro[b_i, 3]
+        gw, gx, gy, gz = gr[b_i, 0], gr[b_i, 1], gr[b_i, 2], gr[b_i, 3]
+        if ow == 1.0 and ox == 0.0 and oy == 0.0 and oz == 0.0:
+            rw, rx, ry, rz = gw, gx, gy, gz
+        else:
+            iow, iox, ioy, ioz = qinv_s(ow, ox, oy, oz)
+            rw, rx, ry, rz = qmul_s(gw, gx, gy, gz, iow, iox, ioy, ioz)
+        skel.comp_raw_rot[k, 0], skel.comp_raw_rot[k, 1], skel.comp_raw_rot[k, 2], skel.comp_raw_rot[k, 3] = rw, rx, ry, rz
+        if k < N_COMP_LOWER:
+            skel.comp_pos[k, 0], skel.comp_pos[k, 1], skel.comp_pos[k, 2] = px, py, pz
+            skel.comp_rot[k, 0], skel.comp_rot[k, 1], skel.comp_rot[k, 2], skel.comp_rot[k, 3] = rw, rx, ry, rz
+        else:
+            ek = k - N_COMP_LOWER
+            skel.comp_extra_pos[ek, 0], skel.comp_extra_pos[ek, 1], skel.comp_extra_pos[ek, 2] = px, py, pz
+            skel.comp_extra_rot[ek, 0], skel.comp_extra_rot[ek, 1], skel.comp_extra_rot[ek, 2], skel.comp_extra_rot[ek, 3] = rw, rx, ry, rz
+
+        # data_tick
+        skel.comp_last_upd_ms[k] = t_ms
+        prev_nom = skel.comp_prev_nom_ns[k]
+        skel.comp_prev_nom_ns[k] = now_ns
+        skel.comp_last_ns[k] = now_ns
+        if prev_nom > 0:
+            dt_ms = (now_ns - prev_nom) * 1e-6
+            if 1.0 <= dt_ms <= 40.0:
+                cur = skel.comp_nom_ms[k]
+                skel.comp_nom_ms[k] = dt_ms if cur <= 0.0 else cur + 0.05 * (dt_ms - cur)
+
+        # update_derived_velocity (computed trackers always have allow_velocity=True and has_pos=True)
+        prev_v = skel.comp_prev_ns[k]
+        if prev_v >= 0:
+            dt_ns = now_ns - prev_v
+            if 100_000 <= dt_ns <= 250_000_000:
+                inv = 1e9 / float(dt_ns)
+                skel.comp_vel[k, 0] = (px - skel.comp_prev_pos[k, 0]) * inv
+                skel.comp_vel[k, 1] = (py - skel.comp_prev_pos[k, 1]) * inv
+                skel.comp_vel[k, 2] = (pz - skel.comp_prev_pos[k, 2]) * inv
+            else:
+                skel.comp_vel[k, 0], skel.comp_vel[k, 1], skel.comp_vel[k, 2] = 0.0, 0.0, 0.0
+        skel.comp_prev_ns[k] = now_ns
+        skel.comp_prev_pos[k, 0], skel.comp_prev_pos[k, 1], skel.comp_prev_pos[k, 2] = px, py, pz
 
 
 class HumanSkeleton:
-    """Full 65-bone SlimeVR skeleton mirroring dev.slimevr.tracking.processor.skeleton.HumanSkeleton."""
+    """Thin Python facade owning SkeletonState + TrackerSoA and delegating hot ticks to @njit kernels."""
 
     def __init__(
-        self,
-        humanPoseManager: Optional[HumanPoseManager] = None,
-        trackers: Optional[Sequence[Tracker]] = None,
-        *,
-        ik_heading_manager: Optional[object] = None,
-        leg_tweaks: Optional[object] = None,
+        self, trackers: Optional[Sequence[Tracker]] = None,
+        offsets: Optional[Mapping[SkeletonConfigOffsets | str, float]] = None, *,
+        ik_heading_manager: Optional[object] = None, leg_tweaks: Optional[object] = None,
+        stay_aligned: Optional[object] = None, stay_aligned_config: Optional[object] = None,
+        trk_soa: Optional[TrackerSoA] = None,
     ) -> None:
-        owned_hpm = humanPoseManager is None
-        if humanPoseManager is None:
-            humanPoseManager = HumanPoseManager(_create_skeleton=False)
-        self.humanPoseManager: HumanPoseManager = humanPoseManager
-        if owned_hpm:
-            humanPoseManager.skeleton = self
+        self.state, self._comp_soa = _make_skeleton_state_with_comp_soa()
+        self.trk_soa: TrackerSoA = make_tracker_soa(N_SLOTS) if trk_soa is None else trk_soa
 
-        # Upper body bones (HumanSkeleton.kt L48-53)
-        self.headBone = Bone(BoneType.HEAD, Constraint(ConstraintType.COMPLETE))
-        self.neckBone = Bone(BoneType.NECK, Constraint(ConstraintType.COMPLETE))
-        self.upperChestBone = Bone(
-            BoneType.UPPER_CHEST, Constraint(ConstraintType.TWIST_SWING, 90.0, 120.0)
-        )
-        self.chestBone = Bone(
-            BoneType.CHEST, Constraint(ConstraintType.TWIST_SWING, 60.0, 120.0)
-        )
-        self.waistBone = Bone(
-            BoneType.WAIST, Constraint(ConstraintType.TWIST_SWING, 60.0, 120.0)
-        )
-        self.hipBone = Bone(
-            BoneType.HIP, Constraint(ConstraintType.TWIST_SWING, 60.0, 120.0)
-        )
+        # Direct zero-copy array aliases into self.state
+        s = self.state
+        self.bone_local_rot = s.bone_local_rot
+        self.bone_rot_offset = s.bone_rot_offset
+        self.bone_global_rot = s.bone_global_rot
+        self.bone_head_pos = s.bone_head
+        self.bone_tail_pos = s.bone_tail
+        self.bone_head = s.bone_head
+        self.bone_tail = s.bone_tail
+        self.bone_local_pos = s.bone_local_pos
+        self.bone_len = s.bone_len
+        self.bone_parent = s.bone_parent
+        self.bone_attach = s.bone_attach
+        self.bone_order = s.bone_order
+        self.ctype = s.bone_ctype
+        self.cparams = s.cparams
+        self.pre_spine_rot = s.pre_spine_rot
+        self.pre_arm_rot = s.pre_arm_rot
+        self.offsets = s.offsets
+        self.toggles = s.toggles
+        self.values = s.values
+        self.pos_slot_map = s.pos_slot_map
+        self._corr_idx = s.corr_idx
+        self._corr_delta = s.corr_delta
+        self._om_w7 = s.om_w7
+        self._om_y7 = s.om_y7
 
-        # Lower body bones (HumanSkeleton.kt L56-63)
-        self.leftHipBone = Bone(
-            BoneType.LEFT_HIP, Constraint(ConstraintType.TWIST_SWING, 0.0, 15.0)
-        )
-        self.rightHipBone = Bone(
-            BoneType.RIGHT_HIP, Constraint(ConstraintType.TWIST_SWING, 0.0, 15.0)
-        )
-        self.leftUpperLegBone = Bone(
-            BoneType.LEFT_UPPER_LEG, Constraint(ConstraintType.TWIST_SWING, 120.0, 180.0)
-        )
-        self.rightUpperLegBone = Bone(
-            BoneType.RIGHT_UPPER_LEG, Constraint(ConstraintType.TWIST_SWING, 120.0, 180.0)
-        )
-        self.leftLowerLegBone = Bone(
-            BoneType.LEFT_LOWER_LEG, Constraint(ConstraintType.LOOSE_HINGE, 180.0, 0.0, 50.0)
-        )
-        self.rightLowerLegBone = Bone(
-            BoneType.RIGHT_LOWER_LEG, Constraint(ConstraintType.LOOSE_HINGE, 180.0, 0.0, 50.0)
-        )
-        self.leftFootBone = Bone(
-            BoneType.LEFT_FOOT, Constraint(ConstraintType.TWIST_SWING, 60.0, 60.0)
-        )
-        self.rightFootBone = Bone(
-            BoneType.RIGHT_FOOT, Constraint(ConstraintType.TWIST_SWING, 60.0, 60.0)
-        )
+        self.pos_trackers: list[Optional[Tracker]] = [None] * 51
+        self.imu_trackers: list[Optional[Tracker]] = [None] * 9
+        self._bound_slots: list[tuple[int, Tracker]] = []
+        self.head_tracker: Optional[Tracker] = None
+        self.l_hand_tracker: Optional[Tracker] = None
+        self.r_hand_tracker: Optional[Tracker] = None
 
-        # Arm bones (HumanSkeleton.kt L66-75)
-        self.leftUpperShoulderBone = Bone(
-            BoneType.LEFT_UPPER_SHOULDER, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightUpperShoulderBone = Bone(
-            BoneType.RIGHT_UPPER_SHOULDER, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftShoulderBone = Bone(
-            BoneType.LEFT_SHOULDER, Constraint(ConstraintType.TWIST_SWING, 0.0, 30.0)
-        )
-        self.rightShoulderBone = Bone(
-            BoneType.RIGHT_SHOULDER, Constraint(ConstraintType.TWIST_SWING, 0.0, 30.0)
-        )
-        self.leftUpperArmBone = Bone(
-            BoneType.LEFT_UPPER_ARM, Constraint(ConstraintType.TWIST_SWING, 120.0, 180.0)
-        )
-        self.rightUpperArmBone = Bone(
-            BoneType.RIGHT_UPPER_ARM, Constraint(ConstraintType.TWIST_SWING, 120.0, 180.0)
-        )
-        self.leftLowerArmBone = Bone(
-            BoneType.LEFT_LOWER_ARM, Constraint(ConstraintType.LOOSE_HINGE, 0.0, -180.0, 40.0)
-        )
-        self.rightLowerArmBone = Bone(
-            BoneType.RIGHT_LOWER_ARM, Constraint(ConstraintType.LOOSE_HINGE, 0.0, -180.0, 40.0)
-        )
-        self.leftHandBone = Bone(
-            BoneType.LEFT_HAND, Constraint(ConstraintType.TWIST_SWING, 120.0, 120.0)
-        )
-        self.rightHandBone = Bone(
-            BoneType.RIGHT_HAND, Constraint(ConstraintType.TWIST_SWING, 120.0, 120.0)
-        )
-
-        # Finger bones (HumanSkeleton.kt L78-107)
-        self.leftThumbMetacarpalBone = Bone(
-            BoneType.LEFT_THUMB_METACARPAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftThumbProximalBone = Bone(
-            BoneType.LEFT_THUMB_PROXIMAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftThumbDistalBone = Bone(
-            BoneType.LEFT_THUMB_DISTAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftIndexProximalBone = Bone(
-            BoneType.LEFT_INDEX_PROXIMAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftIndexIntermediateBone = Bone(
-            BoneType.LEFT_INDEX_INTERMEDIATE, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftIndexDistalBone = Bone(
-            BoneType.LEFT_INDEX_DISTAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftMiddleProximalBone = Bone(
-            BoneType.LEFT_MIDDLE_PROXIMAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftMiddleIntermediateBone = Bone(
-            BoneType.LEFT_MIDDLE_INTERMEDIATE, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftMiddleDistalBone = Bone(
-            BoneType.LEFT_MIDDLE_DISTAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftRingProximalBone = Bone(
-            BoneType.LEFT_RING_PROXIMAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftRingIntermediateBone = Bone(
-            BoneType.LEFT_RING_INTERMEDIATE, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftRingDistalBone = Bone(
-            BoneType.LEFT_RING_DISTAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftLittleProximalBone = Bone(
-            BoneType.LEFT_LITTLE_PROXIMAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftLittleIntermediateBone = Bone(
-            BoneType.LEFT_LITTLE_INTERMEDIATE, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftLittleDistalBone = Bone(
-            BoneType.LEFT_LITTLE_DISTAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightThumbMetacarpalBone = Bone(
-            BoneType.RIGHT_THUMB_METACARPAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightThumbProximalBone = Bone(
-            BoneType.RIGHT_THUMB_PROXIMAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightThumbDistalBone = Bone(
-            BoneType.RIGHT_THUMB_DISTAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightIndexProximalBone = Bone(
-            BoneType.RIGHT_INDEX_PROXIMAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightIndexIntermediateBone = Bone(
-            BoneType.RIGHT_INDEX_INTERMEDIATE, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightIndexDistalBone = Bone(
-            BoneType.RIGHT_INDEX_DISTAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightMiddleProximalBone = Bone(
-            BoneType.RIGHT_MIDDLE_PROXIMAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightMiddleIntermediateBone = Bone(
-            BoneType.RIGHT_MIDDLE_INTERMEDIATE, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightMiddleDistalBone = Bone(
-            BoneType.RIGHT_MIDDLE_DISTAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightRingProximalBone = Bone(
-            BoneType.RIGHT_RING_PROXIMAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightRingIntermediateBone = Bone(
-            BoneType.RIGHT_RING_INTERMEDIATE, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightRingDistalBone = Bone(
-            BoneType.RIGHT_RING_DISTAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightLittleProximalBone = Bone(
-            BoneType.RIGHT_LITTLE_PROXIMAL, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightLittleIntermediateBone = Bone(
-            BoneType.RIGHT_LITTLE_INTERMEDIATE, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightLittleDistalBone = Bone(
-            BoneType.RIGHT_LITTLE_DISTAL, Constraint(ConstraintType.COMPLETE)
-        )
-
-        # Tracker offset bones (HumanSkeleton.kt L110-120)
-        self.headTrackerBone = Bone(BoneType.HEAD_TRACKER, Constraint(ConstraintType.COMPLETE))
-        self.chestTrackerBone = Bone(BoneType.CHEST_TRACKER, Constraint(ConstraintType.COMPLETE))
-        self.hipTrackerBone = Bone(BoneType.HIP_TRACKER, Constraint(ConstraintType.COMPLETE))
-        self.leftKneeTrackerBone = Bone(
-            BoneType.LEFT_KNEE_TRACKER, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightKneeTrackerBone = Bone(
-            BoneType.RIGHT_KNEE_TRACKER, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftFootTrackerBone = Bone(
-            BoneType.LEFT_FOOT_TRACKER, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightFootTrackerBone = Bone(
-            BoneType.RIGHT_FOOT_TRACKER, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftElbowTrackerBone = Bone(
-            BoneType.LEFT_ELBOW_TRACKER, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightElbowTrackerBone = Bone(
-            BoneType.RIGHT_ELBOW_TRACKER, Constraint(ConstraintType.COMPLETE)
-        )
-        self.leftHandTrackerBone = Bone(
-            BoneType.LEFT_HAND_TRACKER, Constraint(ConstraintType.COMPLETE)
-        )
-        self.rightHandTrackerBone = Bone(
-            BoneType.RIGHT_HAND_TRACKER, Constraint(ConstraintType.COMPLETE)
-        )
-
-        self._bonesByType: dict[BoneType, Bone] = {
-            BoneType.HEAD: self.headBone,
-            BoneType.HEAD_TRACKER: self.headTrackerBone,
-            BoneType.NECK: self.neckBone,
-            BoneType.UPPER_CHEST: self.upperChestBone,
-            BoneType.CHEST_TRACKER: self.chestTrackerBone,
-            BoneType.CHEST: self.chestBone,
-            BoneType.WAIST: self.waistBone,
-            BoneType.HIP: self.hipBone,
-            BoneType.HIP_TRACKER: self.hipTrackerBone,
-            BoneType.LEFT_HIP: self.leftHipBone,
-            BoneType.RIGHT_HIP: self.rightHipBone,
-            BoneType.LEFT_UPPER_LEG: self.leftUpperLegBone,
-            BoneType.RIGHT_UPPER_LEG: self.rightUpperLegBone,
-            BoneType.LEFT_KNEE_TRACKER: self.leftKneeTrackerBone,
-            BoneType.RIGHT_KNEE_TRACKER: self.rightKneeTrackerBone,
-            BoneType.LEFT_LOWER_LEG: self.leftLowerLegBone,
-            BoneType.RIGHT_LOWER_LEG: self.rightLowerLegBone,
-            BoneType.LEFT_FOOT: self.leftFootBone,
-            BoneType.RIGHT_FOOT: self.rightFootBone,
-            BoneType.LEFT_FOOT_TRACKER: self.leftFootTrackerBone,
-            BoneType.RIGHT_FOOT_TRACKER: self.rightFootTrackerBone,
-            BoneType.LEFT_UPPER_SHOULDER: self.leftUpperShoulderBone,
-            BoneType.RIGHT_UPPER_SHOULDER: self.rightUpperShoulderBone,
-            BoneType.LEFT_SHOULDER: self.leftShoulderBone,
-            BoneType.RIGHT_SHOULDER: self.rightShoulderBone,
-            BoneType.LEFT_UPPER_ARM: self.leftUpperArmBone,
-            BoneType.RIGHT_UPPER_ARM: self.rightUpperArmBone,
-            BoneType.LEFT_ELBOW_TRACKER: self.leftElbowTrackerBone,
-            BoneType.RIGHT_ELBOW_TRACKER: self.rightElbowTrackerBone,
-            BoneType.LEFT_LOWER_ARM: self.leftLowerArmBone,
-            BoneType.RIGHT_LOWER_ARM: self.rightLowerArmBone,
-            BoneType.LEFT_HAND: self.leftHandBone,
-            BoneType.RIGHT_HAND: self.rightHandBone,
-            BoneType.LEFT_HAND_TRACKER: self.leftHandTrackerBone,
-            BoneType.RIGHT_HAND_TRACKER: self.rightHandTrackerBone,
-            BoneType.LEFT_THUMB_METACARPAL: self.leftThumbMetacarpalBone,
-            BoneType.LEFT_THUMB_PROXIMAL: self.leftThumbProximalBone,
-            BoneType.LEFT_THUMB_DISTAL: self.leftThumbDistalBone,
-            BoneType.LEFT_INDEX_PROXIMAL: self.leftIndexProximalBone,
-            BoneType.LEFT_INDEX_INTERMEDIATE: self.leftIndexIntermediateBone,
-            BoneType.LEFT_INDEX_DISTAL: self.leftIndexDistalBone,
-            BoneType.LEFT_MIDDLE_PROXIMAL: self.leftMiddleProximalBone,
-            BoneType.LEFT_MIDDLE_INTERMEDIATE: self.leftMiddleIntermediateBone,
-            BoneType.LEFT_MIDDLE_DISTAL: self.leftMiddleDistalBone,
-            BoneType.LEFT_RING_PROXIMAL: self.leftRingProximalBone,
-            BoneType.LEFT_RING_INTERMEDIATE: self.leftRingIntermediateBone,
-            BoneType.LEFT_RING_DISTAL: self.leftRingDistalBone,
-            BoneType.LEFT_LITTLE_PROXIMAL: self.leftLittleProximalBone,
-            BoneType.LEFT_LITTLE_INTERMEDIATE: self.leftLittleIntermediateBone,
-            BoneType.LEFT_LITTLE_DISTAL: self.leftLittleDistalBone,
-            BoneType.RIGHT_THUMB_METACARPAL: self.rightThumbMetacarpalBone,
-            BoneType.RIGHT_THUMB_PROXIMAL: self.rightThumbProximalBone,
-            BoneType.RIGHT_THUMB_DISTAL: self.rightThumbDistalBone,
-            BoneType.RIGHT_INDEX_PROXIMAL: self.rightIndexProximalBone,
-            BoneType.RIGHT_INDEX_INTERMEDIATE: self.rightIndexIntermediateBone,
-            BoneType.RIGHT_INDEX_DISTAL: self.rightIndexDistalBone,
-            BoneType.RIGHT_MIDDLE_PROXIMAL: self.rightMiddleProximalBone,
-            BoneType.RIGHT_MIDDLE_INTERMEDIATE: self.rightMiddleIntermediateBone,
-            BoneType.RIGHT_MIDDLE_DISTAL: self.rightMiddleDistalBone,
-            BoneType.RIGHT_RING_PROXIMAL: self.rightRingProximalBone,
-            BoneType.RIGHT_RING_INTERMEDIATE: self.rightRingIntermediateBone,
-            BoneType.RIGHT_RING_DISTAL: self.rightRingDistalBone,
-            BoneType.RIGHT_LITTLE_PROXIMAL: self.rightLittleProximalBone,
-            BoneType.RIGHT_LITTLE_INTERMEDIATE: self.rightLittleIntermediateBone,
-            BoneType.RIGHT_LITTLE_DISTAL: self.rightLittleDistalBone,
+        self.computed_trackers: dict[int, Tracker] = {
+            tp: Tracker(
+                id=-(i + 1), name=f"human://{TrackerPosition(tp).name}", position=TrackerPosition(tp),
+                status=TrackerStatus.OK, has_rot=True, has_pos=True, is_computed=True, is_internal=True,
+                allow_velocity=True, soa=self._comp_soa, slot=i, _init_slot=True,
+            )
+            for i, (tp, _) in enumerate(_COMPUTED_SLOTS)
         }
+        self.ik_heading_manager = ik_heading_manager
+        self.leg_tweaks = leg_tweaks
+        self.stay_aligned = stay_aligned
+        self.stay_aligned_config = stay_aligned_config
+        self._id_q4 = np.array((1.0, 0.0, 0.0, 0.0), dtype=np.float64)
 
-        # Cached availability flags (HumanSkeleton.kt L123-128)
-        self.hasSpineTracker: bool = False
-        self.hasKneeTrackers: bool = False
-        self.hasLeftArmTracker: bool = False
-        self.hasRightArmTracker: bool = False
-        self.hasLeftFingerTracker: bool = False
-        self.hasRightFingerTracker: bool = False
-
-        # Input trackers (HumanSkeleton.kt L131-184)
-        self.headTracker: Optional[Tracker] = None
-        self.neckTracker: Optional[Tracker] = None
-        self.upperChestTracker: Optional[Tracker] = None
-        self.chestTracker: Optional[Tracker] = None
-        self.waistTracker: Optional[Tracker] = None
-        self.hipTracker: Optional[Tracker] = None
-        self.leftUpperLegTracker: Optional[Tracker] = None
-        self.leftLowerLegTracker: Optional[Tracker] = None
-        self.leftFootTracker: Optional[Tracker] = None
-        self.rightUpperLegTracker: Optional[Tracker] = None
-        self.rightLowerLegTracker: Optional[Tracker] = None
-        self.rightFootTracker: Optional[Tracker] = None
-        self.leftLowerArmTracker: Optional[Tracker] = None
-        self.rightLowerArmTracker: Optional[Tracker] = None
-        self.leftUpperArmTracker: Optional[Tracker] = None
-        self.rightUpperArmTracker: Optional[Tracker] = None
-        self.leftHandTracker: Optional[Tracker] = None
-        self.rightHandTracker: Optional[Tracker] = None
-        self.leftShoulderTracker: Optional[Tracker] = None
-        self.rightShoulderTracker: Optional[Tracker] = None
-
-        self.leftThumbMetacarpalTracker: Optional[Tracker] = None
-        self.leftThumbProximalTracker: Optional[Tracker] = None
-        self.leftThumbDistalTracker: Optional[Tracker] = None
-        self.leftIndexProximalTracker: Optional[Tracker] = None
-        self.leftIndexIntermediateTracker: Optional[Tracker] = None
-        self.leftIndexDistalTracker: Optional[Tracker] = None
-        self.leftMiddleProximalTracker: Optional[Tracker] = None
-        self.leftMiddleIntermediateTracker: Optional[Tracker] = None
-        self.leftMiddleDistalTracker: Optional[Tracker] = None
-        self.leftRingProximalTracker: Optional[Tracker] = None
-        self.leftRingIntermediateTracker: Optional[Tracker] = None
-        self.leftRingDistalTracker: Optional[Tracker] = None
-        self.leftLittleProximalTracker: Optional[Tracker] = None
-        self.leftLittleIntermediateTracker: Optional[Tracker] = None
-        self.leftLittleDistalTracker: Optional[Tracker] = None
-        self.rightThumbMetacarpalTracker: Optional[Tracker] = None
-        self.rightThumbProximalTracker: Optional[Tracker] = None
-        self.rightThumbDistalTracker: Optional[Tracker] = None
-        self.rightIndexProximalTracker: Optional[Tracker] = None
-        self.rightIndexIntermediateTracker: Optional[Tracker] = None
-        self.rightIndexDistalTracker: Optional[Tracker] = None
-        self.rightMiddleProximalTracker: Optional[Tracker] = None
-        self.rightMiddleIntermediateTracker: Optional[Tracker] = None
-        self.rightMiddleDistalTracker: Optional[Tracker] = None
-        self.rightRingProximalTracker: Optional[Tracker] = None
-        self.rightRingIntermediateTracker: Optional[Tracker] = None
-        self.rightRingDistalTracker: Optional[Tracker] = None
-        self.rightLittleProximalTracker: Optional[Tracker] = None
-        self.rightLittleIntermediateTracker: Optional[Tracker] = None
-        self.rightLittleDistalTracker: Optional[Tracker] = None
-
-        # Output computed trackers (HumanSkeleton.kt L187-197)
-        self.computedHeadTracker: Optional[Tracker] = None
-        self.computedChestTracker: Optional[Tracker] = None
-        self.computedHipTracker: Optional[Tracker] = None
-        self.computedLeftKneeTracker: Optional[Tracker] = None
-        self.computedLeftFootTracker: Optional[Tracker] = None
-        self.computedRightKneeTracker: Optional[Tracker] = None
-        self.computedRightFootTracker: Optional[Tracker] = None
-        self.computedLeftElbowTracker: Optional[Tracker] = None
-        self.computedRightElbowTracker: Optional[Tracker] = None
-        self.computedLeftHandTracker: Optional[Tracker] = None
-        self.computedRightHandTracker: Optional[Tracker] = None
-
-        # Toggles (HumanSkeleton.kt L200-205, updated by SkeletonConfigManager)
-        self.extendedSpineModel: bool = False
-        self.extendedPelvisModel: bool = False
-        self.extendedKneeModel: bool = False
-        self.forceArmsFromHMD: bool = True
-        self.enforceConstraints: bool = True
-        self.correctConstraints: bool = True
-
-        # Ratios (HumanSkeleton.kt L208-214, updated by SkeletonConfigManager)
-        self.waistFromChestHipAveraging: float = 0.0
-        self.waistFromChestLegsAveraging: float = 0.0
-        self.hipFromChestLegsAveraging: float = 0.0
-        self.hipFromWaistLegsAveraging: float = 0.0
-        self.hipLegsAveraging: float = 0.0
-        self.kneeTrackerAnkleAveraging: float = 0.0
-        self.kneeAnkleAveraging: float = 0.0
-
-        # Tracking pause
-        self._pauseTracking: bool = False
-
-        # Plug-in module hooks (LegTweaks wired by default mirroring HumanSkeleton.kt)
-        if leg_tweaks is None:
-            from .leg_tweaks import LegTweaks
-
-            self.legTweaks: Optional[object] = LegTweaks(self)
-        else:
-            self.legTweaks = leg_tweaks
-        self.ikHeadingManager: Optional[object] = ik_heading_manager
-        self.highRateRecorder: Optional[object] = None
-        self.tapDetectionManager: Optional[object] = None
-        self.localizer: Optional[object] = None
-        self.ikSolver: Optional[object] = None
-        self.userHeightCalibration: Optional[object] = None
-
-        # Zero-allocation scratch buffers (HumanSkeleton.kt L231-251)
-        self._extOmW7: np.ndarray = np.ones(_NUM_OM_SLOTS, dtype=np.float32)
-        self._extOmY7: np.ndarray = np.zeros(_NUM_OM_SLOTS, dtype=np.float32)
-        self._extHdQ4: np.ndarray = np.zeros(4, dtype=np.float32)
-        self._preConstraintArmLocalRots: list[Quaternion] = [_Q_ID] * 8
-        self._preConstraintArmSavedMask: int = 0
-        self._preConstraintSpineLowerLocalRots: list[Quaternion] = [_Q_ID] * 12
-        self._preConstraintSpineLowerSaved: bool = False
-        self._leftFingerBones: tuple[Bone, ...] = (
-            self.leftThumbMetacarpalBone,
-            self.leftThumbProximalBone,
-            self.leftThumbDistalBone,
-            self.leftIndexProximalBone,
-            self.leftIndexIntermediateBone,
-            self.leftIndexDistalBone,
-            self.leftMiddleProximalBone,
-            self.leftMiddleIntermediateBone,
-            self.leftMiddleDistalBone,
-            self.leftRingProximalBone,
-            self.leftRingIntermediateBone,
-            self.leftRingDistalBone,
-            self.leftLittleProximalBone,
-            self.leftLittleIntermediateBone,
-            self.leftLittleDistalBone,
-        )
-        self._rightFingerBones: tuple[Bone, ...] = (
-            self.rightThumbMetacarpalBone,
-            self.rightThumbProximalBone,
-            self.rightThumbDistalBone,
-            self.rightIndexProximalBone,
-            self.rightIndexIntermediateBone,
-            self.rightIndexDistalBone,
-            self.rightMiddleProximalBone,
-            self.rightMiddleIntermediateBone,
-            self.rightMiddleDistalBone,
-            self.rightRingProximalBone,
-            self.rightRingIntermediateBone,
-            self.rightRingDistalBone,
-            self.rightLittleProximalBone,
-            self.rightLittleIntermediateBone,
-            self.rightLittleDistalBone,
-        )
-
-        # StayAligned state (instance-owned, zero module globals)
-        self.stayAligned: StayAligned = StayAligned()
-        self.stayAlignedConfig: StayAlignedConfig = StayAlignedConfig()
-        self.trackerSkeleton: TrackerSkeleton = TrackerSkeleton(self)
-
-        # Cached controller-mode arm assembly flags (HumanSkeleton.kt L262-263)
-        self._assembledLeftArmFromController: bool = False
-        self._assembledRightArmFromController: bool = False
-
-        # Assemble bone tree and attach computed trackers
-        self.assembleSkeleton()
-        self.setComputedTrackers(self.humanPoseManager.computedTrackers)
-
+        if offsets is not None:
+            self.set_offsets(offsets, recompute=False)
         if trackers is not None:
-            self.setTrackersFromList(trackers)
-
-        if owned_hpm:
-            self.humanPoseManager.skeletonConfigManager.computeAllNodeOffsets()
-            self.humanPoseManager.skeletonConfigManager.updateSettingsInSkeleton()
-
-    # Ergonomic snake_case aliases for Stage-0/Stage-1 callers
-    @property
-    def ik_heading_manager(self) -> Optional[object]:
-        return self.ikHeadingManager
-
-    @ik_heading_manager.setter
-    def ik_heading_manager(self, value: Optional[object]) -> None:
-        self.ikHeadingManager = value
+            self.set_trackers(trackers, trk_soa=trk_soa)
+        else:
+            self.compute_all_node_offsets()
 
     @property
-    def leg_tweaks(self) -> Optional[object]:
-        return self.legTweaks
+    def trk(self) -> TrackerSoA: return self.trk_soa
+    @trk.setter
+    def trk(self, v: TrackerSoA) -> None: self.trk_soa = v
+    @property
+    def tracker_soa(self) -> TrackerSoA: return self.trk_soa
+    @tracker_soa.setter
+    def tracker_soa(self, v: TrackerSoA) -> None: self.trk_soa = v
 
-    @leg_tweaks.setter
-    def leg_tweaks(self, value: Optional[object]) -> None:
-        self.legTweaks = value
+    # Scalar/flag properties backed directly by self.state.i64 / self.state.u8
+    @property
+    def n_head_bones(self) -> int: return int(self.state.i64[I_N_HEAD_BONES])
+    @n_head_bones.setter
+    def n_head_bones(self, v: int) -> None: self.state.i64[I_N_HEAD_BONES] = int(v)
+    @property
+    def pre_arm_mask(self) -> int: return int(self.state.i64[I_PRE_ARM_MASK])
+    @pre_arm_mask.setter
+    def pre_arm_mask(self, v: int) -> None: self.state.i64[I_PRE_ARM_MASK] = int(v)
+    @property
+    def pre_spine_saved(self) -> bool: return bool(self.state.u8[U_PRE_SPINE_SAVED] != 0)
+    @pre_spine_saved.setter
+    def pre_spine_saved(self, v: bool) -> None: self.state.u8[U_PRE_SPINE_SAVED] = np.uint8(1 if v else 0)
+    @property
+    def pause_tracking(self) -> bool: return bool(self.state.u8[U_PAUSE_TRACKING] != 0)
+    @pause_tracking.setter
+    def pause_tracking(self, v: bool) -> None: self.state.u8[U_PAUSE_TRACKING] = np.uint8(1 if v else 0)
+    @property
+    def has_spine_tracker(self) -> bool: return bool(self.state.u8[U_HAS_SPINE] != 0)
+    @property
+    def has_knee_trackers(self) -> bool: return bool(self.state.u8[U_HAS_KNEES] != 0)
+    @property
+    def has_waist(self) -> bool: return bool(self.state.u8[U_HAS_WAIST] != 0)
+    @property
+    def has_upper_chest(self) -> bool: return bool(self.state.u8[U_HAS_UPPER_CHEST] != 0)
+    @property
+    def has_separate_waist(self) -> bool: return bool(self.state.u8[U_HAS_SEPARATE_WAIST] != 0)
+    @property
+    def has_left_arm_tracker(self) -> bool: return bool(self.state.u8[U_HAS_LEFT_ARM] != 0)
+    @property
+    def has_right_arm_tracker(self) -> bool: return bool(self.state.u8[U_HAS_RIGHT_ARM] != 0)
+    @property
+    def has_left_finger_tracker(self) -> bool: return bool(self.state.u8[U_HAS_LEFT_FINGERS] != 0)
+    @property
+    def has_right_finger_tracker(self) -> bool: return bool(self.state.u8[U_HAS_RIGHT_FINGERS] != 0)
+    @property
+    def _assembled_l_ctrl(self) -> bool: return bool(self.state.u8[U_ASSEMBLED_L_CTRL] != 0)
+    @property
+    def _assembled_r_ctrl(self) -> bool: return bool(self.state.u8[U_ASSEMBLED_R_CTRL] != 0)
 
     @property
-    def computedWaistTracker(self) -> Optional[Tracker]:
-        """Alias for computedHipTracker (human://WAIST maps to computedHipTracker in Kotlin)."""
-        return self.computedHipTracker
-
-    @computedWaistTracker.setter
-    def computedWaistTracker(self, value: Optional[Tracker]) -> None:
-        self.computedHipTracker = value
+    def is_tracking_left_arm_from_controller(self) -> bool:
+        t = self.l_hand_tracker
+        return t is not None and t.has_pos and t.send_data and (not bool(self.toggles[3]))
 
     @property
-    def analyticalSpine(self) -> Optional[object]:
-        if self.ikHeadingManager is None:
-            return None
-        return getattr(self.ikHeadingManager, "analyticalSpine", None)
+    def is_tracking_right_arm_from_controller(self) -> bool:
+        t = self.r_hand_tracker
+        return t is not None and t.has_pos and t.send_data and (not bool(self.toggles[3]))
 
-    def _sharkStayAlignedSkip(self, t: Tracker) -> bool:
-        return bool(
-            self.ikHeadingManager is not None
-            and self.ikHeadingManager.isTrackerControlledByShark(t)
+    neck_tracker = property(lambda self: self.pos_trackers[2])
+    upper_chest_tracker = property(lambda self: self.pos_trackers[3])
+    chest_tracker = property(lambda self: self.pos_trackers[4])
+    waist_tracker = property(lambda self: self.pos_trackers[5])
+    hip_tracker = property(lambda self: self.pos_trackers[6])
+    left_upper_leg_tracker = property(lambda self: self.pos_trackers[7])
+    right_upper_leg_tracker = property(lambda self: self.pos_trackers[8])
+    left_lower_leg_tracker = property(lambda self: self.pos_trackers[9])
+    right_lower_leg_tracker = property(lambda self: self.pos_trackers[10])
+    left_foot_tracker = property(lambda self: self.pos_trackers[11])
+    right_foot_tracker = property(lambda self: self.pos_trackers[12])
+    left_upper_arm_tracker = property(lambda self: self.pos_trackers[15])
+    right_upper_arm_tracker = property(lambda self: self.pos_trackers[16])
+
+    def computed_lower_trackers(self) -> tuple[Optional[Tracker], ...]:
+        ct = self.computed_trackers
+        return (ct.get(6), ct.get(7), ct.get(8), ct.get(11), ct.get(12))
+
+    def all_stay_aligned_trackers(self) -> list[Tracker]:
+        return [t for t in self.pos_trackers[1:] if t is not None and t.stay_aligned is not None]
+
+    def resolve_waist_slot(self) -> int:
+        return int(skel_resolve_waist_slot_njit(self.state))
+
+    def set_offsets(self, offsets: Mapping[SkeletonConfigOffsets | str, float], recompute: bool = True) -> None:
+        for k, v in offsets.items():
+            self.offsets[OFFSET_BY_KEY[k] if isinstance(k, str) else int(k)] = float(v)
+        if recompute:
+            self.compute_all_node_offsets()
+
+    def set_toggle(self, toggle: SkeletonConfigToggles | str, val: bool) -> None:
+        idx = TOGGLE_BY_KEY[toggle] if isinstance(toggle, str) else int(toggle)
+        bval = bool(val)
+        self.toggles[idx] = np.uint8(1 if bval else 0)
+        if idx == 10:
+            self.state.u8[U_ENFORCE_C] = np.uint8(1 if bval else 0)
+        if idx == 3:
+            self._rebuild_topology()
+            self.compute_all_node_offsets()
+        elif self.leg_tweaks is not None:
+            lt = self.leg_tweaks
+            if idx == 5 and hasattr(lt, "set_skating_correction_enabled"): lt.set_skating_correction_enabled(bval)
+            elif idx == 4 and hasattr(lt, "set_floor_clip_enabled"): lt.set_floor_clip_enabled(bval)
+            elif idx == 6 and hasattr(lt, "toe_snap_enabled"): lt.toe_snap_enabled = bval
+            elif idx == 7 and hasattr(lt, "foot_plant_enabled"): lt.foot_plant_enabled = bval
+
+    def set_value(self, key: SkeletonConfigValues | str, val: float) -> None:
+        self.values[VALUE_BY_KEY[key] if isinstance(key, str) else int(key)] = float(val)
+
+    def user_height_from_offsets(self) -> float:
+        o = self.offsets
+        return float(o[1] + o[2] + o[3] + o[5] + o[6] + o[9] + o[10])
+
+    def _rebuild_topology(self) -> None:
+        skel_rebuild_topology_njit(
+            self.state,
+            self.is_tracking_left_arm_from_controller,
+            self.is_tracking_right_arm_from_controller,
         )
 
-    def _sharkStayAlignedExtraYawRad(self, t: Tracker) -> float:
-        if self.ikHeadingManager is None:
-            return 0.0
-        return float(self.ikHeadingManager.getDownstreamYawRadForTracker(t))
+    def compute_all_node_offsets(self) -> None:
+        ht = self.head_tracker
+        compute_all_node_offsets_njit(
+            self.offsets, ht is not None and ht.has_pos and ht.has_rot,
+            self.is_tracking_left_arm_from_controller, self.is_tracking_right_arm_from_controller,
+            self.bone_len, self.bone_rot_offset,
+        )
 
-    # ------------------------------------------------------------------
-    # Stock-FK slot resolution & live tracker helpers
-    # ------------------------------------------------------------------
+    def set_trackers(self, trackers: Sequence[Tracker], *, trk_soa: Optional[TrackerSoA] = None) -> None:
+        pt = self.pos_trackers
+        for i in range(51):
+            pt[i] = None
+        self.pos_slot_map[:] = -1
+        for tp in TrackerPosition:
+            if tp > 0:
+                pt[tp] = get_tracker_for_skeleton(trackers, tp)
 
-    @staticmethod
-    def live(tracker: Optional[Tracker]) -> Optional[Tracker]:
-        """Returns tracker iff non-None and status.sendData is True."""
-        if tracker is not None and tracker.status.sendData:
-            return tracker
-        return None
-
-    @staticmethod
-    def firstLive(*trackers: Optional[Tracker]) -> Optional[Tracker]:
-        """Returns first tracker that is non-None and status.sendData is True."""
-        for t in trackers:
-            if t is not None and t.status.sendData:
-                return t
-        return None
-
-    @property
-    def hasSeparateWaist(self) -> bool:
-        """True when both waistTracker and hipTracker are assigned (7T/9T separate waist)."""
-        return self.waistTracker is not None and self.hipTracker is not None
-
-    @property
-    def waistSlot(self) -> int:
-        """Stock-FK waist priority: waist -> chest -> hip -> upperChest.
-
-        Returns canonical SHARK IMU slot index:
-          0 = HIP/pelvis, 1 = WAIST (separate), 2 = CHEST.
-        """
-        return self.resolveWaistSlot()
-
-    def resolveWaistSlot(self) -> int:
-        """Mirrors stock-FK waist slot resolution (AutoHeadingRecovery L5461, OME L2011)."""
-        if self.waistTracker is not None:
-            return 1 if self.hipTracker is not None else 0
-        if self.chestTracker is not None:
-            return 2
-        if self.hipTracker is not None:
-            return 0
-        if self.upperChestTracker is not None:
-            return 2
-        return 0
-
-    # ------------------------------------------------------------------
-    # Skeleton assembly (HumanSkeleton.kt L302-413)
-    # ------------------------------------------------------------------
-
-    def assembleSkeleton(self) -> None:
-        # Upper skeleton (head to hip)
-        self.headBone.attachChild(self.neckBone)
-        self.neckBone.attachChild(self.upperChestBone)
-        self.upperChestBone.attachChild(self.chestBone)
-        self.chestBone.attachChild(self.waistBone)
-        self.waistBone.attachChild(self.hipBone)
-
-        # Lower skeleton (hip to feet)
-        self.hipBone.attachChild(self.leftHipBone)
-        self.hipBone.attachChild(self.rightHipBone)
-        self.leftHipBone.attachChild(self.leftUpperLegBone)
-        self.rightHipBone.attachChild(self.rightUpperLegBone)
-        self.leftUpperLegBone.attachChild(self.leftLowerLegBone)
-        self.rightUpperLegBone.attachChild(self.rightLowerLegBone)
-        self.leftLowerLegBone.attachChild(self.leftFootBone)
-        self.rightLowerLegBone.attachChild(self.rightFootBone)
-
-        # Tracker offset bones
-        self.neckBone.attachChild(self.headTrackerBone)
-        self.upperChestBone.attachChild(self.chestTrackerBone)
-        self.hipBone.attachChild(self.hipTrackerBone)
-        self.leftUpperLegBone.attachChild(self.leftKneeTrackerBone)
-        self.rightUpperLegBone.attachChild(self.rightKneeTrackerBone)
-        self.leftFootBone.attachChild(self.leftFootTrackerBone)
-        self.rightFootBone.attachChild(self.rightFootTrackerBone)
-
-        # Arms & fingers
-        self.assembleSkeletonArms(False)
-
-    def assembleSkeletonArms(self, reset: bool) -> None:
-        if reset:
-            for bone in self.allArmBones:
-                bone.detachWithChildren()
-
-        self.neckBone.attachChild(self.leftUpperShoulderBone)
-        self.neckBone.attachChild(self.rightUpperShoulderBone)
-        self.leftUpperShoulderBone.attachChild(self.leftShoulderBone)
-        self.rightUpperShoulderBone.attachChild(self.rightShoulderBone)
-        self.leftShoulderBone.attachChild(self.leftUpperArmBone)
-        self.rightShoulderBone.attachChild(self.rightUpperArmBone)
-
-        left_from_ctrl = self.isTrackingLeftArmFromController
-        right_from_ctrl = self.isTrackingRightArmFromController
-        self._assembledLeftArmFromController = left_from_ctrl
-        self._assembledRightArmFromController = right_from_ctrl
-
-        if left_from_ctrl:
-            self.leftHandTrackerBone.attachChild(self.leftHandBone)
-            self.leftHandBone.attachChild(self.leftLowerArmBone)
-            self.leftLowerArmBone.attachChild(self.leftElbowTrackerBone)
+        extra_tps = [tp for tp in range(1, 51) if pt[tp] is not None and tp not in TPOS_TO_SLOT]
+        need_slots = N_SLOTS + len(extra_tps)
+        if trk_soa is not None and trk_soa.tpos.shape[0] >= need_slots:
+            self.trk_soa = trk_soa
         else:
-            self.leftUpperArmBone.attachChild(self.leftLowerArmBone)
-            self.leftUpperArmBone.attachChild(self.leftElbowTrackerBone)
-            self.leftLowerArmBone.attachChild(self.leftHandBone)
-            self.leftHandBone.attachChild(self.leftHandTrackerBone)
+            self.trk_soa = make_tracker_soa(need_slots)
 
-        if right_from_ctrl:
-            self.rightHandTrackerBone.attachChild(self.rightHandBone)
-            self.rightHandBone.attachChild(self.rightLowerArmBone)
-            self.rightLowerArmBone.attachChild(self.rightElbowTrackerBone)
-        else:
-            self.rightUpperArmBone.attachChild(self.rightLowerArmBone)
-            self.rightUpperArmBone.attachChild(self.rightElbowTrackerBone)
-            self.rightLowerArmBone.attachChild(self.rightHandBone)
-            self.rightHandBone.attachChild(self.rightHandTrackerBone)
+        bound: list[tuple[int, Tracker]] = []
+        next_extra = N_SLOTS
+        for tp in range(1, 51):
+            tr = pt[tp]
+            if tr is None:
+                continue
+            slot = TPOS_TO_SLOT[tp] if tp in TPOS_TO_SLOT else next_extra
+            if tp not in TPOS_TO_SLOT:
+                next_extra += 1
+            tr.bind_to_soa(self.trk_soa, slot, copy_existing=True)
+            self.pos_slot_map[tp] = slot
+            bound.append((slot, tr))
+        self._bound_slots = bound
 
-        # Fingers
-        self.leftHandBone.attachChild(self.leftThumbMetacarpalBone)
-        self.leftThumbMetacarpalBone.attachChild(self.leftThumbProximalBone)
-        self.leftThumbProximalBone.attachChild(self.leftThumbDistalBone)
-        self.leftHandBone.attachChild(self.leftIndexProximalBone)
-        self.leftIndexProximalBone.attachChild(self.leftIndexIntermediateBone)
-        self.leftIndexIntermediateBone.attachChild(self.leftIndexDistalBone)
-        self.leftHandBone.attachChild(self.leftMiddleProximalBone)
-        self.leftMiddleProximalBone.attachChild(self.leftMiddleIntermediateBone)
-        self.leftMiddleIntermediateBone.attachChild(self.leftMiddleDistalBone)
-        self.leftHandBone.attachChild(self.leftRingProximalBone)
-        self.leftRingProximalBone.attachChild(self.leftRingIntermediateBone)
-        self.leftRingIntermediateBone.attachChild(self.leftRingDistalBone)
-        self.leftHandBone.attachChild(self.leftLittleProximalBone)
-        self.leftLittleProximalBone.attachChild(self.leftLittleIntermediateBone)
-        self.leftLittleIntermediateBone.attachChild(self.leftLittleDistalBone)
+        self.head_tracker, self.l_hand_tracker, self.r_hand_tracker = pt[1], pt[17], pt[18]
+        for s_i, tp in enumerate(_IMU_POSITIONS):
+            self.imu_trackers[s_i] = pt[tp]
+        skel_sync_tracker_flags_njit(self.state)
+        self._rebuild_topology()
+        self.compute_all_node_offsets()
 
-        self.rightHandBone.attachChild(self.rightThumbMetacarpalBone)
-        self.rightThumbMetacarpalBone.attachChild(self.rightThumbProximalBone)
-        self.rightThumbProximalBone.attachChild(self.rightThumbDistalBone)
-        self.rightHandBone.attachChild(self.rightIndexProximalBone)
-        self.rightIndexProximalBone.attachChild(self.rightIndexIntermediateBone)
-        self.rightIndexIntermediateBone.attachChild(self.rightIndexDistalBone)
-        self.rightHandBone.attachChild(self.rightMiddleProximalBone)
-        self.rightMiddleProximalBone.attachChild(self.rightMiddleIntermediateBone)
-        self.rightMiddleIntermediateBone.attachChild(self.rightMiddleDistalBone)
-        self.rightHandBone.attachChild(self.rightRingProximalBone)
-        self.rightRingProximalBone.attachChild(self.rightRingIntermediateBone)
-        self.rightRingIntermediateBone.attachChild(self.rightRingDistalBone)
-        self.rightHandBone.attachChild(self.rightLittleProximalBone)
-        self.rightLittleProximalBone.attachChild(self.rightLittleIntermediateBone)
-        self.rightLittleIntermediateBone.attachChild(self.rightLittleDistalBone)
+    def _sync_python_trackers_to_soa(self) -> None:
+        """Keep self.trk_soa synced when Python callers mutate StayAligned or reuse Trackers."""
+        soa = self.trk_soa
+        for slot, tr in self._bound_slots:
+            if tr._soa is not soa:
+                _copy_soa_slot(tr._soa, tr._slot, soa, slot)
+            sa = tr.stay_aligned
+            if sa is not None:
+                soa.sa_hide[slot] = np.uint8(1 if getattr(sa, "hide_correction", False) else 0)
+                soa.sa_yaw_rad[slot] = float(getattr(sa, "yaw_correction_rad", 0.0))
 
-    # ------------------------------------------------------------------
-    # Tracker assignment (HumanSkeleton.kt L418-581)
-    # ------------------------------------------------------------------
+    def set_bone_rot(self, bone_i: int, q4: np.ndarray) -> None:
+        set_bone_rot_njit(self.bone_local_rot, self.bone_rot_offset, int(bone_i), float(q4[0]), float(q4[1]), float(q4[2]), float(q4[3]))
 
-    def setTrackersFromList(self, trackers: Sequence[Tracker]) -> None:
-        TP = TrackerPosition
-        self.headTracker = get_tracker_for_skeleton(trackers, TP.HEAD)
-        self.neckTracker = get_tracker_for_skeleton(trackers, TP.NECK)
+    def set_bone_rot_raw(self, bone_i: int, q4: np.ndarray) -> None:
+        set_bone_rot_raw_njit(self.bone_local_rot, int(bone_i), float(q4[0]), float(q4[1]), float(q4[2]), float(q4[3]))
 
-        self.upperChestTracker = get_tracker_for_skeleton(trackers, TP.UPPER_CHEST)
-        self.chestTracker = get_tracker_for_skeleton(trackers, TP.CHEST)
-        self.waistTracker = get_tracker_for_skeleton(trackers, TP.WAIST)
-        self.hipTracker = get_tracker_for_skeleton(trackers, TP.HIP)
-
-        self.leftUpperLegTracker = get_tracker_for_skeleton(trackers, TP.LEFT_UPPER_LEG)
-        self.leftLowerLegTracker = get_tracker_for_skeleton(trackers, TP.LEFT_LOWER_LEG)
-        self.leftFootTracker = get_tracker_for_skeleton(trackers, TP.LEFT_FOOT)
-        self.rightUpperLegTracker = get_tracker_for_skeleton(trackers, TP.RIGHT_UPPER_LEG)
-        self.rightLowerLegTracker = get_tracker_for_skeleton(trackers, TP.RIGHT_LOWER_LEG)
-        self.rightFootTracker = get_tracker_for_skeleton(trackers, TP.RIGHT_FOOT)
-
-        self.leftLowerArmTracker = get_tracker_for_skeleton(trackers, TP.LEFT_LOWER_ARM)
-        self.rightLowerArmTracker = get_tracker_for_skeleton(trackers, TP.RIGHT_LOWER_ARM)
-        self.leftUpperArmTracker = get_tracker_for_skeleton(trackers, TP.LEFT_UPPER_ARM)
-        self.rightUpperArmTracker = get_tracker_for_skeleton(trackers, TP.RIGHT_UPPER_ARM)
-        self.leftHandTracker = get_tracker_for_skeleton(trackers, TP.LEFT_HAND)
-        self.rightHandTracker = get_tracker_for_skeleton(trackers, TP.RIGHT_HAND)
-        self.leftShoulderTracker = get_tracker_for_skeleton(trackers, TP.LEFT_SHOULDER)
-        self.rightShoulderTracker = get_tracker_for_skeleton(trackers, TP.RIGHT_SHOULDER)
-
-        self.leftThumbMetacarpalTracker = get_tracker_for_skeleton(
-            trackers, TP.LEFT_THUMB_METACARPAL
-        )
-        self.leftThumbProximalTracker = get_tracker_for_skeleton(
-            trackers, TP.LEFT_THUMB_PROXIMAL
-        )
-        self.leftThumbDistalTracker = get_tracker_for_skeleton(trackers, TP.LEFT_THUMB_DISTAL)
-        self.leftIndexProximalTracker = get_tracker_for_skeleton(
-            trackers, TP.LEFT_INDEX_PROXIMAL
-        )
-        self.leftIndexIntermediateTracker = get_tracker_for_skeleton(
-            trackers, TP.LEFT_INDEX_INTERMEDIATE
-        )
-        self.leftIndexDistalTracker = get_tracker_for_skeleton(trackers, TP.LEFT_INDEX_DISTAL)
-        self.leftMiddleProximalTracker = get_tracker_for_skeleton(
-            trackers, TP.LEFT_MIDDLE_PROXIMAL
-        )
-        self.leftMiddleIntermediateTracker = get_tracker_for_skeleton(
-            trackers, TP.LEFT_MIDDLE_INTERMEDIATE
-        )
-        self.leftMiddleDistalTracker = get_tracker_for_skeleton(
-            trackers, TP.LEFT_MIDDLE_DISTAL
-        )
-        self.leftRingProximalTracker = get_tracker_for_skeleton(
-            trackers, TP.LEFT_RING_PROXIMAL
-        )
-        self.leftRingIntermediateTracker = get_tracker_for_skeleton(
-            trackers, TP.LEFT_RING_INTERMEDIATE
-        )
-        self.leftRingDistalTracker = get_tracker_for_skeleton(trackers, TP.LEFT_RING_DISTAL)
-        self.leftLittleProximalTracker = get_tracker_for_skeleton(
-            trackers, TP.LEFT_LITTLE_PROXIMAL
-        )
-        self.leftLittleIntermediateTracker = get_tracker_for_skeleton(
-            trackers, TP.LEFT_LITTLE_INTERMEDIATE
-        )
-        self.leftLittleDistalTracker = get_tracker_for_skeleton(
-            trackers, TP.LEFT_LITTLE_DISTAL
-        )
-        self.rightThumbMetacarpalTracker = get_tracker_for_skeleton(
-            trackers, TP.RIGHT_THUMB_METACARPAL
-        )
-        self.rightThumbProximalTracker = get_tracker_for_skeleton(
-            trackers, TP.RIGHT_THUMB_PROXIMAL
-        )
-        self.rightThumbDistalTracker = get_tracker_for_skeleton(
-            trackers, TP.RIGHT_THUMB_DISTAL
-        )
-        self.rightIndexProximalTracker = get_tracker_for_skeleton(
-            trackers, TP.RIGHT_INDEX_PROXIMAL
-        )
-        self.rightIndexIntermediateTracker = get_tracker_for_skeleton(
-            trackers, TP.RIGHT_INDEX_INTERMEDIATE
-        )
-        self.rightIndexDistalTracker = get_tracker_for_skeleton(
-            trackers, TP.RIGHT_INDEX_DISTAL
-        )
-        self.rightMiddleProximalTracker = get_tracker_for_skeleton(
-            trackers, TP.RIGHT_MIDDLE_PROXIMAL
-        )
-        self.rightMiddleIntermediateTracker = get_tracker_for_skeleton(
-            trackers, TP.RIGHT_MIDDLE_INTERMEDIATE
-        )
-        self.rightMiddleDistalTracker = get_tracker_for_skeleton(
-            trackers, TP.RIGHT_MIDDLE_DISTAL
-        )
-        self.rightRingProximalTracker = get_tracker_for_skeleton(
-            trackers, TP.RIGHT_RING_PROXIMAL
-        )
-        self.rightRingIntermediateTracker = get_tracker_for_skeleton(
-            trackers, TP.RIGHT_RING_INTERMEDIATE
-        )
-        self.rightRingDistalTracker = get_tracker_for_skeleton(trackers, TP.RIGHT_RING_DISTAL)
-        self.rightLittleProximalTracker = get_tracker_for_skeleton(
-            trackers, TP.RIGHT_LITTLE_PROXIMAL
-        )
-        self.rightLittleIntermediateTracker = get_tracker_for_skeleton(
-            trackers, TP.RIGHT_LITTLE_INTERMEDIATE
-        )
-        self.rightLittleDistalTracker = get_tracker_for_skeleton(
-            trackers, TP.RIGHT_LITTLE_DISTAL
-        )
-
-        self.hasSpineTracker = any(
-            t is not None
-            for t in (
-                self.upperChestTracker,
-                self.chestTracker,
-                self.waistTracker,
-                self.hipTracker,
-            )
-        )
-        self.hasKneeTrackers = (
-            self.leftUpperLegTracker is not None and self.rightUpperLegTracker is not None
-        )
-        self.hasLeftArmTracker = (
-            self.leftLowerArmTracker is not None or self.leftUpperArmTracker is not None
-        )
-        self.hasRightArmTracker = (
-            self.rightLowerArmTracker is not None or self.rightUpperArmTracker is not None
-        )
-        self.hasLeftFingerTracker = any(
-            t is not None
-            for t in (
-                self.leftThumbMetacarpalTracker,
-                self.leftThumbProximalTracker,
-                self.leftThumbDistalTracker,
-                self.leftIndexProximalTracker,
-                self.leftIndexIntermediateTracker,
-                self.leftIndexDistalTracker,
-                self.leftMiddleProximalTracker,
-                self.leftMiddleIntermediateTracker,
-                self.leftMiddleDistalTracker,
-                self.leftRingProximalTracker,
-                self.leftRingIntermediateTracker,
-                self.leftRingDistalTracker,
-                self.leftLittleProximalTracker,
-                self.leftLittleIntermediateTracker,
-                self.leftLittleDistalTracker,
-            )
-        )
-        self.hasRightFingerTracker = any(
-            t is not None
-            for t in (
-                self.rightThumbMetacarpalTracker,
-                self.rightThumbProximalTracker,
-                self.rightThumbDistalTracker,
-                self.rightIndexProximalTracker,
-                self.rightIndexIntermediateTracker,
-                self.rightIndexDistalTracker,
-                self.rightMiddleProximalTracker,
-                self.rightMiddleIntermediateTracker,
-                self.rightMiddleDistalTracker,
-                self.rightRingProximalTracker,
-                self.rightRingIntermediateTracker,
-                self.rightRingDistalTracker,
-                self.rightLittleProximalTracker,
-                self.rightLittleIntermediateTracker,
-                self.rightLittleDistalTracker,
-            )
-        )
-
-        self.assembleSkeletonArms(True)
-        self.humanPoseManager.updateNodeOffsetsInSkeleton()
-        if self.tapDetectionManager is not None and hasattr(
-            self.tapDetectionManager, "refresh"
-        ):
-            self.tapDetectionManager.refresh()
-        if self.userHeightCalibration is not None and hasattr(
-            self.userHeightCalibration, "checkTrackers"
-        ):
-            self.userHeightCalibration.checkTrackers()
-        if self.ikSolver is not None and hasattr(self.ikSolver, "buildChains"):
-            self.ikSolver.buildChains(trackers)
-
-        self._refresh_bone_tracker()
-        self.trackerSkeleton = TrackerSkeleton(self)
-
-    def setComputedTrackers(self, trackers: Sequence[Tracker]) -> None:
-        for t in trackers:
-            self._set_computed_tracker(t)
-
-    def _set_computed_tracker(self, tracker: Tracker) -> None:
-        pos = tracker.trackerPosition
-        if pos == TrackerPosition.HEAD:
-            self.computedHeadTracker = tracker
-        elif pos == TrackerPosition.UPPER_CHEST:
-            self.computedChestTracker = tracker
-        elif pos == TrackerPosition.HIP:
-            self.computedHipTracker = tracker
-        elif pos == TrackerPosition.LEFT_UPPER_LEG:
-            self.computedLeftKneeTracker = tracker
-        elif pos == TrackerPosition.LEFT_FOOT:
-            self.computedLeftFootTracker = tracker
-        elif pos == TrackerPosition.RIGHT_UPPER_LEG:
-            self.computedRightKneeTracker = tracker
-        elif pos == TrackerPosition.RIGHT_FOOT:
-            self.computedRightFootTracker = tracker
-        elif pos == TrackerPosition.LEFT_UPPER_ARM:
-            self.computedLeftElbowTracker = tracker
-        elif pos == TrackerPosition.RIGHT_UPPER_ARM:
-            self.computedRightElbowTracker = tracker
-        elif pos == TrackerPosition.LEFT_HAND:
-            self.computedLeftHandTracker = tracker
-        elif pos == TrackerPosition.RIGHT_HAND:
-            self.computedRightHandTracker = tracker
-
-    def getComputedTracker(self, trackerRole: TrackerRole) -> Tracker:
-        mapping = {
-            TrackerRole.HEAD: self.computedHeadTracker,
-            TrackerRole.CHEST: self.computedChestTracker,
-            TrackerRole.WAIST: self.computedHipTracker,
-            TrackerRole.LEFT_KNEE: self.computedLeftKneeTracker,
-            TrackerRole.LEFT_FOOT: self.computedLeftFootTracker,
-            TrackerRole.RIGHT_KNEE: self.computedRightKneeTracker,
-            TrackerRole.RIGHT_FOOT: self.computedRightFootTracker,
-            TrackerRole.LEFT_ELBOW: self.computedLeftElbowTracker,
-            TrackerRole.RIGHT_ELBOW: self.computedRightElbowTracker,
-            TrackerRole.LEFT_HAND: self.computedLeftHandTracker,
-            TrackerRole.RIGHT_HAND: self.computedRightHandTracker,
-        }
-        tr = mapping.get(trackerRole)
-        if tr is None:
-            raise ValueError(
-                f"Unsupported or unset computed tracker role in HumanSkeleton: {trackerRole}"
-            )
-        return tr
-
-    def _refresh_bone_tracker(self) -> None:
-        for bone in self.allHumanBones:
-            bone.attachedTracker = self.getTrackerForBone(bone.boneType)
-
-    # ------------------------------------------------------------------
-    # Main pose update pipeline (HumanSkeleton.kt L588-650)
-    # ------------------------------------------------------------------
-
-    def updatePose(
-        self, nowNs: Optional[int] = None, timePerFrameSec: float = 0.001
-    ) -> None:
-        t_ns = time.monotonic_ns() if nowNs is None else int(nowNs)
-
-        if self.tapDetectionManager is not None:
-            self.tapDetectionManager.update()
-        if self.userHeightCalibration is not None:
-            self.userHeightCalibration.tick()
-
-        # 1. Per-slot SHARK-gated StayAligned (L592-614)
-        stepStayAlignedForSkeleton(self, self.stayAligned, timePerFrameSec)
-
-        # 2. SHARK preUpdatePose (L616)
-        ik_mgr = self.ikHeadingManager
-        if ik_mgr is not None:
-            ik_mgr.preUpdatePose(t_ns)
-
-        # 3. Stock FK updateTransforms (L618)
-        self.updateTransforms()
-
-        # 4. SHARK downstream yaw/mount/K9 + extended model recompute (L619-621)
-        if (not self._pauseTracking) and ik_mgr is not None:
-            ik_mgr.applyAutoHeadingDownstream(t_ns)
-
-        # 5. Pre-Pass-1 snapshot & bone FK propagation (L622)
-        self.updateBones()
-
-        # 6. Pass-1 bone constraints (L623-627; hardcoded false per issue #1297)
-        if self.enforceConstraints and (not self._pauseTracking):
-            self.headBone.updateWithConstraints(False)
-
-        if self.highRateRecorder is not None:
-            self.highRateRecorder.capturePrePip()
-
-        # 7. Spine IK + conditional Pass-2 constraints (L629-636)
-        if (not self._pauseTracking) and ik_mgr is not None:
-            ik_mgr.applySpineIk(t_ns)
-            if self.enforceConstraints and ik_mgr.didSpineIkModifyBones():
-                self.headBone.updateWithConstraints(False)
-
-        # 8. Computed trackers (L637)
-        self.updateComputedTrackers(now_ns=t_ns)
-
-        # 9. Pause early-exit (L640-644)
-        if self._pauseTracking:
-            if self.highRateRecorder is not None:
-                self.highRateRecorder.capturePostPose()
-            if ik_mgr is not None:
-                ik_mgr.postUpdatePose(t_ns)
+    def update_pose(self, now_ns: int, dt_s: float = 0.001) -> None:
+        """Exact 10-step HumanSkeleton.updatePose pipeline (HumanSkeleton.kt L592-649)."""
+        if self.stay_aligned is not None and hasattr(self.stay_aligned, "step_skeleton"):
+            self.stay_aligned.step_skeleton(self, dt_s)
+        ik = self.ik_heading_manager
+        if ik is not None:
+            ik.pre_update_pose(now_ns)
+        self.update_transforms()
+        if (not self.pause_tracking) and ik is not None:
+            ik.apply_auto_heading_downstream(now_ns)
+        self.update_bones()
+        enforce = bool(self.toggles[10])
+        if enforce and (not self.pause_tracking):
+            self.apply_constraints(False)
+        if (not self.pause_tracking) and ik is not None:
+            ik.apply_spine_ik(now_ns)
+            if enforce and ik.did_spine_ik_modify_bones():
+                self.apply_constraints(False)
+        self.update_computed_trackers(now_ns)
+        if self.pause_tracking:
+            if ik is not None:
+                ik.post_update_pose(now_ns)
             return
+        if self.leg_tweaks is not None:
+            self.leg_tweaks.tweak_legs()
+        if ik is not None:
+            ik.post_update_pose(now_ns)
 
-        # 10. Post-processing (L646-649)
-        if self.legTweaks is not None:
-            self.legTweaks.tweakLegs()
-        if self.localizer is not None:
-            self.localizer.update()
-        if self.highRateRecorder is not None:
-            self.highRateRecorder.capturePostPose()
-        if ik_mgr is not None:
-            ik_mgr.postUpdatePose(t_ns)
+    def update_transforms(self) -> None:
+        self._sync_python_trackers_to_soa()
+        skel_update_transforms_njit(self.state, self.trk_soa)
 
-    # ------------------------------------------------------------------
-    # Bone propagation & transforms (HumanSkeleton.kt L665-1156, 1572-2096)
-    # ------------------------------------------------------------------
-
-    def updateBones(self) -> None:
-        # HumanSkeleton.kt L665-676
-        if self.enforceConstraints:
-            self._save_pre_constraint_arm_rotations()
-            self._save_pre_constraint_spine_and_lower_body_rotations()
-        else:
-            self._preConstraintArmSavedMask = 0
-            self._preConstraintSpineLowerSaved = False
-        self.headBone.update()
-        if self.isTrackingLeftArmFromController:
-            self.leftHandTrackerBone.update()
-        if self.isTrackingRightArmFromController:
-            self.rightHandTrackerBone.update()
-
-    def updateTransforms(self) -> None:
-        # HumanSkeleton.kt L681-864
-        self._preConstraintArmSavedMask = 0
-        self._preConstraintSpineLowerSaved = False
-        if (
-            self._assembledLeftArmFromController != self.isTrackingLeftArmFromController
-            or self._assembledRightArmFromController != self.isTrackingRightArmFromController
-        ):
-            self.assembleSkeletonArms(True)
-            self._compute_dependent_arm_offsets()
-
-        self._update_head_transforms()
-        if self._pauseTracking:
+    def recompute_extended_models_post_auto_heading(
+        self, use_ah_yaw: bool, yaw_w7: np.ndarray, yaw_y7: np.ndarray,
+        dist_filter: Optional[object] = None, online_mount: Optional[object] = None,
+    ) -> None:
+        if self.pause_tracking:
             return
-
-        self._update_spine_transforms()
-
-        self._update_leg_transforms(
-            self.leftUpperLegBone,
-            self.leftKneeTrackerBone,
-            self.leftLowerLegBone,
-            self.leftFootBone,
-            self.leftFootTrackerBone,
-            self.leftUpperLegTracker,
-            self.leftLowerLegTracker,
-            self.leftFootTracker,
-        )
-        self._update_leg_transforms(
-            self.rightUpperLegBone,
-            self.rightKneeTrackerBone,
-            self.rightLowerLegBone,
-            self.rightFootBone,
-            self.rightFootTrackerBone,
-            self.rightUpperLegTracker,
-            self.rightLowerLegTracker,
-            self.rightFootTracker,
+        self._sync_python_trackers_to_soa()
+        om_mask = int((getattr(online_mount, "copy_mount_sin_cos7", None) or online_mount.copyMountSinCos7)(self._om_w7, self._om_y7)) if online_mount is not None else 0
+        k9_mask = 0
+        k9_eff = self.state.k9_eff_scratch
+        if dist_filter is not None:
+            fn_d = getattr(dist_filter, "is_slot_damped", None) or getattr(dist_filter, "isSlotDamped", None)
+            fn_c = getattr(dist_filter, "copy_effective_slot_quat_wxyz", None) or getattr(dist_filter, "copyEffectiveSlotQuatWxyz", None)
+            if fn_d is not None and fn_c is not None:
+                for s_i in range(7):
+                    if fn_d(s_i):
+                        fn_c(s_i, k9_eff[s_i])
+                        k9_mask |= (1 << s_i)
+                    else:
+                        k9_eff[s_i, 0] = k9_eff[s_i, 1] = k9_eff[s_i, 2] = k9_eff[s_i, 3] = 0.0
+        skel_recompute_post_ah_raw_njit(
+            self.state, self.trk_soa, bool(use_ah_yaw), yaw_w7, yaw_y7,
+            k9_mask, k9_eff, om_mask, self._om_w7, self._om_y7,
         )
 
-        self._update_arm_transforms(
-            self.isTrackingLeftArmFromController,
-            self.leftUpperShoulderBone,
-            self.leftShoulderBone,
-            self.leftUpperArmBone,
-            self.leftElbowTrackerBone,
-            self.leftLowerArmBone,
-            self.leftHandBone,
-            self.leftHandTrackerBone,
-            self.leftShoulderTracker,
-            self.leftUpperArmTracker,
-            self.leftLowerArmTracker,
-            self.leftHandTracker,
-        )
-        self._update_arm_transforms(
-            self.isTrackingRightArmFromController,
-            self.rightUpperShoulderBone,
-            self.rightShoulderBone,
-            self.rightUpperArmBone,
-            self.rightElbowTrackerBone,
-            self.rightLowerArmBone,
-            self.rightHandBone,
-            self.rightHandTrackerBone,
-            self.rightShoulderTracker,
-            self.rightUpperArmTracker,
-            self.rightLowerArmTracker,
-            self.rightHandTracker,
-        )
-
-        l_hand_rot = self.leftHandTrackerBone.headNode.worldTransform.rotation
-        if (
-            self.leftThumbMetacarpalTracker is None
-            and self.leftThumbProximalTracker is None
-            and self.leftThumbDistalTracker is None
-            and self.leftIndexProximalTracker is None
-            and self.leftIndexIntermediateTracker is None
-            and self.leftIndexDistalTracker is None
-            and self.leftMiddleProximalTracker is None
-            and self.leftMiddleIntermediateTracker is None
-            and self.leftMiddleDistalTracker is None
-            and self.leftRingProximalTracker is None
-            and self.leftRingIntermediateTracker is None
-            and self.leftRingDistalTracker is None
-            and self.leftLittleProximalTracker is None
-            and self.leftLittleIntermediateTracker is None
-            and self.leftLittleDistalTracker is None
-        ):
-            for fb in self._leftFingerBones:
-                if fb.rotationOffset is _Q_ID:
-                    fb.headNode.localTransform.rotation = l_hand_rot
-                else:
-                    fb.setRotation(l_hand_rot)
-        else:
-            self._update_finger_transforms(
-                l_hand_rot,
-                self.leftThumbMetacarpalBone,
-                self.leftThumbProximalBone,
-                self.leftThumbDistalBone,
-                self.leftThumbMetacarpalTracker,
-                self.leftThumbProximalTracker,
-                self.leftThumbDistalTracker,
-            )
-            self._update_finger_transforms(
-                l_hand_rot,
-                self.leftIndexProximalBone,
-                self.leftIndexIntermediateBone,
-                self.leftIndexDistalBone,
-                self.leftIndexProximalTracker,
-                self.leftIndexIntermediateTracker,
-                self.leftIndexDistalTracker,
-            )
-            self._update_finger_transforms(
-                l_hand_rot,
-                self.leftMiddleProximalBone,
-                self.leftMiddleIntermediateBone,
-                self.leftMiddleDistalBone,
-                self.leftMiddleProximalTracker,
-                self.leftMiddleIntermediateTracker,
-                self.leftMiddleDistalTracker,
-            )
-            self._update_finger_transforms(
-                l_hand_rot,
-                self.leftRingProximalBone,
-                self.leftRingIntermediateBone,
-                self.leftRingDistalBone,
-                self.leftRingProximalTracker,
-                self.leftRingIntermediateTracker,
-                self.leftRingDistalTracker,
-            )
-            self._update_finger_transforms(
-                l_hand_rot,
-                self.leftLittleProximalBone,
-                self.leftLittleIntermediateBone,
-                self.leftLittleDistalBone,
-                self.leftLittleProximalTracker,
-                self.leftLittleIntermediateTracker,
-                self.leftLittleDistalTracker,
-            )
-
-        r_hand_rot = self.rightHandTrackerBone.headNode.worldTransform.rotation
-        if (
-            self.rightThumbMetacarpalTracker is None
-            and self.rightThumbProximalTracker is None
-            and self.rightThumbDistalTracker is None
-            and self.rightIndexProximalTracker is None
-            and self.rightIndexIntermediateTracker is None
-            and self.rightIndexDistalTracker is None
-            and self.rightMiddleProximalTracker is None
-            and self.rightMiddleIntermediateTracker is None
-            and self.rightMiddleDistalTracker is None
-            and self.rightRingProximalTracker is None
-            and self.rightRingIntermediateTracker is None
-            and self.rightRingDistalTracker is None
-            and self.rightLittleProximalTracker is None
-            and self.rightLittleIntermediateTracker is None
-            and self.rightLittleDistalTracker is None
-        ):
-            for fb in self._rightFingerBones:
-                if fb.rotationOffset is _Q_ID:
-                    fb.headNode.localTransform.rotation = r_hand_rot
-                else:
-                    fb.setRotation(r_hand_rot)
-        else:
-            self._update_finger_transforms(
-                r_hand_rot,
-                self.rightThumbMetacarpalBone,
-                self.rightThumbProximalBone,
-                self.rightThumbDistalBone,
-                self.rightThumbMetacarpalTracker,
-                self.rightThumbProximalTracker,
-                self.rightThumbDistalTracker,
-            )
-            self._update_finger_transforms(
-                r_hand_rot,
-                self.rightIndexProximalBone,
-                self.rightIndexIntermediateBone,
-                self.rightIndexDistalBone,
-                self.rightIndexProximalTracker,
-                self.rightIndexIntermediateTracker,
-                self.rightIndexDistalTracker,
-            )
-            self._update_finger_transforms(
-                r_hand_rot,
-                self.rightMiddleProximalBone,
-                self.rightMiddleIntermediateBone,
-                self.rightMiddleDistalBone,
-                self.rightMiddleProximalTracker,
-                self.rightMiddleIntermediateTracker,
-                self.rightMiddleDistalTracker,
-            )
-            self._update_finger_transforms(
-                r_hand_rot,
-                self.rightRingProximalBone,
-                self.rightRingIntermediateBone,
-                self.rightRingDistalBone,
-                self.rightRingProximalTracker,
-                self.rightRingIntermediateTracker,
-                self.rightRingDistalTracker,
-            )
-            self._update_finger_transforms(
-                r_hand_rot,
-                self.rightLittleProximalBone,
-                self.rightLittleIntermediateBone,
-                self.rightLittleDistalBone,
-                self.rightLittleProximalTracker,
-                self.rightLittleIntermediateTracker,
-                self.rightLittleDistalTracker,
-            )
-
-    def _update_head_transforms(self) -> None:
-        # HumanSkeleton.kt L869-904
-        head_rot = Quaternion.IDENTITY
-        if self.headTracker is not None:
-            if self.headTracker.hasPosition:
-                self.headBone.setPosition(self.headTracker.position)
-            head_rot = self.headTracker.getRotation()
-            self.headBone.setRotation(head_rot)
-            self.headTrackerBone.setRotation(head_rot)
-            if self.neckTracker is not None:
-                head_rot = self.neckTracker.getRotation()
-            self.neckBone.setRotation(head_rot)
-        else:
-            localizer_enabled = bool(
-                self.localizer is not None and self.localizer.getEnabled()
-            )
-            if not localizer_enabled:
-                self.headBone.setPosition(Vector3.NULL)
-            tr = get_first_available_tracker(
-                self.neckTracker,
-                self.upperChestTracker,
-                self.chestTracker,
-                self.waistTracker,
-                self.hipTracker,
-            )
-            if tr is not None:
-                head_rot = tr.getRotation()
-            self.headBone.setRotation(head_rot)
-            self.headTrackerBone.setRotation(head_rot)
-            self.neckBone.setRotation(head_rot)
-
-    def _update_spine_transforms(self) -> None:
-        # HumanSkeleton.kt L909-957
-        if self.hasSpineTracker:
-            tr = get_first_available_tracker(
-                self.upperChestTracker,
-                self.chestTracker,
-                self.waistTracker,
-                self.hipTracker,
-            )
-            if tr is not None:
-                q = tr.getRotation()
-                self.upperChestBone.setRotation(q)
-                self.chestTrackerBone.setRotation(q)
-
-            tr = get_first_available_tracker(
-                self.chestTracker,
-                self.upperChestTracker,
-                self.waistTracker,
-                self.hipTracker,
-            )
-            if tr is not None:
-                self.chestBone.setRotation(tr.getRotation())
-
-            tr = get_first_available_tracker(
-                self.waistTracker,
-                self.chestTracker,
-                self.hipTracker,
-                self.upperChestTracker,
-            )
-            if tr is not None:
-                self.waistBone.setRotation(tr.getRotation())
-
-            # HIP -> WAIST RF-dropout fallback (HumanSkeleton.kt L928-936)
-            if (
-                self.hipTracker is not None
-                and (not self.hipTracker.status.sendData)
-                and self.waistTracker is not None
-                and self.waistTracker.status.sendData
-            ):
-                active_hip = self.waistTracker
-            else:
-                active_hip = get_first_available_tracker(
-                    self.hipTracker,
-                    self.waistTracker,
-                    self.chestTracker,
-                    self.upperChestTracker,
-                )
-            if active_hip is not None:
-                q = active_hip.getRotation()
-                self.hipBone.setRotation(q)
-                self.hipTrackerBone.setRotation(q)
-        elif self.headTracker is not None:
-            yaw_rot = self.neckBone.getGlobalRotation().project(Vector3.POS_Y).unit()
-            self.upperChestBone.setRotation(yaw_rot)
-            self.chestTrackerBone.setRotation(yaw_rot)
-            self.chestBone.setRotation(yaw_rot)
-            self.waistBone.setRotation(yaw_rot)
-            self.hipBone.setRotation(yaw_rot)
-            self.hipTrackerBone.setRotation(yaw_rot)
-
-        self._apply_extended_spine_and_pelvis(
-            qHipYaw=Quaternion.IDENTITY,
-            qWaistYaw=Quaternion.IDENTITY,
-            qChestYaw=Quaternion.IDENTITY,
-            qLeftThighYaw=Quaternion.IDENTITY,
-            qRightThighYaw=Quaternion.IDENTITY,
-            fromPreAutoHeading=True,
-        )
-
-    @staticmethod
-    def _resolve_tracker_rot_with_guards(
-        tracker: Optional[Tracker],
-        slot: int,
-        qYaw: Quaternion,
-        disturbanceFilter: Optional[object],
-        onlineMounting: Optional[object] = None,
-    ) -> Quaternion:
-        # HumanSkeleton.kt L959-976
-        q_mount = (
-            onlineMounting.getMountQuat(slot)
-            if onlineMounting is not None
-            else Quaternion.IDENTITY
-        )
-        if disturbanceFilter is not None and disturbanceFilter.isSlotDamped(slot):
-            q_est = disturbanceFilter.getEffectiveSlotQuat(slot)
-            return q_est if q_mount == Quaternion.IDENTITY else (q_est * q_mount).unit()
-        if tracker is None:
-            return Quaternion.IDENTITY
-        raw = tracker.getRotation()
-        if q_mount != Quaternion.IDENTITY:
-            raw = (raw * q_mount).unit()
-        return raw if qYaw == Quaternion.IDENTITY else (qYaw * raw).unit()
-
-    def _apply_extended_spine_and_pelvis(
-        self,
-        qHipYaw: Quaternion,
-        qWaistYaw: Quaternion,
-        qChestYaw: Quaternion,
-        qLeftThighYaw: Quaternion,
-        qRightThighYaw: Quaternion,
-        fromPreAutoHeading: bool,
-        disturbanceFilter: Optional[object] = None,
-        onlineMounting: Optional[object] = None,
-    ) -> None:
-        # HumanSkeleton.kt L978-1097
-        left_leg_rot = (
-            self._resolve_tracker_rot_with_guards(
-                self.leftUpperLegTracker, 3, qLeftThighYaw, disturbanceFilter, onlineMounting
-            )
-            if self.leftUpperLegTracker is not None
-            else Quaternion.IDENTITY
-        )
-        right_leg_rot = (
-            self._resolve_tracker_rot_with_guards(
-                self.rightUpperLegTracker, 4, qRightThighYaw, disturbanceFilter, onlineMounting
-            )
-            if self.rightUpperLegTracker is not None
-            else Quaternion.IDENTITY
-        )
-
-        hip_recomputed = False
-
-        if self.extendedSpineModel and self.hasSpineTracker:
-            if self.waistTracker is None:
-                chest = get_first_available_tracker(
-                    self.chestTracker, self.upperChestTracker
-                )
-                if chest is not None:
-                    chest_rot = self._resolve_tracker_rot_with_guards(
-                        chest, 2, qChestYaw, disturbanceFilter, onlineMounting
-                    )
-                    if self.hipTracker is not None:
-                        hip_rot = self._resolve_tracker_rot_with_guards(
-                            self.hipTracker, 0, qHipYaw, disturbanceFilter, onlineMounting
-                        )
-                        self.waistBone.setRotation(
-                            chest_rot.interpR(hip_rot, self.waistFromChestHipAveraging)
-                        )
-                    elif self.hasKneeTrackers:
-                        self.waistBone.setRotation(
-                            chest_rot.interpR(
-                                left_leg_rot.lerpR(right_leg_rot, 0.5),
-                                self.waistFromChestLegsAveraging,
-                            ).unit()
-                        )
-
-            if self.hipTracker is None and self.hasKneeTrackers:
-                if self.waistTracker is not None:
-                    w_slot = 1 if self.hipTracker is not None else 0
-                    waist_rot = self._resolve_tracker_rot_with_guards(
-                        self.waistTracker,
-                        w_slot,
-                        qWaistYaw,
-                        disturbanceFilter,
-                        onlineMounting,
-                    )
-                    waist_rot = waist_rot.interpR(
-                        left_leg_rot.lerpR(right_leg_rot, 0.5),
-                        self.hipFromWaistLegsAveraging,
-                    ).unit()
-                    self.hipBone.setRotation(waist_rot)
-                    self.hipTrackerBone.setRotation(waist_rot)
-                    hip_recomputed = True
-                else:
-                    chest = get_first_available_tracker(
-                        self.chestTracker, self.upperChestTracker
-                    )
-                    if chest is not None:
-                        chest_rot = self._resolve_tracker_rot_with_guards(
-                            chest, 2, qChestYaw, disturbanceFilter, onlineMounting
-                        )
-                        chest_rot = chest_rot.interpR(
-                            left_leg_rot.lerpR(right_leg_rot, 0.5),
-                            self.hipFromChestLegsAveraging,
-                        ).unit()
-                        self.hipBone.setRotation(chest_rot)
-                        self.hipTrackerBone.setRotation(chest_rot)
-                        hip_recomputed = True
-
-        if self.extendedPelvisModel and self.hasKneeTrackers and self.hipTracker is None:
-            if fromPreAutoHeading or hip_recomputed or (not self.hasSpineTracker):
-                if fromPreAutoHeading:
-                    hip_rot = self.hipBone.getLocalRotation()
-                else:
-                    hip_rot = (
-                        self.hipBone.getLocalRotation() * self.hipBone.rotationOffset.inv()
-                    ).unit()
-            else:
-                base_tr = get_first_available_tracker(
-                    self.waistTracker, self.chestTracker, self.upperChestTracker
-                )
-                if base_tr is not None:
-                    is_waist = base_tr is self.waistTracker
-                    base_yaw = qWaistYaw if is_waist else qChestYaw
-                    base_slot = (1 if self.hipTracker is not None else 0) if is_waist else 2
-                    hip_rot = self._resolve_tracker_rot_with_guards(
-                        base_tr, base_slot, base_yaw, disturbanceFilter, onlineMounting
-                    )
-                else:
-                    hip_rot = (
-                        self.hipBone.getLocalRotation() * self.hipBone.rotationOffset.inv()
-                    ).unit()
-
-            ext_pelvis = self.extendedPelvisYawRoll(left_leg_rot, right_leg_rot, hip_rot)
-            new_hip = hip_rot.interpR(
-                ext_pelvis if ext_pelvis.lenSq() != 0.0 else Quaternion.IDENTITY,
-                self.hipLegsAveraging,
-            )
-            self.hipBone.setRotation(new_hip)
-            self.hipTrackerBone.setRotation(new_hip)
-            hip_recomputed = True
-
-        if fromPreAutoHeading or hip_recomputed:
-            hip_local = self.hipBone.getLocalRotation()
-            self.leftHipBone.setRotation(hip_local)
-            self.rightHipBone.setRotation(hip_local)
-
-    def _apply_extended_knee_leg(
-        self,
-        upperLegBone: Bone,
-        kneeTrackerBone: Bone,
-        upperLegTracker: Optional[Tracker],
-        lowerLegTracker: Optional[Tracker],
-        qUpperYaw: Quaternion,
-        qLowerYaw: Quaternion,
-        onlyIfRotated: bool = False,
-        upperSlot: int = -1,
-        lowerSlot: int = -1,
-        disturbanceFilter: Optional[object] = None,
-        onlineMounting: Optional[object] = None,
-    ) -> None:
-        # HumanSkeleton.kt L1099-1149
-        if not self.extendedKneeModel:
-            return
-        upper_damped = bool(
-            disturbanceFilter is not None and disturbanceFilter.isSlotDamped(upperSlot)
-        )
-        lower_damped = bool(
-            disturbanceFilter is not None and disturbanceFilter.isSlotDamped(lowerSlot)
-        )
-        q_upper_mount = (
-            onlineMounting.getMountQuat(upperSlot)
-            if onlineMounting is not None
-            else Quaternion.IDENTITY
-        )
-        q_lower_mount = (
-            onlineMounting.getMountQuat(lowerSlot)
-            if onlineMounting is not None
-            else Quaternion.IDENTITY
-        )
-        if (
-            onlyIfRotated
-            and qUpperYaw == Quaternion.IDENTITY
-            and qLowerYaw == Quaternion.IDENTITY
-            and q_upper_mount == Quaternion.IDENTITY
-            and q_lower_mount == Quaternion.IDENTITY
-            and not upper_damped
-            and not lower_damped
-        ):
-            return
-        if upperLegTracker is None or lowerLegTracker is None:
-            return
-
-        if upper_damped and disturbanceFilter is not None:
-            q_est = disturbanceFilter.getEffectiveSlotQuat(upperSlot)
-            upper_rot = (
-                q_est
-                if q_upper_mount == Quaternion.IDENTITY
-                else (q_est * q_upper_mount).unit()
-            )
-        else:
-            upper_raw = upperLegTracker.getRotation()
-            if q_upper_mount != Quaternion.IDENTITY:
-                upper_raw = (upper_raw * q_upper_mount).unit()
-            upper_rot = (
-                upper_raw
-                if qUpperYaw == Quaternion.IDENTITY
-                else (qUpperYaw * upper_raw).unit()
-            )
-
-        if lower_damped and disturbanceFilter is not None:
-            q_est = disturbanceFilter.getEffectiveSlotQuat(lowerSlot)
-            lower_rot = (
-                q_est
-                if q_lower_mount == Quaternion.IDENTITY
-                else (q_est * q_lower_mount).unit()
-            )
-        else:
-            lower_raw = lowerLegTracker.getRotation()
-            if q_lower_mount != Quaternion.IDENTITY:
-                lower_raw = (lower_raw * q_lower_mount).unit()
-            lower_rot = (
-                lower_raw
-                if qLowerYaw == Quaternion.IDENTITY
-                else (qLowerYaw * lower_raw).unit()
-            )
-
-        ext_rot = self.extendedKneeYawRoll(upper_rot, lower_rot)
-        upperLegBone.setRotation(upper_rot.interpR(ext_rot, self.kneeAnkleAveraging))
-        kneeTrackerBone.setRotation(
-            upper_rot.interpR(ext_rot, self.kneeTrackerAnkleAveraging)
-        )
-
-    def isExtendedKneeActiveForLeg(self, isLeft: bool) -> bool:
-        # HumanSkeleton.kt L1151-1155
-        if isLeft:
-            return (
-                self.extendedKneeModel
-                and self.leftUpperLegTracker is not None
-                and self.leftLowerLegTracker is not None
-            )
-        return (
-            self.extendedKneeModel
-            and self.rightUpperLegTracker is not None
-            and self.rightLowerLegTracker is not None
-        )
-
-    def recomputeExtendedModelsPostAutoHeading(
-        self,
-        qHipYaw: Quaternion = Quaternion.IDENTITY,
-        qWaistYaw: Quaternion = Quaternion.IDENTITY,
-        qChestYaw: Quaternion = Quaternion.IDENTITY,
-        qLeftThighYaw: Quaternion = Quaternion.IDENTITY,
-        qRightThighYaw: Quaternion = Quaternion.IDENTITY,
-        qLeftShinYaw: Quaternion = Quaternion.IDENTITY,
-        qRightShinYaw: Quaternion = Quaternion.IDENTITY,
-        disturbanceFilter: Optional[object] = None,
-        onlineMounting: Optional[object] = None,
-    ) -> None:
-        # HumanSkeleton.kt L1157-1230
-        if self._pauseTracking:
-            return
-        if self.hasSpineTracker and (self.extendedSpineModel or self.extendedPelvisModel):
-            any_yaw = any(
-                q != Quaternion.IDENTITY
-                for q in (qHipYaw, qWaistYaw, qChestYaw, qLeftThighYaw, qRightThighYaw)
-            )
-            any_mount = onlineMounting is not None and any(
-                onlineMounting.getMountQuat(s) != Quaternion.IDENTITY for s in range(5)
-            )
-            any_damped = disturbanceFilter is not None and any(
-                disturbanceFilter.isSlotDamped(s) for s in range(5)
-            )
-            if any_yaw or any_mount or any_damped:
-                self._apply_extended_spine_and_pelvis(
-                    qHipYaw=qHipYaw,
-                    qWaistYaw=qWaistYaw,
-                    qChestYaw=qChestYaw,
-                    qLeftThighYaw=qLeftThighYaw,
-                    qRightThighYaw=qRightThighYaw,
-                    fromPreAutoHeading=False,
-                    disturbanceFilter=disturbanceFilter,
-                    onlineMounting=onlineMounting,
-                )
-
-        self._apply_extended_knee_leg(
-            self.leftUpperLegBone,
-            self.leftKneeTrackerBone,
-            self.leftUpperLegTracker,
-            self.leftLowerLegTracker,
-            qLeftThighYaw,
-            qLeftShinYaw,
-            onlyIfRotated=True,
-            upperSlot=3,
-            lowerSlot=5,
-            disturbanceFilter=disturbanceFilter,
-            onlineMounting=onlineMounting,
-        )
-        self._apply_extended_knee_leg(
-            self.rightUpperLegBone,
-            self.rightKneeTrackerBone,
-            self.rightUpperLegTracker,
-            self.rightLowerLegTracker,
-            qRightThighYaw,
-            qRightShinYaw,
-            onlyIfRotated=True,
-            upperSlot=4,
-            lowerSlot=6,
-            disturbanceFilter=disturbanceFilter,
-            onlineMounting=onlineMounting,
-        )
-
-    @staticmethod
-    def _has_non_identity_yaw(
-        yawW7: np.ndarray, yawY7: np.ndarray, slot: int
-    ) -> bool:
-        return 0 <= slot < len(yawW7) and (yawW7[slot] != 1.0 or yawY7[slot] != 0.0)
-
-    def _resolve_slot_wxyz(
-        self,
-        tracker: Tracker,
-        slot: int,
-        yawSlot: int,
-        useAhYaw: bool,
-        yawW7: np.ndarray,
-        yawY7: np.ndarray,
-        omMask: int,
-        damped: bool,
-        disturbanceFilter: Optional[object],
-        out4: np.ndarray,
-    ) -> None:
-        # HumanSkeleton.kt L1234-1297
-        if damped and disturbanceFilter is not None:
-            disturbanceFilter.copyEffectiveSlotQuatWxyz(slot, out4)
-            w = float(out4[0])
-            x = float(out4[1])
-            y = float(out4[2])
-            z = float(out4[3])
-        else:
-            raw = tracker.getRotation()
-            w, x, y, z = raw.w, raw.x, raw.y, raw.z
-
-        if 0 <= slot < _NUM_OM_SLOTS and (omMask & (1 << slot)) != 0:
-            mw = float(self._extOmW7[slot])
-            my = float(self._extOmY7[slot])
-            tw = w * mw - y * my
-            tx = x * mw - z * my
-            ty = y * mw + w * my
-            tz = z * mw + x * my
-            n2 = tw * tw + tx * tx + ty * ty + tz * tz
-            inv = (1.0 / math.sqrt(n2)) if n2 > 1e-24 else 1.0
-            w, x, y, z = tw * inv, tx * inv, ty * inv, tz * inv
-
-        if (not damped) and useAhYaw and self._has_non_identity_yaw(yawW7, yawY7, yawSlot):
-            yw = float(yawW7[yawSlot])
-            yy = float(yawY7[yawSlot])
-            tw = yw * w - yy * y
-            tx = yw * x + yy * z
-            ty = yw * y + yy * w
-            tz = yw * z - yy * x
-            n2 = tw * tw + tx * tx + ty * ty + tz * tz
-            inv = (1.0 / math.sqrt(n2)) if n2 > 1e-24 else 1.0
-            w, x, y, z = tw * inv, tx * inv, ty * inv, tz * inv
-
-        out4[0] = w
-        out4[1] = x
-        out4[2] = y
-        out4[3] = z
-
-    def applyExtendedSpineAndPelvisPrimitive(
-        self,
-        useAhYaw: bool,
-        yawW7: np.ndarray,
-        yawY7: np.ndarray,
-        omMask: int,
-        disturbanceFilter: Optional[object],
-    ) -> None:
-        # HumanSkeleton.kt L1305-1501
-        out4 = self._extHdQ4
-        if self.leftUpperLegTracker is not None:
-            self._resolve_slot_wxyz(
-                self.leftUpperLegTracker,
-                3,
-                3,
-                useAhYaw,
-                yawW7,
-                yawY7,
-                omMask,
-                bool(disturbanceFilter is not None and disturbanceFilter.isSlotDamped(3)),
-                disturbanceFilter,
-                out4,
-            )
-            left_leg_rot = Quaternion(
-                float(out4[0]), float(out4[1]), float(out4[2]), float(out4[3])
-            )
-        else:
-            left_leg_rot = Quaternion.IDENTITY
-
-        if self.rightUpperLegTracker is not None:
-            self._resolve_slot_wxyz(
-                self.rightUpperLegTracker,
-                4,
-                4,
-                useAhYaw,
-                yawW7,
-                yawY7,
-                omMask,
-                bool(disturbanceFilter is not None and disturbanceFilter.isSlotDamped(4)),
-                disturbanceFilter,
-                out4,
-            )
-            right_leg_rot = Quaternion(
-                float(out4[0]), float(out4[1]), float(out4[2]), float(out4[3])
-            )
-        else:
-            right_leg_rot = Quaternion.IDENTITY
-
-        hip_recomputed = False
-
-        if self.extendedSpineModel and self.hasSpineTracker:
-            if self.waistTracker is None:
-                chest = get_first_available_tracker(
-                    self.chestTracker, self.upperChestTracker
-                )
-                if chest is not None:
-                    self._resolve_slot_wxyz(
-                        chest,
-                        2,
-                        2,
-                        useAhYaw,
-                        yawW7,
-                        yawY7,
-                        omMask,
-                        bool(disturbanceFilter is not None and disturbanceFilter.isSlotDamped(2)),
-                        disturbanceFilter,
-                        out4,
-                    )
-                    chest_rot = Quaternion(
-                        float(out4[0]), float(out4[1]), float(out4[2]), float(out4[3])
-                    )
-                    if self.hipTracker is not None:
-                        self._resolve_slot_wxyz(
-                            self.hipTracker,
-                            0,
-                            0,
-                            useAhYaw,
-                            yawW7,
-                            yawY7,
-                            omMask,
-                            bool(
-                                disturbanceFilter is not None and disturbanceFilter.isSlotDamped(0)
-                            ),
-                            disturbanceFilter,
-                            out4,
-                        )
-                        hip_rot = Quaternion(
-                            float(out4[0]), float(out4[1]), float(out4[2]), float(out4[3])
-                        )
-                        self.waistBone.setRotation(
-                            chest_rot.interpR(hip_rot, self.waistFromChestHipAveraging)
-                        )
-                    elif self.hasKneeTrackers:
-                        self.waistBone.setRotation(
-                            chest_rot.interpR(
-                                left_leg_rot.lerpR(right_leg_rot, 0.5),
-                                self.waistFromChestLegsAveraging,
-                            ).unit()
-                        )
-
-            if self.hipTracker is None and self.hasKneeTrackers:
-                if self.waistTracker is not None:
-                    w_slot = 1 if self.hipTracker is not None else 0
-                    self._resolve_slot_wxyz(
-                        self.waistTracker,
-                        w_slot,
-                        1,
-                        useAhYaw,
-                        yawW7,
-                        yawY7,
-                        omMask,
-                        bool(
-                            disturbanceFilter is not None and disturbanceFilter.isSlotDamped(w_slot)
-                        ),
-                        disturbanceFilter,
-                        out4,
-                    )
-                    waist_rot = Quaternion(
-                        float(out4[0]), float(out4[1]), float(out4[2]), float(out4[3])
-                    )
-                    waist_rot = waist_rot.interpR(
-                        left_leg_rot.lerpR(right_leg_rot, 0.5),
-                        self.hipFromWaistLegsAveraging,
-                    ).unit()
-                    self.hipBone.setRotation(waist_rot)
-                    self.hipTrackerBone.setRotation(waist_rot)
-                    hip_recomputed = True
-                else:
-                    chest = get_first_available_tracker(
-                        self.chestTracker, self.upperChestTracker
-                    )
-                    if chest is not None:
-                        self._resolve_slot_wxyz(
-                            chest,
-                            2,
-                            2,
-                            useAhYaw,
-                            yawW7,
-                            yawY7,
-                            omMask,
-                            bool(
-                                disturbanceFilter is not None and disturbanceFilter.isSlotDamped(2)
-                            ),
-                            disturbanceFilter,
-                            out4,
-                        )
-                        chest_rot = Quaternion(
-                            float(out4[0]), float(out4[1]), float(out4[2]), float(out4[3])
-                        )
-                        chest_rot = chest_rot.interpR(
-                            left_leg_rot.lerpR(right_leg_rot, 0.5),
-                            self.hipFromChestLegsAveraging,
-                        ).unit()
-                        self.hipBone.setRotation(chest_rot)
-                        self.hipTrackerBone.setRotation(chest_rot)
-                        hip_recomputed = True
-
-        if self.extendedPelvisModel and self.hasKneeTrackers and self.hipTracker is None:
-            if hip_recomputed or (not self.hasSpineTracker):
-                hip_rot = (
-                    self.hipBone.getLocalRotation() * self.hipBone.rotationOffset.inv()
-                ).unit()
-            else:
-                base_tr = get_first_available_tracker(
-                    self.waistTracker, self.chestTracker, self.upperChestTracker
-                )
-                if base_tr is not None:
-                    is_waist = base_tr is self.waistTracker
-                    base_slot = (1 if self.hipTracker is not None else 0) if is_waist else 2
-                    base_yaw_slot = 1 if is_waist else 2
-                    self._resolve_slot_wxyz(
-                        base_tr,
-                        base_slot,
-                        base_yaw_slot,
-                        useAhYaw,
-                        yawW7,
-                        yawY7,
-                        omMask,
-                        bool(
-                            disturbanceFilter is not None
-                            and disturbanceFilter.isSlotDamped(base_slot)
-                        ),
-                        disturbanceFilter,
-                        out4,
-                    )
-                    hip_rot = Quaternion(
-                        float(out4[0]), float(out4[1]), float(out4[2]), float(out4[3])
-                    )
-                else:
-                    hip_rot = (
-                        self.hipBone.getLocalRotation() * self.hipBone.rotationOffset.inv()
-                    ).unit()
-
-            ext_pelvis = self.extendedPelvisYawRoll(left_leg_rot, right_leg_rot, hip_rot)
-            new_hip = hip_rot.interpR(
-                ext_pelvis if ext_pelvis.lenSq() != 0.0 else Quaternion.IDENTITY,
-                self.hipLegsAveraging,
-            )
-            self.hipBone.setRotation(new_hip)
-            self.hipTrackerBone.setRotation(new_hip)
-            hip_recomputed = True
-
-        if hip_recomputed:
-            hip_local = self.hipBone.getLocalRotation()
-            self.leftHipBone.setRotation(hip_local)
-            self.rightHipBone.setRotation(hip_local)
-
-    def _apply_extended_knee_leg_primitive(
-        self,
-        upperLegBone: Bone,
-        kneeTrackerBone: Bone,
-        upperLegTracker: Optional[Tracker],
-        lowerLegTracker: Optional[Tracker],
-        useAhYaw: bool,
-        yawW7: np.ndarray,
-        yawY7: np.ndarray,
-        omMask: int,
-        upperSlot: int,
-        lowerSlot: int,
-        disturbanceFilter: Optional[object],
-    ) -> None:
-        # HumanSkeleton.kt L1503-1564
-        if not self.extendedKneeModel:
-            return
-        upper_damped = bool(
-            disturbanceFilter is not None and disturbanceFilter.isSlotDamped(upperSlot)
-        )
-        lower_damped = bool(
-            disturbanceFilter is not None and disturbanceFilter.isSlotDamped(lowerSlot)
-        )
-        has_upper_yaw = useAhYaw and self._has_non_identity_yaw(yawW7, yawY7, upperSlot)
-        has_lower_yaw = useAhYaw and self._has_non_identity_yaw(yawW7, yawY7, lowerSlot)
-        has_upper_mount = 0 <= upperSlot < _NUM_OM_SLOTS and (omMask & (1 << upperSlot)) != 0
-        has_lower_mount = 0 <= lowerSlot < _NUM_OM_SLOTS and (omMask & (1 << lowerSlot)) != 0
-        if not (
-            has_upper_yaw
-            or has_lower_yaw
-            or has_upper_mount
-            or has_lower_mount
-            or upper_damped
-            or lower_damped
-        ):
-            return
-        if upperLegTracker is None or lowerLegTracker is None:
-            return
-
-        out4 = self._extHdQ4
-        self._resolve_slot_wxyz(
-            upperLegTracker,
-            upperSlot,
-            upperSlot,
-            useAhYaw,
-            yawW7,
-            yawY7,
-            omMask,
-            upper_damped,
-            disturbanceFilter,
-            out4,
-        )
-        upper_rot = Quaternion(
-            float(out4[0]), float(out4[1]), float(out4[2]), float(out4[3])
-        )
-        self._resolve_slot_wxyz(
-            lowerLegTracker,
-            lowerSlot,
-            lowerSlot,
-            useAhYaw,
-            yawW7,
-            yawY7,
-            omMask,
-            lower_damped,
-            disturbanceFilter,
-            out4,
-        )
-        lower_rot = Quaternion(
-            float(out4[0]), float(out4[1]), float(out4[2]), float(out4[3])
-        )
-        ext_rot = self.extendedKneeYawRoll(upper_rot, lower_rot)
-        upperLegBone.setRotation(upper_rot.interpR(ext_rot, self.kneeAnkleAveraging))
-        kneeTrackerBone.setRotation(
-            upper_rot.interpR(ext_rot, self.kneeTrackerAnkleAveraging)
-        )
-
-    def recomputeExtendedModelsPostAutoHeadingPrimitive(
-        self,
-        useAhYaw: bool,
-        yawW7: np.ndarray,
-        yawY7: np.ndarray,
-        disturbanceFilter: Optional[object] = None,
-        onlineMounting: Optional[object] = None,
-    ) -> None:
-        # HumanSkeleton.kt L1572-1638
-        if self._pauseTracking:
-            return
-        om_mask = (
-            int(onlineMounting.copyMountSinCos7(self._extOmW7, self._extOmY7))
-            if onlineMounting is not None
-            else 0
-        )
-        if (
-            self.hasSpineTracker
-            and (self.extendedSpineModel or self.extendedPelvisModel)
-            and (self.waistTracker is None or self.hipTracker is None)
-        ):
-            any_yaw = useAhYaw and any(
-                self._has_non_identity_yaw(yawW7, yawY7, s) for s in range(5)
-            )
-            any_mount = (om_mask & 0x1F) != 0
-            any_damped = disturbanceFilter is not None and any(
-                disturbanceFilter.isSlotDamped(s) for s in range(5)
-            )
-            if any_yaw or any_mount or any_damped:
-                self.applyExtendedSpineAndPelvisPrimitive(
-                    useAhYaw=useAhYaw,
-                    yawW7=yawW7,
-                    yawY7=yawY7,
-                    omMask=om_mask,
-                    disturbanceFilter=disturbanceFilter,
-                )
-
-        self._apply_extended_knee_leg_primitive(
-            self.leftUpperLegBone,
-            self.leftKneeTrackerBone,
-            self.leftUpperLegTracker,
-            self.leftLowerLegTracker,
-            useAhYaw,
-            yawW7,
-            yawY7,
-            om_mask,
-            3,
-            5,
-            disturbanceFilter,
-        )
-        self._apply_extended_knee_leg_primitive(
-            self.rightUpperLegBone,
-            self.rightKneeTrackerBone,
-            self.rightUpperLegTracker,
-            self.rightLowerLegTracker,
-            useAhYaw,
-            yawW7,
-            yawY7,
-            om_mask,
-            4,
-            6,
-            disturbanceFilter,
-        )
-
-    def _update_leg_transforms(
-        self,
-        upperLegBone: Bone,
-        kneeTrackerBone: Bone,
-        lowerLegBone: Bone,
-        footBone: Bone,
-        footTrackerBone: Bone,
-        upperLegTracker: Optional[Tracker],
-        lowerLegTracker: Optional[Tracker],
-        footTracker: Optional[Tracker],
-    ) -> None:
-        # HumanSkeleton.kt L1643-1691
-        if upperLegTracker is not None:
-            leg_rot = upperLegTracker.getRotation()
-        else:
-            leg_rot = self.hipBone.getLocalRotation().project(Vector3.POS_Y).unit()
-        upperLegBone.setRotation(leg_rot)
-        kneeTrackerBone.setRotation(leg_rot)
-
-        if lowerLegTracker is not None:
-            leg_rot = lowerLegTracker.getRotation()
-        else:
-            leg_rot = leg_rot.project(Vector3.POS_Y).unit()
-        lowerLegBone.setRotation(leg_rot)
-
-        if footTracker is not None:
-            leg_rot = footTracker.getRotation()
-        footBone.setRotation(leg_rot)
-        footTrackerBone.setRotation(leg_rot)
-
-        self._apply_extended_knee_leg(
-            upperLegBone,
-            kneeTrackerBone,
-            upperLegTracker,
-            lowerLegTracker,
-            Quaternion.IDENTITY,
-            Quaternion.IDENTITY,
-        )
-
-    def _update_arm_transforms(
-        self,
-        isTrackingFromController: bool,
-        upperShoulderBone: Bone,
-        shoulderBone: Bone,
-        upperArmBone: Bone,
-        elbowTrackerBone: Bone,
-        lowerArmBone: Bone,
-        handBone: Bone,
-        handTrackerBone: Bone,
-        shoulderTracker: Optional[Tracker],
-        upperArmTracker: Optional[Tracker],
-        lowerArmTracker: Optional[Tracker],
-        handTracker: Optional[Tracker],
-    ) -> None:
-        # HumanSkeleton.kt L1696-1759
-        if isTrackingFromController:
-            if handTracker is not None:
-                handTrackerBone.setPosition(handTracker.position)
-                q_hand = handTracker.getRotation()
-                handTrackerBone.setRotation(q_hand)
-                handBone.setRotation(q_hand)
-
-            tr = get_first_available_tracker(lowerArmTracker, upperArmTracker)
-            arm_rot = tr.getRotation() if tr is not None else Quaternion.IDENTITY
-            lowerArmBone.setRotation(arm_rot)
-
-            tr = get_first_available_tracker(upperArmTracker, lowerArmTracker)
-            arm_rot = tr.getRotation() if tr is not None else Quaternion.IDENTITY
-            elbowTrackerBone.setRotation(arm_rot)
-        else:
-            uch_local = self.upperChestBone.getLocalRotation()
-            arm_rot = (
-                shoulderTracker.getRotation() if shoulderTracker is not None else uch_local
-            )
-            upperShoulderBone.setRotation(uch_local)
-            shoulderBone.setRotation(arm_rot)
-
-            if upperArmTracker is not None or lowerArmTracker is not None:
-                tr = get_first_available_tracker(upperArmTracker, lowerArmTracker)
-                if tr is not None:
-                    arm_rot = tr.getRotation()
-                upperArmBone.setRotation(arm_rot)
-                elbowTrackerBone.setRotation(arm_rot)
-
-                tr = get_first_available_tracker(lowerArmTracker, upperArmTracker)
-                if tr is not None:
-                    arm_rot = tr.getRotation()
-                lowerArmBone.setRotation(arm_rot)
-            else:
-                arm_rot = uch_local
-                upperArmBone.setRotation(arm_rot)
-                elbowTrackerBone.setRotation(arm_rot)
-                lowerArmBone.setRotation(arm_rot)
-
-            if handTracker is not None:
-                arm_rot = handTracker.getRotation()
-            handBone.setRotation(arm_rot)
-            handTrackerBone.setRotation(arm_rot)
-
-    # ------------------------------------------------------------------
-    # Pre-Pass-1 constraint save/restore & upper-chest arm sync
-    # (HumanSkeleton.kt L1761-1969)
-    # ------------------------------------------------------------------
-
-    def _store_pre_constraint_arm_rot(self, slot: int, bone: Bone) -> None:
-        self._preConstraintArmLocalRots[slot] = bone.headNode.localTransform.rotation
-
-    def _restore_pre_constraint_arm_rot(self, slot: int, bone: Bone) -> None:
-        bone.headNode.localTransform.rotation = self._preConstraintArmLocalRots[slot]
-
-    def _save_pre_constraint_arm_rotations(self) -> None:
-        # HumanSkeleton.kt L1782-1815
-        mask = 0
-        buf = self._preConstraintArmLocalRots
-        if not self.isTrackingLeftArmFromController:
-            if self.leftShoulderTracker is not None:
-                buf[0] = self.leftShoulderBone.headNode.localTransform.rotation
-                mask |= 1 << 0
-            if self.leftUpperArmTracker is not None or self.leftLowerArmTracker is not None:
-                buf[1] = self.leftUpperArmBone.headNode.localTransform.rotation
-                buf[2] = self.leftLowerArmBone.headNode.localTransform.rotation
-                buf[3] = self.leftHandBone.headNode.localTransform.rotation
-                mask |= (1 << 1) | (1 << 2) | (1 << 3)
-            elif self.leftHandTracker is not None:
-                buf[3] = self.leftHandBone.headNode.localTransform.rotation
-                mask |= 1 << 3
-
-        if not self.isTrackingRightArmFromController:
-            if self.rightShoulderTracker is not None:
-                buf[4] = self.rightShoulderBone.headNode.localTransform.rotation
-                mask |= 1 << 4
-            if self.rightUpperArmTracker is not None or self.rightLowerArmTracker is not None:
-                buf[5] = self.rightUpperArmBone.headNode.localTransform.rotation
-                buf[6] = self.rightLowerArmBone.headNode.localTransform.rotation
-                buf[7] = self.rightHandBone.headNode.localTransform.rotation
-                mask |= (1 << 5) | (1 << 6) | (1 << 7)
-            elif self.rightHandTracker is not None:
-                buf[7] = self.rightHandBone.headNode.localTransform.rotation
-                mask |= 1 << 7
-
-        self._preConstraintArmSavedMask = mask
-
-    def _store_pre_constraint_spine_lower_rot(self, slot: int, bone: Bone) -> None:
-        self._preConstraintSpineLowerLocalRots[slot] = bone.headNode.localTransform.rotation
-
-    def _restore_pre_constraint_spine_lower_rot(self, slot: int, bone: Bone) -> None:
-        bone.headNode.localTransform.rotation = self._preConstraintSpineLowerLocalRots[slot]
-
-    def _save_pre_constraint_spine_and_lower_body_rotations(self) -> None:
-        # HumanSkeleton.kt L1838-1852
-        buf = self._preConstraintSpineLowerLocalRots
-        buf[0] = self.upperChestBone.headNode.localTransform.rotation
-        buf[1] = self.chestBone.headNode.localTransform.rotation
-        buf[2] = self.waistBone.headNode.localTransform.rotation
-        buf[3] = self.hipBone.headNode.localTransform.rotation
-        buf[4] = self.leftHipBone.headNode.localTransform.rotation
-        buf[5] = self.rightHipBone.headNode.localTransform.rotation
-        buf[6] = self.leftUpperLegBone.headNode.localTransform.rotation
-        buf[7] = self.rightUpperLegBone.headNode.localTransform.rotation
-        buf[8] = self.leftLowerLegBone.headNode.localTransform.rotation
-        buf[9] = self.rightLowerLegBone.headNode.localTransform.rotation
-        buf[10] = self.leftFootBone.headNode.localTransform.rotation
-        buf[11] = self.rightFootBone.headNode.localTransform.rotation
-        self._preConstraintSpineLowerSaved = True
-
-    def copyPreConstraintSpineRotOrCurrent(
-        self, slot: int, bone: Bone, out: np.ndarray, outOff: int = 0
-    ) -> None:
-        # HumanSkeleton.kt L1854-1868
-        if self.enforceConstraints and self._preConstraintSpineLowerSaved:
-            q = self._preConstraintSpineLowerLocalRots[slot]
-        else:
-            q = bone.headNode.localTransform.rotation
-        out[outOff] = q.w
-        out[outOff + 1] = q.x
-        out[outOff + 2] = q.y
-        out[outOff + 3] = q.z
-
-    def restorePreConstraintSpineRot(self, slot: int, bone: Bone) -> None:
-        # HumanSkeleton.kt L1870-1873
-        if (not self.enforceConstraints) or (not self._preConstraintSpineLowerSaved):
-            return
-        self._restore_pre_constraint_spine_lower_rot(slot, bone)
-
-    def restorePreConstraintLowerBodyRotations(self) -> None:
-        # HumanSkeleton.kt L1875-1887
-        if (not self.enforceConstraints) or (not self._preConstraintSpineLowerSaved):
-            return
-        self._preConstraintSpineLowerSaved = False
-        self._restore_pre_constraint_spine_lower_rot(3, self.hipBone)
-        self._restore_pre_constraint_spine_lower_rot(4, self.leftHipBone)
-        self._restore_pre_constraint_spine_lower_rot(5, self.rightHipBone)
-        self._restore_pre_constraint_spine_lower_rot(6, self.leftUpperLegBone)
-        self._restore_pre_constraint_spine_lower_rot(7, self.rightUpperLegBone)
-        self._restore_pre_constraint_spine_lower_rot(8, self.leftLowerLegBone)
-        self._restore_pre_constraint_spine_lower_rot(9, self.rightLowerLegBone)
-        self._restore_pre_constraint_spine_lower_rot(10, self.leftFootBone)
-        self._restore_pre_constraint_spine_lower_rot(11, self.rightFootBone)
-
-    def syncUpperChestDerivedArmBonesFromUpperChest(
-        self, restorePreConstraintArms: bool = False
-    ) -> None:
-        # HumanSkeleton.kt L1906-1969
-        rot_off = self.upperChestBone.rotationOffset
-        q_local = self.upperChestBone.getLocalRotation()
-        if rot_off.w == 1.0 and rot_off.x == 0.0 and rot_off.y == 0.0 and rot_off.z == 0.0:
-            q_uch = q_local
-        else:
-            q_uch = (q_local * rot_off.inv()).unit()
-
-        if (
-            restorePreConstraintArms
-            and self.enforceConstraints
-            and self._preConstraintArmSavedMask != 0
-        ):
-            restore_mask = self._preConstraintArmSavedMask
-            self._preConstraintArmSavedMask = 0
-        else:
-            restore_mask = 0
-
-        if not self.isTrackingLeftArmFromController:
-            self.leftUpperShoulderBone.setRotation(q_uch)
-            if self.leftShoulderTracker is None:
-                self.leftShoulderBone.setRotation(q_uch)
-            elif (restore_mask & (1 << 0)) != 0:
-                self._restore_pre_constraint_arm_rot(0, self.leftShoulderBone)
-            if self.leftUpperArmTracker is None and self.leftLowerArmTracker is None:
-                self.leftUpperArmBone.setRotation(q_uch)
-                self.leftElbowTrackerBone.setRotation(q_uch)
-                self.leftLowerArmBone.setRotation(q_uch)
-                if self.leftHandTracker is None:
-                    self.leftHandBone.setRotation(q_uch)
-                    self.leftHandTrackerBone.setRotation(q_uch)
-                elif (restore_mask & (1 << 3)) != 0:
-                    self._restore_pre_constraint_arm_rot(3, self.leftHandBone)
-            else:
-                if (restore_mask & (1 << 1)) != 0:
-                    self._restore_pre_constraint_arm_rot(1, self.leftUpperArmBone)
-                if (restore_mask & (1 << 2)) != 0:
-                    self._restore_pre_constraint_arm_rot(2, self.leftLowerArmBone)
-                if (restore_mask & (1 << 3)) != 0:
-                    self._restore_pre_constraint_arm_rot(3, self.leftHandBone)
-
-        if not self.isTrackingRightArmFromController:
-            self.rightUpperShoulderBone.setRotation(q_uch)
-            if self.rightShoulderTracker is None:
-                self.rightShoulderBone.setRotation(q_uch)
-            elif (restore_mask & (1 << 4)) != 0:
-                self._restore_pre_constraint_arm_rot(4, self.rightShoulderBone)
-            if self.rightUpperArmTracker is None and self.rightLowerArmTracker is None:
-                self.rightUpperArmBone.setRotation(q_uch)
-                self.rightElbowTrackerBone.setRotation(q_uch)
-                self.rightLowerArmBone.setRotation(q_uch)
-                if self.rightHandTracker is None:
-                    self.rightHandBone.setRotation(q_uch)
-                    self.rightHandTrackerBone.setRotation(q_uch)
-                elif (restore_mask & (1 << 7)) != 0:
-                    self._restore_pre_constraint_arm_rot(7, self.rightHandBone)
-            else:
-                if (restore_mask & (1 << 5)) != 0:
-                    self._restore_pre_constraint_arm_rot(5, self.rightUpperArmBone)
-                if (restore_mask & (1 << 6)) != 0:
-                    self._restore_pre_constraint_arm_rot(6, self.rightLowerArmBone)
-                if (restore_mask & (1 << 7)) != 0:
-                    self._restore_pre_constraint_arm_rot(7, self.rightHandBone)
-
-    # ------------------------------------------------------------------
-    # Fingers, extended yaw-roll formulas, computed trackers
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _update_finger_transforms(
-        handRotation: Quaternion,
-        proximalBone: Bone,
-        intermediateBone: Bone,
-        distalBone: Bone,
-        proximalTracker: Optional[Tracker],
-        intermediateTracker: Optional[Tracker],
-        distalTracker: Optional[Tracker],
-    ) -> None:
-        # HumanSkeleton.kt L1974-2033
-        if distalTracker is None and intermediateTracker is None and proximalTracker is None:
-            proximalBone.setRotation(handRotation)
-            intermediateBone.setRotation(handRotation)
-            distalBone.setRotation(handRotation)
-            return
-
-        if proximalTracker is not None:
-            f_rot = (
-                handRotation * proximalTracker.getRotation()
-                if proximalTracker.trackerDataType
-                in (TrackerDataType.FLEX_RESISTANCE, TrackerDataType.FLEX_ANGLE)
-                else proximalTracker.getRotation()
-            )
-            proximalBone.setRotation(f_rot)
-            if intermediateTracker is None:
-                intermediateBone.setRotation(handRotation.interpQ(f_rot, 2.12))
-            if distalTracker is None:
-                distalBone.setRotation(handRotation.interpQ(f_rot, 3.03))
-
-        if intermediateTracker is not None:
-            f_rot = (
-                handRotation * intermediateTracker.getRotation()
-                if intermediateTracker.trackerDataType
-                in (TrackerDataType.FLEX_RESISTANCE, TrackerDataType.FLEX_ANGLE)
-                else intermediateTracker.getRotation()
-            )
-            if proximalTracker is None:
-                proximalBone.setRotation(handRotation.interpQ(f_rot, 0.47))
-            intermediateBone.setRotation(f_rot)
-            if distalTracker is None:
-                distalBone.setRotation(handRotation.interpQ(f_rot, 1.43))
-
-        if distalTracker is not None:
-            f_rot = (
-                handRotation * distalTracker.getRotation()
-                if distalTracker.trackerDataType
-                in (TrackerDataType.FLEX_RESISTANCE, TrackerDataType.FLEX_ANGLE)
-                else distalTracker.getRotation()
-            )
-            if proximalTracker is None and intermediateTracker is None:
-                proximalBone.setRotation(handRotation.interpQ(f_rot, 0.33))
-            if intermediateTracker is None:
-                intermediateBone.setRotation(handRotation.interpQ(f_rot, 0.7))
-            distalBone.setRotation(f_rot)
-
-    @staticmethod
-    def extendedKneeYawRoll(knee: Quaternion, ankle: Quaternion) -> Quaternion:
-        # HumanSkeleton.kt L2043-2047 (scalarized, zero temp allocs)
-        kw = knee.w
-        kx = knee.x
-        ky = knee.y
-        kz = knee.z
-        klsq = kw * kw + kx * kx + ky * ky + kz * kz
-        if klsq == 0.0:
-            return _Q_NULL
-        ikw = kw / klsq
-        ikx = -kx / klsq
-        iky = -ky / klsq
-        ikz = -kz / klsq
-        aw = ankle.w
-        ax = ankle.x
-        ay = ankle.y
-        az = ankle.z
-        # r = knee.inv() * ankle
-        rw = ikw * aw - ikx * ax - iky * ay - ikz * az
-        rx = ikx * aw + ikw * ax - ikz * ay + iky * az
-        ry = iky * aw + ikz * ax + ikw * ay - ikx * az
-        rz = ikz * aw - iky * ax + ikx * ay + ikw * az
-        # kr = knee * r
-        krw = kw * rw - kx * rx - ky * ry - kz * rz
-        krx = kx * rw + kw * rx - kz * ry + ky * rz
-        kry = ky * rw + kz * rx + kw * ry - kx * rz
-        krz = kz * rw - ky * rx + kx * ry + kw * rz
-        # c = (rw, -rx, 0, 0); out = (kr * c).unit()
-        cx = -rx
-        ow = krw * rw - krx * cx
-        ox = krx * rw + krw * cx
-        oy = kry * rw + krz * cx
-        oz = krz * rw - kry * cx
-        m = _sqrt(ow * ow + ox * ox + oy * oy + oz * oz)
-        if m == 0.0:
-            return _Q_NULL
-        im = 1.0 / m
-        return _mk_quat(ow * im, ox * im, oy * im, oz * im)
-
-    @staticmethod
-    def extendedPelvisYawRoll(
-        leftKnee: Quaternion, rightKnee: Quaternion, hip: Quaternion
-    ) -> Quaternion:
-        # HumanSkeleton.kt L2058-2070 (scalarized, zero temp allocs)
-        lw, lx, ly, lz = leftKnee.w, leftKnee.x, leftKnee.y, leftKnee.z
-        rw0, rx0, ry0, rz0 = rightKnee.w, rightKnee.x, rightKnee.y, rightKnee.z
-        if (rw0 * lw + rx0 * lx + ry0 * ly + rz0 * lz) < 0.0:
-            aw, ax, ay, az = lw - rw0, lx - rx0, ly - ry0, lz - rz0
-        else:
-            aw, ax, ay, az = lw + rw0, lx + rx0, ly + ry0, lz + rz0
-        hw, hx, hy, hz = hip.w, hip.x, hip.y, hip.z
-        hlsq = hw * hw + hx * hx + hy * hy + hz * hz
-        if hlsq == 0.0:
-            return _Q_NULL
-        ihw = hw / hlsq
-        ihx = -hx / hlsq
-        ihy = -hy / hlsq
-        ihz = -hz / hlsq
-        rw = ihw * aw - ihx * ax - ihy * ay - ihz * az
-        rx = ihx * aw + ihw * ax - ihz * ay + ihy * az
-        ry = ihy * aw + ihz * ax + ihw * ay - ihx * az
-        rz = ihz * aw - ihy * ax + ihx * ay + ihw * az
-        hrw = hw * rw - hx * rx - hy * ry - hz * rz
-        hrx = hx * rw + hw * rx - hz * ry + hy * rz
-        hry = hy * rw + hz * rx + hw * ry - hx * rz
-        hrz = hz * rw - hy * rx + hx * ry + hw * rz
-        cx = -rx
-        ow = hrw * rw - hrx * cx
-        ox = hrx * rw + hrw * cx
-        oy = hry * rw + hrz * cx
-        oz = hrz * rw - hry * cx
-        m = _sqrt(ow * ow + ox * ox + oy * oy + oz * oz)
-        if m == 0.0:
-            return _Q_NULL
-        im = 1.0 / m
-        return _mk_quat(ow * im, ox * im, oy * im, oz * im)
-
-    def updateComputedTrackers(self, now_ns: Optional[int] = None) -> None:
-        # HumanSkeleton.kt L2073-2096
-        self._preConstraintArmSavedMask = 0
-        self._preConstraintSpineLowerSaved = False
-        t_ns = _monotonic_ns() if now_ns is None else now_ns
-        self._update_computed_tracker(self.computedHeadTracker, self.headTrackerBone, t_ns)
-        self._update_computed_tracker(self.computedChestTracker, self.chestTrackerBone, t_ns)
-        self._update_computed_tracker(self.computedHipTracker, self.hipTrackerBone, t_ns)
-        self._update_computed_tracker(
-            self.computedLeftKneeTracker, self.leftKneeTrackerBone, t_ns
-        )
-        self._update_computed_tracker(
-            self.computedRightKneeTracker, self.rightKneeTrackerBone, t_ns
-        )
-        self._update_computed_tracker(
-            self.computedLeftFootTracker, self.leftFootTrackerBone, t_ns
-        )
-        self._update_computed_tracker(
-            self.computedRightFootTracker, self.rightFootTrackerBone, t_ns
-        )
-        self._update_computed_tracker(
-            self.computedLeftElbowTracker, self.leftElbowTrackerBone, t_ns
-        )
-        self._update_computed_tracker(
-            self.computedRightElbowTracker, self.rightElbowTrackerBone, t_ns
-        )
-        self._update_computed_tracker(
-            self.computedLeftHandTracker, self.leftHandTrackerBone, t_ns
-        )
-        self._update_computed_tracker(
-            self.computedRightHandTracker, self.rightHandTrackerBone, t_ns
-        )
-
-    @staticmethod
-    def _update_computed_tracker(
-        computedTracker: Optional[Tracker],
-        trackerBone: Bone,
-        now_ns: Optional[int] = None,
-    ) -> None:
-        if computedTracker is None:
-            return
-        computedTracker.position = trackerBone.tailNode.worldTransform.translation
-        grot = trackerBone.headNode.worldTransform.rotation
-        ro = trackerBone.rotationOffset
-        if ro is _Q_ID or (ro.w == 1.0 and ro.x == 0.0 and ro.y == 0.0 and ro.z == 0.0):
-            computedTracker._rotation = grot
-        else:
-            computedTracker._rotation = grot * ro.inv()
-        computedTracker.dataTick(now_ns=now_ns)
-        computedTracker.updateDerivedVelocity(now_ns=now_ns)
-
-    # ------------------------------------------------------------------
-    # Config updates (HumanSkeleton.kt L2099-2188)
-    # ------------------------------------------------------------------
-
-    def updateToggleState(
-        self, configToggle: SkeletonConfigToggles, newValue: bool
-    ) -> None:
-        T = SkeletonConfigToggles
-        if configToggle == T.EXTENDED_SPINE_MODEL:
-            self.extendedSpineModel = newValue
-        elif configToggle == T.EXTENDED_PELVIS_MODEL:
-            self.extendedPelvisModel = newValue
-        elif configToggle == T.EXTENDED_KNEE_MODEL:
-            self.extendedKneeModel = newValue
-        elif configToggle == T.FORCE_ARMS_FROM_HMD:
-            self.forceArmsFromHMD = newValue
-            self.assembleSkeletonArms(True)
-            self._compute_dependent_arm_offsets()
-        elif configToggle == T.SKATING_CORRECTION:
-            if self.legTweaks is not None:
-                self.legTweaks.setSkatingCorrectionEnabled(newValue)
-        elif configToggle == T.FLOOR_CLIP:
-            if self.legTweaks is not None:
-                self.legTweaks.setFloorClipEnabled(newValue)
-        elif configToggle == T.TOE_SNAP:
-            if self.legTweaks is not None:
-                self.legTweaks.toeSnapEnabled = newValue
-        elif configToggle == T.FOOT_PLANT:
-            if self.legTweaks is not None:
-                self.legTweaks.footPlantEnabled = newValue
-        elif configToggle == T.SELF_LOCALIZATION:
-            if self.localizer is not None:
-                self.localizer.setEnabled(newValue)
-        elif configToggle == T.USE_POSITION:
-            if self.ikSolver is not None:
-                self.ikSolver.enabled = newValue
-        elif configToggle == T.ENFORCE_CONSTRAINTS:
-            self.enforceConstraints = newValue
-        elif configToggle == T.CORRECT_CONSTRAINTS:
-            self.correctConstraints = newValue
-
-    def updateValueState(
-        self, configValue: SkeletonConfigValues, newValue: float
-    ) -> None:
-        V = SkeletonConfigValues
-        val = float(newValue)
-        if configValue == V.WAIST_FROM_CHEST_HIP_AVERAGING:
-            self.waistFromChestHipAveraging = val
-        elif configValue == V.WAIST_FROM_CHEST_LEGS_AVERAGING:
-            self.waistFromChestLegsAveraging = val
-        elif configValue == V.HIP_FROM_CHEST_LEGS_AVERAGING:
-            self.hipFromChestLegsAveraging = val
-        elif configValue == V.HIP_FROM_WAIST_LEGS_AVERAGING:
-            self.hipFromWaistLegsAveraging = val
-        elif configValue == V.HIP_LEGS_AVERAGING:
-            self.hipLegsAveraging = val
-        elif configValue == V.KNEE_TRACKER_ANKLE_AVERAGING:
-            self.kneeTrackerAnkleAveraging = val
-        elif configValue == V.KNEE_ANKLE_AVERAGING:
-            self.kneeAnkleAveraging = val
-
-    def updateNodeOffset(self, boneType: BoneType, offset: Vector3) -> None:
-        # HumanSkeleton.kt L2145-2181
-        trans_offset = offset
-
-        if boneType in (BoneType.HEAD, BoneType.NECK) and (
-            self.headTracker is None
-            or not (self.headTracker.hasPosition and self.headTracker.hasRotation)
-        ):
-            trans_offset = Vector3.NULL
-
-        if (
-            boneType in (BoneType.LEFT_LOWER_ARM, BoneType.LEFT_HAND)
-            and self.isTrackingLeftArmFromController
-        ) or (
-            boneType in (BoneType.RIGHT_LOWER_ARM, BoneType.RIGHT_HAND)
-            and self.isTrackingRightArmFromController
-        ):
-            trans_offset = -trans_offset
-
-        length = trans_offset.len()
-        if length > 0.0:
-            if trans_offset.unit().y == 1.0:
-                rot_offset = Quaternion.I
-            else:
-                rot_offset = Quaternion.fromTo(Vector3.NEG_Y, trans_offset)
-        else:
-            rot_offset = Quaternion.IDENTITY
-
-        bone = self.getBone(boneType)
-        bone.length = length
-        bone.rotationOffset = rot_offset
-
-    def _compute_dependent_arm_offsets(self) -> None:
-        self.humanPoseManager.computeNodeOffset(BoneType.LEFT_LOWER_ARM)
-        self.humanPoseManager.computeNodeOffset(BoneType.RIGHT_LOWER_ARM)
-        self.humanPoseManager.computeNodeOffset(BoneType.LEFT_HAND)
-        self.humanPoseManager.computeNodeOffset(BoneType.RIGHT_HAND)
-
-    # ------------------------------------------------------------------
-    # Bone / Tracker lookups & properties (HumanSkeleton.kt L2190-2468)
-    # ------------------------------------------------------------------
-
-    def getBone(self, bone: BoneType) -> Bone:
-        return self._bonesByType[bone]
-
-    def getTrackerForBone(self, bone: Optional[BoneType]) -> Optional[Tracker]:
-        if bone is None:
-            return None
-        B = BoneType
-        mapping = {
-            B.HEAD: self.headTracker,
-            B.NECK: self.neckTracker,
-            B.UPPER_CHEST: self.upperChestTracker,
-            B.CHEST: self.chestTracker,
-            B.WAIST: self.waistTracker,
-            B.HIP: self.hipTracker,
-            B.LEFT_UPPER_LEG: self.leftUpperLegTracker,
-            B.RIGHT_UPPER_LEG: self.rightUpperLegTracker,
-            B.LEFT_LOWER_LEG: self.leftLowerLegTracker,
-            B.RIGHT_LOWER_LEG: self.rightLowerLegTracker,
-            B.LEFT_FOOT: self.leftFootTracker,
-            B.RIGHT_FOOT: self.rightFootTracker,
-            B.LEFT_SHOULDER: self.leftShoulderTracker,
-            B.RIGHT_SHOULDER: self.rightShoulderTracker,
-            B.LEFT_UPPER_ARM: self.leftUpperArmTracker,
-            B.RIGHT_UPPER_ARM: self.rightUpperArmTracker,
-            B.LEFT_LOWER_ARM: self.leftLowerArmTracker,
-            B.RIGHT_LOWER_ARM: self.rightLowerArmTracker,
-            B.LEFT_HAND: self.leftHandTracker,
-            B.RIGHT_HAND: self.rightHandTracker,
-        }
-        return mapping.get(bone)
-
-    @property
-    def allHumanBones(self) -> tuple[Bone, ...]:
-        return (
-            self.headBone,
-            self.neckBone,
-            self.upperChestBone,
-            self.chestBone,
-            self.waistBone,
-            self.hipBone,
-            self.leftHipBone,
-            self.rightHipBone,
-            self.leftUpperLegBone,
-            self.rightUpperLegBone,
-            self.leftLowerLegBone,
-            self.rightLowerLegBone,
-            self.leftFootBone,
-            self.rightFootBone,
-            self.leftUpperShoulderBone,
-            self.rightUpperShoulderBone,
-            self.leftShoulderBone,
-            self.rightShoulderBone,
-            self.leftUpperArmBone,
-            self.rightUpperArmBone,
-            self.leftLowerArmBone,
-            self.rightLowerArmBone,
-            self.leftHandBone,
-            self.rightHandBone,
-            self.leftThumbMetacarpalBone,
-            self.leftThumbProximalBone,
-            self.leftThumbDistalBone,
-            self.leftIndexProximalBone,
-            self.leftIndexIntermediateBone,
-            self.leftIndexDistalBone,
-            self.leftMiddleProximalBone,
-            self.leftMiddleIntermediateBone,
-            self.leftMiddleDistalBone,
-            self.leftRingProximalBone,
-            self.leftRingIntermediateBone,
-            self.leftRingDistalBone,
-            self.leftLittleProximalBone,
-            self.leftLittleIntermediateBone,
-            self.leftLittleDistalBone,
-            self.rightThumbMetacarpalBone,
-            self.rightThumbProximalBone,
-            self.rightThumbDistalBone,
-            self.rightIndexProximalBone,
-            self.rightIndexIntermediateBone,
-            self.rightIndexDistalBone,
-            self.rightMiddleProximalBone,
-            self.rightMiddleIntermediateBone,
-            self.rightMiddleDistalBone,
-            self.rightRingProximalBone,
-            self.rightRingIntermediateBone,
-            self.rightRingDistalBone,
-            self.rightLittleProximalBone,
-            self.rightLittleIntermediateBone,
-            self.rightLittleDistalBone,
-        )
-
-    @property
-    def allArmBones(self) -> tuple[Bone, ...]:
-        return (
-            self.leftUpperShoulderBone,
-            self.rightUpperShoulderBone,
-            self.leftShoulderBone,
-            self.rightShoulderBone,
-            self.leftUpperArmBone,
-            self.rightUpperArmBone,
-            self.leftElbowTrackerBone,
-            self.rightElbowTrackerBone,
-            self.leftLowerArmBone,
-            self.rightLowerArmBone,
-            self.leftHandBone,
-            self.rightHandBone,
-            self.leftHandTrackerBone,
-            self.rightHandTrackerBone,
-            self.leftThumbMetacarpalBone,
-            self.leftThumbProximalBone,
-            self.leftThumbDistalBone,
-            self.leftIndexProximalBone,
-            self.leftIndexIntermediateBone,
-            self.leftIndexDistalBone,
-            self.leftMiddleProximalBone,
-            self.leftMiddleIntermediateBone,
-            self.leftMiddleDistalBone,
-            self.leftRingProximalBone,
-            self.leftRingIntermediateBone,
-            self.leftRingDistalBone,
-            self.leftLittleProximalBone,
-            self.leftLittleIntermediateBone,
-            self.leftLittleDistalBone,
-            self.rightThumbMetacarpalBone,
-            self.rightThumbProximalBone,
-            self.rightThumbDistalBone,
-            self.rightIndexProximalBone,
-            self.rightIndexIntermediateBone,
-            self.rightIndexDistalBone,
-            self.rightMiddleProximalBone,
-            self.rightMiddleIntermediateBone,
-            self.rightMiddleDistalBone,
-            self.rightRingProximalBone,
-            self.rightRingIntermediateBone,
-            self.rightRingDistalBone,
-            self.rightLittleProximalBone,
-            self.rightLittleIntermediateBone,
-            self.rightLittleDistalBone,
-        )
-
-    @property
-    def hmdHeight(self) -> float:
-        return self.headTracker.position.y if self.headTracker is not None else 0.0
-
-    @property
-    def isTrackingLeftArmFromController(self) -> bool:
-        return (
-            self.leftHandTracker is not None
-            and self.leftHandTracker.hasPosition
-            and self.leftHandTracker.status.sendData
-            and not self.forceArmsFromHMD
-        )
-
-    @property
-    def isTrackingRightArmFromController(self) -> bool:
-        return (
-            self.rightHandTracker is not None
-            and self.rightHandTracker.hasPosition
-            and self.rightHandTracker.status.sendData
-            and not self.forceArmsFromHMD
-        )
-
-    @property
-    def trackersToReset(self) -> tuple[Optional[Tracker], ...]:
-        return (
-            self.neckTracker,
-            self.upperChestTracker,
-            self.chestTracker,
-            self.waistTracker,
-            self.hipTracker,
-            self.leftUpperLegTracker,
-            self.leftLowerLegTracker,
-            self.leftFootTracker,
-            self.rightUpperLegTracker,
-            self.rightLowerLegTracker,
-            self.rightFootTracker,
-            self.leftLowerArmTracker,
-            self.rightLowerArmTracker,
-            self.leftUpperArmTracker,
-            self.rightUpperArmTracker,
-            self.leftHandTracker,
-            self.rightHandTracker,
-            self.leftShoulderTracker,
-            self.rightShoulderTracker,
-            self.leftThumbMetacarpalTracker,
-            self.leftThumbProximalTracker,
-            self.leftThumbDistalTracker,
-            self.leftIndexProximalTracker,
-            self.leftIndexIntermediateTracker,
-            self.leftIndexDistalTracker,
-            self.leftMiddleProximalTracker,
-            self.leftMiddleIntermediateTracker,
-            self.leftMiddleDistalTracker,
-            self.leftRingProximalTracker,
-            self.leftRingIntermediateTracker,
-            self.leftRingDistalTracker,
-            self.leftLittleProximalTracker,
-            self.leftLittleIntermediateTracker,
-            self.leftLittleDistalTracker,
-            self.rightThumbMetacarpalTracker,
-            self.rightThumbProximalTracker,
-            self.rightThumbDistalTracker,
-            self.rightIndexProximalTracker,
-            self.rightIndexIntermediateTracker,
-            self.rightIndexDistalTracker,
-            self.rightMiddleProximalTracker,
-            self.rightMiddleIntermediateTracker,
-            self.rightMiddleDistalTracker,
-            self.rightRingProximalTracker,
-            self.rightRingIntermediateTracker,
-            self.rightRingDistalTracker,
-            self.rightLittleProximalTracker,
-            self.rightLittleIntermediateTracker,
-            self.rightLittleDistalTracker,
-        )
-
-    # ------------------------------------------------------------------
-    # Resets & pause controls (HumanSkeleton.kt L2470-2746)
-    # ------------------------------------------------------------------
-
-    def resetTrackersFull(
-        self,
-        resetSourceName: Optional[str] = None,
-        bodyParts: Sequence[int] = (),
-        now_ms: Optional[int] = None,
-    ) -> None:
-        # HumanSkeleton.kt L2471-2502
-        ref_rot = Quaternion.IDENTITY
-        if self.headTracker is not None:
-            if (not bodyParts) or (int(BodyPart.HEAD) in bodyParts):
-                self.headTracker.resetsHandler.resetFull(ref_rot, now_ms=now_ms)
-            ref_rot = self.headTracker.getRotation()
-
-        for tracker in self.trackersToReset:
-            if (
-                tracker is not None
-                and tracker.status.sendData
-                and (tracker.allowReset or tracker.isHmd)
-                and (
-                    (not bodyParts)
-                    or (
-                        tracker.trackerPosition is not None
-                        and tracker.trackerPosition.bodyPart in bodyParts
-                    )
-                )
-            ):
-                tracker.resetsHandler.resetFull(ref_rot, now_ms=now_ms)
-
-        localizer_enabled = bool(
-            self.localizer is not None and self.localizer.getEnabled()
-        )
-        if (not localizer_enabled) and self.legTweaks is not None:
-            self.legTweaks.resetFloorLevel()
-        if self.ikHeadingManager is not None:
-            self.ikHeadingManager.onFullReset()
-        if self.highRateRecorder is not None:
-            self.highRateRecorder.onResetEvent("full", resetSourceName)
-        if self.legTweaks is not None:
-            self.legTweaks.resetBuffer()
-        if self.localizer is not None:
-            self.localizer.reset()
-        if self.ikSolver is not None:
-            self.ikSolver.resetOffsets()
-
-    def resetTrackersYaw(
-        self,
-        resetSourceName: Optional[str] = None,
-        bodyParts: Sequence[int] = TrackerUtils.allBodyPartsButFingers,
-        now_ms: Optional[int] = None,
-    ) -> None:
-        # HumanSkeleton.kt L2506-2528
-        ref_rot = Quaternion.IDENTITY
-        if self.headTracker is not None:
-            if (not bodyParts) or (int(BodyPart.HEAD) in bodyParts):
-                if self.headTracker.allowReset and (not self.headTracker.isComputed):
-                    self.headTracker.resetsHandler.resetYaw(ref_rot, now_ms=now_ms)
-            ref_rot = self.headTracker.getRotation()
-
-        for tracker in self.trackersToReset:
-            if (
-                tracker is not None
-                and tracker.status.sendData
-                and tracker.allowReset
-                and (
-                    (not bodyParts)
-                    or (
-                        tracker.trackerPosition is not None
-                        and tracker.trackerPosition.bodyPart in bodyParts
-                    )
-                )
-            ):
-                tracker.resetsHandler.resetYaw(ref_rot, now_ms=now_ms)
-
-        if self.ikHeadingManager is not None:
-            self.ikHeadingManager.onYawReset()
-        if self.highRateRecorder is not None:
-            self.highRateRecorder.onResetEvent("yaw", resetSourceName)
-        if self.legTweaks is not None:
-            self.legTweaks.resetBuffer()
-
-    def resetTrackersMounting(
-        self,
-        resetSourceName: Optional[str] = None,
-        bodyParts: Sequence[int] = (),
-        now_ms: Optional[int] = None,
-    ) -> None:
-        # HumanSkeleton.kt L2536-2600
-        ref_rot = Quaternion.IDENTITY
-        if self.headTracker is not None:
-            if (not bodyParts) or (int(BodyPart.HEAD) in bodyParts):
-                if self.headTracker.allowMounting or (
-                    self.headTracker.isComputed
-                    and (not self.headTracker.isHmd)
-                    and self.headTracker.trackerPosition != TrackerPosition.HEAD
-                ):
-                    self.headTracker.resetsHandler.resetMounting(ref_rot, now_ms=now_ms)
-            ref_rot = self.headTracker.getRotation()
-
-        any_shark_mounted = False
-        for tracker in self.trackersToReset:
-            bp = (
-                tracker.trackerPosition.bodyPart
-                if (tracker is not None and tracker.trackerPosition is not None)
-                else None
-            )
-            if (
-                tracker is not None
-                and tracker.status.sendData
-                and tracker.allowMounting
-                and ((not bodyParts) or (bp in bodyParts))
-            ):
-                tracker.resetsHandler.resetMounting(ref_rot, now_ms=now_ms)
-                if bp is not None and self._is_shark_body_part(bp):
-                    any_shark_mounted = True
-
-        if any_shark_mounted and self.ikHeadingManager is not None:
-            self.ikHeadingManager.onMountingReset(yawResetIncluded=False)
-        if self.highRateRecorder is not None:
-            self.highRateRecorder.onResetEvent("mounting", resetSourceName)
-        if self.legTweaks is not None:
-            self.legTweaks.resetBuffer()
-        if self.localizer is not None:
-            self.localizer.reset()
-
-    @staticmethod
-    def _is_shark_body_part(bodyPart: int) -> bool:
-        return bodyPart in (
-            int(BodyPart.HIP),
-            int(BodyPart.WAIST),
-            int(BodyPart.CHEST),
-            int(BodyPart.UPPER_CHEST),
-            int(BodyPart.LEFT_UPPER_LEG),
-            int(BodyPart.RIGHT_UPPER_LEG),
-            int(BodyPart.LEFT_LOWER_LEG),
-            int(BodyPart.RIGHT_LOWER_LEG),
-            int(BodyPart.LEFT_UPPER_ARM),
-            int(BodyPart.RIGHT_UPPER_ARM),
-        )
-
-    def clearTrackersMounting(self, resetSourceName: Optional[str] = None) -> None:
-        # HumanSkeleton.kt L2619-2640
-        if self.headTracker is not None and self.headTracker.allowMounting:
-            self.headTracker.resetsHandler.clearMounting()
-        for tracker in self.trackersToReset:
-            if tracker is not None and tracker.allowMounting:
-                tracker.resetsHandler.clearMounting()
-        if self.legTweaks is not None:
-            self.legTweaks.resetBuffer()
-        if self.ikHeadingManager is not None:
-            self.ikHeadingManager.onMountingReset(yawResetIncluded=False)
-        if self.highRateRecorder is not None:
-            self.highRateRecorder.onResetEvent(
-                "mounting", resetSourceName or "ClearMounting"
-            )
-
-    def setLegTweaksStateTemp(
-        self,
-        skatingCorrection: bool,
-        floorClip: bool,
-        toeSnap: bool,
-        footPlant: bool,
-    ) -> None:
-        if self.legTweaks is None:
-            return
-        self.legTweaks.setSkatingCorrectionEnabled(skatingCorrection)
-        self.legTweaks.setFloorClipEnabled(floorClip)
-        self.legTweaks.toeSnapEnabled = toeSnap
-        self.legTweaks.footPlantEnabled = footPlant
-
-    def clearLegTweaksStateTemp(
-        self,
-        skatingCorrection: bool,
-        floorClip: bool,
-        toeSnap: bool,
-        footPlant: bool,
-    ) -> None:
-        if self.legTweaks is None:
-            return
-        if skatingCorrection:
-            self.legTweaks.setSkatingCorrectionEnabled(
-                self.humanPoseManager.getToggle(SkeletonConfigToggles.SKATING_CORRECTION)
-            )
-        if floorClip:
-            self.legTweaks.setFloorClipEnabled(
-                self.humanPoseManager.getToggle(SkeletonConfigToggles.FLOOR_CLIP)
-            )
-        if toeSnap:
-            self.legTweaks.toeSnapEnabled = self.humanPoseManager.getToggle(
-                SkeletonConfigToggles.TOE_SNAP
-            )
-        if footPlant:
-            self.legTweaks.footPlantEnabled = self.humanPoseManager.getToggle(
-                SkeletonConfigToggles.FOOT_PLANT
-            )
-
-    @property
-    def legTweaksState(self) -> tuple[bool, bool, bool, bool]:
-        if self.legTweaks is None:
-            return (False, False, False, False)
-        return (
-            bool(self.legTweaks.floorClipEnabled),
-            bool(self.legTweaks.skatingCorrectionEnabled),
-            bool(self.legTweaks.toeSnapEnabled),
-            bool(self.legTweaks.footPlantEnabled),
-        )
-
-    def setLegTweaksEnabled(self, value: bool) -> None:
-        if self.legTweaks is not None:
-            self.legTweaks.enabled = value
-        if self.ikHeadingManager is not None:
-            self.ikHeadingManager.setPausedForAutoBone(not value)
-
-    def setIKSolverEnabled(self, value: bool) -> None:
-        if self.ikSolver is not None:
-            self.ikSolver.enabled = value
-
-    def setFloorclipEnabled(self, value: bool) -> None:
-        self.humanPoseManager.setToggle(SkeletonConfigToggles.FLOOR_CLIP, value)
-
-    def setSkatingCorrectionEnabled(self, value: bool) -> None:
-        self.humanPoseManager.setToggle(SkeletonConfigToggles.SKATING_CORRECTION, value)
-
-    def getPauseTracking(self) -> bool:
-        return self._pauseTracking
-
-    def setPauseTracking(
-        self, pauseTracking: bool, sourceName: Optional[str] = None
-    ) -> None:
-        # HumanSkeleton.kt L2728-2740
-        if pauseTracking and not self._pauseTracking:
-            if self.ikHeadingManager is not None:
-                self.ikHeadingManager.onPauseTracking()
-        elif (not pauseTracking) and self._pauseTracking:
-            if self.legTweaks is not None:
-                self.legTweaks.resetBuffer()
-            if self.ikHeadingManager is not None:
-                self.ikHeadingManager.onUnpauseTracking()
-        self._pauseTracking = bool(pauseTracking)
-
-    def togglePauseTracking(self, sourceName: Optional[str] = None) -> bool:
-        new_state = not self._pauseTracking
-        self.setPauseTracking(new_state, sourceName)
-        return new_state
+    def update_bones(self) -> None:
+        skel_update_bones_njit(self.state)
+
+    def apply_constraints(self, constrain_to_init: bool = False) -> None:
+        n_corr = int(skel_apply_constraints_njit(self.state, bool(constrain_to_init)))
+        if constrain_to_init and n_corr > 0:
+            skel_apply_constraints_to_trackers_njit(self.state, self.trk_soa, n_corr)
+
+    def copy_pre_constraint_spine_rot_or_current(self, slot: int, bone_i: int, out4: np.ndarray, off: int = 0) -> None:
+        skel_copy_pre_spine_rot_njit(self.state, int(slot), int(bone_i), out4, int(off))
+
+    def restore_pre_constraint_spine_rot(self, slot: int, bone_i: int) -> None:
+        skel_restore_pre_spine_rot_njit(self.state, int(slot), int(bone_i))
+
+    def restore_pre_constraint_lower_body(self) -> None:
+        skel_restore_pre_lower_body_njit(self.state)
+
+    def sync_upper_chest_derived_arm_bones(self, restore_pre_arms: bool = False) -> None:
+        skel_sync_upper_chest_arms_njit(self.state, self.trk_soa, bool(restore_pre_arms))
+
+    def update_computed_trackers(self, now_ns: Optional[int] = None) -> None:
+        t_ns = _monotonic_ns() if now_ns is None else int(now_ns)
+        skel_update_computed_njit(self.state, t_ns)
+
+    def _iter_reset_trackers(self):
+        pt = self.pos_trackers
+        for i in range(2, 51):
+            if pt[i] is not None:
+                yield pt[i]
+
+    def reset_trackers_full(self, src: Optional[str] = None, parts: Sequence[int] = (), now_ms: Optional[int] = None) -> None:
+        ref = self._id_q4.copy()
+        ht = self.head_tracker
+        if ht is not None:
+            if (not parts) or (int(BodyPart.HEAD) in parts):
+                ht.reset_full(ref, now_ms=now_ms)
+            ht.get_adjusted_rot(ref)
+        for tr in self._iter_reset_trackers():
+            if tr.send_data and (tr.allow_reset or tr.is_hmd) and ((not parts) or (tr.position.body_part in parts)):
+                tr.reset_full(ref, now_ms=now_ms)
+        if self.leg_tweaks is not None:
+            if hasattr(self.leg_tweaks, "reset_floor_level"): self.leg_tweaks.reset_floor_level()
+            if hasattr(self.leg_tweaks, "reset_buffer"): self.leg_tweaks.reset_buffer()
+        if self.ik_heading_manager is not None:
+            self.ik_heading_manager.on_full_reset()
+
+    def reset_trackers_yaw(self, src: Optional[str] = None, parts: Sequence[int] = ALL_BODY_PARTS_BUT_FINGERS, now_ms: Optional[int] = None) -> None:
+        ref = self._id_q4.copy()
+        ht = self.head_tracker
+        if ht is not None:
+            if ((not parts) or (int(BodyPart.HEAD) in parts)) and ht.allow_reset and (not ht.is_computed):
+                ht.reset_yaw(ref, now_ms=now_ms)
+            ht.get_adjusted_rot(ref)
+        for tr in self._iter_reset_trackers():
+            if tr.send_data and tr.allow_reset and ((not parts) or (tr.position.body_part in parts)):
+                tr.reset_yaw(ref, now_ms=now_ms)
+        if self.ik_heading_manager is not None:
+            self.ik_heading_manager.on_yaw_reset()
+        if self.leg_tweaks is not None and hasattr(self.leg_tweaks, "reset_buffer"):
+            self.leg_tweaks.reset_buffer()
+
+    def reset_trackers_mounting(self, src: Optional[str] = None, parts: Sequence[int] = (), now_ms: Optional[int] = None) -> None:
+        ref = self._id_q4.copy()
+        ht = self.head_tracker
+        if ht is not None:
+            if ((not parts) or (int(BodyPart.HEAD) in parts)) and (ht.allow_mounting or (ht.is_computed and (not ht.is_hmd) and ht.position != TrackerPosition.HEAD)):
+                ht.reset_mounting(ref, now_ms=now_ms)
+            ht.get_adjusted_rot(ref)
+        any_shark = False
+        for tr in self._iter_reset_trackers():
+            bp = tr.position.body_part
+            if tr.send_data and tr.allow_mounting and ((not parts) or (bp in parts)):
+                tr.reset_mounting(ref, now_ms=now_ms)
+                if bp in _SHARK_BODY_PARTS:
+                    any_shark = True
+        if any_shark and self.ik_heading_manager is not None:
+            self.ik_heading_manager.on_mounting_reset(yaw_reset_included=False)
+        if self.leg_tweaks is not None and hasattr(self.leg_tweaks, "reset_buffer"):
+            self.leg_tweaks.reset_buffer()
+
+    def clear_trackers_mounting(self, src: Optional[str] = None) -> None:
+        if self.head_tracker is not None and self.head_tracker.allow_mounting:
+            self.head_tracker.clear_mounting()
+        for tr in self._iter_reset_trackers():
+            if tr.allow_mounting:
+                tr.clear_mounting()
+        if self.leg_tweaks is not None and hasattr(self.leg_tweaks, "reset_buffer"):
+            self.leg_tweaks.reset_buffer()
+        if self.ik_heading_manager is not None:
+            self.ik_heading_manager.on_mounting_reset(yaw_reset_included=False)
+
+    def set_pause_tracking(self, paused: bool) -> None:
+        was_paused = self.pause_tracking
+        if paused and (not was_paused) and self.ik_heading_manager is not None:
+            self.ik_heading_manager.set_paused_for_tracking(True)
+        elif (not paused) and was_paused:
+            if self.leg_tweaks is not None and hasattr(self.leg_tweaks, "reset_buffer"):
+                self.leg_tweaks.reset_buffer()
+            if self.ik_heading_manager is not None:
+                self.ik_heading_manager.set_paused_for_tracking(False)
+                self.ik_heading_manager.on_unpause_tracking()
+        self.pause_tracking = bool(paused)
+
+
+__all__ = [
+    "COMP_HIP", "COMP_L_FOOT", "COMP_L_KNEE", "COMP_R_FOOT", "COMP_R_KNEE",
+    "I_HIP_SLOT", "I_N_HEAD_BONES", "I_PRE_ARM_MASK", "I_WAIST_SLOT",
+    "N_COMP_LOWER", "N_COMP_TOTAL", "N_SKEL_I64", "N_SKEL_U8",
+    "OFFSET_BY_KEY", "OFFSET_DEFAULTS", "OFFSET_KEYS",
+    "TOGGLE_BY_KEY", "TOGGLE_DEFAULTS", "TOGGLE_KEYS",
+    "U_ASSEMBLED_L_CTRL", "U_ASSEMBLED_R_CTRL", "U_ENFORCE_C",
+    "U_HAS_KNEES", "U_HAS_LEFT_ARM", "U_HAS_LEFT_FINGERS",
+    "U_HAS_RIGHT_ARM", "U_HAS_RIGHT_FINGERS", "U_HAS_SEPARATE_WAIST",
+    "U_HAS_SPINE", "U_HAS_UPPER_CHEST", "U_HAS_WAIST",
+    "U_PAUSE_TRACKING", "U_PRE_SPINE_SAVED",
+    "VALUE_BY_KEY", "VALUE_DEFAULTS", "VALUE_KEYS",
+    "HumanSkeleton", "SkeletonConfigOffsets", "SkeletonConfigToggles",
+    "SkeletonConfigValues", "SkeletonState",
+    "compute_all_node_offsets_njit", "extended_knee_yaw_roll_njit",
+    "extended_pelvis_yaw_roll_njit", "make_skeleton_state",
+    "skel_apply_constraints_njit", "skel_apply_constraints_to_trackers_njit",
+    "skel_copy_pre_spine_rot_njit", "skel_is_ctrl_arm_njit",
+    "skel_rebuild_topology_njit", "skel_recompute_post_ah_njit",
+    "skel_recompute_post_ah_raw_njit", "skel_resolve_waist_slot_njit",
+    "skel_restore_pre_lower_body_njit", "skel_restore_pre_spine_rot_njit",
+    "skel_sync_tracker_flags_njit", "skel_sync_upper_chest_arms_njit",
+    "skel_update_bones_njit", "skel_update_computed_njit",
+    "skel_update_head_bones_njit", "skel_update_transforms_njit",
+]

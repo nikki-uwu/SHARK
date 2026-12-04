@@ -1,694 +1,493 @@
-"""1-to-1 Python mirror of ``dev.slimevr.tracking.processor.ik.HmdRecenterGuard``.
-
-Self-contained Playspace Recenter Auto-Yaw-Shift and HMD Tracking-Loss / Glitch
-Guard running at the start of every skeleton tick with pure-Python scalar FP64
-math and zero per-tick NumPy allocations:
-- Detects HMD tracking loss, stale packets (> 50 ms), and SteamVR linear
-  dead-reckoning (non-zero velocity bit-identical for >= 0.10 s), requiring
-  0.25 s continuous live frames before releasing the stabilization hold.
-- Guards against host timing stalls (``dt > 0.10 s`` or ``> 10x`` running median
-  ``dt``) without shifting.
-- Guards against re-don / wake glitches (pre-cut HMD frozen >= 0.25 s) and
-  bit-identical stream freezes (>= 0.05 s) without composing stale yaw.
-- Preserves a bounded 0.15..0.30 s rolling IMU anchor during bit-identical
-  500-950 Hz server ticks or omitted-velocity micro-drift streaks.
-- On a clean playspace recenter (HMD jumps > 0.15 m, > 15 deg, or > 50 m/s^2
-  while body IMUs rotate < 10 deg), extracts exact vertical-only world-Y delta
-  yaw via SO(2) Frobenius projection and shifts all active physical IMU
-  trackers' ``yawFix`` atomically via ``resetsHandler.applyPlayspaceYawShift``.
-"""
+"""Playspace Recenter Auto-Yaw-Shift and HMD Tracking-Loss / Glitch Guard (SlimeVR @ 0b6adc1a4)."""
 from __future__ import annotations
 
-import logging
 import math
 import time
-from enum import Enum
-from typing import Any, Optional, Sequence
+from enum import IntEnum
+from typing import NamedTuple, Optional, Sequence
 
-from ..slimevr.math_quat import Quaternion, Vector3
+import numpy as np
+from numba import njit
 
-_LOG = logging.getLogger(__name__)
+from shark_py.slimevr.math_quat import RAD_TO_DEG, clamp, qangle_r_s, qinv_s, qmul_s, qnorm_s, vertical_yaw_rad
+from shark_py.slimevr.tracker import Tracker, TrackerDataType
 
-# ---------------------------------------------------------------------------
-# Constants matching HmdRecenterGuard.kt companion object
-# ---------------------------------------------------------------------------
+JUMP_POS_M, JUMP_ROT_DEG, JUMP_ACCEL_MPS2, ACCEL_MIN_DP_M, ACCEL_NO_VEL_MIN_DP_M = 0.15, 15.0, 50.0, 0.05, 0.10
+IMU_STILL_MAX_ROT_DEG, MAX_HMD_AGE_MS, VEL_SILENCE_S, PRECUT_FROZEN_S = 10.0, 50.0, 0.10, 0.25
+BIT_FREEZE_STALL_S, RETURN_DEBOUNCE_S, HOST_STALL_DT_S, STALL_MEDIAN_MULT, STALL_MIN_DT_S = 0.05, 0.25, 0.10, 10.0, 0.04
+MICRO_DRIFT_POS_M, MICRO_DRIFT_ROT_DEG, MICRO_DRIFT_ANCHOR_STEP_S, _DT_CAP, _SNAP_CAP = 0.0005, 0.06, 0.15, 15, 24
 
-JUMP_POS_M: float = 0.15
-JUMP_ROT_DEG: float = 15.0
-JUMP_ACCEL_MPS2: float = 50.0
-ACCEL_MIN_DP_M: float = 0.05
-ACCEL_NO_VEL_MIN_DP_M: float = 0.10
-IMU_STILL_MAX_ROT_DEG: float = 10.0
-MAX_HMD_AGE_MS: float = 50.0
-VEL_SILENCE_S: float = 0.10
-PRECUT_FROZEN_S: float = 0.25
-BIT_FREEZE_STALL_S: float = 0.05
-RETURN_DEBOUNCE_S: float = 0.25
-HOST_STALL_DT_S: float = 0.10
-STALL_MEDIAN_MULT: float = 10.0
-STALL_MIN_DT_S: float = 0.04
-MICRO_DRIFT_POS_M: float = 0.0005
-MICRO_DRIFT_ROT_DEG: float = 0.06
-MICRO_DRIFT_ANCHOR_STEP_S: float = 0.15
+# HmdRecenterState scalar index constants
+HRG_F64_LAST_DYAW_RAD: int = 0
+HRG_F64_TOTAL_SHIFT_DEG: int = 1
+HRG_F64_VEL_FROZEN_S: int = 2
+HRG_F64_LOST_FROZEN_S: int = 3
+HRG_F64_DEBOUNCE_S: int = 4
 
-_DT_HIST_CAP: int = 15
-_IMU_SNAP_CAP: int = 24
-_RAD_TO_DEG: float = 180.0 / math.pi
+HRG_I64_LAST_NS: int = 0
+HRG_I64_LAST_CHANGE_NS: int = 1
+HRG_I64_ANCHOR_NS: int = 2
+HRG_I64_DT_IDX: int = 3
+HRG_I64_DT_CNT: int = 4
+HRG_I64_SNAP0_CNT: int = 5
+HRG_I64_SNAP1_CNT: int = 6
+HRG_I64_RECENTER_COUNT: int = 7
+HRG_I64_RECENTER_EPOCH: int = 8
+HRG_I64_LAST_EVENT: int = 9
 
-
-class Event(Enum):
-    """Guard event returned by ``HmdRecenterGuard.update`` (``HmdRecenterGuard.kt:29-35``)."""
-
-    NONE = "NONE"
-    RECENTER_SHIFT = "RECENTER_SHIFT"
-    HMD_LOST = "HMD_LOST"
-    STALL_HOLD = "STALL_HOLD"
-    GLITCH_HOLD = "GLITCH_HOLD"
+HRG_U8_IS_STABILIZING: int = 0
+HRG_U8_IS_HMD_LOST: int = 1
+HRG_U8_HAS_PREV: int = 2
+HRG_U8_HAS_PREV_VEL: int = 3
+HRG_U8_HAS_FD_VEL: int = 4
+HRG_U8_HAS_NZ_VEL: int = 5
+HRG_U8_WAS_LOST: int = 6
 
 
-# ---------------------------------------------------------------------------
-# Zero-allocation scalar helpers
-# ---------------------------------------------------------------------------
+class Event(IntEnum):
+    NONE = 0
+    RECENTER_SHIFT = 1
+    HMD_LOST = 2
+    STALL_HOLD = 3
+    GLITCH_HOLD = 4
 
 
-def _clamp(val: float, lo: float, hi: float) -> float:
-    if val < lo:
-        return lo
-    if val > hi:
-        return hi
-    return val
+_EVENTS = tuple(Event)
 
 
-def _is_finite_vec3(v: Vector3) -> bool:
-    return math.isfinite(v.x) and math.isfinite(v.y) and math.isfinite(v.z)
+class HmdRecenterState(NamedTuple):
+    prev_pos: np.ndarray     # (3,) float64
+    prev_rot: np.ndarray     # (4,) float64 [w, x, y, z]
+    prev_vel: np.ndarray     # (3,) float64
+    prev_fd_vel: np.ndarray  # (3,) float64
+    last_nz_vel: np.ndarray  # (3,) float64
+    dt_hist: np.ndarray      # (15,) float64
+    s_ids: np.ndarray        # (3, 24) int64
+    s_q4: np.ndarray         # (3, 24, 4) float64
+    f64: np.ndarray          # (5,) float64: [LAST_DYAW_RAD, TOTAL_SHIFT_DEG, VEL_FROZEN_S, LOST_FROZEN_S, DEBOUNCE_S]
+    i64: np.ndarray          # (10,) int64: [LAST_NS, LAST_CHANGE_NS, ANCHOR_NS, DT_IDX, DT_CNT, SNAP0_CNT, SNAP1_CNT, RECENTER_COUNT, RECENTER_EPOCH, LAST_EVENT]
+    u8: np.ndarray           # (7,) uint8: [IS_STABILIZING, IS_HMD_LOST, HAS_PREV, HAS_PREV_VEL, HAS_FD_VEL, HAS_NZ_VEL, WAS_LOST]
+    tmp_q: np.ndarray        # (4,) float64 scratch
+    zero3: np.ndarray        # (3,) float64 scratch
 
 
-def _is_finite_non_zero_quat(q: Quaternion, min_norm_sq: float = 1e-8) -> bool:
-    n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
-    return math.isfinite(n2) and n2 > min_norm_sq
+def make_hmd_recenter_state() -> HmdRecenterState:
+    return HmdRecenterState(
+        np.zeros(3, dtype=np.float64),
+        np.zeros(4, dtype=np.float64),
+        np.zeros(3, dtype=np.float64),
+        np.zeros(3, dtype=np.float64),
+        np.zeros(3, dtype=np.float64),
+        np.zeros(_DT_CAP, dtype=np.float64),
+        np.full((3, _SNAP_CAP), -1, dtype=np.int64),
+        np.zeros((3, _SNAP_CAP, 4), dtype=np.float64),
+        np.zeros(5, dtype=np.float64),
+        np.zeros(10, dtype=np.int64),
+        np.zeros(7, dtype=np.uint8),
+        np.zeros(4, dtype=np.float64),
+        np.zeros(3, dtype=np.float64),
+    )
 
 
-def _float_bits_equal(a: float, b: float) -> bool:
-    """Exact bit equality for finite IEEE-754 floats (distinguishes -0.0 from +0.0)."""
+@njit(nogil=True, cache=True)
+def extract_vertical_yaw_rad_s(pw: float, px: float, py: float, pz: float, nw: float, nx: float, ny: float, nz: float) -> float:
+    return vertical_yaw_rad(*qnorm_s(*qmul_s(nw, nx, ny, nz, *qinv_s(pw, px, py, pz))))
+
+
+@njit(nogil=True, cache=True)
+def extract_vertical_yaw_rad(q_prev: np.ndarray, q_now: np.ndarray) -> float:
+    return extract_vertical_yaw_rad_s(q_prev[0], q_prev[1], q_prev[2], q_prev[3], q_now[0], q_now[1], q_now[2], q_now[3])
+
+
+@njit(nogil=True, cache=True)
+def _beq(a: float, b: float) -> bool:
     return a == b and (a != 0.0 or math.copysign(1.0, a) == math.copysign(1.0, b))
 
 
-def _canonicalize_quat(q: Quaternion) -> Quaternion:
-    """Canonicalize quaternion hemisphere so ``q`` and ``-q`` share identical sign (``L80-90``)."""
-    w, x, y, z = q.w, q.x, q.y, q.z
-    if w < 0.0 or (
-        w == 0.0 and (x < 0.0 or (x == 0.0 and (y < 0.0 or (y == 0.0 and z < 0.0))))
-    ):
-        return Quaternion(-w, -x, -y, -z)
-    return q
+@njit(nogil=True, cache=True)
+def _snap_state(
+    hrg: HmdRecenterState,
+    px: float, py: float, pz: float,
+    qw: float, qx: float, qy: float, qz: float,
+    v_fin: bool, vx: float, vy: float, vz: float,
+    n_cur: int, now_ns: int,
+) -> None:
+    hrg.prev_pos[0], hrg.prev_pos[1], hrg.prev_pos[2] = px, py, pz
+    hrg.prev_rot[0], hrg.prev_rot[1], hrg.prev_rot[2], hrg.prev_rot[3] = qw, qx, qy, qz
+    if v_fin:
+        hrg.prev_vel[0], hrg.prev_vel[1], hrg.prev_vel[2] = vx, vy, vz
+        hrg.u8[HRG_U8_HAS_PREV_VEL] = 1
+    else:
+        hrg.u8[HRG_U8_HAS_PREV_VEL] = 0
+    for i in range(n_cur):
+        hrg.s_ids[0, i] = hrg.s_ids[2, i]
+        for c in range(4):
+            hrg.s_q4[0, i, c] = hrg.s_q4[2, i, c]
+    hrg.i64[HRG_I64_SNAP0_CNT] = n_cur
+    hrg.i64[HRG_I64_SNAP1_CNT] = 0
+    hrg.i64[HRG_I64_ANCHOR_NS] = now_ns
 
 
-def _quat_angle_deg_q(a: Quaternion, b: Quaternion) -> float:
-    """Geodesic angle in degrees between two ``Quaternion``s (matches ``IkMath.quatAngleDeg``)."""
-    ax, ay, az, aw = a.x, a.y, a.z, a.w
-    bx, by, bz, bw = b.x, b.y, b.z, b.w
-    rw = abs(aw * bw + ax * bx + ay * by + az * bz)
-    rx = aw * bx - ax * bw - ay * bz + az * by
-    ry = aw * by + ax * bz - ay * bw - az * bx
-    rz = aw * bz - ax * by + ay * bx - az * bw
-    return 2.0 * math.atan2(math.sqrt(rx * rx + ry * ry + rz * rz), rw) * _RAD_TO_DEG
+@njit(nogil=True, cache=True)
+def hrg_reset_njit(hrg: HmdRecenterState) -> None:
+    rc = hrg.i64[HRG_I64_RECENTER_COUNT]
+    ep = hrg.i64[HRG_I64_RECENTER_EPOCH]
+    tsd = hrg.f64[HRG_F64_TOTAL_SHIFT_DEG]
+    for i in range(3):
+        hrg.prev_pos[i] = 0.0
+        hrg.prev_vel[i] = 0.0
+        hrg.prev_fd_vel[i] = 0.0
+        hrg.last_nz_vel[i] = 0.0
+    for i in range(4):
+        hrg.prev_rot[i] = 0.0
+    for i in range(_DT_CAP):
+        hrg.dt_hist[i] = 0.0
+    for r in range(3):
+        for j in range(_SNAP_CAP):
+            hrg.s_ids[r, j] = -1
+            for c in range(4):
+                hrg.s_q4[r, j, c] = 0.0
+    for i in range(5):
+        hrg.f64[i] = 0.0
+    for i in range(10):
+        hrg.i64[i] = 0
+    for i in range(7):
+        hrg.u8[i] = 0
+    hrg.f64[HRG_F64_TOTAL_SHIFT_DEG] = tsd
+    hrg.i64[HRG_I64_RECENTER_COUNT] = rc
+    hrg.i64[HRG_I64_RECENTER_EPOCH] = ep
 
 
-def _quat_angle_deg_8(
-    ax: float,
-    ay: float,
-    az: float,
-    aw: float,
-    bx: float,
-    by: float,
-    bz: float,
-    bw: float,
-) -> float:
-    """Geodesic angle in degrees from raw ``(x, y, z, w)`` pairs (matches ``IkMath.quatAngleDeg``)."""
-    na = ax * ax + ay * ay + az * az + aw * aw
-    nb = bx * bx + by * by + bz * bz + bw * bw
-    denom = math.sqrt(na * nb)
-    if (not math.isfinite(denom)) or denom < 1e-12:
-        return 0.0
-    d = abs(ax * bx + ay * by + az * bz + aw * bw) / denom
-    if d < 0.0:
-        d = 0.0
-    elif d > 1.0:
-        d = 1.0
-    ang = 2.0 * math.acos(d) * _RAD_TO_DEG
-    return ang if math.isfinite(ang) else 0.0
+@njit(nogil=True, cache=True)
+def hrg_update_njit(
+    hrg: HmdRecenterState,
+    hmd_ok: bool,
+    p_now: np.ndarray,
+    q_now: np.ndarray,
+    has_vel: bool,
+    v_now: np.ndarray,
+    cur_ids: np.ndarray,
+    cur_q4: np.ndarray,
+    n_cur: int,
+    now_ns: int,
+) -> int:
+    f64 = hrg.f64
+    i64 = hrg.i64
+    u8 = hrg.u8
+    f64[HRG_F64_LAST_DYAW_RAD] = 0.0
+    prev_ns = i64[HRG_I64_LAST_NS]
+    dt_s = 0.0 if (prev_ns == 0 or now_ns <= prev_ns) else (now_ns - prev_ns) * 1e-9
+    i64[HRG_I64_LAST_NS] = now_ns
+
+    px, py, pz = p_now[0], p_now[1], p_now[2]
+    qw, qx, qy, qz = q_now[0], q_now[1], q_now[2], q_now[3]
+    q_n2 = qw * qw + qx * qx + qy * qy + qz * qz
+    lost = (not hmd_ok) or (not math.isfinite(px + py + pz)) or (not math.isfinite(q_n2)) or q_n2 <= 1e-8
+    vx, vy, vz = v_now[0], v_now[1], v_now[2]
+    has_vel = has_vel and (vx != 0.0 or vy != 0.0 or vz != 0.0)
+    v_fin = has_vel and math.isfinite(vx + vy + vz)
+
+    lim = n_cur if n_cur < _SNAP_CAP else _SNAP_CAP
+    nc = 0
+    for i in range(lim):
+        q0, q1, q2, q3 = cur_q4[i, 0], cur_q4[i, 1], cur_q4[i, 2], cur_q4[i, 3]
+        n2 = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3
+        if math.isfinite(n2) and n2 > 1e-8:
+            hrg.s_ids[2, nc] = cur_ids[i]
+            hrg.s_q4[2, nc, 0], hrg.s_q4[2, nc, 1], hrg.s_q4[2, nc, 2], hrg.s_q4[2, nc, 3] = q0, q1, q2, q3
+            nc += 1
+    n_cur = nc
+
+    if not lost:
+        if qw < 0.0 or (qw == 0.0 and (qx < 0.0 or (qx == 0.0 and (qy < 0.0 or (qy == 0.0 and qz < 0.0))))):
+            qw, qx, qy, qz = -qw, -qx, -qy, -qz
+        if v_fin and (vx * vx + vy * vy + vz * vz) > 1e-10:
+            if (
+                u8[HRG_U8_HAS_NZ_VEL] == 1
+                and _beq(vx, hrg.last_nz_vel[0])
+                and _beq(vy, hrg.last_nz_vel[1])
+                and _beq(vz, hrg.last_nz_vel[2])
+            ):
+                f64[HRG_F64_VEL_FROZEN_S] += clamp(dt_s, 0.0, 1.0)
+            else:
+                f64[HRG_F64_VEL_FROZEN_S] = 0.0
+                hrg.last_nz_vel[0], hrg.last_nz_vel[1], hrg.last_nz_vel[2] = vx, vy, vz
+                u8[HRG_U8_HAS_NZ_VEL] = 1
+            if f64[HRG_F64_VEL_FROZEN_S] >= VEL_SILENCE_S:
+                lost = True
+        else:
+            f64[HRG_F64_VEL_FROZEN_S] = 0.0
+            u8[HRG_U8_HAS_NZ_VEL] = 0
+
+    if lost:
+        u8[HRG_U8_WAS_LOST] = 1
+        f64[HRG_F64_LOST_FROZEN_S] += clamp(dt_s, 0.0, 1.0)
+        f64[HRG_F64_DEBOUNCE_S] = RETURN_DEBOUNCE_S
+        u8[HRG_U8_HAS_FD_VEL] = 0
+        u8[HRG_U8_IS_HMD_LOST] = 1
+        u8[HRG_U8_IS_STABILIZING] = 1
+        i64[HRG_I64_LAST_EVENT] = 2
+        i64[HRG_I64_RECENTER_EPOCH] += 1
+        return 2
+
+    is_stall = dt_s > HOST_STALL_DT_S
+    if (not is_stall) and u8[HRG_U8_HAS_PREV] == 1 and u8[HRG_U8_WAS_LOST] == 0 and i64[HRG_I64_DT_CNT] >= 5 and dt_s > STALL_MIN_DT_S:
+        med = float(np.median(hrg.dt_hist[: i64[HRG_I64_DT_CNT]]))
+        is_stall = med > 0.0 and dt_s > STALL_MEDIAN_MULT * med
+
+    if u8[HRG_U8_HAS_PREV] == 0 or u8[HRG_U8_WAS_LOST] == 1 or is_stall:
+        ev = 0 if u8[HRG_U8_HAS_PREV] == 0 else (4 if u8[HRG_U8_WAS_LOST] == 1 else 3)
+        _snap_state(hrg, px, py, pz, qw, qx, qy, qz, v_fin, vx, vy, vz, n_cur, now_ns)
+        u8[HRG_U8_HAS_PREV] = 1
+        i64[HRG_I64_LAST_CHANGE_NS] = now_ns
+        f64[HRG_F64_LOST_FROZEN_S] = 0.0
+        u8[HRG_U8_WAS_LOST] = 0
+        u8[HRG_U8_IS_HMD_LOST] = 0
+        i64[HRG_I64_LAST_EVENT] = ev
+        if ev == 0:
+            u8[HRG_U8_IS_STABILIZING] = 0
+        else:
+            f64[HRG_F64_DEBOUNCE_S] = RETURN_DEBOUNCE_S
+            u8[HRG_U8_HAS_FD_VEL] = 0
+            u8[HRG_U8_IS_STABILIZING] = 1
+            i64[HRG_I64_RECENTER_EPOCH] += 1
+        return ev
+
+    pre_frozen = max(f64[HRG_F64_LOST_FROZEN_S], (now_ns - i64[HRG_I64_LAST_CHANGE_NS]) * 1e-9)
+    p0, p1, p2 = hrg.prev_pos[0], hrg.prev_pos[1], hrg.prev_pos[2]
+    r0, r1, r2, r3 = hrg.prev_rot[0], hrg.prev_rot[1], hrg.prev_rot[2], hrg.prev_rot[3]
+    dx, dy, dz = px - p0, py - p1, pz - p2
+    dp = math.sqrt(dx * dx + dy * dy + dz * dz)
+    d_rot = qangle_r_s(qw, qx, qy, qz, r0, r1, r2, r3) * RAD_TO_DEG
+    changed = not (
+        _beq(px, p0) and _beq(py, p1) and _beq(pz, p2)
+        and _beq(qw, r0) and _beq(qx, r1) and _beq(qy, r2) and _beq(qz, r3)
+    )
+    if changed:
+        i64[HRG_I64_LAST_CHANGE_NS] = now_ns
+
+    accel_jump = False
+    if dt_s >= 0.004:
+        if v_fin and u8[HRG_U8_HAS_PREV_VEL] == 1 and dp > ACCEL_MIN_DP_M:
+            accel_jump = math.sqrt((vx - hrg.prev_vel[0]) ** 2 + (vy - hrg.prev_vel[1]) ** 2 + (vz - hrg.prev_vel[2]) ** 2) / dt_s > JUMP_ACCEL_MPS2
+        elif (not has_vel) and dp > ACCEL_NO_VEL_MIN_DP_M and u8[HRG_U8_HAS_FD_VEL] == 1:
+            accel_jump = math.sqrt((dx / dt_s - hrg.prev_fd_vel[0]) ** 2 + (dy / dt_s - hrg.prev_fd_vel[1]) ** 2 + (dz / dt_s - hrg.prev_fd_vel[2]) ** 2) / dt_s > JUMP_ACCEL_MPS2
+        hrg.prev_fd_vel[0], hrg.prev_fd_vel[1], hrg.prev_fd_vel[2] = dx / dt_s, dy / dt_s, dz / dt_s
+        u8[HRG_U8_HAS_FD_VEL] = 1
+
+    if dp > JUMP_POS_M or d_rot > JUMP_ROT_DEG or accel_jump:
+        f64[HRG_F64_DEBOUNCE_S] = RETURN_DEBOUNCE_S
+        f64[HRG_F64_LOST_FROZEN_S] = 0.0
+        u8[HRG_U8_HAS_FD_VEL] = 0
+        u8[HRG_U8_IS_HMD_LOST] = 0
+        u8[HRG_U8_IS_STABILIZING] = 1
+        ev = 4 if pre_frozen >= PRECUT_FROZEN_S else (3 if pre_frozen >= BIT_FREEZE_STALL_S else 1)
+        if ev == 1:
+            max_deg, matched = 0.0, 0
+            for i in range(n_cur):
+                tid = hrg.s_ids[2, i]
+                m_i = False
+                a0, a1, a2, a3 = hrg.s_q4[2, i, 0], hrg.s_q4[2, i, 1], hrg.s_q4[2, i, 2], hrg.s_q4[2, i, 3]
+                na = a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3
+                for b in range(2):
+                    bcnt = i64[HRG_I64_SNAP0_CNT] if b == 0 else i64[HRG_I64_SNAP1_CNT]
+                    for j in range(bcnt):
+                        if hrg.s_ids[b, j] == tid:
+                            b0, b1, b2, b3 = hrg.s_q4[b, j, 0], hrg.s_q4[b, j, 1], hrg.s_q4[b, j, 2], hrg.s_q4[b, j, 3]
+                            den = math.sqrt(na * (b0 * b0 + b1 * b1 + b2 * b2 + b3 * b3))
+                            ang = 0.0 if ((not math.isfinite(den)) or den < 1e-12) else 2.0 * math.acos(clamp(abs(a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3) / den, 0.0, 1.0)) * RAD_TO_DEG
+                            if math.isfinite(ang) and ang > max_deg:
+                                max_deg = ang
+                            m_i = True
+                            break
+                if m_i:
+                    matched += 1
+            if matched == 0 or (not math.isfinite(max_deg)) or max_deg >= IMU_STILL_MAX_ROT_DEG:
+                ev = 3
+            else:
+                dyaw = extract_vertical_yaw_rad_s(r0, r1, r2, r3, qw, qx, qy, qz)
+                f64[HRG_F64_LAST_DYAW_RAD] = dyaw
+                i64[HRG_I64_RECENTER_COUNT] += 1
+                f64[HRG_F64_TOTAL_SHIFT_DEG] += dyaw * RAD_TO_DEG
+        i64[HRG_I64_RECENTER_EPOCH] += 1
+        _snap_state(hrg, px, py, pz, qw, qx, qy, qz, v_fin, vx, vy, vz, n_cur, now_ns)
+        i64[HRG_I64_LAST_EVENT] = ev
+        return ev
+
+    if 0.0005 <= dt_s <= HOST_STALL_DT_S:
+        hrg.dt_hist[i64[HRG_I64_DT_IDX]] = dt_s
+        i64[HRG_I64_DT_IDX] = (i64[HRG_I64_DT_IDX] + 1) % _DT_CAP
+        i64[HRG_I64_DT_CNT] = min(_DT_CAP, i64[HRG_I64_DT_CNT] + 1)
+    f64[HRG_F64_LOST_FROZEN_S] = 0.0
+    if f64[HRG_F64_DEBOUNCE_S] > 0.0:
+        f64[HRG_F64_DEBOUNCE_S] = max(0.0, f64[HRG_F64_DEBOUNCE_S] - clamp(dt_s, 0.0, HOST_STALL_DT_S))
+
+    if ((not changed) or ((not has_vel) and dp < MICRO_DRIFT_POS_M and d_rot < MICRO_DRIFT_ROT_DEG)) and i64[HRG_I64_SNAP0_CNT] > 0:
+        hrg.prev_pos[0], hrg.prev_pos[1], hrg.prev_pos[2] = px, py, pz
+        hrg.prev_rot[0], hrg.prev_rot[1], hrg.prev_rot[2], hrg.prev_rot[3] = qw, qx, qy, qz
+        if v_fin:
+            hrg.prev_vel[0], hrg.prev_vel[1], hrg.prev_vel[2] = vx, vy, vz
+            u8[HRG_U8_HAS_PREV_VEL] = 1
+        else:
+            u8[HRG_U8_HAS_PREV_VEL] = 0
+        anc_ns = i64[HRG_I64_ANCHOR_NS]
+        if anc_ns > 0 and now_ns > anc_ns and (now_ns - anc_ns) * 1e-9 >= MICRO_DRIFT_ANCHOR_STEP_S:
+            sc = i64[HRG_I64_SNAP0_CNT]
+            for i in range(sc):
+                hrg.s_ids[1, i] = hrg.s_ids[0, i]
+                for c in range(4):
+                    hrg.s_q4[1, i, c] = hrg.s_q4[0, i, c]
+            i64[HRG_I64_SNAP1_CNT] = sc
+            for i in range(n_cur):
+                hrg.s_ids[0, i] = hrg.s_ids[2, i]
+                for c in range(4):
+                    hrg.s_q4[0, i, c] = hrg.s_q4[2, i, c]
+            i64[HRG_I64_SNAP0_CNT] = n_cur
+            i64[HRG_I64_ANCHOR_NS] = now_ns
+    else:
+        _snap_state(hrg, px, py, pz, qw, qx, qy, qz, v_fin, vx, vy, vz, n_cur, now_ns)
+
+    u8[HRG_U8_IS_HMD_LOST] = 0
+    u8[HRG_U8_IS_STABILIZING] = 1 if f64[HRG_F64_DEBOUNCE_S] > 0.0 else 0
+    i64[HRG_I64_LAST_EVENT] = 0
+    return 0
 
 
-def _median_in_place_small(buf: list[float], count: int) -> float:
-    """Zero-alloc insertion-sort median for small prefixes (``count <= 15``)."""
-    if count <= 0:
-        return 0.0
-    if count == 1:
-        return buf[0]
-    for i in range(1, count):
-        key = buf[i]
-        j = i - 1
-        while j >= 0 and buf[j] > key:
-            buf[j + 1] = buf[j]
-            j -= 1
-        buf[j + 1] = key
-    mid = count >> 1
-    if (count & 1) == 1:
-        return buf[mid]
-    return 0.5 * (buf[mid - 1] + buf[mid])
+hmd_recenter_guard_tick_njit = hrg_update_njit
 
 
-def extractVerticalYawRad(qPrev: Quaternion, qNow: Quaternion) -> float:
-    """Exact SO(2) Frobenius projection of ``qNow * qPrev.inv()`` onto pure world-Y rotation.
-
-    Preserves exact vertical yaw even in the presence of small simultaneous
-    pitch/roll noise (``HmdRecenterGuard.kt:64-78``).
-    """
-    qd = (qNow * qPrev.inv()).unit()
-    x = qd.x
-    y = qd.y
-    z = qd.z
-    w = qd.w
-    r00 = 1.0 - 2.0 * (y * y + z * z)
-    r02 = 2.0 * (x * z + y * w)
-    r20 = 2.0 * (x * z - y * w)
-    r22 = 1.0 - 2.0 * (x * x + y * y)
-    s = r02 - r20
-    c = r00 + r22
-    if s * s + c * c < 1e-12:
-        return 0.0
-    return math.atan2(s, c)
-
-
-def _is_fresh_imu(t: Any, now_ns: int) -> bool:
-    ldt = t.lastDataTickNs
-    return ldt <= 0 or (now_ns - ldt) * 1e-6 <= t.hardPacketAgeMs()
-
-
-def _is_physical_body_imu(t: Any) -> bool:
-    return bool(t.allowReset and t.isPhysicalBodyImuBaseFlag and t.status.sendData)
-
-
-# ---------------------------------------------------------------------------
-# HmdRecenterGuard (1-to-1 mirror of HmdRecenterGuard.kt)
-# ---------------------------------------------------------------------------
+def _is_phys_imu(t: Tracker) -> bool:
+    return bool(
+        t.allow_reset
+        and t.send_data
+        and (not t.is_internal)
+        and (not t.is_hmd)
+        and (not t.is_computed)
+        and (not t.has_pos)
+        and t.has_rot
+        and t.data_type == TrackerDataType.ROTATION
+    )
 
 
 class HmdRecenterGuard:
-    """Playspace Recenter Auto-Yaw-Shift and HMD Tracking-Loss / Glitch Guard."""
+    """Thin facade owning HmdRecenterState and delegating hot ticks to hrg_update_njit."""
 
+    __slots__ = ("state",)
     Event = Event
-
-    JUMP_POS_M: float = JUMP_POS_M
-    JUMP_ROT_DEG: float = JUMP_ROT_DEG
-    JUMP_ACCEL_MPS2: float = JUMP_ACCEL_MPS2
-    ACCEL_MIN_DP_M: float = ACCEL_MIN_DP_M
-    ACCEL_NO_VEL_MIN_DP_M: float = ACCEL_NO_VEL_MIN_DP_M
-    IMU_STILL_MAX_ROT_DEG: float = IMU_STILL_MAX_ROT_DEG
-    MAX_HMD_AGE_MS: float = MAX_HMD_AGE_MS
-    VEL_SILENCE_S: float = VEL_SILENCE_S
-    PRECUT_FROZEN_S: float = PRECUT_FROZEN_S
-    BIT_FREEZE_STALL_S: float = BIT_FREEZE_STALL_S
-    RETURN_DEBOUNCE_S: float = RETURN_DEBOUNCE_S
-    HOST_STALL_DT_S: float = HOST_STALL_DT_S
-    STALL_MEDIAN_MULT: float = STALL_MEDIAN_MULT
-    STALL_MIN_DT_S: float = STALL_MIN_DT_S
-    MICRO_DRIFT_POS_M: float = MICRO_DRIFT_POS_M
-    MICRO_DRIFT_ROT_DEG: float = MICRO_DRIFT_ROT_DEG
-    MICRO_DRIFT_ANCHOR_STEP_S: float = MICRO_DRIFT_ANCHOR_STEP_S
-
-    extractVerticalYawRad = staticmethod(extractVerticalYawRad)
-    extract_vertical_yaw_rad = staticmethod(extractVerticalYawRad)
-
-    __slots__ = (
-        "lastEvent",
-        "lastDeltaYawRad",
-        "isStabilizing",
-        "isHmdLost",
-        "recenterCount",
-        "totalShiftDeg",
-        "_lastTickNs",
-        "_hasPrev",
-        "_prevPos",
-        "_prevRot",
-        "_prevVel",
-        "_hasPrevVelSample",
-        "_prevStepVel",
-        "_hasPrevStepVel",
-        "_prevVxVal",
-        "_prevVyVal",
-        "_prevVzVal",
-        "_hasPrevVelBits",
-        "_velSameAccumS",
-        "_lastMovedNs",
-        "_frozenAccumS",
-        "_holdRemainingS",
-        "_wasHmdLost",
-        "_dtHist",
-        "_dtScratch",
-        "_dtHistWrite",
-        "_dtHistCount",
-        "_snapIds",
-        "_snapQ4",
-        "_snapCount",
-        "_snapAnchorNs",
-        "_prevSnapIds",
-        "_prevSnapQ4",
-        "_prevSnapCount",
-    )
+    RETURN_DEBOUNCE_S = RETURN_DEBOUNCE_S
 
     def __init__(self) -> None:
-        self.lastEvent: Event = Event.NONE
-        self.lastDeltaYawRad: float = 0.0
-        self.isStabilizing: bool = False
-        self.isHmdLost: bool = False
-        self.recenterCount: int = 0
-        self.totalShiftDeg: float = 0.0
+        self.state: HmdRecenterState = make_hmd_recenter_state()
 
-        self._lastTickNs: int = 0
-        self._hasPrev: bool = False
-        self._prevPos: Vector3 = Vector3.NULL
-        self._prevRot: Quaternion = Quaternion.IDENTITY
-        self._prevVel: Vector3 = Vector3.NULL
-        self._hasPrevVelSample: bool = False
-        self._prevStepVel: Vector3 = Vector3.NULL
-        self._hasPrevStepVel: bool = False
+    @property
+    def last_event(self) -> Event:
+        return _EVENTS[int(self.state.i64[HRG_I64_LAST_EVENT])]
 
-        self._prevVxVal: float = 0.0
-        self._prevVyVal: float = 0.0
-        self._prevVzVal: float = 0.0
-        self._hasPrevVelBits: bool = False
-        self._velSameAccumS: float = 0.0
+    @property
+    def last_delta_yaw_rad(self) -> float:
+        return float(self.state.f64[HRG_F64_LAST_DYAW_RAD])
 
-        self._lastMovedNs: int = 0
-        self._frozenAccumS: float = 0.0
-        self._holdRemainingS: float = 0.0
-        self._wasHmdLost: bool = False
+    @property
+    def total_shift_deg(self) -> float:
+        return float(self.state.f64[HRG_F64_TOTAL_SHIFT_DEG])
 
-        self._dtHist: list[float] = [0.0] * _DT_HIST_CAP
-        self._dtScratch: list[float] = [0.0] * _DT_HIST_CAP
-        self._dtHistWrite: int = 0
-        self._dtHistCount: int = 0
+    @property
+    def is_stabilizing(self) -> bool:
+        return bool(self.state.u8[HRG_U8_IS_STABILIZING])
 
-        # Fixed-capacity IMU raw-rotation snapshot tables
-        self._snapIds: list[int] = [-1] * _IMU_SNAP_CAP
-        self._snapQ4: list[float] = [0.0] * (_IMU_SNAP_CAP * 4)
-        self._snapCount: int = 0
-        self._snapAnchorNs: int = 0
+    @property
+    def is_hmd_lost(self) -> bool:
+        return bool(self.state.u8[HRG_U8_IS_HMD_LOST])
 
-        # Older rolling anchor during omitted-velocity / bit-identical freeze streaks
-        self._prevSnapIds: list[int] = [-1] * _IMU_SNAP_CAP
-        self._prevSnapQ4: list[float] = [0.0] * (_IMU_SNAP_CAP * 4)
-        self._prevSnapCount: int = 0
+    @property
+    def recenter_count(self) -> int:
+        return int(self.state.i64[HRG_I64_RECENTER_COUNT])
+
+    @property
+    def recenter_epoch(self) -> int:
+        return int(self.state.i64[HRG_I64_RECENTER_EPOCH])
 
     def reset(self) -> None:
-        """Reset transient tracking-loss/stall state (preserves recenter counters, ``L151-171``)."""
-        self.lastEvent = Event.NONE
-        self.lastDeltaYawRad = 0.0
-        self.isStabilizing = False
-        self.isHmdLost = False
-        self._lastTickNs = 0
-        self._hasPrev = False
-        self._hasPrevVelSample = False
-        self._hasPrevStepVel = False
-        self._hasPrevVelBits = False
-        self._velSameAccumS = 0.0
-        self._lastMovedNs = 0
-        self._frozenAccumS = 0.0
-        self._holdRemainingS = 0.0
-        self._wasHmdLost = False
-        self._dtHistWrite = 0
-        self._dtHistCount = 0
-        self._snapCount = 0
-        self._snapAnchorNs = 0
-        self._prevSnapCount = 0
+        hrg_reset_njit(self.state)
 
-    def update(
-        self,
-        headTracker: Optional[Any],
-        bodyTrackers: Sequence[Any],
-        nowNs: Optional[int] = None,
-    ) -> Event:
-        """Advance recenter & outage guard one tick (``HmdRecenterGuard.kt:173-412``)."""
-        now_ns = time.monotonic_ns() if nowNs is None else int(nowNs)
-        self.lastEvent = Event.NONE
-        self.lastDeltaYawRad = 0.0
+    def on_unpause_tracking(self) -> None:
+        hrg_reset_njit(self.state)
 
-        if self._lastTickNs == 0 or now_ns <= self._lastTickNs:
-            dt_s = 0.0
-        else:
-            dt_s = (now_ns - self._lastTickNs) * 1e-9
-        self._lastTickNs = now_ns
+    def set_paused_for_tracking(self, paused: bool) -> None:
+        if paused:
+            hrg_reset_njit(self.state)
 
-        # 1. Validate HMD availability, status, finite pose, and packet freshness (<= 50 ms)
-        if (
-            headTracker is None
-            or (not headTracker.status.sendData)
-            or (not headTracker.hasPosition)
-            or (not headTracker.hasRotation)
-        ):
-            return self._enter_lost(dt_s)
-
-        p_now = headTracker.position
-        q_raw_now = headTracker.getRotation()
-        if (not _is_finite_vec3(p_now)) or (not _is_finite_non_zero_quat(q_raw_now, 1e-8)):
-            return self._enter_lost(dt_s)
-
-        q_now = _canonicalize_quat(q_raw_now)
-        ldt = headTracker.lastDataTickNs
-        if ldt > 0 and (now_ns - ldt) * 1e-6 > MAX_HMD_AGE_MS:
-            return self._enter_lost(dt_s)
-
-        # 2. SteamVR linear dead-reckoning detector: non-zero velocity bit-identical >= 0.10 s
-        has_vel = bool(headTracker.hasVelocity)
-        v_now = headTracker.getVelocity() if has_vel else Vector3.NULL
-        if has_vel and _is_finite_vec3(v_now):
-            v_norm_sq = v_now.x * v_now.x + v_now.y * v_now.y + v_now.z * v_now.z
-            if v_norm_sq > 1e-10:
-                if (
-                    self._hasPrevVelBits
-                    and _float_bits_equal(v_now.x, self._prevVxVal)
-                    and _float_bits_equal(v_now.y, self._prevVyVal)
-                    and _float_bits_equal(v_now.z, self._prevVzVal)
-                ):
-                    self._velSameAccumS += _clamp(dt_s, 0.0, 1.0)
-                else:
-                    self._velSameAccumS = 0.0
-                    self._prevVxVal = v_now.x
-                    self._prevVyVal = v_now.y
-                    self._prevVzVal = v_now.z
-                    self._hasPrevVelBits = True
-                if self._velSameAccumS >= VEL_SILENCE_S:
-                    return self._enter_lost(dt_s)
-            else:
-                self._velSameAccumS = 0.0
-                self._hasPrevVelBits = False
-        else:
-            self._velSameAccumS = 0.0
-            self._hasPrevVelBits = False
-
-        # 3. First valid frame initialization
-        if not self._hasPrev:
-            self._snapshot_state(p_now, q_now, has_vel, v_now, bodyTrackers, now_ns)
-            self._hasPrev = True
-            self._lastMovedNs = now_ns
-            self._frozenAccumS = 0.0
-            self._wasHmdLost = False
-            self.isHmdLost = False
-            self.isStabilizing = False
-            return Event.NONE
-
-        # 4. Returning from an HMD outage -> debounce 0.25 s, never compose stale jump
-        if self._wasHmdLost:
-            self._wasHmdLost = False
-            self._frozenAccumS = 0.0
-            self._holdRemainingS = RETURN_DEBOUNCE_S
-            self._lastMovedNs = now_ns
-            self._hasPrevStepVel = False
-            self._snapshot_state(p_now, q_now, has_vel, v_now, bodyTrackers, now_ns)
-            self.isHmdLost = False
-            self.isStabilizing = True
-            self.lastEvent = Event.GLITCH_HOLD
-            return Event.GLITCH_HOLD
-
-        # 5. Host timing stall guard (dt > 0.10 s or > 10x running median dt)
-        if dt_s > HOST_STALL_DT_S:
-            is_stall = True
-        elif self._dtHistCount >= 5 and dt_s > STALL_MIN_DT_S:
-            n_hist = self._dtHistCount
-            self._dtScratch[:n_hist] = self._dtHist[:n_hist]
-            dt_med = _median_in_place_small(self._dtScratch, n_hist)
-            is_stall = dt_med > 0.0 and dt_s > STALL_MEDIAN_MULT * dt_med
-        else:
-            is_stall = False
-
-        if is_stall:
-            self._holdRemainingS = RETURN_DEBOUNCE_S
-            self._frozenAccumS = 0.0
-            self._lastMovedNs = now_ns
-            self._hasPrevStepVel = False
-            self._snapshot_state(p_now, q_now, has_vel, v_now, bodyTrackers, now_ns)
-            self.isHmdLost = False
-            self.isStabilizing = True
-            self.lastEvent = Event.STALL_HOLD
-            return Event.STALL_HOLD
-
-        # 6. Compute single-tick deltas & capture pre-cut frozen duration BEFORE updating lastMovedNs
-        pre_cut_frozen_s = max(self._frozenAccumS, (now_ns - self._lastMovedNs) * 1e-9)
-        prev_pos = self._prevPos
-        prev_rot = self._prevRot
-        dx = p_now.x - prev_pos.x
-        dy = p_now.y - prev_pos.y
-        dz = p_now.z - prev_pos.z
-        dp = math.sqrt(dx * dx + dy * dy + dz * dz)
-        d_rot_deg = _quat_angle_deg_q(q_now, prev_rot)
-
-        pose_changed = (
-            (not _float_bits_equal(p_now.x, prev_pos.x))
-            or (not _float_bits_equal(p_now.y, prev_pos.y))
-            or (not _float_bits_equal(p_now.z, prev_pos.z))
-            or (not _float_bits_equal(q_now.w, prev_rot.w))
-            or (not _float_bits_equal(q_now.x, prev_rot.x))
-            or (not _float_bits_equal(q_now.y, prev_rot.y))
-            or (not _float_bits_equal(q_now.z, prev_rot.z))
+    def update(self, head_tracker: Optional[Tracker], body_trackers: Sequence[Tracker], now_ns: Optional[int] = None) -> Event:
+        hrg = self.state
+        t_ns = time.monotonic_ns() if now_ns is None else int(now_ns)
+        hmd_ok = (
+            head_tracker is not None
+            and head_tracker.send_data
+            and head_tracker.has_pos
+            and head_tracker.has_rot
+            and (head_tracker.last_data_tick_ns <= 0 or (t_ns - head_tracker.last_data_tick_ns) * 1e-6 <= MAX_HMD_AGE_MS)
         )
-        if pose_changed:
-            self._lastMovedNs = now_ns
-
-        accel_jump = False
-        if dt_s >= 0.004:
-            if has_vel and self._hasPrevVelSample and _is_finite_vec3(v_now) and dp > ACCEL_MIN_DP_M:
-                dvx = v_now.x - self._prevVel.x
-                dvy = v_now.y - self._prevVel.y
-                dvz = v_now.z - self._prevVel.z
-                if math.sqrt(dvx * dvx + dvy * dvy + dvz * dvz) / dt_s > JUMP_ACCEL_MPS2:
-                    accel_jump = True
-            elif (not has_vel) and dp > ACCEL_NO_VEL_MIN_DP_M and self._hasPrevStepVel:
-                svx = (dx / dt_s) - self._prevStepVel.x
-                svy = (dy / dt_s) - self._prevStepVel.y
-                svz = (dz / dt_s) - self._prevStepVel.z
-                if math.sqrt(svx * svx + svy * svy + svz * svz) / dt_s > JUMP_ACCEL_MPS2:
-                    accel_jump = True
-            self._prevStepVel = Vector3(dx / dt_s, dy / dt_s, dz / dt_s)
-            self._hasPrevStepVel = True
-
-        is_jump = (dp > JUMP_POS_M) or (d_rot_deg > JUMP_ROT_DEG) or accel_jump
-
-        if is_jump:
-            self._holdRemainingS = RETURN_DEBOUNCE_S
-            self._frozenAccumS = 0.0
-            self._hasPrevStepVel = False
-            if pre_cut_frozen_s >= PRECUT_FROZEN_S:
-                # Re-don / wake after frozen HMD pose -> never compose stale yaw
-                self._snapshot_state(p_now, q_now, has_vel, v_now, bodyTrackers, now_ns)
-                self.isHmdLost = False
-                self.isStabilizing = True
-                self.lastEvent = Event.GLITCH_HOLD
-                return Event.GLITCH_HOLD
-            if pre_cut_frozen_s >= BIT_FREEZE_STALL_S:
-                # Bit-identical HMD stream freeze >= 50 ms (e.g. SteamVR/Link stale pose) -> STALL_HOLD
-                self._snapshot_state(p_now, q_now, has_vel, v_now, bodyTrackers, now_ns)
-                self.isHmdLost = False
-                self.isStabilizing = True
-                self.lastEvent = Event.STALL_HOLD
-                return Event.STALL_HOLD
-            max_imu_rot_deg = self._compute_max_imu_rot_deg(bodyTrackers, now_ns)
-            if (not math.isfinite(max_imu_rot_deg)) or max_imu_rot_deg >= IMU_STILL_MAX_ROT_DEG:
-                # Physical body moved simultaneously OR 0 fresh matched body IMUs -> not a verified shift
-                self._snapshot_state(p_now, q_now, has_vel, v_now, bodyTrackers, now_ns)
-                self.isHmdLost = False
-                self.isStabilizing = True
-                self.lastEvent = Event.STALL_HOLD
-                return Event.STALL_HOLD
-
-            # Clean playspace recenter: apply exact vertical-only world-Y yaw shift to all active physical IMUs
-            delta_yaw_rad = extractVerticalYawRad(prev_rot, q_now)
-            shifted_count = 0
-            for t in bodyTrackers:
-                if _is_physical_body_imu(t):
-                    t.resetsHandler.applyPlayspaceYawShift(delta_yaw_rad, q_now)
-                    shifted_count += 1
-            self.lastDeltaYawRad = delta_yaw_rad
-            self.recenterCount += 1
-            self.totalShiftDeg += delta_yaw_rad * _RAD_TO_DEG
-            self._snapshot_state(p_now, q_now, has_vel, v_now, bodyTrackers, now_ns)
-            self.isHmdLost = False
-            self.isStabilizing = True
-            self.lastEvent = Event.RECENTER_SHIFT
-            _LOG.info(
-                "[HmdRecenterGuard] Playspace recenter: dYaw=%.2f deg, dp=%.3f m, "
-                "dRot=%.2f deg, shifted %d IMUs",
-                delta_yaw_rad * _RAD_TO_DEG,
-                dp,
-                d_rot_deg,
-                shifted_count,
-            )
-            return Event.RECENTER_SHIFT
-
-        # 7. Normal live frame: advance running dt median and stabilization debounce timer
-        if 0.0005 <= dt_s <= HOST_STALL_DT_S:
-            self._dtHist[self._dtHistWrite] = dt_s
-            self._dtHistWrite = (self._dtHistWrite + 1) % _DT_HIST_CAP
-            if self._dtHistCount < _DT_HIST_CAP:
-                self._dtHistCount += 1
-        self._frozenAccumS = 0.0
-        if self._holdRemainingS > 0.0:
-            self._holdRemainingS = max(0.0, self._holdRemainingS - _clamp(dt_s, 0.0, HOST_STALL_DT_S))
-
-        # Preserve a bounded 0.15..0.30 s rolling IMU anchor whenever the HMD pose is bit-identical
-        # (e.g. fast 500-950 Hz server ticks or 35-49 ms wireless stalls even when velocity is present)
-        # OR when velocity is omitted and HMD exhibits only micro-drift (< 0.5 mm, < 0.06 deg/frame).
-        preserve_imu_anchor = (not pose_changed) or (
-            (not has_vel) and (dp < MICRO_DRIFT_POS_M) and (d_rot_deg < MICRO_DRIFT_ROT_DEG)
-        )
-        if preserve_imu_anchor and self._snapCount > 0:
-            self._prevPos = p_now
-            self._prevRot = q_now
-            if has_vel and _is_finite_vec3(v_now):
-                self._prevVel = v_now
-                self._hasPrevVelSample = True
-            else:
-                self._hasPrevVelSample = False
-            anchor_age_s = (
-                (now_ns - self._snapAnchorNs) * 1e-9
-                if (self._snapAnchorNs > 0 and now_ns > self._snapAnchorNs)
-                else 0.0
-            )
-            if anchor_age_s >= MICRO_DRIFT_ANCHOR_STEP_S:
-                sc = self._snapCount
-                self._prevSnapIds[:sc] = self._snapIds[:sc]
-                self._prevSnapQ4[: sc * 4] = self._snapQ4[: sc * 4]
-                self._prevSnapCount = sc
-                self._capture_imu_snapshot(bodyTrackers, now_ns)
+        if hmd_ok:
+            p_now = head_tracker.pos
+            q_now = head_tracker.get_adjusted_rot(hrg.tmp_q)
+            v_now = head_tracker.vel
+            has_vel = bool(head_tracker.allow_velocity)
         else:
-            self._snapshot_state(p_now, q_now, has_vel, v_now, bodyTrackers, now_ns)
-
-        self.isHmdLost = False
-        self.isStabilizing = self._holdRemainingS > 0.0
-        self.lastEvent = Event.NONE
-        return Event.NONE
-
-    def _enter_lost(self, dt_s: float) -> Event:
-        self._wasHmdLost = True
-        self._frozenAccumS += _clamp(dt_s, 0.0, 1.0)
-        self._holdRemainingS = RETURN_DEBOUNCE_S
-        self._hasPrevStepVel = False
-        self.isHmdLost = True
-        self.isStabilizing = True
-        self.lastEvent = Event.HMD_LOST
-        return Event.HMD_LOST
-
-    def _compute_max_imu_rot_deg(self, body_trackers: Sequence[Any], now_ns: int) -> float:
-        max_deg = 0.0
-        matched_fresh = 0
-        snap_count = self._snapCount
-        snap_ids = self._snapIds
-        snap_q4 = self._snapQ4
-        prev_snap_count = self._prevSnapCount
-        prev_snap_ids = self._prevSnapIds
-        prev_snap_q4 = self._prevSnapQ4
-
+            p_now = hrg.zero3
+            q_now = hrg.tmp_q
+            v_now = hrg.zero3
+            has_vel = False
+        n_cur = 0
+        s_ids2 = hrg.s_ids[2]
+        s_q4_2 = hrg.s_q4[2]
         for t in body_trackers:
-            if (not _is_physical_body_imu(t)) or (not _is_fresh_imu(t, now_ns)):
-                continue
-            q_cur = t.getRawRotation()
-            if not _is_finite_non_zero_quat(q_cur, 1e-8):
-                continue
-            tid = t.id
-            qx, qy, qz, qw = q_cur.x, q_cur.y, q_cur.z, q_cur.w
-            matched_this = False
-            for j in range(snap_count):
-                if snap_ids[j] == tid:
-                    o = j * 4
-                    ang = _quat_angle_deg_8(
-                        qx, qy, qz, qw,
-                        snap_q4[o], snap_q4[o + 1], snap_q4[o + 2], snap_q4[o + 3],
-                    )
-                    if math.isfinite(ang) and ang > max_deg:
-                        max_deg = ang
-                    matched_this = True
-                    break
-            for j in range(prev_snap_count):
-                if prev_snap_ids[j] == tid:
-                    o = j * 4
-                    ang = _quat_angle_deg_8(
-                        qx, qy, qz, qw,
-                        prev_snap_q4[o], prev_snap_q4[o + 1], prev_snap_q4[o + 2], prev_snap_q4[o + 3],
-                    )
-                    if math.isfinite(ang) and ang > max_deg:
-                        max_deg = ang
-                    matched_this = True
-                    break
-            if matched_this:
-                matched_fresh += 1
-
-        return max_deg if matched_fresh > 0 else math.inf
-
-    def _capture_imu_snapshot(self, body_trackers: Sequence[Any], now_ns: int) -> None:
-        n = 0
-        snap_ids = self._snapIds
-        snap_q4 = self._snapQ4
-        for t in body_trackers:
-            if (not _is_physical_body_imu(t)) or (not _is_fresh_imu(t, now_ns)):
-                continue
-            q_raw = t.getRawRotation()
-            if not _is_finite_non_zero_quat(q_raw, 1e-8):
-                continue
-            if n >= _IMU_SNAP_CAP:
+            if n_cur >= _SNAP_CAP:
                 break
-            snap_ids[n] = t.id
-            o = n * 4
-            snap_q4[o] = q_raw.x
-            snap_q4[o + 1] = q_raw.y
-            snap_q4[o + 2] = q_raw.z
-            snap_q4[o + 3] = q_raw.w
-            n += 1
-        self._snapCount = n
-        self._snapAnchorNs = now_ns
+            if _is_phys_imu(t) and (t.last_data_tick_ns <= 0 or (t_ns - t.last_data_tick_ns) * 1e-6 <= t.hard_packet_age_ms()):
+                s_ids2[n_cur] = t.id
+                s_q4_2[n_cur] = t.raw_rot
+                n_cur += 1
+        ev_code = int(hrg_update_njit(hrg, hmd_ok, p_now, q_now, has_vel, v_now, s_ids2, s_q4_2, n_cur, t_ns))
+        ev = _EVENTS[ev_code]
+        if ev == Event.RECENTER_SHIFT:
+            dyaw = float(hrg.f64[HRG_F64_LAST_DYAW_RAD])
+            for t in body_trackers:
+                if _is_phys_imu(t):
+                    t.apply_playspace_yaw_shift(dyaw)
+        return ev
 
-    def _snapshot_state(
-        self,
-        p_now: Vector3,
-        q_now: Quaternion,
-        has_vel: bool,
-        v_now: Vector3,
-        body_trackers: Sequence[Any],
-        now_ns: int,
-    ) -> None:
-        self._prevPos = p_now
-        self._prevRot = q_now
-        if has_vel and _is_finite_vec3(v_now):
-            self._prevVel = v_now
-            self._hasPrevVelSample = True
-        else:
-            self._hasPrevVelSample = False
-        self._prevSnapCount = 0
-        self._capture_imu_snapshot(body_trackers, now_ns)
-
-
-# Module-level snake_case alias
-extract_vertical_yaw_rad = extractVerticalYawRad
 
 __all__ = [
-    "ACCEL_MIN_DP_M",
-    "ACCEL_NO_VEL_MIN_DP_M",
-    "BIT_FREEZE_STALL_S",
     "Event",
-    "HOST_STALL_DT_S",
+    "HRG_F64_DEBOUNCE_S",
+    "HRG_F64_LAST_DYAW_RAD",
+    "HRG_F64_LOST_FROZEN_S",
+    "HRG_F64_TOTAL_SHIFT_DEG",
+    "HRG_F64_VEL_FROZEN_S",
+    "HRG_I64_ANCHOR_NS",
+    "HRG_I64_DT_CNT",
+    "HRG_I64_DT_IDX",
+    "HRG_I64_LAST_CHANGE_NS",
+    "HRG_I64_LAST_EVENT",
+    "HRG_I64_LAST_NS",
+    "HRG_I64_RECENTER_COUNT",
+    "HRG_I64_RECENTER_EPOCH",
+    "HRG_I64_SNAP0_CNT",
+    "HRG_I64_SNAP1_CNT",
+    "HRG_U8_HAS_FD_VEL",
+    "HRG_U8_HAS_NZ_VEL",
+    "HRG_U8_HAS_PREV",
+    "HRG_U8_HAS_PREV_VEL",
+    "HRG_U8_IS_HMD_LOST",
+    "HRG_U8_IS_STABILIZING",
+    "HRG_U8_WAS_LOST",
     "HmdRecenterGuard",
-    "IMU_STILL_MAX_ROT_DEG",
-    "JUMP_ACCEL_MPS2",
-    "JUMP_POS_M",
-    "JUMP_ROT_DEG",
-    "MAX_HMD_AGE_MS",
-    "MICRO_DRIFT_ANCHOR_STEP_S",
-    "MICRO_DRIFT_POS_M",
-    "MICRO_DRIFT_ROT_DEG",
-    "PRECUT_FROZEN_S",
+    "HmdRecenterState",
     "RETURN_DEBOUNCE_S",
-    "STALL_MEDIAN_MULT",
-    "STALL_MIN_DT_S",
-    "VEL_SILENCE_S",
-    "extractVerticalYawRad",
     "extract_vertical_yaw_rad",
+    "extract_vertical_yaw_rad_s",
+    "hmd_recenter_guard_tick_njit",
+    "hrg_reset_njit",
+    "hrg_update_njit",
+    "make_hmd_recenter_state",
 ]

@@ -1214,8 +1214,8 @@ select.sel {
         <span class="tb-spacer"></span>
         <label style="font-size:11px;color:var(--text-muted);">Engine:
           <select class="sel" id="selEngine" title="Select replay and equalize engine (caches are isolated per engine)">
-            <option value="java" selected>Java</option>
-            <option value="python">Python</option>
+            <option value="python" selected>Python (shark_py)</option>
+            <option value="java">Java (SlimeVR-Server)</option>
           </select>
         </label>
         <label style="font-size:11px;color:var(--text-muted);">Rate:
@@ -1911,7 +1911,7 @@ async function refreshRecordings(autoSelectFirst) {
   const url = state.engine ? ("/api/recordings?engine=" + encodeURIComponent(state.engine)) : "/api/recordings";
   const res = await apiJson(url);
   if (!state.engine) {
-    state.engine = res.engine || res.default_engine || "java";
+    state.engine = res.engine || res.default_engine || "python";
   }
   const elSelEngine = document.getElementById("selEngine");
   if (elSelEngine && elSelEngine.value !== state.engine) {
@@ -2477,7 +2477,7 @@ async function loadRecording(rec, opts = {}) {
       signal: ac ? ac.signal : undefined,
       body: JSON.stringify({
         rec,
-        engine: state.engine || "java",
+        engine: state.engine || "python",
         max_hz: state.maxHz,
         auto_ref: !!opts.autoRef,
         async_live: true,
@@ -2576,7 +2576,7 @@ async function runEqualize(tStart, durationS) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         rec: state.activeRec,
-        engine: state.engine || "java",
+        engine: state.engine || "python",
         t_start: tStart,
         duration_s: durationS,
         max_hz: state.maxHz,
@@ -3882,7 +3882,7 @@ document.querySelectorAll("[data-zoom]").forEach((btn) => {
 });
 
 document.getElementById("selEngine").onchange = (e) => {
-  const nextEng = (e.target.value === "python") ? "python" : "java";
+  const nextEng = (e.target.value === "java") ? "java" : "python";
   if (nextEng === state.engine) return;
   state.engine = nextEng;
   refreshRecordings(false).catch(() => {});

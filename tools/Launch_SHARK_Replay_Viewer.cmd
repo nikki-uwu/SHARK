@@ -12,10 +12,13 @@ if not exist "%SERVER_PY%" (
 
 set "PY_EXE="
 
-rem Prefer active Conda env, then standard Anaconda / Miniconda installs (with numpy)
-if defined CONDA_PREFIX (
+rem Prefer the MKL + numba shark_py Conda env, then active Conda env and standard Anaconda / Miniconda installs
+if exist "C:\Users\manok\anaconda3\envs\shark_py\python.exe" set "PY_EXE=C:\Users\manok\anaconda3\envs\shark_py\python.exe"
+if not defined PY_EXE if exist "%USERPROFILE%\anaconda3\envs\shark_py\python.exe" set "PY_EXE=%USERPROFILE%\anaconda3\envs\shark_py\python.exe"
+if not defined PY_EXE if defined CONDA_PREFIX (
     if exist "%CONDA_PREFIX%\python.exe" set "PY_EXE=%CONDA_PREFIX%\python.exe"
 )
+if not defined PY_EXE if exist "C:\Users\manok\anaconda3\python.exe" set "PY_EXE=C:\Users\manok\anaconda3\python.exe"
 if not defined PY_EXE if exist "%USERPROFILE%\anaconda3\python.exe" set "PY_EXE=%USERPROFILE%\anaconda3\python.exe"
 if not defined PY_EXE if exist "%USERPROFILE%\miniconda3\python.exe" set "PY_EXE=%USERPROFILE%\miniconda3\python.exe"
 if not defined PY_EXE if exist "%LOCALAPPDATA%\miniconda3\python.exe" set "PY_EXE=%LOCALAPPDATA%\miniconda3\python.exe"
@@ -33,10 +36,17 @@ if not defined PY_EXE (
 
 if not defined PY_EXE (
     echo [ERROR] Could not find a valid Python installation with NumPy.
-    echo Checked CONDA_PREFIX, %USERPROFILE%\anaconda3, miniconda3, and PATH.
+    echo Checked shark_py Conda env, CONDA_PREFIX, %USERPROFILE%\anaconda3, miniconda3, and PATH.
     pause
     exit /b 1
 )
+
+rem Keep BLAS/OpenMP/Numba/Torch single-threaded per worker process
+set "OMP_NUM_THREADS=1"
+set "OPENBLAS_NUM_THREADS=1"
+set "MKL_NUM_THREADS=1"
+set "NUMBA_NUM_THREADS=1"
+set "TORCH_NUM_THREADS=1"
 
 echo [SHARK Viewer] Launching with: "%PY_EXE%"
 echo [SHARK Viewer] Close the browser tab or click "Quit App" to stop cleanly.

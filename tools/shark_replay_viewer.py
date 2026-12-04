@@ -38,6 +38,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS", "TORCH_NUM_THREADS"):
+    os.environ.setdefault(_k, "1")
+
 import numpy as np
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -203,8 +206,8 @@ OFFLINE_REF_SCRIPT = TOOLS_DIR / "offline_pose_reconstructor.py"
 VIEWER_HTML_PATH = TOOLS_DIR / "shark_replay_viewer.html"
 SHARK_PY_DIR = PROJ_ROOT / "shark_py"
 SHARK_PY_REPLAY_RUNNER = SHARK_PY_DIR / "io" / "replay_runner.py"
-VALID_ENGINES: tuple[str, ...] = ("java", "python")
-_DEFAULT_ENGINE: str = "java"
+VALID_ENGINES: tuple[str, ...] = ("python", "java")
+_DEFAULT_ENGINE: str = "python"
 
 SLIMEBIN_MAGIC = b"SLIMEHR1"
 SLIMEBIN_HEADER_BYTES = 32
@@ -790,7 +793,7 @@ def _min_python_replay_mtime_ns() -> int:
     return best
 
 
-def _live_pose_dump_path(cache_key: str, engine: str = "java") -> Path:
+def _live_pose_dump_path(cache_key: str, engine: str | None = None) -> Path:
     eng = _normalize_engine(engine)
     if eng == "python":
         return VIEWER_CACHE_DIR / f"{cache_key}.py.full.live_pose.bin"
@@ -2507,7 +2510,7 @@ def _bundle_cache_key(
     max_hz: float,
     ref_path: Path,
     live_path: Path,
-    engine: str = "java",
+    engine: str | None = None,
 ) -> Path:
     eng = _normalize_engine(engine)
     r_st = ref_path.stat()
@@ -2543,7 +2546,7 @@ def _bundle_cache_key_live_only(
     max_hz: float,
     slimebin_path: Path,
     live_path: Path,
-    engine: str = "java",
+    engine: str | None = None,
 ) -> Path:
     eng = _normalize_engine(engine)
     b_st = slimebin_path.stat()
@@ -2656,7 +2659,7 @@ def _augment_bundle_meta(
     topology: str,
     slice_meta: dict[str, Any] | None,
     meta_obj: dict[str, Any] | None = None,
-    engine: str = "java",
+    engine: str | None = None,
 ) -> dict[str, Any]:
     out = dict(meta)
     out["engine"] = _normalize_engine(engine)
@@ -2777,7 +2780,7 @@ def _build_or_load_original_bundle_locked(
     max_hz: float,
     cache_file: Path,
     session_key: str,
-    engine: str = "java",
+    engine: str | None = None,
 ) -> dict[str, Any]:
     eng = _normalize_engine(engine)
     meta_obj = _read_companion_meta_json(slimebin_path)
@@ -4211,9 +4214,9 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=8765, help="Starting port on 127.0.0.1 (default: 8765)")
     ap.add_argument(
         "--engine",
-        default="java",
+        default="python",
         choices=VALID_ENGINES,
-        help="Default replay & equalize engine: 'java' (default) or 'python' (shark_py)",
+        help="Default replay & equalize engine: 'python' (shark_py, default) or 'java' (SlimeVR-Server)",
     )
     ap.add_argument("--no-browser", action="store_true", help="Do not auto-open browser window")
     ap.add_argument("--no-auto-exit", action="store_true", help="Disable tab-close / idle auto-exit")

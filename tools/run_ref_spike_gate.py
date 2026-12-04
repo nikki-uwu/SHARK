@@ -742,6 +742,7 @@ def _compute_python_engine_worker_plan(
         "os_name": str(res.get("os_name", os.name)),
         "arch": arch,
         "engine": "python",
+        "replay_threads": 3,
         "phys_cores": phys_cores,
         "logical_cpus": logical_cpus,
         "effective_cpus": effective_cpus,
@@ -2046,6 +2047,7 @@ def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
                 layout=layout,
                 stride=stride,
                 gate_mode=True,
+                num_threads=int(replay_threads),
             )
         else:
             live = run_live_jar_replay(
@@ -3755,7 +3757,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.engine == "python" and phase2_pin_cpus:
             topo_desc = f" | pinned_cpus={len(phase2_pin_cpus)} (0,10 reserved)"
 
-    engine_src_desc = "engine=python(shark_py)" if args.engine == "python" else f"engine=java jar={jar_path}"
+    engine_src_desc = (
+        f"engine=python(shark_py) replay_threads={scan_res_info['replay_threads']}"
+        if args.engine == "python" else f"engine=java jar={jar_path}"
+    )
     print(
         f"[RefSpikeGate] Phase 2 Live-vs-Reference Scan: layout={args.layout}T stride={args.stride} "
         f"workers={n_scan_workers} (ram_cap={scan_res_info['ram_cap']}, "
@@ -3842,7 +3847,7 @@ def main(argv: list[str] | None = None) -> int:
                         lit_ex.shutdown(wait=True)
         else:
             if args.engine == "python":
-                thread_list = [1] * len(clip_items)
+                thread_list = [scan_res_info["replay_threads"]] * len(clip_items)
             else:
                 thread_list = assign_homogeneous_replay_threads(
                     clip_items,

@@ -394,23 +394,29 @@ def run_live_python_replay(
     gate_mode: bool = False,
     bg_ref_enabled: bool = True,
     no_leg_tweaks: bool = False,
+    num_threads: int | None = None,
 ) -> dict[str, Any]:
     """Run in-process `shark_py` Etalon replay (zero Java subprocess) and load `SLIMELV2` dump."""
+    if num_threads not in (None, 1, 3):
+        raise ValueError(f"Python replay supports num_threads=1 or 3, got {num_threads}")
     if str(PROJ_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJ_ROOT))
     from shark_py.io.replay_runner import EtalonReplayConfig, run_etalon_replay
 
     dump_out_path.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
-    cfg = EtalonReplayConfig(
-        slimebin_path=slimebin_path,
-        dump_live_pose_path=dump_out_path,
-        stride=int(stride),
-        layout=int(layout),
-        no_leg_tweaks=bool(no_leg_tweaks),
-        bg_ref_enabled=bool(bg_ref_enabled),
-        profile_stages=False,
-    )
+    cfg_kwargs: dict[str, Any] = {
+        "slimebin_path": slimebin_path,
+        "dump_live_pose_path": dump_out_path,
+        "stride": int(stride),
+        "layout": int(layout),
+        "no_leg_tweaks": bool(no_leg_tweaks),
+        "bg_ref_enabled": bool(bg_ref_enabled),
+        "profile_stages": False,
+    }
+    if num_threads is not None:
+        cfg_kwargs["num_threads"] = int(num_threads)
+    cfg = EtalonReplayConfig(**cfg_kwargs)
     report = run_etalon_replay(cfg)
     wall_s = float(time.perf_counter() - t0)
     if not dump_out_path.is_file():
@@ -2734,13 +2740,17 @@ def main() -> None:
     ap.add_argument("--top-k", type=int, default=12, help="Number of worst anomaly windows to list (default: 12)")
     ap.add_argument(
         "--replay-threads",
+        "--num-threads",
+        dest="replay_threads",
         type=int,
         default=None,
         choices=(1, 2, 3),
-        help="EtalonReplayRunner -Dreplay.threads override (default: SHARK_REPLAY_THREADS env or 3)",
+        help="Replay worker threads (Java: 1, 2, or 3; Python: 1 or 3; default: 3)",
     )
     ap.add_argument("--json-out", type=Path, default=None, help="Optional JSON output path")
     args = ap.parse_args()
+    if args.replay_threads == 2 and args.engine in ("python", "diff"):
+        ap.error("Python replay supports --replay-threads / --num-threads 1 or 3")
 
     slime_path = resolve_input_path(Path(args.slimebin))
     if not slime_path.is_file():
@@ -2787,6 +2797,7 @@ def main() -> None:
                     save_path,
                     layout=layout,
                     stride=args.stride,
+                    num_threads=args.replay_threads,
                 )
             return run_live_jar_replay(
                 slime_path,
@@ -2807,6 +2818,7 @@ def main() -> None:
                         tmp_bin,
                         layout=layout,
                         stride=args.stride,
+                        num_threads=args.replay_threads,
                     )
                 return run_live_jar_replay(
                     slime_path,

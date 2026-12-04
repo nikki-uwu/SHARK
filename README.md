@@ -1,5 +1,7 @@
 # SHARK - State-space Heading, Alignment & Rigid Kinematics (`alpha/v1`)
 
+The compiled Python Replay Viewer defaults to three replay threads. On Windows the full `023041` and `065729` recordings took 55.27 s and 55.67 s. One-thread and three-thread output was byte-identical on each. All 28 Spark captures ran in 181.98 s. The remaining frozen-baseline regression is a one-frame difference in a passive warning count. [Verification results](progress.md) and [known differences](BACKLOG.md).
+
 ## References
 
 SHARK is built using publicly available scientific research, open-source projects, and open information on the internet alongside our own original system design and engineering ideas. All shipped runtime dependencies and training weights are open and commercial-safe (zero proprietary or paid code, and zero non-commercial `NC` / `NC-ND` datasets or weights).
@@ -56,8 +58,8 @@ Stock SlimeVR (`C:\Program Files (x86)\SlimeVR Server\`), `%APPDATA%\dev.slimevr
 | [data/cmu_mocap/](data/cmu_mocap/README.md) | **Permanent retained dataset**: commercial-safe **CMU Graphics Lab Motion Capture Database** in `120 Hz` BVH format (`2,548` skeletal clips across `113` subjects, `~9.87 hr`, Bruce Hahne 2010 `cmuconvert-mb2` via [una-dinosauria/cmu-mocap](https://github.com/una-dinosauria/cmu-mocap), unrestricted research & commercial use) | ~3.01 GiB |
 | [etalon/](etalon/README.md) | Golden `10.5545-hr` labeled regression suite (`28` curated captures `095645`..`023041`, `5,992,214` frames, `0` drops; frozen `baseline_shark_v1.json` at `alpha/v1 @ 0b6adc1a4` + `ref_v3_2` & `baseline_shark_v1_calib.json`, plus historical `baseline_9fd1c1ca.json`, `baseline_7760ee69.json`, `baseline_f322ccf0.json`, `MORNING_REPORT_20261125.md`, `proposals/`) | ~5.95 MiB |
 | [engineering_review/](engineering_review/REVIEWER_PLAYBOOK.md) | Shared team card ([AGENT_BRIEF.md](engineering_review/AGENT_BRIEF.md), Regression-vs-Unmasking rule), permanent 5-lens IK audit checklist ([CHECKLIST.md](engineering_review/CHECKLIST.md)), & two-stage Builder -> fresh `Model: "pro"` Reviewer playbook ([REVIEWER_PLAYBOOK.md](engineering_review/REVIEWER_PLAYBOOK.md)) | ~34 KB |
-| [shark_py/](shark_py/) | **Canonical Python-first reference (`Phase 39` + `Phase 39B`):** 1-to-1 mirror of `SlimeVR-Server alpha/v1 @ 0b6adc1a4` (`40` `.py` files, `97,005` lines, pure ASCII, CPU-only by default with `"torch" not in sys.modules` and lazy CUDA `TinyOri`/HMM offload; `3.63x` faster Spark `28/28` [`43.80 -> 12.07 min`] & `3.71x-3.82x` faster Win 1T replay at `384/384` exact Spark parity; CLI `python -m shark_py {replay,equalize,calib-eval,cmu-sil,spike-gate,verify-clean}`) | ~3.64 MiB |
-| [tools/](tools/) | Replay, `120 Hz` CMU SIL gate, floor-invariant offline 18-bone Reference v3.2 (`ref_v3_2`, `ref_algo_hash = b0019e030a70`, unified yaw-reset gauge, physical log-space circular `S^1` HMM VR controller arm closure, `O_24` sparse peeling), `EtalonReplayRunner` (`SLIMELV2`, `--calib-eval`, opt-in `--trace-window`), dual-engine `--engine {java,python[,diff]}` support (`--engine java` default) across `compare_live_vs_reference.py`, `run_ref_spike_gate.py`, `run_cmu_sil_check.py`, `shark_replay_viewer.{py,html}`, and `sync_to_spark.py`, stream slicer (`slice_slimebin.py`), diagnostic helpers (`ik_diag_utils.py`, `inspect_window.py`, `gate_and_pr_check.py`), dark-theme verification dashboard generator (`render_verification_dashboard.py`), forensic X-ray, MoCap simulator, Windows/Linux portable packager (`--target windows|linux|all`), visuals & training tools | ~3.5 MiB |
+| [shark_py/](shark_py/PORTING_MAP.md) | Python reference for the released Kotlin engine at `0b6adc1a4`. The compiled loop provides full replay, reference-seeded Equalize, batch calibration, CMU SIL and spike-gate evaluation. | About 39k lines of Python |
+| [tools/](tools/) | Interactive Replay Viewer, Java replay runners, offline pose reconstruction, live-versus-reference comparison, CMU SIL and corpus gates, diagnostics, dashboards and portable packaging. | ~3.5 MiB |
 | [results/](results/) | Four dark-theme `1800x1050` verification dashboards (`viz_track1_seated_drift.png`, `viz_bugs_and_latency.png`, `viz_track2_onboarding_shift.png`, `viz_corpus_spike_gate.png`), permanent [results/research/](results/research/) audits & verdicts (incl. `MULTI_USER_HARDWARE_TELEMETRY_AND_LATENCY_20261202.md`, `HARDWARE_PROTOCOL_COMPATIBILITY_20261202.md`, `LIVE_PER_ARM_CONTROLLER_RECOVERY_20261202.md`, `SERVER_RUNTIME_AND_MATH_OPTIMIZATION_20261201.md`, `STAGE3B_ESKF_AND_UHAT_VERDICT_20261129.md`), [results/friend_guide/](results/friend_guide/DISCORD_FIRST_TIME_GUIDE.md), showcase GIFs & plots | ~40.8 MiB |
 | [backups/](backups/) | SHA256-verified `analytical_smooth_spine_1d_sig28/` (SHA-256 `645d9c2f...34dd`) + `rigid_pip_9imu_v3/` + `vrconfig_backup_20261123_0308.yml` | ~7.28 MiB |
 | [references/](references/REFERENCES.md) | Categorized attribution index covering open-source projects, datasets, algorithm/physics foundations, OS scheduling/runtime references, biomechanics literature, and surveyed papers ([REFERENCES.md](references/REFERENCES.md)) | ~158 KB |
@@ -126,29 +128,25 @@ C:\Users\manok\anaconda3\python.exe tools\run_cmu_sil_check.py --full
 # Permanent 28/28 (10.5545-hr) .ref.npz v3.2 verifier & 11-KPI continuous SIL diff gate (auto-scales CPU/RAM by default; add --max-speed when idle)
 C:\Users\manok\anaconda3\python.exe tools\run_ref_spike_gate.py --all --layout 9
 C:\Users\manok\anaconda3\python.exe tools\run_ref_spike_gate.py --all --layout 9 --max-speed
-# DGX Spark commands (auto-scaled default or --max-speed):
-# .venv/bin/python tools/run_ref_spike_gate.py --all --layout 9 --diff-baseline etalon/baseline_shark_v1.json
-# .venv/bin/python tools/run_ref_spike_gate.py --all --layout 9 --diff-baseline etalon/baseline_shark_v1.json --max-speed
+# DGX Spark, from the project directory with its existing .venv
+# OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMBA_NUM_THREADS=1 TORCH_NUM_THREADS=1 .venv/bin/python tools/run_ref_spike_gate.py --all --layout 9 --engine python --max-speed --diff-baseline etalon/baseline_shark_v1.json
 
 # Render dark-theme 1800x1050 verification dashboards into results/
 C:\Users\manok\anaconda3\python.exe tools\render_verification_dashboard.py --out-dir results
 
-# Canonical Python reference CLI (shark_py/, 1-to-1 mirror of alpha/v1 @ 0b6adc1a4)
-C:\Users\manok\anaconda3\python.exe -m shark_py verify-clean
-C:\Users\manok\anaconda3\python.exe -m shark_py calib-eval
-C:\Users\manok\anaconda3\python.exe -m shark_py cmu-sil --quick
-C:\Users\manok\anaconda3\python.exe -m shark_py replay sessions_highrate\rec_2026-11-30_023041.slimebin --layout 9
-C:\Users\manok\anaconda3\python.exe -m shark_py equalize sessions_highrate\rec_2026-11-30_023041.slimebin --start-frame 0
-C:\Users\manok\anaconda3\python.exe -m shark_py spike-gate --all --layout 9 --max-speed
-# Dual-engine tooling (--engine java is default; pass --engine python or --engine diff):
-C:\Users\manok\anaconda3\python.exe tools\compare_live_vs_reference.py sessions_highrate\rec_2026-11-30_023041.slimebin --layout 9 --engine python
-C:\Users\manok\anaconda3\python.exe tools\run_cmu_sil_check.py --full --engine python
-C:\Users\manok\anaconda3\python.exe tools\run_ref_spike_gate.py --all --layout 9 --engine python --max-speed
+# Python reference on Windows. Set up and activate the shark_py environment in section 4.
+conda activate shark_py
+python -m shark_py verify-clean
+python -m shark_py calib-eval --sessions-dir sessions_highrate
+python -m shark_py cmu-sil --full
+python -m shark_py replay --slimebin sessions_highrate\rec_2026-11-30_023041.slimebin --layout 9
+python tools\compare_live_vs_reference.py sessions_highrate\rec_2026-11-30_023041.slimebin --layout 9 --engine python
+python tools\run_ref_spike_gate.py --all --layout 9 --engine python --max-speed --diff-baseline etalon\baseline_shark_v1.json
 ```
 
 ### Summary Scorecard at `alpha/v1 @ 0b6adc1a4` + `ref_v3_2` (Official Current Stable Release)
 
-- **Phase 39 + 39B Canonical Python Reference (`shark_py/`, 1-to-1 Mirror of Untouched `SlimeVR-Server @ 0b6adc1a4`):** `40` `.py` files (`97,005` lines, pure ASCII, `"torch" not in sys.modules` on CPU, `verify-clean` PASS with `0` zombies/threads/GPU allocs, Win `78.28 MB` RSS, Spark `:8002` healthy; Phase 39B simplified `-2,997` lines of redundant scratch/wrapper plumbing, inlined zero-alloc scalar kinematics/constraints, vectorized LAPACK/Hillis-Steele/NumPy kernels, and precompiled struct I/O with zero public API changes; fresh `Model: "pro"` 2-shard PR review + hunk re-review **`APPROVE`** `0 P0 / 0 P1`). Verified **`66/66` PASS** (`pytest shark_py/tests`, `0` failed, `0` warnings, `134.88 -> 60.67 s` [`2.22x`]; Rungs 2-3 `12/12` PASS); full `023041` (`430,327` f: `1,450.21 -> 379.75 s` [`1,133.20 fps`, **`3.82x`**; `skeleton_bones_and_constraints` `9.28x`, `bg_ref_solve` `8.82x`, `shift_and_swap` `4.23x`], `<= 0.001526 mm`, `<= 0.000323 deg`, `0` discrete diffs, `11/11` KPIs `<= 0.0001`), full `065729` (`358,373` f: `1,157.38 -> 311.86 s` [`1,149.15 fps`, **`3.71x`**; `skeleton_bones_and_constraints` `9.34x`, `bg_ref_solve` `10.04x`, `shift_and_swap` `3.47x`], `<= 0.001206 mm`, `<= 0.000213 deg`, `0` discrete diffs), and `Equalize` PASS (`0` diffs, `0.000463 mm`); `calib-eval` (`19/19 + 15/15`, `cv_max = 10.276%`, Spark **`4.671 -> 3.291 s`** [`1.42x`, **`2.23x` faster than `7.34 s` JVM**], Win `7.924 -> 5.446 s` [`1.46x`]); `27/27` CMU `120 Hz` SIL PASS (`8/8` regimes, `0.000 mm` stretch, Spark `13.19 s`, Win `20.96 s`); and DGX Spark `28/28` (`5,992,214` f / `10.5545 hr`, `--engine python --max-speed`, `W=18` pinned `1-9,11-19`, `:8002` untouched): **`43.80 min` (`2,627.75 s`) -> `12.07 min` (`724.22 s`) = `3.63x` faster (`-72.4%`)**, **`384/384` KPI rows EXACTLY EQUAL vs `cefc24c` (`diff_rows=0`, `max_abs_diff=0.0`)**, `377` UNCHANGED vs `etalon/baseline_shark_v1.json`, `0` NaNs, `0` lockups, `0.000626 mm` max stretch.
+- **Python replay history.** At `c97d071`, the 97,005-line reference ran the 28-capture Spark corpus in 12.07 minutes, down from 43.80 minutes at `cefc24c`. The next compact array implementation reached 16,281 lines. Compiling the frame loop added explicit module states, reusable work arrays, and replay I/O. See the [porting map](shark_py/PORTING_MAP.md) for the current source layout and the [handoff](HANDOFF.md) for verification results.
 
 - **Gradle + JUnit + GUI + Packaging:** `./gradlew spotlessCheck :server:core:test :server:desktop:test :server:desktop:shadowJar --rerun-tasks --no-daemon --max-workers=1` PASS (**`820 / 821`** JUnit tests = `805/806` `:server:core` across `38` suites incl. `6/6` `Wave25SupportAndAutoCalibTest`, `6/6` `HighRateRecorderTest`, `2/2` `BatchHeapLimit128MTest` all `9` stages incl. `300 s / 60,000`-frame & `23,999`-frame `-Xmx128M` `0.00 MB` retained, `19/19` `Wave2DropInsAndProtocolP0Test`, `18/18` `LivePerArmControllerTrackingTest`, `25/25` `BackgroundReferenceEstimatorTest`, `14/14` `SessionShiftDetectorTest`, `21/21` `AutoHeadingRecoveryTest`, `15/15` `AnalyticalSmoothSpineTest`, `3/3` `PerformanceAndLeakSoakTest` + `15/15` `:server:desktop` across `3` suites incl. `9/9` `IkSidebandServerTest`; `0` fail, `0` err, `1` optional absent-`001619` skip, `0` non-ASCII, Android API 26 clean, `0` hot-path boxing, `0` methods `> 8,000 B`, GUI `pnpm run lint` & `pnpm run build` PASS, Pass-2 & Pass-3 fresh `Model: "pro"` PR `APPROVE` `0 P0 / 0 P1 / 0 P2`); `dist\slimevr.jar` = `29,065,077` B (`27.72 MiB`, `SlimeVR Server 0b6adc1a`, SHA-256 `c1bb3e672739e197b15fbbee2e972d855eb6492d01af708123567466c7808f2c`).
 - **50k Tick Soak (`PerformanceAndLeakSoakTest`), Real-Capture Runtime & BgRef Footprint:** **`12.762 us/tick`** steady (`+0.02 MB`) / **`14.958 us/tick`** active-reset (`p95 = 19.2 us`, `p99 = 32.4 us`, `+0.00 MB`, **`0.000000 mm`** max bone stretch - `~2x` faster default active tick with `K9=OFF`), `BackgroundReferenceEstimator` lazy `Arena = 6,800,029 B` / `total = 6,813,547 B` (**`6.4979 MiB <= 6.50 MiB`**, `0 B` growth; `0 B` disabled or `< 6T`), `0 B/tick` ingest (`0.609 us/tick`), and `0 B/slice` solve (`ThreadMXBean`).
@@ -166,18 +164,27 @@ C:\Users\manok\anaconda3\python.exe tools\compare_live_vs_reference.py sessions_
 
 ---
 
-## 4. Python Environment Setup (`tools/requirements.txt`)
+## 4. Python environment and Replay Viewer
 
-- `run_etalon_check.py` requires only Python `3.11+` standard library (plus JDK 17 from `SlimeVR-Server/.tooling/jdk`).
-- `read_highrate_rec.py`, `run_replay_check.py`, and `forensic_reconstruct.py` require only Python `3.11+` and `numpy` (`render_verification_dashboard.py` uses `numpy` + `matplotlib`).
-- `offline_pose_reconstructor.py`, `compare_live_vs_reference.py`, and `train_auto_heading_cmu_only.py` also use `scipy` (`train_auto_heading_cmu_only.py` also uses `torch`).
+Create the dedicated Windows environment once from the repository root. Its specification selects Python 3.11, Numba and MKL NumPy. Activate it for the Python examples above. DGX Spark uses its existing `.venv` and prebuilt ARM64 wheels. [Windows environment](shark_py/environment.yml) | [Spark requirements](shark_py/requirements.txt)
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r tools\requirements.txt
+conda env create -f shark_py\environment.yml
+conda activate shark_py
+$env:OMP_NUM_THREADS = '1'
+$env:OPENBLAS_NUM_THREADS = '1'
+$env:MKL_NUM_THREADS = '1'
+$env:NUMBA_NUM_THREADS = '1'
+$env:TORCH_NUM_THREADS = '1'
 ```
 
----
+Launch `tools\Launch_SHARK_Replay_Viewer.cmd` to view a recording. The launcher prefers the dedicated environment, sets the library thread limits, and opens the Python engine by default. Select Java in the Viewer to compare against the released JAR. Equalize starts from an offline reference pose at the selected time. The CLI equivalent takes `--slimebin`, `--seed-json` and `--dump-live-pose`.
+
+A normal Python replay uses three threads for one recording. The frame loop runs on the first, the background reference solve runs on the second, and TinyOri inference and swap checks share the third. The library limits above also apply to each process in a Spark `--max-speed` run. Numba uses the package's regular `__pycache__` directories across runs.
+
+The standalone comparison and gate tools default to Java. Use `--engine python` for Python, or `--engine diff` in `compare_live_vs_reference.py` for both. Its `--replay-threads` and `--num-threads` options accept 1 or 3 for Python and 1, 2 or 3 for Java. The CLI `python -m shark_py cmu-sil` uses Python by default.
+
+The Java replay tools require JDK 17. Standalone plotting and research tools have additional dependencies in [tools/requirements.txt](tools/requirements.txt).
 
 ## 5. Governance, Dashboards, Reports & Next Queued Upgrades
 

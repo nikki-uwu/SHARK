@@ -1,1986 +1,298 @@
-"""1-to-1 Python mirror of ``dev.slimevr.tracking.processor.ik.FirstTimeSetupCalibrator``.
-
-Mirrors SlimeVR-Server commit ``0b6adc1a4``:
-- Blind physical IMU discovery (assigned + unassigned body IMUs across 6T/7T/9T)
-- Zero-alloc full-rate (200 Hz) SoA capture of raw IMUs, HMD, and hand controllers
-  via ``IkCaptureBuffer`` + ``IkSkeletonCaptureHelper`` (<= 24k frame compaction +
-  ``doubleSampleInterval``)
-- ``BlindTrackerAutoId`` automatic assignment & swap detection (``SNR_LR >= 15.0``)
-- ``PhysicsProportionsCalibrator`` proportions + SmartStand mounting + ``zpSVF4``
-  strap warm-start (``yFloorM = 0.0``)
-- Re-solving on ``apply`` when tracker swaps/assignments change canonical slot order
-  (with ``MAX_RETAINED_SOLVE_FRAMES = 16_000`` retention cap), synchronous skeleton
-  and optional VRServer update, and ``try/finally`` SoA buffer release.
-"""
+"""Unified First-Time Setup calibrator (FirstTimeSetupCalibrator.kt @ 0b6adc1a4)."""
 from __future__ import annotations
-
-import math
-import threading
-import time
-from dataclasses import dataclass
+import math, threading, time
+from dataclasses import make_dataclass
 from enum import Enum
 from typing import Any, Callable, Optional, Sequence
-
 import numpy as np
-
-from shark_py.shark.blind_tracker_auto_id import (
-    AutoIdResult,
-    BlindTrackerAutoId,
-    BoneTier,
-    SwapCandidate,
-)
-from shark_py.shark.ik_capture_buffer import (
-    IkCaptureBuffer,
-    IkSkeletonCaptureHelper,
-)
-from shark_py.shark.ik_math import IkMath
-from shark_py.shark.otpe import OnlineTrackerPositionEstimator
+from numba import njit
+from shark_py.shark.ik_capture_buffer import IkCaptureBuffer, IkSkeletonCaptureHelper
+from shark_py.shark.ik_math import RAD_TO_DEG, is_finite_quat, is_finite_xyz
 from shark_py.slimevr.human_skeleton import HumanSkeleton, SkeletonConfigOffsets
-from shark_py.slimevr.math_quat import Quaternion
-from shark_py.slimevr.tracker import ArmsResetModes, Tracker, TrackerPosition
+from shark_py.slimevr.math_quat import qto_mat3_s
+from shark_py.slimevr.tracker import ArmsResetModes, NUM_IMUS, SLOT_CHEST, SLOT_HIP, SLOT_L_SH, SLOT_L_TH, SLOT_L_UA, SLOT_R_SH, SLOT_R_TH, SLOT_R_UA, SLOT_WAIST, Tracker, TrackerDataType, TrackerPosition
 
-# ---------------------------------------------------------------------------
-# Cross-track canonical imports with standalone fallbacks until peer tracks land
-# ---------------------------------------------------------------------------
+_SLOT_TO_TPOS = (TrackerPosition.HIP, TrackerPosition.WAIST, TrackerPosition.CHEST, TrackerPosition.LEFT_UPPER_LEG, TrackerPosition.RIGHT_UPPER_LEG, TrackerPosition.LEFT_LOWER_LEG, TrackerPosition.RIGHT_LOWER_LEG, TrackerPosition.LEFT_UPPER_ARM, TrackerPosition.RIGHT_UPPER_ARM)
+_TPOS_TO_SLOT, _SKEL_POS_20 = {p: i for i, p in enumerate(_SLOT_TO_TPOS)}, (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 13, 14, 17, 18, 19, 20)
+_TIER_SLOTS, _REQ_NON_PELVIS_MASK, _TORSO_TIERS = {"HIP": (0,), "WAIST": (1,), "CHEST": (2,), "THIGH": (3, 4), "SHIN": (5, 6), "UPPER_ARM": (7, 8)}, 124, ("HIP", "WAIST", "CHEST")
+SetupState = Enum("SetupState", {"IDLE": "IDLE", "CAPTURING": "CAPTURING", "SOLVED": "SOLVED", "ERROR": "ERROR"})
+UnassignedMappingView = make_dataclass("UnassignedMappingView", [("trackerId", int), ("trackerName", str), ("predictedRole", str), ("predictedRoleIndex", int), ("bodyPart", str), ("boneTier", str), ("confident", bool), ("assigned", bool)], frozen=True, slots=True)
+SetupSummaryView = make_dataclass("SetupSummaryView", [("ok", bool), ("message", str), ("eyeHeightCm", float), ("estimatedFullHeightCm", float), ("footSlideOldCm", float), ("footSlideNewCm", float), ("mountingAppliedCount", int), ("mountingTotalCount", int), ("mountingSummary", str), ("strapWarmStartReadyCount", int), ("strapWarmStartTotalCount", int), ("armsSolved", bool), ("armSummary", str), ("floorMismatchDetected", bool), ("estimatedFloorOffsetCm", float), ("unassignedDetectedCount", int), ("unassignedMappings", list), ("swapDetected", bool), ("snrLr", float), ("lrConfident", bool), ("defaultApplySwaps", bool), ("swapCandidates", list), ("diffs", list)], frozen=True, slots=True)
+FirstTimeSetupView = make_dataclass("FirstTimeSetupView", [("state", str), ("connectedImuCount", int), ("assignedImuCount", int), ("unassignedImuCount", int), ("elapsedSec", float), ("frameCount", int), ("headTurnFrames", int), ("squatBendFrames", int), ("standLocked", bool), ("readyToSolve", bool), ("errorMessage", Optional[str]), ("summary", Optional[SetupSummaryView]), ("savedRecordingPath", Optional[str], None), ("savedRecordingName", Optional[str], None), ("savedRecordingBytes", int, 0), ("autoStoppedAtLimit", bool, False)], frozen=True, slots=True)
+State, SetupResult, SetupSnapshot = SetupState, SetupSummaryView, FirstTimeSetupView
 
-try:
-    from shark_py.shark.ik_heading_manager import IkDefaults  # type: ignore[import-not-found]
-except ImportError:
-
-    class IkDefaults:  # type: ignore[no-redef]
-        """Standalone fallback matching ``IkDefaults.kt`` (``0b6adc1a4``)."""
-
-        IMU_HIP: int = 0
-        IMU_WAIST: int = 1
-        IMU_CHEST: int = 2
-        IMU_L_THIGH: int = 3
-        IMU_R_THIGH: int = 4
-        IMU_L_SHIN: int = 5
-        IMU_R_SHIN: int = 6
-        IMU_L_UA: int = 7
-        IMU_R_UA: int = 8
-        NUM_IMUS: int = 9
-
-        NUM_EDGES: int = 8
-        EDGE_HIP_CHEST_DIRECT: int = 8
-        TOTAL_EDGE_SLOTS: int = 9
-        SPINE_OUT_DIM: int = 12
-
-        DEG_TO_RAD: float = math.pi / 180.0
-        RAD_TO_DEG: float = 180.0 / math.pi
-
-        @staticmethod
-        def isTrackerLive(t: Optional[Tracker]) -> bool:
-            return t is not None and bool(t.status.sendData)
-
-        @staticmethod
-        def isExternal6DofOptical(t: Optional[Tracker]) -> bool:
-            return t is not None and bool(getattr(t, "isExternal6DofOpticalFlag", False))
-
-        @staticmethod
-        def isPhysicalBodyImuBase(t: Optional[Tracker]) -> bool:
-            return t is not None and bool(getattr(t, "isPhysicalBodyImuBaseFlag", False))
-
-        @staticmethod
-        def isPhysicalImuWithAccel(t: Optional[Tracker]) -> bool:
-            return t is not None and bool(getattr(t, "isPhysicalImuWithAccelFlag", False))
-
-        @staticmethod
-        def softPacketAgeMs(tracker: Optional[Tracker]) -> float:
-            if tracker is None:
-                return 20.0
-            fn = getattr(tracker, "softPacketAgeMs", None)
-            if callable(fn):
-                return float(fn())
-            return 20.0
-
-        @staticmethod
-        def hardPacketAgeMs(tracker: Optional[Tracker]) -> float:
-            if tracker is None:
-                return 50.0
-            fn = getattr(tracker, "hardPacketAgeMs", None)
-            if callable(fn):
-                return float(fn())
-            return 50.0
-
-
-try:
-    from shark_py.shark.ik_heading_manager import (  # type: ignore[import-not-found]
-        FirstTimeSetupView,
-        SetupSummaryView,
-        UnassignedMappingView,
-    )
-except ImportError:
-
-    @dataclass(frozen=True)
-    class UnassignedMappingView:  # type: ignore[no-redef]
-        """1-to-1 mirror of ``IkHeadingManager.UnassignedMappingView`` (``0b6adc1a4``)."""
-
-        trackerId: int
-        trackerName: str
-        predictedRole: str
-        predictedRoleIndex: int
-        bodyPart: str
-        boneTier: str
-        confident: bool
-        assigned: bool
-
-    @dataclass(frozen=True)
-    class SetupSummaryView:  # type: ignore[no-redef]
-        """1-to-1 mirror of ``IkHeadingManager.SetupSummaryView`` (``0b6adc1a4``)."""
-
-        ok: bool
-        message: str
-        eyeHeightCm: float
-        estimatedFullHeightCm: float
-        footSlideOldCm: float
-        footSlideNewCm: float
-        mountingAppliedCount: int
-        mountingTotalCount: int
-        mountingSummary: str
-        strapWarmStartReadyCount: int
-        strapWarmStartTotalCount: int
-        armsSolved: bool
-        armSummary: str
-        floorMismatchDetected: bool
-        estimatedFloorOffsetCm: float
-        unassignedDetectedCount: int
-        unassignedMappings: list[UnassignedMappingView]
-        swapDetected: bool
-        snrLr: float
-        lrConfident: bool
-        defaultApplySwaps: bool
-        swapCandidates: list[SwapCandidate]
-        diffs: list[Any]
-
-    @dataclass(frozen=True)
-    class FirstTimeSetupView:  # type: ignore[no-redef]
-        """1-to-1 mirror of ``IkHeadingManager.FirstTimeSetupView`` (``0b6adc1a4``)."""
-
-        state: str
-        connectedImuCount: int
-        assignedImuCount: int
-        unassignedImuCount: int
-        elapsedSec: float
-        frameCount: int
-        headTurnFrames: int
-        squatBendFrames: int
-        standLocked: bool
-        readyToSolve: bool
-        errorMessage: Optional[str]
-        summary: Optional[SetupSummaryView]
-        savedRecordingPath: Optional[str] = None
-        savedRecordingName: Optional[str] = None
-        savedRecordingBytes: int = 0
-        autoStoppedAtLimit: bool = False
-
-
-try:
-    from shark_py.shark.calib_proportions import (  # type: ignore[import-not-found]
-        PhysicsProportionsCalibrator,
-    )
-except ImportError:
-    PhysicsProportionsCalibrator = None  # type: ignore[misc, assignment]
-
-
-# ---------------------------------------------------------------------------
-# Public state enum and compatibility aliases
-# ---------------------------------------------------------------------------
-
-
-class SetupState(Enum):
-    """State machine of ``FirstTimeSetupCalibrator`` (``FirstTimeSetupCalibrator.kt:23-28``)."""
-
-    IDLE = "IDLE"
-    CAPTURING = "CAPTURING"
-    SOLVED = "SOLVED"
-    ERROR = "ERROR"
-
-
-# Convenience aliases for downstream callers
-State = SetupState
-SetupResult = SetupSummaryView
-SetupSnapshot = FirstTimeSetupView
-
-
-def _is_unassigned_pos(pos: Optional[TrackerPosition]) -> bool:
-    return pos is None or pos == TrackerPosition.NONE
-
-
-def _new_proportions_calibrator() -> Any:
-    cls = PhysicsProportionsCalibrator
-    if cls is None:
-        from shark_py.shark.calib_proportions import (  # type: ignore[import-not-found]
-            PhysicsProportionsCalibrator as _cls,
-        )
-        cls = _cls
-    return cls()
-
-
-# ---------------------------------------------------------------------------
-# FirstTimeSetupCalibrator (FirstTimeSetupCalibrator.kt:21-1403)
-# ---------------------------------------------------------------------------
-
+@njit(nogil=True, cache=True)
+def _ang_spd(ra, oa, rb, ob, dt):
+    tr = 0.0
+    for j in range(9): tr += ra[oa + j] * rb[ob + j]
+    c = (tr - 1.0) * 0.5; return math.acos(-1.0 if c < -1.0 else (1.0 if c > 1.0 else c)) * RAD_TO_DEG / (dt if dt > 1e-3 else 1e-3)
+@njit(nogil=True, cache=True)
+def _live_progress_step_njit(t_s, ph, qh, q_row, k_total, cur_hm, prev_hm, prev_hp, cur_rm, prev_rm, ref_rm, st_f, st_i):
+    qto_mat3_s(qh[0], qh[1], qh[2], qh[3], cur_hm, 0); nm = k_total * 9
+    for bi in range(k_total): qto_mat3_s(q_row[bi, 0], q_row[bi, 1], q_row[bi, 2], q_row[bi, 3], cur_rm, bi * 9)
+    if st_i[0] == 0:
+        if nm > 0: prev_rm[:nm] = cur_rm[:nm]
+        prev_hm[:9], prev_hp[:3], st_f[0], st_i[0] = cur_hm[:9], ph[:3], t_s, 1; return
+    dt, max_w = max(t_s - st_f[0], 1e-3), 0.0
+    wh, hmd_spd = _ang_spd(prev_hm, 0, cur_hm, 0, dt), math.sqrt((ph[0] - prev_hp[0]) ** 2 + (ph[1] - prev_hp[1]) ** 2 + (ph[2] - prev_hp[2]) ** 2) / dt
+    for bi in range(k_total): max_w = max(max_w, _ang_spd(prev_rm, bi * 9, cur_rm, bi * 9, dt))
+    if st_i[4] == 0:
+        st_f[2] = (st_f[2] + dt) if (t_s >= 1.0 and wh < 6.0 and hmd_spd < 0.12 and max_w < 5.0) else 0.0
+        if st_f[2] >= 0.8: st_i[4] = 1
+    if st_i[1] == 0 and max(wh, max_w) < 15.0:
+        if nm > 0: ref_rm[:nm] = cur_rm[:nm]
+        st_f[1], st_i[1] = ph[1], 1
+    if wh > 25.0 and max_w < 15.0: st_i[2] += 1
+    if st_i[1] != 0:
+        mc = 1.0
+        for bi in range(k_total): o = bi * 9; c = cur_rm[o + 3] * ref_rm[o + 3] + cur_rm[o + 4] * ref_rm[o + 4] + cur_rm[o + 5] * ref_rm[o + 5]; mc = min(mc, -1.0 if c < -1.0 else (1.0 if c > 1.0 else c))
+        if mc < 0.94 or (st_f[1] - ph[1]) >= 0.15: st_i[3] += 1
+    if nm > 0: prev_rm[:nm] = cur_rm[:nm]
+    prev_hm[:9], prev_hp[:3], st_f[0] = cur_hm[:9], ph[:3], t_s
+def _tpos(tr): return getattr(tr, "position", getattr(tr, "trackerPosition", None))
+def _set_tpos(tr, pos): tr.set_position_role(TrackerPosition.NONE if pos is None else pos) if hasattr(tr, "set_position_role") else setattr(tr, "trackerPosition", pos)
+def _resolve_pool(skel):
+    srv = getattr(getattr(skel, "humanPoseManager", None), "server", None); sa = getattr(srv, "allTrackers", None) if srv is not None else None; fb = getattr(getattr(skel, "highRateRecorder", None), "fallbackTrackersOverride", None)
+    return srv, (sa if sa is not None else (fb if fb is not None else getattr(skel, "fallback_trackers_override", getattr(skel, "all_trackers", None))))
+def _ocall(obj, sn: str, cm: str, *a): return (getattr(obj, sn, None) or getattr(obj, cm))(*a)
+def _build_u_nom(est, use_l: bool) -> np.ndarray:
+    out, ws = np.zeros((int(getattr(type(est), "NUM_EDGES", 8)), 6)), bool(getattr(est, "warm_started", getattr(est, "warmStarted", False)))
+    for e in range(out.shape[0]): _ocall(est, "copy_edge_u", "copyEdgeU", e, out[e]) if (use_l and 2 <= e <= 5 and (_ocall(est, "is_edge_green", "isEdgeGreen", e) or ws)) else _ocall(est, "copy_edge_prior", "copyEdgePrior", e, out[e])
+    return out
+def _pack_canonical(buf: IkCaptureBuffer, n: int, k_total: int, smap: np.ndarray):
+    cm, fm, qc, ac = np.zeros(n, np.int32), np.zeros(n, np.int32), np.zeros((n, NUM_IMUS, 4)), np.zeros((n, NUM_IMUS, 3)); qc[:, :, 0] = 1.0
+    if n > 0 and k_total > 0:
+        c2, f2, q3, a3, z = buf.conn_per_slot[:n], buf.fresh_per_slot[:n], buf.q_raw[:n], buf.a_raw[:n], np.int32(0)
+        for bi in range(k_total):
+            s = int(smap[bi])
+            if 0 <= s < NUM_IMUS and np.any(c2[:, bi]): col, bit = c2[:, bi], np.int32(1 << s); cm |= np.where(col, bit, z); fm |= np.where(col & f2[:, bi], bit, z); qc[col, s], ac[col, s] = q3[col, bi], a3[col, bi]
+    return cm, fm, qc, ac
 
 class FirstTimeSetupCalibrator:
-    """Unified First-Time Setup calibrator mirroring ``FirstTimeSetupCalibrator.kt``."""
-
-    SetupState = SetupState
-    State = SetupState
-
-    INITIAL_CAP: int = (
-        int(getattr(PhysicsProportionsCalibrator, "INITIAL_CAP", 2048))
-        if PhysicsProportionsCalibrator is not None
-        else 2048
-    )
-    MAX_FRAMES: int = IkCaptureBuffer.DEFAULT_MAX_FRAMES
-    MIN_SAMPLE_INTERVAL_NS: int = (
-        int(getattr(PhysicsProportionsCalibrator, "MIN_SAMPLE_INTERVAL_NS", 5_000_000))
-        if PhysicsProportionsCalibrator is not None
-        else 5_000_000
-    )
-    HEARTBEAT_INTERVAL_NS: int = (
-        int(getattr(PhysicsProportionsCalibrator, "HEARTBEAT_INTERVAL_NS", 40_000_000))
-        if PhysicsProportionsCalibrator is not None
-        else 40_000_000
-    )
-    READY_MIN_FRAMES: int = 150
-    READY_MIN_SEC: float = 5.0
-    SNR_LR_CONFIDENT: float = 15.0
-
-    STALE_IMU_NS: int = 100_000_000
-    MAX_LIVE_SCAN: int = 64
-    MAX_RETAINED_SOLVE_FRAMES: int = 16_000
-    SKELETON_TRACKER_SLOTS: int = 20
-
-    # ------------------------------------------------------------------
-    # Static / companion helpers (FirstTimeSetupCalibrator.kt:43-125)
-    # ------------------------------------------------------------------
-
+    """Unified First-Time Setup calibrator (FirstTimeSetupCalibrator.kt @ 0b6adc1a4)."""
+    SetupState = State = SetupState
+    INITIAL_CAP, MAX_FRAMES, MIN_SAMPLE_INTERVAL_NS, HEARTBEAT_INTERVAL_NS = 2048, 24_000, 5_000_000, 40_000_000
+    READY_MIN_FRAMES, READY_MIN_SEC, SNR_LR_CONFIDENT, STALE_IMU_NS, MAX_LIVE_SCAN, MAX_RETAINED_SOLVE_FRAMES, SKELETON_TRACKER_SLOTS = 150, 5.0, 15.0, 100_000_000, 64, 16_000, 20
+    captureState, isCapturing, isIdle = property(lambda s: s._capture_state), property(lambda s: s._capture_state == SetupState.CAPTURING), property(lambda s: s._capture_state == SetupState.IDLE)
     @staticmethod
     def isPhysicalBodyImu(tr: Optional[Tracker]) -> bool:
-        return (
-            tr is not None
-            and IkDefaults.isPhysicalImuWithAccel(tr)
-            and bool(tr.status.sendData)
-        )
-
-    @staticmethod
-    def slotForTrackerPosition(
-        pos: Optional[TrackerPosition],
-        hasChestTracker: bool,
-    ) -> int:
-        if pos == TrackerPosition.HIP:
-            return IkDefaults.IMU_HIP
-        if pos == TrackerPosition.WAIST:
-            return IkDefaults.IMU_WAIST
-        if pos == TrackerPosition.CHEST:
-            return IkDefaults.IMU_CHEST
-        if pos == TrackerPosition.UPPER_CHEST:
-            return IkDefaults.IMU_CHEST if not hasChestTracker else -1
-        if pos == TrackerPosition.LEFT_UPPER_LEG:
-            return IkDefaults.IMU_L_THIGH
-        if pos == TrackerPosition.RIGHT_UPPER_LEG:
-            return IkDefaults.IMU_R_THIGH
-        if pos == TrackerPosition.LEFT_LOWER_LEG:
-            return IkDefaults.IMU_L_SHIN
-        if pos == TrackerPosition.RIGHT_LOWER_LEG:
-            return IkDefaults.IMU_R_SHIN
-        if pos == TrackerPosition.LEFT_UPPER_ARM:
-            return IkDefaults.IMU_L_UA
-        if pos == TrackerPosition.RIGHT_UPPER_ARM:
-            return IkDefaults.IMU_R_UA
-        return -1
-
+        if tr is None or not (bool(getattr(tr, "send_data", False)) or bool(getattr(getattr(tr, "status", None), "sendData", False))): return False
+        flag = getattr(tr, "isPhysicalImuWithAccelFlag", None)
+        return bool(flag) if flag is not None else ((not tr.is_internal) and (not tr.is_hmd) and (not tr.is_computed) and (not tr.has_pos) and tr.has_rot and tr.has_acc and tr.data_type == TrackerDataType.ROTATION and (tr.is_imu or getattr(tr, "device", None) is None))
+    slotForTrackerPosition = staticmethod(lambda pos, hasChestTracker: (SLOT_CHEST if not hasChestTracker else -1) if pos == TrackerPosition.UPPER_CHEST else (_TPOS_TO_SLOT.get(pos, -1) if pos is not None else -1))
     @staticmethod
     def trackerPositionForSlot(slot: int) -> TrackerPosition:
-        s = int(slot)
-        if s == IkDefaults.IMU_HIP:
-            return TrackerPosition.HIP
-        if s == IkDefaults.IMU_WAIST:
-            return TrackerPosition.WAIST
-        if s == IkDefaults.IMU_CHEST:
-            return TrackerPosition.CHEST
-        if s == IkDefaults.IMU_L_THIGH:
-            return TrackerPosition.LEFT_UPPER_LEG
-        if s == IkDefaults.IMU_R_THIGH:
-            return TrackerPosition.RIGHT_UPPER_LEG
-        if s == IkDefaults.IMU_L_SHIN:
-            return TrackerPosition.LEFT_LOWER_LEG
-        if s == IkDefaults.IMU_R_SHIN:
-            return TrackerPosition.RIGHT_LOWER_LEG
-        if s == IkDefaults.IMU_L_UA:
-            return TrackerPosition.LEFT_UPPER_ARM
-        if s == IkDefaults.IMU_R_UA:
-            return TrackerPosition.RIGHT_UPPER_ARM
-        raise ValueError(f"Invalid body IMU slot: {s}")
-
-    @staticmethod
-    def _isTorsoTier(tier: BoneTier) -> bool:
-        return tier in (BoneTier.HIP, BoneTier.WAIST, BoneTier.CHEST)
-
-    @staticmethod
-    def _isTorsoSlot(slot: int) -> bool:
-        return slot in (
-            IkDefaults.IMU_HIP,
-            IkDefaults.IMU_WAIST,
-            IkDefaults.IMU_CHEST,
-        )
-
-    @staticmethod
-    def _skeletonTrackerAtIndex(
-        skeleton: HumanSkeleton,
-        idx: int,
-    ) -> Optional[Tracker]:
-        if idx == 0:
-            return skeleton.headTracker
-        if idx == 1:
-            return skeleton.neckTracker
-        if idx == 2:
-            return skeleton.upperChestTracker
-        if idx == 3:
-            return skeleton.chestTracker
-        if idx == 4:
-            return skeleton.waistTracker
-        if idx == 5:
-            return skeleton.hipTracker
-        if idx == 6:
-            return skeleton.leftUpperLegTracker
-        if idx == 7:
-            return skeleton.rightUpperLegTracker
-        if idx == 8:
-            return skeleton.leftLowerLegTracker
-        if idx == 9:
-            return skeleton.rightLowerLegTracker
-        if idx == 10:
-            return skeleton.leftFootTracker
-        if idx == 11:
-            return skeleton.rightFootTracker
-        if idx == 12:
-            return skeleton.leftUpperArmTracker
-        if idx == 13:
-            return skeleton.rightUpperArmTracker
-        if idx == 14:
-            return skeleton.leftLowerArmTracker
-        if idx == 15:
-            return skeleton.rightLowerArmTracker
-        if idx == 16:
-            return skeleton.leftHandTracker
-        if idx == 17:
-            return skeleton.rightHandTracker
-        if idx == 18:
-            return skeleton.leftShoulderTracker
-        if idx == 19:
-            return skeleton.rightShoulderTracker
-        return None
-
+        if 0 <= int(slot) < NUM_IMUS: return _SLOT_TO_TPOS[int(slot)]
+        raise ValueError(f"Invalid body IMU slot: {int(slot)}")
     @classmethod
-    def collectAllTrackersForSync(
-        cls,
-        skeleton: HumanSkeleton,
-        extraTrackers: Sequence[Tracker],
-    ) -> list[Tracker]:
-        out: list[Tracker] = []
-
-        def _add_unique(tr: Optional[Tracker]) -> None:
-            if tr is None:
-                return
-            for existing in out:
-                if existing is tr:
-                    return
-            out.append(tr)
-
-        for i in range(cls.SKELETON_TRACKER_SLOTS):
-            _add_unique(cls._skeletonTrackerAtIndex(skeleton, i))
-        for tr in extraTrackers:
-            _add_unique(tr)
+    def collectAllTrackersForSync(cls, skeleton: HumanSkeleton, extraTrackers: Sequence[Tracker]) -> list[Tracker]:
+        pt, out, seen = getattr(skeleton, "pos_trackers", None), [], set()
+        for tr in (*([pt[p] for p in _SKEL_POS_20] if pt is not None else ()), *extraTrackers):
+            if tr is not None and id(tr) not in seen: seen.add(id(tr)); out.append(tr)
         return out
-
-    # ------------------------------------------------------------------
-    # Instance state (FirstTimeSetupCalibrator.kt:128-186)
-    # ------------------------------------------------------------------
-
     def __init__(self) -> None:
-        self._lock = threading.RLock()
-
-        self._captureState: SetupState = SetupState.IDLE
-
-        # Live IMU counting scratch: [0]=core+unassigned, [1]=assigned core,
-        # [2]=unassigned, [3]=assigned extra
-        self._liveCountsOut4: np.ndarray = np.zeros(4, dtype=np.int32)
-        self._scanSeenTrackers: list[Optional[Tracker]] = [None] * self.MAX_LIVE_SCAN
-
-        # Snapshotted trackers for the active capture/solve session
-        self._kTotal: int = 0
-        self._capturedTrackers: list[Tracker] = []
-        self._initialSlots: np.ndarray = np.empty(0, dtype=np.int32)
-        self._snapAssignedCount: int = 0
-        self._snapUnassignedCount: int = 0
-        self._snapAssignedExtraCount: int = 0
-        self._snapshotPoolTrackers: list[Tracker] = []
-
-        # SoA capture buffer & helper
-        self._capBuf: Optional[IkCaptureBuffer] = None
-        self._captureHelper: IkSkeletonCaptureHelper = IkSkeletonCaptureHelper(
-            IkDefaults.NUM_IMUS
-        )
-
-        # Preallocated capture tick scratch
-        self._liveCurRawMats: np.ndarray = np.empty(0, dtype=np.float64)
-        self._livePrevRawMats: np.ndarray = np.empty(0, dtype=np.float64)
-        self._liveRefRawMats: np.ndarray = np.empty(0, dtype=np.float64)
-        self._liveCurHmdMat: np.ndarray = np.zeros(9, dtype=np.float64)
-        self._livePrevHmdMat: np.ndarray = np.zeros(9, dtype=np.float64)
-        self._livePrevHmdPos: np.ndarray = np.zeros(3, dtype=np.float64)
-        self._hasLivePrev: bool = False
-        self._hasLiveRef: bool = False
-        self._prevLiveTSec: float = 0.0
-        self._standYRef: float = 0.0
-        self._standStillAccumS: float = 0.0
-
-        self._startNs: int = 0
-        self._lastElapsedSec: float = 0.0
-        self._liveHeadTurnFrames: int = 0
-        self._liveSquatBendFrames: int = 0
-        self._liveStandLocked: bool = False
-
-        # Solve state retained between stopAndSolve and apply
-        self._pendingPropCal: Optional[Any] = None
-        self._pendingProp: Optional[Any] = None
-        self._pendingAutoId: Optional[AutoIdResult] = None
-        self._pendingSwapCandidates: list[SwapCandidate] = []
-        self._pendingCanonicalSlots: np.ndarray = np.empty(0, dtype=np.int32)
-        self._pendingArmsMode: ArmsResetModes = ArmsResetModes.BACK
-
-        self._lastSummary: Optional[SetupSummaryView] = None
-        self._lastError: Optional[str] = None
-
-    @property
-    def captureState(self) -> SetupState:
-        return self._captureState
-
-    @property
-    def isCapturing(self) -> bool:
-        return self._captureState == SetupState.CAPTURING
-
-    @property
-    def isIdle(self) -> bool:
-        return self._captureState == SetupState.IDLE
-
-    # ------------------------------------------------------------------
-    # Internal tracker discovery & resource cleanup (L188-290)
-    # ------------------------------------------------------------------
-
-    def _scanPhysicalImus(
-        self,
-        skeleton: HumanSkeleton,
-        outTrackers: Optional[list[Tracker]],
-        outSlots: Optional[list[int]],
-        outPool: Optional[list[Tracker]],
-        outCounts4: np.ndarray,
-    ) -> None:
-        hpm = getattr(skeleton, "humanPoseManager", None)
-        srv = getattr(hpm, "server", None) if hpm is not None else None
-        hrr = getattr(skeleton, "highRateRecorder", None)
-        fb = getattr(hrr, "fallbackTrackersOverride", None) if hrr is not None else None
-        srv_all = getattr(srv, "allTrackers", None) if srv is not None else None
-        listPool: Optional[Sequence[Tracker]] = srv_all if srv_all is not None else fb
-
-        hasChestPos = (
-            skeleton.chestTracker is not None
-            and bool(skeleton.chestTracker.status.sendData)
-        )
-        if listPool is not None:
-            poolCount = len(listPool)
-            for i in range(poolCount):
-                tr = listPool[i]
-                if outPool is not None:
-                    outPool.append(tr)
-                if (
-                    self.isPhysicalBodyImu(tr)
-                    and tr.trackerPosition == TrackerPosition.CHEST
-                ):
-                    hasChestPos = True
-        else:
-            for i in range(self.SKELETON_TRACKER_SLOTS):
-                tr = self._skeletonTrackerAtIndex(skeleton, i)
-                if tr is None:
-                    continue
-                if outPool is not None:
-                    outPool.append(tr)
-                if (
-                    self.isPhysicalBodyImu(tr)
-                    and tr.trackerPosition == TrackerPosition.CHEST
-                ):
-                    hasChestPos = True
-            poolCount = self.SKELETON_TRACKER_SLOTS
-
-        seenCount = 0
-        usedSlotMask = 0
-        total = 0
-        assigned = 0
-        unassigned = 0
-        assignedExtra = 0
-
-        for i in range(poolCount):
-            tr = (
-                listPool[i]
-                if listPool is not None
-                else self._skeletonTrackerAtIndex(skeleton, i)
-            )
-            if tr is None or not self.isPhysicalBodyImu(tr):
-                continue
-            dup = False
-            for s in range(seenCount):
-                if self._scanSeenTrackers[s] is tr:
-                    dup = True
-                    break
-            if dup:
-                continue
-            if seenCount < self.MAX_LIVE_SCAN:
-                self._scanSeenTrackers[seenCount] = tr
-                seenCount += 1
-
-            pos = tr.trackerPosition
-            if _is_unassigned_pos(pos):
-                total += 1
-                unassigned += 1
-                if outTrackers is not None:
-                    outTrackers.append(tr)
-                if outSlots is not None:
-                    outSlots.append(-1)
-            else:
-                slot = self.slotForTrackerPosition(pos, hasChestPos)
-                if slot < 0:
-                    assignedExtra += 1
-                    continue
-                if (usedSlotMask & (1 << slot)) != 0:
-                    continue
-                usedSlotMask |= 1 << slot
-                total += 1
-                assigned += 1
-                if outTrackers is not None:
-                    outTrackers.append(tr)
-                if outSlots is not None:
-                    outSlots.append(slot)
-
-        for s in range(seenCount):
-            self._scanSeenTrackers[s] = None
-
-        outCounts4[0] = total
-        outCounts4[1] = assigned
-        outCounts4[2] = unassigned
-        outCounts4[3] = assignedExtra
-
-    def _releaseCaptureFrames(self) -> None:
-        if self._capBuf is not None:
-            self._capBuf.release()
-        self._capBuf = None
-        self._captureHelper.resetTiming()
-        self._liveCurRawMats = np.empty(0, dtype=np.float64)
-        self._livePrevRawMats = np.empty(0, dtype=np.float64)
-        self._liveRefRawMats = np.empty(0, dtype=np.float64)
-
-    def _clearPendingSolve(self) -> None:
-        self._pendingPropCal = None
-        self._pendingProp = None
-        self._pendingAutoId = None
-        self._pendingSwapCandidates = []
-        self._pendingCanonicalSlots = np.empty(0, dtype=np.int32)
-        self._snapshotPoolTrackers = []
-
-    # ------------------------------------------------------------------
-    # Session lifecycle: start / cancel / shutdown (L292-359)
-    # ------------------------------------------------------------------
-
+        self._lock, self._capture_state, self._last_elapsed_sec = threading.RLock(), SetupState.IDLE, 0.0
+        self._k_total = self._snap_assigned = self._snap_unassigned = self._snap_extra = self._start_ns = 0
+        self._captured_trackers: list[Tracker] = []; self._snapshot_pool: list[Tracker] = []; self._pending_swaps: list[Any] = []
+        self._initial_slots = self._pending_canon_slots = np.empty(0, np.int32); self._cap_buf: Optional[IkCaptureBuffer] = None
+        self._capture_helper = IkSkeletonCaptureHelper(initial_max_trackers=NUM_IMUS); self._live_cur_rm = self._live_prev_rm = self._live_ref_rm = np.empty(0)
+        self._live_cur_hm, self._live_prev_hm, self._live_prev_hp, self._st_f, self._st_i = np.zeros(9), np.zeros(9), np.zeros(3), np.zeros(3), np.zeros(5, np.int64)
+        self._pending_cal = self._pending_prop = self._pending_auto_id = self._last_summary = self._last_error = None; self._pending_arms_mode = ArmsResetModes.BACK
+    def _release_frames(self) -> None:
+        if self._cap_buf is not None: self._cap_buf.release()
+        self._cap_buf = None; self._capture_helper.reset_timing(); self._live_cur_rm = self._live_prev_rm = self._live_ref_rm = np.empty(0)
+    def _clear_pending(self) -> None: self._pending_cal = self._pending_prop = self._pending_auto_id = None; self._pending_swaps, self._pending_canon_slots, self._snapshot_pool = [], np.empty(0, np.int32), []
+    def _scan_physical_imus(self, skel: HumanSkeleton, out_tr=None, out_sl=None, out_pool=None) -> tuple[int, int, int, int]:
+        _, pool = _resolve_pool(skel); pt = getattr(skel, "pos_trackers", None)
+        items = list(pool) if pool is not None else ([pt[p] for p in _SKEL_POS_20 if pt[p] is not None] if pt is not None else [])
+        if out_pool is not None: out_pool.extend(items)
+        ch = pt[4] if pt is not None else getattr(skel, "chestTracker", None)
+        has_ch = (ch is not None and (bool(getattr(ch, "send_data", False)) or bool(getattr(getattr(ch, "status", None), "sendData", False)))) or any(self.isPhysicalBodyImu(t) and _tpos(t) == TrackerPosition.CHEST for t in items)
+        seen, um, tot, ass, unass, ext = set(), 0, 0, 0, 0, 0
+        for tr in items:
+            if not self.isPhysicalBodyImu(tr) or id(tr) in seen: continue
+            if len(seen) < self.MAX_LIVE_SCAN: seen.add(id(tr))
+            pos = _tpos(tr); un = pos is None or pos == TrackerPosition.NONE; s = -1 if un else self.slotForTrackerPosition(pos, has_ch)
+            if un: tot += 1; unass += 1
+            elif s < 0 or (um & (1 << s)): ext += int(s < 0); continue
+            else: um |= 1 << s; tot += 1; ass += 1
+            if out_tr is not None: out_tr.append(tr); out_sl.append(s)
+        return tot, ass, unass, ext
     def start(self, skeleton: HumanSkeleton) -> None:
         with self._lock:
-            self._releaseCaptureFrames()
-            self._clearPendingSolve()
-            self._lastSummary = None
-            self._lastError = None
-
-            trackersList: list[Tracker] = []
-            slotsList: list[int] = []
-            poolList: list[Tracker] = []
-            self._scanPhysicalImus(
-                skeleton,
-                trackersList,
-                slotsList,
-                poolList,
-                self._liveCountsOut4,
-            )
-
-            self._kTotal = len(trackersList)
-            self._capturedTrackers = trackersList
-            self._initialSlots = np.asarray(slotsList, dtype=np.int32)
-            self._snapAssignedCount = int(self._liveCountsOut4[1])
-            self._snapUnassignedCount = int(self._liveCountsOut4[2])
-            self._snapAssignedExtraCount = int(self._liveCountsOut4[3])
-            self._snapshotPoolTrackers = poolList
-
-            lua = skeleton.leftUpperArmTracker
-            rua = skeleton.rightUpperArmTracker
-            if lua is not None and getattr(lua, "resetsHandler", None) is not None:
-                self._pendingArmsMode = lua.resetsHandler.armsResetMode
-            elif rua is not None and getattr(rua, "resetsHandler", None) is not None:
-                self._pendingArmsMode = rua.resetsHandler.armsResetMode
-            else:
-                self._pendingArmsMode = ArmsResetModes.BACK
-
-            kAlloc = max(1, self._kTotal)
-            self._captureHelper.ensureSlotCapacity(self._kTotal)
-            self._captureHelper.resetTiming()
-            self._liveCurRawMats = np.zeros(kAlloc * 9, dtype=np.float64)
-            self._livePrevRawMats = np.zeros(kAlloc * 9, dtype=np.float64)
-            self._liveRefRawMats = np.zeros(kAlloc * 9, dtype=np.float64)
-            capBuf = IkCaptureBuffer(
-                kSlots=self._kTotal,
-                useBitmasks=False,
-                trackFreshMask=True,
-                includeHandRotAndReset=True,
-                initialCap=self.INITIAL_CAP,
-                maxFrames=self.MAX_FRAMES,
-            )
-            capBuf.ensureAllocated()
-            self._capBuf = capBuf
-
-            self._startNs = 0
-            self._lastElapsedSec = 0.0
-            self._hasLivePrev = False
-            self._hasLiveRef = False
-            self._prevLiveTSec = 0.0
-            self._standYRef = 0.0
-            self._standStillAccumS = 0.0
-            self._liveHeadTurnFrames = 0
-            self._liveSquatBendFrames = 0
-            self._liveStandLocked = False
-            self._captureState = SetupState.CAPTURING
-
+            self._release_frames(); self._clear_pending(); self._last_summary = self._last_error = None; trs, sls, pool = [], [], []
+            _, self._snap_assigned, self._snap_unassigned, self._snap_extra = self._scan_physical_imus(skeleton, trs, sls, pool)
+            self._k_total, self._captured_trackers, self._initial_slots, self._snapshot_pool = len(trs), trs, np.asarray(sls, np.int32), pool
+            pt = getattr(skeleton, "pos_trackers", None); arm_m = next((getattr(tr, "arms_reset_mode", None) for tr in ((pt[15], pt[16]) if pt is not None else ()) if tr is not None), None)
+            self._pending_arms_mode, ka = (ArmsResetModes.BACK if arm_m is None else arm_m), max(1, self._k_total)
+            self._capture_helper, self._live_cur_rm, self._live_prev_rm, self._live_ref_rm = IkSkeletonCaptureHelper(initial_max_trackers=ka), np.zeros(ka * 9), np.zeros(ka * 9), np.zeros(ka * 9)
+            self._cap_buf = IkCaptureBuffer(self._k_total, False, True, True, self.INITIAL_CAP, self.MAX_FRAMES); self._cap_buf.ensure_allocated()
+            self._start_ns, self._last_elapsed_sec, self._capture_state = 0, 0.0, SetupState.CAPTURING; self._st_f.fill(0.0); self._st_i.fill(0)
     def cancel(self) -> None:
         with self._lock:
-            self._releaseCaptureFrames()
-            self._clearPendingSolve()
-            self._kTotal = 0
-            self._capturedTrackers = []
-            self._initialSlots = np.empty(0, dtype=np.int32)
-            self._snapAssignedCount = 0
-            self._snapUnassignedCount = 0
-            self._snapAssignedExtraCount = 0
-            self._lastElapsedSec = 0.0
-            self._liveHeadTurnFrames = 0
-            self._liveSquatBendFrames = 0
-            self._liveStandLocked = False
-            self._lastSummary = None
-            self._lastError = None
-            self._captureState = SetupState.IDLE
-
+            self._release_frames(); self._clear_pending(); self._k_total = self._snap_assigned = self._snap_unassigned = self._snap_extra = 0
+            self._captured_trackers, self._initial_slots, self._last_elapsed_sec, self._last_summary, self._last_error, self._capture_state = [], np.empty(0, np.int32), 0.0, None, None, SetupState.IDLE; self._st_f.fill(0.0); self._st_i.fill(0)
     def shutdown(self) -> None:
+        with self._lock: self.cancel()
+    def captureTickFromSkeleton(self, skeleton: HumanSkeleton, nowNs: Optional[int] = None) -> None:
         with self._lock:
-            self.cancel()
-
-    # ------------------------------------------------------------------
-    # Live 200 Hz capture tick & progress heuristics (L361-528)
-    # ------------------------------------------------------------------
-
-    def captureTickFromSkeleton(
-        self,
-        skeleton: HumanSkeleton,
-        nowNs: Optional[int] = None,
-    ) -> None:
+            if self._capture_state != SetupState.CAPTURING or self._cap_buf is None: return
+            head = getattr(skeleton, "head_tracker", getattr(skeleton, "headTracker", None))
+            if head is None or not getattr(head, "send_data", False) or not getattr(head, "has_pos", False) or not getattr(head, "has_rot", False): return
+            qh, ph = (head.get_adjusted_rot() if hasattr(head, "get_adjusted_rot") else head.rot), head.pos
+            if not is_finite_xyz(float(ph[0]), float(ph[1]), float(ph[2])) or not is_finite_quat(float(qh[0]), float(qh[1]), float(qh[2]), float(qh[3]), 1e-24): return
+            now_ns = time.perf_counter_ns() if nowNs is None else int(nowNs); t_s = 0.0 if self._start_ns == 0 else (now_ns - self._start_ns) * 1e-9
+            if not self._capture_helper.capture_tick_from_skeleton(skeleton, now_ns, self._cap_buf, t_sec=t_s, trackers=self._captured_trackers, require_finite=True, absent_need_reset=True, compact_on_full=True): return
+            if self._start_ns == 0: self._start_ns = now_ns
+            self._last_elapsed_sec, idx = t_s, self._cap_buf.count - 1
+            _live_progress_step_njit(t_s, self._cap_buf.hmd_pos[idx], self._cap_buf.hmd_rot[idx], self._cap_buf.q_raw[idx], self._k_total, self._live_cur_hm, self._live_prev_hm, self._live_prev_hp, self._live_cur_rm, self._live_prev_rm, self._live_ref_rm, self._st_f, self._st_i)
+    def stopAndSolve(self, skeleton: HumanSkeleton, trackerPositionEstimator: Any) -> FirstTimeSetupView:
         with self._lock:
-            if self._captureState != SetupState.CAPTURING:
-                return
-            buf = self._capBuf
-            if buf is None:
-                return
-
-            now_ns = time.perf_counter_ns() if nowNs is None else int(nowNs)
-
-            head = skeleton.headTracker
-            if head is None:
-                return
-            if not head.status.sendData or not head.hasPosition or not head.hasRotation:
-                return
-            if not self._captureHelper.isTickReady200Hz(
-                now_ns, self._capturedTrackers, self._kTotal, head
-            ):
-                return
-
-            self._captureHelper.resolveHands(skeleton, now_ns)
-            lHand = self._captureHelper.resolvedHandL
-            rHand = self._captureHelper.resolvedHandR
-
-            ph = head.position
-            qh = head.getRotation()
-            if not IkMath.isFiniteXYZ(ph.x, ph.y, ph.z) or not IkMath.isFiniteNonZeroQuat(qh):
-                return
-
-            self._captureHelper.recordTickTimestamps(
-                self._capturedTrackers, self._kTotal, head, lHand, rHand, now_ns
-            )
-
-            if self._startNs == 0:
-                self._startNs = now_ns
-            tS = (now_ns - self._startNs) * 1e-9
-            self._lastElapsedSec = tS
-
-            hPos3 = self._captureHelper.scratchHmdPos3
-            hPos3[0] = float(ph.x)
-            hPos3[1] = float(ph.y)
-            hPos3[2] = float(ph.z)
-            hRot4 = self._captureHelper.scratchHmdRot4
-            hRot4[0] = float(qh.x)
-            hRot4[1] = float(qh.y)
-            hRot4[2] = float(qh.z)
-            hRot4[3] = float(qh.w)
-            IkMath.quatToMat3(qh, self._liveCurHmdMat, 0)
-
-            sConn = self._captureHelper.scratchConn
-            sFresh = self._captureHelper.scratchFresh
-            sQ = self._captureHelper.scratchQRaw
-            sA = self._captureHelper.scratchARaw
-            curMats = self._liveCurRawMats
-
-            for bi in range(self._kTotal):
-                tr = self._capturedTrackers[bi]
-                qo = bi * 4
-                ao = bi * 3
-                isOptical = IkDefaults.isExternal6DofOptical(tr)
-                liveRot = bool(tr.status.sendData) and bool(tr.hasRotation)
-                qr = tr.getRawRotation() if liveRot else Quaternion.IDENTITY
-                hasTrustedImuAcc = (
-                    liveRot
-                    and (not isOptical)
-                    and IkDefaults.isPhysicalImuWithAccel(tr)
-                    and bool(getattr(tr, "accelPolarityTrusted", True))
-                )
-                acc = tr.getAcceleration() if hasTrustedImuAcc else None
-                isOk = (
-                    liveRot
-                    and IkMath.isFiniteNonZeroQuat(qr)
-                    and (acc is None or IkMath.isFiniteXYZ(acc.x, acc.y, acc.z))
-                )
-                sConn[bi] = isOk
-                if isOk:
-                    tickNs = int(getattr(tr, "lastDataTickNs", 0))
-                    if isOptical:
-                        maxAgeNs = self.STALE_IMU_NS
-                    else:
-                        maxAgeNs = max(
-                            self.STALE_IMU_NS,
-                            int(IkDefaults.hardPacketAgeMs(tr) * 1_000_000.0),
-                        )
-                    sFresh[bi] = (tickNs == 0) or ((now_ns - tickNs) <= maxAgeNs)
-                    sQ[qo + 0] = float(qr.x)
-                    sQ[qo + 1] = float(qr.y)
-                    sQ[qo + 2] = float(qr.z)
-                    sQ[qo + 3] = float(qr.w)
-                    if acc is not None:
-                        sA[ao + 0] = float(acc.x)
-                        sA[ao + 1] = float(acc.y)
-                        sA[ao + 2] = float(acc.z)
-                    else:
-                        sA[ao + 0] = 0.0
-                        sA[ao + 1] = 0.0
-                        sA[ao + 2] = 0.0
-                    IkMath.quatToMat3(qr, curMats, bi * 9)
-                else:
-                    sFresh[bi] = False
-                    sQ[qo + 0] = 0.0
-                    sQ[qo + 1] = 0.0
-                    sQ[qo + 2] = 0.0
-                    sQ[qo + 3] = 1.0
-                    sA[ao + 0] = 0.0
-                    sA[ao + 1] = 0.0
-                    sA[ao + 2] = 0.0
-                    mOff = bi * 9
-                    curMats[mOff : mOff + 9] = 0.0
-                    curMats[mOff + 0] = 1.0
-                    curMats[mOff + 4] = 1.0
-                    curMats[mOff + 8] = 1.0
-
-            hmL = self._captureHelper.packHand(
-                lHand,
-                isLeft=True,
-                skeleton=skeleton,
-                requireFinite=True,
-                absentNeedReset=True,
-            )
-            hmR = self._captureHelper.packHand(
-                rHand,
-                isLeft=False,
-                skeleton=skeleton,
-                requireFinite=True,
-                absentNeedReset=True,
-            )
-            if buf.count >= self.MAX_FRAMES:
-                buf.compactHalfInPlace()
-                self._captureHelper.doubleSampleInterval()
-            buf.appendFromHelper(tS, self._captureHelper, 0, 0, hmL, hmR)
-
-            self._updateLiveProgress(tS, float(ph.x), float(ph.y), float(ph.z))
-
-    def _updateLiveProgress(
-        self,
-        tS: float,
-        phX: float,
-        phY: float,
-        phZ: float,
-    ) -> None:
-        nMat = self._kTotal * 9
-        if not self._hasLivePrev:
-            if nMat > 0:
-                self._livePrevRawMats[:nMat] = self._liveCurRawMats[:nMat]
-            self._livePrevHmdMat[:] = self._liveCurHmdMat
-            self._livePrevHmdPos[0] = phX
-            self._livePrevHmdPos[1] = phY
-            self._livePrevHmdPos[2] = phZ
-            self._prevLiveTSec = tS
-            self._hasLivePrev = True
-            return
-
-        dt = max(tS - self._prevLiveTSec, 1e-3)
-        wh = IkMath.angSpeedDegFlat(self._livePrevHmdMat, 0, self._liveCurHmdMat, 0, dt)
-        dx = phX - float(self._livePrevHmdPos[0])
-        dy = phY - float(self._livePrevHmdPos[1])
-        dz = phZ - float(self._livePrevHmdPos[2])
-        hmdSpeed = math.sqrt(dx * dx + dy * dy + dz * dz) / dt
-
-        maxBodyOmega = 0.0
-        for bi in range(self._kTotal):
-            w = IkMath.angSpeedDegFlat(
-                self._livePrevRawMats, bi * 9, self._liveCurRawMats, bi * 9, dt
-            )
-            if w > maxBodyOmega:
-                maxBodyOmega = w
-
-        if not self._liveStandLocked:
-            if tS >= 1.0 and wh < 6.0 and hmdSpeed < 0.12 and maxBodyOmega < 5.0:
-                self._standStillAccumS += dt
-                if self._standStillAccumS >= 0.8:
-                    self._liveStandLocked = True
-            else:
-                self._standStillAccumS = 0.0
-
-        if not self._hasLiveRef and max(wh, maxBodyOmega) < 15.0:
-            if nMat > 0:
-                self._liveRefRawMats[:nMat] = self._liveCurRawMats[:nMat]
-            self._standYRef = phY
-            self._hasLiveRef = True
-
-        if wh > 25.0 and maxBodyOmega < 15.0:
-            self._liveHeadTurnFrames += 1
-
-        if self._hasLiveRef:
-            minCos = 1.0
-            for bi in range(self._kTotal):
-                c = IkMath.cosTiltRelativeFlat(
-                    self._liveCurRawMats, bi * 9, self._liveRefRawMats, bi * 9
-                )
-                if c < minCos:
-                    minCos = c
-            if minCos < 0.94 or (self._standYRef - phY) >= 0.15:
-                self._liveSquatBendFrames += 1
-
-        if nMat > 0:
-            self._livePrevRawMats[:nMat] = self._liveCurRawMats[:nMat]
-        self._livePrevHmdMat[:] = self._liveCurHmdMat
-        self._livePrevHmdPos[0] = phX
-        self._livePrevHmdPos[1] = phY
-        self._livePrevHmdPos[2] = phZ
-        self._prevLiveTSec = tS
-
-    # ------------------------------------------------------------------
-    # Solve (FirstTimeSetupCalibrator.kt:530-742)
-    # ------------------------------------------------------------------
-
-    def stopAndSolve(
-        self,
-        skeleton: HumanSkeleton,
-        trackerPositionEstimator: OnlineTrackerPositionEstimator,
-    ) -> FirstTimeSetupView:
-        with self._lock:
-            if self._captureState != SetupState.CAPTURING:
-                return self.snapshot(skeleton)
-
-            buf = self._capBuf
-            nFrames = buf.count if buf is not None else 0
-            tSec = buf.tSec if buf is not None else None
-            if buf is None or nFrames < 60 or self._lastElapsedSec < 2.3 or tSec is None:
-                msg = (
-                    f"Not enough frames captured ({nFrames}). "
-                    "Record at least 5 seconds of standing, head turns, and squats/bends."
-                )
-                return self._failStop(skeleton, msg)
-
+            if self._capture_state != SetupState.CAPTURING: return self.snapshot(skeleton)
+            buf, n = self._cap_buf, (self._cap_buf.count if self._cap_buf is not None else 0)
+            if buf is None or n < 60 or self._last_elapsed_sec < 2.3 or buf.t_sec is None: return self._fail_stop(skeleton, f"Not enough frames captured ({n}). Record at least 5 seconds of standing, head turns, and squats/bends.")
             try:
-                # Step 2 confirms VR floor is properly calibrated, so ignore stale
-                # pre-reset legTweaks.floorLevel (Kotlin L548-549).
-                floorY = 0.0
-                uNom = self._buildUNomPriors(
-                    trackerPositionEstimator,
-                    useLearned=(self._snapUnassignedCount == 0),
-                )
-
-                if self._snapUnassignedCount > 0:
-                    k = self._kTotal
+                from shark_py.shark.calib_proportions import PhysicsProportionsCalibrator
+                u_nom = _build_u_nom(trackerPositionEstimator, use_l=(self._snap_unassigned == 0))
+                if self._snap_unassigned > 0:
+                    k = self._k_total
                     if k not in (6, 7, 9):
-                        if k == 8 or k > 9:
-                            if self._snapUnassignedCount == k:
-                                msg = (
-                                    f"Found {k} unassigned IMUs. Assign Foot / extra trackers "
-                                    "first (or turn them off during Blind Auto-ID); "
-                                    "Blind Auto-ID identifies 6, 7, or 9 core body IMUs."
-                                )
-                            else:
-                                msg = (
-                                    f"Found {k} IMUs ({self._snapUnassignedCount} unassigned). "
-                                    "Assign Foot / extra trackers first (or turn them off during "
-                                    "Blind Auto-ID); Blind Auto-ID identifies 6, 7, or 9 core body IMUs."
-                                )
-                        else:
-                            msg = (
-                                "Blind Auto-ID requires 6, 7, or 9 connected physical body "
-                                f"IMUs (found {k})."
-                            )
-                        return self._failStop(skeleton, msg)
-
-                    assert buf.aRaw is not None
-                    assert buf.freshPerSlot is not None
-                    assert buf.hmdPos is not None
-                    assert buf.hmdRot is not None
-                    assert buf.qRaw is not None
-
-                    rawABlind = buf.aRaw
-                    rawFreshBlind = buf.freshPerSlot
-                    # Vectorized per-slot max finite |a| over fresh frames (Kotlin L568-584)
-                    raw_fresh_2d = np.asarray(
-                        rawFreshBlind[: nFrames * k], dtype=np.bool_
-                    ).reshape(nFrames, k)
-                    raw_a_3d = np.asarray(
-                        rawABlind[: nFrames * k * 3], dtype=np.float64
-                    ).reshape(nFrames, k, 3)
-                    abs_a = np.abs(raw_a_3d)
-                    valid_a = raw_fresh_2d[:, :, None] & np.isfinite(abs_a)
-                    slotMaxAbsAcc = np.where(valid_a, abs_a, 0.0).max(axis=(0, 2))
-                    accFreshBlind = (
-                        raw_fresh_2d & (slotMaxAbsAcc[None, :] >= 0.05)
-                    ).reshape(nFrames * k)
-
-                    autoId = BlindTrackerAutoId.solveFromCapture(
-                        n=nFrames,
-                        k=k,
-                        tSec=tSec,
-                        ph=buf.hmdPos,
-                        hmdRot=buf.hmdRot,
-                        qBlind=buf.qRaw,
-                        aBlind=rawABlind,
-                        freshBlind=accFreshBlind,
-                        hasHandL=buf.hasHandL,
-                        handPosL=buf.handPosL,
-                        hasHandR=buf.hasHandR,
-                        handPosR=buf.handPosR,
-                        yFloorM=floorY,
-                        assignedRoles=None,
-                    )
-                    if not autoId.ok:
-                        msg = (
-                            autoId.promptMessage
-                            or "Unable to identify tracker roles from capture."
-                        )
-                        return self._failStop(skeleton, msg)
-
-                    canonicalSlots = np.asarray(
-                        autoId.predictedRoles[:k], dtype=np.int32
-                    ).copy()
-                    swapCands = self._buildMixedSwapCandidates(autoId, canonicalSlots)
-
-                    propCal = _new_proportions_calibrator()
-                    prop = self._solveWithSlotMapping(
-                        propCal=propCal,
-                        skeleton=skeleton,
-                        slotMapping=canonicalSlots,
-                        floorY=floorY,
-                        uNom=uNom,
-                        usingLearnedU=False,
-                        runAssignedSwaps=False,
-                    )
-
-                    mappings = self._buildUnassignedMappings(
-                        autoId, assignedApplied=False
-                    )
-                    lrConf = bool(autoId.lrConfident)
-                    extraMsg = (
-                        f"Low turn excitation (SNR_LR={autoId.snrLr:.1f}): torso confident; "
-                        "take 2 steps or turn slightly to confirm L/R limbs."
-                        if not lrConf
-                        else None
-                    )
-                    summary = self._buildSummaryView(
-                        skeleton=skeleton,
-                        prop=prop,
-                        canonicalSlots=canonicalSlots,
-                        unassignedMappings=mappings,
-                        swapCandidates=swapCands,
-                        snrLr=float(autoId.snrLr),
-                        lrConfident=lrConf,
-                        extraMsg=extraMsg,
-                    )
-                    self._lastSummary = summary
-
-                    if not prop.ok:
-                        self._lastError = prop.message
-                        self._captureState = SetupState.ERROR
-                        self._clearPendingSolve()
-                        self._releaseCaptureFrames()
-                        return self.snapshot(skeleton)
-
-                    self._pendingPropCal = propCal
-                    self._pendingProp = prop
-                    self._pendingAutoId = autoId
-                    self._pendingSwapCandidates = swapCands
-                    self._pendingCanonicalSlots = canonicalSlots
-                    self._lastError = None
-                    self._captureState = SetupState.SOLVED
-                    return self.snapshot(skeleton)
-
-                # All IMUs already assigned (assigned feet / extra IMUs pass through)
-                presentMask = 0
-                for bi in range(self._kTotal):
-                    s = int(self._initialSlots[bi])
-                    if 0 <= s < IkDefaults.NUM_IMUS:
-                        presentMask |= 1 << s
-                hasHip = (presentMask & (1 << IkDefaults.IMU_HIP)) != 0
-                hasWaist = (presentMask & (1 << IkDefaults.IMU_WAIST)) != 0
-                requiredNonPelvisMask = (
-                    (1 << IkDefaults.IMU_CHEST)
-                    | (1 << IkDefaults.IMU_L_THIGH)
-                    | (1 << IkDefaults.IMU_R_THIGH)
-                    | (1 << IkDefaults.IMU_L_SHIN)
-                    | (1 << IkDefaults.IMU_R_SHIN)
-                )
-                if (not hasHip and not hasWaist) or (
-                    (presentMask & requiredNonPelvisMask) != requiredNonPelvisMask
-                ):
-                    return self._failStop(
-                        skeleton,
-                        "First-Time Setup requires Hip/Waist, Chest, and all 4 leg trackers "
-                        "(6T/7T/9T) connected and assigned.",
-                    )
-
-                canonicalSlots = self._initialSlots.copy()
-                if not hasHip:
-                    canonicalSlots = np.where(
-                        canonicalSlots == IkDefaults.IMU_WAIST,
-                        IkDefaults.IMU_HIP,
-                        canonicalSlots,
-                    ).astype(np.int32, copy=False)
-
-                usingLearnedU = (
-                    sum(
-                        1
-                        for idx in range(4)
-                        if (
-                            trackerPositionEstimator.isEdgeGreen(2 + idx)
-                            or trackerPositionEstimator.warmStarted
-                        )
-                    )
-                    == 4
-                )
-
-                propCal = _new_proportions_calibrator()
-                prop = self._solveWithSlotMapping(
-                    propCal=propCal,
-                    skeleton=skeleton,
-                    slotMapping=canonicalSlots,
-                    floorY=floorY,
-                    uNom=uNom,
-                    usingLearnedU=usingLearnedU,
-                    runAssignedSwaps=True,
-                )
-
-                swapCands = list(prop.swapCandidates)
-                snrLr = float(prop.swapSnrLr)
-                lrConf = bool(prop.swapLrConfident)
-
-                summary = self._buildSummaryView(
-                    skeleton=skeleton,
-                    prop=prop,
-                    canonicalSlots=canonicalSlots,
-                    unassignedMappings=[],
-                    swapCandidates=swapCands,
-                    snrLr=snrLr,
-                    lrConfident=lrConf,
-                    extraMsg=None,
-                )
-                self._lastSummary = summary
-
-                if not prop.ok:
-                    self._lastError = prop.message
-                    self._captureState = SetupState.ERROR
-                    self._clearPendingSolve()
-                    self._releaseCaptureFrames()
-                    return self.snapshot(skeleton)
-
-                self._pendingPropCal = propCal
-                self._pendingProp = prop
-                self._pendingAutoId = None
-                self._pendingSwapCandidates = swapCands
-                self._pendingCanonicalSlots = canonicalSlots
-                self._lastError = None
-                self._captureState = SetupState.SOLVED
-                return self.snapshot(skeleton)
+                        pref = f"Found {k} unassigned IMUs." if self._snap_unassigned == k else f"Found {k} IMUs ({self._snap_unassigned} unassigned)."
+                        return self._fail_stop(skeleton, f"{pref} Assign Foot / extra trackers first (or turn them off during Blind Auto-ID); Blind Auto-ID identifies 6, 7, or 9 core body IMUs." if (k == 8 or k > 9) else f"Blind Auto-ID requires 6, 7, or 9 connected physical body IMUs (found {k}).")
+                    from shark_py.shark.blind_tracker_auto_id import BlindTrackerAutoId, SwapCandidate
+                    fr2, a3 = buf.fresh_per_slot[:n, :k], np.abs(buf.a_raw[:n, :k]); acc_fr = fr2 & (np.where(fr2[:, :, None] & np.isfinite(a3), a3, 0.0).max(axis=(0, 2))[None, :] >= 0.05)
+                    auto_id = BlindTrackerAutoId.solveFromCapture(n=n, k=k, tSec=buf.t_sec[:n], ph=buf.hmd_pos[:n], hmdRot=buf.hmd_rot[:n], qBlind=buf.q_raw[:n, :k], aBlind=buf.a_raw[:n, :k], freshBlind=acc_fr, hasHandL=buf.has_hand_l[:n], handPosL=buf.hand_pos_l[:n], hasHandR=buf.has_hand_r[:n], handPosR=buf.hand_pos_r[:n], yFloorM=0.0, assignedRoles=None)
+                    if not auto_id.ok: return self._fail_stop(skeleton, auto_id.promptMessage or "Unable to identify tracker roles from capture.")
+                    canon = np.asarray(auto_id.predictedRoles[:k], np.int32).copy(); swaps = self._build_mixed_swaps(auto_id, canon, BlindTrackerAutoId, SwapCandidate); pcal = PhysicsProportionsCalibrator(); prop = self._solve_mapped(pcal, skeleton, canon, 0.0, u_nom, False, False); lr_c = bool(auto_id.lrConfident)
+                    self._last_summary = self._build_summary(skeleton, prop, canon, self._build_unassigned_mappings(auto_id, False, BlindTrackerAutoId), swaps, float(auto_id.snrLr), lr_c, None if lr_c else f"Low turn excitation (SNR_LR={auto_id.snrLr:.1f}): torso confident; take 2 steps or turn slightly to confirm L/R limbs.")
+                    return self._finish_solve(skeleton, pcal, prop, auto_id, swaps, canon)
+                pmask = sum((1 << s) for s in {int(x) for x in self._initial_slots if 0 <= int(x) < NUM_IMUS}); has_hip = (pmask & (1 << SLOT_HIP)) != 0
+                if (not has_hip and (pmask & (1 << SLOT_WAIST)) == 0) or ((pmask & _REQ_NON_PELVIS_MASK) != _REQ_NON_PELVIS_MASK): return self._fail_stop(skeleton, "First-Time Setup requires Hip/Waist, Chest, and all 4 leg trackers (6T/7T/9T) connected and assigned.")
+                canon = self._initial_slots.copy() if has_hip else np.where(self._initial_slots == SLOT_WAIST, SLOT_HIP, self._initial_slots).astype(np.int32)
+                ws = bool(getattr(trackerPositionEstimator, "warm_started", getattr(trackerPositionEstimator, "warmStarted", False)))
+                pcal = PhysicsProportionsCalibrator(); prop = self._solve_mapped(pcal, skeleton, canon, 0.0, u_nom, sum(1 for i in range(4) if (_ocall(trackerPositionEstimator, "is_edge_green", "isEdgeGreen", 2 + i) or ws)) == 4, True); swaps = list(prop.swapCandidates)
+                self._last_summary = self._build_summary(skeleton, prop, canon, [], swaps, float(prop.swapSnrLr), bool(prop.swapLrConfident), None); return self._finish_solve(skeleton, pcal, prop, None, swaps, canon)
             finally:
-                canReSolve = (self._captureState == SetupState.SOLVED) and (
-                    self._snapUnassignedCount > 0 or len(self._pendingSwapCandidates) > 0
-                )
-                if not canReSolve:
-                    if self._captureState == SetupState.CAPTURING:
-                        if self._lastError is None:
-                            self._lastError = (
-                                "First-time setup calibration failed unexpectedly."
-                            )
-                        self._captureState = SetupState.ERROR
-                        self._clearPendingSolve()
-                    self._releaseCaptureFrames()
-
-    # ------------------------------------------------------------------
-    # Apply (FirstTimeSetupCalibrator.kt:744-1015)
-    # ------------------------------------------------------------------
-
-    def apply(
-        self,
-        skeleton: HumanSkeleton,
-        trackerPositionEstimator: OnlineTrackerPositionEstimator,
-        applyMounting: bool = True,
-        applySwaps: Optional[bool] = None,
-        onMountingApplied: Optional[Callable[[], None]] = None,
-        onNoMountingApplied: Optional[Callable[[], None]] = None,
-    ) -> None:
+                if not ((self._capture_state == SetupState.SOLVED) and (self._snap_unassigned > 0 or len(self._pending_swaps) > 0)):
+                    if self._capture_state == SetupState.CAPTURING: self._last_error, self._capture_state = (self._last_error or "First-time setup calibration failed unexpectedly."), SetupState.ERROR; self._clear_pending()
+                    self._release_frames()
+    def _finish_solve(self, skel, pcal, prop, auto_id, swaps, canon) -> FirstTimeSetupView:
+        if not prop.ok: self._last_error, self._capture_state = prop.message, SetupState.ERROR; self._clear_pending(); self._release_frames(); return self.snapshot(skel)
+        self._pending_cal, self._pending_prop, self._pending_auto_id, self._pending_swaps, self._pending_canon_slots, self._last_error, self._capture_state = pcal, prop, auto_id, swaps, canon, None, SetupState.SOLVED; return self.snapshot(skel)
+    def apply(self, skeleton: HumanSkeleton, trackerPositionEstimator: Any, applyMounting: bool = True, applySwaps: Optional[bool] = None, onMountingApplied: Optional[Callable[[], None]] = None, onNoMountingApplied: Optional[Callable[[], None]] = None) -> None:
         with self._lock:
-            if self._captureState != SetupState.SOLVED:
-                return
-            curCal = self._pendingPropCal
-            curProp = self._pendingProp
-            curSummary = self._lastSummary
-            if (
-                curCal is None
-                or curProp is None
-                or curSummary is None
-                or not curProp.ok
-            ):
-                self.cancel()
-                return
-
+            if self._capture_state != SetupState.SOLVED: return
+            cur_cal, cur_prop, cur_sum = self._pending_cal, self._pending_prop, self._last_summary
+            if cur_cal is None or cur_prop is None or cur_sum is None or not cur_prop.ok: self.cancel(); return
             try:
-                doSwaps = (
-                    curSummary.defaultApplySwaps
-                    if applySwaps is None
-                    else bool(applySwaps)
-                )
-                autoId = self._pendingAutoId
-                targetSlots = self._pendingCanonicalSlots.copy()
-                modifiedTrackers: list[Tracker] = []
-
-                if autoId is not None:
-                    # Mixed or blind unassigned mode
-                    finalAssign = np.full(self._kTotal, -1, dtype=np.int32)
-                    occupiedByKeptPre = np.zeros(IkDefaults.NUM_IMUS, dtype=np.bool_)
-                    equiv6TWaistAsHip = (
-                        self._kTotal == 6 and not self._hasPreAssignedHip()
-                    )
-
-                    if doSwaps:
-                        # Apply confident pre-assigned corrections and assign unassigned
-                        for bi in range(self._kTotal):
-                            initR = int(self._initialSlots[bi])
-                            predR = int(autoId.predictedRoles[bi])
-                            tier = autoId.boneTiers[bi]
-                            if initR >= 0:
-                                usePred = self._isConfidentRoleDisagreement(
-                                    initR, predR, autoId
-                                )
-                                finalAssign[bi] = predR if usePred else initR
-                                occupiedByKeptPre[int(finalAssign[bi])] = True
-                            else:
-                                canAssign = (
-                                    self._isTorsoTier(tier)
-                                    or bool(autoId.lrConfident)
-                                    or doSwaps
-                                )
-                                if canAssign:
-                                    finalAssign[bi] = predR
-
-                        # Guard against collisions if one pre-assigned tracker kept
-                        # initR on non-confident L/R
-                        usedMask = np.zeros(IkDefaults.NUM_IMUS, dtype=np.bool_)
-                        for bi in range(self._kTotal):
-                            s = int(finalAssign[bi])
-                            if self._initSlotKept(bi, s):
-                                usedMask[s] = True
-                                if equiv6TWaistAsHip and s == IkDefaults.IMU_WAIST:
-                                    usedMask[IkDefaults.IMU_HIP] = True
-                        for bi in range(self._kTotal):
-                            if int(self._initialSlots[bi]) >= 0 and not self._initSlotKept(
-                                bi, int(finalAssign[bi])
-                            ):
-                                s = int(finalAssign[bi])
-                                if s >= 0 and bool(usedMask[s]):
-                                    finalAssign[bi] = int(self._initialSlots[bi])
-                                finalS = int(finalAssign[bi])
-                                if finalS >= 0:
-                                    usedMask[finalS] = True
-                                    if (
-                                        equiv6TWaistAsHip
-                                        and finalS == IkDefaults.IMU_WAIST
-                                    ):
-                                        usedMask[IkDefaults.IMU_HIP] = True
-                        for bi in range(self._kTotal):
-                            if int(self._initialSlots[bi]) < 0:
-                                s = int(finalAssign[bi])
-                                if s >= 0 and bool(usedMask[s]):
-                                    finalAssign[bi] = self._findFreeRoleForTier(
-                                        autoId.boneTiers[bi], usedMask
-                                    )
-                                if int(finalAssign[bi]) >= 0:
-                                    usedMask[int(finalAssign[bi])] = True
-                    else:
-                        # Keep all pre-assigned trackers at initial slots;
-                        # assign confident unassigned trackers
-                        usedMask = np.zeros(IkDefaults.NUM_IMUS, dtype=np.bool_)
-                        for bi in range(self._kTotal):
-                            initR = int(self._initialSlots[bi])
-                            if initR >= 0:
-                                finalAssign[bi] = initR
-                                usedMask[initR] = True
-                                if equiv6TWaistAsHip and initR == IkDefaults.IMU_WAIST:
-                                    usedMask[IkDefaults.IMU_HIP] = True
-                        for bi in range(self._kTotal):
-                            if int(self._initialSlots[bi]) < 0:
-                                tier = autoId.boneTiers[bi]
-                                canAssign = self._isTorsoTier(tier) or bool(
-                                    autoId.lrConfident
-                                )
-                                if canAssign:
-                                    s = int(autoId.predictedRoles[bi])
-                                    if bool(usedMask[s]):
-                                        s = self._findFreeRoleForTier(tier, usedMask)
-                                    finalAssign[bi] = s
-                                    if s >= 0:
-                                        usedMask[s] = True
-
-                    finalHasHip = bool(np.any(finalAssign == IkDefaults.IMU_HIP))
-                    for bi in range(self._kTotal):
-                        target = int(finalAssign[bi])
-                        tr = self._capturedTrackers[bi]
-                        if target >= 0 and target != int(self._initialSlots[bi]):
-                            tr.trackerPosition = self.trackerPositionForSlot(target)
-                            modifiedTrackers.append(tr)
-                        canonicalTarget = (
-                            IkDefaults.IMU_HIP
-                            if (not finalHasHip and target == IkDefaults.IMU_WAIST)
-                            else target
-                        )
-                        targetSlots[bi] = (
-                            canonicalTarget
-                            if canonicalTarget >= 0
-                            else int(self._pendingCanonicalSlots[bi])
-                        )
-                else:
-                    # All IMUs already assigned
-                    targetSlots[:] = self._pendingCanonicalSlots
-                    if doSwaps and len(self._pendingSwapCandidates) > 0:
-                        swappedSlot = np.zeros(IkDefaults.NUM_IMUS, dtype=np.bool_)
-                        legHalfSwapped = False
-                        for cand in self._pendingSwapCandidates:
-                            ra = int(cand.roleA)
-                            rb = int(cand.roleB)
-                            if not (
-                                0 <= ra < IkDefaults.NUM_IMUS
-                                and 0 <= rb < IkDefaults.NUM_IMUS
-                            ):
-                                continue
-                            if bool(swappedSlot[ra]) or bool(swappedSlot[rb]):
-                                continue
-                            isSingleLegPair = (
-                                ra == IkDefaults.IMU_L_THIGH
-                                and rb == IkDefaults.IMU_R_THIGH
-                            ) or (
-                                ra == IkDefaults.IMU_L_SHIN
-                                and rb == IkDefaults.IMU_R_SHIN
-                            )
-                            if (
-                                isSingleLegPair
-                                and legHalfSwapped
-                                and not cand.reason.startswith("Paired full-leg")
-                            ):
-                                continue
-                            biA = self._indexOfSlot(targetSlots, ra)
-                            biB = self._indexOfSlot(targetSlots, rb)
-                            if biA < 0 or biB < 0 or biA == biB:
-                                continue
-                            trA = self._capturedTrackers[biA]
-                            trB = self._capturedTrackers[biB]
-                            posA = trA.trackerPosition
-                            posB = trB.trackerPosition
-                            trA.trackerPosition = posB
-                            trB.trackerPosition = posA
-                            targetSlots[biA] = rb
-                            targetSlots[biB] = ra
-                            swappedSlot[ra] = True
-                            swappedSlot[rb] = True
-                            if isSingleLegPair:
-                                legHalfSwapped = True
-                            modifiedTrackers.append(trA)
-                            modifiedTrackers.append(trB)
-
-                # Sync skeleton synchronously and persist tracker assignments if VRServer active
-                if len(modifiedTrackers) > 0:
-                    hpm = getattr(skeleton, "humanPoseManager", None)
-                    srv = getattr(hpm, "server", None) if hpm is not None else None
-                    hrr = getattr(skeleton, "highRateRecorder", None)
-                    fb = (
-                        getattr(hrr, "fallbackTrackersOverride", None)
-                        if hrr is not None
-                        else None
-                    )
-                    srv_all = getattr(srv, "allTrackers", None) if srv is not None else None
-                    if srv_all is not None:
-                        syncList = srv_all
-                    elif fb is not None:
-                        syncList = fb
-                    else:
-                        syncList = self.collectAllTrackersForSync(
-                            skeleton, self._snapshotPoolTrackers
-                        )
-                    skeleton.setTrackersFromList(syncList)
-                    if srv is not None:
-                        srv_hpm = getattr(srv, "humanPoseManager", None)
-                        cfg_mgr = getattr(srv, "configManager", None)
-                        vr_cfg = (
-                            getattr(cfg_mgr, "vrConfig", None)
-                            if cfg_mgr is not None
-                            else None
-                        )
-                        for tr in modifiedTrackers:
-                            if srv_hpm is not None and hasattr(srv_hpm, "trackerUpdated"):
-                                srv_hpm.trackerUpdated(tr)
-                            if vr_cfg is not None and hasattr(vr_cfg, "writeTrackerConfig"):
-                                vr_cfg.writeTrackerConfig(tr)
-                        if hasattr(srv, "refreshTrackersDriftCompensationEnabled"):
-                            srv.refreshTrackersDriftCompensationEnabled()
-                        if cfg_mgr is not None and hasattr(cfg_mgr, "saveConfig"):
-                            cfg_mgr.saveConfig()
-                        if hasattr(srv, "updateSkeletonModel"):
-                            srv.updateSkeletonModel()
-
-                # Re-solve proportions + mounting + zpSVF4 warm-start whenever slots
-                # changed from stop's canonical order
-                needReSolve = (len(modifiedTrackers) > 0) and (
-                    not np.array_equal(targetSlots, self._pendingCanonicalSlots)
-                )
-                if needReSolve:
-                    if (
-                        self._capBuf is None
-                        or self._capBuf.tSec is None
-                        or self._capBuf.count <= 0
-                    ):
-                        self._lastError = "Capture buffers unavailable for re-solve."
-                        self._captureState = SetupState.ERROR
-                        return
-                    # Step 2 confirms VR floor is properly calibrated, so ignore stale
-                    # pre-reset legTweaks.floorLevel (Kotlin L944-945).
-                    floorY = 0.0
-                    uNom = self._buildUNomPriors(
-                        trackerPositionEstimator, useLearned=False
-                    )
-                    reCal = _new_proportions_calibrator()
-                    reProp = self._solveWithSlotMapping(
-                        propCal=reCal,
-                        skeleton=skeleton,
-                        slotMapping=targetSlots,
-                        floorY=floorY,
-                        uNom=uNom,
-                        usingLearnedU=False,
-                        runAssignedSwaps=False,
-                        releaseBufAfterExtract=True,
-                    )
-                    if not reProp.ok:
-                        self._lastError = reProp.message
-                        self._lastSummary = self._buildSummaryView(
-                            skeleton=skeleton,
-                            prop=reProp,
-                            canonicalSlots=targetSlots,
-                            unassignedMappings=self._buildMappingsAfterApply(autoId),
-                            swapCandidates=(
-                                [] if doSwaps else self._pendingSwapCandidates
-                            ),
-                            snrLr=curSummary.snrLr,
-                            lrConfident=curSummary.lrConfident,
-                            extraMsg=None,
-                        )
-                        self._captureState = SetupState.ERROR
-                        return
-                    effectiveCal = reCal
-                    effectiveProp = reProp
-                else:
-                    effectiveCal = curCal
-                    effectiveProp = curProp
-
-                warmStart = effectiveProp.solvedStrapWarmStart
-                applied = effectiveCal.applyLastProposal(
-                    skeleton, applyMounting=applyMounting
-                )
-                if applied:
-                    trackerPositionEstimator.setNominalPriorsFromSkeleton(skeleton)
-                    if applyMounting and effectiveProp.mountingAvailable:
-                        if warmStart is not None and len(warmStart) > 0:
-                            trackerPositionEstimator.loadWarmStartDoubleArrays(
-                                warmStart
-                            )
-                            trackerPositionEstimator.captureCurrentMountRotFix(
-                                skeleton
-                            )
-                        if onMountingApplied is not None:
-                            onMountingApplied()
-                    else:
-                        if onNoMountingApplied is not None:
-                            onNoMountingApplied()
-
-                keepExtra = (
-                    curSummary.message
-                    if (
-                        not curSummary.lrConfident
-                        and autoId is not None
-                        and not doSwaps
-                    )
-                    else None
-                )
-                self._lastSummary = self._buildSummaryView(
-                    skeleton=skeleton,
-                    prop=effectiveProp,
-                    canonicalSlots=targetSlots,
-                    unassignedMappings=self._buildMappingsAfterApply(autoId),
-                    swapCandidates=[] if doSwaps else self._pendingSwapCandidates,
-                    snrLr=curSummary.snrLr,
-                    lrConfident=curSummary.lrConfident,
-                    extraMsg=keepExtra,
-                )
-                self._lastError = None
-                self._captureState = SetupState.IDLE
-            except Exception as t:
-                self._lastError = (
-                    str(t) or f"First-time setup apply failed ({type(t).__name__})."
-                )
-                self._captureState = SetupState.ERROR
-                raise
-            finally:
-                self._clearPendingSolve()
-                self._releaseCaptureFrames()
-
-    # ------------------------------------------------------------------
-    # Snapshot (FirstTimeSetupCalibrator.kt:1017-1051)
-    # ------------------------------------------------------------------
-
+                do_swaps, auto_id, target, modified, auto_cls = (cur_sum.defaultApplySwaps if applySwaps is None else bool(applySwaps)), self._pending_auto_id, self._pending_canon_slots.copy(), [], None
+                if auto_id is not None:
+                    from shark_py.shark.blind_tracker_auto_id import BlindTrackerAutoId as auto_cls
+                    self._apply_auto_id_slots(auto_id, auto_cls, do_swaps, target, modified)
+                elif do_swaps and self._pending_swaps: self._apply_assigned_swaps(target, modified)
+                if modified: self._sync_modified_trackers(skeleton, modified)
+                eff_cal, eff_prop = cur_cal, cur_prop
+                if modified and not np.array_equal(target, self._pending_canon_slots):
+                    if self._cap_buf is None or self._cap_buf.t_sec is None or self._cap_buf.count <= 0: self._last_error, self._capture_state = "Capture buffers unavailable for re-solve.", SetupState.ERROR; return
+                    from shark_py.shark.calib_proportions import PhysicsProportionsCalibrator
+                    eff_cal = PhysicsProportionsCalibrator(); eff_prop = self._solve_mapped(eff_cal, skeleton, target, 0.0, _build_u_nom(trackerPositionEstimator, False), False, False, release_after=True)
+                    if not eff_prop.ok: self._last_error, self._capture_state = eff_prop.message, SetupState.ERROR; self._last_summary = self._build_summary(skeleton, eff_prop, target, self._build_unassigned_mappings(auto_id, True, auto_cls) if auto_id else [], [] if do_swaps else self._pending_swaps, cur_sum.snrLr, cur_sum.lrConfident, None); return
+                warm = eff_prop.solvedStrapWarmStart
+                if eff_cal.applyLastProposal(skeleton, applyMounting=applyMounting):
+                    _ocall(trackerPositionEstimator, "set_nominal_priors_from_skeleton", "setNominalPriorsFromSkeleton", skeleton)
+                    if applyMounting and eff_prop.mountingAvailable:
+                        if warm is not None and len(warm) > 0: _ocall(trackerPositionEstimator, "load_warm_start_per_edge_guarded", "loadWarmStartDoubleArrays", warm); _ocall(trackerPositionEstimator, "capture_current_mount_rot_fix", "captureCurrentMountRotFix", skeleton)
+                        if onMountingApplied is not None: onMountingApplied()
+                    elif onNoMountingApplied is not None: onNoMountingApplied()
+                keep = cur_sum.message if (not cur_sum.lrConfident and auto_id is not None and not do_swaps) else None
+                self._last_summary = self._build_summary(skeleton, eff_prop, target, self._build_unassigned_mappings(auto_id, True, auto_cls) if auto_id else [], [] if do_swaps else self._pending_swaps, cur_sum.snrLr, cur_sum.lrConfident, keep); self._last_error, self._capture_state = None, SetupState.IDLE
+            except Exception as exc: self._last_error, self._capture_state = (str(exc) or f"First-time setup apply failed ({type(exc).__name__})."), SetupState.ERROR; raise
+            finally: self._clear_pending(); self._release_frames()
+    def _apply_auto_id_slots(self, auto_id, auto_cls, do_swaps: bool, target: np.ndarray, modified: list[Tracker]) -> None:
+        k, fa, used, init = self._k_total, np.full(self._k_total, -1, np.int32), np.zeros(NUM_IMUS, bool), [int(x) for x in self._initial_slots]
+        eq6 = (k == 6) and (SLOT_HIP not in init)
+        def _mark(s): used[s] = True; used[SLOT_HIP] = True if (eq6 and s == SLOT_WAIST) else used[SLOT_HIP]
+        def _free(tier): return next((s for s in _TIER_SLOTS.get(getattr(tier, "name", str(tier)), ()) if not used[s]), -1)
+        if do_swaps:
+            for bi in range(k): ir, pr = init[bi], int(auto_id.predictedRoles[bi]); fa[bi] = (pr if self._is_conf_disagree(ir, pr, auto_id, auto_cls) else ir) if ir >= 0 else pr
+            for bi in range(k):
+                if init[bi] >= 0 and int(fa[bi]) == init[bi]: _mark(int(fa[bi]))
+            for bi in range(k):
+                if init[bi] >= 0 and int(fa[bi]) != init[bi]: s = init[bi] if (int(fa[bi]) >= 0 and used[int(fa[bi])]) else int(fa[bi]); fa[bi] = s; (_mark(s) if s >= 0 else None)
+            for bi in range(k):
+                if init[bi] < 0 and int(fa[bi]) >= 0: s = _free(auto_id.boneTiers[bi]) if used[int(fa[bi])] else int(fa[bi]); fa[bi] = s; (used.__setitem__(s, True) if s >= 0 else None)
+        else:
+            for bi in range(k):
+                if init[bi] >= 0: fa[bi] = init[bi]; _mark(init[bi])
+            for bi in range(k):
+                if init[bi] < 0 and (auto_id.boneTiers[bi].name in _TORSO_TIERS or bool(auto_id.lrConfident)): s = int(auto_id.predictedRoles[bi]); s = _free(auto_id.boneTiers[bi]) if used[s] else s; fa[bi] = s; (used.__setitem__(s, True) if s >= 0 else None)
+        has_hip = bool(np.any(fa == SLOT_HIP))
+        for bi in range(k):
+            t, tr = int(fa[bi]), self._captured_trackers[bi]; ct = SLOT_HIP if (not has_hip and t == SLOT_WAIST) else t; target[bi] = ct if ct >= 0 else int(self._pending_canon_slots[bi])
+            if t >= 0 and t != init[bi]: _set_tpos(tr, self.trackerPositionForSlot(t)); modified.append(tr)
+    def _apply_assigned_swaps(self, target: np.ndarray, modified: list[Tracker]) -> None:
+        swapped, leg_half = np.zeros(NUM_IMUS, bool), False
+        for c in self._pending_swaps:
+            ra, rb = int(c.roleA), int(c.roleB); is_leg = (ra == SLOT_L_TH and rb == SLOT_R_TH) or (ra == SLOT_L_SH and rb == SLOT_R_SH)
+            if not (0 <= ra < NUM_IMUS and 0 <= rb < NUM_IMUS) or swapped[ra] or swapped[rb] or (is_leg and leg_half and not c.reason.startswith("Paired full-leg")): continue
+            ma, mb = np.nonzero(target == ra)[0], np.nonzero(target == rb)[0]
+            if ma.size == 0 or mb.size == 0 or int(ma[0]) == int(mb[0]): continue
+            ia, ib = int(ma[0]), int(mb[0]); ta, tb = self._captured_trackers[ia], self._captured_trackers[ib]; pa, pb = _tpos(ta), _tpos(tb)
+            _set_tpos(ta, pb); _set_tpos(tb, pa); target[ia], target[ib], swapped[ra], swapped[rb], leg_half = rb, ra, True, True, (leg_half or is_leg); modified.extend((ta, tb))
+    def _sync_modified_trackers(self, skel: HumanSkeleton, modified: list[Tracker]) -> None:
+        srv, pool = _resolve_pool(skel); (skel.set_trackers if hasattr(skel, "set_trackers") else skel.setTrackersFromList)(pool if pool is not None else self.collectAllTrackersForSync(skel, self._snapshot_pool))
+        if srv is not None:
+            shpm, cmgr = getattr(srv, "humanPoseManager", None), getattr(srv, "configManager", None); vrc = getattr(cmgr, "vrConfig", None) if cmgr is not None else None
+            for tr in modified:
+                if shpm is not None and hasattr(shpm, "trackerUpdated"): shpm.trackerUpdated(tr)
+                if vrc is not None and hasattr(vrc, "writeTrackerConfig"): vrc.writeTrackerConfig(tr)
+            for obj, fn in ((srv, "refreshTrackersDriftCompensationEnabled"), (cmgr, "saveConfig"), (srv, "updateSkeletonModel")):
+                if obj is not None and hasattr(obj, fn): getattr(obj, fn)()
     def snapshot(self, skeleton: HumanSkeleton) -> FirstTimeSetupView:
         with self._lock:
-            st = self._captureState
-            if st in (SetupState.CAPTURING, SetupState.SOLVED):
-                totalImus = self._kTotal
-                assignedImus = self._snapAssignedCount
-                unassignedImus = self._snapUnassignedCount
-            else:
-                self._scanPhysicalImus(
-                    skeleton, None, None, None, self._liveCountsOut4
-                )
-                totalImus = int(self._liveCountsOut4[0])
-                assignedImus = int(self._liveCountsOut4[1])
-                unassignedImus = int(self._liveCountsOut4[2])
-
-            curFrames = self._capBuf.count if self._capBuf is not None else 0
-            ready = (
-                st == SetupState.CAPTURING
-                and curFrames >= self.READY_MIN_FRAMES
-                and self._lastElapsedSec >= self.READY_MIN_SEC
-            )
-            return FirstTimeSetupView(
-                state=st.name,
-                connectedImuCount=totalImus,
-                assignedImuCount=assignedImus,
-                unassignedImuCount=unassignedImus,
-                elapsedSec=self._lastElapsedSec,
-                frameCount=curFrames,
-                headTurnFrames=self._liveHeadTurnFrames,
-                squatBendFrames=self._liveSquatBendFrames,
-                standLocked=self._liveStandLocked,
-                readyToSolve=ready,
-                errorMessage=self._lastError,
-                summary=self._lastSummary,
-            )
-
-    # ------------------------------------------------------------------
-    # Slot/swap/mapping helpers (FirstTimeSetupCalibrator.kt:1053-1188)
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _indexOfSlot(slots: np.ndarray, role: int) -> int:
-        matches = np.nonzero(slots == role)[0]
-        return int(matches[0]) if matches.size > 0 else -1
-
-    def _initSlotKept(self, bi: int, assignedSlot: int) -> bool:
-        init_s = int(self._initialSlots[bi])
-        return init_s >= 0 and assignedSlot == init_s
-
-    @staticmethod
-    def _findFreeRoleForTier(tier: BoneTier, usedMask: np.ndarray) -> int:
-        if tier == BoneTier.HIP:
-            return IkDefaults.IMU_HIP if not bool(usedMask[IkDefaults.IMU_HIP]) else -1
-        if tier == BoneTier.WAIST:
-            return (
-                IkDefaults.IMU_WAIST if not bool(usedMask[IkDefaults.IMU_WAIST]) else -1
-            )
-        if tier == BoneTier.CHEST:
-            return (
-                IkDefaults.IMU_CHEST if not bool(usedMask[IkDefaults.IMU_CHEST]) else -1
-            )
-        if tier == BoneTier.THIGH:
-            if not bool(usedMask[IkDefaults.IMU_L_THIGH]):
-                return IkDefaults.IMU_L_THIGH
-            if not bool(usedMask[IkDefaults.IMU_R_THIGH]):
-                return IkDefaults.IMU_R_THIGH
-            return -1
-        if tier == BoneTier.SHIN:
-            if not bool(usedMask[IkDefaults.IMU_L_SHIN]):
-                return IkDefaults.IMU_L_SHIN
-            if not bool(usedMask[IkDefaults.IMU_R_SHIN]):
-                return IkDefaults.IMU_R_SHIN
-            return -1
-        if tier == BoneTier.UPPER_ARM:
-            if not bool(usedMask[IkDefaults.IMU_L_UA]):
-                return IkDefaults.IMU_L_UA
-            if not bool(usedMask[IkDefaults.IMU_R_UA]):
-                return IkDefaults.IMU_R_UA
-            return -1
-        return -1
-
-    def _hasPreAssignedHip(self) -> bool:
-        return bool(np.any(self._initialSlots == IkDefaults.IMU_HIP))
-
-    def _isEquivalent6TWaistAsHip(self, initSlot: int, predSlot: int) -> bool:
-        return (
-            self._kTotal == 6
-            and not self._hasPreAssignedHip()
-            and initSlot == IkDefaults.IMU_WAIST
-            and predSlot == IkDefaults.IMU_HIP
-        )
-
-    def _isConfidentRoleDisagreement(
-        self,
-        initSlot: int,
-        predSlot: int,
-        autoId: AutoIdResult,
-    ) -> bool:
-        if initSlot == predSlot or self._isEquivalent6TWaistAsHip(initSlot, predSlot):
-            return False
-        initTier = BlindTrackerAutoId.roleToBoneTier(initSlot)
-        predTier = BlindTrackerAutoId.roleToBoneTier(predSlot)
-        if (
-            initTier != predTier
-            or self._isTorsoSlot(initSlot)
-            or self._isTorsoSlot(predSlot)
-        ):
-            return True
-        if initTier in (BoneTier.THIGH, BoneTier.SHIN):
-            return bool(autoId.lrConfident)
-        if initTier == BoneTier.UPPER_ARM:
-            return bool(autoId.lrConfident) or bool(autoId.armLrConfident)
-        return False
-
-    def _buildMixedSwapCandidates(
-        self,
-        autoId: AutoIdResult,
-        canonicalSlots: np.ndarray,
-    ) -> list[SwapCandidate]:
-        if self._snapAssignedCount == 0:
-            return []
-        out: list[SwapCandidate] = []
-        seenPairs: set[int] = set()
-        for bi in range(self._kTotal):
-            initR = int(self._initialSlots[bi])
-            if initR < 0:
+            st, nf = self._capture_state, (self._cap_buf.count if self._cap_buf is not None else 0)
+            tot, ass, unass = (self._k_total, self._snap_assigned, self._snap_unassigned) if st in (SetupState.CAPTURING, SetupState.SOLVED) else self._scan_physical_imus(skeleton)[:3]
+            return FirstTimeSetupView(st.name, tot, ass, unass, self._last_elapsed_sec, nf, int(self._st_i[2]), int(self._st_i[3]), bool(self._st_i[4]), st == SetupState.CAPTURING and nf >= self.READY_MIN_FRAMES and self._last_elapsed_sec >= self.READY_MIN_SEC, self._last_error, self._last_summary)
+    def _is_equiv_6t(self, ir: int, pr: int) -> bool: return self._k_total == 6 and not bool(np.any(self._initial_slots == SLOT_HIP)) and ir == SLOT_WAIST and pr == SLOT_HIP
+    def _is_conf_disagree(self, ir: int, pr: int, auto_id, auto_cls) -> bool:
+        if ir == pr or self._is_equiv_6t(ir, pr): return False
+        t0, t1 = auto_cls.roleToBoneTier(ir).name, auto_cls.roleToBoneTier(pr).name
+        return True if (t0 != t1 or ir <= SLOT_CHEST or pr <= SLOT_CHEST) else (bool(auto_id.lrConfident) if t0 in ("THIGH", "SHIN") else ((bool(auto_id.lrConfident) or bool(auto_id.armLrConfident)) if t0 == "UPPER_ARM" else False))
+    def _build_mixed_swaps(self, auto_id, canon: np.ndarray, auto_cls, swap_cls) -> list[Any]:
+        if self._snap_assigned == 0: return []
+        out, seen = [], set()
+        for bi in range(self._k_total):
+            ir, pr = int(self._initial_slots[bi]), int(auto_id.predictedRoles[bi])
+            if ir < 0 or ir == pr or self._is_equiv_6t(ir, pr): continue
+            if not self._is_conf_disagree(ir, pr, auto_id, auto_cls):
+                m = np.nonzero(canon == ir)[0] if int(canon[bi]) != ir else np.empty(0, np.int64)
+                if m.size > 0 and int(m[0]) != bi: canon[int(m[0])], canon[bi] = canon[bi], ir
                 continue
-            predR = int(autoId.predictedRoles[bi])
-            if initR == predR or self._isEquivalent6TWaistAsHip(initR, predR):
-                continue
-            if not self._isConfidentRoleDisagreement(initR, predR, autoId):
-                # Keep pre-assigned L/R when L/R turning confidence is below threshold
-                if int(canonicalSlots[bi]) != initR:
-                    partnerBi = self._indexOfSlot(canonicalSlots, initR)
-                    if partnerBi >= 0 and partnerBi != bi:
-                        canonicalSlots[partnerBi] = canonicalSlots[bi]
-                        canonicalSlots[bi] = initR
-                continue
-            ra = min(initR, predR)
-            rb = max(initR, predR)
-            key = (ra << 8) | rb
-            if key in seenPairs:
-                continue
-            seenPairs.add(key)
-            label = (
-                f"{BlindTrackerAutoId.roleLabel(ra)}"
-                f"<->{BlindTrackerAutoId.roleLabel(rb)}"
-            )
-            reason = f"Auto-ID disagreement (snrLr={autoId.snrLr:.1f})"
-            out.append(SwapCandidate(ra, rb, label, 1.0, reason))
+            ra, rb = (ir, pr) if ir < pr else (pr, ir); key = (ra << 8) | rb
+            if key not in seen: seen.add(key); out.append(swap_cls(ra, rb, f"{auto_cls.roleLabel(ra)}<->{auto_cls.roleLabel(rb)}", 1.0, f"Auto-ID disagreement (snrLr={auto_id.snrLr:.1f})"))
         return out
+    def _build_unassigned_mappings(self, auto_id, applied: bool, auto_cls) -> list[UnassignedMappingView]:
+        return [UnassignedMappingView(int(self._captured_trackers[bi].id), str(self._captured_trackers[bi].name), auto_cls.roleLabel(int(auto_id.predictedRoles[bi])), int(auto_id.predictedRoles[bi]), self.trackerPositionForSlot(int(auto_id.predictedRoles[bi])).name, auto_id.boneTiers[bi].name, (auto_id.boneTiers[bi].name in _TORSO_TIERS or bool(auto_id.lrConfident)), bool(applied and _tpos(self._captured_trackers[bi]) not in (None, TrackerPosition.NONE))) for bi in range(self._k_total) if int(self._initial_slots[bi]) < 0]
+    def _solve_mapped(self, pcal, skel: HumanSkeleton, smap: np.ndarray, floor_y: float, u_nom: np.ndarray, use_l: bool, run_swaps: bool, release_after: bool = False) -> Any:
+        buf = self._cap_buf; assert buf is not None
+        if (not release_after) and buf.count > self.MAX_RETAINED_SOLVE_FRAMES: buf.compact_half_in_place()
+        n = buf.count; t_s, hp, hr, hl, hrl, pl, rl, nl, hrf, hrr, pr, rr, nr = buf.t_sec[:n], buf.hmd_pos[:n], buf.hmd_rot[:n], buf.has_hand_l[:n], buf.has_hand_rot_l[:n], buf.hand_pos_l[:n], buf.hand_rot_l[:n], buf.hand_need_reset_l[:n], buf.has_hand_r[:n], buf.has_hand_rot_r[:n], buf.hand_pos_r[:n], buf.hand_rot_r[:n], buf.hand_need_reset_r[:n]
+        cm, fm, qc, ac = _pack_canonical(buf, n, self._k_total, smap)
+        if release_after: self._release_frames()
+        return pcal.solveFromCanonicalArrays(nFrames=n, tSec=t_s, hmdPosArr=hp, hmdRotArr=hr, connMaskArr=cm, freshMaskArr=fm, qRawArr=qc, aRawArr=ac, hasHandLArr=hl, hasHandRotLArr=hrl, handPosLArr=pl, handRotLArr=rl, handNeedRstLArr=nl, hasHandRArr=hrf, hasHandRotRArr=hrr, handPosRArr=pr, handRotRArr=rr, handNeedRstRArr=nr, armsCopy=[self._pending_arms_mode] * NUM_IMUS, hpm=getattr(skel, "humanPoseManager", skel), yFloorM=floor_y, uNomPriors=u_nom, usingLearnedU=use_l, liveHeadTurnCount=int(self._st_i[2]), liveSquatBendCount=int(self._st_i[3]), runAssignedSwaps=run_swaps)
+    def _build_summary(self, skel: HumanSkeleton, prop, canon: np.ndarray, unass: list[UnassignedMappingView], swaps: list[Any], snr_lr: float, lr_c: bool, extra: Optional[str]) -> SetupSummaryView:
+        hw, hla, hra = bool(np.any(canon == SLOT_WAIST)), bool(np.any(canon == SLOT_L_UA)), bool(np.any(canon == SLOT_R_UA))
+        tot_edges, ready_edges, warm = (2 if hw else 1) + 4 + int(hla) + int(hra), 0, prop.solvedStrapWarmStart
+        if prop.ok and warm is not None and len(warm) > 0:
+            from shark_py.shark.otpe import OnlineTrackerPositionEstimator
+            est, pm, hpm = OnlineTrackerPositionEstimator(), prop.proposedMeters, getattr(skel, "humanPoseManager", None)
+            def _off(k): return float(pm[k]) if k in pm else (float(hpm.getOffset(k)) if (hpm is not None and hasattr(hpm, "getOffset")) else float(skel.offsets[int(k)]))
+            _ocall(est, "set_active_topology", "setActiveTopology", hw, hla, hra); _ocall(est, "set_nominal_priors", "setNominalPriors", _off(SkeletonConfigOffsets.UPPER_CHEST), _off(SkeletonConfigOffsets.CHEST), _off(SkeletonConfigOffsets.WAIST), _off(SkeletonConfigOffsets.HIP), _off(SkeletonConfigOffsets.UPPER_LEG), _off(SkeletonConfigOffsets.LOWER_LEG), _off(SkeletonConfigOffsets.UPPER_ARM), _off(SkeletonConfigOffsets.HIPS_WIDTH), _off(SkeletonConfigOffsets.SHOULDERS_WIDTH), True)
+            ready_edges = int(_ocall(est, "load_warm_start_per_edge_guarded", "loadWarmStartDoubleArrays", warm))
+        msg = prop.message if (extra is None or not extra.strip()) else f"{prop.message}; {extra}"
+        return SetupSummaryView(bool(prop.ok), str(msg), float(prop.eyeHeightCm), float(prop.estimatedFullHeightCm), float(prop.footSlideOldCm), float(prop.footSlideNewCm), int(prop.mountingAppliedCount), int(prop.mountingTotalCount), str(prop.mountingSummary), ready_edges, tot_edges, bool(prop.armsSolved), str(prop.armSummary), bool(prop.floorMismatchDetected), float(prop.estimatedFloorOffsetCm), len(unass), unass, len(swaps) > 0, float(snr_lr), bool(lr_c), float(snr_lr) >= self.SNR_LR_CONFIDENT, swaps, list(prop.diffs))
+    def _fail_stop(self, skeleton: HumanSkeleton, msg: str) -> FirstTimeSetupView:
+        self._last_error, self._capture_state = msg, SetupState.ERROR; self._last_summary = SetupSummaryView(False, msg, 0.0, 0.0, 0.0, 0.0, 0, 0, "", 0, 0, False, "", False, 0.0, self._snap_unassigned, [], False, 0.0, False, False, [], [])
+        self._clear_pending(); self._release_frames(); return self.snapshot(skeleton)
 
-    def _buildUnassignedMappings(
-        self,
-        autoId: AutoIdResult,
-        assignedApplied: bool,
-    ) -> list[UnassignedMappingView]:
-        out: list[UnassignedMappingView] = []
-        for bi in range(self._kTotal):
-            if int(self._initialSlots[bi]) >= 0:
-                continue
-            tr = self._capturedTrackers[bi]
-            role = int(autoId.predictedRoles[bi])
-            tier = autoId.boneTiers[bi]
-            conf = self._isTorsoTier(tier) or bool(autoId.lrConfident)
-            out.append(
-                UnassignedMappingView(
-                    trackerId=int(tr.id),
-                    trackerName=str(tr.name),
-                    predictedRole=BlindTrackerAutoId.roleLabel(role),
-                    predictedRoleIndex=role,
-                    bodyPart=self.trackerPositionForSlot(role).name,
-                    boneTier=tier.name,
-                    confident=conf,
-                    assigned=bool(assignedApplied and not _is_unassigned_pos(tr.trackerPosition)),
-                )
-            )
-        return out
-
-    def _buildMappingsAfterApply(
-        self,
-        autoId: Optional[AutoIdResult],
-    ) -> list[UnassignedMappingView]:
-        if autoId is None:
-            return []
-        return self._buildUnassignedMappings(autoId, assignedApplied=True)
-
-    @staticmethod
-    def _buildUNomPriors(
-        est: OnlineTrackerPositionEstimator,
-        useLearned: bool,
-    ) -> np.ndarray:
-        nEdges = OnlineTrackerPositionEstimator.NUM_EDGES
-        out = np.zeros((nEdges, 6), dtype=np.float64)
-        for e in range(nEdges):
-            if useLearned and (2 <= e <= 5) and (est.isEdgeGreen(e) or est.warmStarted):
-                est.copyEdgeU(e, out[e])
-            else:
-                est.copyEdgePrior(e, out[e])
-        return out
-
-    # ------------------------------------------------------------------
-    # Vectorized canonical SoA packing & proportions solve (L1190-1299)
-    # ------------------------------------------------------------------
-
-    def _packCanonicalFromBuffer(
-        self,
-        buf: IkCaptureBuffer,
-        nFrames: int,
-        slotMapping: np.ndarray,
-        connMaskArr: np.ndarray,
-        freshMaskArr: np.ndarray,
-        qCanon: np.ndarray,
-        aCanon: np.ndarray,
-    ) -> None:
-        assert buf.connPerSlot is not None
-        assert buf.freshPerSlot is not None
-        assert buf.qRaw is not None
-        assert buf.aRaw is not None
-
-        connMaskArr[:nFrames] = 0
-        freshMaskArr[:nFrames] = 0
-        qCanon3d = qCanon[: nFrames * 36].reshape(nFrames, IkDefaults.NUM_IMUS, 4)
-        qCanon3d[:, :, :3] = 0.0
-        qCanon3d[:, :, 3] = 1.0
-        aCanon3d = aCanon[: nFrames * 27].reshape(nFrames, IkDefaults.NUM_IMUS, 3)
-        aCanon3d[:, :, :] = 0.0
-
-        if nFrames <= 0 or self._kTotal <= 0:
-            return
-
-        kAlloc = buf.kAlloc
-        bConn2d = buf.connPerSlot[: nFrames * kAlloc].reshape(nFrames, kAlloc)
-        bFresh2d = buf.freshPerSlot[: nFrames * kAlloc].reshape(nFrames, kAlloc)
-        bQ3d = buf.qRaw[: nFrames * kAlloc * 4].reshape(nFrames, kAlloc, 4)
-        bA3d = buf.aRaw[: nFrames * kAlloc * 3].reshape(nFrames, kAlloc, 3)
-
-        cm = connMaskArr[:nFrames]
-        fm = freshMaskArr[:nFrames]
-        zero32 = np.int32(0)
-
-        for bi in range(self._kTotal):
-            slot = int(slotMapping[bi])
-            if slot < 0 or slot >= IkDefaults.NUM_IMUS:
-                continue
-            cCol = bConn2d[:, bi]
-            if not np.any(cCol):
-                continue
-            bit = np.int32(1 << slot)
-            cm |= np.where(cCol, bit, zero32)
-            fCol = cCol & bFresh2d[:, bi]
-            fm |= np.where(fCol, bit, zero32)
-            qCanon3d[cCol, slot, :] = bQ3d[cCol, bi, :]
-            aCanon3d[cCol, slot, :] = bA3d[cCol, bi, :]
-
-    def _solveWithSlotMapping(
-        self,
-        propCal: Any,
-        skeleton: HumanSkeleton,
-        slotMapping: np.ndarray,
-        floorY: float,
-        uNom: np.ndarray,
-        usingLearnedU: bool,
-        runAssignedSwaps: bool,
-        releaseBufAfterExtract: bool = False,
-    ) -> Any:
-        buf = self._capBuf
-        assert buf is not None
-        if (not releaseBufAfterExtract) and buf.count > self.MAX_RETAINED_SOLVE_FRAMES:
-            buf.compactHalfInPlace()
-
-        nFrames = buf.count
-        tSec = buf.tSec
-        hmdP = buf.hmdPos
-        hmdR = buf.hmdRot
-        bHasL = buf.hasHandL
-        bHasRotL = buf.hasHandRotL
-        bPosL = buf.handPosL
-        bRotL = buf.handRotL
-        bNeedL = buf.handNeedResetL
-        bHasR = buf.hasHandR
-        bHasRotR = buf.hasHandRotR
-        bPosR = buf.handPosR
-        bRotR = buf.handRotR
-        bNeedR = buf.handNeedResetR
-
-        assert tSec is not None and hmdP is not None and hmdR is not None
-        assert bHasL is not None and bHasRotL is not None
-        assert bPosL is not None and bRotL is not None and bNeedL is not None
-        assert bHasR is not None and bHasRotR is not None
-        assert bPosR is not None and bRotR is not None and bNeedR is not None
-
-        connMaskArr = np.zeros(nFrames, dtype=np.int32)
-        freshMaskArr = np.zeros(nFrames, dtype=np.int32)
-        qCanon = np.zeros(nFrames * 36, dtype=np.float64)
-        aCanon = np.zeros(nFrames * 27, dtype=np.float64)
-        self._packCanonicalFromBuffer(
-            buf, nFrames, slotMapping, connMaskArr, freshMaskArr, qCanon, aCanon
-        )
-        if releaseBufAfterExtract:
-            self._releaseCaptureFrames()
-
-        armsCopy = [self._pendingArmsMode] * IkDefaults.NUM_IMUS
-        return propCal.solveFromCanonicalArrays(
-            nFrames=nFrames,
-            tSec=tSec,
-            hmdPosArr=hmdP,
-            hmdRotArr=hmdR,
-            connMaskArr=connMaskArr,
-            freshMaskArr=freshMaskArr,
-            qRawArr=qCanon,
-            aRawArr=aCanon,
-            hasHandLArr=bHasL,
-            hasHandRotLArr=bHasRotL,
-            handPosLArr=bPosL,
-            handRotLArr=bRotL,
-            handNeedRstLArr=bNeedL,
-            hasHandRArr=bHasR,
-            hasHandRotRArr=bHasRotR,
-            handPosRArr=bPosR,
-            handRotRArr=bRotR,
-            handNeedRstRArr=bNeedR,
-            armsCopy=armsCopy,
-            hpm=skeleton.humanPoseManager,
-            yFloorM=floorY,
-            uNomPriors=uNom,
-            usingLearnedU=usingLearnedU,
-            liveHeadTurnCount=self._liveHeadTurnFrames,
-            liveSquatBendCount=self._liveSquatBendFrames,
-            runAssignedSwaps=runAssignedSwaps,
-        )
-
-    # ------------------------------------------------------------------
-    # Summary & error views (FirstTimeSetupCalibrator.kt:1301-1402)
-    # ------------------------------------------------------------------
-
-    def _buildSummaryView(
-        self,
-        skeleton: HumanSkeleton,
-        prop: Any,
-        canonicalSlots: np.ndarray,
-        unassignedMappings: list[UnassignedMappingView],
-        swapCandidates: list[SwapCandidate],
-        snrLr: float,
-        lrConfident: bool,
-        extraMsg: Optional[str],
-    ) -> SetupSummaryView:
-        hasWaist = bool(np.any(canonicalSlots == IkDefaults.IMU_WAIST))
-        hasLeftArm = bool(np.any(canonicalSlots == IkDefaults.IMU_L_UA))
-        hasRightArm = bool(np.any(canonicalSlots == IkDefaults.IMU_R_UA))
-
-        totalEdges = (
-            (2 if hasWaist else 1)
-            + 4
-            + (1 if hasLeftArm else 0)
-            + (1 if hasRightArm else 0)
-        )
-        readyEdges = 0
-        warmMap = prop.solvedStrapWarmStart
-        if prop.ok and warmMap is not None and len(warmMap) > 0:
-            tmpEst = OnlineTrackerPositionEstimator()
-            pm = prop.proposedMeters
-            hpm = skeleton.humanPoseManager
-            tmpEst.setActiveTopology(hasWaist, hasLeftArm, hasRightArm)
-            tmpEst.setNominalPriors(
-                upperChestLen=float(
-                    pm.get(
-                        SkeletonConfigOffsets.UPPER_CHEST,
-                        hpm.getOffset(SkeletonConfigOffsets.UPPER_CHEST),
-                    )
-                ),
-                chestLen=float(
-                    pm.get(
-                        SkeletonConfigOffsets.CHEST,
-                        hpm.getOffset(SkeletonConfigOffsets.CHEST),
-                    )
-                ),
-                waistLen=float(
-                    pm.get(
-                        SkeletonConfigOffsets.WAIST,
-                        hpm.getOffset(SkeletonConfigOffsets.WAIST),
-                    )
-                ),
-                hipLen=float(
-                    pm.get(
-                        SkeletonConfigOffsets.HIP,
-                        hpm.getOffset(SkeletonConfigOffsets.HIP),
-                    )
-                ),
-                upperLegLen=float(
-                    pm.get(
-                        SkeletonConfigOffsets.UPPER_LEG,
-                        hpm.getOffset(SkeletonConfigOffsets.UPPER_LEG),
-                    )
-                ),
-                lowerLegLen=float(
-                    pm.get(
-                        SkeletonConfigOffsets.LOWER_LEG,
-                        hpm.getOffset(SkeletonConfigOffsets.LOWER_LEG),
-                    )
-                ),
-                upperArmLen=float(
-                    pm.get(
-                        SkeletonConfigOffsets.UPPER_ARM,
-                        hpm.getOffset(SkeletonConfigOffsets.UPPER_ARM),
-                    )
-                ),
-                hipsWidth=float(
-                    pm.get(
-                        SkeletonConfigOffsets.HIPS_WIDTH,
-                        hpm.getOffset(SkeletonConfigOffsets.HIPS_WIDTH),
-                    )
-                ),
-                shouldersWidth=float(
-                    pm.get(
-                        SkeletonConfigOffsets.SHOULDERS_WIDTH,
-                        hpm.getOffset(SkeletonConfigOffsets.SHOULDERS_WIDTH),
-                    )
-                ),
-                useAnatomicalColdPriors=True,
-            )
-            readyEdges = int(tmpEst.loadWarmStartDoubleArrays(warmMap))
-
-        msg = (
-            prop.message
-            if (extraMsg is None or not extraMsg.strip())
-            else f"{prop.message}; {extraMsg}"
-        )
-        return SetupSummaryView(
-            ok=bool(prop.ok),
-            message=str(msg),
-            eyeHeightCm=float(prop.eyeHeightCm),
-            estimatedFullHeightCm=float(prop.estimatedFullHeightCm),
-            footSlideOldCm=float(prop.footSlideOldCm),
-            footSlideNewCm=float(prop.footSlideNewCm),
-            mountingAppliedCount=int(prop.mountingAppliedCount),
-            mountingTotalCount=int(prop.mountingTotalCount),
-            mountingSummary=str(prop.mountingSummary),
-            strapWarmStartReadyCount=readyEdges,
-            strapWarmStartTotalCount=totalEdges,
-            armsSolved=bool(prop.armsSolved),
-            armSummary=str(prop.armSummary),
-            floorMismatchDetected=bool(prop.floorMismatchDetected),
-            estimatedFloorOffsetCm=float(prop.estimatedFloorOffsetCm),
-            unassignedDetectedCount=len(unassignedMappings),
-            unassignedMappings=unassignedMappings,
-            swapDetected=len(swapCandidates) > 0,
-            snrLr=float(snrLr),
-            lrConfident=bool(lrConfident),
-            defaultApplySwaps=(float(snrLr) >= self.SNR_LR_CONFIDENT),
-            swapCandidates=swapCandidates,
-            diffs=list(prop.diffs),
-        )
-
-    def _failStop(
-        self,
-        skeleton: HumanSkeleton,
-        msg: str,
-    ) -> FirstTimeSetupView:
-        self._lastError = msg
-        self._lastSummary = SetupSummaryView(
-            ok=False,
-            message=msg,
-            eyeHeightCm=0.0,
-            estimatedFullHeightCm=0.0,
-            footSlideOldCm=0.0,
-            footSlideNewCm=0.0,
-            mountingAppliedCount=0,
-            mountingTotalCount=0,
-            mountingSummary="",
-            strapWarmStartReadyCount=0,
-            strapWarmStartTotalCount=0,
-            armsSolved=False,
-            armSummary="",
-            floorMismatchDetected=False,
-            estimatedFloorOffsetCm=0.0,
-            unassignedDetectedCount=self._snapUnassignedCount,
-            unassignedMappings=[],
-            swapDetected=False,
-            snrLr=0.0,
-            lrConfident=False,
-            defaultApplySwaps=False,
-            swapCandidates=[],
-            diffs=[],
-        )
-        self._captureState = SetupState.ERROR
-        self._clearPendingSolve()
-        self._releaseCaptureFrames()
-        return self.snapshot(skeleton)
-
-
-__all__ = [
-    "FirstTimeSetupCalibrator",
-    "FirstTimeSetupView",
-    "SetupResult",
-    "SetupSnapshot",
-    "SetupState",
-    "SetupSummaryView",
-    "State",
-    "UnassignedMappingView",
-]
+__all__ = ["FirstTimeSetupCalibrator", "FirstTimeSetupView", "SetupResult", "SetupSnapshot", "SetupState", "SetupSummaryView", "State", "UnassignedMappingView"]
