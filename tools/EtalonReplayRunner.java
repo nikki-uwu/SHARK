@@ -160,6 +160,7 @@ public final class EtalonReplayRunner {
 
     // Cached MethodHandles & VarHandles for Kotlin @JvmInline value-class flattened methods & internal fields
     private static final MethodHandle MH_TRACKER_SET_POS;
+    private static final MethodHandle MH_CAPTURE_OPTICAL_ARM = findOpticalArmCapture();
     private static final MethodHandle MH_TRACKER_SET_ROT;
     private static final MethodHandle MH_TRACKER_SET_ACC;
     private static final VarHandle VH_TRACKER_LAST_TICK;
@@ -218,6 +219,82 @@ public final class EtalonReplayRunner {
             }
         }
         throw new IllegalStateException("Method not found with prefix '" + prefix + "' on " + cls.getName());
+    }
+
+    // Older released JARs lack this hook. Resolve the optional method once, outside the replay loop.
+    private static MethodHandle findOpticalArmCapture() {
+        try {
+            return MethodHandles.publicLookup().unreflect(
+                IkHeadingManager.class.getMethod("captureOpticalArmFrame", long.class));
+        } catch (NoSuchMethodException absentOnOlderServer) {
+            return null;
+        } catch (IllegalAccessException error) {
+            throw new ExceptionInInitializerError(error);
+        }
+    }
+
+    /**
+     * Single-slot BG job on the actual estimator used by pose fusion. The owner
+     * can finish the current pose tick while the BG thread solves; it cannot
+     * feed a later sensor or reset until the completed-solve barrier. The
+     * estimator still delays publication until its normal recorded source time.
+     * No queue allocation, copied estimator, future frames, or held-yaw guesses.
+     */
+    private static final class CausalBgWorker implements Runnable {
+        private final BackgroundReferenceEstimator estimator;
+        private final double delay;
+        private final Thread thread;
+        private long dispatchNs;
+        private volatile boolean busy;
+        private boolean stopped;
+        private volatile Throwable failure;
+
+        CausalBgWorker(BackgroundReferenceEstimator estimator, double delay) {
+            this.estimator = estimator;
+            this.delay = delay;
+            thread = new Thread(this, "replay-causal-bgref");
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        synchronized void dispatch(long atNs) {
+            if (busy) throw new IllegalStateException("overlapping background replay dispatch");
+            dispatchNs = atNs;
+            busy = true;
+            notifyAll();
+        }
+
+        void await() throws Throwable {
+            if (busy) {
+                synchronized (this) { while (busy) wait(); }
+            }
+            if (failure != null) throw failure;
+        }
+
+        void close() throws InterruptedException {
+            synchronized (this) {
+                stopped = true;
+                notifyAll();
+            }
+            thread.join();
+        }
+
+        @Override public void run() {
+            try {
+                while (true) {
+                    long ns;
+                    synchronized (this) {
+                        while (!busy && !stopped) wait();
+                        if (!busy) return;
+                        ns = dispatchNs;
+                    }
+                    estimator.solveWindowSyncForReplay(ns, delay);
+                    synchronized (this) { busy = false; notifyAll(); }
+                }
+            } catch (Throwable ex) {
+                synchronized (this) { failure = ex; busy = false; notifyAll(); }
+            }
+        }
     }
 
     private static Method findByPrefixExactArgs(Class<?> cls, String prefix, int paramCount) {
@@ -1799,7 +1876,10 @@ public final class EtalonReplayRunner {
 
         final int replayThreads = resolveReplayThreads();
         final boolean parallelSwap = resolveParallelFlag("replay.parallel.swap", replayThreads >= 2);
-        final boolean parallelBgRef = resolveParallelFlag("replay.parallel.bgref", replayThreads >= 3)
+        // The optical port uses the applied arm heading at the instant a solve starts.
+        // The independent ahead-of-time BG producer has no access to that causal state.
+        final boolean opticalArmReplay = MH_CAPTURE_OPTICAL_ARM != null && bgRefEnabled && !isSixTracker && stride == 1;
+        final boolean parallelBgRef = !opticalArmReplay && resolveParallelFlag("replay.parallel.bgref", replayThreads >= 3)
             && bgRefEnabled
             && !isSixTracker;
         final long swapMinDtNs = Math.round(LiveSwapMonitor.DEFAULT_MIN_DT_S * 1e9);
@@ -1812,6 +1892,7 @@ public final class EtalonReplayRunner {
         Thread swapThread = null;
         BgRefProducerWorker bgWorker = null;
         Thread bgThread = null;
+        CausalBgWorker causalBgWorker = null;
         BackgroundReferenceEstimator.BackgroundReferenceResult curBgRes = null;
         long curBgFirstTickNs = 0L;
 
@@ -1886,6 +1967,9 @@ public final class EtalonReplayRunner {
         }
 
         try {
+            if (opticalArmReplay && resolveParallelFlag("replay.parallel.bgref", replayThreads >= 3)) {
+                causalBgWorker = new CausalBgWorker(bgRef, bgRefLatencyS);
+            }
             if (parallelSwap) {
                 swapWorker = new SwapObserverWorker(swapMon);
                 swapThread = new Thread(swapWorker, "replay-swap-observer");
@@ -1921,6 +2005,7 @@ public final class EtalonReplayRunner {
 
                     for (int b = 0; b < batch; b++, fIdx++) {
                         if (fIdx % stride != 0) continue;
+                        if (causalBgWorker != null) causalBgWorker.await();
                         int base = b * RECORD_BYTES;
                         replayedFrames++;
 
@@ -2208,6 +2293,8 @@ public final class EtalonReplayRunner {
                             }
                         }
 
+                        if (opticalArmReplay) MH_CAPTURE_OPTICAL_ARM.invokeExact(mgr, nowNs);
+
                         // Feed active calib_automount windows (~50 Hz)
                         for (AutomountState am : automountStates.values()) {
                             if (tS >= am.tStartRun && tS <= am.row.endS + 0.02) {
@@ -2312,7 +2399,12 @@ public final class EtalonReplayRunner {
                                         while (nextBgSolveS <= tS) {
                                             nextBgSolveS += BackgroundReferenceEstimator.STRIDE_S;
                                         }
-                                        bgRef.solveWindowSyncForReplay(nowNs, bgRefLatencyS);
+                                        if (causalBgWorker != null) {
+                                            causalBgWorker.dispatch(nowNs);
+                                            if (bgRefLatencyS <= 0.0) causalBgWorker.await();
+                                        } else {
+                                            bgRef.solveWindowSyncForReplay(nowNs, bgRefLatencyS);
+                                        }
                                     }
                                     bgRef.advanceReplayPublish(nowNs);
                                     BackgroundReferenceEstimator.BackgroundReferenceResult bgRes = bgRef.getLatestResult();
@@ -3027,6 +3119,7 @@ public final class EtalonReplayRunner {
                     throw new IllegalStateException("replay-bgref-producer did not complete cleanly");
                 }
             }
+            if (causalBgWorker != null) causalBgWorker.await();
             finalStatus = (lastNowNs > 0L) ? mgr.evaluateLiveAlertsNow(lastNowNs) : mgr.forceRefreshSnapshot();
             if (dumpOut != null) {
                 try {
@@ -3048,6 +3141,7 @@ public final class EtalonReplayRunner {
                 patchSwapActiveBit29(dumpPosePath, swapWorker.activeIntervals);
             }
         } finally {
+            if (causalBgWorker != null) causalBgWorker.close();
             if (swapThread != null && swapThread.isAlive()) {
                 swapThread.interrupt();
                 try {
@@ -5714,6 +5808,21 @@ public final class EtalonReplayRunner {
             }
         }
 
+        // The rig must leave scope before measuring memory retained after shutdown.
+        runHeapBallastStages();
+
+        System.gc();
+        Thread.sleep(60L);
+        long afterUsed = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getUsed();
+        double retainedMb = (afterUsed - baseUsed) / (1024.0 * 1024.0);
+        System.out.printf("HeapChild retainedDelta=%.2f MB (< 6.0 MB) ballastByte=%d%n", retainedMb, sLiveBallastRef[0] & 0xFF);
+        if (retainedMb >= 6.0) {
+            throw new IllegalStateException("Retained heap delta too high: " + retainedMb + " MB");
+        }
+        System.out.println("ALL_128M_BATCH_STAGES_PASSED");
+    }
+
+    private static void runHeapBallastStages() throws Throwable {
         // Unassigned FirstTimeSetup + assigned PhysicsProportions @ 25 Hz effective cadence (14,580 -> 90 s @ 162 Hz)
         Map<SkeletonConfigOffsets, Float> trueOffsets = scaleOffsetsMap(rawDefaultOffsets(), 1.78);
         CalibRig rig = createCalibRig(rawDefaultOffsets(), true, true, false);
@@ -5795,15 +5904,5 @@ public final class EtalonReplayRunner {
         } finally {
             rig.mgr.shutdown();
         }
-
-        System.gc();
-        Thread.sleep(60L);
-        long afterUsed = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getUsed();
-        double retainedMb = (afterUsed - baseUsed) / (1024.0 * 1024.0);
-        System.out.printf("HeapChild retainedDelta=%.2f MB (< 6.0 MB) ballastByte=%d%n", retainedMb, sLiveBallastRef[0] & 0xFF);
-        if (retainedMb >= 6.0) {
-            throw new IllegalStateException("Retained heap delta too high: " + retainedMb + " MB");
-        }
-        System.out.println("ALL_128M_BATCH_STAGES_PASSED");
     }
 }
