@@ -410,6 +410,12 @@ Full static and field compatibility audit and 3-wave canonical input-normalizati
 
 ---
 
+### Optical arm tracking: what did a new observation actually contribute? (2026-12-05)
+
+On `075537`, replacing the measured heading changes with zero while keeping their arrival times, uncertainties and actuator limits removed the benefit during a publication gap. The relative observations really moved the arm. On `031059`, the same control retained almost the entire gain: fresh observations had allowed the avatar to finish an earlier absolute correction. Both can help tracking. A zero-change replay distinguishes them and shows which mechanism a later implementation needs to preserve.
+
+Changing only the chest tracker's yaw exposed another ambiguity: a repeat-pose matcher could report arm drift even with identical arm and controller inputs. Comparing the visits in an optical frame nearly eliminated that response. Matching both signs of a known arm disturbance checks sensitivity; perturbing a different tracker checks what else can trigger the same correction. [Measurements and controls](results/research/OPTICAL_ARM_ANCHOR_20261205.md)
+
 ## 27. Parked Ideas & Retained Future Experiments (Not Shipped in `alpha/v1`)
 
 - **Box of Ideas - Sequential Anchor-to-Anchor 3D PCB Gyro-Bias Learning (Allan-SNR Deadbanded) & Die-Temp Feedforward:** Pool sequential high-confidence walking-to-walking `SVF4` anchors in 3D PCB coordinates (without needing motionless `blk5` blocks) to cut `5-10 deg/min` cold/`BMI270` quiet-gap drift by `76-79%` (`7.8 -> 1.6 deg`, propped `R_SH` lying MAE `-69%`), while an Allan-SNR deadband (`SNR > 2.5..4.0`, rate floor `~2.2 deg/min`) holds warm calibrated `ICM-45686` (`-0.04` gap-to-gap correlation past the Allan bathtub) at `0.00 deg`. Carry-forward rules when resuming: (a) gate span ingestion per-tracker (own strap locked + no slip), not global `strapAllGreen`; (b) compute directional `snrDir` with exact null-hypothesis variance (`P - invPrior * P^2`) so unmeasured flat-lying axes stay `0.00 deg` without choking propped postures; (c) run multi-span clean-control zero-pull stress tests on `065729`, `023041`, and `072652` before any merge; (d) pair with IMU die-temperature feedforward for cold startup warmup drift.

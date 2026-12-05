@@ -1,6 +1,6 @@
 # The SHARK Development Story: From Drifting Trackers and Floating Butts to Continuous Full-Body Physics
 
-This is the chronological, plain-English story of how **SHARK** (**S**tate-space **H**eading, **A**lignment & **R**igid **K**inematics) grew off SlimeVR `v21.1.0` through `2026-12-03` (`SlimeVR-Server alpha/v1 @ 0b6adc1a4` and `SHARK main` with `ref_v3_2` and the canonical Python reference `shark_py/`).
+This is the chronological, plain-English story of how **SHARK** (**S**tate-space **H**eading, **A**lignment & **R**igid **K**inematics) grew off SlimeVR `v21.1.0` through `2026-12-05` (`SlimeVR-Server alpha/v1 @ 0b6adc1a4` and `SHARK main` with `ref_v3_2` and the canonical Python reference `shark_py/`).
 
 Every major architectural turn came from breaking something in real VR, spotting an artifact with our own eyes in 3D replay, or colliding with a physical observability wall in recorded motion. For commit ledgers, exact benchmark tables, and checksums, see [progress.md](progress.md) and [HANDOFF.md](HANDOFF.md). For physical laws, falsified approaches, and hardware findings, see [LESSONS_LEARNED.md](LESSONS_LEARNED.md). For source structure and prior-art attribution, see [CODE_MAP.md](CODE_MAP.md) and [references/REFERENCES.md](references/REFERENCES.md).
 
@@ -181,3 +181,9 @@ What comes directly next follows naturally from our `2026-12-02` / `2026-12-04` 
   1. **Elbow / Arm-HMM Fix (`alpha/v1`):** Promote the `085001` elbow capture, prove the pure-physics arm-HMM fix cleanly across `085001` + all `28/28` captures in `shark_py/`, port the verified math diff to Kotlin `alpha/v1`, and release.
   2. **Wave 3 (`alpha/v2`, Unified Continuous Auto-Proportions & Auto-Mount):** Close the last two edge-case residuals in `shark_py/` across the full dataset, trim Wave 2 complexity headroom, and port 1-to-1 into Kotlin with `Automatic Mounting` wired onto the same unified engine.
   3. **Wave 4 (Heading & Strap-Creep Hardening):** Rebase onto Elbow Fix + Wave 3 and validate end-to-end.
+
+## 16. Why the elbow moved while the hand stayed put (2026-12-05)
+
+In `085001`, the avatar's right elbow swung outward during a conversation. The controller still knew where the hand was. With the upper arm hanging almost vertically, a small change in assumed elbow-to-grip distance made an 11° arm turn look plausible. The first estimator change (`KNEEL_C0`) stopped that pull, but also delayed a useful correction on another recording by about three and a half minutes. A narrower change, Guard B, compared holding with turning while allowing a plausible grip distance for each. It stopped the false pull and preserved the useful turn.
+
+A second finding made it into Python replay. Revisiting a familiar hand pose can reveal a *change* in arm heading even when its absolute angle is uncertain. Using chest yaw to compare visits let chest drift masquerade as arm drift. Comparing them in an optical frame removed nearly all of that false response. The background solve supplies an absolute heading at a known time; the tracker carries forward only the supported change since that time. In a blind trial it corrected the left arm before the next background update and held through a longer right-arm gap with no convincing match. [Experiments, alternatives and full-recording results](results/research/OPTICAL_ARM_ANCHOR_20261205.md)

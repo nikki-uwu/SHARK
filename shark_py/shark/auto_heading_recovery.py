@@ -2621,6 +2621,7 @@ def ahr_step_bg_fusion_njit(
     now_sec: float,
     dt_s: float,
     expected_rc: int,
+    tracked_relative_gap_mask: int = 0,
 ) -> bool:
     cur_rc = int(ahr.i64[AHR_I_CURRENT_RC])
     if (not bg_valid) or (not math.isfinite(now_sec + dt_s)) or dt_s <= 0.0 or bg_rc != cur_rc or bg_rc != expected_rc:
@@ -2667,8 +2668,8 @@ def ahr_step_bg_fusion_njit(
     hl = ahr.u8[AHR_U_HAS_LEFT_ARM] != 0
     hr = ahr.u8[AHR_U_HAS_RIGHT_ARM] != 0
     hw = ahr.u8[AHR_U_HAS_WAIST] != 0
-    al = aok and hl and ((bg_arm_mask & 1) != 0) and math.isfinite(bg_psi9[7] + bg_lsp81[70]) and (bg_lsp81[70] > 1e-6)
-    ar = aok and hr and ((bg_arm_mask & 2) != 0) and math.isfinite(bg_psi9[8] + bg_lsp81[80]) and (bg_lsp81[80] > 1e-6)
+    al = (aok or (base_ok and (tracked_relative_gap_mask & 1) != 0 and ahr.arm_ctrl_anchored[0])) and hl and ((bg_arm_mask & 1) != 0) and math.isfinite(bg_psi9[7] + bg_lsp81[70]) and (bg_lsp81[70] > 1e-6)
+    ar = (aok or (base_ok and (tracked_relative_gap_mask & 2) != 0 and ahr.arm_ctrl_anchored[1])) and hr and ((bg_arm_mask & 2) != 0) and math.isfinite(bg_psi9[8] + bg_lsp81[80]) and (bg_lsp81[80] > 1e-6)
     amask = (1 if al else 0) | (2 if ar else 0)
     if (not bok) and amask == 0:
         _deact_bg_njit(ahr)

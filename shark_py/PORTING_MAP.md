@@ -4,6 +4,8 @@ This map links the SHARK compiled Python replay to the released Kotlin server at
 
 ## 1. Workflow (`MATLAB -> C` Rule)
 
+The December 5 optical arm-anchor change is in Python replay. `arm_acquisition.py` guards the first correction; `arm_track.py` and `arm_transport.py` apply later relative observations at their source times. A server port needs timestamped live pose samples, source-generation invalidation and an arm refresh that preserves the body solver's schedule. Four arm-output comparisons with the pinned Kotlin version differ on `023041` and `065729`. [Validation and porting evidence](../results/research/OPTICAL_ARM_ANCHOR_20261205.md)
+
 1. **Design and prove in `shark_py/` first:** Implement new physics, filters, calibration stages, or fixes in `shark_py/` (flat NumPy SoA + `@njit(cache=True)` kernels).
 2. **Clear full parity and regression gates in Python:** Run `pytest shark_py/tests/` and `python -m shark_py` (`verify-clean`, `calib-eval`, `cmu-sil`, `replay`, `equalize`, `spike-gate`) against all `28/28` curated captures and synthetic cases.
 3. **Port 1-to-1 to Kotlin (`SlimeVR-Server/`):** Translate each modified block into its exact Kotlin class/method below, preserving primitive-array layouts, precision casts, lock ordering, and hot-path allocation/bytecode budgets.

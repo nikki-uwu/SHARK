@@ -13,6 +13,9 @@ from dataclasses import dataclass, make_dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 import numpy as np
+from shark_py.shark.arm_acquisition import ArmAcquisition
+from shark_py.shark.arm_transport import ArmTransport
+from shark_py.shark.optical_ray import OpticalRaySharedObservations as RelativeArmObservations
 
 from shark_py.io.slimebin_feeder import (
     LIVE_FLAG_SWAP_ACTIVE,
@@ -38,7 +41,7 @@ from shark_py.shark.auto_heading_recovery import (
     ahr_bump_eq_epoch_njit, ahr_finish_infer_njit, ahr_prepare_infer_njit,
 )
 from shark_py.shark.bg_reference_estimator import (
-    BG_PI_PUBLISH_AT_NS, BG_PU_VALID,
+    BG_PI_PUBLISH_AT_NS, BG_PU_VALID, BG_PI_ARM_MASK, bgref_get_sim_time_sec_njit,
     bgref_advance_publish_njit, bgref_invalidate_pending_njit,
     bgref_snapshot_for_solve_njit, bgref_solve_window_njit,
 )
@@ -388,7 +391,8 @@ def _find_next_frame_for_t(nano_time: np.ndarray, t0_ns: int, next_t_s: float, f
 
 class _ReplayWorkers:
     """Deterministic 2-worker pool: Thread-2 (BgRef) + Thread-3 (LiveSwap & TinyOri prefetch)."""
-    def __init__(self, bundle: Any, sb: Any, mgr: ReplayIkHeadingManager) -> None:
+    def __init__(self, bundle: Any, sb: Any, mgr: ReplayIkHeadingManager, arm_acquisition: ArmAcquisition) -> None:
+        self._arm_acquisition = arm_acquisition
         self._b = bundle
         self._sb = sb
         self._mgr = mgr
@@ -434,7 +438,8 @@ class _ReplayWorkers:
             err: BaseException | None = None
             try:
                 t_bg0 = time.perf_counter_ns()
-                bgref_solve_window_njit(self._b.bg)
+                if bgref_solve_window_njit(self._b.bg):
+                    self._arm_acquisition.assess(self._b.bg)
                 bg_ms = (time.perf_counter_ns() - t_bg0) * 1e-6
                 self._mgr.bg_ref.lastSolveWallMs = bg_ms
                 self._mgr.bg_ref.lastSolveCpuMs = bg_ms
@@ -615,7 +620,7 @@ def _run_compiled_loop(
     dump_lv2: bool, trace_cfg: tuple[float, float, float, Path] | None,
     ref_seeded: bool, yaw_d: Sequence[float] | None,
     pre_transitions: Sequence[Any] | None, reset_types: Mapping[int, str],
-    num_threads: int, prof: StageProfile,
+    num_threads: int, prof: StageProfile, recording=None,
 ) -> dict[str, Any]:
     is_6t = layout == 6
     active_slots = SLOTS_6T if is_6t else SLOTS_9T
@@ -688,7 +693,17 @@ def _run_compiled_loop(
                 out.live_flags[prev_swap_i0:end_oi] |= np.uint32(LIVE_FLAG_SWAP_ACTIVE)
             ever_swap = True
 
-    workers = _ReplayWorkers(b, sb, mgr) if use_workers else None
+    arm_acquisition = ArmAcquisition()
+    transport = None
+    if recording is not None and recording.n_frames and bg_en and not is_6t and not ref_seeded and stride == 1:
+        bones = recording.meta.get("boneOffsets") if isinstance(recording.meta, Mapping) else None
+        required = ("headShift", "neckLength", "shouldersWidth", "shouldersDistance", "upperArmLength", "lowerArmLength")
+        if isinstance(bones, Mapping) and all(
+            isinstance(bones.get(key), (int, float)) and math.isfinite(bones[key]) for key in required
+        ):
+            transport = ArmTransport(RelativeArmObservations(recording.records, bones))
+    transport_arrays = transport.arrays if transport is not None else None
+    workers = _ReplayWorkers(b, sb, mgr, arm_acquisition) if use_workers else None
     try:
         cur_f = f_start
         while cur_f < f_end:
@@ -696,6 +711,7 @@ def _run_compiled_loop(
             evt, f_evt = step_chunk_njit(
                 b.trk, b.skel, b.sa, b.lt, b.otpe, b.sd, b.ahr, b.k9, b.om, b.sp, b.hrg, b.sh, b.sw, b.bg,
                 sb, out, cur_f, f_end, stride, cfg_i64, cfg_f64, run_i64, run_f64, trace_f64, trace_i64,
+                arm_acquisition.identity, arm_acquisition.yaw, transport_arrays,
             )
             prof.toc("step_chunk_njit")
             if evt == EVT_DONE:
@@ -761,6 +777,7 @@ def _run_compiled_loop(
                 # The publisher validates against BgRef's own reset and recenter generations.
                 n_win = int(bgref_snapshot_for_solve_njit(b.bg, now_ns, bg_lat, -1, -1))
                 if n_win > 0:
+                    arm_acquisition.snapshot(b.bg, b.ahr.applied_deg)
                     run_i64[RUN_I_BG_HAS_PENDING] = 1
                     run_i64[RUN_I_BG_PUBLISH_AT_NS] = int(b.bg.pub_i64[BG_PI_PUBLISH_AT_NS])
                     if workers is not None:
@@ -768,7 +785,8 @@ def _run_compiled_loop(
                         workers.submit_bg_solve()
                     else:
                         t_bg0 = time.perf_counter_ns()
-                        bgref_solve_window_njit(b.bg)
+                        if bgref_solve_window_njit(b.bg):
+                            arm_acquisition.assess(b.bg)
                         bg_ms = (time.perf_counter_ns() - t_bg0) * 1e-6
                         mgr.bg_ref.lastSolveWallMs = bg_ms
                         mgr.bg_ref.lastSolveCpuMs = bg_ms
@@ -780,6 +798,11 @@ def _run_compiled_loop(
                     workers.join_bg()
                     run_i64[RUN_I_BG_IN_FLIGHT] = 0
                 if bgref_advance_publish_njit(b.bg, now_ns):
+                    arm_acquisition.publish(b.bg)
+                    if transport is not None:
+                        accepted = 0 if arm_acquisition.identity[0] else int(b.bg.pub_i64[BG_PI_ARM_MASK])
+                        transport.sync(b.bg,b.ahr.applied_deg,cur_f-stride,t_s,
+                                       float(bgref_get_sim_time_sec_njit(b.bg,now_ns)),accepted)
                     mgr.bg_ref._sync_result_from_pub(mgr.bg_ref.liveResult)
                 run_i64[RUN_I_BG_HAS_PENDING] = 0
 
@@ -815,6 +838,9 @@ def _run_compiled_loop(
                 prof.toc("live_swap")
 
             elif evt == EVT_AH_TINYORI:
+                if transport is not None:
+                    transport.sync(b.bg,b.ahr.applied_deg,cur_f-stride,t_s,
+                                   float(bgref_get_sim_time_sec_njit(b.bg,now_ns)))
                 prof.tic("ah_inference")
                 eh = float(otpe_get_expected_eye_height_njit(b.otpe))
                 need = int(ahr_prepare_infer_njit(b.ahr, eh, True, ws_q, ws_v, ws_meta))
@@ -1011,7 +1037,7 @@ def run_etalon_replay(config: EtalonReplayConfig, *, profile: StageProfile | Non
             enforce_c=enf_c, lt_en=lt_en, bg_en=bg_en, bg_lat=float(config.bg_ref_latency_s),
             dump_lv2=dump_lv2, trace_cfg=trace_cfg, ref_seeded=False, yaw_d=None,
             pre_transitions=pre.transitions, reset_types=rtypes,
-            num_threads=int(config.num_threads), prof=prof,
+            num_threads=int(config.num_threads), prof=prof, recording=rec,
         )
 
         if dump_lv2:
