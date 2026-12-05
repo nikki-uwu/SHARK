@@ -1,10 +1,10 @@
 # SHARK Python (`shark_py`) <-> Kotlin (`SlimeVR-Server`) Porting Map
 
-This map links the SHARK compiled Python replay to the released Kotlin server at `alpha/v1 @ 0b6adc1a4`. Kotlin paths refer to that pinned revision. The direct-call release produced byte-identical one- and three-thread dumps on both flagship captures. The Windows suite passed 66/66 tests and CMU SIL passed 27/27. [Corpus results](../progress.md).
+The original entries below map the SHARK compiled Python replay to the Kotlin server at `alpha/v1 @ 0b6adc1a4`. Kotlin paths refer to that pinned revision. The direct-call release produced byte-identical one- and three-thread dumps on both flagship captures. The Windows suite passed 66/66 tests and CMU SIL passed 27/27. [Corpus results](../progress.md).
 
 ## 1. Workflow (`MATLAB -> C` Rule)
 
-The December 5 optical arm-anchor change is in Python replay. `arm_acquisition.py` guards the first correction; `arm_track.py` and `arm_transport.py` apply later relative observations at their source times. A server port needs timestamped live pose samples, source-generation invalidation and an arm refresh that preserves the body solver's schedule. Four arm-output comparisons with the pinned Kotlin version differ on `023041` and `065729`. [Validation and porting evidence](../results/research/OPTICAL_ARM_ANCHOR_20261205.md)
+The optical arm implementation pairs Python `9d1477e` with SlimeVR-Server `091b27aec`. The Python acquisition guard, observer and transport map to `ArmAcquisitionGuard.kt`, `OpticalArmObservations.kt`, and `OpticalArmTrack.kt` / `OpticalArmTransport.kt`. `OpticalArmCoordinator.kt` connects the live sensor stream to the existing background worker. [JVM replay and validation](../results/research/OPTICAL_ARM_SERVER_PORT_20261205.md)
 
 1. **Design and prove in `shark_py/` first:** Implement new physics, filters, calibration stages, or fixes in `shark_py/` (flat NumPy SoA + `@njit(cache=True)` kernels).
 2. **Clear full parity and regression gates in Python:** Run `pytest shark_py/tests/` and `python -m shark_py` (`verify-clean`, `calib-eval`, `cmu-sil`, `replay`, `equalize`, `spike-gate`) against all `28/28` curated captures and synthetic cases.

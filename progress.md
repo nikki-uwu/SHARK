@@ -806,3 +806,7 @@ The next Spark scan covered all 5,992,214 frames in 181.98 s. Of 384 KPI rows, 3
 ## 2026-12-05 CET - Optical arm anchors in Python replay
 
 The Python viewer now holds the unsupported +11.11° right-arm turn on `085001` and can use optical hand motion between background updates. Both arm heading-error integrals improved over committed Python across the 28 ordinary recordings. The blind test found an earlier left-arm correction and no usable optical match in a 150 s right-arm gap. The frozen research suite passed 62/66, with four arm-output differences against pinned Kotlin goldens. [Research and validation report](results/research/OPTICAL_ARM_ANCHOR_20261205.md)
+
+## 2026-12-05 CET - Optical arm heading on SlimeVR-Server alpha/v1
+
+Ported Python `9d1477e` to server `091b27aec` with the causal Java replay runner in SHARK `079b2bf`. Spark replayed 35 inputs and verified zero steady-state allocations in the measured capture and fusion paths. Across the 28 ordinary recordings, the largest applied arm-heading discrepancy attributable to the port was 0.000019°. [Server port and Spark validation](results/research/OPTICAL_ARM_SERVER_PORT_20261205.md)
