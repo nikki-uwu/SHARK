@@ -487,7 +487,14 @@ def test_3t_vs_1t_bit_exact_equalize_ref_seeded(tmp_path: pathlib.Path) -> None:
     assert b1.read_bytes() == b3.read_bytes(), "Equalize 3T vs 1T SLIMELV2 binary output differed"
     d1, d3 = read_slimelv2(b1), read_slimelv2(b3)
     assert np.array_equal(d1.live_flags, d3.live_flags), "Equalize 3T vs 1T live_flags differed"
-    assert json.loads(s1.read_text(encoding="utf-8")) == json.loads(s3.read_text(encoding="utf-8"))
+    status_1t = json.loads(s1.read_text(encoding="utf-8"))
+    status_3t = json.loads(s3.read_text(encoding="utf-8"))
+    for status in (status_1t, status_3t):
+        bg = status.get("background_reference")
+        if isinstance(bg, dict) and "last_solve_cpu_ms" in bg:
+            cpu_ms = bg.pop("last_solve_cpu_ms")
+            assert type(cpu_ms) in (float, int) and math.isfinite(cpu_ms) and cpu_ms >= 0.0
+    assert status_1t == status_3t
 
 
 # 11. Tier-1: Sequential In-Process Replay Isolation (Zero Cross-Run State / Bit-29 Leak)
@@ -519,7 +526,14 @@ def test_sequential_in_process_replay_isolation(tmp_path: pathlib.Path) -> None:
     assert bit29_diff == 0, f"live_flags bit-29 leaked across sequential runs ({bit29_diff} frames)"
     assert np.array_equal(d1.live_flags, d2.live_flags), "live_flags differed across sequential runs"
     assert b1.read_bytes() == b2.read_bytes(), "Sequential in-process SLIMELV2 byte diff detected"
-    assert json.loads(s1.read_text(encoding="utf-8")) == json.loads(s2.read_text(encoding="utf-8"))
+    status_1 = json.loads(s1.read_text(encoding="utf-8"))
+    status_2 = json.loads(s2.read_text(encoding="utf-8"))
+    for status in (status_1, status_2):
+        bg = status.get("background_reference")
+        if isinstance(bg, dict) and "last_solve_cpu_ms" in bg:
+            cpu_ms = bg.pop("last_solve_cpu_ms")
+            assert type(cpu_ms) in (float, int) and math.isfinite(cpu_ms) and cpu_ms >= 0.0
+    assert status_1 == status_2
 
 
 # 12. Tier-1: Two-Subprocess Cold-Then-Warm .nbc Numba Cache Load Test
