@@ -1,6 +1,6 @@
 """Background Reference Estimator (NumPy + Numba @njit port of BackgroundReferenceEstimator.kt @ 0b6adc1a4)."""
 from __future__ import annotations
-import logging, math, threading, time
+import logging, math, os, threading, time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, NamedTuple, Optional
@@ -21,6 +21,9 @@ HAND_FREEZE_STREAK_STATIC, HAND_FREEZE_STREAK_MOVING, ARM_MIN_CLEAN_SUBSEG, ARM_
 ARM_HMM_CAUCHY_DELTA_M, ARM_HMM_SIGMA_GEOM_M, ARM_HMM_TAU_CORR_S, ARM_HMM_Q_DEG_RT_S, ARM_HMM_RST_CONT_SIG_DEG, ARM_HMM_RST_P_SLIP, ARM_HMM_RST_SLIP_SIG_DEG, ARM_HMM_RST_PRIOR_SIG_DEG = 0.055, 0.040, 8.0, 0.30, 0.50, 0.005, 45.0, 35.0
 ARM_HMM_GRIP_CTRL_M, ARM_HMM_GRIP_CTRL_SIG_M, ARM_HMM_GRIP_HAND_M, ARM_HMM_GRIP_HAND_SIG_M, ARM_HMM_MAX_HAND_SPD_MS, ARM_HMM_SIG_MIN_DEG, ARM_HMM_SIG_MAX_DEG, ARM_HMM_PUB_SIG_FLOOR_DEG, ARM_HMM_UNIF_SLIP = 0.095, 0.025, 0.015, 0.025, 4.5, 2.5, 45.0, 3.5, 1e-4
 ARM_HMM_LOC_HALF_CELLS, ARM_HMM_FAR_CELLS, ARM_HMM_G8_SLOC_MIN, ARM_HMM_G8_SIG_MAX_DEG, ARM_HMM_G8_MFAR_MIN_NATS = 15, 22, 0.85, 10.0, 3.0
+ARM_CH2_SIGMA_PLANE_M, ARM_CH2_BETA_EXT_RAD, ARM_CH2_PHI0_RAD = 0.08, 15.0 * DEG_TO_RAD, 115.0 * DEG_TO_RAD
+ARM_CH2_PHI_MIN_RAD, ARM_CH2_PHI_FULL_RAD, ARM_CH2_TILT_FULL_DEG, ARM_CH2_TILT_MAX_DEG = 45.0 * DEG_TO_RAD, 90.0 * DEG_TO_RAD, 22.0, 45.0
+ARM_CH2_M_CLAMP_RAD, ARM_CH2_MIN_STD_M, ARM_CH2_SIG_CAL_MAX_DEG, ARM_CH2_NEAR_C1_S, ARM_CH2_PHI_CAL_MIN_RAD, ARM_CH2_TILT_CAL_MAX_DEG = 35.0 * DEG_TO_RAD, 0.015, 8.0, 60.0, 55.0 * DEG_TO_RAD, 45.0
 MAX_AGE_MS, HMD_FROZEN_MIN_S, GAP_RESET_S, PUSH_INTERVAL_NS, DISCONT_PAD_FRAMES, WINDOW_S, STRIDE_S, LAG_NOMINAL_S, DEFAULT_REPLAY_LATENCY_S, SVF4_FC_HZ, GRID_STEP_S, WIN_HALF_S, OVERLAP_DIV = 50.0, 0.060, 0.15, 19_800_000, 18, 300.0, 30.0, 15.0, 0.5, 4.2, 0.5, 2.0, 8.0
 MIN_EDGE_INFO_BG, STRAP_LAM, STRAP_N_IRLS, GREEN_MIN_EIG_BG, TORSO_K_FROB_MIN, TORSO_K_FROB_FULL, DEFAULT_HEAD_SHIFT, DEFAULT_NECK_LENGTH = 35.0, 20.0, 4, 12.0, 1.2, 2.8, 0.08, 0.145
 AA_FC_HZ = 12.0; AA_WN = 2.0 * math.pi * AA_FC_HZ; AA_SIG = Z_BUTTER * AA_WN; AA_WD = AA_WN * math.sqrt(1.0 - Z_BUTTER * Z_BUTTER); AA_INV_WD, AA_SIG_OVER_WD, AA_NEG_WN2_OVER_WD = 1.0 / AA_WD, AA_SIG / AA_WD, -AA_SIG * AA_SIG / AA_WD - AA_WD
@@ -171,11 +174,14 @@ CHN_DHW, CHN_LDIFF, CHN_QROB, CHN_MU_PRE, CHN_L_PRE, CHN_MU_POST, CHN_L_POST = 0
 CHN_SORT_BUF, CHN_U_PASS0, CHN_U_PASS1, CHN_U_CH0, CHN_U_CH1, CHN_SEG_MINEIG, CHN_CAL_EDGE_YAW = 1656, 1912, 1966, 2020, 2023, 2026, 2035
 BG_CHAIN_F64_LEN = 2044
 
-# Group B arena_work_f64 offsets (total 818)
+# Group B arena_work_f64 offsets (total 838)
 WK_SNAP_YAW_MU, WK_SNAP_YAW_L, WK_SNAP_MNT_C, WK_SNAP_MNT_S, WK_SNAP_MNT_F, WK_SNAP_CAL_YAW = 0, 9, 90, 97, 104, 111
 WK_LOG_P_EXIT_ARM, WK_ARM_PRIOR_T, WK_ARM_DEFF_PREV, WK_ARM_CAND_T, WK_ARM_CAND_DEFF = 183, 543, 545, 547, 549
 WK_MAT9_F, WK_MAT9_H, WK_VEC9_B, WK_VEC9_C, WK_VEC9_E, WK_VEC9_F, WK_VEC9_G, WK_VEC9_I, WK_VEC9_J, WK_MAT6_B, WK_VEC6_C = 551, 632, 713, 722, 731, 740, 749, 758, 767, 776, 812
-BG_WORK_F64_LEN = 818
+WK_ARM_CH2_M_RAD, WK_ARM_CH2_M_VALID, WK_ARM_CH2_M_N = 818, 820, 822
+WK_ARM_CH2_CAND_M_RAD, WK_ARM_CH2_CAND_M_VALID, WK_ARM_CH2_CAND_M_N = 824, 826, 828
+WK_ARM_CH2_EN, WK_ARM_CH2_STATS = 830, 831
+BG_WORK_F64_LEN = 838
 
 # Group B arena_work_i32 offsets (total 12) & arena_work_bool offsets (total 94)
 WKI_SNAP_CAL_RC, WKI_ARM_PRIOR_RC, WKI_ARM_CAND_RC = 0, 8, 10
@@ -404,7 +410,8 @@ class _Arena:
         self.vec9B, self.vec9C = self._work_f64[WK_VEC9_B:WK_VEC9_C], self._work_f64[WK_VEC9_C:WK_VEC9_E]
         self.vec9E, self.vec9F, self.vec9G = self._work_f64[WK_VEC9_E:WK_VEC9_F], self._work_f64[WK_VEC9_F:WK_VEC9_G], self._work_f64[WK_VEC9_G:WK_VEC9_I]
         self.vec9I, self.vec9J = self._work_f64[WK_VEC9_I:WK_VEC9_J], self._work_f64[WK_VEC9_J:WK_MAT6_B]
-        self.mat6B, self.vec6C = self._work_f64[WK_MAT6_B:WK_VEC6_C], self._work_f64[WK_VEC6_C:BG_WORK_F64_LEN]
+        self.mat6B, self.vec6C = self._work_f64[WK_MAT6_B:WK_VEC6_C], self._work_f64[WK_VEC6_C:WK_ARM_CH2_M_RAD]
+        _load_arm_ch2_cfg(self._work_f64)
         self._work_i32 = np.full(12, -1, np.int32)
         self.snapCalPriorRc, self.armPriorRc, self.armCandRc = self._work_i32[WKI_SNAP_CAL_RC:WKI_ARM_PRIOR_RC], self._work_i32[WKI_ARM_PRIOR_RC:WKI_ARM_CAND_RC], self._work_i32[WKI_ARM_CAND_RC:12]
         self._work_bool = z(94, np.bool_)
@@ -419,8 +426,14 @@ class _Arena:
     exactBytes = lambda self: int(sum(v.nbytes for v in self.__dict__.values() if isinstance(v, np.ndarray) and v.base is None) + 29)
 
 
+def _load_arm_ch2_cfg(work_f64: np.ndarray) -> None:
+    val = os.environ.get("SHARK_ARM_CH2", "1").strip().lower()
+    work_f64[WK_ARM_CH2_EN] = 0.0 if val in ("0", "false", "no", "off") else 1.0
+
+
 def make_bgref_state(arena: Optional[_Arena] = None) -> BgRefState:
     a = arena if arena is not None else _Arena()
+    _load_arm_ch2_cfg(a._work_f64)
     z = np.zeros
     aa_c = np.array([-1.0, 0.0, 0.0, 0.0, 0.0], np.float64)
     ing_f64 = z(BG_ING_F64_LEN, np.float64)
@@ -1411,6 +1424,200 @@ def _arm_eval_bin_ll_njit(rt, rq3, rhp, rhnd, rfl, ta, tb, hahf, gobs, glw, m, s
         gobs[llo : llo + ARM_HMM_K] = 0.0; return
     gobs[llo : llo + ARM_HMM_K] -= mxll; gobs[bmo + BM_WEFF] = wb
 @njit(nogil=True, cache=True)
+def _arm_smoothstep(x, lo, hi):
+    if hi <= lo: return 1.0 if x >= hi else 0.0
+    t = (x - lo) / (hi - lo)
+    if t <= 0.0: return 0.0
+    if t >= 1.0: return 1.0
+    return t * t * (3.0 - 2.0 * t)
+@njit(nogil=True, cache=True)
+def _arm_circ_med_rad(angs, n):
+    if n <= 0: return 0.0
+    if n == 1: return angs[0]
+    sc = ss = 0.0
+    for i in range(n): sc += math.cos(angs[i]); ss += math.sin(angs[i])
+    mu0 = math.atan2(ss, sc)
+    sh = np.empty(n)
+    for i in range(n): sh[i] = wrap_rad(angs[i] - mu0)
+    return wrap_rad(mu0 + _median_inplace_njit(sh, n))
+@njit(nogil=True, cache=True)
+def _arm_bin_g4_ok(rt, rq3, rhp, ta, hahf, q0, q1, sseq, aslot, min_std):
+    nr = q1 - q0
+    if nr < 5: return False
+    ts_a, pxa, pya, pza, rxa, rya, rza, ja = np.empty(nr), np.empty(nr), np.empty(nr), np.empty(nr), np.empty(nr), np.empty(nr), np.empty(nr), np.empty(nr, np.int32)
+    for i in range(nr):
+        bo = (q0 + i) * ARM_PACK_STRIDE; j = int(ta[bo + 9]); j3 = j * 3
+        ts_a[i], pxa[i], pya[i], pza[i], ja[i] = np.float64(ta[bo]), np.float64(ta[bo + 6]), np.float64(ta[bo + 7]), np.float64(ta[bo + 8]), j
+        rxa[i], rya[i], rza[i] = pxa[i] - np.float64(hahf[j3]), pya[i] - np.float64(hahf[j3 + 1]), pza[i] - np.float64(hahf[j3 + 2])
+    if math.sqrt(((pxa - pxa.mean()) ** 2 + (pya - pya.mean()) ** 2 + (pza - pza.mean()) ** 2).mean()) < min_std or math.sqrt(((rxa - rxa.mean()) ** 2 + (rya - rya.mean()) ** 2 + (rza - rza.mean()) ** 2).mean()) < min_std:
+        return False
+    for qs in range(0, nr, 10):
+        qe = qs + 1
+        while qe < nr and (ts_a[qe] - ts_a[qs]) < 1.5: qe += 1
+        if qe < nr and (qe - qs) >= 10 and max(pxa[qs : qe + 1].max() - pxa[qs : qe + 1].min(), max(pya[qs : qe + 1].max() - pya[qs : qe + 1].min(), pza[qs : qe + 1].max() - pza[qs : qe + 1].min())) < 0.002:
+            r0, r1 = (sseq + (ja[qs] << 1)) & RING_MASK, (sseq + (ja[qe] << 1)) & RING_MASK
+            if _q3_ang_deg(rq3, r0 * 27 + aslot * 3, r1 * 27 + aslot * 3) > 10.0 or _dist3(np.float64(rhp[r1 * 3]), np.float64(rhp[r1 * 3 + 1]), np.float64(rhp[r1 * 3 + 2]), np.float64(rhp[r0 * 3]), np.float64(rhp[r0 * 3 + 1]), np.float64(rhp[r0 * 3 + 2])) > 0.03:
+                return False
+    for qm in range(0, nr, 12):
+        q2 = qm + 1
+        while q2 < nr and (ts_a[q2] - ts_a[qm]) < 2.0: q2 += 1
+        if q2 < nr and (q2 - qm) >= 8:
+            r0, r1 = (sseq + (ja[qm] << 1)) & RING_MASK, (sseq + (ja[q2] << 1)) & RING_MASK
+            if _dist3(rxa[q2], rya[q2], rza[q2], rxa[qm], rya[qm], rza[qm]) >= 0.08 and _q3_ang_deg(rq3, r0 * 27 + aslot * 3, r1 * 27 + aslot * 3) < 4.0:
+                mxw = 0.0
+                for qs in range(qm + 1, q2 + 1, 2):
+                    rp, rc = (sseq + (ja[qs - 1] << 1)) & RING_MASK, (sseq + (ja[qs] << 1)) & RING_MASK; dts = rt[rc] - rt[rp]
+                    if 1e-4 < dts <= 0.25:
+                        mxw = max(mxw, max(_q3_ang_deg(rq3, rp * 27 + aslot * 3, rc * 27 + aslot * 3) / dts, _q3_ang_deg(rq3, rp * 27 + 6, rc * 27 + 6) / dts))
+                        if mxw >= 8.0: break
+                if mxw < 8.0: return False
+    return True
+@njit(nogil=True, cache=True)
+def _arm_pack_ch2_njit(rt, rq3, sval, ss, se, sdtm, ch_h, nsegs, sseq, aslot, sws, sd, n_ok, ffwd, ft, fx, hahf, tb, ta):
+    out = np.zeros((max(1, n_ok), 6), np.float64)
+    if n_ok <= 0: return out
+    tau4, dm = 1.0 / (_TWO_PI * 4.0), np.empty(1, np.int16)
+    col0 = np.zeros((MAX_CACHE, 3), np.float32)
+    for s in range(ch_h, nsegs):
+        if not sval[s] or (se[s] - ss[s]) < 25: continue
+        so, se_ = ss[s], se[s]; ns, sq0, dtm, js, je = se_ - so, sseq + so, sdtm[s], (so + 1) >> 1, (se_ + 1) >> 1
+        for ax in range(3):
+            for p in range(ns): ffwd[p] = _q3_mat_elem(rq3, ((sq0 + p) & RING_MASK) * 27 + aslot * 3, ax * 3 + 0)
+            _zp_filtfilt_1ch(rt, sq0, ns, dtm, tau4, Z_BUTTER, GAP_RESET_S, ffwd, ft, fx, dm, 0, False, 8)
+            for j in range(js, je):
+                if j < MAX_CACHE: col0[j, ax] = np.float32(ffwd[(j << 1) - so])
+    for q in range(n_ok):
+        bo = q * ARM_PACK_STRIDE; j = int(ta[bo + 9]); j3 = j * 3
+        ux, uy, uz = np.float64(tb[ARM_UARM_OFF + j3]), np.float64(tb[ARM_UARM_OFF + j3 + 1]), np.float64(tb[ARM_UARM_OFF + j3 + 2])
+        un = math.sqrt(ux * ux + uy * uy + uz * uz)
+        if un > 1e-6: ux /= un; uy /= un; uz /= un
+        else: ux, uy, uz = 0.0, 1.0, 0.0
+        jx, jy, jz = np.float64(col0[j, 0]), np.float64(col0[j, 1]), np.float64(col0[j, 2])
+        duj = jx * ux + jy * uy + jz * uz
+        jx -= duj * ux; jy -= duj * uy; jz -= duj * uz
+        jn = math.sqrt(jx * jx + jy * jy + jz * jz)
+        if jn > 1e-6: jx /= jn; jy /= jn; jz /= jn
+        else: jx, jy, jz = 1.0, 0.0, 0.0
+        fxv = uy * jz - uz * jy; fyv = uz * jx - ux * jz; fzv = ux * jy - uy * jx
+        sx, sy, sz = _arm_sh_pos(hahf, tb, j3, sws, sd)
+        hrx, hry, hrz = np.float64(ta[bo + 6]) - sx, np.float64(ta[bo + 7]) - sy, np.float64(ta[bo + 8]) - sz
+        out[q, 0] = hrx * jx + hrz * jz
+        out[q, 1] = hrx * jz - hrz * jx
+        out[q, 2] = hry * jy
+        out[q, 3] = hrx * fxv + hrz * fzv
+        out[q, 4] = hrx * fzv - hrz * fxv
+        out[q, 5] = hry * fyv
+    return out
+@njit(nogil=True, cache=True)
+def _arm_cal_m_ua_eff_njit(ta, ch2, gobs, n_bins, psi_bins, mask_bins, deff_bins, l_ua, sgn):
+    bin_meds = np.empty(max(1, n_bins), np.float64)
+    n_b = 0; tot_f = 0
+    for m in range(n_bins):
+        if not mask_bins[m]: continue
+        bmo = HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE
+        q0, q1 = int(math.floor(gobs[bmo + BM_Q0] + 0.5)), int(math.floor(gobs[bmo + BM_Q1] + 0.5))
+        nr = q1 - q0
+        if nr < 10: continue
+        deff = deff_bins[m]; inv_2ld = 1.0 / max(1e-6, 2.0 * l_ua * deff)
+        l2d2 = l_ua * l_ua + deff * deff
+        cs, sn = math.cos(psi_bins[m]), math.sin(psi_bins[m])
+        angs = np.empty(nr, np.float64); na = 0
+        for q in range(q0, q1):
+            bo = q * ARM_PACK_STRIDE; tl = np.float64(ta[bo + 4]); dsh = np.float64(ta[bo + 5])
+            dm_, dx_ = np.float64(ta[bo + 10]), np.float64(ta[bo + 11])
+            if tl >= ARM_CH2_TILT_CAL_MAX_DEG or dsh < 0.12 or dsh > l_ua + deff + 0.08: continue
+            if dm_ > min(0.45, deff + 0.08) or dx_ < max(0.16, deff - 0.08): continue
+            cphi = (dsh * dsh - l2d2) * inv_2ld
+            if cphi > 1.0: cphi = 1.0
+            elif cphi < -1.0: cphi = -1.0
+            phi = math.acos(cphi)
+            if phi < ARM_CH2_PHI_CAL_MIN_RAD: continue
+            xn = ch2[q, 0] * cs + ch2[q, 1] * sn + ch2[q, 2]
+            zn = ch2[q, 3] * cs + ch2[q, 4] * sn + ch2[q, 5]
+            if zn <= 0.05: continue
+            rp = math.hypot(xn, zn)
+            if rp < 0.12: continue
+            beta = sgn * ARM_CH2_BETA_EXT_RAD * max(0.0, 1.0 - phi / ARM_CH2_PHI0_RAD)
+            xt = deff * math.sin(beta)
+            rat = xt / rp
+            if rat > 0.90: rat = 0.90
+            elif rat < -0.90: rat = -0.90
+            angs[na] = wrap_rad(math.atan2(xn, zn) - math.asin(rat)); na += 1
+        if na >= 10:
+            bin_meds[n_b] = _arm_circ_med_rad(angs, na); n_b += 1; tot_f += na
+    if n_b < 2 and tot_f < 40: return False, 0.0
+    mv = _arm_circ_med_rad(bin_meds, n_b)
+    if mv > ARM_CH2_M_CLAMP_RAD: mv = ARM_CH2_M_CLAMP_RAD
+    elif mv < -ARM_CH2_M_CLAMP_RAD: mv = -ARM_CH2_M_CLAMP_RAD
+    return True, mv
+@njit(nogil=True, cache=True)
+def _arm_eval_bin_ch2_ll_njit(rt, rq3, rhp, rfl, ta, tb, hahf, ch2, gobs, glw, m, sseq, aslot, sgn, ws, sd, l_ua, deff, m_rad, oh_fl, oh_fr, has_ch1):
+    llo, bmo = HMM_LL_OFF + m * ARM_HMM_K, HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE
+    q0, q1 = int(math.floor(gobs[bmo + BM_Q0] + 0.5)), int(math.floor(gobs[bmo + BM_Q1] + 0.5)); nr = q1 - q0
+    if nr < 5: return 0.0
+    if not _arm_bin_g4_ok(rt, rq3, rhp, ta, hahf, q0, q1, sseq, aslot, ARM_CH2_MIN_STD_M): return 0.0
+    ok_q = np.empty(nr, np.int32); ok_w = np.empty(nr, np.float64); ok_xt = np.empty(nr, np.float64)
+    n_el = 0; sum_w_all = 0.0; inv_2ld = 1.0 / max(1e-6, 2.0 * l_ua * deff); l2d2 = l_ua * l_ua + deff * deff
+    for q in range(q0, q1):
+        bo = q * ARM_PACK_STRIDE; tl = np.float64(ta[bo + 4]); dsh = np.float64(ta[bo + 5])
+        dm_, dx_ = np.float64(ta[bo + 10]), np.float64(ta[bo + 11])
+        if tl >= ARM_CH2_TILT_MAX_DEG or dsh < 0.12 or dsh > l_ua + deff + 0.08: continue
+        if dm_ > min(0.45, deff + 0.08) or dx_ < max(0.16, deff - 0.08): continue
+        cphi = (dsh * dsh - l2d2) * inv_2ld
+        if cphi > 1.0: cphi = 1.0
+        elif cphi < -1.0: cphi = -1.0
+        phi = math.acos(cphi)
+        if phi <= ARM_CH2_PHI_MIN_RAD: continue
+        wp = _arm_smoothstep(phi, ARM_CH2_PHI_MIN_RAD, ARM_CH2_PHI_FULL_RAD)
+        wt = 1.0 - _arm_smoothstep(tl, ARM_CH2_TILT_FULL_DEG, ARM_CH2_TILT_MAX_DEG)
+        wi = wp * wt
+        if wi <= 0.01: continue
+        beta = sgn * ARM_CH2_BETA_EXT_RAD * max(0.0, 1.0 - phi / ARM_CH2_PHI0_RAD)
+        ok_q[n_el] = q; ok_w[n_el] = wi; ok_xt[n_el] = deff * math.sin(beta)
+        sum_w_all += wi; n_el += 1
+    if n_el < 5 or sum_w_all < 8.0: return 0.0
+    st = max(1, n_el // 60)
+    use_q = np.empty(HUBER_CAP, np.int32); use_w = np.empty(HUBER_CAP, np.float64); use_xt = np.empty(HUBER_CAP, np.float64)
+    nu = 0; sw_sub = 0.0
+    for i in range(0, n_el, st):
+        if nu < HUBER_CAP:
+            use_q[nu] = ok_q[i]; use_w[nu] = ok_w[i]; use_xt[nu] = ok_xt[i]; sw_sub += ok_w[i]; nu += 1
+    if nu < 5 or sw_sub <= 1e-6: return 0.0
+    if not has_ch1:
+        ov = co = 0
+        for i in range(nu):
+            bo = use_q[i] * ARM_PACK_STRIDE; ju = int(ta[bo + 9]); flr = rfl[(sseq + (ju << 1)) & RING_MASK]
+            if (flr & oh_fl) != 0 and (flr & oh_fr) == 0:
+                ov += 1; sx, sy, sz = _arm_sh_pos(hahf, tb, ju * 3, -sgn * ws, sd)
+                if np.float64(ta[bo + 5]) > _dist3(np.float64(ta[bo + 6]), np.float64(ta[bo + 7]), np.float64(ta[bo + 8]), sx, sy, sz) + 0.15: co += 1
+        if ov >= 5 and (co * 10 >= ov * 6):
+            glw[LOCW_BIN_SWAP + m] = 1.0
+            return 0.0
+    cm, sm = math.cos(m_rad), math.sin(m_rad)
+    cA, cB, cC = np.empty(nu), np.empty(nu), np.empty(nu)
+    zA, zB, zC = np.empty(nu), np.empty(nu), np.empty(nu)
+    for i in range(nu):
+        q = use_q[i]
+        cA[i] = cm * ch2[q, 0] - sm * ch2[q, 3]; cB[i] = cm * ch2[q, 1] - sm * ch2[q, 4]; cC[i] = cm * ch2[q, 2] - sm * ch2[q, 5]
+        zA[i] = sm * ch2[q, 0] + cm * ch2[q, 3]; zB[i] = sm * ch2[q, 1] + cm * ch2[q, 4]; zC[i] = sm * ch2[q, 2] + cm * ch2[q, 5]
+    dp = 1.2 * ARM_CH2_SIGMA_PLANE_M; dp2 = dp * dp; idp2 = 1.0 / dp2
+    i2s2 = 0.5 / (ARM_CH2_SIGMA_PLANE_M * ARM_CH2_SIGMA_PLANE_M); isw = 1.0 / sw_sub
+    wb_p = (ARM_HMM_DT_BIN_S / ARM_HMM_TAU_CORR_S) * min(1.0, sum_w_all / max(10.0, 0.35 * ARM_HMM_DT_BIN_S * 25.0))
+    mxll = -1e30
+    for k in range(ARM_HMM_K):
+        cs, sn = ARM_HMM_COS[k], ARM_HMM_SIN[k]; sr = 0.0
+        for i in range(nu):
+            xc = cA[i] * cs + cB[i] * sn + cC[i]
+            zc = zA[i] * cs + zB[i] * sn + zC[i]
+            rl = xc - use_xt[i]; rb = -zc if zc < 0.0 else 0.0
+            sr += use_w[i] * dp2 * math.log1p((rl * rl + rb * rb) * idp2)
+        ll_tot = gobs[llo + k] - wb_p * i2s2 * (sr * isw)
+        gobs[llo + k] = ll_tot
+        if ll_tot > mxll: mxll = ll_tot
+    gobs[llo : llo + ARM_HMM_K] -= mxll
+    gobs[bmo + BM_WEFF] += wb_p
+    return wb_p
+@njit(nogil=True, cache=True)
 def _arm_hmm_prestep_njit(rt, rq3, rhp, rhq, gtg, gv64, sval, ss, se, sdtm, sgo, sgl, ch_h, eps, nsegs, sseq, hs, nl, ch_m, ffwd, ft, fx, hahf, tb):
     tau4, dm = 1.0 / (_TWO_PI * 4.0), np.empty(1, np.int16)
     for s in range(ch_h, nsegs):
@@ -1919,6 +2126,7 @@ def _bgref_clear_arm_priors_njit(bg: BgRefState) -> None:
     bg.arena_work_i32[WKI_ARM_PRIOR_RC : WKI_ARM_PRIOR_RC + 2] = -1
     bg.arena_work_f64[WK_ARM_PRIOR_T : WK_ARM_PRIOR_T + 2] = 0.0
     bg.arena_work_f64[WK_ARM_DEFF_PREV : WK_ARM_DEFF_PREV + 2] = 0.0
+    bg.arena_work_f64[WK_ARM_CH2_M_RAD : WK_ARM_CH2_M_N + 2] = 0.0
 
 
 @njit(nogil=True, cache=True)
@@ -2861,6 +3069,10 @@ def _bgref_run_arm_hmm_njit(
     bg.arena_work_i32[WKI_ARM_CAND_RC : WKI_ARM_CAND_RC + 2] = -1
     bg.arena_work_f64[WK_ARM_CAND_T : WK_ARM_CAND_T + 2] = 0.0
     bg.arena_work_f64[WK_ARM_CAND_DEFF : WK_ARM_CAND_DEFF + 2] = 0.0
+    bg.arena_work_f64[WK_ARM_CH2_CAND_M_RAD : WK_ARM_CH2_CAND_M_N + 2] = 0.0
+    ch2_en = bg.arena_work_f64[WK_ARM_CH2_EN] >= 0.5
+    if ch2_en:
+        bg.arena_work_f64[WK_ARM_CH2_STATS + 0] += 1.0
     if bg.solve_u8[BG_SU_RUN_ARM_FIX_B] == 0 or ((not hl) and (not hr)):
         return 0
     glw = bg.arena_grid_locw
@@ -3028,6 +3240,7 @@ def _bgref_run_arm_hmm_njit(
             continue
         for mm in range(n_bins):
             _arm_eval_bin_ll_njit(bg.snap_t, bg.snap_q3, bg.snap_hp, bg.snap_hand, bg.snap_flags, bg.arena_trk_a, bg.arena_trk_b, bg.arena_hmd_ahf, gobs, glw, mm, s_seq, asl, sgn, ws, sd, lua, lla, deff, oh_fl, oh_fr, oh_off)
+        deff_bins = np.full(n_bins, deff, np.float64)
         bm_v = 0.0; bc = 0; ss_ = 0; ssg = 0; as_ = 0; asg = 0; swb = -1; aswb = -1
         for m in range(n_bins):
             hr_ = glw[LOCW_BIN_HAS_RES + m]
@@ -3086,12 +3299,68 @@ def _bgref_run_arm_hmm_njit(
                 pm1 = 1.0 if pm_ < 0.0 else pm_
                 if pm1 < 0.035 and pm1 < om0 - 0.010:
                     deff = dp_
+                    for mm in range(swb_eff, n_bins): deff_bins[mm] = dp_
                     if swb_eff > 0 and abs(dpr - d0) > 0.015:
                         for mm in range(swb_eff):
+                            deff_bins[mm] = dpr
                             _arm_eval_bin_ll_njit(bg.snap_t, bg.snap_q3, bg.snap_hp, bg.snap_hand, bg.snap_flags, bg.arena_trk_a, bg.arena_trk_b, bg.arena_hmd_ahf, gobs, glw, mm, s_seq, asl, sgn, ws, sd, lua, lla, dpr, oh_fl, oh_fr, oh_off)
                 else:
                     for mm in range(swb_eff, n_bins):
                         _arm_eval_bin_ll_njit(bg.snap_t, bg.snap_q3, bg.snap_hp, bg.snap_hand, bg.snap_flags, bg.arena_trk_a, bg.arena_trk_b, bg.arena_hmd_ahf, gobs, glw, mm, s_seq, asl, sgn, ws, sd, lua, lla, d0, oh_fl, oh_fr, oh_off)
+        if ch2_en:
+            ab_ch1 = 0; sb_ch1 = 0
+            ch1_weff = np.zeros(n_bins, np.float64)
+            for mm in range(n_bins):
+                w1 = gobs[HMM_BIN_META_OFF + mm * HMM_BIN_META_STRIDE + BM_WEFF]
+                ch1_weff[mm] = w1
+                if w1 > 0.0: ab_ch1 += 1
+                if glw[LOCW_BIN_SWAP + mm] > 0.5: sb_ch1 += 1
+            bg.arena_work_f64[WK_ARM_CH2_STATS + 5 + side] += float(ab_ch1)
+            if not (sb_ch1 >= 2 or (sb_ch1 >= 1 and sb_ch1 >= ab_ch1 and ab_ch1 > 0)):
+                ch2_pack = _arm_pack_ch2_njit(bg.snap_t, bg.snap_q3, seg_valid, seg_start, seg_end, seg_dt, ch_h, n_segs, s_seq, asl, sgn * ws, sd, n_ok, filt_f, filt_t, filt_x, bg.arena_hmd_ahf, bg.arena_trk_b, bg.arena_trk_a)
+                m_cur = bg.arena_work_f64[WK_ARM_CH2_M_RAD + side]
+                m_val = bg.arena_work_f64[WK_ARM_CH2_M_VALID + side]
+                m_n = bg.arena_work_f64[WK_ARM_CH2_M_N + side]
+                if hp_in:
+                    m_cur = 0.0; m_val = 0.0; m_n = 0.0
+                if ab_ch1 >= 2:
+                    gobs_tmp = gobs.copy()
+                    glw_tmp = glw.copy()
+                    dv_v = np.zeros(2, np.bool_); dv_rc = np.full(2, -1, np.int32); dv_t = np.zeros(2, np.float64)
+                    _arm_circular_hmm_1d_njit(gobs_tmp, glw_tmp, chain_dhw, chain_ldiff, seg_t0, seg_rc, dv_v, dv_rc, dv_t, side, asl, n_bins, is_fa, False, spt, t_next, False)
+                    psi_c = np.zeros(n_bins, np.float64); msk_c = np.zeros(n_bins, np.bool_)
+                    for mm in range(n_bins):
+                        if glw[LOCW_BIN_SWAP + mm] > 0.5: continue
+                        bmo = HMM_BIN_META_OFF + mm * HMM_BIN_META_STRIDE
+                        if gobs_tmp[bmo + BM_SIGLOC] <= ARM_CH2_SIG_CAL_MAX_DEG and gobs_tmp[bmo + BM_SLOC] >= ARM_HMM_G8_SLOC_MIN and gobs_tmp[bmo + BM_MFAR] >= ARM_HMM_G8_MFAR_MIN_NATS:
+                            t_mm = gobs[bmo + BM_TSESS]; near_c1 = False
+                            for j1 in range(n_bins):
+                                if ch1_weff[j1] > 0.0 and abs(gobs[HMM_BIN_META_OFF + j1 * HMM_BIN_META_STRIDE + BM_TSESS] - t_mm) <= ARM_CH2_NEAR_C1_S:
+                                    near_c1 = True; break
+                            if near_c1:
+                                psi_c[mm] = gobs_tmp[bmo + BM_THSM]; msk_c[mm] = True
+                    ok_cal, m_win = _arm_cal_m_ua_eff_njit(bg.arena_trk_a, ch2_pack, gobs, n_bins, psi_c, msk_c, deff_bins, lua, sgn)
+                    if ok_cal:
+                        if m_val < 0.5:
+                            m_cur = m_win; m_val = 1.0; m_n = 1.0
+                        else:
+                            alp = 1.0 / min(m_n + 1.0, 4.0)
+                            m_cur = wrap_rad(m_cur + alp * wrap_rad(m_win - m_cur))
+                            if m_cur > ARM_CH2_M_CLAMP_RAD: m_cur = ARM_CH2_M_CLAMP_RAD
+                            elif m_cur < -ARM_CH2_M_CLAMP_RAD: m_cur = -ARM_CH2_M_CLAMP_RAD
+                            m_n += 1.0
+                bg.arena_work_f64[WK_ARM_CH2_CAND_M_RAD + side] = m_cur
+                bg.arena_work_f64[WK_ARM_CH2_CAND_M_VALID + side] = m_val
+                bg.arena_work_f64[WK_ARM_CH2_CAND_M_N + side] = m_n
+                if m_val > 0.5:
+                    ch2_bins_used = 0
+                    for mm in range(n_bins):
+                        if glw[LOCW_BIN_SWAP + mm] > 0.5: continue
+                        wb_p = _arm_eval_bin_ch2_ll_njit(bg.snap_t, bg.snap_q3, bg.snap_hp, bg.snap_flags, bg.arena_trk_a, bg.arena_trk_b, bg.arena_hmd_ahf, ch2_pack, gobs, glw, mm, s_seq, asl, sgn, ws, sd, lua, deff_bins[mm], m_cur, oh_fl, oh_fr, ch1_weff[mm] > 0.0)
+                        if wb_p > 0.0: ch2_bins_used += 1
+                    if ch2_bins_used > 0:
+                        bg.arena_work_f64[WK_ARM_CH2_STATS + 1 + side] += 1.0
+                        bg.arena_work_f64[WK_ARM_CH2_STATS + 3 + side] += float(ch2_bins_used)
         ab = 0; sb = 0
         for mm in range(n_bins):
             if gobs[HMM_BIN_META_OFF + mm * HMM_BIN_META_STRIDE + BM_WEFF] > 0.0:
@@ -3776,6 +4045,10 @@ def bgref_solve_window_njit(bg: BgRefState) -> bool:
                 wk[WK_ARM_PRIOR_T + side] = wk[WK_ARM_CAND_T + side]
             if wk[WK_ARM_CAND_DEFF + side] > 0.0:
                 wk[WK_ARM_DEFF_PREV + side] = wk[WK_ARM_CAND_DEFF + side]
+            if wk[WK_ARM_CH2_CAND_M_VALID + side] > 0.5:
+                wk[WK_ARM_CH2_M_RAD + side] = wk[WK_ARM_CH2_CAND_M_RAD + side]
+                wk[WK_ARM_CH2_M_VALID + side] = wk[WK_ARM_CH2_CAND_M_VALID + side]
+                wk[WK_ARM_CH2_M_N + side] = wk[WK_ARM_CH2_CAND_M_N + side]
         if t_next > bg.solve_f64[BG_SF_LAST_EXITED_T_SEC]:
             bg.solve_f64[BG_SF_LAST_EXITED_T_SEC] = t_next
     t_pub = _bgref_populate_pend_njit(bg, n_segs, t_end, lag_s, snap_mep, m6, hl, hr, am, m_deg, m_f, opt_mask, u_nom)
@@ -3981,6 +4254,26 @@ class BackgroundReferenceEstimator:
                     self.arena = a
                     self._ingest_u8[BG_U_ARENA_ALLOCATED] = 1
         return True
+    def getArmCh2Diag(self) -> dict[str, Any]:
+        if self.arena is None:
+            return {"enabled": False}
+        wk = self.arena._work_f64
+        st = wk[WK_ARM_CH2_STATS : WK_ARM_CH2_STATS + 7]
+        return {
+            "enabled": bool(wk[WK_ARM_CH2_EN] >= 0.5),
+            "sigma_plane_m": ARM_CH2_SIGMA_PLANE_M,
+            "solves_total": int(round(float(st[0]))),
+            "solves_ch2_L": int(round(float(st[1]))),
+            "solves_ch2_R": int(round(float(st[2]))),
+            "bins_ch2_L": int(round(float(st[3]))),
+            "bins_ch2_R": int(round(float(st[4]))),
+            "bins_ch1_L": int(round(float(st[5]))),
+            "bins_ch1_R": int(round(float(st[6]))),
+            "m_deg_L": round(float(wk[WK_ARM_CH2_M_RAD + 0]) * RAD_TO_DEG, 2),
+            "m_deg_R": round(float(wk[WK_ARM_CH2_M_RAD + 1]) * RAD_TO_DEG, 2),
+            "m_valid_L": bool(wk[WK_ARM_CH2_M_VALID + 0] > 0.5),
+            "m_valid_R": bool(wk[WK_ARM_CH2_M_VALID + 1] > 0.5),
+        }
     def releaseBuffers(self) -> None:
         self.solveEpoch.incrementAndGet(); self._unparkWorker()
         with self.arenaLock:
@@ -4081,7 +4374,11 @@ class BackgroundReferenceEstimator:
         self._ingest_u8[BG_U_HAS_PREV_RAW_HAND_OFF : BG_U_HAS_PREV_RAW_HAND_OFF + 2] = 0
         self._ingest_u8[BG_U_HAS_PREV_ARM_FRZ_OFF : BG_U_HAS_PREV_ARM_FRZ_OFF + 2] = 0
         self._ingest_u8[BG_U_HAS_PREV_HMD_FRZ] = 0; self._ingest_i64[BG_I_PREV_HAND_PUSH_NS] = 0
-    _clear_arm_priors = staticmethod(lambda a: [arr.fill(v) for arr, v in ((a.logPExitArm, 0.0), (a.armPriorValid, False), (a.armPriorRc, -1), (a.armPriorTSec, 0.0), (a.armDeffPrev, 0.0))] and None)
+    def _clear_arm_priors(a):
+        for arr, v in ((a.logPExitArm, 0.0), (a.armPriorValid, False), (a.armPriorRc, -1), (a.armPriorTSec, 0.0), (a.armDeffPrev, 0.0)):
+            arr.fill(v)
+        a._work_f64[WK_ARM_CH2_M_RAD : WK_ARM_CH2_M_N + 2] = 0.0
+    _clear_arm_priors = staticmethod(_clear_arm_priors)
     def clearPersistentPriorsLocked(self) -> None:
         self._solve_u8[BG_SU_YAW_PRIOR_VALID] = 0; self._solve_u8[BG_SU_STRAP_PRIOR_HAS_DATA] = 0
         self._solve_i64[BG_SI_YAW_PRIOR_RC] = -1; self._solve_i64[BG_SI_CAL_PRIOR_LAST] = -1; self._solve_i64[BG_SI_CAL_PRIOR_WR] = 0
