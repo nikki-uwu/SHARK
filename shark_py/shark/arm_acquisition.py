@@ -74,10 +74,9 @@ def _possible_radius_switch(bg, count):
     return False
 
 
-def _left_workspace(bg, last, n_segments, start, end_time, lag):
-    # The native routine packs the right side last. Re-run the unmodified left-arm
-    # routine on private working arrays. Both optical controllers remain available
-    # to its swap check. All published fields and the real priors remain untouched.
+def _arm_workspace_for_side(bg, target_side, last, n_segments, start, end_time, lag):
+    # Re-run the unmodified arm routine on private working arrays with force_last_side=target_side
+    # so L+R pooling stays identical and target_side is packed last in arena_trk_a.
     clone = bgref.BgRefState(**{
         name: getattr(bg, name).copy(order="K") if name.startswith("arena_") else getattr(bg, name)
         for name in bg._fields})
@@ -92,18 +91,26 @@ def _left_workspace(bg, last, n_segments, start, end_time, lag):
         clone.arena_work_i32[bgref.WKI_ARM_PRIOR_RC + side] = round(snap[pos + 2])
         work[bgref.WK_ARM_PRIOR_T + side] = snap[pos + 4]
         work[bgref.WK_ARM_DEFF_PREV + side] = snap[pos + 6]
+    acc_sz = 2 * bgref.ARM_DEFF_GRID_MAX
+    work[bgref.WK_ARM_DEFF_ACC_LOSS:bgref.WK_ARM_DEFF_ACC_LOSS + acc_sz] = snap[
+        bgref.LOCW_ARM_ACC_SNAP_LOSS:bgref.LOCW_ARM_ACC_SNAP_LOSS + acc_sz]
+    work[bgref.WK_ARM_DEFF_ACC_W:bgref.WK_ARM_DEFF_ACC_W + 2] = snap[
+        bgref.LOCW_ARM_ACC_SNAP_W:bgref.LOCW_ARM_ACC_SNAP_W + 2]
     epoch_start = last
     while epoch_start > 0:
         if clone.arena_seg_bool[0, epoch_start] and clone.arena_seg_i32[3, epoch_start] in (2, 3, 6):
             break
         epoch_start -= 1
     stride = bg.solve_f64[bgref.BG_SF_SOLVE_STRIDE_S]
+    has_l = bool(bg.pend_u8[bgref.BG_DU_HAS_L_ARM])
+    has_r = bool(bg.pend_u8[bgref.BG_DU_HAS_R_ARM])
     mask = bgref._bgref_run_arm_hmm_njit(
         clone, epoch_start, n_segments, start, end_time, lag,
         max(0.0, end_time + stride - bgref.WINDOW_S),
-        bool(bg.solve_u8[bgref.BG_SU_WARM_START]), True, False,
-        work[bgref.WK_VEC9_I:bgref.WK_VEC9_I + 9].copy(), work[bgref.WK_VEC9_J:bgref.WK_VEC9_J + 9].copy())
-    return clone if mask & 1 else None
+        bool(bg.solve_u8[bgref.BG_SU_WARM_START]), has_l, has_r,
+        work[bgref.WK_VEC9_I:bgref.WK_VEC9_I + 9].copy(), work[bgref.WK_VEC9_J:bgref.WK_VEC9_J + 9].copy(),
+        int(target_side))
+    return clone if (mask & (1 << target_side)) else None
 
 
 @njit(cache=True, nogil=True)
@@ -252,7 +259,8 @@ def _check_window(bg, side, held, target, sigma):
         return False
     t = float(bg.snap_t[(end-1) & bgref.RING_MASK])
     lag = float(bg.solve_f64[bgref.BG_SF_LAG_S])
-    read = bg if side else _left_workspace(bg, n_segments-1, n_segments, start, t, lag)
+    packed_side = int(round(bg.arena_grid_locw[bgref.LOCW_ARM_PACKED_SIDE]))
+    read = bg if packed_side == side else _arm_workspace_for_side(bg, side, n_segments-1, n_segments, start, t, lag)
     if read is None:
         return False
     work = read.arena_work_f64
@@ -276,16 +284,8 @@ def _check_window(bg, side, held, target, sigma):
     # After an accepted grip-mode switch the old bins can use another radius.
     # Preserve the native target in that case, even if the refitted residuals look clean.
     gl = read.arena_grid_locw
-    n_ok = int(round(gl[bgref.LOCW_SEG_OK_END+n_segments-1]))
-    ri = (start + np.arange(int(bg.arena_seg_i32[1, n_segments-1]))) & bgref.RING_MASK
-    flag = bgref.RFLAG_HAS_L_ARM if side == 0 else bgref.RFLAG_HAS_R_ARM
-    presence = (bg.snap_flags[ri] & flag) != 0
-    hotplug = np.any(presence[1:] & ~presence[:-1] & (bg.snap_t[ri[1:]] >= bg.arena_seg_f64[0, first]))
-    hard = bg.arena_seg_bool[0, first] and int(bg.arena_seg_i32[3, first]) in (2, 3, 6)
-    prev = gl[bgref.LOCW_ARM_SNAP_META+6+side] if bg.solve_u8[bgref.BG_SU_WARM_START] and not hard and not hotplug else 0.0
-    original = bgref._arm_estimate_deff_njit(
-        read.arena_trk_a, 0, n_ok, float(bones[bgref.BONE_UARM_LEN]), float(bones[bgref.BONE_LARM_LEN]), float(prev), True)
-    if abs(original - radius) > 1.e-7:
+    original = float(gl[bgref.LOCW_ARM_DEFF_META + side * bgref.ARM_DEFF_META_STRIDE + bgref.ADM_ORIG_D])
+    if original <= 0.0 or abs(original - radius) > 1.e-7:
         return False
     return _prefers_current(read, side, latest, count, held, target, radius, bones)
 

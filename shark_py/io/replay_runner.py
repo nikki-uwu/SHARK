@@ -41,6 +41,7 @@ from shark_py.shark.auto_heading_recovery import (
 from shark_py.shark.bg_reference_estimator import (
     BG_PI_PUBLISH_AT_NS, BG_PU_VALID,
     bgref_advance_publish_njit, bgref_invalidate_pending_njit,
+    bgref_set_frozen_online_strap_njit,
     bgref_snapshot_for_solve_njit, bgref_solve_window_njit,
 )
 from shark_py.shark.ik_heading_manager import (
@@ -64,7 +65,9 @@ from shark_py.shark.live_swap_monitor import (
     SW_U8_ACTIVE_ALERT, SW_U8_CLEAR_ALERT_PENDING, live_swap_snapshot_njit,
 )
 from shark_py.shark.otpe import (
-    otpe_copy_heading_snapshot_njit, otpe_get_expected_eye_height_njit, otpe_is_torso_leg_all_green_njit,
+    otpe_copy_heading_snapshot_njit, otpe_copy_online_strap_snapshot_njit,
+    otpe_get_expected_eye_height_njit, otpe_get_online_strap_version_njit,
+    otpe_is_torso_leg_all_green_njit,
 )
 from shark_py.shark.seated_lying_drift import seated_drift_feed_svf_njit
 from shark_py.slimevr.human_skeleton import HumanSkeleton, SkeletonConfigOffsets, SkeletonConfigToggles
@@ -668,6 +671,8 @@ def _run_compiled_loop(
     ws_meta = np.zeros(AHR_META_LEN, dtype=np.int64)
     eu6 = np.zeros((9, 6), dtype=np.float64)
     uch3 = np.zeros(3, dtype=np.float64)
+    u_online_buf = np.zeros(TOTAL_EDGE_SLOTS * 6, dtype=np.float64)
+    last_online_strap_ver = -1
     model = getattr(mgr.auto_heading, "_net_obj", None)
     t0_ns = int(sb.meta_i64[SB_I64_T0_NS])
     use_rmo = bool(sb.use_rmo[0] != 0)
@@ -732,6 +737,7 @@ def _run_compiled_loop(
                 pa = list(b.ahr.applied_deg.tolist()) if not ref_seeded else None
                 pt_arr = list(mgr.auto_heading.get_combined_target_yaw_deg_copy()) if not ref_seeded else None
                 _dispatch_reset(rt, skel, mgr, bg_en, reset_floor=not ref_seeded)
+                last_online_strap_ver = -1
                 cur_swap_active = bool(b.sw.u8[SW_U8_ACTIVE_ALERT])
                 if bg_en:
                     mgr.bg_ref._sync_live_invalidated()
@@ -763,6 +769,11 @@ def _run_compiled_loop(
                 if workers is not None and run_i64[RUN_I_BG_IN_FLIGHT] != 0:
                     workers.join_bg()
                     run_i64[RUN_I_BG_IN_FLIGHT] = 0
+                cur_strap_ver = int(otpe_get_online_strap_version_njit(b.otpe))
+                if cur_strap_ver != last_online_strap_ver:
+                    lmask = int(otpe_copy_online_strap_snapshot_njit(b.otpe, u_online_buf))
+                    bgref_set_frozen_online_strap_njit(b.bg, u_online_buf, lmask)
+                    last_online_strap_ver = cur_strap_ver
                 # The publisher validates against BgRef's own reset and recenter generations.
                 n_win = int(bgref_snapshot_for_solve_njit(b.bg, now_ns, bg_lat, -1, -1))
                 if n_win > 0:
@@ -952,7 +963,7 @@ class EtalonReplayConfig:
     max_frames: int | None = None; end_time_s: float | None = None; bg_ref_enabled: bool = True
     bg_ref_lag_s: float = DEFAULT_BG_REF_LAG_S; bg_ref_latency_s: float = DEFAULT_BG_REF_LATENCY_S
     profile_stages: bool = True; use_memmap: bool = True; server_version: str = "shark_py"
-    num_threads: int = 3
+    num_threads: int = 3; calibrated_mounting_mode: bool = False
 
 
 def _resolve_trace(cfg: EtalonReplayConfig) -> tuple[float, float, float, Path] | None:
@@ -1007,6 +1018,9 @@ def run_etalon_replay(config: EtalonReplayConfig, *, profile: StageProfile | Non
                         wm[_EDGE_NAMES[e]] = tmp.tolist()
                 _cm(strap, ("load_warm_start", "load_warm_start_double_arrays", "loadWarmStartDoubleArrays"), wm)
             _dispatch_reset("full", skel, mgr, bg_en, reset_floor=False)
+            if config.calibrated_mounting_mode:
+                _cm(ah, ("set_calibrated_mounting_mode", "setCalibratedMountingMode"), True)
+                _cm(bg, ("set_calibrated_mounting_mode", "setCalibratedMountingMode"), True)
             sb = build_slimebin_arrays(rec, layout=config.layout, f_start=0, f_end=end_f, has_hand_l=pre.any_l_hand_conn, has_hand_r=pre.any_r_hand_conn)
             n_out_est = len(range(0, end_f, int(config.stride)))
             dump_lv2 = config.dump_live_pose_path is not None

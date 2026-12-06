@@ -112,7 +112,8 @@ AHR_U_COUP_SVF_BAND_OK = 27
 AHR_U_COUP_CAL_LOCKED = 28
 AHR_U_COUP_PAUSED_POSTURE = 29
 AHR_U_COUP_SIDEWAYS_GAZE = 30
-AHR_U8_LEN = 31
+AHR_U_CALIBRATED_MOUNTING_MODE = 31
+AHR_U8_LEN = 32
 
 # Row indices in AhrState.b9 (8, 9) bool_
 AHR_B_BURST = 0
@@ -205,7 +206,7 @@ class AhrState(NamedTuple):
     nat_pq: np.ndarray             # (3, 7) float64 [px,py,pz,qw,qx,qy,qz]
     f64: np.ndarray                # (21,) float64
     i64: np.ndarray                # (25,) int64
-    u8: np.ndarray                 # (31,) uint8
+    u8: np.ndarray                 # (32,) uint8
 
 
 def make_ahr_state(has_net: bool = False) -> AhrState:
@@ -530,6 +531,7 @@ def solve_svf4_factor_graph_njit(
     cal_locked: bool, cal_el, cal_ey, cal_ei, cal_ch_locked: bool, cal_ch_yaw: float, cal_ch_info: float,
     up_f: float, tst_ac: float, dw: bool, dl: bool, dr: bool,
     d_com: float, inf_com: float, r_com: float, com_ok: bool,
+    in_cal_window: bool = False,
 ):
     d_net, iharm, wb = np.zeros(ne), np.zeros(ne), np.zeros(ne)
     edge_ok = np.zeros(ne, dtype=np.bool_)
@@ -542,12 +544,15 @@ def solve_svf4_factor_graph_njit(
         ci = cal_ei[e] if e < nci else 0.0
         if e < 9:
             etst_cp[e], er_cp[e], ecal_cp[e] = _f0(it), _f0(rt), (_f0(ci) if e < nci else 0.0)
-        if _eact(e, dw, dl, dr) and math.isfinite(dt + it + rt) and it >= MIN_EDGE_INFO and (
-            (not cal_locked) or (e < ncl and cal_el[e] and math.isfinite(cy + ci) and ci >= MIN_EDGE_INFO)
-        ):
-            d_net[e] = _wr(dt - cy) if cal_locked else _wr(dt)
+        is_arm_edge = (e == 6) or (e == 7)
+        has_locked_cal_e = (e < ncl) and cal_el[e] and math.isfinite(cy + ci) and (ci >= MIN_EDGE_INFO)
+        cal_ok_e = (not cal_locked) or has_locked_cal_e or ((not is_arm_edge) and (not in_cal_window))
+        if _eact(e, dw, dl, dr) and math.isfinite(dt + it + rt) and it >= MIN_EDGE_INFO and cal_ok_e:
+            use_cal_e = cal_locked and has_locked_cal_e
+            eff_cal_yaw_e = cy if use_cal_e else 0.0
+            d_net[e] = _wr(dt - eff_cal_yaw_e)
             edge_ok[e] = True
-            ic = ci if (cal_locked and e < nci) else it
+            ic = ci if use_cal_e else it
             iharm[e] = 2.0 * it * ic / max(1.0, it + ic)
             qr = max(0.10, (_cl(rt, 0.5, 0.999) - 0.50) / 0.50)
             wb[e] = _cl(iharm[e] / 500.0, 0.10, 3.0) * qr * qr
@@ -670,6 +675,84 @@ def solve_svf4_factor_graph_njit(
 
 
 @njit(nogil=True, cache=True)
+def _compute_ori_fallback_safe(
+    k: int,
+    hold_yaw: float,
+    room_uncorr: bool,
+    quiet_standing: bool,
+    vetoed_k: bool,
+    direct_svf_oppose: bool,
+    chest_zf_oppose: bool,
+    sideways_gaze_active: bool,
+    svf_strong_corroborated: bool,
+    svf_room_med: float,
+    ori_yaw_k: float,
+    ori_zero_firm_k: float,
+    ori_zero_firm_mask_k: bool,
+    ori_median_zero_firm_deg: float,
+    ori_finite_k: bool,
+    svf_valid_k: bool,
+    svf_band_ok: bool,
+    node_edge_info_k: float,
+    svf_yaw_k: float,
+) -> float:
+    if room_uncorr:
+        if quiet_standing or vetoed_k or direct_svf_oppose or (k == 2 and sideways_gaze_active):
+            return hold_yaw
+        base_room = svf_room_med if svf_strong_corroborated else 0.0
+        rel_only = _wd(ori_zero_firm_k - ori_median_zero_firm_deg)
+        raw_cand = _wd(base_room + rel_only) if abs(rel_only) > 0.25 else base_room
+        if base_room == 0.0:
+            if ori_zero_firm_mask_k and ori_finite_k and (raw_cand * ori_zero_firm_k > 0.0) and (raw_cand * ori_yaw_k > 0.0):
+                cap_mag = min(abs(ori_zero_firm_k), abs(ori_yaw_k))
+                if abs(raw_cand) > cap_mag:
+                    sgn_rc = 1.0 if raw_cand > 0.0 else (-1.0 if raw_cand < 0.0 else 0.0)
+                    cand = sgn_rc * cap_mag
+                else:
+                    cand = raw_cand
+            else:
+                cand = 0.0
+        else:
+            cand = raw_cand
+        chest_cand_oppose = (
+            (k == 2)
+            and svf_valid_k
+            and svf_band_ok
+            and (node_edge_info_k >= 60.0)
+            and (abs(_wd(svf_yaw_k - cand)) > 8.0)
+        )
+        accept_cand = (
+            (not chest_cand_oppose)
+            and (abs(cand) > 0.25)
+            and ((abs(rel_only) > 0.25) or (abs(base_room) >= 3.2))
+            and (not ((base_room == 0.0) and (abs(cand) <= 2.5)))
+        )
+        anti_unwind = (abs(hold_yaw) > 0.25) and ((cand * hold_yaw <= 0.0) or (abs(cand) < abs(hold_yaw)))
+        return cand if (accept_cand and (not anti_unwind)) else hold_yaw
+    if ori_zero_firm_mask_k and (not vetoed_k) and (not direct_svf_oppose) and (not chest_zf_oppose):
+        cand_zf = ori_zero_firm_k
+        zf_unwind = (abs(hold_yaw) > 0.25) and ((cand_zf * hold_yaw <= 0.0) or (abs(cand_zf) < abs(hold_yaw)))
+        if not zf_unwind:
+            return cand_zf
+        ori_same_sign = ori_finite_k and (ori_yaw_k * hold_yaw > 0.0)
+        ori_supports_hold = ori_same_sign and (abs(ori_yaw_k) >= abs(hold_yaw) - 3.0)
+        svf_supports_hold = (
+            svf_band_ok
+            and svf_valid_k
+            and (node_edge_info_k >= 60.0)
+            and (svf_yaw_k * hold_yaw > 0.0)
+            and (abs(svf_yaw_k) >= abs(hold_yaw) - 3.0)
+        )
+        if ori_supports_hold or svf_supports_hold:
+            return hold_yaw
+        if ori_same_sign and (abs(cand_zf) < abs(ori_yaw_k) - 1.5):
+            sgn_h = 1.0 if hold_yaw > 0.0 else (-1.0 if hold_yaw < 0.0 else 0.0)
+            return sgn_h * min(abs(hold_yaw), abs(ori_yaw_k))
+        return cand_zf
+    return hold_yaw
+
+
+@njit(nogil=True, cache=True)
 def fuse_unified_factor_graph_njit(
     svf_cor, svf_mask, svf_ni, svf_tni,
     svf_ch_info: float, svf_cal_ch_info: float, svf_mean_r: float, svf_graph_solved: bool,
@@ -729,7 +812,7 @@ def fuse_unified_factor_graph_njit(
             sw = 0.80 * _cl(((nei[k] * 1.45 if (k == 0 or k == 2) else nei[k]) - MIN_EDGE_INFO) / 450.0, 0.0, 1.0) if sevk else 0.0
             bl = sy[k] if (sevk and abs(sy[k]) >= 18.0 and osig[k] > 14.0) else _wd(oy[k] + sw * _wd(sy[k] - oy[k]))
             fo[k] = sy[k] if (sevk and sw >= 0.18 and ad[k] > 8.0 and ss[k] and abs(oy[k]) > abs(sy[k])) else bl
-            dopp = (sevk and ad[k] > 8.0) or eopp[k]
+            dopp = (sevk and ad[k] > 8.0) or (k == 2 and sv[k] and band and nei[k] >= 60.0 and ad[k] > 8.0) or eopp[k]
             if sevk and sw >= 0.18:
                 if (ad[k] <= 8.0 and (ozm[k] or abs(sy[k]) >= 3.2)) or (ss[k] and min(abs(sy[k]), abs(oy[k])) >= 4.0):
                     r = _soft_ramp_deg(fo[k])
@@ -741,13 +824,12 @@ def fuse_unified_factor_graph_njit(
                     fs[k] = hold if (abs(rmp) < 1e-6 and abs(hold) > 0.25) else rmp
                 else:
                     fs[k] = hold
-            elif runc:
-                br = srm if ssc else 0.0
-                ro = _wd(ozf[k] - omz)
-                cd = _wd(br + ro) if abs(ro) > 0.25 else br
-                fs[k] = hold if (qs or rec_veto[k] or dopp or not (abs(cd) > 0.25 and (abs(ro) > 0.25 or abs(br) >= 3.2) and not (br == 0.0 and abs(ro) <= 2.5))) else cd
             else:
-                fs[k] = ozf[k] if (ozm[k] and not rec_veto[k] and not dopp) else hold
+                ch_zf_opp = (k == 2) and sv[k] and band and (nei[k] >= 60.0) and (abs(_wd(sy[k] - ozf[k])) > 8.0)
+                fs[k] = _compute_ori_fallback_safe(
+                    k, hold, runc, qs, rec_veto[k], dopp, ch_zf_opp, gaze, ssc, srm,
+                    oy[k], ozf[k], ozm[k], omz, ofin[k], sv[k], band, nei[k], sy[k],
+                )
     else:
         neok, necal, ner = svf_eok.size, svf_ecal.size, svf_er.size
         e8ok, e0ok, e1ok = (8 < neok and svf_eok[8]), (0 < neok and svf_eok[0]), (1 < neok and svf_eok[1])
@@ -916,14 +998,11 @@ def fuse_unified_factor_graph_njit(
             hold = _f0(app_yaw[k])
             ch60 = k == 2 and sv[k] and band and nei[k] >= 60.0
             dopp = (sev[k] and ad[k] > 8.0) or (ch60 and ad[k] > 8.0) or eopp[k]
-            if runc:
-                br = srm if ssc else 0.0
-                ro = _wd(ozf[k] - omz)
-                cfb = _wd(br + ro) if abs(ro) > 0.25 else br
-                acc = (not qs) and (not rec_veto[k]) and (not dopp) and not (k == 2 and gaze) and (not (ch60 and abs(_wd(sy[k] - cfb)) > 8.0)) and abs(cfb) > 0.25 and (abs(ro) > 0.25 or abs(br) >= 3.2) and not (br == 0.0 and abs(ro) <= 2.5)
-                ofb = cfb if (acc and not (abs(hold) >= 8.0 and hsr and (srm * hold > 0.0) and abs(srm) >= abs(hold) and (cfb * hold <= 0.0 or abs(cfb) < abs(hold)))) else hold
-            else:
-                ofb = ozf[k] if (ozm[k] and (not rec_veto[k]) and (not dopp) and not (ch60 and abs(_wd(sy[k] - ozf[k])) > 8.0)) else hold
+            ch_zf_opp = ch60 and (abs(_wd(sy[k] - ozf[k])) > 8.0)
+            ofb = _compute_ori_fallback_safe(
+                k, hold, runc, qs, rec_veto[k], dopp, ch_zf_opp, gaze, ssc, srm,
+                oy[k], ozf[k], ozm[k], omz, ofin[k], sv[k], band, nei[k], sy[k],
+            )
             if not sev[k]:
                 fs[k] = ofb
                 continue
@@ -949,7 +1028,7 @@ def fuse_unified_factor_graph_njit(
             elif ozm[k] and (sy[k] * ozf[k] > 0.0) and abs(sy[k]) >= 3.2:
                 cap = sy[k] if abs(ozf[k]) > abs(sy[k]) else ozf[k]
                 r = _ramp_or_hold((cap + sk * (cand - cap)) if (sok and k <= 4 and (not gaze) and (not ptz) and ad[k] < 30.0 and sk >= 0.45) else cap, hold, scz, rc)
-                ssk = hold if (abs(hold) >= 8.0 and (not scz) and (hold * sy[k] > 0.0) and abs(sy[k]) >= abs(hold) and abs(r) < abs(hold)) else r
+                ssk = hold if (abs(hold) > 0.25 and (not scz) and (hold * sy[k] > 0.0) and abs(sy[k]) >= abs(hold) and abs(r) < abs(hold)) else r
             else:
                 ssk = 0.0 if scz else hold
             fs[k] = (1.0 - sconf) * ofb + sconf * ssk
@@ -1353,7 +1432,10 @@ def _push_5hz_frame_njit(q9, nat_pq, rq, rv, slot: int, has_p: bool, mot: bool, 
 
 
 @njit(nogil=True, cache=True)
-def _comb_tgt_slot(i: int, ti: float, oi: float, bi: float, bti: float, app_i: float, bg_g: bool, bg_a: bool, bst: bool, arm_a) -> float:
+def _comb_tgt_slot(
+    i: int, ti: float, oi: float, bi: float, bti: float, app_i: float,
+    bg_g: bool, has_bg_tgt: bool, bg_a: bool, bst: bool, arm_a,
+) -> float:
     bgs = bg_g and bg_a and (i >= 7 or not bst) and math.isfinite(bti)
     if bgs:
         comb = _wd(oi + bti)
@@ -1364,11 +1446,18 @@ def _comb_tgt_slot(i: int, ti: float, oi: float, bi: float, bti: float, app_i: f
         comb = _wd(ti + (_wd(bi - (min(don, bi) if don > 0.0 else max(don, bi))) if (bi != 0.0 and don * bi > 0.0) else bi))
     if not math.isfinite(comb):
         return bi if (i >= 7 and arm_a[i - 7]) else ti
-    return (0.15 if _f0(app_i) >= 0.0 else -0.15) if (i < 7 and (bgs or abs(bi) > 1e-6) and abs(_f0(app_i)) > 1.5 and abs(comb) < 0.15) else comb
+    return (
+        (0.15 if _f0(app_i) >= 0.0 else -0.15)
+        if (i < 7 and (bgs or has_bg_tgt or abs(bi) > 1e-6) and abs(_f0(app_i)) > 1.5 and abs(comb) < 0.15)
+        else comb
+    )
 
 
 @njit(nogil=True, cache=True)
-def _recompute_combined_njit(on, stp, bg, bgt, bga, arma, adeg, arad, ctgt, tgt, bst, opt: int, hl: bool, hr: bool, bg_g: bool) -> None:
+def _recompute_combined_njit(
+    on, stp, bg, bgt, bga, arma, adeg, arad, ctgt, tgt, bst,
+    opt: int, hl: bool, hr: bool, bg_g: bool, has_bg_tgt: bool,
+) -> None:
     for i in range(9):
         if ((opt & (1 << i)) != 0) or (i == 7 and not hl) or (i == 8 and not hr):
             on[i] = stp[i] = bg[i] = bgt[i] = adeg[i] = arad[i] = ctgt[i] = 0.0
@@ -1379,16 +1468,17 @@ def _recompute_combined_njit(on, stp, bg, bgt, bga, arma, adeg, arad, ctgt, tgt,
             oi, bi = _f0(on[i]), _f0(bg[i])
             safe = _wd(oi + bi)
             adeg[i], arad[i] = safe, np.float64(np.float32(safe * DEG_TO_RAD))
-            ctgt[i] = _comb_tgt_slot(i, _f0(tgt[i]), oi, bi, bgt[i], safe, bg_g, bga[i], bst[i], arma)
+            ctgt[i] = _comb_tgt_slot(i, _f0(tgt[i]), oi, bi, bgt[i], safe, bg_g, has_bg_tgt, bga[i], bst[i], arma)
 
 
 @njit(nogil=True, cache=True)
 def ahr_comb_tgt_slot_njit(ahr: AhrState, k: int) -> float:
-    """Compute live combined target yaw for slot k matching AutoHeadingRecovery.kt:4720."""
+    """Compute live combined target yaw for slot k matching AutoHeadingRecovery.kt:4855."""
     opt = int(ahr.i64[AHR_I_OPTICAL_6DOF_MASK])
     if ((opt & (1 << k)) != 0) or (k == 7 and ahr.u8[AHR_U_HAS_LEFT_ARM] == 0) or (k == 8 and ahr.u8[AHR_U_HAS_RIGHT_ARM] == 0):
         return 0.0
-    bg_g = (ahr.u8[AHR_U_BG_FUSION_ACTIVE] != 0) and (ahr.u8[AHR_U_HAS_BG_TARGET] != 0)
+    has_bg_tgt = ahr.u8[AHR_U_HAS_BG_TARGET] != 0
+    bg_g = (ahr.u8[AHR_U_BG_FUSION_ACTIVE] != 0) and has_bg_tgt
     return _comb_tgt_slot(
         k,
         _f0(ahr.ctrl_target_deg[k]),
@@ -1397,6 +1487,7 @@ def ahr_comb_tgt_slot_njit(ahr: AhrState, k: int) -> float:
         ahr.bg_delta_tgt[k],
         ahr.applied_deg[k],
         bg_g,
+        has_bg_tgt,
         ahr.b9[AHR_B_BG_ANCHORED, k],
         ahr.b9[AHR_B_CTRL_BURST, k],
         ahr.arm_ctrl_anchored,
@@ -1405,6 +1496,7 @@ def ahr_comb_tgt_slot_njit(ahr: AhrState, k: int) -> float:
 
 @njit(nogil=True, cache=True)
 def _recomp_state_njit(ahr: AhrState) -> None:
+    has_bg_tgt = ahr.u8[AHR_U_HAS_BG_TARGET] != 0
     _recompute_combined_njit(
         ahr.online_deg, ahr.last_step, ahr.bg_delta, ahr.bg_delta_tgt,
         ahr.b9[AHR_B_BG_ANCHORED], ahr.arm_ctrl_anchored,
@@ -1413,7 +1505,8 @@ def _recomp_state_njit(ahr: AhrState) -> None:
         int(ahr.i64[AHR_I_OPTICAL_6DOF_MASK]),
         ahr.u8[AHR_U_HAS_LEFT_ARM] != 0,
         ahr.u8[AHR_U_HAS_RIGHT_ARM] != 0,
-        (ahr.u8[AHR_U_BG_FUSION_ACTIVE] != 0) and (ahr.u8[AHR_U_HAS_BG_TARGET] != 0),
+        (ahr.u8[AHR_U_BG_FUSION_ACTIVE] != 0) and has_bg_tgt,
+        has_bg_tgt,
     )
 
 
@@ -1495,7 +1588,43 @@ def _zero_applied_njit(ahr: AhrState) -> None:
 
 
 @njit(nogil=True, cache=True)
-def _clear_core_njit(ahr: AhrState) -> None:
+def _lock_calibrated_body_edges_zero_njit(ahr: AhrState) -> None:
+    ahr.cal_edge_yaw[:] = 0.0
+    ahr.cal_edge_info[:] = 0.0
+    ahr.b9[AHR_B_CAL_EDGE_LOCKED, :] = False
+    for e in (0, 1, 2, 3, 4, 5, 8):
+        ahr.cal_edge_info[e] = 1000.0
+        ahr.b9[AHR_B_CAL_EDGE_LOCKED, e] = True
+    ahr.f64[AHR_F_CAL_CH_YAW] = 0.0
+    ahr.f64[AHR_F_CAL_CH_INFO] = 1000.0
+    ahr.u8[AHR_U_CAL_CH_LOCKED] = 1
+    ahr.f64[AHR_F_CAL_AC_RMS] = 0.50
+    ahr.u8[AHR_U_CAL_LOCKED] = 1
+
+
+@njit(nogil=True, cache=True)
+def ahr_set_calibrated_mounting_mode_njit(ahr: AhrState, calibrated: bool) -> bool:
+    cur = ahr.u8[AHR_U_CALIBRATED_MOUNTING_MODE] != 0
+    if cur == calibrated:
+        return False
+    ahr.u8[AHR_U_CALIBRATED_MOUNTING_MODE] = 1 if calibrated else 0
+    if calibrated and (ahr.u8[AHR_U_ENABLED] != 0):
+        _lock_calibrated_body_edges_zero_njit(ahr)
+        _pub_coup_flags_njit(
+            ahr,
+            ahr.u8[AHR_U_LAST_SVF_BAND_OK] != 0,
+            ahr.u8[AHR_U_CAL_LOCKED] != 0,
+            (ahr.u8[AHR_U_PAUSED_CALIB] != 0)
+            or (ahr.u8[AHR_U_RECENT_POSTURE_HOLD] != 0)
+            or (ahr.f64[AHR_F_LAST_UP_FRAC] < UPRIGHT_FRAC_MIN),
+            ahr.u8[AHR_U_COUP_SIDEWAYS_GAZE] != 0,
+            True,
+        )
+    return True
+
+
+@njit(nogil=True, cache=True)
+def _clear_core_njit(ahr: AhrState, apply_calibrated_mode: bool = True) -> None:
     ahr.i64[AHR_I_MONO_5HZ] = 0
     ahr.i64[AHR_I_CAL_N25_LOCKED] = 0
     ahr.u8[AHR_U_CAL_LOCKED] = 0
@@ -1520,8 +1649,10 @@ def _clear_core_njit(ahr: AhrState) -> None:
     ahr.f64[AHR_F_LAST_NON_UP_DUR_S] = 0.0
     _zero_applied_njit(ahr)
     _clear_gaze_njit(ahr, True, True, True, True)
+    if apply_calibrated_mode and (ahr.u8[AHR_U_CALIBRATED_MOUNTING_MODE] != 0):
+        _lock_calibrated_body_edges_zero_njit(ahr)
     _pub_ctrl_njit(ahr, True)
-    _pub_coup_flags_njit(ahr, False, False, False, False, False)
+    _pub_coup_flags_njit(ahr, False, ahr.u8[AHR_U_CAL_LOCKED] != 0, False, False, False)
 
 
 @njit(nogil=True, cache=True)
@@ -1581,6 +1712,7 @@ def ahr_reset_mounting_njit(ahr: AhrState, yaw_reset_included: bool) -> None:
     ahr.i64[AHR_I_CURRENT_RC] += 1
     ahr.i64[AHR_I_RESET_EPOCH] += 1
     ahr.u8[AHR_U_CAL_LOCKED_MOUNT_ONLY] = 1
+    _lock_calibrated_body_edges_zero_njit(ahr)
     ahr.f64[AHR_F_LAST_UP_FRAC] = 1.0
     _clear_gaze_njit(ahr, True, True, True, True)
     for i in range(9):
@@ -1708,7 +1840,10 @@ def ahr_update_topology_njit(ahr: AhrState, hw: bool, hl: bool, hr: bool, opt_ch
 
 
 @njit(nogil=True, cache=True)
-def _step_mhe_dt_njit(dt_s: float, tgt, bst, on, stp, bg, bgt, bga, arma, adeg, arad, ctgt, gaze: bool, opt: int, hl: bool, hr: bool, bg_g: bool) -> None:
+def _step_mhe_dt_njit(
+    dt_s: float, tgt, bst, on, stp, bg, bgt, bga, arma, adeg, arad, ctgt,
+    gaze: bool, opt: int, hl: bool, hr: bool, bg_g: bool, has_bg_tgt: bool,
+) -> None:
     mhe_dt = 0.12 * dt_s
     for i in range(9):
         if i >= 7 and arma[i - 7]:
@@ -1743,7 +1878,7 @@ def _step_mhe_dt_njit(dt_s: float, tgt, bst, on, stp, bg, bgt, bga, arma, adeg, 
                 bgt[i] = _wd(bgt[i] - ho)
         else:
             stp[i] = ast
-    _recompute_combined_njit(on, stp, bg, bgt, bga, arma, adeg, arad, ctgt, tgt, bst, opt, hl, hr, bg_g)
+    _recompute_combined_njit(on, stp, bg, bgt, bga, arma, adeg, arad, ctgt, tgt, bst, opt, hl, hr, bg_g, has_bg_tgt)
 
 
 @njit(nogil=True, cache=True)
@@ -1757,6 +1892,7 @@ def ahr_step_mhe_dt_njit(ahr: AhrState, dt_s: float) -> None:
     if (not math.isfinite(dt_s)) or dt_s <= 0.0:
         ahr.last_step[:] = 0.0
         return
+    has_bg_tgt = ahr.u8[AHR_U_HAS_BG_TARGET] != 0
     _step_mhe_dt_njit(
         dt_s, ahr.ctrl_target_deg, ahr.b9[AHR_B_CTRL_BURST],
         ahr.online_deg, ahr.last_step, ahr.bg_delta, ahr.bg_delta_tgt,
@@ -1766,7 +1902,8 @@ def ahr_step_mhe_dt_njit(ahr: AhrState, dt_s: float) -> None:
         int(ahr.i64[AHR_I_OPTICAL_6DOF_MASK]),
         ahr.u8[AHR_U_HAS_LEFT_ARM] != 0,
         ahr.u8[AHR_U_HAS_RIGHT_ARM] != 0,
-        (ahr.u8[AHR_U_BG_FUSION_ACTIVE] != 0) and (ahr.u8[AHR_U_HAS_BG_TARGET] != 0),
+        (ahr.u8[AHR_U_BG_FUSION_ACTIVE] != 0) and has_bg_tgt,
+        has_bg_tgt,
     )
 
 
@@ -2359,7 +2496,11 @@ def ahr_finish_infer_njit(
     ahr.u8[AHR_U_LAST_HMD_OFF_HEAD] = 0
     if ahr.u8[AHR_U_RECENT_POSTURE_HOLD] != 0:
         return False
-    in_cal = (ahr.u8[AHR_U_CAL_LOCKED_MOUNT_ONLY] == 0) and (ahr.f64[AHR_F_ELAPSED_SINCE_RESET_S] <= CAL_WINDOW_MAX_S)
+    in_cal = (
+        (ahr.u8[AHR_U_CAL_LOCKED_MOUNT_ONLY] == 0)
+        and (ahr.u8[AHR_U_CALIBRATED_MOUNTING_MODE] == 0)
+        and (ahr.f64[AHR_F_ELAPSED_SINCE_RESET_S] <= CAL_WINDOW_MAX_S)
+    )
     cal_locked = ahr.u8[AHR_U_CAL_LOCKED] != 0
     cal_ch_locked = ahr.u8[AHR_U_CAL_CH_LOCKED] != 0
     cal_el = ahr.b9[AHR_B_CAL_EDGE_LOCKED]
@@ -2417,6 +2558,7 @@ def ahr_finish_infer_njit(
             cal_locked, cal_el, ahr.cal_edge_yaw, ahr.cal_edge_info,
             cal_ch_locked, ahr.f64[AHR_F_CAL_CH_YAW], ahr.f64[AHR_F_CAL_CH_INFO],
             up_f, tst_ac, dw, dl, dr, cth, cinf, cr, cok,
+            in_cal,
         )
         svf_graph_solved = True
     else:
@@ -2602,7 +2744,7 @@ def _step_bg_slew_njit(dt_c: float, on, stp, bg, bgt, bga, arma, adeg, arad, ctg
     if not hr:
         bg[8] = bgt[8] = 0.0
         bga[8] = arma[1] = False
-    _recompute_combined_njit(on, stp, bg, bgt, bga, arma, adeg, arad, ctgt, tgt, bst, opt, hl, hr, True)
+    _recompute_combined_njit(on, stp, bg, bgt, bga, arma, adeg, arad, ctgt, tgt, bst, opt, hl, hr, True, True)
 
 
 @njit(nogil=True, cache=True)
@@ -2910,6 +3052,7 @@ class AutoHeadingRecovery:
         cal_ch_locked, cal_ch_yaw, cal_ch_info, up_frac, tst_ac_rms,
         drop_waist: bool = False, drop_left_arm: bool = False, drop_right_arm: bool = False,
         d_ch_com_rad: float = 0.0, inf_ch_com: float = 0.0, r_ch_com: float = 0.0, ch_com_ok: bool = False,
+        in_cal_window: bool = False,
     ) -> Svf4HeadingResult:
         dt = np.asarray(d_tst, dtype=np.float64).ravel()
         r = solve_svf4_factor_graph_njit(
@@ -2921,6 +3064,7 @@ class AutoHeadingRecovery:
             bool(cal_ch_locked), float(cal_ch_yaw), float(cal_ch_info),
             float(up_frac), float(tst_ac_rms), bool(drop_waist), bool(drop_left_arm), bool(drop_right_arm),
             float(d_ch_com_rad), float(inf_ch_com), float(r_ch_com), bool(ch_com_ok),
+            bool(in_cal_window),
         )
         return Svf4HeadingResult(
             r[0], r[1], r[2], float(r[3]), float(r[4]), float(r[5]), float(r[6]),
@@ -3169,16 +3313,24 @@ class AutoHeadingRecovery:
 
     def get_combined_target_yaw_deg_copy(self) -> list[float]:
         st = self.state
-        bg_g = bool(st.u8[AHR_U_BG_FUSION_ACTIVE]) and bool(st.u8[AHR_U_HAS_BG_TARGET])
+        has_bg_tgt = bool(st.u8[AHR_U_HAS_BG_TARGET])
+        bg_g = bool(st.u8[AHR_U_BG_FUSION_ACTIVE]) and has_bg_tgt
         tgt, bst = st.ctrl_target_deg, st.b9[AHR_B_CTRL_BURST]
         return [
             float(_comb_tgt_slot(
                 i, _f0(float(tgt[i])), _f0(float(st.online_deg[i])), _f0(float(st.bg_delta[i])),
-                float(st.bg_delta_tgt[i]), float(st.applied_deg[i]), bg_g,
+                float(st.bg_delta_tgt[i]), float(st.applied_deg[i]), bg_g, has_bg_tgt,
                 bool(st.b9[AHR_B_BG_ANCHORED, i]), bool(bst[i]), st.arm_ctrl_anchored,
             ))
             for i in range(9)
         ]
+
+    def is_calibrated_mounting_mode(self) -> bool:
+        return bool(self.state.u8[AHR_U_CALIBRATED_MOUNTING_MODE])
+
+    def set_calibrated_mounting_mode(self, calibrated: bool) -> None:
+        if ahr_set_calibrated_mounting_mode_njit(self.state, bool(calibrated)):
+            self.refresh_snapshot()
 
     # -- Unified Reset & Control Hooks (delegate to @njit) ------------------
     def on_full_reset(self) -> None:
@@ -3211,13 +3363,16 @@ class AutoHeadingRecovery:
         if not chg:
             return
         if not en:
-            _clear_core_njit(self.state)
+            _clear_core_njit(self.state, False)
             self.state.f64[AHR_F_LAST_INFER_MS] = 0.0
             self.seated_lying_drift.on_full_reset()
             _clear_clocks_njit(self.state, True, True)
         else:
             self.state.u8[AHR_U_MOTION_SINCE_INFER] = 1
             self.state.u8[AHR_U_HAS_EVAL] = 0
+            if self.state.u8[AHR_U_CALIBRATED_MOUNTING_MODE] != 0:
+                _lock_calibrated_body_edges_zero_njit(self.state)
+                _pub_coup_flags_njit(self.state, False, True, False, False, False)
         self.refresh_snapshot()
 
     def set_seated_drift_enabled(self, enable: bool) -> None:
@@ -3769,6 +3924,7 @@ __all__ = [
     "AHR_U_BG_FUSION_ACTIVE",
     "AHR_U_BG_GAZE_ACT",
     "AHR_U_CAL_CH_LOCKED",
+    "AHR_U_CALIBRATED_MOUNTING_MODE",
     "AHR_U_CAL_LOCKED",
     "AHR_U_CAL_LOCKED_MOUNT_ONLY",
     "AHR_U_COUP_CAL_LOCKED",
@@ -3827,6 +3983,7 @@ __all__ = [
     "ahr_reset_full_njit",
     "ahr_reset_mounting_njit",
     "ahr_reset_yaw_njit",
+    "ahr_set_calibrated_mounting_mode_njit",
     "ahr_set_paused_for_calibration_njit",
     "ahr_set_paused_for_tracking_njit",
     "ahr_step_bg_fusion_njit",

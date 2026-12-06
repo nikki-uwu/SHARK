@@ -104,6 +104,11 @@ SLIP_MAX_REL_RMS = 0.65
 SLIP_MIN_REL_RMS_FOR_DU = 0.30
 SLIP_MAX_DU_M = 0.090
 SLIP_CONSECUTIVE_BOUTS = 2
+M4A_EDGE_COUNT = 6  # E0..E5 only (E6/E7 arms & E8 excluded)
+M4A_SHIFT_THRESH_M = 0.050
+M4A_DISJOINT_SEP_S = 300.0
+M4A_DISJOINT_TOL_S = 0.05
+M4A_COS_THRESH = 0.70
 
 # Scalar array indices for OtpeState.f64 (length 21)
 (
@@ -131,7 +136,7 @@ SLIP_CONSECUTIVE_BOUTS = 2
 ) = range(21)
 OTPE_F64_LEN = 21
 
-# Scalar array indices for OtpeState.i64 (length 22)
+# Scalar array indices for OtpeState.i64 (length 26)
 (
     I_N_UPDATES,
     I_USABLE_MASK,
@@ -155,8 +160,12 @@ OTPE_F64_LEN = 21
     I_LAST_BG_SEQ,
     I_MIN_BG_SEQ,
     I_LAST_TICK_NS,
-) = range(22)
-OTPE_I64_LEN = 22
+    I_ONLINE_STRAP_VER,
+    I_LAST_M4A_SEQ,
+    I_PENDING_BG_REANCHOR_MASK,
+    I_M4A_REANCHOR_COUNT,
+) = range(26)
+OTPE_I64_LEN = 26
 
 # Scalar array indices for OtpeState.u8 (length 9)
 (
@@ -252,7 +261,7 @@ EDGE_CHILD = np.array([ed.child for ed in ALL_EDGES], dtype=np.int32)
 class OtpeState(NamedTuple):
     """Compiled C-contiguous state container for OTPE (zero Python objects)."""
     f64: np.ndarray           # (21,) float64 - F_* scalar fields
-    i64: np.ndarray           # (22,) int64   - I_* scalar fields
+    i64: np.ndarray           # (26,) int64   - I_* scalar fields
     u8: np.ndarray            # (9,)  uint8   - U_* boolean/flag fields
     a_f: np.ndarray           # (27,) float64 - 9x3 filtered world accel
     k_f: np.ndarray           # (81,) float64 - 9x9 filtered d2R/dt2
@@ -305,6 +314,9 @@ class OtpeState(NamedTuple):
     prev_omg: np.ndarray      # (4,)        float64 - prev HMD quat for omega
     bones: np.ndarray         # (8,)        float64 - bone lengths + head/neck
     scratch: np.ndarray       # (54,)       float64 - rm(9)+ae(18)+ye(3)+bxp(12)+bxc(12)
+    m4a_has_pending: np.ndarray  # (6,)     bool_   - Wave 4B M4a pending shift per edge
+    m4a_pending_t1: np.ndarray   # (6,)     float64 - Wave 4B M4a first-window end time (s)
+    m4a_pending_dv: np.ndarray   # (6, 6)   float64 - Wave 4B M4a first-window 3D shift vector
 
 
 def _attr(obj: Any, s: str, c: str, d: Any = None) -> Any:
@@ -626,6 +638,24 @@ def _pub_snap(otpe: OtpeState) -> None:
 
 
 @njit(nogil=True, cache=True)
+def _clear_m4a_state_njit(otpe: OtpeState) -> None:
+    otpe.i64[I_LAST_M4A_SEQ] = -1
+    otpe.m4a_has_pending[:] = False
+    otpe.m4a_pending_t1[:] = 0.0
+    otpe.m4a_pending_dv[:, :] = 0.0
+    otpe.i64[I_PENDING_BG_REANCHOR_MASK] = 0
+
+
+@njit(nogil=True, cache=True)
+def _clear_m4a_state_for_edge_njit(otpe: OtpeState, e: int) -> None:
+    if 0 <= e < M4A_EDGE_COUNT:
+        otpe.m4a_has_pending[e] = False
+        otpe.m4a_pending_t1[e] = 0.0
+        otpe.m4a_pending_dv[e, :] = 0.0
+        otpe.i64[I_PENDING_BG_REANCHOR_MASK] &= ~(1 << e)
+
+
+@njit(nogil=True, cache=True)
 def _clear_bout_yaw_njit(otpe: OtpeState, e: int) -> None:
     ef = otpe.edge_f
     ef[EF_VY2, e] = 0.0
@@ -661,6 +691,7 @@ def _reset_edge_njit(otpe: OtpeState, e: int) -> None:
     otpe.edge_f[EF_STAB, e] = 999.0
     otpe.bg_b[e, :] = False
     otpe.bg_f[e, 54] = 0.0
+    _clear_m4a_state_for_edge_njit(otpe, e)
     _clear_bout_yaw_njit(otpe, e)
     for i in range(6):
         v = otpe.u_nominal[e, i]
@@ -897,6 +928,7 @@ def _relearn(otpe: OtpeState, e: int, ch: float, sh: float) -> None:
     ef[EF_LAM, e] = COLD_LAMBDA
     otpe.bg_b[e, :] = False
     otpe.bg_f[e, 54] = 0.0
+    _clear_m4a_state_for_edge_njit(otpe, e)
     for i in range(6):
         v = otpe.u_nominal[e, i]
         otpe.u_prior[e, i] = v
@@ -923,6 +955,7 @@ def _relearn(otpe: OtpeState, e: int, ch: float, sh: float) -> None:
         otpe.yaw_al[e, 3] = 0.0
         otpe.yaw_al[e, 4] = 0.0
         otpe.yaw_al[e, 5] = 0.0
+    otpe.i64[I_ONLINE_STRAP_VER] += 1
     _pub_snap(otpe)
 
 
@@ -1154,6 +1187,7 @@ def otpe_solve_green_njit(otpe: OtpeState, t_now_s: float) -> int:
     sci = otpe.i64
     bn = otpe.bones
     alck = _topo_locked(eb, hw, hla, hra, sci)
+    any_online_chg = False
 
     for t in range(9):
         if sf[SF_QDT, t] >= BCLS_MIN_QUIET_DT_S:
@@ -1188,6 +1222,7 @@ def otpe_solve_green_njit(otpe: OtpeState, t_now_s: float) -> int:
         else:
             otpe.u_online_hat[e, :] = otpe.u_prior[e, :]
         _clamp_anat(e, otpe.u_online_hat[e], bn)
+        any_online_chg = True
         if (e == 6 or e == 7) and (not eb[EB_WARM, e]):
             ai = e - 6
             _bcls(p, c, otpe.arm_gr[ai, :36], otpe.arm_gr[ai, 42], sk, bg6, True)
@@ -1263,24 +1298,36 @@ def otpe_solve_green_njit(otpe: OtpeState, t_now_s: float) -> int:
         if (not eb[EB_GREEN, e]) and cond and dmax < STAB_THRESH_M:
             eb[EB_GREEN, e] = True
             eb[EB_SLIP, e] = False
+            any_online_chg = True
         if ir and (not eb[EB_GREEN, e]):
             all_g = False
 
-    if sci[I_BG_HAS_CACHE] != 0 and sci[I_BG_EPOCH] == sci[I_MOUNT_EPOCH]:
-        _pub_snap(otpe)
-    _sync_snap_meig(otpe)
-
-    flags = (1 if all_g else 0) | (2 if any_v else 0)
     if all_g and (not any_v):
+        if sci[I_LOCKED_GREEN] == 0:
+            any_online_chg = True
         sci[I_LOCKED_GREEN] = 1
         if sci[I_PERSISTED] == 0:
             if _valid_saved_active_njit(otpe):
                 sci[I_PERSISTED] = 1
                 sci[I_LOGGED_REJ] = 0
-                flags |= 4
+                flags_extra = 4
             elif sci[I_LOGGED_REJ] == 0:
                 sci[I_LOGGED_REJ] = 1
-                flags |= 8
+                flags_extra = 8
+            else:
+                flags_extra = 0
+        else:
+            flags_extra = 0
+    else:
+        flags_extra = 0
+    if any_online_chg:
+        sci[I_ONLINE_STRAP_VER] += 1
+
+    if sci[I_BG_HAS_CACHE] != 0 and sci[I_BG_EPOCH] == sci[I_MOUNT_EPOCH]:
+        _pub_snap(otpe)
+    _sync_snap_meig(otpe)
+
+    flags = (1 if all_g else 0) | (2 if any_v else 0) | flags_extra
     return flags
 
 
@@ -1678,6 +1725,7 @@ def otpe_step_packed_njit(
                             eb[EB_GREEN, e] = True
                             otpe.edge_min_eig[e] = max(otpe.edge_min_eig[e], _g_eig(e))
                             ef[EF_STAB, e] = 0.0
+                            sci[I_ONLINE_STRAP_VER] += 1
                         else:
                             _relearn(otpe, e, cb, sbv)
                         if is_rep:
@@ -2079,6 +2127,157 @@ def otpe_update_from_arrays_njit(
 
 
 @njit(nogil=True, cache=True)
+def otpe_evaluate_m4a_reanchor_njit(
+    otpe: OtpeState,
+    solve_seq: int,
+    window_end_t_sec: float,
+    t_solve_sec: float,
+    window_strap_clean: np.ndarray,
+    u_win_bg: np.ndarray,
+) -> bool:
+    """Wave 4B M4a: 2-window disjoint pure-window strap re-anchor (E0..E5 only)."""
+    sci = otpe.i64
+    if solve_seq == sci[I_LAST_M4A_SEQ]:
+        return False
+    sci[I_LAST_M4A_SEQ] = solve_seq
+    t_end = window_end_t_sec if window_end_t_sec > 0.0 else t_solve_sec
+    if not math.isfinite(t_end):
+        return False
+    all_locked_now = otpe_is_locked_green_njit(otpe)
+    eb = otpe.edge_b
+    ef = otpe.edge_f
+    any_reanchored = False
+
+    for e in range(M4A_EDGE_COUNT):
+        if not otpe_is_edge_solved_njit(otpe, e):
+            _clear_m4a_state_for_edge_njit(otpe, e)
+            continue
+        locked_edge = eb[EB_GREEN, e] and (not eb[EB_VER, e]) and (eb[EB_VLOCK, e] or all_locked_now)
+        if not locked_edge:
+            _clear_m4a_state_for_edge_njit(otpe, e)
+            continue
+        if not bool(window_strap_clean[e]):
+            continue
+        finite_win = True
+        for i in range(6):
+            if not math.isfinite(np.float64(u_win_bg[e, i])):
+                finite_win = False
+                break
+        if not finite_win:
+            continue
+
+        u_on = otpe.u_online_hat[e]
+        dvp0 = np.float64(u_win_bg[e, 0]) - u_on[0]
+        dvp1 = np.float64(u_win_bg[e, 1]) - u_on[1]
+        dvp2 = np.float64(u_win_bg[e, 2]) - u_on[2]
+        dvc0 = np.float64(u_win_bg[e, 3]) - u_on[3]
+        dvc1 = np.float64(u_win_bg[e, 4]) - u_on[4]
+        dvc2 = np.float64(u_win_bg[e, 5]) - u_on[5]
+        norm_p2 = math.sqrt(dvp0 * dvp0 + dvp1 * dvp1 + dvp2 * dvp2)
+        norm_c2 = math.sqrt(dvc0 * dvc0 + dvc1 * dvc1 + dvc2 * dvc2)
+        mag2 = max(norm_p2, norm_c2)
+
+        if mag2 < M4A_SHIFT_THRESH_M:
+            otpe.m4a_has_pending[e] = False
+            continue
+        if (not otpe.m4a_has_pending[e]) or (t_end < otpe.m4a_pending_t1[e]):
+            otpe.m4a_pending_dv[e, 0] = dvp0
+            otpe.m4a_pending_dv[e, 1] = dvp1
+            otpe.m4a_pending_dv[e, 2] = dvp2
+            otpe.m4a_pending_dv[e, 3] = dvc0
+            otpe.m4a_pending_dv[e, 4] = dvc1
+            otpe.m4a_pending_dv[e, 5] = dvc2
+            otpe.m4a_pending_t1[e] = t_end
+            otpe.m4a_has_pending[e] = True
+            continue
+        if (t_end - otpe.m4a_pending_t1[e]) < (M4A_DISJOINT_SEP_S - M4A_DISJOINT_TOL_S):
+            continue
+
+        prev0 = otpe.m4a_pending_dv[e, 0]
+        prev1 = otpe.m4a_pending_dv[e, 1]
+        prev2 = otpe.m4a_pending_dv[e, 2]
+        prev3 = otpe.m4a_pending_dv[e, 3]
+        prev4 = otpe.m4a_pending_dv[e, 4]
+        prev5 = otpe.m4a_pending_dv[e, 5]
+        norm_p1 = math.sqrt(prev0 * prev0 + prev1 * prev1 + prev2 * prev2)
+        norm_c1 = math.sqrt(prev3 * prev3 + prev4 * prev4 + prev5 * prev5)
+        parent_ok = (
+            (norm_p1 >= M4A_SHIFT_THRESH_M)
+            and (norm_p2 >= M4A_SHIFT_THRESH_M)
+            and (((prev0 * dvp0 + prev1 * dvp1 + prev2 * dvp2) / max(norm_p1 * norm_p2, 1e-12)) >= M4A_COS_THRESH)
+        )
+        child_ok = (
+            (norm_c1 >= M4A_SHIFT_THRESH_M)
+            and (norm_c2 >= M4A_SHIFT_THRESH_M)
+            and (((prev3 * dvc0 + prev4 * dvc1 + prev5 * dvc2) / max(norm_c1 * norm_c2, 1e-12)) >= M4A_COS_THRESH)
+        )
+
+        if parent_ok or child_ok:
+            for i in range(6):
+                u_on[i] = np.float64(u_win_bg[e, i])
+            _clamp_anat(e, u_on, otpe.bones)
+            for i in range(6):
+                otpe.u_prior[e, i] = u_on[i]
+            otpe.gram[e, :] = 0.0
+            otpe.rhs[e, :] = 0.0
+            ef[EF_WDT, e] = 0.0
+            ef[EF_LAM, e] = WARM_LAMBDA
+            eb[EB_VLOCK, e] = True
+            otpe.b_stats[e, :, :] = 0.0
+            if ef[EF_ONEIG, e] < SIGMA_MIN_THRESH:
+                ef[EF_ONEIG, e] = SIGMA_MIN_THRESH
+            eb[EB_SLIP, e] = False
+            otpe.slip_bad[e] = 0
+            ef[EF_SEXC, e] = 0.0
+            ef[EF_SY2, e] = 0.0
+            otpe.m4a_has_pending[e] = False
+            otpe.bg_b[e, :] = False
+            otpe.bg_f[e, 54] = 0.0
+            _fuse_bg(otpe, e)
+            sci[I_PENDING_BG_REANCHOR_MASK] |= 1 << e
+            sci[I_M4A_REANCHOR_COUNT] += 1
+            sci[I_ONLINE_STRAP_VER] += 1
+            any_reanchored = True
+        else:
+            otpe.m4a_pending_dv[e, 0] = dvp0
+            otpe.m4a_pending_dv[e, 1] = dvp1
+            otpe.m4a_pending_dv[e, 2] = dvp2
+            otpe.m4a_pending_dv[e, 3] = dvc0
+            otpe.m4a_pending_dv[e, 4] = dvc1
+            otpe.m4a_pending_dv[e, 5] = dvc2
+            otpe.m4a_pending_t1[e] = t_end
+
+    return any_reanchored
+
+
+@njit(nogil=True, cache=True)
+def otpe_get_online_strap_version_njit(otpe: OtpeState) -> int:
+    return int(otpe.i64[I_ONLINE_STRAP_VER])
+
+
+@njit(nogil=True, cache=True)
+def otpe_copy_online_strap_snapshot_njit(otpe: OtpeState, dst54: np.ndarray) -> int:
+    all_locked = otpe_is_locked_green_njit(otpe)
+    eb = otpe.edge_b
+    locked_mask = 0
+    n = min(9, dst54.size // 6)
+    for e in range(n):
+        base = e * 6
+        for i in range(6):
+            dst54[base + i] = otpe.u_online_hat[e, i]
+        if otpe_is_edge_solved_njit(otpe, e) and eb[EB_GREEN, e] and (not eb[EB_VER, e]) and (eb[EB_VLOCK, e] or all_locked):
+            locked_mask |= 1 << e
+    return locked_mask
+
+
+@njit(nogil=True, cache=True)
+def otpe_consume_pending_bg_reanchor_mask_njit(otpe: OtpeState) -> int:
+    m = int(otpe.i64[I_PENDING_BG_REANCHOR_MASK])
+    otpe.i64[I_PENDING_BG_REANCHOR_MASK] = 0
+    return m
+
+
+@njit(nogil=True, cache=True)
 def otpe_apply_bgref_njit(
     otpe: OtpeState,
     valid: bool,
@@ -2090,6 +2289,10 @@ def otpe_apply_bgref_njit(
     slip_clean_bg: np.ndarray,
     has_rhs_bg: np.ndarray,
     rhs_bg: np.ndarray,
+    window_end_t_sec: float,
+    t_solve_sec: float,
+    window_strap_clean: np.ndarray,
+    u_win_bg: np.ndarray,
 ) -> bool:
     """Apply published BgRef strap estimate arrays into OtpeState."""
     if not valid:
@@ -2165,6 +2368,7 @@ def otpe_apply_bgref_njit(
                 eb[EB_SLIP, e] = False
                 if du * 100.0 < otpe.edge_f[EF_STAB, e]:
                     otpe.edge_f[EF_STAB, e] = du * 100.0
+                sci[I_ONLINE_STRAP_VER] += 1
             for i in range(6):
                 bgf[e, 48 + i] = np.float64(u_bg[e, i])
             bgb[e, 2] = True
@@ -2175,6 +2379,8 @@ def otpe_apply_bgref_njit(
             bgf[e, 54] = 0.0
             if not eb[EB_VER, e]:
                 _fuse_bg(otpe, e)
+    if otpe_evaluate_m4a_reanchor_njit(otpe, solve_seq, window_end_t_sec, t_solve_sec, window_strap_clean, u_win_bg):
+        any_u = True
     _pub_snap(otpe)
     if any_u:
         _sync_snap_meig(otpe)
@@ -2188,6 +2394,7 @@ def otpe_clear_bgref_njit(otpe: OtpeState) -> None:
     otpe.i64[I_BG_EPOCH] = -1
     otpe.bg_b[:, :] = False
     otpe.bg_f[:, 54] = 0.0
+    _clear_m4a_state_njit(otpe)
     for e in range(9):
         if otpe_is_edge_solved_njit(otpe, e) and (not otpe.edge_b[EB_VER, e]):
             _fuse_bg(otpe, e)
@@ -2310,6 +2517,7 @@ def otpe_set_nominal_priors_njit(
         otpe.u_ch_hat[:] = otpe.u_ch_prior[:]
     _pub_snap(otpe)
     if upd:
+        otpe.i64[I_ONLINE_STRAP_VER] += 1
         _sync_snap_meig(otpe)
     return upd
 
@@ -2361,6 +2569,7 @@ def otpe_reset_mounting_or_full_njit(
     sci[I_BG_EPOCH] = -1
     otpe.bg_b[:, :] = False
     otpe.bg_f[:, 54] = 0.0
+    _clear_m4a_state_njit(otpe)
 
     otpe_reset_filter_njit(otpe, RESET_WARMUP_S)
     otpe.u8[U_EXT_HMD_OFF_HEAD] = 0
@@ -2487,6 +2696,7 @@ def otpe_reset_mounting_or_full_njit(
 
     if has_skel:
         otpe_capture_mount_rot_fix_njit(otpe, slot_has, slot_eff_mnt_q)
+    sci[I_ONLINE_STRAP_VER] += 1
     _pub_snap(otpe)
     _sync_snap_meig(otpe)
 
@@ -2536,6 +2746,7 @@ def otpe_reset_cold_njit(
             sci[I_MIN_BG_SEQ] = nxt
     for e in range(9):
         _reset_edge_njit(otpe, e)
+    _clear_m4a_state_njit(otpe)
     if has_skel:
         otpe_set_head_neck_offsets_njit(otpe, np.float64(skel_offsets21[0]), np.float64(skel_offsets21[1]))
         if has_core_topo:
@@ -2558,6 +2769,7 @@ def otpe_reset_cold_njit(
         otpe_capture_mount_rot_fix_njit(otpe, slot_has, slot_eff_mnt_q)
     else:
         otpe.u_ch_hat[:] = otpe.u_ch_prior[:]
+    sci[I_ONLINE_STRAP_VER] += 1
     _pub_snap(otpe)
     _sync_snap_meig(otpe)
 
@@ -2590,6 +2802,7 @@ def otpe_reset_edges_touching_slot_njit(otpe: OtpeState, slot: int) -> None:
         otpe.k_com_ch[:] = 0.0
     otpe.i64[I_LOCKED_GREEN] = 0
     otpe.i64[I_PERSISTED] = 0
+    otpe.i64[I_ONLINE_STRAP_VER] += 1
     _pub_snap(otpe)
     _sync_snap_meig(otpe)
 
@@ -2652,6 +2865,7 @@ def otpe_seed_locked_green_njit(
     otpe.u8[U_HAS_CLEAN_RESET] = 1
     otpe.f64[F_Y_STAND] = stand_hmd_y
     otpe.i64[I_Y_STAND_N] = 100
+    otpe.i64[I_ONLINE_STRAP_VER] += 1
     _pub_snap(otpe)
     _sync_snap_meig(otpe)
     _pub_snap(otpe)
@@ -2670,6 +2884,8 @@ def make_otpe_state() -> OtpeState:
     i64 = np.zeros(OTPE_I64_LEN, dtype=np.int64)
     i64[I_BG_EPOCH] = -1
     i64[I_LAST_BG_SEQ] = -1
+    i64[I_ONLINE_STRAP_VER] = 1
+    i64[I_LAST_M4A_SEQ] = -1
 
     u8 = np.zeros(OTPE_U8_LEN, dtype=np.uint8)
     u8[U_ENABLED] = 1
@@ -2753,6 +2969,9 @@ def make_otpe_state() -> OtpeState:
         prev_omg=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
         bones=np.array([0.04, 0.40, 0.18, 0.42, 0.50, 0.30, 0.10, 0.10], dtype=np.float64),
         scratch=np.zeros(54, dtype=np.float64),
+        m4a_has_pending=np.zeros(M4A_EDGE_COUNT, dtype=np.bool_),
+        m4a_pending_t1=np.zeros(M4A_EDGE_COUNT, dtype=np.float64),
+        m4a_pending_dv=np.zeros((M4A_EDGE_COUNT, 6), dtype=np.float64),
     )
     otpe_set_nominal_priors_njit(st, 0.16, 0.16, 0.20, 0.04, 0.42, 0.50, 0.26, 0.26, 0.35, False)
     return st
@@ -3113,6 +3332,8 @@ class OnlineTrackerPositionEstimator:
         self._bg_g = np.zeros((9, 36), dtype=np.float64)
         self._bg_sc = np.zeros(9, dtype=np.bool_)
         self._bg_hr = np.zeros(9, dtype=np.bool_)
+        self._bg_wclean = np.zeros(9, dtype=np.bool_)
+        self._bg_uwin = np.zeros((9, 6), dtype=np.float64)
         self._bg_r = np.zeros((9, 6), dtype=np.float64)
 
         self.last_snapshot: StrapSnapshot = self._build_snapshot()
@@ -3375,6 +3596,8 @@ class OnlineTrackerPositionEstimator:
             _clear_bout_yaw_njit(s, e)
         self.warm_started = cnt > 0
         self._lambda_prior = WARM_LAMBDA if cnt > 0 else COLD_LAMBDA
+        _clear_m4a_state_njit(s)
+        s.i64[I_ONLINE_STRAP_VER] += 1
         _pub_snap(s)
         self.last_snapshot = self._build_snapshot()
 
@@ -3759,14 +3982,44 @@ class OnlineTrackerPositionEstimator:
             else:
                 self._bg_hr[e] = False
                 self._bg_r[e, :] = 0.0
+        w_end = float(_attr(bg_res, "window_end_t_sec", "windowEndTSec", 0.0))
+        t_sol = float(_attr(bg_res, "t_solve_sec", "tSolveSec", 0.0))
+        w_clean = _attr(bg_res, "window_strap_clean", "windowStrapClean", None)
+        u_win = _attr(bg_res, "u_win_bg", "uWinBg", None)
+        self._bg_wclean[:] = False
+        self._bg_uwin[:, :] = 0.0
+        if w_clean is not None and u_win is not None:
+            wc_arr = np.asarray(w_clean, dtype=np.bool_).ravel()
+            uw_arr = np.asarray(u_win, dtype=np.float64).ravel()
+            for e in range(min(9, wc_arr.size)):
+                self._bg_wclean[e] = bool(wc_arr[e])
+            if uw_arr.size >= 54:
+                self._bg_uwin[:, :] = uw_arr[:54].reshape((9, 6))
         any_u = bool(
             otpe_apply_bgref_njit(
-                self.state, True, me, seq, self._bg_me, self._bg_u, self._bg_g, self._bg_sc, self._bg_hr, self._bg_r
+                self.state, True, me, seq, self._bg_me, self._bg_u, self._bg_g, self._bg_sc, self._bg_hr, self._bg_r,
+                w_end, t_sol, self._bg_wclean, self._bg_uwin,
             )
         )
         if any_u:
             self.last_snapshot = self._build_snapshot()
         return any_u
+
+    @property
+    def m4a_reanchor_count(self) -> int:
+        return int(self.state.i64[I_M4A_REANCHOR_COUNT])
+
+    def get_online_strap_version(self) -> int:
+        return int(otpe_get_online_strap_version_njit(self.state))
+
+    def copy_online_strap_snapshot(self, dst54: np.ndarray) -> int:
+        return int(otpe_copy_online_strap_snapshot_njit(self.state, dst54))
+
+    def consume_pending_bg_prior_reanchor_mask(self) -> int:
+        return int(otpe_consume_pending_bg_reanchor_mask_njit(self.state))
+
+    def is_m4a_pending_for_test(self, edge_index: int) -> bool:
+        return 0 <= edge_index < M4A_EDGE_COUNT and bool(self.state.m4a_has_pending[edge_index])
 
     def clear_background_state(self) -> None:
         otpe_clear_bgref_njit(self.state)
@@ -3981,10 +4234,14 @@ __all__ = [
     "otpe_capture_mount_rot_fix_njit",
     "otpe_clear_bgref_njit",
     "otpe_compute_mount_deltas_njit",
+    "otpe_consume_pending_bg_reanchor_mask_njit",
     "otpe_copy_edge_u_for_disturbance_filter_njit",
     "otpe_copy_edge_u_for_heading_njit",
     "otpe_copy_heading_snapshot_njit",
+    "otpe_copy_online_strap_snapshot_njit",
+    "otpe_evaluate_m4a_reanchor_njit",
     "otpe_get_expected_eye_height_njit",
+    "otpe_get_online_strap_version_njit",
     "otpe_is_edge_active_njit",
     "otpe_is_edge_solved_njit",
     "otpe_is_locked_green_njit",

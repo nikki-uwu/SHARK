@@ -100,7 +100,7 @@ class IkThreadSchedulerHook:
             if cls._low_impact != b: cls._low_impact = b; cls._gen += 1
     setLowImpactEnabled = set_low_impact_enabled
 
-_CFG_BOOLS = ("autoHeadingEnabled", "strapAdaptationEnabled", "rigidSpineIkEnabled", "warmStartStraps", "proportionsPromptDismissed", "lowImpactScheduling", "poseDisagreementGuardEnabled", "onlineMountingEnabled", "seatedDriftEnabled", "seatedTorsoFenceEnabled", "backgroundReferenceEstimatorEnabled", "sharkEnabled")
+_CFG_BOOLS = ("autoHeadingEnabled", "strapAdaptationEnabled", "rigidSpineIkEnabled", "warmStartStraps", "proportionsPromptDismissed", "lowImpactScheduling", "poseDisagreementGuardEnabled", "onlineMountingEnabled", "seatedDriftEnabled", "seatedTorsoFenceEnabled", "backgroundReferenceEstimatorEnabled", "sharkEnabled", "sharkMountingCalibrated")
 _CFG_INTS = ("version", "savedStrapTimestampMs", "savedMountingTimestampMs")
 
 @dataclass(slots=True)
@@ -112,6 +112,7 @@ class IkHeadingConfig:
     savedStrapTimestampMs: int = 0; savedStrapOffsets: dict[str, list[float]] = field(default_factory=dict)
     savedMountingTimestampMs: int = 0; savedMountingOffsetsDeg: list[float] = field(default_factory=list)
     sharkEnabled: bool = True; trackerIdSalt: str = ""; trackerIdMap: dict[str, str] = field(default_factory=dict)
+    sharkMountingCalibrated: bool = False
     sanitize_spine_mode = sanitizeSpineMode = staticmethod(lambda _raw=None: IkDefaults.SPINE_MODE_ANALYTICAL)
     def deep_copy(self) -> IkHeadingConfig: return IkHeadingConfig.from_dict(self.to_dict())
     deepCopy = deep_copy
@@ -224,8 +225,9 @@ class IkHeadingManager:
         self.analytical_spine = kw.get("analyticalSpine") or _load_cls("AnalyticalSmoothSpine")(skeleton, auto_heading_provider=lambda: self.auto_heading, disturbance_filter_provider=lambda: self.high_disturbance)
         self.bg_ref = kw.get("backgroundReferenceEstimator") or _load_cls("BackgroundReferenceEstimator")(startBackgroundWorker=self._start_bg)
 
-        self.spine_ik_mode, self.max_calib_duration_ns, self.shark_master_enabled = IkDefaults.SPINE_MODE_ANALYTICAL, self.MAX_CALIB_DURATION_NS, True
+        self.spine_ik_mode, self.max_calib_duration_ns, self.shark_master_enabled, self.shark_mounting_calibrated = IkDefaults.SPINE_MODE_ANALYTICAL, self.MAX_CALIB_DURATION_NS, True, False
         self._mount_gen = self._strap_gen = self._calib_start_ns = self._last_snap_ns = self._prev_pre_ns = self._ema_dt_ns = self._tick_samples = self._last_swap_ns = 0
+        self._otpe_online_u_buf, self._last_synced_online_strap_ver = np.zeros(TOTAL_EDGE_SLOTS * 6, dtype=np.float64), -1
         self._active_calib: Optional[str] = None; self._hmd_guard_clean = True
         self._paused_autobone = self._paused_mount = self._swap_dismissed = self._swap_in_flight = self._shutdown_called = False
         self._prop_rec = self._mount_rec = self._setup_rec = _EMPTY_REC
@@ -281,6 +283,18 @@ class IkHeadingManager:
             if (t := pt[p]) is not None and t.send_data and not t.is_external_6dof: out.append(t)
         return out
 
+    def is_shark_mounting_calibrated(self) -> bool: return bool(self.shark_mounting_calibrated)
+    def _sync_calibrated_mounting_mode(self, calibrated: bool) -> None:
+        cal = bool(calibrated); self.shark_mounting_calibrated = cal
+        _cm(self.auto_heading, ("set_calibrated_mounting_mode", "setCalibratedMountingMode"), cal)
+        _cm(self.bg_ref, ("set_calibrated_mounting_mode", "setCalibratedMountingMode"), cal)
+    def _sync_online_strap_snapshot_to_bgref_if_needed(self) -> None:
+        cur_v = _cm(self.otpe, ("get_online_strap_version", "getOnlineStrapVersion"))
+        if cur_v is not None and int(cur_v) != self._last_synced_online_strap_ver:
+            lmask = int(_cm(self.otpe, ("copy_online_strap_snapshot", "copyOnlineStrapSnapshot"), self._otpe_online_u_buf) or 0)
+            _cm(self.bg_ref, ("set_frozen_online_strap_estimates", "setFrozenOnlineStrapEstimates"), self._otpe_online_u_buf, lmask)
+            self._last_synced_online_strap_ver = int(cur_v)
+
     def apply_config_to_modules(self, cfg: IkHeadingConfig) -> None:
         IkThreadSchedulerHook.set_low_impact_enabled(cfg.lowImpactScheduling)
         m = bool(cfg.sharkEnabled); self.shark_master_enabled = m
@@ -293,8 +307,10 @@ class IkHeadingManager:
         self.analytical_spine.enabled, self.high_disturbance.enabled, self.online_mounting.enabled, self.accel_polarity.enabled = m and cfg.rigidSpineIkEnabled, m and cfg.poseDisagreementGuardEnabled, om_en, m
         bg_en = m and cfg.backgroundReferenceEstimatorEnabled and (ah_en or st_en or om_en)
         _cm(self.bg_ref, ("set_enabled_state", "setEnabledState"), bg_en)
+        self._sync_calibrated_mounting_mode(bool(cfg.sharkMountingCalibrated))
         if not bg_en:
             _cm(self.auto_heading, ("clear_background_delta", "clearBackgroundDelta")); _cm(self.otpe, ("clear_background_state", "clearBackgroundState")); _cm(self.online_mounting, ("clear_background_state", "clearBackgroundState"))
+            self._last_synced_online_strap_ver = -1
         if not m:
             _cm(self.high_disturbance, ("clear_damped_state", "clearDampedState")); _cm(self.analytical_spine, ("reset",)); _cm(self.hmd_recenter_guard, ("reset",)); _cm(self.accel_polarity, ("reset",))
             for t in self._fill_body_trackers():
@@ -359,9 +375,15 @@ class IkHeadingManager:
                 if self.auto_heading.enabled or self.otpe.enabled: _cm(self.otpe, ("update", "updateFromSkeleton"), self.skeleton, now)
                 if self.online_mounting.enabled and unp: _cm(self.online_mounting, ("ingest", "ingestFromSkeleton"), self.skeleton, now, self.auto_heading, self.high_disturbance, self.otpe)
                 if self.bg_ref.enabled and unp:
+                    if self.otpe.enabled: self._sync_online_strap_snapshot_to_bgref_if_needed()
                     _cm(self.bg_ref, ("ingest", "ingestFromSkeleton"), self.skeleton, now, bool(_ga(self.otpe, "has_clean_reset", "hasCleanReset", default=False)), hmd_stab)
                     if getattr(bg_res := _cm(self.bg_ref, ("get_latest_result", "getLatestResult")), "valid", False):
-                        if self.otpe.enabled: _cm(self.otpe, ("apply_background_strap_estimate", "applyBackgroundStrapEstimate"), bg_res)
+                        if self.otpe.enabled:
+                            _cm(self.otpe, ("apply_background_strap_estimate", "applyBackgroundStrapEstimate"), bg_res)
+                            reanc = int(_cm(self.otpe, ("consume_pending_bg_prior_reanchor_mask", "consumePendingBgPriorReanchorMask")) or 0)
+                            if reanc != 0:
+                                _cm(self.bg_ref, ("request_strap_prior_reanchor", "requestStrapPriorReanchor"), reanc)
+                                self._sync_online_strap_snapshot_to_bgref_if_needed()
                         if self.auto_heading.enabled and tick_dt > 0.0: _cm(self.auto_heading, ("step_background_heading_fusion", "stepBackgroundHeadingFusion"), bg_res, float(_cm(self.bg_ref, ("get_sim_time_sec", "getSimTimeSec"), now) or 0.0), tick_dt)
                         if self.online_mounting.enabled and tick_dt > 0.0: _cm(self.online_mounting, ("apply_background_mount_estimate", "applyBackgroundMountEstimate"), bg_res, tick_dt, True)
             if any_pre and unp:
@@ -393,7 +415,7 @@ class IkHeadingManager:
         for j in range(NUM_IMUS):
             if mask & (1 << j): _cm(self.otpe, ("reset_edges_touching_slot", "resetEdgesTouchingSlot"), j); _cm(self.high_disturbance, ("clear_slot_state", "clearSlotState"), j)
         _cm(self.otpe, ("bump_mount_epoch_for_polarity_fix", "bumpMountEpochForPolarityFix")); _cm(self.auto_heading, ("on_mounting_reset", "onMountingReset"), False)
-        _cm(self.bg_ref, ("on_mounting_reset", "onMountingReset"), False); _cm(self.live_swap, ("reset",)); _cm(self.online_mounting, ("on_recenter_shift", "onYawOrRecenterPause"))
+        _cm(self.bg_ref, ("on_mounting_reset", "onMountingReset"), False); self._last_synced_online_strap_ver = -1; _cm(self.live_swap, ("reset",)); _cm(self.online_mounting, ("on_recenter_shift", "onYawOrRecenterPause"))
 
     def apply_auto_heading_downstream(self, now_ns: Optional[int] = None) -> None:
         now = time.perf_counter_ns() if now_ns is None else int(now_ns)
@@ -412,28 +434,30 @@ class IkHeadingManager:
         if self._last_snap_ns == 0 or (now - self._last_snap_ns) >= self._SNAPSHOT_INTERVAL_NS: self._last_snap_ns = now; self.latest_snapshot = self._build_snapshot()
 
     def on_full_reset(self) -> None:
+        self._sync_calibrated_mounting_mode(False)
         _cm(self.accel_polarity, ("on_full_reset", "onFullReset")); _cm(self.otpe, ("on_full_reset", "onMountingOrFullReset"), self.skeleton)
         _cm(self.auto_heading, ("on_full_reset", "onFullReset")); _cm(self.bg_ref, ("set_bone_offsets_from_skeleton", "setBoneOffsetsFromSkeleton"), self.skeleton)
-        _cm(self.bg_ref, ("on_full_reset", "onFullReset")); _cm(self.session_shift, ("on_full_reset", "onFullReset")); _cm(self.live_swap, ("reset",))
+        _cm(self.bg_ref, ("on_full_reset", "onFullReset")); self._last_synced_online_strap_ver = -1; _cm(self.session_shift, ("on_full_reset", "onFullReset")); _cm(self.live_swap, ("reset",))
         self._swap_dismissed = False; self._last_swap_ns = 0; _cm(self.high_disturbance, ("on_full_reset", "reset")); _cm(self.analytical_spine, ("on_full_reset", "reset"))
         _cm(self.mounting, ("clear_last_result", "clearLastResult")); self._mount_rec = _EMPTY_REC; self._mount_gen += 1
-        _cm(self.online_mounting, ("on_full_reset", "reset")); self._clear_saved_mounting(); self.latest_snapshot = self._build_snapshot()
+        _cm(self.online_mounting, ("on_full_reset", "reset")); self._clear_saved_mounting_and_set_provenance(False); self.latest_snapshot = self._build_snapshot()
 
     def on_yaw_reset(self) -> None:
         for obj, ns in ((self.accel_polarity, ("on_full_reset", "onFullReset")), (self.otpe, ("on_yaw_reset", "onYawReset")), (self.auto_heading, ("on_yaw_reset", "onYawReset")), (self.bg_ref, ("on_yaw_reset", "onYawReset")), (self.session_shift, ("on_yaw_reset", "onYawReset")), (self.high_disturbance, ("on_yaw_reset", "onYawOrRecenterReset")), (self.online_mounting, ("on_yaw_reset", "onYawOrRecenterPause"))): _cm(obj, ns)
         self.latest_snapshot = self._build_snapshot()
 
-    def on_mounting_reset(self, yaw_reset_included: bool = False, *, clear_mounting_result: bool = True) -> None:
+    def on_mounting_reset(self, yaw_reset_included: bool = False, *, clear_mounting_result: bool = True, shark_calibrated: bool = False) -> None:
+        self._sync_calibrated_mounting_mode(shark_calibrated)
         _cm(self.accel_polarity, ("on_full_reset", "onFullReset")); _cm(self.otpe, ("on_mounting_reset", "onMountingOrFullReset"), self.skeleton)
         _cm(self.auto_heading, ("on_mounting_reset", "onMountingReset"), yaw_reset_included); _cm(self.bg_ref, ("set_bone_offsets_from_skeleton", "setBoneOffsetsFromSkeleton"), self.skeleton)
-        _cm(self.bg_ref, ("on_mounting_reset", "onMountingReset"), yaw_reset_included); _cm(self.session_shift, ("on_mounting_reset", "onMountingReset"))
+        _cm(self.bg_ref, ("on_mounting_reset", "onMountingReset"), yaw_reset_included); self._last_synced_online_strap_ver = -1; _cm(self.session_shift, ("on_mounting_reset", "onMountingReset"))
         _cm(self.live_swap, ("reset",)); self._swap_dismissed = False; self._last_swap_ns = 0; _cm(self.high_disturbance, ("on_mounting_reset", "reset")); _cm(self.analytical_spine, ("on_mounting_reset", "reset"))
         if clear_mounting_result:
             if bool(_ga(self.mounting, "is_active", "isActive", default=False)):
                 if self._active_calib == "mounting": self._stop_calib_rec()
                 _cm(self.mounting, ("cancel",)); self._paused_mount = False; self._sync_calib_pause()
             _cm(self.mounting, ("clear_last_result", "clearLastResult")); self._mount_rec = _EMPTY_REC
-        self._mount_gen += 1; _cm(self.online_mounting, ("on_mounting_reset", "reset")); self._clear_saved_mounting(); self.latest_snapshot = self._build_snapshot()
+        self._mount_gen += 1; _cm(self.online_mounting, ("on_mounting_reset", "reset")); self._clear_saved_mounting_and_set_provenance(shark_calibrated); self.latest_snapshot = self._build_snapshot()
 
     def on_recenter_shift(self, return_debounce_s: float = 2.0) -> None:
         _cm(self.accel_polarity, ("on_full_reset", "onFullReset")); _cm(self.otpe, ("on_yaw_reset", "onYawReset"), return_debounce_s)
@@ -454,9 +478,11 @@ class IkHeadingManager:
         if p: _cm(self.accel_polarity, ("on_pause_tracking", "onPauseTracking"))
         _sa(self.analytical_spine, ("paused_for_auto_bone", "pausedForAutoBone"), p); _sa(self.high_disturbance, ("paused_for_calibration", "pausedForCalibration"), p)
         _cm(self.auto_heading, ("set_paused_for_calibration", "set_paused_for_calibration_state", "setPausedForCalibrationState"), p); _cm(self.bg_ref, ("set_paused_for_calibration_state", "setPausedForCalibrationState"), p)
-    def _clear_saved_mounting(self) -> None:
+    def _clear_saved_mounting_and_set_provenance(self, shark_calibrated: bool) -> None:
         c = self.config_manager.config
-        if c.savedMountingOffsetsDeg or c.savedMountingTimestampMs != 0: self._update_cfg(lambda cfg: (cfg.savedMountingOffsetsDeg.clear(), setattr(cfg, "savedMountingTimestampMs", 0)))
+        if c.savedMountingOffsetsDeg or c.savedMountingTimestampMs != 0 or c.sharkMountingCalibrated != bool(shark_calibrated):
+            self._update_cfg(lambda cfg: (cfg.savedMountingOffsetsDeg.clear(), setattr(cfg, "savedMountingTimestampMs", 0), setattr(cfg, "sharkMountingCalibrated", bool(shark_calibrated))))
+    def _clear_saved_mounting(self) -> None: self._clear_saved_mounting_and_set_provenance(False)
     def _floor_level(self) -> float: return 0.0 if self.skeleton.leg_tweaks is None else float(getattr(self.skeleton.leg_tweaks, "floor_level", 0.0))
     def force_refresh_snapshot(self) -> IkStatusSnapshot:
         if (not self._start_bg) and (not self._swap_dismissed): _cm(self.live_swap, ("evaluate_if_due", "evaluateIfDue"), (self._prev_pre_ns or time.perf_counter_ns()) * 1e-9, yFloorM=self._floor_level())
@@ -468,14 +494,16 @@ class IkHeadingManager:
     def update_config_patch(self, **kwargs: Any) -> IkStatusSnapshot:
         self.apply_config_to_modules(self._update_cfg(lambda cfg: [setattr(cfg, k, IkHeadingConfig.sanitize_spine_mode(v) if k == "spineIkMode" else bool(v)) for k, v in kwargs.items() if v is not None and hasattr(cfg, k)])); return self.force_refresh_snapshot()
     def reset_straps_cold(self) -> IkStatusSnapshot:
-        self._strap_gen += 1; _cm(self.otpe, ("reset_cold", "resetCold"), self.skeleton); _cm(self.bg_ref, ("on_strap_cold_reset", "onStrapColdReset"))
+        self._strap_gen += 1; _cm(self.otpe, ("reset_cold", "resetCold"), self.skeleton); _cm(self.bg_ref, ("on_strap_cold_reset", "onStrapColdReset")); self._last_synced_online_strap_ver = -1
         self._update_cfg(lambda c: (c.savedStrapOffsets.clear(), setattr(c, "savedStrapTimestampMs", 0))); return self.force_refresh_snapshot()
     def reset_all_learned_state(self) -> IkStatusSnapshot:
         self._stop_calib_rec(); self._cancel_other_calibs(); self._paused_autobone = self._paused_mount = self._swap_dismissed = False; self._sync_calib_pause()
         self._prop_rec = self._mount_rec = self._setup_rec = _EMPTY_REC; self._strap_gen += 1; self._mount_gen += 1; self._last_swap_ns = 0
-        self._update_cfg(lambda c: (c.savedStrapOffsets.clear(), setattr(c, "savedStrapTimestampMs", 0), c.savedMountingOffsetsDeg.clear(), setattr(c, "savedMountingTimestampMs", 0)))
+        self._update_cfg(lambda c: (c.savedStrapOffsets.clear(), setattr(c, "savedStrapTimestampMs", 0), c.savedMountingOffsetsDeg.clear(), setattr(c, "savedMountingTimestampMs", 0), setattr(c, "sharkMountingCalibrated", False)))
+        self._sync_calibrated_mounting_mode(False)
         _cm(self.otpe, ("reset_cold", "resetCold"), self.skeleton); _cm(self.otpe, ("capture_current_mount_rot_fix", "captureCurrentMountRotFix"), self.skeleton); _cm(self.bg_ref, ("set_bone_offsets_from_skeleton", "setBoneOffsetsFromSkeleton"), self.skeleton)
         for obj, ns in ((self.auto_heading, ("on_full_reset", "onFullReset")), (self.bg_ref, ("on_full_reset", "onFullReset")), (self.online_mounting, ("reset",)), (self.high_disturbance, ("reset",)), (self.analytical_spine, ("reset_all_including_standing_height", "resetAllIncludingStandingHeight")), (self.session_shift, ("reset_session", "resetSession")), (self.live_swap, ("reset",)), (self.hmd_recenter_guard, ("reset",)), (self.accel_polarity, ("reset",)), (self.mounting, ("clear_last_result", "clearLastResult"))): _cm(obj, ns)
+        self._last_synced_online_strap_ver = -1
         for t in self._fill_body_trackers(): t.reset_accel_polarity()
         return self.force_refresh_snapshot()
     def _start_calib_rec(self, kind: str) -> None: self._active_calib, self._calib_start_ns = kind, 0
@@ -498,7 +526,7 @@ class IkHeadingManager:
         elif act == "cancel": self._stop_calib_rec(); _cm(self.proportions, ("cancel_capture", "cancelCapture")); self.set_paused_for_auto_bone(False); _cm(self.session_shift, ("on_unpause_tracking", "onUnpauseTracking"))
         elif act == "apply" and _cm(self.proportions, ("apply_last_proposal", "applyLastProposal"), self.skeleton, applyMounting=apply_mounting):
             _cm(self.otpe, ("set_nominal_priors_from_skeleton", "setNominalPriorsFromSkeleton"), self.skeleton); _cm(self.bg_ref, ("set_bone_offsets_from_skeleton", "setBoneOffsetsFromSkeleton"), self.skeleton)
-            if apply_mounting: self.on_mounting_reset(yaw_reset_included=True)
+            if apply_mounting: self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=True, shark_calibrated=True)
             else: _cm(self.analytical_spine, ("reset",))
         elif act == "dismiss": self._update_cfg(lambda c: setattr(c, "proportionsPromptDismissed", True))
         return self.force_refresh_snapshot()
@@ -509,7 +537,7 @@ class IkHeadingManager:
             self._stop_calib_rec(); ok = False
             try:
                 if getattr(_cm(self.mounting, ("stop_and_apply", "stopAndApply"), self.skeleton, self.otpe), "valid", False):
-                    self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=False); _cm(self.session_shift, ("mark_calibrated_this_session", "markCalibratedThisSession")); ok = True
+                    self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=False, shark_calibrated=True); _cm(self.session_shift, ("mark_calibrated_this_session", "markCalibratedThisSession")); ok = True
             finally:
                 self._paused_mount = False; self._sync_calib_pause()
                 if not ok: _cm(self.session_shift, ("on_unpause_tracking", "onUnpauseTracking"))
@@ -523,7 +551,8 @@ class IkHeadingManager:
             try: _cm(self.first_time_setup, ("stop_and_solve", "stopAndSolve"), self.skeleton, self.otpe)
             finally: self.set_paused_for_auto_bone(False)
         elif act == "cancel": self._stop_calib_rec(); _cm(self.first_time_setup, ("cancel",)); self.set_paused_for_auto_bone(False); _cm(self.session_shift, ("on_unpause_tracking", "onUnpauseTracking"))
-        elif act == "apply": _cm(self.first_time_setup, ("apply",), self.skeleton, self.otpe, applyMounting=apply_mounting, applySwaps=apply_swaps)
+        elif act == "apply":
+            _cm(self.first_time_setup, ("apply",), self.skeleton, self.otpe, applyMounting=apply_mounting, applySwaps=apply_swaps, onMountingApplied=(lambda: (self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=False, shark_calibrated=True), _cm(self.session_shift, ("mark_calibrated_this_session", "markCalibratedThisSession")))))
         return self.force_refresh_snapshot()
     def dismiss_shift_alert(self) -> IkStatusSnapshot: _cm(self.session_shift, ("dismiss",)); return self.force_refresh_snapshot()
     def dismiss_swap_alert(self) -> IkStatusSnapshot: _cm(self.live_swap, ("dismiss",)); self._swap_dismissed = True; return self.force_refresh_snapshot()
@@ -534,7 +563,7 @@ class IkHeadingManager:
                 ta, tb = self.skeleton.imu_trackers[ra], self.skeleton.imu_trackers[rb]
                 if ta is not None and tb is not None and ta is not tb and IkDefaults.is_physical_imu_with_accel(ta) and IkDefaults.is_physical_imu_with_accel(tb):
                     pa, pb = ta.position, tb.position; ta.set_position_role(pb); tb.set_position_role(pa)
-                    self.skeleton.set_trackers([t for t in self.skeleton.pos_trackers if t is not None]); self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=True)
+                    self.skeleton.set_trackers([t for t in self.skeleton.pos_trackers if t is not None]); self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=True, shark_calibrated=False)
         return self.force_refresh_snapshot()
 
     def build_support_summary(self) -> str:
@@ -620,7 +649,7 @@ class IkHeadingManager:
 
     for _cc, _sc in (("configManager", "config_manager"), ("trackerAccelPolarityMonitor", "accel_polarity"), ("trackerPositionEstimator", "otpe"), ("autoHeading", "auto_heading"), ("highDisturbanceFilter", "high_disturbance"), ("analyticalSpine", "analytical_spine"), ("hmdRecenterGuard", "hmd_recenter_guard"), ("onlineMounting", "online_mounting"), ("sessionShiftDetector", "session_shift"), ("liveSwapMonitor", "live_swap"), ("firstTimeSetup", "first_time_setup"), ("backgroundReferenceEstimator", "bg_ref"), ("latestSnapshot", "latest_snapshot")):
         locals()[_cc] = property(lambda self, _s=_sc: getattr(self, _s))
-    for _cc, _sc in (("resolveAnonymizedTrackerId", "resolve_anonymized_tracker_id"), ("applyConfigToModules", "apply_config_to_modules"), ("shouldPauseStockStayAligned", "should_pause_stock_stay_aligned"), ("isTrackerControlledBySharkOperational", "is_tracker_controlled_by_shark_operational"), ("isTrackerControlledByShark", "is_tracker_controlled_by_shark"), ("getDownstreamYawRadForTracker", "get_downstream_yaw_rad_for_tracker"), ("preUpdatePose", "pre_update_pose"), ("applyAutoHeadingDownstream", "apply_auto_heading_downstream"), ("applySpineIk", "apply_spine_ik"), ("isSpineIkActive", "is_spine_ik_active"), ("didSpineIkModifyBones", "did_spine_ik_modify_bones"), ("writeActiveSpineDeltasTo", "write_active_spine_deltas_to"), ("postUpdatePose", "post_update_pose"), ("onFullReset", "on_full_reset"), ("onYawReset", "on_yaw_reset"), ("onMountingReset", "on_mounting_reset"), ("onRecenterShift", "on_recenter_shift"), ("onUnpauseTracking", "on_unpause_tracking"), ("setPausedForAutoBone", "set_paused_for_auto_bone"), ("forceRefreshSnapshot", "force_refresh_snapshot"), ("evaluateLiveAlertsNow", "evaluate_live_alerts_now"), ("updateConfigPatch", "update_config_patch"), ("resetStrapsCold", "reset_straps_cold"), ("resetAllLearnedState", "reset_all_learned_state"), ("handleProportionsAction", "handle_proportions_action"), ("handleMountingAction", "handle_mounting_action"), ("handleFirstTimeSetupAction", "handle_first_time_setup_action"), ("dismissShiftAlert", "dismiss_shift_alert"), ("dismissSwapAlert", "dismiss_swap_alert"), ("applyLiveSwapFix", "apply_live_swap_fix"), ("buildSupportSummary", "build_support_summary")):
+    for _cc, _sc in (("isSharkMountingCalibrated", "is_shark_mounting_calibrated"), ("resolveAnonymizedTrackerId", "resolve_anonymized_tracker_id"), ("applyConfigToModules", "apply_config_to_modules"), ("shouldPauseStockStayAligned", "should_pause_stock_stay_aligned"), ("isTrackerControlledBySharkOperational", "is_tracker_controlled_by_shark_operational"), ("isTrackerControlledByShark", "is_tracker_controlled_by_shark"), ("getDownstreamYawRadForTracker", "get_downstream_yaw_rad_for_tracker"), ("preUpdatePose", "pre_update_pose"), ("applyAutoHeadingDownstream", "apply_auto_heading_downstream"), ("applySpineIk", "apply_spine_ik"), ("isSpineIkActive", "is_spine_ik_active"), ("didSpineIkModifyBones", "did_spine_ik_modify_bones"), ("writeActiveSpineDeltasTo", "write_active_spine_deltas_to"), ("postUpdatePose", "post_update_pose"), ("onFullReset", "on_full_reset"), ("onYawReset", "on_yaw_reset"), ("onMountingReset", "on_mounting_reset"), ("onRecenterShift", "on_recenter_shift"), ("onUnpauseTracking", "on_unpause_tracking"), ("setPausedForAutoBone", "set_paused_for_auto_bone"), ("forceRefreshSnapshot", "force_refresh_snapshot"), ("evaluateLiveAlertsNow", "evaluate_live_alerts_now"), ("updateConfigPatch", "update_config_patch"), ("resetStrapsCold", "reset_straps_cold"), ("resetAllLearnedState", "reset_all_learned_state"), ("handleProportionsAction", "handle_proportions_action"), ("handleMountingAction", "handle_mounting_action"), ("handleFirstTimeSetupAction", "handle_first_time_setup_action"), ("dismissShiftAlert", "dismiss_shift_alert"), ("dismissSwapAlert", "dismiss_swap_alert"), ("applyLiveSwapFix", "apply_live_swap_fix"), ("buildSupportSummary", "build_support_summary")):
         locals()[_cc] = locals()[_sc]
     onPauseTracking = lambda self: self.set_paused_for_tracking(True)
 
@@ -795,6 +824,8 @@ from shark_py.shark.auto_heading_recovery import (
 from shark_py.shark.bg_reference_estimator import (
     BG_I_CURRENT_RC as _BG_I_RC,
     BG_PF_T_PUB_SEC as _BG_PF_TPUB,
+    BG_PF_T_SOLVE_SEC as _BG_PF_TSOL,
+    BG_PF_WINDOW_END_T_SEC as _BG_PF_WEND,
     BG_PI_ARM_MASK as _BG_PI_ARM,
     BG_PI_MOUNT_EPOCH as _BG_PI_MEP,
     BG_PI_RC as _BG_PI_RC,
@@ -804,6 +835,7 @@ from shark_py.shark.bg_reference_estimator import (
     bgref_get_sim_time_sec_njit as _bg_sim_t_njit,
     bgref_ingest_wxyz_njit as _bg_ingest_wxyz_njit,
     bgref_on_recenter_shift_njit as _bg_on_recenter_njit,
+    bgref_request_strap_prior_reanchor_njit as _bg_req_reanchor_njit,
     bgref_set_hmd_stabilizing_njit as _bg_set_stab_njit,
     bgref_set_paused_tracking_njit as _bg_set_pause_njit,
 )
@@ -875,6 +907,7 @@ from shark_py.shark.otpe import (
     U_HAS_RIGHT_ARM as _OT_U_RA,
     U_HAS_WAIST as _OT_U_W,
     otpe_apply_bgref_njit as _otpe_apply_bgref_njit,
+    otpe_consume_pending_bg_reanchor_mask_njit as _otpe_consume_reanchor_njit,
     otpe_get_expected_eye_height_njit as _otpe_exp_eye_njit,
     otpe_is_edge_solved_njit as _otpe_is_edge_solved_njit,
     otpe_reset_yaw_njit as _otpe_reset_yaw_njit,
@@ -2292,7 +2325,11 @@ def step_chunk_njit(
                 _otpe_apply_bgref_njit(
                     otpe, True, int(bg.pub_i64[_BG_PI_MEP]), int(bg.pub_i64[_BG_PI_SEQ]),
                     bg.pub_me, bg.pub_u_bg, bg.pub_g_bg, bg.pub_edge_b[1], bg.pub_edge_b[0], bg.pub_rhs_bg,
+                    bg.pub_f64[_BG_PF_WEND], bg.pub_f64[_BG_PF_TSOL], bg.pub_edge_b[2], bg.pub_u_win_bg,
                 )
+                reanc_m = _otpe_consume_reanchor_njit(otpe)
+                if reanc_m != 0:
+                    _bg_req_reanchor_njit(bg, reanc_m)
                 if dt_s > 0.0:
                     yaw_for_heading = bg.pub_psi
                     if decision_identity is not None and decision_yaw is not None:
