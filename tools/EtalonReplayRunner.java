@@ -160,7 +160,7 @@ public final class EtalonReplayRunner {
 
     // Cached MethodHandles & VarHandles for Kotlin @JvmInline value-class flattened methods & internal fields
     private static final MethodHandle MH_TRACKER_SET_POS;
-    private static final MethodHandle MH_CAPTURE_OPTICAL_ARM = findOpticalArmCapture();
+    private static final boolean HAS_ARM_ACQUISITION_GUARD = hasArmAcquisitionGuard();
     private static final MethodHandle MH_TRACKER_SET_ROT;
     private static final MethodHandle MH_TRACKER_SET_ACC;
     private static final VarHandle VH_TRACKER_LAST_TICK;
@@ -221,15 +221,13 @@ public final class EtalonReplayRunner {
         throw new IllegalStateException("Method not found with prefix '" + prefix + "' on " + cls.getName());
     }
 
-    // Older released JARs lack this hook. Resolve the optional method once, outside the replay loop.
-    private static MethodHandle findOpticalArmCapture() {
+    // Older released JARs lack ArmAcquisitionGuard (Guard B). Probe once outside the replay loop.
+    private static boolean hasArmAcquisitionGuard() {
         try {
-            return MethodHandles.publicLookup().unreflect(
-                IkHeadingManager.class.getMethod("captureOpticalArmFrame", long.class));
+            BackgroundReferenceEstimator.class.getMethod("setAppliedArmHeading", double.class, double.class);
+            return true;
         } catch (NoSuchMethodException absentOnOlderServer) {
-            return null;
-        } catch (IllegalAccessException error) {
-            throw new ExceptionInInitializerError(error);
+            return false;
         }
     }
 
@@ -1876,10 +1874,10 @@ public final class EtalonReplayRunner {
 
         final int replayThreads = resolveReplayThreads();
         final boolean parallelSwap = resolveParallelFlag("replay.parallel.swap", replayThreads >= 2);
-        // The optical port uses the applied arm heading at the instant a solve starts.
+        // Guard B (ArmAcquisitionGuard) reads the applied arm heading at the instant a solve starts.
         // The independent ahead-of-time BG producer has no access to that causal state.
-        final boolean opticalArmReplay = MH_CAPTURE_OPTICAL_ARM != null && bgRefEnabled && !isSixTracker && stride == 1;
-        final boolean parallelBgRef = !opticalArmReplay && resolveParallelFlag("replay.parallel.bgref", replayThreads >= 3)
+        final boolean causalArmGuardReplay = HAS_ARM_ACQUISITION_GUARD && bgRefEnabled && !isSixTracker;
+        final boolean parallelBgRef = !causalArmGuardReplay && resolveParallelFlag("replay.parallel.bgref", replayThreads >= 3)
             && bgRefEnabled
             && !isSixTracker;
         final long swapMinDtNs = Math.round(LiveSwapMonitor.DEFAULT_MIN_DT_S * 1e9);
@@ -1967,7 +1965,7 @@ public final class EtalonReplayRunner {
         }
 
         try {
-            if (opticalArmReplay && resolveParallelFlag("replay.parallel.bgref", replayThreads >= 3)) {
+            if (causalArmGuardReplay && resolveParallelFlag("replay.parallel.bgref", replayThreads >= 3)) {
                 causalBgWorker = new CausalBgWorker(bgRef, bgRefLatencyS);
             }
             if (parallelSwap) {
@@ -2292,8 +2290,6 @@ public final class EtalonReplayRunner {
                                 ageMs9[slotAbs] = 0.0;
                             }
                         }
-
-                        if (opticalArmReplay) MH_CAPTURE_OPTICAL_ARM.invokeExact(mgr, nowNs);
 
                         // Feed active calib_automount windows (~50 Hz)
                         for (AutomountState am : automountStates.values()) {

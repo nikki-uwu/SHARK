@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 import numpy as np
 from shark_py.shark.arm_acquisition import heading_consumer_yaw
-from shark_py.shark.arm_transport import arm_inputs as _arm_inputs, record_chest as _record_chest
 from shark_py.shark.ik_capture_buffer import resolve_controller_tracker
 from shark_py.slimevr.bone import BoneType
 from shark_py.slimevr.human_skeleton import HumanSkeleton
@@ -2140,7 +2139,7 @@ def step_chunk_njit(
     sb: SlimebinArrays, out: LivePoseOutArrays, f_start: int, f_end: int, stride: int,
     cfg_i64: np.ndarray, cfg_f64: np.ndarray, run_i64: np.ndarray, run_f64: np.ndarray,
     trace_f64: np.ndarray, trace_i64: np.ndarray,
-    decision_identity=None, decision_yaw=None, arm_transport=None,
+    decision_identity=None, decision_yaw=None,
 ) -> tuple[int, int]:
     """Compiled full-stack SHARK frame loop (Etalon, RefSeeded/Equalize, --trace-window)."""
     is_6t = cfg_i64[CFG_I_IS_6T] != 0
@@ -2298,32 +2297,12 @@ def step_chunk_njit(
                     yaw_for_heading = bg.pub_psi
                     if decision_identity is not None and decision_yaw is not None:
                         yaw_for_heading = heading_consumer_yaw(bg, decision_identity, decision_yaw)
-                    arm_mask = int(bg.pub_i64[_BG_PI_ARM])
-                    lsp_for_heading = bg.pub_lsp
-                    supplement = 0
-                    tracked_gap = 0
-                    left_before = ahr.applied_deg[7]
-                    right_before = ahr.applied_deg[8]
-                    if arm_transport is not None:
-                        yaw_for_heading, lsp_for_heading, arm_mask, supplement, tracked_gap = _arm_inputs(
-                            arm_transport,bg,yaw_for_heading,t_s,ahr.applied_deg[2])
-                    active_heading = _ahr_step_bg_fusion_njit(
+                    _ahr_step_bg_fusion_njit(
                         ahr, True, int(bg.pub_i64[_BG_PI_RC]), int(bg.pub_i64[_BG_PI_SEQ]),
-                        arm_mask, bg.pub_f64[_BG_PF_TPUB],
-                        yaw_for_heading, bg.pub_obs, bg.pub_sig, bg.pub_me, lsp_for_heading,
-                        _bg_sim_t_njit(bg, now_ns), dt_s, int(ahr.i64[_AHR_I_RC]), tracked_gap,
+                        int(bg.pub_i64[_BG_PI_ARM]), bg.pub_f64[_BG_PF_TPUB],
+                        yaw_for_heading, bg.pub_obs, bg.pub_sig, bg.pub_me, bg.pub_lsp,
+                        _bg_sim_t_njit(bg, now_ns), dt_s, int(ahr.i64[_AHR_I_RC]),
                     )
-                    if supplement and active_heading and arm_transport is not None:
-                        for side in range(2):
-                            bit = 1 << side
-                            if supplement & bit:
-                                change = ahr.applied_deg[7+side] - (left_before if side == 0 else right_before)
-                                arm_transport.motion[side,0] += 1
-                                if not (int(bg.pub_i64[_BG_PI_ARM]) & bit):
-                                    arm_transport.motion[side,1] += 1
-                                    if abs(change) > 1.e-9:
-                                        arm_transport.motion[side,2] += 1
-                                    arm_transport.motion[side,3] += abs((change + 180.) % 360. - 180.)
                     _om_apply_bgref_njit(
                         om, dt_s, True, True, int(bg.pub_i64[_BG_PI_MEP]), bg.pub_mount[1], bg.pub_mount[0],
                     )
@@ -2401,8 +2380,6 @@ def step_chunk_njit(
         if trace_en:
             bg_seq = int(bg.pub_i64[_BG_PI_SEQ]) if (bg_en and bg.pub_u8[_BG_PU_VALID] != 0) else 0
             _write_trace_njit(trk, ahr, otpe, k9, f, rc, t_s, bg_seq, cfg_f64, run_i64, run_f64, trace_f64, trace_i64)
-        if arm_transport is not None:
-            _record_chest(arm_transport,bg,f,ahr.applied_deg[2])
         run_i64[RUN_I_RESUME_PHASE] = PHASE_START
         f += stride
 

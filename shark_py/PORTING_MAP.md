@@ -4,7 +4,7 @@ The original entries below map the SHARK compiled Python replay to the Kotlin se
 
 ## 1. Workflow (`MATLAB -> C` Rule)
 
-The optical arm implementation pairs Python `9d1477e` with SlimeVR-Server `091b27aec`. The Python acquisition guard, observer and transport map to `ArmAcquisitionGuard.kt`, `OpticalArmObservations.kt`, and `OpticalArmTrack.kt` / `OpticalArmTransport.kt`. `OpticalArmCoordinator.kt` connects the live sensor stream to the existing background worker. [JVM replay and validation](../results/research/OPTICAL_ARM_SERVER_PORT_20261205.md)
+Guard B (first-acquisition arm hold) maps `shark_py/shark/arm_acquisition.py` 1-to-1 to `ArmAcquisitionGuard.kt` + `BackgroundReferenceEstimator.kt` / `AutoHeadingRecovery.kt` in `SlimeVR-Server`. The Dec 5 optical pose-anchor recurrence subsystem was removed from both repos while preserving Guard B and the zero-allocation helpers (`PackedQuaternion.kt`, `Tracker.writeRotationXyzw`, `HighRateRecorder.containsControllerToken`).
 
 1. **Design and prove in `shark_py/` first:** Implement new physics, filters, calibration stages, or fixes in `shark_py/` (flat NumPy SoA + `@njit(cache=True)` kernels).
 2. **Clear full parity and regression gates in Python:** Run `pytest shark_py/tests/` and `python -m shark_py` (`verify-clean`, `calib-eval`, `cmu-sil`, `replay`, `equalize`, `spike-gate`) against all `28/28` curated captures and synthetic cases.
