@@ -1878,7 +1878,7 @@ def test_mrft_04_latent_bug_a_pure_manual_mounting_and_clear_preserve_compass_ya
 
 
 def test_mrft_05_latent_bug_b_pure_manual_mounting_preserves_cal_locked_and_cal_edge_yaw() -> None:
-    """MRFT:1121 - cal_locked=True and cal_edge_yaw unchanged (1e-9) under pure manual mounting."""
+    """MRFT:1121 + Wave 4A+4B (c271c26): pure manual mounting keeps cal_locked=True and locks calibrated body edges at 0."""
     otpe = OnlineTrackerPositionEstimator()
     ahr = AutoHeadingRecovery(otpe, net=None)
     ahr.set_enabled(True)
@@ -1887,10 +1887,17 @@ def test_mrft_05_latent_bug_b_pure_manual_mounting_preserves_cal_locked_and_cal_
     if hasattr(ahr.state, "cal_edge_yaw"):
         ahr.state.cal_edge_yaw[: seed_edge.size] = seed_edge
     ahr.on_mounting_reset(yaw_reset_included=False)
-    assert ahr._cal_locked is True, "Pure manual mounting must not reopen cal_locked"
+    assert ahr._cal_locked is True, "Pure manual mounting must keep cal_locked=True"
     if hasattr(ahr.state, "cal_edge_yaw"):
-        diff = float(np.max(np.abs(ahr.state.cal_edge_yaw[: seed_edge.size] - seed_edge)))
-        assert diff < 1e-9, f"Pure manual mounting mutated cal_edge_yaw by {diff:.3e}"
+        # Wave 4A+4B (c271c26) calls _lock_calibrated_body_edges_zero_njit(ahr) on mounting reset:
+        # body edges (0,1,2,3,4,5,8) lock at 0.0 rad with info=1000.0 so stale pre-mount offsets cannot leak.
+        assert float(np.max(np.abs(ahr.state.cal_edge_yaw[: seed_edge.size]))) < 1e-12, (
+            f"Wave 4A+4B mounting reset must zero cal_edge_yaw, got {ahr.state.cal_edge_yaw[: seed_edge.size]}"
+        )
+        for e in (0, 1, 2, 3, 4, 5, 8):
+            assert abs(float(ahr.state.cal_edge_info[e]) - 1000.0) < 1e-9, (
+                f"Expected body edge {e} info=1000.0 after mounting reset, got {ahr.state.cal_edge_info[e]}"
+            )
 
 
 def test_mrft_06_latent_bug_c_otpe_mount_rot_fix_invariance_invalidation_and_warm_start() -> None:
