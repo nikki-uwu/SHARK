@@ -79,7 +79,7 @@ from shark_py.slimevr.tracker import (
 )
 
 N_IMU, N_EDGES, N_MOUNT_SLOTS = NUM_IMUS, NUM_EDGES, 7
-DEFAULT_BG_REF_STRIDE_S, DEFAULT_BG_REF_LAG_S, DEFAULT_BG_REF_LATENCY_S = 30.0, 15.0, 0.5
+DEFAULT_BG_REF_STRIDE_S, DEFAULT_BG_REF_LAG_S, DEFAULT_BG_REF_LATENCY_S = 15.0, 15.0, 0.5
 SLOTS_9T, SLOTS_6T, ABSENT_6T_SLOTS = (0, 1, 2, 3, 4, 5, 6, 7, 8), (0, 2, 3, 4, 5, 6), (1, 7, 8)
 HR_FLAG_HMD_CONN, HR_FLAG_L_HAND_CONN, HR_FLAG_R_HAND_CONN, HR_FLAG_IMU_CONN_BASE = 1 << 12, 1 << 13, 1 << 14, 15
 AH_STATE_TO_CODE = {"WARMING": 0, "CORRECTING": 1, "MONITORING": 2, "PAUSED_POSTURE": 3, "RESET": 4}
@@ -645,7 +645,7 @@ def _run_compiled_loop(
     cfg_i64[CFG_I_SKEL_HAS_RH] = skel_has_rh
 
     cfg_f64 = np.zeros(CFG_F_LEN, dtype=np.float64)
-    cfg_f64[CFG_F_BG_STRIDE_S] = float(getattr(type(mgr.bg_ref), "STRIDE_S", DEFAULT_BG_REF_STRIDE_S))
+    cfg_f64[CFG_F_BG_STRIDE_S] = float(getattr(mgr.bg_ref, "solveStrideS", getattr(type(mgr.bg_ref), "STRIDE_S", DEFAULT_BG_REF_STRIDE_S)))
     if trace_cfg is not None:
         tr_t0, tr_t1, tr_step, _ = trace_cfg
         cfg_f64[CFG_F_TR_T0], cfg_f64[CFG_F_TR_T1], cfg_f64[CFG_F_TR_STEP] = tr_t0, tr_t1, tr_step
