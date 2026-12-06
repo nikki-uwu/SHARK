@@ -134,10 +134,10 @@ def test_lazy_arena_allocation_and_release() -> None:
         bg.setEnabledState(False)
         assert bg.ingestDirect(*_synth_frame(10_000_000_000)) is False and bg.isBuffersAllocated() is False and bg.allocatedArenaBytes() == 0
         bg.setEnabledState(True)
-        assert bg.ingestDirect(*_synth_frame(10_000_000_000)) is True and bg.isBuffersAllocated() is True and bg.allocatedArenaBytes() == 6_800_245
+        assert bg.ingestDirect(*_synth_frame(10_000_000_000)) is True and bg.isBuffersAllocated() is True and bg.allocatedArenaBytes() == 6_800_277
         assert bg.totalAllocatedBytes() <= m.MAX_ARENA_BYTES and bg.totalAllocatedBytes() <= int(6.50 * 1024 * 1024)
         bg.releaseBuffers(); assert bg.isBuffersAllocated() is False and bg.allocatedArenaBytes() == 0
-        assert bg.ensureBuffersAllocated() is True and bg.allocatedArenaBytes() == 6_800_245
+        assert bg.ensureBuffersAllocated() is True and bg.allocatedArenaBytes() == 6_800_277
         bg.shutdown(); assert bg.isBuffersAllocated() is False and bg.allocatedArenaBytes() == 0
 
 def test_pending_reset_time_slot_and_cold_start_no_alloc() -> None:
@@ -341,4 +341,91 @@ def test_kotlin_parity_5min_replay(gold_name: str) -> None:
         assert _merr(mc, fp["mountPrior"]["c"]) < 1e-10 and _merr(ms, fp["mountPrior"]["s"]) < 1e-10 and _merr(mf, fp["mountPrior"]["f"]) < 1e-10
         cy, cl = np.zeros(m.NUM_EDGES_TOTAL), np.zeros(m.NUM_EDGES_TOTAL, dtype=bool)
         assert bg.copyCalEdgePriorForTest(cy, cl) == int(fp["calEdgePrior"]["rc"]) and _merr(cy, fp["calEdgePrior"]["yaw"]) < 1e-12 and cl.tolist() == fp["calEdgePrior"]["locked"]
+    assert "torch" not in sys.modules
+
+
+def test_worker_throttled_freerun_floor_zero_catchup_and_epoch_race() -> None:
+    """Verify Python BackgroundReferenceEstimator workerLoop 15s floor, zero catch-up, stride sanitization, and epoch/release race."""
+    assert m.STRIDE_S == 15.0 and B.STRIDE_S == 15.0
+    base_ns = 10_000_000_000
+
+    # 1. Epoch-bump and releaseBuffers race guard: worker_start_ns must NOT overwrite _lastSolveStartNs when stale/released.
+    with _bg(worker=False) as bg_race:
+        bg_race.runMountingPass = False
+        bg_race.runArmFixB = False
+        _ingest_n(bg_race, base_ns, 50)
+        stale_ep = bg_race.solveEpoch.get() + 1
+        assert bg_race.executeWindowSolve(bg_race.writeCommitSeq.get(), bg_race.currentSimTimeSec(), stale_ep, True, bg_race.nominalLagS, True, worker_start_ns=base_ns + 20_000_000_000) is False
+        assert bg_race.getLastSolveStartNsForTest() == 0
+        bg_race.releaseBuffers()
+        assert bg_race.executeWindowSolve(50, 1.0, bg_race.solveEpoch.get(), True, bg_race.nominalLagS, True, worker_start_ns=base_ns + 20_000_000_000) is False
+        assert bg_race.getLastSolveStartNsForTest() == 0
+        # Stride sanitization: NaN -> STRIDE_S (15.0), < 1.0 -> 1.0
+        bg_race.solveStrideS = float("nan")
+        assert bg_race._safe_stride_s() == 15.0
+        bg_race.solveStrideS = 0.25
+        assert bg_race._safe_stride_s() == 1.0
+
+    # 2. Live workerLoop throttled free-run: 15s floor, immediate launch after 22s CPU-lagged solve, zero catch-up burst.
+    with _bg(worker=True) as bg:
+        bg.runMountingPass = False
+        bg.runArmFixB = False
+        bg.startWorker()
+
+        def wait_solves(target: int, timeout_s: float = 5.0) -> bool:
+            dl = time.monotonic() + timeout_s
+            while time.monotonic() < dl:
+                if bg.solvesCompleted >= target:
+                    return True
+                time.sleep(0.01)
+            return bg.solvesCompleted >= target
+
+        # 0..10.0 s (< 15.0 s floor): 0 solves
+        _ingest_n(bg, base_ns, 500, start=0)
+        time.sleep(0.08)
+        assert bg.solvesCompleted == 0 and bg.getLastSolveStartNsForTest() == 0
+
+        # 10.0..15.5 s (>= 15.0 s floor): Solve #1 launches
+        _ingest_n(bg, base_ns, 775, start=500)
+        assert wait_solves(1), "Solve #1 must complete once elapsed >= 15.0 s"
+        s1_ns = bg.getLastSolveStartNsForTest()
+        assert s1_ns >= base_ns + 15_000_000_000
+
+        # Pause Solve #2 mid-flight after _lastSolveStartNs is recorded inside arenaLock
+        entered = threading.Event()
+        release = threading.Event()
+        orig_adv = bg.advanceReplayPublish
+
+        def _hooked_adv(now_ns: int) -> bool:
+            if not entered.is_set():
+                entered.set()
+                release.wait(timeout=5.0)
+            return orig_adv(now_ns)
+
+        bg.advanceReplayPublish = _hooked_adv
+        # Advance 15.5 s (t: 15.5 -> 31.0 s) -> triggers Solve #2
+        _ingest_n(bg, base_ns, 1550, start=775)
+        assert entered.wait(timeout=5.0), "Solve #2 must launch once elapsed >= 15.0 s"
+        s2_ns = bg.getLastSolveStartNsForTest()
+        assert s2_ns - s1_ns >= 15_000_000_000
+
+        # Simulate 22.0 s CPU lag while Solve #2 is in flight (t: 31.0 -> 53.0 s)
+        _ingest_n(bg, base_ns, 2650, start=1550)
+        last_lag_ns = base_ns + 2649 * 20_000_000
+        release.set()
+
+        # Solve #2 finishes with elapsed = 22.0 s >= 15.0 s -> Solve #3 launches immediately anchored to last_lag_ns
+        assert wait_solves(3), "Solve #3 must launch immediately after 22s CPU-lagged Solve #2"
+        s3_ns = bg.getLastSolveStartNsForTest()
+        assert s3_ns == last_lag_ns
+
+        # Advance only 10.0 s (t: 53.0 -> 63.0 s): ZERO catch-up burst
+        _ingest_n(bg, base_ns, 3150, start=2650)
+        time.sleep(0.08)
+        assert bg.solvesCompleted == 3, "Zero catch-up: Solve #4 must not fire before full 15.0 s after Solve #3"
+
+        # Advance another 6.0 s (total 16.0 s >= 15.0 s since Solve #3): Solve #4 launches
+        _ingest_n(bg, base_ns, 3450, start=3150)
+        assert wait_solves(4), "Solve #4 must launch once full 15.0 s elapses after Solve #3"
+        assert bg.getLastSolveStartNsForTest() - s3_ns >= 15_000_000_000
     assert "torch" not in sys.modules

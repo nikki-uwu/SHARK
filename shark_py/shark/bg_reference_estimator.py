@@ -24,7 +24,9 @@ ARM_HMM_LOC_HALF_CELLS, ARM_HMM_FAR_CELLS, ARM_HMM_G8_SLOC_MIN, ARM_HMM_G8_SIG_M
 ARM_CH2_SIGMA_PLANE_M, ARM_CH2_BETA_EXT_RAD, ARM_CH2_PHI0_RAD = 0.08, 15.0 * DEG_TO_RAD, 115.0 * DEG_TO_RAD
 ARM_CH2_PHI_MIN_RAD, ARM_CH2_PHI_FULL_RAD, ARM_CH2_TILT_FULL_DEG, ARM_CH2_TILT_MAX_DEG = 45.0 * DEG_TO_RAD, 90.0 * DEG_TO_RAD, 22.0, 45.0
 ARM_CH2_M_CLAMP_RAD, ARM_CH2_MIN_STD_M, ARM_CH2_SIG_CAL_MAX_DEG, ARM_CH2_NEAR_C1_S, ARM_CH2_PHI_CAL_MIN_RAD, ARM_CH2_TILT_CAL_MAX_DEG = 35.0 * DEG_TO_RAD, 0.015, 8.0, 60.0, 55.0 * DEG_TO_RAD, 45.0
-MAX_AGE_MS, HMD_FROZEN_MIN_S, GAP_RESET_S, PUSH_INTERVAL_NS, DISCONT_PAD_FRAMES, WINDOW_S, STRIDE_S, LAG_NOMINAL_S, DEFAULT_REPLAY_LATENCY_S, SVF4_FC_HZ, GRID_STEP_S, WIN_HALF_S, OVERLAP_DIV = 50.0, 0.060, 0.15, 19_800_000, 18, 300.0, 30.0, 15.0, 0.5, 4.2, 0.5, 2.0, 8.0
+ARM_CH2_M_TAU_S = -30.0 / math.log(0.75)
+STAND_Y_TAU_S = -30.0 / math.log(0.7)
+MAX_AGE_MS, HMD_FROZEN_MIN_S, GAP_RESET_S, PUSH_INTERVAL_NS, DISCONT_PAD_FRAMES, WINDOW_S, STRIDE_S, LAG_NOMINAL_S, DEFAULT_REPLAY_LATENCY_S, SVF4_FC_HZ, GRID_STEP_S, WIN_HALF_S, OVERLAP_DIV = 50.0, 0.060, 0.15, 19_800_000, 18, 300.0, 15.0, 15.0, 0.5, 4.2, 0.5, 2.0, 8.0
 MIN_EDGE_INFO_BG, STRAP_LAM, STRAP_N_IRLS, GREEN_MIN_EIG_BG, TORSO_K_FROB_MIN, TORSO_K_FROB_FULL, DEFAULT_HEAD_SHIFT, DEFAULT_NECK_LENGTH = 35.0, 20.0, 4, 12.0, 1.2, 2.8, 0.08, 0.145
 CAL_WINDOW_MAX_S = 60.0
 STRAP_PRIOR_TAU_S = 1800.0
@@ -33,6 +35,7 @@ M4A_MIN_EIG_WIN, M4A_MIN_MEAN_KFROB, M4A_MAX_REL_RMS, M4A_MAX_REL_RMS_E0 = 25.0,
 M4A_BOUNCE_RMS_TORSO_MAX, M4A_BOUNCE_RMS_LEG_MAX, M4A_BOUNCE_RATIO_MAX, M4A_MIN_WINDOW_DUR_S, M4A_FALLBACK_LAM = 0.60, 1.35, 0.95, 239.0, 2.0
 BOUNCE_BP_LO_HZ, BOUNCE_BP_HI_HZ = 5.0, 14.0
 ARM_DEFF_GRID_MAX, ARM_DEFF_ACC_W_MAX, ARM_DEFF_ACC_DECAY = 25, 24.0, 0.98
+ARM_DEFF_ACC_TAU_S = -30.0 / math.log(ARM_DEFF_ACC_DECAY)
 ARM_DEFF_DIV_GUARD_M, ARM_DEFF_DIV_GUARD_MIN_WIN_W = 0.055, 6.0
 ARM_DEFF_LR_GATE_M, ARM_DEFF_LR_MIN_G45_BINS, ARM_DEFF_LR_WEIGHT = 0.035, 4, 0.5
 ARM_DEFF_META_STRIDE = 11
@@ -213,7 +216,8 @@ WK_SNAP_FROZEN_ONLINE_U = 890
 WK_WIN_TRK_BP_SQ, WK_WIN_TRK_LO_SQ, WK_WIN_TRK_KFROB, WK_WIN_TRK_UP_CNT, WK_WIN_TRK_EX_KFROB, WK_WIN_TRK_EX_CNT = 944, 953, 962, 971, 980, 989
 WK_WIN_EDGE_REL_NUM, WK_WIN_EDGE_REL_DEN, WK_WIN_EDGE_REL_CNT, WK_WIN_EDGE_UWIN = 998, 1007, 1016, 1025
 WK_VEC9_A, WK_VEC9_D = 1079, 1088
-BG_WORK_F64_LEN = 1097
+WK_ARM_CH2_M_T, WK_ARM_CH2_CAND_M_T = 1097, 1099
+BG_WORK_F64_LEN = 1101
 
 # Group B arena_work_i32 offsets (total 12) & arena_work_bool offsets (total 112)
 WKI_SNAP_CAL_RC, WKI_ARM_PRIOR_RC, WKI_ARM_CAND_RC = 0, 8, 10
@@ -241,7 +245,7 @@ BG_SOLVE_I64_LEN = 36
 
 BG_SF_T_NOW_SEC, BG_SF_LAG_S, BG_SF_SOLVE_STRIDE_S, BG_SF_LAST_EXITED_T_SEC = 0, 1, 2, 3
 BG_SF_CAUSAL_STAND_Y, BG_SF_YAW_PRIOR_T_SEC, BG_SF_SNAP_LAST_EXITED_T_SEC, BG_SF_SNAP_CAUSAL_Y = 4, 5, 6, 7
-BG_SF_SNAP_YAW_T_SEC, BG_SF_LAST_PUB_LAG_S, BG_SF_WIN_EPOCH_DUR_S = 8, 9, 10
+BG_SF_SNAP_YAW_T_SEC, BG_SF_LAST_PUB_LAG_S, BG_SF_WIN_EPOCH_DUR_S, BG_SF_LAST_SOLVE_T_SEC = 8, 9, 10, 11
 BG_SOLVE_F64_LEN = 16
 
 BG_SU_WARM_START, BG_SU_USE_CAL_DEBIAS, BG_SU_RUN_MOUNTING, BG_SU_RUN_ARM_FIX_B = 0, 1, 2, 3
@@ -451,6 +455,8 @@ class _Arena:
         self.mat6B, self.vec6C = self._work_f64[WK_MAT6_B:WK_VEC6_C], self._work_f64[WK_VEC6_C:WK_ARM_CH2_M_RAD]
         self.armDeffAccLoss = self._work_f64[WK_ARM_DEFF_ACC_LOSS : WK_ARM_DEFF_ACC_LOSS + 2 * ARM_DEFF_GRID_MAX]
         self.armDeffAccW = self._work_f64[WK_ARM_DEFF_ACC_W : WK_ARM_DEFF_ACC_W + 2]
+        self._work_f64[WK_ARM_CH2_M_T : WK_ARM_CH2_M_T + 2] = -1e9
+        self._work_f64[WK_ARM_CH2_CAND_M_T : WK_ARM_CH2_CAND_M_T + 2] = -1e9
         _load_arm_ch2_cfg(self._work_f64)
         self._work_i32 = np.full(12, -1, np.int32)
         self.snapCalPriorRc, self.armPriorRc, self.armCandRc = self._work_i32[WKI_SNAP_CAL_RC:WKI_ARM_PRIOR_RC], self._work_i32[WKI_ARM_PRIOR_RC:WKI_ARM_CAND_RC], self._work_i32[WKI_ARM_CAND_RC:12]
@@ -484,7 +490,7 @@ def make_bgref_state(arena: Optional[_Arena] = None) -> BgRefState:
     ingest_i64[BG_I_PEND_RST_TIME_RC] = -1
     ingest_f64 = z(BG_INGEST_F64_LEN, np.float64)
     ingest_f64[BG_F_NOMINAL_LAG_S] = LAG_NOMINAL_S
-    ingest_f64[BG_F_SOLVE_STRIDE_S] = STRIDE_S
+    ingest_f64[BG_F_SOLVE_STRIDE_S] = float(BackgroundReferenceEstimator.STRIDE_S)
     ingest_u8 = z(BG_INGEST_U8_LEN, np.uint8)
     ingest_u8[BG_U_ENABLED] = 1
     ingest_u8[BG_U_RUN_MOUNTING_PASS] = 1
@@ -504,11 +510,12 @@ def make_bgref_state(arena: Optional[_Arena] = None) -> BgRefState:
     solve_i64[BG_SI_SNAP_CAL_LAST] = -1
     solve_f64 = z(BG_SOLVE_F64_LEN, np.float64)
     solve_f64[BG_SF_LAG_S] = LAG_NOMINAL_S
-    solve_f64[BG_SF_SOLVE_STRIDE_S] = STRIDE_S
+    solve_f64[BG_SF_SOLVE_STRIDE_S] = float(BackgroundReferenceEstimator.STRIDE_S)
     solve_f64[BG_SF_LAST_EXITED_T_SEC] = -1e9
     solve_f64[BG_SF_CAUSAL_STAND_Y] = 1.55
     solve_f64[BG_SF_SNAP_LAST_EXITED_T_SEC] = -1e9
     solve_f64[BG_SF_SNAP_CAUSAL_Y] = 1.62
+    solve_f64[BG_SF_LAST_SOLVE_T_SEC] = -1e9
     solve_u8 = z(BG_SOLVE_U8_LEN, np.uint8)
     pub_sig, pend_sig = np.full(NUM_IMUS, 90.0, np.float64), np.full(NUM_IMUS, 90.0, np.float64)
     pub_arm_f32, pend_arm_f32 = z((2, 2), np.float32), z((2, 2), np.float32)
@@ -2561,6 +2568,8 @@ def _bgref_clear_arm_priors_njit(bg: BgRefState) -> None:
     bg.arena_work_f64[WK_ARM_DEFF_ACC_LOSS : WK_ARM_DEFF_ACC_LOSS + 2 * ARM_DEFF_GRID_MAX] = 0.0
     bg.arena_work_f64[WK_ARM_DEFF_ACC_W : WK_ARM_DEFF_ACC_W + 2] = 0.0
     bg.arena_work_f64[WK_ARM_CH2_M_RAD : WK_ARM_CH2_M_N + 2] = 0.0
+    bg.arena_work_f64[WK_ARM_CH2_M_T : WK_ARM_CH2_M_T + 2] = -1e9
+    bg.arena_work_f64[WK_ARM_CH2_CAND_M_T : WK_ARM_CH2_CAND_M_T + 2] = -1e9
 
 
 @njit(nogil=True, cache=True)
@@ -2577,6 +2586,7 @@ def _bgref_clear_persistent_priors_njit(bg: BgRefState) -> None:
     bg.solve_i64[BG_SI_CAL_PRIOR_WR] = 0
     bg.solve_f64[BG_SF_YAW_PRIOR_T_SEC] = 0.0
     bg.solve_f64[BG_SF_LAST_EXITED_T_SEC] = -1e9
+    bg.solve_f64[BG_SF_LAST_SOLVE_T_SEC] = -1e9
     bg.priors_f64[PR_YAW_MU : PR_YAW_MU + 9] = 0.0
     bg.priors_f64[PR_YAW_L : PR_YAW_L + 81] = 0.0
     bg.priors_f64[PR_MNT_C : PR_MNT_C + 7] = 0.0
@@ -3337,7 +3347,8 @@ def bgref_snapshot_for_solve_njit(
     f0 = bg.ingest_i64[BG_I_FIRST_TICK_NS]
     bg.solve_f64[BG_SF_T_NOW_SEC] = (trigger_ns - f0) * 1e-9 if f0 != 0 else 0.0
     bg.solve_f64[BG_SF_LAG_S] = bg.ingest_f64[BG_F_NOMINAL_LAG_S]
-    bg.solve_f64[BG_SF_SOLVE_STRIDE_S] = bg.ingest_f64[BG_F_SOLVE_STRIDE_S]
+    raw_stride = bg.ingest_f64[BG_F_SOLVE_STRIDE_S]
+    bg.solve_f64[BG_SF_SOLVE_STRIDE_S] = max(1.0, raw_stride) if math.isfinite(raw_stride) else STRIDE_S
     bg.solve_u8[BG_SU_WARM_START] = bg.ingest_u8[BG_U_WARM_START]
     bg.solve_u8[BG_SU_USE_CAL_DEBIAS] = bg.ingest_u8[BG_U_USE_CAL_DEBIAS]
     bg.solve_u8[BG_SU_RUN_MOUNTING] = bg.ingest_u8[BG_U_RUN_MOUNTING_PASS]
@@ -3707,7 +3718,9 @@ def _arm_compute_deff_window_curves_njit(
             bg.arena_trk_a, gobs, glw, ch_h, n_segs, n_bins, True, ex_min_rel, t_next - t_w0, lua, lla, d_lo, n_grid, exit_base, sort_buf,
         )
         if dur_ex >= 0.0:
-            exit_w = max(0.5, min(30.0, dur_ex) / 10.0)
+            stride_s = bg.solve_f64[BG_SF_SOLVE_STRIDE_S]
+            min_exit_w = 0.5 * min(1.0, max(1.0, stride_s) / 30.0)
+            exit_w = max(min_exit_w, min(max(30.0, stride_s), dur_ex) / 10.0)
     acc_w = glw[LOCW_ARM_ACC_SNAP_W + side]
     acc_cleared = False
     hard_clear = False
@@ -3809,6 +3822,7 @@ def _bgref_run_arm_hmm_njit(
     bg.arena_work_f64[WK_ARM_CAND_T : WK_ARM_CAND_T + 2] = 0.0
     bg.arena_work_f64[WK_ARM_CAND_DEFF : WK_ARM_CAND_DEFF + 2] = 0.0
     bg.arena_work_f64[WK_ARM_CH2_CAND_M_RAD : WK_ARM_CH2_CAND_M_N + 2] = 0.0
+    bg.arena_work_f64[WK_ARM_CH2_CAND_M_T : WK_ARM_CH2_CAND_M_T + 2] = -1e9
     glw = bg.arena_grid_locw
     glw[LOCW_ARM_ACC_CAND_ACT + 0] = 0.0
     glw[LOCW_ARM_ACC_CAND_ACT + 1] = 0.0
@@ -4055,8 +4069,9 @@ def _bgref_run_arm_hmm_njit(
                 m_cur = bg.arena_work_f64[WK_ARM_CH2_M_RAD + side]
                 m_val = bg.arena_work_f64[WK_ARM_CH2_M_VALID + side]
                 m_n = bg.arena_work_f64[WK_ARM_CH2_M_N + side]
+                m_t = bg.arena_work_f64[WK_ARM_CH2_M_T + side]
                 if hp_in:
-                    m_cur = 0.0; m_val = 0.0; m_n = 0.0
+                    m_cur = 0.0; m_val = 0.0; m_n = 0.0; m_t = -1e9
                 if ab_ch1 >= 2:
                     gobs_tmp = gobs.copy()
                     glw_tmp = glw.copy()
@@ -4076,16 +4091,27 @@ def _bgref_run_arm_hmm_njit(
                     ok_cal, m_win = _arm_cal_m_ua_eff_njit(bg.arena_trk_a, ch2_pack, gobs, n_bins, psi_c, msk_c, deff_bins, lua, sgn)
                     if ok_cal:
                         if m_val < 0.5:
-                            m_cur = m_win; m_val = 1.0; m_n = 1.0
+                            m_cur = m_win; m_val = 1.0; m_n = 1.0; m_t = t_end
                         else:
-                            alp = 1.0 / min(m_n + 1.0, 4.0)
-                            m_cur = wrap_rad(m_cur + alp * wrap_rad(m_win - m_cur))
-                            if m_cur > ARM_CH2_M_CLAMP_RAD: m_cur = ARM_CH2_M_CLAMP_RAD
-                            elif m_cur < -ARM_CH2_M_CLAMP_RAD: m_cur = -ARM_CH2_M_CLAMP_RAD
-                            m_n += 1.0
+                            stride_s_m = max(1.0, bg.solve_f64[BG_SF_SOLVE_STRIDE_S])
+                            if m_t > -1e8:
+                                dt_m = max(0.0, t_end - m_t)
+                            else:
+                                dt_m = stride_s_m
+                            if dt_m > 1e-6:
+                                dt_eff = min(dt_m, 30.0)
+                                dn = dt_eff / 30.0
+                                alp_ss = 1.0 - math.exp(-dt_eff / ARM_CH2_M_TAU_S)
+                                alp = max(alp_ss, dn / (m_n + dn)) if m_n < 3.0 else alp_ss
+                                m_cur = wrap_rad(m_cur + alp * wrap_rad(m_win - m_cur))
+                                if m_cur > ARM_CH2_M_CLAMP_RAD: m_cur = ARM_CH2_M_CLAMP_RAD
+                                elif m_cur < -ARM_CH2_M_CLAMP_RAD: m_cur = -ARM_CH2_M_CLAMP_RAD
+                                m_n += dn
+                                m_t = t_end
                 bg.arena_work_f64[WK_ARM_CH2_CAND_M_RAD + side] = m_cur
                 bg.arena_work_f64[WK_ARM_CH2_CAND_M_VALID + side] = m_val
                 bg.arena_work_f64[WK_ARM_CH2_CAND_M_N + side] = m_n
+                bg.arena_work_f64[WK_ARM_CH2_CAND_M_T + side] = m_t
                 if m_val > 0.5:
                     ch2_bins_used = 0
                     for mm in range(n_bins):
@@ -4150,9 +4176,13 @@ def _bgref_run_arm_hmm_njit(
                             exit_base = LOCW_ARM_EXIT_CURVE + base
                             cand_base = LOCW_ARM_ACC_CAND_LOSS + base
                             prev_w = glw[LOCW_ARM_ACC_SNAP_W + side]
-                            next_w = prev_w * ARM_DEFF_ACC_DECAY + exit_w
+                            snap_ex_a = bg.solve_f64[BG_SF_SNAP_LAST_EXITED_T_SEC]
+                            stride_a = max(1.0, bg.solve_f64[BG_SF_SOLVE_STRIDE_S])
+                            exit_dt_a = (t_next - snap_ex_a) if (snap_ex_a > -1e8 and t_next > snap_ex_a + 1e-6) else stride_a
+                            acc_decay = math.exp(-exit_dt_a / ARM_DEFF_ACC_TAU_S)
+                            next_w = prev_w * acc_decay + exit_w
                             for di in range(n_grid):
-                                glw[cand_base + di] = glw[snap_base + di] * ARM_DEFF_ACC_DECAY + exit_w * glw[exit_base + di]
+                                glw[cand_base + di] = glw[snap_base + di] * acc_decay + exit_w * glw[exit_base + di]
                             if next_w > ARM_DEFF_ACC_W_MAX:
                                 sc = ARM_DEFF_ACC_W_MAX / next_w
                                 for di in range(n_grid):
@@ -4363,7 +4393,8 @@ def bgref_solve_window_njit(bg: BgRefState) -> bool:
     snap_mep = int(bg.solve_i64[BG_SI_MOUNT_EPOCH])
     opt_mask = int(bg.solve_i64[BG_SI_OPTICAL_MASK])
     lag_s = bg.solve_f64[BG_SF_LAG_S]
-    stride_s = bg.solve_f64[BG_SF_SOLVE_STRIDE_S]
+    raw_stride_s = bg.solve_f64[BG_SF_SOLVE_STRIDE_S]
+    stride_s = max(1.0, raw_stride_s) if math.isfinite(raw_stride_s) else STRIDE_S
     # Snapshot persistent priors into working snap slots (Group B only)
     snap_ex = bg.solve_f64[BG_SF_LAST_EXITED_T_SEC]
     bg.solve_f64[BG_SF_SNAP_LAST_EXITED_T_SEC] = snap_ex
@@ -4459,7 +4490,11 @@ def bgref_solve_window_njit(bg: BgRefState) -> bool:
         if sc_cnt == 0:
             bg.solve_f64[BG_SF_SNAP_CAUSAL_Y] = ey
         else:
-            bg.solve_f64[BG_SF_SNAP_CAUSAL_Y] = 0.7 * bg.solve_f64[BG_SF_SNAP_CAUSAL_Y] + 0.3 * ey
+            prev_st = bg.solve_f64[BG_SF_LAST_SOLVE_T_SEC]
+            dt_st = (t_end - prev_st) if (prev_st > -1e8 and t_end > prev_st + 1e-6) else max(1.0, stride_s)
+            dt_st = min(120.0, max(1.0, dt_st))
+            alpha_st = 1.0 - math.exp(-dt_st / STAND_Y_TAU_S)
+            bg.solve_f64[BG_SF_SNAP_CAUSAL_Y] = (1.0 - alpha_st) * bg.solve_f64[BG_SF_SNAP_CAUSAL_Y] + alpha_st * ey
         bg.solve_i64[BG_SI_SNAP_CAUSAL_COUNT] = sc_cnt + 1
         st_upd = True
     st_y = max(0.85, bg.solve_f64[BG_SF_SNAP_CAUSAL_Y])
@@ -4796,6 +4831,7 @@ def bgref_solve_window_njit(bg: BgRefState) -> bool:
     if st_upd:
         bg.solve_f64[BG_SF_CAUSAL_STAND_Y] = bg.solve_f64[BG_SF_SNAP_CAUSAL_Y]
         bg.solve_i64[BG_SI_CAUSAL_STAND_COUNT] = bg.solve_i64[BG_SI_SNAP_CAUSAL_COUNT]
+    bg.solve_f64[BG_SF_LAST_SOLVE_T_SEC] = t_end
     if use_ws:
         if cal_d:
             for j in range(CAL_PRIOR_HIST_CAP):
@@ -4873,6 +4909,7 @@ def bgref_solve_window_njit(bg: BgRefState) -> bool:
                 wk[WK_ARM_CH2_M_RAD + side] = wk[WK_ARM_CH2_CAND_M_RAD + side]
                 wk[WK_ARM_CH2_M_VALID + side] = wk[WK_ARM_CH2_CAND_M_VALID + side]
                 wk[WK_ARM_CH2_M_N + side] = wk[WK_ARM_CH2_CAND_M_N + side]
+                wk[WK_ARM_CH2_M_T + side] = wk[WK_ARM_CH2_CAND_M_T + side]
         if t_next > bg.solve_f64[BG_SF_LAST_EXITED_T_SEC]:
             bg.solve_f64[BG_SF_LAST_EXITED_T_SEC] = t_next
     t_pub = _bgref_populate_pend_njit(bg, n_segs, t_end, lag_s, snap_mep, m6, hl, hr, am, m_deg, m_f, opt_mask, u_nom)
@@ -4950,9 +4987,10 @@ class BackgroundReferenceEstimator:
         self._ingest_i64[BG_I_PEND_RST_SLOT_IDX] = -1
         self._ingest_i64[BG_I_PEND_RST_TIME_SLOT_IDX] = -1
         self._ingest_i64[BG_I_PEND_RST_TIME_RC] = -1
+        stride_init = float(type(self).STRIDE_S)
         self._ingest_f64 = z(BG_INGEST_F64_LEN, np.float64)
         self._ingest_f64[BG_F_NOMINAL_LAG_S] = LAG_NOMINAL_S
-        self._ingest_f64[BG_F_SOLVE_STRIDE_S] = STRIDE_S
+        self._ingest_f64[BG_F_SOLVE_STRIDE_S] = stride_init
         self._ingest_u8 = z(BG_INGEST_U8_LEN, np.uint8)
         self._ingest_u8[BG_U_ENABLED] = 1
         self._ingest_u8[BG_U_RUN_MOUNTING_PASS] = 1
@@ -4971,11 +5009,12 @@ class BackgroundReferenceEstimator:
         self._solve_i64[BG_SI_SNAP_CAL_LAST] = -1
         self._solve_f64 = z(BG_SOLVE_F64_LEN, np.float64)
         self._solve_f64[BG_SF_LAG_S] = LAG_NOMINAL_S
-        self._solve_f64[BG_SF_SOLVE_STRIDE_S] = STRIDE_S
+        self._solve_f64[BG_SF_SOLVE_STRIDE_S] = stride_init
         self._solve_f64[BG_SF_LAST_EXITED_T_SEC] = -1e9
         self._solve_f64[BG_SF_CAUSAL_STAND_Y] = 1.55
         self._solve_f64[BG_SF_SNAP_LAST_EXITED_T_SEC] = -1e9
         self._solve_f64[BG_SF_SNAP_CAUSAL_Y] = 1.62
+        self._solve_f64[BG_SF_LAST_SOLVE_T_SEC] = -1e9
         self._solve_u8 = z(BG_SOLVE_U8_LEN, np.uint8)
         self._pub_psi, self._pub_obs, self._pub_sig, self._pub_me, self._pub_lsp = z(NUM_IMUS), z(NUM_IMUS, np.int32), np.full(NUM_IMUS, 90.0), z(NUM_IMUS), z(81)
         self._pub_u_bg, self._pub_g_bg, self._pub_rhs_bg, self._pub_u_win_bg = z((NUM_EDGES_TOTAL, 6)), z((NUM_EDGES_TOTAL, 36)), z((NUM_EDGES_TOTAL, 6)), z((NUM_EDGES_TOTAL, 6))
@@ -4994,6 +5033,8 @@ class BackgroundReferenceEstimator:
         self.workerRunning, self.workerStopRequested, self.workerWakePending = _Atomic(False), _Atomic(False), _Atomic(False)
         self.arenaLock, self.publishLock, self.arena, self.state, self.workerThread, self._workerWakeEvent = threading.RLock(), threading.RLock(), None, None, None, threading.Event()
         self.lastWakeNs = self.lastCtrlResolveNs = 0
+        self._workerAnchorNs = self._lastSolveStartNs = 0
+        self._lastUnparkedRefNs = -1
         self.lastSolveCpuMs = self.lastSolveWallMs = self.lastDutyCycle = 0.0
         self.cachedLeftHand = self.cachedRightHand = None
         self._tmpAcc3, self._zero3, self._fresh_u8 = z(3), z(3), z(9, np.uint8)
@@ -5109,6 +5150,7 @@ class BackgroundReferenceEstimator:
             self.writeStartSeq.set(0); self.writeCommitSeq.set(0); self.validFloorSeq.set(0)
             self._ingest_i64[BG_I_RST_COUNT] = 0; self._ingest_i64[BG_I_RST_WRITE_IDX] = 0
             self._ingest_i64[BG_I_LAST_INGEST_NS] = 0; self._ingest_i64[BG_I_LATEST_OPTICAL_MASK] = 0
+            self._workerAnchorNs = self._lastSolveStartNs = 0; self._lastUnparkedRefNs = -1
             self._ingest_i64[BG_I_PEND_RST_TIME_SLOT_IDX] = -1; self._ingest_i64[BG_I_PEND_RST_TIME_RC] = -1
             self._ingest_i64[BG_I_PENDING_STRAP_REANCHOR_MASK] = 0
             self._ingest_i64[BG_I_FROZEN_ONLINE_LOCKED_MASK] = 0
@@ -5239,6 +5281,8 @@ class BackgroundReferenceEstimator:
         for arr, v in ((a.logPExitArm, 0.0), (a.armPriorValid, False), (a.armPriorRc, -1), (a.armPriorTSec, 0.0), (a.armDeffPrev, 0.0), (a.armDeffAccLoss, 0.0), (a.armDeffAccW, 0.0)):
             arr.fill(v)
         a._work_f64[WK_ARM_CH2_M_RAD : WK_ARM_CH2_M_N + 2] = 0.0
+        a._work_f64[WK_ARM_CH2_M_T : WK_ARM_CH2_M_T + 2] = -1e9
+        a._work_f64[WK_ARM_CH2_CAND_M_T : WK_ARM_CH2_CAND_M_T + 2] = -1e9
     _clear_arm_priors = staticmethod(_clear_arm_priors)
     def clearPersistentPriorsLocked(self) -> None:
         self._solve_u8[BG_SU_YAW_PRIOR_VALID] = 0; self._solve_u8[BG_SU_STRAP_PRIOR_HAS_DATA] = 0
@@ -5246,7 +5290,7 @@ class BackgroundReferenceEstimator:
         self._ingest_i64[BG_I_FROZEN_ONLINE_LOCKED_MASK] = 0; self._ingest_u8[BG_U_HAS_FROZEN_ONLINE_U] = 0
         self._ing_f64[ING_FROZEN_ONLINE_U : ING_FROZEN_ONLINE_U + 54] = 0.0
         self._solve_i64[BG_SI_YAW_PRIOR_RC] = -1; self._solve_i64[BG_SI_CAL_PRIOR_LAST] = -1; self._solve_i64[BG_SI_CAL_PRIOR_WR] = 0
-        self._solve_f64[BG_SF_YAW_PRIOR_T_SEC] = 0.0; self._solve_f64[BG_SF_LAST_EXITED_T_SEC] = -1e9
+        self._solve_f64[BG_SF_YAW_PRIOR_T_SEC] = 0.0; self._solve_f64[BG_SF_LAST_EXITED_T_SEC] = -1e9; self._solve_f64[BG_SF_LAST_SOLVE_T_SEC] = -1e9
         self._priors_f64[PR_YAW_MU : PR_YAW_MU + 9] = 0.0; self._priors_f64[PR_YAW_L : PR_YAW_L + 81] = 0.0
         self._priors_f64[PR_MNT_C : PR_MNT_C + 21] = 0.0; self._priors_f64[PR_CAL_YAW : PR_CAL_YAW + 72] = 0.0
         self._priors_i32.fill(-1); self._priors_bool.fill(False)
@@ -5320,10 +5364,19 @@ class BackgroundReferenceEstimator:
         p = getattr(tr, "position", None) or (tr.getPosition() if hasattr(tr, "getPosition") else None); return self._pack_hand_xyz(off, float(p.x), float(p.y), float(p.z)) if p is not None else self._pack_hand_xyz(off, 0.0, 0.0, 0.0)
     def _is_push_due(self, nowNs: int) -> bool:
         return bool(self._ingest_u8[BG_U_PEND_RC_JUMP]) or int(self._ingest_i64[BG_I_LAST_PUSH_NS]) == 0 or (nowNs - int(self._ingest_i64[BG_I_LAST_PUSH_NS])) >= PUSH_INTERVAL_NS
+    def _safe_stride_s(self) -> float:
+        s = self.solveStrideS
+        return max(1.0, s) if math.isfinite(s) else STRIDE_S
     def _maybe_wake_worker(self, nowNs: int, pushed: bool) -> None:
-        if pushed and self.startBackgroundWorker and self.workerRunning.get():
-            if self.lastWakeNs == 0: self.lastWakeNs = nowNs
-            elif (nowNs - self.lastWakeNs) >= int(max(self.solveStrideS, 1.0) * 1e9): self.lastWakeNs = nowNs; self.workerWakePending.set(True); self._workerWakeEvent.set()
+        if pushed:
+            if self._workerAnchorNs == 0:
+                self._workerAnchorNs = nowNs
+            if self.startBackgroundWorker and self.workerRunning.get():
+                min_stride_ns = int(self._safe_stride_s() * 1e9)
+                ref_ns = self._lastSolveStartNs if self._lastSolveStartNs != 0 else self._workerAnchorNs
+                if ref_ns != 0 and (nowNs - ref_ns) >= min_stride_ns and self._lastUnparkedRefNs != ref_ns:
+                    self._lastUnparkedRefNs = ref_ns
+                    self._workerWakeEvent.set()
     def ingestFromSkeleton(self, skeleton: Any, nowNs: Optional[int] = None, hasCleanResetFlag: bool = True, hmdStabilizingFlag: bool = False) -> bool:
         if nowNs is None: nowNs = time.monotonic_ns()
         if (not self.enabled) or self.pausedForCalibration or self.pausedForTracking or self.hmdStabilizing or hmdStabilizingFlag or bool(getattr(skeleton, "pause_tracking", False)) or (hasattr(skeleton, "getPauseTracking") and bool(skeleton.getPauseTracking())): self._ingest_u8[BG_U_AA_NEED_RESET] = 1; return False
@@ -5379,9 +5432,28 @@ class BackgroundReferenceEstimator:
         return res != 0
     def workerLoop(self) -> None:
         try:
+            last_end_seq = 0
+            last_epoch = -1
             while not self.workerStopRequested.get():
-                if not self.workerWakePending.compareAndSet(True, False): self._workerWakeEvent.wait(0.2); self._workerWakeEvent.clear(); continue
-                if self.enabled and not (self.pausedForCalibration or self.pausedForTracking or self.hmdStabilizing): self.executeWindowSolve(self.writeCommitSeq.get(), self.currentSimTimeSec(), self.solveEpoch.get(), True, self.nominalLagS, True)
+                if (not self.enabled) or self.pausedForCalibration or self.pausedForTracking or self.hmdStabilizing:
+                    self._workerWakeEvent.wait(0.2); self._workerWakeEvent.clear(); continue
+                epoch = self.solveEpoch.get()
+                if epoch != last_epoch:
+                    last_epoch = epoch; last_end_seq = 0
+                end_seq = self.writeCommitSeq.get()
+                floor_seq = self.validFloorSeq.get()
+                now_ns = int(self._ingest_i64[BG_I_LAST_INGEST_NS])
+                ref_ns = self._lastSolveStartNs if self._lastSolveStartNs != 0 else self._workerAnchorNs
+                if now_ns == 0 or ref_ns == 0 or end_seq <= last_end_seq or (end_seq - floor_seq) < 25:
+                    self._workerWakeEvent.wait(0.2); self._workerWakeEvent.clear(); continue
+                min_stride_ns = int(self._safe_stride_s() * 1e9)
+                elapsed_ns = now_ns - ref_ns
+                if elapsed_ns < min_stride_ns:
+                    rem_s = min(0.2, (min_stride_ns - elapsed_ns) * 1e-9)
+                    self._workerWakeEvent.wait(rem_s); self._workerWakeEvent.clear(); continue
+                self.executeWindowSolve(end_seq, self.currentSimTimeSec(), epoch, True, self.nominalLagS, True, worker_start_ns=now_ns)
+                if self._lastSolveStartNs == now_ns:
+                    last_end_seq = end_seq
         except Exception as exc: _LOG.warning("[BackgroundReferenceEstimator] Worker loop error: %s", exc)
         finally: self.workerRunning.set(False)
     def solveWindowSyncForReplay(self, nowNs: int, publishDelayS: float = DEFAULT_REPLAY_LATENCY_S) -> bool:
@@ -5404,12 +5476,15 @@ class BackgroundReferenceEstimator:
             self._sync_result_from_pub(dst)
             self.liveResult, self.nextPublishSlotIdx = dst, 1 - self.nextPublishSlotIdx
             return True
-    def executeWindowSolve(self, endSeq: int, tNowSec: float, epoch: int, paced: bool, lagS: float, publishDirect: bool, replayPublishAtNs: int = 0) -> bool:
+    def executeWindowSolve(self, endSeq: int, tNowSec: float, epoch: int, paced: bool, lagS: float, publishDirect: bool, replayPublishAtNs: int = 0, worker_start_ns: int = 0) -> bool:
         if (not self.enabled) or self.pausedForCalibration or self.pausedForTracking or self.hmdStabilizing or self.state is None: return False
         ws_ns = time.perf_counter_ns()
         with self.arenaLock:
             st = self.state
-            if st is None or self.solveEpoch.get() != epoch: return False
+            if st is None or self.arena is None or self.solveEpoch.get() != epoch or (not self.enabled) or self.pausedForCalibration or self.pausedForTracking or self.hmdStabilizing:
+                return False
+            if worker_start_ns != 0:
+                self._lastSolveStartNs = int(worker_start_ns)
             prev_lag = float(self._ingest_f64[BG_F_NOMINAL_LAG_S])
             self._ingest_f64[BG_F_NOMINAL_LAG_S] = float(lagS)
             trig_ns = int(self._ingest_i64[BG_I_LAST_INGEST_NS])
@@ -5456,6 +5531,8 @@ class BackgroundReferenceEstimator:
         return BackgroundReferenceSnapshot(self.enabled, bool(self.workerRunning.get()), self.arena is not None, self.totalAllocatedBytes(), r.valid, int(r.solveSeq), self.solvesCompleted, self.solvesSkippedIdle, self.solvesAborted, self.lastSolveCpuMs, self.lastSolveWallMs, self.lastDutyCycle, rf, rf * 0.02, self.lastPubLagSec, self.currentRc, self.currentMountEpoch, os_, ge, mo)
     def getLastExitedTSecForTest(self) -> float:
         with self.arenaLock: return float(self._solve_f64[BG_SF_LAST_EXITED_T_SEC])
+    def getLastSolveStartNsForTest(self) -> int:
+        return int(self._lastSolveStartNs)
     def readRingAccForTest(self, seq: int, slot: int, out3: Any) -> bool:
         if (a := self.arena) is None or seq < self.validFloorSeq.get() or seq >= self.writeCommitSeq.get() or not (0 <= slot < 9): return False
         o = (seq & RING_MASK) * 27 + slot * 3; out3[:3] = a.ringImuAcc[o : o + 3]; return True
