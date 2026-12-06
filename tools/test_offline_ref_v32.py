@@ -175,7 +175,8 @@ def _build_synthetic_session(
 
 class TestOfflineRefV32(unittest.TestCase):
     def test_version_and_meta_keys(self) -> None:
-        self.assertEqual(opr.REF_ALGO_VERSION, "ref_v3_2")
+        self.assertEqual(opr.REF_ALGO_VERSION, "ref_v4_1")
+        self.assertIn("attachment_diagnostics", opr._JSON_META_KEYS)
         self.assertIn("accel_polarity_faults", opr._JSON_META_KEYS)
         self.assertEqual(len(O24_MATS), 24)
         self.assertEqual(O24_NAMES[0], "I")
@@ -255,7 +256,8 @@ class TestOfflineRefV32(unittest.TestCase):
         with mock.patch.object(opr, "_detect_strap_shift_splits", side_effect=_fake_detect):
             ref = opr.reconstruct_reference(sess, detect_strap_shifts=True, verbose=False)
 
-        self.assertTrue(len(fake_splits_calls) >= 3)
+        # V4.1 bypasses the legacy global 9-tracker Stage 1 strap-split guillotine
+        self.assertEqual(len(fake_splits_calls), 0)
         R_al = ref["R_meas_aligned"]
         self.assertEqual(R_al.shape, (260, 9, 3, 3))
         self.assertTrue(np.all(np.isfinite(R_al)))

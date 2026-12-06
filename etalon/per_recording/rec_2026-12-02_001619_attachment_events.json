@@ -1,0 +1,16 @@
+[
+  {
+    "tracker": "RIGHT_THIGH",
+    "start_s": 118.082,
+    "end_s": 122.013,
+    "recording_sha256": "c2542ffb1a9ea48ea1ce159f9ce1efadfbc177e009cfd1a827de366a4dc98512",
+    "source": "etalon/per_recording/rec_2026-12-02_001619_timeline.csv#S0019"
+  },
+  {
+    "tracker": "RIGHT_THIGH",
+    "start_s": 144.084,
+    "end_s": 151.15,
+    "recording_sha256": "c2542ffb1a9ea48ea1ce159f9ce1efadfbc177e009cfd1a827de366a4dc98512",
+    "source": "etalon/per_recording/rec_2026-12-02_001619_timeline.csv#S0021"
+  }
+]

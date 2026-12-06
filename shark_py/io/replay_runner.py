@@ -1220,6 +1220,55 @@ class RefSeededReplayConfig:
     num_threads: int = 3
 
 
+def carry_attachment(arrays, recording, seed, f_start):
+    """Transport only the seeded chest-local correction across confirmed yaw taps.
+
+    From the seed-frame raw sensor, recorded adjusted sensor, and seed's world
+    rotation get the seed epoch's recorded local mount. Right-multiply that
+    fixed local correction onto subsequent recorded adjusted chest quaternions.
+    Every recorded yaw reset remains on the left. No post-start segment fitting.
+    """
+    from scipy.spatial.transform import Rotation
+    from shark_py.io.slimebin_feeder import HR_FLAG_IMU_CONN_BASE
+
+    epochs = arrays.rc
+    if (not seed.get("use_raw_mount_override")
+            or int(arrays.rmo_rc[0]) != int(epochs[f_start])):
+        return
+    # The ordinary loader silently labels a row without a type "yaw". Inspect
+    # the original rows here: an unknown or duplicate event ends the override.
+    sidecar = recording.path.with_name(recording.path.stem + "_resets.jsonl")
+    if not sidecar.is_file():
+        return
+    events = {}
+    for line in sidecar.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            row = json.loads(line)
+            events.setdefault(row.get("resetCounter"), []).append(row.get("type"))
+    j = 2
+    if not arrays.flags[f_start] & (1 << (HR_FLAG_IMU_CONN_BASE+j)):
+        return
+    if not all(np.isfinite(q).all() and np.dot(q,q)>1e-10
+               for q in (arrays.imu_raw_q[f_start,j],arrays.imu_adj_q[f_start,j])):
+        return
+    raw = Rotation.from_quat(arrays.imu_raw_q[f_start, j], scalar_first=True)
+    recorded = Rotation.from_quat(arrays.imu_adj_q[f_start, j], scalar_first=True)
+    world = Rotation.from_quat(arrays.rmo_l_wxyz[j],scalar_first=True)
+    seeded_mount = Rotation.from_quat(arrays.rmo_r_wxyz[j],scalar_first=True)
+    recorded_mount = (world * raw).inv() * recorded
+    correction = recorded_mount.inv() * seeded_mount
+    transitions = (np.flatnonzero(np.diff(epochs[f_start:])) + f_start + 1).tolist()
+    for start, end in zip(transitions, transitions[1:] + [len(epochs)]):
+        counter = int(epochs[start])
+        if counter != int(epochs[start-1])+1 or events.get(counter) != ["yaw"]:
+            break
+        q = arrays.imu_adj_q[start:end, j]
+        valid = np.isfinite(q).all(axis=1) & (np.sum(q*q,axis=1)>1e-10)
+        if valid.any():
+            q[valid] = (Rotation.from_quat(q[valid], scalar_first=True) * correction).as_quat(scalar_first=True)
+
+
+
 def run_ref_seeded_replay(config: RefSeededReplayConfig, *, profile: StageProfile | None = None) -> dict[str, Any]:
     """Run Equalize reference-seeded window replay mirroring RefSeededReplayRunner.java."""
     seed = config.seed_data if config.seed_data is not None else (json.loads(Path(config.seed_json_path).read_text(encoding="utf-8")) if config.seed_json_path else None)
@@ -1291,6 +1340,7 @@ def run_ref_seeded_replay(config: RefSeededReplayConfig, *, profile: StageProfil
                 raw_mount_override_rc=rmo_rc, raw_mount_left_xyzw=rmo_l, raw_mount_right_xyzw=rmo_r,
                 has_hand_l=any_l, has_hand_r=any_r,
             )
+            carry_attachment(sb, rec, seed, f_start)
             out = allocate_live_pose_out(f_last - f_start + 1, enabled=True)
 
         loop_res = _run_compiled_loop(

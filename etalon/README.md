@@ -6,10 +6,10 @@ Golden labeled event catalog ([events.csv](file:///E:/Development/SlimeVR/Invers
 
 ## 1. Corpus Integrity Summary
 
-All binary telemetry in `sessions_highrate/` uses the zero-GC `SLIMEHR1` v1 format (`32 B` header + `776 B/frame`, `3` native poses + `9` IMU slots + `7` output joint positions, companion `.meta.json` and `_resets.jsonl`). Direct disk verification across every `.slimebin` file confirms:
+All binary telemetry in `sessions_highrate/` uses the zero-GC `SLIMEHR1` v1 format (`32 B` header + `776 B/frame`, `3` native poses + `9` IMU slots + `7` output joint positions, companion `.meta.json` and `_resets.jsonl`). The canonical event catalog covers 27 recordings with 5,721,614 frames, 36,305.437 s, 4,439,973,328 bytes, 74 in-file resets and zero recorded drops. The original November subtotal follows.
 
-- **All 26 curated captures (`095645`..`044516`):** `5,513,015` frames, `35,014.772 s` (`9.7263 hr`), `4,278,100,472 B` (`4,079.91 MiB` / `3.984 GiB`), **`0` dropped frames**, `0` sequence errors, `0` non-monotonic timestamps, `0` trailing bytes, **`67` in-file resets**.
-- **Main 25 full VR sessions (`095834`..`044516`):** `5,503,187` frames, `34,952.973 s` (`9.7092 hr`), `4,270,473,912 B` (`4,072.64 MiB` / `3.977 GiB`), **`0` dropped frames**, `67` resets.
+- **Original 26 curated captures (`095645`..`044516`):** `5,513,015` frames, `35,014.772 s` (`9.7263 hr`), `4,278,100,472 B` (`4,079.91 MiB` / `3.984 GiB`), **`0` dropped frames**, `0` sequence errors, `0` non-monotonic timestamps, `0` trailing bytes, **`67` in-file resets**.
+- **Original 25 full VR sessions (`095834`..`044516`):** `5,503,187` frames, `34,952.973 s` (`9.7092 hr`), `4,270,473,912 B` (`4,072.64 MiB` / `3.977 GiB`), **`0` dropped frames**, `67` resets.
 - **Note on `rec_2026-11-23_095645.slimebin`:** Its companion `.meta.json` recorded `finished=false, framesWritten=0, durationS=0.0, imuTrackers.connected=false`, which led earlier text tables to call it an empty capture. Direct binary inspection proves the `.slimebin` itself contains `9,828` intact, contiguous frames (`61.799 s`, `159.01 Hz`, `7,626,560 B`) starting with a `0.494 s` `(0,0,0)` HMD freeze + `228.64 cm` startup teleport at `0.629 s`, followed by quiet stands, a `48..49 s` Wi-Fi stale burst, and an upright walk (`51..61.8 s`). It is included cleanly in both the inventory below and `events.csv`.
 
 ---
@@ -44,6 +44,7 @@ All binary telemetry in `sessions_highrate/` uses the zero-GC `SLIMEHR1` v1 form
 | `rec_2026-11-28_234953.slimebin` | `2026-11-28 23:49:53 - 00:11:22` | `1,288.640` | `207,618` | `153.65` | `161.11` | `0` | `2` | `5b1a5f32` | `dev_reg`: `21.5-min` normal standing/talking wear (`serverVersion=5b1a5f32`, `filter=none`, `NO` sitting, `0` FloorDamper dips): mild vibing, frequent VR-screen look-downs (`-14..-30 deg`), intermittent back-and-forth steps (`1.25 m/s` max), standing bends (`51.1 deg`, `PAUSED_POSTURE` @ `388.81 s`), `TapDetection` `rc=1` (`394.363 s`), one-leg right-knee tuck (`~60 deg` `708..780 s`), `358.5-deg` spin (`610.6 deg/s`), `HIP 604.91 ms` stall, end fwd walk w/ wide `+30 cm` right step (`-8.3 deg` `R_TH` CW drift, `0` slips), `TapDetection` `rc=2` (`1285.007 s`) |
 | `rec_2026-11-29_004611.slimebin` | `2026-11-29 00:46:11 - 01:24:19` | `2,287.530` | `369,146` | `273.19` | `161.37` | `0` | `7` | `5b1a5f32` | `dev_reg`: `38.1-min` live wear (`serverVersion=5b1a5f32`, `filter=none`, `7` `TapDetection` yaw resets): Sit #1 (`19.1 min`, slouch `420..660 s`, `HIP 0.515 s` disc / `2515.97 ms`, `R_SH 687.5 ms`, `rc=1..3`) -> Stand #1 (`33 s`, `rc=4`) -> Sit #2 (`7.0 min`, `+42 d` look-ups, `-51 d` gaze) -> Stand #2 (`11.5 min`: `9.48 s` wake, `6T 5/5` @ `1652.43 s`, `9T 8/8` @ `1735.64 s`, `9.11 m/s2` hops, `46.1 d` bends, `-53.6 d` quiet stands, `rc=5..7`, fwd/bwd walk, Ski Pose `64.8 d` `FloorDamper 0.2714->1.000` w/ HMD freeze `2273.26 s` + `8.80 cm` jump) -> `-46.9 d` stop before VRChat crash |
 | `rec_2026-11-29_044516.slimebin` | `2026-11-29 04:45:16 - 04:47:04` | `107.508` | `17,319` | `12.82` | `161.09` | `0` | `1` | `51cab97d` | `dev_reg`: `1.8-min` clean First-Time Setup / AutoBone calibration (`serverVersion=51cab97d`, `filter=none`, `1` `PhysicsProportionsV2` mounting reset `rc=1` @ `100.989 s`): baseline stand (`rigid_pip 1->0` @ `10.897 s`) -> head circles (`15.5..28.25 s`) -> head yaw turns (`29.25..33.0 s`) -> deep squat (`34.1..47.0 s`, `87.4 d` chest, `87.8/82.3 d` knees, bilateral twists `+56.4/-73.3 d`, `WAIST 76.16 ms` stall @ `38.94 s`, bottom head turns `259.9 d/s`) -> torso/hip hula circles (`47.75..59.25 s`) -> room walk fwd/bwd & loop (`60.75..83.5 s`) -> AutoBone solve (`rigid_pip 0->1` @ `87.84..88.35 s`) -> mounting reset `rc=1` (`100.989 s`) -> post-reset head checks & EOF stand (`107.508 s`) |
+| `rec_2026-12-05_062454.slimebin` | `2026-12-05 06:24:54 - 06:46:25` | `1290.665` | `208,599` | `154.37` | `161.62` | `0` | `7` | `b79e8ba4` | `dev_reg` [Contain](per_recording/rec_2026-12-05_062454_notes.md). Rhythmic full-body motion, controller proximity, six yaw resets and a final mounting calibration. |
 
 *Note on `095834` (`72.39 Hz`) and `102938` (`70.57 Hz`) vs `105837+` (`161-164 Hz`): Windows 11 throttled background timer sleeps until `1eb6241e` cleared `PROCESS_POWER_THROTTLING` (`WindowsHighResTimer`). Preserving both `~71 Hz` and `~162 Hz` streams in `etalon/` tests variable-`dt` `SVF4` and ring resampling invariance.*
 
@@ -71,33 +72,33 @@ Verified directly from [IkDefaults.kt](file:///E:/Development/SlimeVR/SlimeVR-Se
 
 ---
 
-## 4. `events.csv` Schema & Category Counts (`821` Labeled Events)
+## 4. `events.csv` Schema & Category Counts (`846` Labeled Events)
 
 Exact CSV columns (`RFC-4180`, sorted deterministically by `recording`, `start_s`, `end_s`):
 `event_id,recording,start_s,end_s,category,expected_behavior,pass_metric,pass_threshold,source_note`
 
 | Category | Count | Primary Verification Focus |
 |---|---:|---|
-| `calib_automount` | `15` | Planar Squat/Arm-Raise mounting solve (`<= 1.5 deg` MAE), 3D circle latching, `bow25` Mermaid refinement, `120851` `9T 0.04 deg` |
+| `calib_automount` | `16` | Planar Squat/Arm-Raise mounting solve (`<= 1.5 deg` MAE), 3D circle latching, `bow25` Mermaid refinement, `120851` `9T 0.04 deg` |
 | `calib_strap_learn` | `19` | `8/8` (`N/N` active) GREEN convergence, moved-`E4`/2-bout slip isolation, EIV squat protection, `075537`/`120851` (`6T 5/5`; `9T 7/8`), `232252`, `234953` & `004611` (`9T 8/8`; `6T 5/5`) |
-| `kinematics_deep_bend` | `86` | Analytical spine curvature (forward bends + sideways leans + off-axis leans + `103616` Ski/corner leans + `120851` front/back/lateral/recline bends + `232252`..`004611` standing/sit-transition/Ski bends & back-leans) without `ClosedChain_v2_Y` stretch (`< 0.01 mm`) or `RigidAngleIK_v2` popping |
+| `kinematics_deep_bend` | `89` | Analytical spine curvature (forward bends + sideways leans + off-axis leans + `103616` Ski/corner leans + `120851` front/back/lateral/recline bends + `232252`..`004611` standing/sit-transition/Ski bends & back-leans) without `ClosedChain_v2_Y` stretch (`< 0.01 mm`) or `RigidAngleIK_v2` popping |
 | `kinematics_floor_rise` | `14` | `FloorDamper` smooth gain release (`0.25 -> 1.00`) during floor/crouch/ski/squat-to-stand rises (`214714`, `230708`, `231106`, `065729`, `075537`, `103616`, `120851`, `004611` Ski Pose) |
 | `kinematics_seated_knee` | `7` | AutoHeading HOLD during seated knee swings (`043013`, `065729`, `004611`) + stock `LegTweaks` overshoot baseline |
-| `recovery_head_turns` | `88` | Neck-pivot + `omega <= 180 deg/s` calm guard suppressing false `CHEST->HMD` turn/circle/nod yaw (up to `977.4 deg/s` on `120851`, `482.2 deg/s` on `232252`, `610.6 deg/s` on `234953`, `447.6 deg/s` on `004611`) |
+| `recovery_head_turns` | `90` | Neck-pivot + `omega <= 180 deg/s` calm guard suppressing false `CHEST->HMD` turn/circle/nod yaw (up to `977.4 deg/s` on `120851`, `482.2 deg/s` on `232252`, `610.6 deg/s` on `234953`, `447.6 deg/s` on `004611`) |
 | `recovery_knee_raise` | `7` | `oneLegStance` upright classification (`upFrac >= 0.95`) on standing high knee raises (`031027`, `234658`, `031059`, `075537`) |
 | `recovery_post_sit` | `14` | Fresh directed post-sit/post-crouch/post-kneel wakeup `<= 10.0 s` (`031027`, `230708 rc=9`, `032604`, `072652 51m`, `031059`, `065729`, `120851`, `232252`, `004611` `9.48 s`) |
-| `recovery_walk` | `113` | Active upright play, clean `0%` harm, Scramble/`adv8_real` anchors, `rc=3` attribution, `072652`..`004611` walks, hops, back-and-forth & propagation steps |
-| `reset_manual` | `67` | All `_resets.jsonl` transitions (`full`, `mounting`, `yaw`, `ContinuousAutoMount`) & reset error refs |
+| `recovery_walk` | `119` | Active upright play, clean `0%` harm, Scramble/`adv8_real` anchors, `rc=3` attribution, `072652`..`004611` walks, hops, back-and-forth & propagation steps |
+| `reset_manual` | `74` | All `_resets.jsonl` transitions (`full`, `mounting`, `yaw`, `ContinuousAutoMount`) & reset error refs |
 | `safety_crouch_hold` | `20` | `PAUSED_POSTURE` HOLD (`<= 0.05 deg` excursion, no bleed-to-zero; keeps 120 s `TinyOri` across `< 75 s` crouches + `232252`/`004611` Ski Pose crouches) |
 | `safety_hand_poke` | `7` | Cauchy-4 residual rejection on narrated `R_TH`/`L_TH` wiggles, `CHEST` pokes, `WAIST` adjust (`025130`, `231106`) |
 | `safety_hmd_freeze` | `13` | Bit-exact HMD freezes (`230708 1.08..2.10 s`, `095645`, `075537`, `004611 0.127 s`) & SLAM micro-jumps (`032604`, `072652`, `075537`, `232252`) -> `0` false recenters |
 | `safety_hmd_table` | `1` | True desk-height motionless HMD (`1.37 m`, `disp=0.00 cm`) with moving trunk (`230708 6788..6825.074 s`) -> `isHmdOffHead` HOLD |
 | `safety_kneel` | `12` | Upright kneeling (`minShY <= 0.02`) triggers `PAUSED_POSTURE` HOLD (`095834`, `230708`, `072652`, `231106`, `065729`, `120851` small-gremlin kneel) |
 | `safety_lie` | `26` | Reclined chair, floor/sofa/bed lying, prone ankle kicks, tippy-toe plank, chest-flat lies, hip-side lies, sausage rolls & `120851` floor recline -> HOLD |
-| `safety_quiet_stand` | `133` | Quiet standing, duck-foot stances & stationary arm-tracking stands (`230708`, `032604 BUG-A2`, `214714 t=269.74 s`, `095645`..`004611`) -> zero pull / benign decay trace |
+| `safety_quiet_stand` | `135` | Quiet standing, duck-foot stances & stationary arm-tracking stands (`230708`, `032604 BUG-A2`, `214714 t=269.74 s`, `095645`..`004611`) -> zero pull / benign decay trace |
 | `safety_sit` | `25` | Floor, chair, sofa & crossed/extended-leg sitting (`214714`, `230708`, `032604`, `031027`, `043013`, `072652`, `231106`, `031059`, `065729`, `232252`, `004611`) -> HOLD |
-| `safety_wifi_dropout` | `154` | Stale IMU frames (`age > 50 ms`, up to `42.78 s` on `072652`, `42.52 s` on `120851` `HIP` disconnect, `16.29 s` on `032604`, `2515.97 ms` `HIP` on `004611`, `1.27 s` on `034031`, `906.2 ms` on `031059`, `1314.0 ms` on `065729`, `74.5 ms` on `060149`, `500.0 ms` on `075537`, `167.6 ms` on `103616`, `457.5 ms` on `232252`, `604.9 ms` `HIP` on `234953`) -> freshness-before-slew abort |
-| **Total** | **`821`** | **26/26 curated recordings & 19/19 standardized categories covered (`0` out-of-bounds intervals)** |
+| `safety_wifi_dropout` | `158` | Stale IMU frames (`age > 50 ms`, up to `42.78 s` on `072652`, `42.52 s` on `120851` `HIP` disconnect, `16.29 s` on `032604`, `2515.97 ms` `HIP` on `004611`, `1.27 s` on `034031`, `906.2 ms` on `031059`, `1314.0 ms` on `065729`, `74.5 ms` on `060149`, `500.0 ms` on `075537`, `167.6 ms` on `103616`, `457.5 ms` on `232252`, `604.9 ms` `HIP` on `234953`) -> freshness-before-slew abort |
+| **Total** | **`846`** | **27/27 curated recordings & 19/19 standardized categories covered (`0` out-of-bounds intervals)** |
 
 **Chronological & Off-File Notes (Do Not Fabricate Into `events.csv`):**
 - Two real `HmdRecenterGuard` live shifts logged during Phase 10 occurred outside `.slimebin` recording boundaries (`02:03:47` `-78.18 deg` was 2 min before `020547` started; `02:16:08` `+80.33 deg` was after `020547` stopped; `03:04:49` `+16.91 deg` was 20 s after `025130` stopped). Re-don / recenter validation therefore uses synthetic live bridge injections (`Round2AuditFixesTest`) until a `.slimebin` captures an in-file recenter.
@@ -182,7 +183,7 @@ Applies to `safety_hand_poke`, `calib_strap_learn`, `calib_automount`, `kinemati
 
 ## 6. Development Regression Captures vs Future Blind Pilot Protocol
 
-All `26` curated recordings (`095645`..`044516`, `821` events in `events.csv`) are strictly **`dev_regression` captures**:
+All `27` curated recordings (the original `095645`..`044516` series and Contain, `846` events in `events.csv`) are strictly **`dev_regression` captures**:
 - Recorded by a **single user (`1.76 m`)**, in one room, using calibrated `vrconfig.yml` proportions (`headShift = 14.27 cm, neckLength = 7.95 cm` on `095834..072652`; Better AutoBone un-reset `rc=0` test proportions on `034031`; live `3c7003d0` / `492ece41` / `d43de082` / `e7562600` / `009ea195` / `5b1a5f32` / `51cab97d` `M2c` 3D Spine & Better AutoBone proportions on `231106`, `234658`, `003453`, `031059`, `065729`, `060149`, `075537`, `103616`, `120851`, `232252`, `234953`, `004611`, & `044516`), bench-calibrated 9x `ICM-45686` (`~2.2 deg/hr`, VQF @ `409.6 Hz`), Meta Quest Pro (`HEAD`), and `Filtering = OFF`.
 - Several `alpha/v1` runtime guards (`CAL_WINDOW_MAX_S = 60 s`, `oneLegStance`, Cauchy-4 poke parameters, cervical pivot, `PAUSED_POSTURE` HOLD, `30 s / 75 s` split crops) were directly diagnosed and tuned on these files. Passing `dev_regression` proves **zero regressions**, NOT multi-user generalization.
 

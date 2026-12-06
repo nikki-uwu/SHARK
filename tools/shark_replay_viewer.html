@@ -682,7 +682,7 @@ select.sel {
 }
 .job-banner.show { display: flex; }
 
-/* --- Plots Stack --- */
+/* --- Plots Stack & Tabs --- */
 .plots-area {
   flex: 1 1 auto;
   min-height: 0;
@@ -691,6 +691,367 @@ select.sel {
   background: #ffffff;
   overflow: hidden;
   position: relative;
+}
+.plots-tabbar {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  padding: 4px 8px 0;
+  background: var(--panel-alt);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.plots-tab {
+  padding: 4px 11px 5px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 4px 4px 0 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: -1px;
+  white-space: nowrap;
+}
+.plots-tab:hover {
+  color: var(--text);
+  background: #e2e8f0;
+}
+.plots-tab.active {
+  background: #ffffff;
+  color: var(--accent);
+  border-color: var(--border);
+  border-bottom: 1px solid #ffffff;
+}
+.tab-badge {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 8px;
+  line-height: 1.45;
+}
+.tab-badge.ok {
+  background: var(--ok-bg);
+  color: var(--ok-fg);
+  border: 1px solid var(--ok-bd);
+}
+.tab-badge.legacy {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border: 1px solid var(--warn-bd);
+}
+.plots-tabbar-spacer {
+  flex: 1 1 auto;
+}
+.plots-tabbar-hint {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  padding-bottom: 5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tab-pane {
+  display: none;
+  flex: 1 1 auto;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+}
+.tab-pane.active {
+  display: flex;
+}
+
+/* --- Reference Inspector Tab --- */
+.insp-banner {
+  display: none;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: #f8fafc;
+}
+.insp-banner.show {
+  display: flex;
+}
+.insp-banner-card {
+  max-width: 520px;
+  background: #ffffff;
+  border: 1px solid var(--warn-bd);
+  border-radius: 6px;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
+}
+.insp-banner-card.loading {
+  border-color: #93c5fd;
+}
+.insp-banner-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+.insp-banner-msg {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+.insp-banner-meta {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: #475569;
+  background: #f8fafc;
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  padding: 5px 7px;
+  word-break: break-all;
+  user-select: text;
+}
+.insp-content {
+  display: none;
+  flex: 1 1 auto;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+  background: #ffffff;
+}
+.insp-content.show {
+  display: flex;
+}
+.insp-controls {
+  padding: 6px 8px;
+  background: var(--panel-alt);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.insp-subtitle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2.5px 8px;
+  border-radius: 4px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e3a8a;
+  font-size: 10.8px;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.insp-subtitle b {
+  font-weight: 700;
+}
+.insp-controls-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.insp-bone-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+.insp-bone-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2.5px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: #ffffff;
+  color: var(--text);
+  font-size: 10.5px;
+  font-family: var(--font-sans);
+  font-weight: 600;
+  cursor: pointer;
+  line-height: 1.3;
+}
+.insp-bone-pill:hover:not(:disabled) {
+  border-color: #94a3b8;
+  background: #f1f5f9;
+}
+.insp-bone-pill.active {
+  background: #eff6ff;
+  border-color: var(--accent);
+  color: #1e40af;
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.insp-bone-pill.absent {
+  opacity: 0.42;
+  border-style: dashed;
+  cursor: not-allowed;
+}
+.insp-bone-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.insp-pill-stat {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  color: #475569;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: #f1f5f9;
+}
+.insp-bone-pill.active .insp-pill-stat {
+  background: #dbeafe;
+  color: #1e3a8a;
+}
+.insp-pill-delta {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+}
+.insp-pill-delta.better { color: #15803d; }
+.insp-pill-delta.worse { color: #b45309; }
+.insp-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2.5px 7px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.insp-toggle input {
+  margin: 0;
+  cursor: pointer;
+  accent-color: var(--accent);
+}
+.insp-metrics-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  user-select: text;
+}
+.insp-metric-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border-soft);
+  background: #ffffff;
+  color: var(--text);
+}
+.insp-metric-lbl {
+  color: var(--text-muted);
+  font-weight: 600;
+  font-family: var(--font-sans);
+  font-size: 10px;
+}
+.insp-metric-val {
+  font-weight: 700;
+}
+.insp-metric-delta.better { color: #15803d; font-weight: 700; }
+.insp-metric-delta.worse { color: #b45309; font-weight: 700; }
+.insp-plots-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 6px 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: #ffffff;
+}
+.insp-plot-card {
+  flex: 1 1 142px;
+  min-height: 132px;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  background: #ffffff;
+  overflow: hidden;
+}
+.insp-plot-card.bottom-axis {
+  flex: 1.15 1 162px;
+  min-height: 152px;
+}
+.insp-plot-head {
+  padding: 2.5px 8px;
+  background: #f8fafc;
+  border-bottom: 1px solid var(--border-soft);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+  font-size: 10.5px;
+}
+.insp-plot-title {
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+}
+.insp-plot-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+.insp-leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.insp-leg-line {
+  width: 14px;
+  height: 2.5px;
+  border-radius: 1px;
+  display: inline-block;
+}
+.insp-leg-style {
+  font-size: 9.5px;
+  color: #64748b;
+  border-left: 1px solid var(--border);
+  padding-left: 7px;
+}
+.insp-canvas-wrap {
+  flex: 1 1 auto;
+  min-height: 92px;
+  position: relative;
+  overflow: hidden;
+}
+.insp-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
 }
 .err-panel {
   flex: 0 0 34%;
@@ -1231,6 +1592,9 @@ select.sel {
         <button class="btn sm" id="btnEqCur" disabled title="Seed Online stack from exact Ref state at dashed cursor forward">Equalize @ Cursor</button>
         <button class="btn sm" id="btnResetOrig" disabled title="Restore original un-equalized online replay">Reset to Original</button>
         <span class="tb-sep"></span>
+        <label id="refVariantControl" hidden>Reference
+          <select class="sel" id="selRefVariant" title="Choose the evidence used by the offline reference"></select>
+        </label>
         <button class="btn sm" id="btnResimRef" disabled title="Rebuild offline Reference (.ref.npz) for current recording">Resimulate Ref</button>
         <button class="btn sm" id="btnAddComment" disabled title="Add timestamped bookmark/comment at cursor">+ Comment</button>
         <span class="tb-spacer"></span>
@@ -1245,15 +1609,105 @@ select.sel {
     </div>
 
     <div class="plots-area">
-      <div class="err-panel">
-        <div class="legend-bar" id="legendBar"></div>
-        <div class="err-canvas-wrap">
-          <canvas id="errCanvas"></canvas>
+      <div class="plots-tabbar" id="plotsTabBar" role="tablist">
+        <button class="plots-tab active" id="tabOnlineBtn" data-plot-tab="online" role="tab" aria-selected="true">Online vs Ref</button>
+        <button class="plots-tab" id="tabInspectorBtn" data-plot-tab="inspector" role="tab" aria-selected="false">
+          <span>Reference Inspector</span>
+          <span class="tab-badge" id="tabInspBadge" style="display:none;"></span>
+        </button>
+        <span class="plots-tabbar-spacer"></span>
+        <span class="plots-tabbar-hint" id="tabInspHint"></span>
+      </div>
+
+      <div class="tab-pane active" id="paneOnline">
+        <div class="err-panel">
+          <div class="legend-bar" id="legendBar"></div>
+          <div class="err-canvas-wrap">
+            <canvas id="errCanvas"></canvas>
+          </div>
+        </div>
+
+        <div class="hm-scroll" id="hmScroll">
+          <canvas id="hmCanvas"></canvas>
         </div>
       </div>
 
-      <div class="hm-scroll" id="hmScroll">
-        <canvas id="hmCanvas"></canvas>
+      <div class="tab-pane" id="paneInspector">
+        <div class="insp-banner" id="inspLoadingBanner">
+          <div class="insp-banner-card loading">
+            <div class="insp-banner-title">Loading Reference Inspector Data...</div>
+            <div class="insp-banner-msg">Reading Pass 1 and Pass 2 bone kinematics, yaw drift, and joint-pair model errors from .ref.npz.</div>
+          </div>
+        </div>
+
+        <div class="insp-banner" id="inspEmptyBanner">
+          <div class="insp-banner-card">
+            <div class="insp-banner-title" id="inspEmptyTitle">Reference Inspector Data Unavailable</div>
+            <div class="insp-banner-msg" id="inspEmptyMsg">This .ref.npz does not contain Reference Inspector Pass 1/Pass 2 data (requires ref_v4_1). Click Build/Rebuild Ref to generate it.</div>
+            <div class="insp-banner-meta" id="inspEmptyMeta"></div>
+            <div style="display:flex;gap:8px;margin-top:4px;">
+              <button class="btn primary" id="btnInspRebuildRef">Build / Rebuild Ref Now</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="insp-content" id="inspContent">
+          <div class="insp-controls">
+            <div class="insp-subtitle">
+              <span><b>Offline Reference internal state:</b> Pass 1 (dashed, top) vs Pass 2 (solid) - offline reconstructor only (Online replay not plotted here)</span>
+            </div>
+            <div class="insp-controls-top">
+              <div class="insp-bone-pills" id="inspBonePills"></div>
+              <label class="insp-toggle" title="Overlay Pass 1 (dashed) against Pass 2 (solid) on all 4 plots">
+                <input type="checkbox" id="chkInspPass1" checked>
+                <span>Show Pass 1 (dashed) vs Pass 2 (solid)</span>
+              </label>
+            </div>
+            <div class="insp-metrics-strip" id="inspMetricsStrip"></div>
+          </div>
+
+          <div class="insp-plots-wrap" id="inspPlotsWrap">
+            <div class="insp-plot-card">
+              <div class="insp-plot-head">
+                <span class="insp-plot-title" id="inspTitlePos">1. Local Position on Bone (cm)</span>
+                <div class="insp-plot-legend" id="inspLegPos"></div>
+              </div>
+              <div class="insp-canvas-wrap">
+                <canvas class="insp-canvas" id="inspCanvasPos"></canvas>
+              </div>
+            </div>
+
+            <div class="insp-plot-card">
+              <div class="insp-plot-head">
+                <span class="insp-plot-title" id="inspTitleMount">2. Local Mounting on Bone (deg)</span>
+                <div class="insp-plot-legend" id="inspLegMount"></div>
+              </div>
+              <div class="insp-canvas-wrap">
+                <canvas class="insp-canvas" id="inspCanvasMount"></canvas>
+              </div>
+            </div>
+
+            <div class="insp-plot-card">
+              <div class="insp-plot-head">
+                <span class="insp-plot-title" id="inspTitleYaw">3. World Yaw Drift (psi, deg)</span>
+                <div class="insp-plot-legend" id="inspLegYaw"></div>
+              </div>
+              <div class="insp-canvas-wrap">
+                <canvas class="insp-canvas" id="inspCanvasYaw"></canvas>
+              </div>
+            </div>
+
+            <div class="insp-plot-card bottom-axis">
+              <div class="insp-plot-head">
+                <span class="insp-plot-title" id="inspTitleErr">4. Joint-Pair Model Error</span>
+                <div class="insp-plot-legend" id="inspLegErr"></div>
+              </div>
+              <div class="insp-canvas-wrap">
+                <canvas class="insp-canvas" id="inspCanvasErr"></canvas>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="empty-overlay show" id="emptyOverlay">
@@ -1327,7 +1781,7 @@ select.sel {
         <label class="v3-chk" id="lblShowRef" style="color:#38a0e8;"><input type="checkbox" id="chkShowRef" checked>Ref</label>
         <label class="v3-chk" style="color:#f26b21;"><input type="checkbox" id="chkShowOn" checked>Online</label>
         <label class="v3-chk" style="color:#cbd5e1;"><input type="checkbox" id="chkShowAxes" checked>Axes</label>
-        <label class="v3-chk" style="color:#cbd5e1;"><input type="checkbox" id="chkShowStraps" checked>Straps</label>
+        <label class="v3-chk" style="color:#cbd5e1;"><input type="checkbox" id="chkShowStraps" title="Recorded tracker orientation with estimated strap placement" checked>Straps</label>
         <label class="v3-chk" style="color:#cbd5e1;"><input type="checkbox" id="chkShowHands" checked>Hands</label>
       </div>
     </div>
@@ -1532,6 +1986,7 @@ const state = {
   calInspectorOpen: false,
   calInspectorUserSet: false,
   activeRec: null,
+  refVariant: "",
   engine: null,
   maxHz: 30.0,
   meta: null,
@@ -1558,6 +2013,17 @@ const state = {
   hmOffscreen: document.createElement("canvas"),
   hmLayout: null,
   hmDirty: true,
+
+  // Reference Inspector (2nd Tab)
+  activePlotTab: "online",         // "online" | "inspector"
+  inspectorBone: 0,                // 0..8
+  inspectorShowPass1: true,        // Show Pass 1 (dashed) vs Pass 2 (solid)
+  inspectorAvail: false,           // From manifest.ref_inspector_available
+  inspectorSummary: null,          // From manifest.ref_inspector_summary
+  inspectorData: null,             // Full payload from GET /api/ref_inspector/<session_key>
+  inspectorSessionKey: null,       // Session key matching inspectorData
+  inspectorLoading: false,
+  inspectorHoverT: null,           // Synchronized hover crosshair time across all 4 plots
 
   // 3D Viewport State (Three.js r170 engine)
   viewMode: "rig",       // "avatar" | "rig" (switches to "avatar" when GLB available)
@@ -1611,6 +2077,35 @@ const elEmptyTitle = document.getElementById("emptyTitle");
 const elEmptyMsg = document.getElementById("emptyMsg");
 const elBtnBuildMissingRef = document.getElementById("btnBuildMissingRef");
 const elGlCanvas = document.getElementById("glCanvas");
+const elTabOnlineBtn = document.getElementById("tabOnlineBtn");
+const elTabInspectorBtn = document.getElementById("tabInspectorBtn");
+const elTabInspBadge = document.getElementById("tabInspBadge");
+const elTabInspHint = document.getElementById("tabInspHint");
+const elPaneOnline = document.getElementById("paneOnline");
+const elPaneInspector = document.getElementById("paneInspector");
+const elInspLoadingBanner = document.getElementById("inspLoadingBanner");
+const elInspEmptyBanner = document.getElementById("inspEmptyBanner");
+const elInspEmptyTitle = document.getElementById("inspEmptyTitle");
+const elInspEmptyMsg = document.getElementById("inspEmptyMsg");
+const elInspEmptyMeta = document.getElementById("inspEmptyMeta");
+const elBtnInspRebuildRef = document.getElementById("btnInspRebuildRef");
+const elInspContent = document.getElementById("inspContent");
+const elInspBonePills = document.getElementById("inspBonePills");
+const elChkInspPass1 = document.getElementById("chkInspPass1");
+const elInspMetricsStrip = document.getElementById("inspMetricsStrip");
+const elInspPlotsWrap = document.getElementById("inspPlotsWrap");
+const elInspCanvasPos = document.getElementById("inspCanvasPos");
+const elInspCanvasMount = document.getElementById("inspCanvasMount");
+const elInspCanvasYaw = document.getElementById("inspCanvasYaw");
+const elInspCanvasErr = document.getElementById("inspCanvasErr");
+const elInspTitlePos = document.getElementById("inspTitlePos");
+const elInspTitleMount = document.getElementById("inspTitleMount");
+const elInspTitleYaw = document.getElementById("inspTitleYaw");
+const elInspTitleErr = document.getElementById("inspTitleErr");
+const elInspLegPos = document.getElementById("inspLegPos");
+const elInspLegMount = document.getElementById("inspLegMount");
+const elInspLegYaw = document.getElementById("inspLegYaw");
+const elInspLegErr = document.getElementById("inspLegErr");
 
 // ---------------------------------------------------------------------------
 // Heartbeat & Clean Tab-Close Auto-Shutdown
@@ -1735,6 +2230,9 @@ async function fetchBinaryBundle(dataUrl, manifest, totalBytes, signal) {
       }
       const views = {};
       for (const [name, info] of Object.entries(manifest)) {
+        if (!info || typeof info !== "object" || typeof info.offset !== "number" || typeof info.count !== "number") {
+          continue;
+        }
         views[name] = new Float32Array(buf, info.offset, info.count);
       }
       return views;
@@ -1950,7 +2448,7 @@ function createRecCard(r) {
   const tipLines = [
     `${r.rec} [${srcLbl}, ${topo}]`,
     `Duration: ${fmtMMSSInt(r.duration_s)} (${r.duration_s}s @ ${r.hz} Hz)`,
-    `Resets: ${r.n_resets} | Ref: ${r.has_ref ? ("cached (" + (r.ref_source || "ref_cache") + ")") : "No Ref (Live-only mode)"} | Live: ${r.has_live ? "cached" : "will run"}`,
+    `Resets: ${r.n_resets} | Ref: ${r.has_ref ? ((r.ref_origin || "cached") + " " + (r.ref_algo_version || "") + " (" + (r.ref_source || "ref_cache") + ")") : "No Ref (Live-only mode)"} | Live: ${r.has_live ? "cached" : "will run"}`,
   ];
   if (allTags.length > 0) {
     tipLines.push("Tags: " + allTags.map((tid) => tagShortLabel(tid)).join(", "));
@@ -2321,7 +2819,9 @@ function setBusy(isBusy, label) {
     ? "Seed Online stack from exact Ref state at dashed cursor forward"
     : "Requires cached Offline Ref (.ref.npz). Click Build Ref first.";
 
+  document.getElementById("selRefVariant").disabled = isBusy;
   btnResim.disabled = isBusy || !state.activeRec;
+  if (elBtnInspRebuildRef) elBtnInspRebuildRef.disabled = isBusy || !state.activeRec;
   if (!hasRef && state.meta) {
     btnResim.textContent = "Build Ref";
     btnResim.classList.add("primary");
@@ -2373,10 +2873,10 @@ function updateModePill() {
   if (elActiveRecPill) {
     const parts = [srcLbl, topo];
     if (smTag) parts.push(smTag);
-    parts.push(hasRef ? "Ref" : "No Ref");
+    parts.push(hasRef ? (state.meta.ref_origin || "Ref") + (state.meta.ref_algo_version ? " - " + state.meta.ref_algo_version : "") : "No Ref");
     elActiveRecPill.textContent = parts.join(" | ");
     elActiveRecPill.className = "rec-ctx-pill show";
-    elActiveRecPill.title = `${state.meta.rec}${state.meta.ref_source ? " | Ref: " + state.meta.ref_source : " | No cached .ref.npz"}`;
+    elActiveRecPill.title = [state.meta.rec, state.meta.ref_source || "No cached .ref.npz", state.meta.ref_algo_hash].filter(Boolean).join(" | ");
   }
 
   if (chkShowRef) chkShowRef.disabled = !hasRef;
@@ -2462,7 +2962,24 @@ async function loadRecording(rec, opts = {}) {
 
   state.playing = false;
   updatePlayButton();
+  if (state.activeRec !== rec) state.refVariant = "";
   state.activeRec = rec;
+  const row = state.recordings.find(r => r.rec === rec);
+  const variants = row?.guided_refs || [];
+  const refSelect = document.getElementById("selRefVariant");
+  const labelsFor = events => events.map(e => e.tracker.toLowerCase().replaceAll("_", " ") + " " + e.start_s + "-" + e.end_s + " s").join(", ");
+  const preferred = row?.preferred_events || [];
+  const defaultLabel = preferred.length ? "Verified handling (default) - " + labelsFor(preferred) :
+    (row?.ref_origin === "archived" ? "Archived reference" : "Blind estimate");
+  refSelect.replaceChildren(new Option(defaultLabel, ""));
+  if (preferred.length) refSelect.add(new Option("Blind estimate", "blind"));
+  for (const variant of variants) {
+    if (variant.id !== row.preferred_ref_variant)
+      refSelect.add(new Option("Handling labels - " + labelsFor(variant.events), variant.id));
+  }
+  if (![...refSelect.options].some(o => o.value === state.refVariant)) state.refVariant = "";
+  refSelect.value = state.refVariant;
+  document.getElementById("refVariantControl").hidden = refSelect.options.length < 2;
   state.activeSegIdx = -1;
   renderRecordingsList();
   renderSegmentJumpStrip();
@@ -2480,15 +2997,24 @@ async function loadRecording(rec, opts = {}) {
         engine: state.engine || "python",
         max_hz: state.maxHz,
         auto_ref: !!opts.autoRef,
+        ref_variant: state.refVariant,
         async_live: true,
       }),
     });
     if (mySeq !== state.loadSeq) return;
 
     if (resp.status === "missing_ref") {
+      state.sessionKey = null;
       state.meta = null;
       state.data = null;
       state.originalCache = null;
+      state.inspectorAvail = false;
+      state.inspectorSummary = null;
+      state.inspectorData = null;
+      state.inspectorSessionKey = null;
+      state.inspectorHoverT = null;
+      updateInspectorTabBadge();
+      renderInspectorUI();
       setBusy(false);
       showEmptyState(
         "Offline Reference Missing for " + rec,
@@ -2514,7 +3040,7 @@ async function loadRecording(rec, opts = {}) {
 
     const views = await fetchBinaryBundle(resp.data_url, resp.manifest, resp.total_bytes, ac ? ac.signal : undefined);
     if (mySeq !== state.loadSeq) return;
-    applyLoadedSession(resp.session_key, resp.meta, views, true, !opts.preserveWindow);
+    applyLoadedSession(resp.session_key, resp.meta, views, true, !opts.preserveWindow, resp.manifest);
     await loadAnnotations(rec);
     if (mySeq !== state.loadSeq) return;
     hideEmptyState();
@@ -2528,12 +3054,22 @@ async function loadRecording(rec, opts = {}) {
   }
 }
 
-function applyLoadedSession(sessionKey, meta, views, isOriginal, resetWindow) {
+function applyLoadedSession(sessionKey, meta, views, isOriginal, resetWindow, manifest) {
+  const prevKey = state.sessionKey;
   state.sessionKey = sessionKey;
   state.meta = meta;
   state.data = views;
+  if (manifest && typeof manifest === "object") {
+    state.inspectorAvail = !!manifest.ref_inspector_available;
+    state.inspectorSummary = manifest.ref_inspector_summary || null;
+  }
+  if (prevKey !== sessionKey) {
+    state.inspectorData = null;
+    state.inspectorSessionKey = null;
+    state.inspectorHoverT = null;
+  }
   if (isOriginal) {
-    state.originalCache = { sessionKey, meta, data: views };
+    state.originalCache = { sessionKey, meta, data: views, manifest: manifest || null };
   }
   const dur = meta.duration_s || (views.t_s.length ? views.t_s[views.t_s.length - 1] : 1);
   if (resetWindow) {
@@ -2555,12 +3091,16 @@ function applyLoadedSession(sessionKey, meta, views, isOriginal, resetWindow) {
   buildLegendBar();
   renderSegmentJumpStrip();
   renderCalibrationInspector();
+  updateInspectorTabBadge();
   state.hmDirty = true;
   updateModePill();
   sync3DToolbarUI();
   syncSliderToCursor();
   if (resetWindow && window.Shark3D && window.Shark3D.onSessionLoaded) {
     window.Shark3D.onSessionLoaded(state);
+  }
+  if (state.activePlotTab === "inspector") {
+    ensureInspectorLoaded();
   }
   renderAll();
 }
@@ -2577,13 +3117,14 @@ async function runEqualize(tStart, durationS) {
       body: JSON.stringify({
         rec: state.activeRec,
         engine: state.engine || "python",
+        ref_variant: state.refVariant,
         t_start: tStart,
         duration_s: durationS,
         max_hz: state.maxHz,
       }),
     });
     const views = await fetchBinaryBundle(resp.data_url, resp.manifest, resp.total_bytes);
-    applyLoadedSession(resp.session_key, resp.meta, views, false, false);
+    applyLoadedSession(resp.session_key, resp.meta, views, false, false, resp.manifest);
     setBusy(false);
   } catch (err) {
     setBusy(false);
@@ -2598,7 +3139,8 @@ function restoreOriginal() {
     state.originalCache.meta,
     state.originalCache.data,
     true,
-    false
+    false,
+    state.originalCache.manifest
   );
 }
 
@@ -2613,7 +3155,7 @@ async function startResimulateRef(forceFlag) {
     const resp = await apiJson("/api/resimulate_ref", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ rec: state.activeRec, force: !!forceFlag }),
+      body: JSON.stringify({ rec: state.activeRec, force: !!forceFlag, ref_variant: state.refVariant }),
     });
     await pollJobUntilDone(resp.job_id, async () => {
       await refreshRecordings(false);
@@ -3717,6 +4259,7 @@ window.__sharkApp = {
   setViewMode,
   setSplitOffset,
   setCameraPreset,
+  setActivePlotTab,
   sync3DToolbarUI,
   render3D,
   update3DHud,
@@ -3776,22 +4319,908 @@ function update3DHud() {
 }
 
 // ---------------------------------------------------------------------------
+// Reference Inspector (2nd Tab: Pass 1 vs Pass 2 Per-Bone Diagnostic Plots)
+// ---------------------------------------------------------------------------
+const INSP_BONE_NAMES = ["Hip", "Waist", "Chest", "L_Thigh", "R_Thigh", "L_Shin", "R_Shin", "L_Arm", "R_Arm"];
+const INSP_EDGE_NAMES = [
+  "Neck (HMD-CH)", "CH-WA", "WA-HIP", "HIP-LTH", "HIP-RTH",
+  "LTH-LSH", "RTH-RSH", "L_UA Hand Reach", "R_UA Hand Reach",
+];
+const INSP_EDGE_UNITS = ["m/s^2", "m/s^2", "m/s^2", "m/s^2", "m/s^2", "m/s^2", "m/s^2", "cm", "cm"];
+const INSP_BONE_INCIDENT_EDGES = [
+  [2, 3, 4],
+  [1, 2],
+  [0, 1],
+  [3, 5],
+  [4, 6],
+  [5],
+  [6],
+  [7],
+  [8],
+];
+const INSP_POS_SERIES = [
+  { label: "X", color: "#ef4444", p1Color: "#7f1d1d" },
+  { label: "Y", color: "#22c55e", p1Color: "#14532d" },
+  { label: "Z", color: "#3b82f6", p1Color: "#1e3a8a" },
+];
+const INSP_MOUNT_SERIES = [
+  { label: "Twist", color: "#8b5cf6", p1Color: "#4c1d95" },
+  { label: "Pitch", color: "#f97316", p1Color: "#7c2d12" },
+  { label: "Roll",  color: "#0ea5e9", p1Color: "#0c4a6e" },
+];
+const INSP_EDGE_COLORS = ["#3b82f6", "#ef4444", "#22c55e", "#a855f7"];
+const INSP_EDGE_P1_COLORS = ["#1e3a8a", "#7f1d1d", "#14532d", "#581c87"];
+const INSP_LEFT_PAD = 64;
+const INSP_RIGHT_PAD = 18;
+
+function fmtInspNum(val, digits = 2, signed = false) {
+  if (typeof val !== "number" || !Number.isFinite(val)) return "--";
+  const prefix = signed && val > 0 ? "+" : "";
+  return prefix + val.toFixed(digits);
+}
+
+function getInspSummary() {
+  if (state.inspectorData && state.inspectorData.available && state.inspectorData.summary) {
+    return state.inspectorData.summary;
+  }
+  return state.inspectorSummary || null;
+}
+
+function getInspBoneName(b) {
+  const sum = getInspSummary();
+  if (sum && Array.isArray(sum.bone_names) && sum.bone_names[b]) return String(sum.bone_names[b]);
+  return INSP_BONE_NAMES[b] || trackerShort(b);
+}
+
+function getInspIncidentEdges(b) {
+  const sum = getInspSummary();
+  if (sum && Array.isArray(sum.bone_incident_edges) && Array.isArray(sum.bone_incident_edges[b])) {
+    return sum.bone_incident_edges[b].map(Number).filter((e) => Number.isInteger(e) && e >= 0 && e < 9);
+  }
+  return INSP_BONE_INCIDENT_EDGES[b] || [];
+}
+
+function getInspEdgeName(e) {
+  const sum = getInspSummary();
+  if (sum && Array.isArray(sum.edge_names) && sum.edge_names[e]) return String(sum.edge_names[e]);
+  return INSP_EDGE_NAMES[e] || ("Edge " + e);
+}
+
+function getInspEdgeUnit(e) {
+  const sum = getInspSummary();
+  if (sum && Array.isArray(sum.edge_units) && sum.edge_units[e]) return String(sum.edge_units[e]);
+  return INSP_EDGE_UNITS[e] || "m/s^2";
+}
+
+function updateInspectorTabBadge() {
+  if (!elTabInspBadge) return;
+  if (!state.meta) {
+    elTabInspBadge.style.display = "none";
+    if (elTabInspHint) elTabInspHint.textContent = "";
+    return;
+  }
+  const hasRef = state.meta.has_ref !== false;
+  if (!hasRef) {
+    elTabInspBadge.style.display = "inline-block";
+    elTabInspBadge.className = "tab-badge legacy";
+    elTabInspBadge.textContent = "no ref";
+    if (elTabInspHint) elTabInspHint.textContent = "";
+    return;
+  }
+  if (state.inspectorAvail) {
+    const sum = getInspSummary();
+    const ver = (sum && sum.ref_algo_version) ? String(sum.ref_algo_version) : "v4.1";
+    elTabInspBadge.style.display = "inline-block";
+    elTabInspBadge.className = "tab-badge ok";
+    elTabInspBadge.textContent = ver;
+    if (elTabInspHint) {
+      elTabInspHint.textContent = state.activePlotTab === "inspector"
+        ? "Click/drag to scrub 3D avatar | Wheel: zoom | Right-drag: pan"
+        : "";
+    }
+  } else {
+    elTabInspBadge.style.display = "inline-block";
+    elTabInspBadge.className = "tab-badge legacy";
+    elTabInspBadge.textContent = "legacy";
+    if (elTabInspHint) elTabInspHint.textContent = "";
+  }
+}
+
+function setActivePlotTab(tab) {
+  const nextTab = (tab === "inspector") ? "inspector" : "online";
+  state.activePlotTab = nextTab;
+  state.inspectorHoverT = null;
+  elHoverTip.style.display = "none";
+
+  const isInsp = nextTab === "inspector";
+  if (elTabOnlineBtn) {
+    elTabOnlineBtn.classList.toggle("active", !isInsp);
+    elTabOnlineBtn.setAttribute("aria-selected", String(!isInsp));
+  }
+  if (elTabInspectorBtn) {
+    elTabInspectorBtn.classList.toggle("active", isInsp);
+    elTabInspectorBtn.setAttribute("aria-selected", String(isInsp));
+  }
+  if (elPaneOnline) elPaneOnline.classList.toggle("active", !isInsp);
+  if (elPaneInspector) elPaneInspector.classList.toggle("active", isInsp);
+  updateInspectorTabBadge();
+
+  if (isInsp) {
+    ensureInspectorLoaded();
+    requestAnimationFrame(() => drawInspectorPlots());
+  } else {
+    state.hmDirty = true;
+    requestAnimationFrame(() => renderAll());
+  }
+}
+
+async function ensureInspectorLoaded() {
+  const sk = state.sessionKey;
+  if (!sk || !state.meta) {
+    renderInspectorUI();
+    return;
+  }
+  if (state.inspectorData && state.inspectorSessionKey === sk) {
+    renderInspectorUI();
+    requestAnimationFrame(() => drawInspectorPlots());
+    return;
+  }
+  if (state.inspectorLoading && state.inspectorFetchKey === sk) {
+    return;
+  }
+  state.inspectorLoading = true;
+  state.inspectorFetchKey = sk;
+  renderInspectorUI();
+  try {
+    const payload = await apiJson("/api/ref_inspector/" + encodeURIComponent(sk));
+    if (state.sessionKey !== sk) return;
+    state.inspectorData = payload;
+    state.inspectorSessionKey = sk;
+    state.inspectorAvail = !!(payload && payload.available);
+    if (payload && payload.available && payload.summary) {
+      state.inspectorSummary = payload.summary;
+      const bones = Array.isArray(payload.summary.bones) ? payload.summary.bones : [];
+      if (bones[state.inspectorBone] && bones[state.inspectorBone].present === false) {
+        const firstPresent = bones.findIndex((x) => x && x.present !== false);
+        if (firstPresent >= 0) state.inspectorBone = firstPresent;
+      }
+    }
+    updateInspectorTabBadge();
+  } catch (err) {
+    if (state.sessionKey !== sk) return;
+    state.inspectorData = {
+      available: false,
+      ref_algo_version: (state.meta && state.meta.ref_algo_version) || "unknown",
+      ref_path: (state.meta && state.meta.ref_source) || null,
+      message: "Failed to load Reference Inspector data: " + (err && err.message ? err.message : String(err)),
+    };
+    state.inspectorSessionKey = sk;
+  } finally {
+    if (state.inspectorFetchKey === sk) {
+      state.inspectorLoading = false;
+    }
+    renderInspectorUI();
+    requestAnimationFrame(() => drawInspectorPlots());
+  }
+}
+
+function renderInspectorUI() {
+  if (!elInspContent || !elInspEmptyBanner || !elInspLoadingBanner) return;
+
+  if (!state.meta || !state.sessionKey) {
+    elInspLoadingBanner.classList.remove("show");
+    elInspEmptyBanner.classList.remove("show");
+    elInspContent.classList.remove("show");
+    return;
+  }
+
+  if (state.inspectorLoading && state.inspectorSessionKey !== state.sessionKey) {
+    elInspLoadingBanner.classList.add("show");
+    elInspEmptyBanner.classList.remove("show");
+    elInspContent.classList.remove("show");
+    return;
+  }
+
+  const data = (state.inspectorSessionKey === state.sessionKey) ? state.inspectorData : null;
+  if (!data || !data.available) {
+    elInspLoadingBanner.classList.remove("show");
+    elInspContent.classList.remove("show");
+    elInspEmptyBanner.classList.add("show");
+    const hasRef = state.meta.has_ref !== false;
+    elInspEmptyTitle.textContent = hasRef
+      ? "Reference Inspector Data Not Present (Legacy .ref.npz)"
+      : "No Offline Reference Loaded";
+    elInspEmptyMsg.textContent = (data && data.message)
+      ? data.message
+      : "This .ref.npz does not contain Reference Inspector Pass 1/Pass 2 data (requires ref_v4_1). Click Build/Rebuild Ref to generate it.";
+    const algoVer = (data && data.ref_algo_version) || state.meta.ref_algo_version || "none";
+    const refPath = (data && data.ref_path) || state.meta.ref_source || "None";
+    elInspEmptyMeta.textContent = `ref_algo_version: ${algoVer} | ref_path: ${refPath}`;
+    if (elBtnInspRebuildRef) {
+      elBtnInspRebuildRef.textContent = hasRef ? "Rebuild Ref Now" : "Build Ref Now";
+      elBtnInspRebuildRef.disabled = state.busy;
+    }
+    return;
+  }
+
+  elInspLoadingBanner.classList.remove("show");
+  elInspEmptyBanner.classList.remove("show");
+  elInspContent.classList.add("show");
+
+  renderInspectorBonePills(data);
+  renderInspectorMetricsStrip(data);
+  renderInspectorPlotHeaders(data);
+}
+
+function renderInspectorBonePills(data) {
+  if (!elInspBonePills) return;
+  const sum = data.summary || {};
+  const bones = Array.isArray(sum.bones) ? sum.bones : [];
+  const sp = getSlotPresent(state.meta);
+  elInspBonePills.innerHTML = "";
+
+  for (let b = 0; b < 9; b++) {
+    const info = bones[b] || {};
+    const present = info.present !== undefined ? !!info.present : !!sp[b];
+    const name = info.name || getInspBoneName(b);
+    const unit = info.edge_unit || (b >= 7 ? "cm" : "m/s^2");
+    const p1m = info.p1_edge_mean;
+    const p2m = info.p2_edge_mean;
+    const hasP1 = typeof p1m === "number" && Number.isFinite(p1m);
+    const hasP2 = typeof p2m === "number" && Number.isFinite(p2m);
+    const delta = (hasP1 && hasP2) ? (p2m - p1m) : null;
+
+    const btn = document.createElement("button");
+    btn.className = "insp-bone-pill" +
+      (state.inspectorBone === b ? " active" : "") +
+      (present ? "" : " absent");
+    btn.disabled = !present;
+
+    const dotCol = (TRACKER_STYLES[b] && TRACKER_STYLES[b].color) ? TRACKER_STYLES[b].color : "#2563eb";
+    let statHtml = "";
+    if (!present) {
+      statHtml = `<span class="insp-pill-stat">absent</span>`;
+    } else if (hasP2) {
+      const unitShort = unit === "cm" ? "cm" : "";
+      let deltaHtml = "";
+      if (delta !== null && Math.abs(delta) >= 0.005) {
+        const cls = delta < 0 ? "better" : "worse";
+        deltaHtml = ` <span class="insp-pill-delta ${cls}">${delta > 0 ? "+" : ""}${delta.toFixed(2)}</span>`;
+      }
+      statHtml = `<span class="insp-pill-stat">${p2m.toFixed(2)}${unitShort}${deltaHtml}</span>`;
+    } else if (hasP1) {
+      statHtml = `<span class="insp-pill-stat">${p1m.toFixed(2)}</span>`;
+    }
+
+    const tipParts = [
+      `${name} (bone ${b}) - ${present ? "present" : "absent"}`,
+      `Edge err mean (${unit}): P1=${fmtInspNum(p1m, 3)} -> P2=${fmtInspNum(p2m, 3)}`,
+      `Edge err p95 (${unit}): P1=${fmtInspNum(info.p1_edge_p95, 3)} -> P2=${fmtInspNum(info.p2_edge_p95, 3)}`,
+      `Max shift: pos=${fmtInspNum(info.max_pos_shift_cm, 2)} cm | mount=${fmtInspNum(info.max_mount_shift_deg, 2)} deg`,
+      `P1 vs P2 yaw: RMS=${fmtInspNum(info.p1_p2_yaw_rms_deg, 2)} deg | Max=${fmtInspNum(info.p1_p2_yaw_max_deg, 2)} deg`,
+    ];
+    btn.title = tipParts.join("\n");
+    btn.innerHTML = `<span class="insp-bone-dot" style="background:${dotCol};"></span><span>${escapeHtml(name)}</span>${statHtml}`;
+    btn.onclick = () => {
+      if (!present) return;
+      state.inspectorBone = b;
+      renderInspectorBonePills(data);
+      renderInspectorMetricsStrip(data);
+      renderInspectorPlotHeaders(data);
+      drawInspectorPlots();
+    };
+    elInspBonePills.appendChild(btn);
+  }
+}
+
+function renderInspectorMetricsStrip(data) {
+  if (!elInspMetricsStrip) return;
+  const b = state.inspectorBone;
+  const sum = data.summary || {};
+  const bones = Array.isArray(sum.bones) ? sum.bones : [];
+  const info = bones[b] || {};
+  const name = info.name || getInspBoneName(b);
+  const unit = info.edge_unit || (b >= 7 ? "cm" : "m/s^2");
+  const hasPass2 = sum.has_pass2 !== false;
+
+  const p1m = info.p1_edge_mean;
+  const p2m = info.p2_edge_mean;
+  const dMean = (typeof p1m === "number" && typeof p2m === "number" && Number.isFinite(p1m) && Number.isFinite(p2m))
+    ? (p2m - p1m) : null;
+  let deltaSpan = "";
+  if (dMean !== null) {
+    const dCls = Math.abs(dMean) < 0.005 ? "" : (dMean < 0 ? " better" : " worse");
+    const dTxt = Math.abs(dMean) < 0.0005 ? "0.000" : ((dMean > 0 ? "+" : "") + dMean.toFixed(3));
+    deltaSpan = ` <span class="insp-metric-delta${dCls}">(${dTxt})</span>`;
+  }
+
+  const errHtml = hasPass2
+    ? `${fmtInspNum(p1m, 3)} -&gt; ${fmtInspNum(p2m, 3)} ${escapeHtml(unit)}${deltaSpan} | p95: ${fmtInspNum(info.p1_edge_p95, 3)} -&gt; ${fmtInspNum(info.p2_edge_p95, 3)}`
+    : `P1 mean: ${fmtInspNum(p1m, 3)} ${escapeHtml(unit)} | p95: ${fmtInspNum(info.p1_edge_p95, 3)} (Pass 2 n/a)`;
+
+  elInspMetricsStrip.innerHTML =
+    `<span class="insp-metric-chip"><span class="insp-metric-lbl">Bone</span><span class="insp-metric-val">${escapeHtml(name)}</span></span>` +
+    `<span class="insp-metric-chip"><span class="insp-metric-lbl">Model Err (P1-&gt;P2)</span><span class="insp-metric-val">${errHtml}</span></span>` +
+    `<span class="insp-metric-chip"><span class="insp-metric-lbl">Max Pos Shift</span><span class="insp-metric-val">${fmtInspNum(info.max_pos_shift_cm, 2)} cm</span></span>` +
+    `<span class="insp-metric-chip"><span class="insp-metric-lbl">Max Mount Shift</span><span class="insp-metric-val">${fmtInspNum(info.max_mount_shift_deg, 2)} deg</span></span>` +
+    `<span class="insp-metric-chip"><span class="insp-metric-lbl">Yaw P1-P2</span><span class="insp-metric-val">RMS ${fmtInspNum(info.p1_p2_yaw_rms_deg, 2)} / Max ${fmtInspNum(info.p1_p2_yaw_max_deg, 2)} deg</span></span>` +
+    `<span class="insp-metric-chip"><span class="insp-metric-lbl">Algo</span><span class="insp-metric-val">${escapeHtml(data.ref_algo_version || "ref_v4_1")}</span></span>`;
+}
+
+function buildInspLegendHtml(items, hasPass2) {
+  const parts = items.map((it) =>
+    `<span class="insp-leg-item"><span class="insp-leg-line" style="background:${it.color};"></span><span>${escapeHtml(it.label)}</span></span>`
+  );
+  if (hasPass2) {
+    parts.push(`<span class="insp-leg-style">${state.inspectorShowPass1 ? "solid=P2 | dashed=P1 (top)" : "solid=P2"}</span>`);
+  } else {
+    parts.push(`<span class="insp-leg-style">solid=P1 (no P2)</span>`);
+  }
+  return parts.join("");
+}
+
+function renderInspectorPlotHeaders(data) {
+  const b = state.inspectorBone;
+  const boneName = getInspBoneName(b);
+  const hasPass2 = !(data.summary && data.summary.has_pass2 === false);
+  const boneCol = (TRACKER_STYLES[b] && TRACKER_STYLES[b].color) ? TRACKER_STYLES[b].color : "#1d4ed8";
+
+  if (elInspTitlePos) elInspTitlePos.textContent = `1. Local Position on Bone - ${boneName} (X, Y, Z cm)`;
+  if (elInspLegPos) elInspLegPos.innerHTML = buildInspLegendHtml(INSP_POS_SERIES, hasPass2);
+
+  if (elInspTitleMount) elInspTitleMount.textContent = `2. Local Mounting on Bone - ${boneName} (Twist, Pitch, Roll deg)`;
+  if (elInspLegMount) elInspLegMount.innerHTML = buildInspLegendHtml(INSP_MOUNT_SERIES, hasPass2);
+
+  if (elInspTitleYaw) elInspTitleYaw.textContent = `3. World Yaw Drift (psi) - ${boneName} (deg)`;
+  if (elInspLegYaw) elInspLegYaw.innerHTML = buildInspLegendHtml([{ label: boneName + " psi", color: boneCol }], hasPass2);
+
+  const incEdges = getInspIncidentEdges(b);
+  const unit = incEdges.length > 0 ? getInspEdgeUnit(incEdges[0]) : (b >= 7 ? "cm" : "m/s^2");
+  if (elInspTitleErr) elInspTitleErr.textContent = `4. Joint-Pair Model Error - ${boneName} (${unit})`;
+  if (elInspLegErr) {
+    const eItems = incEdges.map((eIdx, k) => ({
+      label: getInspEdgeName(eIdx),
+      color: INSP_EDGE_COLORS[k % INSP_EDGE_COLORS.length],
+    }));
+    elInspLegErr.innerHTML = buildInspLegendHtml(eItems, hasPass2);
+  }
+}
+
+function getInspPlotSpec(plotKind) {
+  const data = (state.inspectorSessionKey === state.sessionKey) ? state.inspectorData : null;
+  if (!data || !data.available) return null;
+  const b = state.inspectorBone;
+  const boneName = getInspBoneName(b);
+  const hasPass2 = !(data.summary && data.summary.has_pass2 === false);
+  const p1 = data.p1 || {};
+  const p2 = data.p2 || {};
+  const tArr = data.t_s || [];
+  const resetTimes = Array.isArray(data.reset_t_s) ? data.reset_t_s : [];
+
+  if (plotKind === "pos") {
+    const s1 = (p1.pos_cm && p1.pos_cm[b]) || [[], [], []];
+    const s2 = (p2.pos_cm && p2.pos_cm[b]) || [[], [], []];
+    return {
+      title: `${boneName} - Local Position (cm)`,
+      unit: "cm",
+      zeroBased: false,
+      showBottomAxis: false,
+      hasPass2,
+      tArr,
+      resetTimes,
+      series: INSP_POS_SERIES.map((m, c) => ({
+        label: m.label,
+        color: m.color,
+        p1Color: m.p1Color,
+        p1Arr: s1[c] || [],
+        p2Arr: s2[c] || [],
+      })),
+    };
+  }
+  if (plotKind === "mount") {
+    const s1 = (p1.mount_deg && p1.mount_deg[b]) || [[], [], []];
+    const s2 = (p2.mount_deg && p2.mount_deg[b]) || [[], [], []];
+    return {
+      title: `${boneName} - Local Mounting (deg)`,
+      unit: "deg",
+      zeroBased: false,
+      showBottomAxis: false,
+      hasPass2,
+      tArr,
+      resetTimes,
+      series: INSP_MOUNT_SERIES.map((m, c) => ({
+        label: m.label,
+        color: m.color,
+        p1Color: m.p1Color,
+        p1Arr: s1[c] || [],
+        p2Arr: s2[c] || [],
+      })),
+    };
+  }
+  if (plotKind === "yaw") {
+    const boneCol = (TRACKER_STYLES[b] && TRACKER_STYLES[b].color) ? TRACKER_STYLES[b].color : "#1d4ed8";
+    return {
+      title: `${boneName} - World Yaw Drift psi (deg)`,
+      unit: "deg",
+      zeroBased: false,
+      showBottomAxis: false,
+      hasPass2,
+      tArr,
+      resetTimes,
+      series: [{
+        label: "psi",
+        color: boneCol,
+        p1Color: "#0f172a",
+        p1Arr: (p1.yaw_deg && p1.yaw_deg[b]) || [],
+        p2Arr: (p2.yaw_deg && p2.yaw_deg[b]) || [],
+      }],
+    };
+  }
+  if (plotKind === "err") {
+    const incEdges = getInspIncidentEdges(b);
+    const unit = incEdges.length > 0 ? getInspEdgeUnit(incEdges[0]) : (b >= 7 ? "cm" : "m/s^2");
+    return {
+      title: `${boneName} - Joint-Pair Model Error (${unit})`,
+      unit,
+      zeroBased: true,
+      showBottomAxis: true,
+      hasPass2,
+      tArr,
+      resetTimes,
+      series: incEdges.map((eIdx, k) => ({
+        label: getInspEdgeName(eIdx),
+        color: INSP_EDGE_COLORS[k % INSP_EDGE_COLORS.length],
+        p1Color: INSP_EDGE_P1_COLORS[k % INSP_EDGE_P1_COLORS.length],
+        p1Arr: (p1.edge_err && p1.edge_err[eIdx]) || [],
+        p2Arr: (p2.edge_err && p2.edge_err[eIdx]) || [],
+      })),
+    };
+  }
+  return null;
+}
+
+function drawInspSeriesPlot(canvas, spec) {
+  if (!canvas || !spec) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  if (w < 40 || h < 30) return;
+  const targetW = Math.round(w * dpr);
+  const targetH = Math.round(h * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, w, h);
+
+  const topPad = 8;
+  const botPad = spec.showBottomAxis ? 30 : 8;
+  const x0 = INSP_LEFT_PAD;
+  const y0 = topPad;
+  const plotW = Math.max(40, w - INSP_LEFT_PAD - INSP_RIGHT_PAD);
+  const plotH = Math.max(24, h - topPad - botPad);
+
+  const tArr = spec.tArr;
+  const t0 = state.viewT0;
+  const t1 = state.viewT1;
+  const spanT = Math.max(1e-6, t1 - t0);
+  const tx = (t) => x0 + ((t - t0) / spanT) * plotW;
+
+  const hasData = Array.isArray(tArr) && tArr.length > 0;
+  let iStart = 0;
+  let iEnd = hasData ? tArr.length - 1 : -1;
+  if (hasData) {
+    iStart = Math.max(0, findIndexForTime(tArr, t0) - 1);
+    iEnd = Math.min(tArr.length - 1, findIndexForTime(tArr, t1) + 1);
+  }
+
+  const showP1 = state.inspectorShowPass1 || !spec.hasPass2;
+  let yMin = Infinity;
+  let yMax = -Infinity;
+  if (hasData && iEnd >= iStart) {
+    for (const s of spec.series) {
+      if (spec.hasPass2 && s.p2Arr) {
+        for (let i = iStart; i <= iEnd; i++) {
+          const v = s.p2Arr[i];
+          if (typeof v === "number" && Number.isFinite(v)) {
+            if (v < yMin) yMin = v;
+            if (v > yMax) yMax = v;
+          }
+        }
+      }
+      if (showP1 && s.p1Arr) {
+        for (let i = iStart; i <= iEnd; i++) {
+          const v = s.p1Arr[i];
+          if (typeof v === "number" && Number.isFinite(v)) {
+            if (v < yMin) yMin = v;
+            if (v > yMax) yMax = v;
+          }
+        }
+      }
+    }
+  }
+
+  const hasFinite = Number.isFinite(yMin) && Number.isFinite(yMax);
+  if (!hasFinite) {
+    yMin = spec.zeroBased ? 0.0 : -1.0;
+    yMax = 1.0;
+  } else if (spec.zeroBased) {
+    yMin = 0.0;
+    yMax = Math.max(0.25, yMax * 1.14);
+  } else {
+    const rawSpan = yMax - yMin;
+    const pad = Math.max(0.4, rawSpan * 0.12);
+    yMin -= pad;
+    yMax += pad;
+  }
+  const spanY = Math.max(1e-4, yMax - yMin);
+  const ty = (y) => y0 + (1.0 - (y - yMin) / spanY) * plotH;
+
+  const monoFont = getComputedStyle(document.body).getPropertyValue("--font-mono");
+
+  // Horizontal Y grid & labels
+  const yStep = chooseNiceYStep(spanY, Math.max(2, Math.floor(plotH / 28)));
+  const firstY = Math.ceil(yMin / yStep) * yStep;
+  ctx.font = "9.5px " + monoFont;
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  for (let yv = firstY; yv <= yMax + 1e-6; yv += yStep) {
+    const py = ty(yv);
+    if (py < y0 - 1 || py > y0 + plotH + 1) continue;
+    const isZero = Math.abs(yv) < 1e-6;
+    ctx.strokeStyle = isZero ? "#94a3b8" : "#e2e8f0";
+    ctx.lineWidth = isZero ? 1.0 : 0.9;
+    ctx.setLineDash(isZero && !spec.zeroBased ? [4, 3] : []);
+    ctx.beginPath();
+    ctx.moveTo(x0, py);
+    ctx.lineTo(x0 + plotW, py);
+    ctx.stroke();
+    ctx.fillStyle = "#334155";
+    const dec = yStep < 0.5 ? 2 : (yStep < 1 ? 1 : 0);
+    const lbl = (!spec.zeroBased && yv > 0 ? "+" : "") + yv.toFixed(dec);
+    ctx.fillText(lbl, x0 - 6, py);
+  }
+  ctx.setLineDash([]);
+
+  // Vertical X grid (+ bottom time axis labels on bottom plot)
+  const tStep = chooseNiceStep(spanT, Math.max(4, Math.floor(plotW / 90)));
+  const firstT = Math.ceil(t0 / tStep) * tStep;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  for (let tv = firstT; tv <= t1 + 1e-6; tv += tStep) {
+    const px = tx(tv);
+    ctx.strokeStyle = "#f1f5f9";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(px, y0);
+    ctx.lineTo(px, y0 + plotH);
+    ctx.stroke();
+
+    if (spec.showBottomAxis) {
+      ctx.strokeStyle = "#64748b";
+      ctx.beginPath();
+      ctx.moveTo(px, y0 + plotH);
+      ctx.lineTo(px, y0 + plotH + 4);
+      ctx.stroke();
+
+      ctx.fillStyle = "#0f172a";
+      ctx.font = "9.5px " + monoFont;
+      ctx.fillText(tv.toFixed(tStep < 1 ? 1 : 0) + "s", px, y0 + plotH + 5);
+      ctx.fillStyle = "#475569";
+      ctx.font = "9px " + monoFont;
+      ctx.fillText(fmtMMSSInt(tv), px, y0 + plotH + 16);
+    }
+  }
+
+  // Clipped data area
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x0, y0, plotW, plotH);
+  ctx.clip();
+
+  // Reset markers matching drawErrPlot ("R" + r.rc when session metadata is available)
+  const metaResets = (state.meta && Array.isArray(state.meta.resets)) ? state.meta.resets : [];
+  let resets = [];
+  if (Array.isArray(spec.resetTimes) && spec.resetTimes.length > 0) {
+    resets = spec.resetTimes.map((rt, idx) => {
+      let bestRc = null;
+      let bestDist = 1.5;
+      for (const mr of metaResets) {
+        if (mr && typeof mr.t_s === "number" && mr.rc != null) {
+          const d = Math.abs(mr.t_s - rt);
+          if (d <= bestDist) {
+            bestDist = d;
+            bestRc = mr.rc;
+          }
+        }
+      }
+      return { t_s: rt, label: "R" + (bestRc !== null ? bestRc : (idx + 1)) };
+    });
+  } else if (metaResets.length > 0) {
+    resets = metaResets.map((r) => ({ t_s: r.t_s, label: "R" + r.rc }));
+  }
+  for (const r of resets) {
+    if (typeof r.t_s !== "number" || !Number.isFinite(r.t_s)) continue;
+    if (r.t_s < t0 || r.t_s > t1) continue;
+    const rx = tx(r.t_s);
+    ctx.strokeStyle = "#7c3aed";
+    ctx.lineWidth = 1.1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(rx, y0);
+    ctx.lineTo(rx, y0 + plotH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#5b21b6";
+    ctx.font = "bold 9px " + monoFont;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText(r.label, rx + 3, y0 + 2);
+  }
+
+  const drawCurve = (vals, color, lw, dash, alpha) => {
+    if (!hasData || !vals || iEnd < iStart) return;
+    const nVis = iEnd - iStart + 1;
+    const stride = Math.max(1, Math.floor(nVis / Math.max(400, plotW * 1.5)));
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw;
+    ctx.globalAlpha = alpha;
+    ctx.setLineDash(dash);
+    ctx.beginPath();
+    let started = false;
+    for (let i = iStart; i <= iEnd; i += stride) {
+      const v = vals[i];
+      if (typeof v !== "number" || !Number.isFinite(v)) {
+        started = false;
+        continue;
+      }
+      const px = tx(tArr[i]);
+      const py = ty(v);
+      if (!started) { ctx.moveTo(px, py); started = true; }
+      else ctx.lineTo(px, py);
+    }
+    if ((iEnd - iStart) % stride !== 0) {
+      const vEnd = vals[iEnd];
+      if (typeof vEnd === "number" && Number.isFinite(vEnd)) {
+        const px = tx(tArr[iEnd]);
+        const py = ty(vEnd);
+        if (!started) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  // Draw solid Pass 2 underneath first, then dashed Pass 1 cleanly ON TOP for clear overlap & divergence contrast
+  if (spec.hasPass2) {
+    for (const s of spec.series) {
+      drawCurve(s.p2Arr, s.color, 2.4, [], 0.88);
+    }
+  }
+  if (showP1) {
+    for (const s of spec.series) {
+      if (spec.hasPass2) {
+        drawCurve(s.p1Arr, "#ffffff", 2.8, [6, 5], 0.82);
+        drawCurve(s.p1Arr, s.p1Color || "#0f172a", 1.5, [6, 5], 1.0);
+      } else {
+        drawCurve(s.p1Arr, s.color, 2.0, [], 1.0);
+      }
+    }
+  }
+  ctx.restore();
+
+  // Plot border
+  ctx.strokeStyle = "#94a3b8";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x0 + 0.5, y0 + 0.5, plotW - 1, plotH - 1);
+
+  if (!hasFinite) {
+    ctx.fillStyle = "#64748b";
+    ctx.font = "11px " + getComputedStyle(document.body).getPropertyValue("--font-sans");
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("No finite samples in current window", x0 + plotW * 0.5, y0 + plotH * 0.5);
+  }
+
+  // Synchronized hover crosshair across all 4 plots
+  if (state.inspectorHoverT !== null && state.inspectorHoverT >= t0 && state.inspectorHoverT <= t1) {
+    const hx = tx(state.inspectorHoverT);
+    ctx.save();
+    ctx.strokeStyle = "rgba(71, 85, 105, 0.55)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(hx, y0);
+    ctx.lineTo(hx, y0 + plotH);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Live playback playhead vertical black dashed cursor
+  if (state.curT >= t0 && state.curT <= t1) {
+    const cx = tx(state.curT);
+    ctx.save();
+    ctx.strokeStyle = "#000000";
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(cx, y0);
+    ctx.lineTo(cx, y0 + plotH);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawInspectorPlots() {
+  if (state.activePlotTab !== "inspector") return;
+  const data = (state.inspectorSessionKey === state.sessionKey) ? state.inspectorData : null;
+  if (!data || !data.available) return;
+  drawInspSeriesPlot(elInspCanvasPos, getInspPlotSpec("pos"));
+  drawInspSeriesPlot(elInspCanvasMount, getInspPlotSpec("mount"));
+  drawInspSeriesPlot(elInspCanvasYaw, getInspPlotSpec("yaw"));
+  drawInspSeriesPlot(elInspCanvasErr, getInspPlotSpec("err"));
+}
+
+function bindInspectorCanvasInteractions(canvas, plotKind) {
+  if (!canvas) return;
+  let dragMode = null;
+  let panStartX = 0;
+  let panInitT0 = 0;
+  let panInitT1 = 0;
+
+  function clientXToTime(clientX) {
+    const rect = canvas.getBoundingClientRect();
+    const plotW = Math.max(40, rect.width - INSP_LEFT_PAD - INSP_RIGHT_PAD);
+    const frac = clamp((clientX - rect.left - INSP_LEFT_PAD) / plotW, 0, 1);
+    return state.viewT0 + frac * (state.viewT1 - state.viewT0);
+  }
+
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+  canvas.addEventListener("mousedown", (e) => {
+    if (!state.data || !state.meta) return;
+    const rect = canvas.getBoundingClientRect();
+    if (e.clientX - rect.left < INSP_LEFT_PAD || e.clientX - rect.left > rect.width - INSP_RIGHT_PAD) return;
+    if (e.button === 2 || e.button === 1 || e.altKey) {
+      dragMode = "pan";
+      panStartX = e.clientX;
+      panInitT0 = state.viewT0;
+      panInitT1 = state.viewT1;
+    } else if (e.button === 0) {
+      dragMode = "scrub";
+      state.playing = false;
+      updatePlayButton();
+      setCursorTime(clientXToTime(e.clientX));
+    }
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (!dragMode) return;
+    if (dragMode === "scrub") {
+      setCursorTime(clientXToTime(e.clientX));
+    } else if (dragMode === "pan" && state.meta) {
+      const rect = canvas.getBoundingClientRect();
+      const plotW = Math.max(40, rect.width - INSP_LEFT_PAD - INSP_RIGHT_PAD);
+      const dx = e.clientX - panStartX;
+      const span = panInitT1 - panInitT0;
+      const dt = -(dx / plotW) * span;
+      const dur = state.meta.duration_s;
+      const a = clamp(panInitT0 + dt, 0, Math.max(0, dur - span));
+      setViewWindow(a, a + span);
+    }
+  });
+
+  window.addEventListener("mouseup", () => { dragMode = null; });
+
+  canvas.addEventListener("wheel", (e) => {
+    if (!state.data || !state.meta) return;
+    const rect = canvas.getBoundingClientRect();
+    if (e.clientX - rect.left < INSP_LEFT_PAD || e.clientX - rect.left > rect.width - INSP_RIGHT_PAD) return;
+    e.preventDefault();
+    const plotW = Math.max(40, rect.width - INSP_LEFT_PAD - INSP_RIGHT_PAD);
+    const frac = clamp((e.clientX - rect.left - INSP_LEFT_PAD) / plotW, 0, 1);
+    const anchorT = state.viewT0 + frac * (state.viewT1 - state.viewT0);
+    const factor = e.deltaY > 0 ? 1.32 : 0.75;
+    const dur = state.meta.duration_s;
+    const newSpan = clamp((state.viewT1 - state.viewT0) * factor, Math.min(2.0, dur), dur);
+    let a = anchorT - frac * newSpan;
+    if (a < 0) a = 0;
+    if (a + newSpan > dur) a = Math.max(0, dur - newSpan);
+    setViewWindow(a, a + newSpan);
+  }, { passive: false });
+
+  canvas.addEventListener("mousemove", (e) => {
+    const spec = getInspPlotSpec(plotKind);
+    if (dragMode || !spec || !spec.tArr || spec.tArr.length === 0) {
+      elHoverTip.style.display = "none";
+      return;
+    }
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const plotW = Math.max(40, rect.width - INSP_LEFT_PAD - INSP_RIGHT_PAD);
+    if (mx < INSP_LEFT_PAD || mx > INSP_LEFT_PAD + plotW) {
+      if (state.inspectorHoverT !== null) {
+        state.inspectorHoverT = null;
+        drawInspectorPlots();
+      }
+      elHoverTip.style.display = "none";
+      return;
+    }
+    const tHover = state.viewT0 + ((mx - INSP_LEFT_PAD) / plotW) * (state.viewT1 - state.viewT0);
+    state.inspectorHoverT = tHover;
+    drawInspectorPlots();
+
+    const idx = findIndexForTime(spec.tArr, tHover);
+    const tSample = spec.tArr[idx];
+    const lines = [
+      spec.title,
+      `t = ${tSample.toFixed(2)}s (${fmtMMSS(tSample)})`,
+    ];
+    const signed = !spec.zeroBased;
+    const showP1 = state.inspectorShowPass1 || !spec.hasPass2;
+    for (const s of spec.series) {
+      const v1 = s.p1Arr ? s.p1Arr[idx] : null;
+      const v2 = s.p2Arr ? s.p2Arr[idx] : null;
+      const lbl = String(s.label).padEnd(15);
+      if (spec.hasPass2 && showP1) {
+        const diff = (typeof v1 === "number" && typeof v2 === "number" && Number.isFinite(v1) && Number.isFinite(v2))
+          ? `  (d ${fmtInspNum(v2 - v1, 2, true)})` : "";
+        lines.push(`${lbl} P2: ${fmtInspNum(v2, 2, signed)} | P1: ${fmtInspNum(v1, 2, signed)} ${spec.unit}${diff}`);
+      } else if (spec.hasPass2) {
+        lines.push(`${lbl} P2: ${fmtInspNum(v2, 2, signed)} ${spec.unit}`);
+      } else {
+        lines.push(`${lbl} P1: ${fmtInspNum(v1, 2, signed)} ${spec.unit}`);
+      }
+    }
+    elHoverTip.textContent = lines.join("\n");
+    elHoverTip.style.display = "block";
+    const tipW = elHoverTip.offsetWidth || 280;
+    const tipH = elHoverTip.offsetHeight || 120;
+    const tx = Math.max(6, Math.min(window.innerWidth - tipW - 10, e.clientX + 14));
+    const ty = Math.max(6, Math.min(window.innerHeight - tipH - 10, e.clientY + 12));
+    elHoverTip.style.left = tx + "px";
+    elHoverTip.style.top = ty + "px";
+  });
+
+  canvas.addEventListener("mouseleave", () => {
+    if (state.inspectorHoverT !== null) {
+      state.inspectorHoverT = null;
+      drawInspectorPlots();
+    }
+    elHoverTip.style.display = "none";
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Unified Render & Playback Loop
 // ---------------------------------------------------------------------------
 function renderAll() {
-  drawErrPlot();
-  drawHeatmaps();
+  if (state.activePlotTab === "inspector") {
+    drawInspectorPlots();
+  } else {
+    drawErrPlot();
+    drawHeatmaps();
+    updateLegendValues();
+  }
   drawOverview();
-  updateLegendValues();
   update3DHud();
   render3D();
 }
 
 function renderDynamicFrame() {
-  drawErrPlot();
-  drawHeatmaps(); // Fast blit from offscreen cache + thin dashed cursor!
+  if (state.activePlotTab === "inspector") {
+    drawInspectorPlots();
+  } else {
+    drawErrPlot();
+    drawHeatmaps(); // Fast blit from offscreen cache + thin dashed cursor!
+    updateLegendValues();
+  }
   drawOverview();
-  updateLegendValues();
   update3DHud();
   render3D();
 }
@@ -3861,6 +5290,24 @@ document.getElementById("btnResimRef").onclick = () => {
   const hasRef = !(state.meta && state.meta.has_ref === false);
   startResimulateRef(hasRef);
 };
+if (elBtnInspRebuildRef) {
+  elBtnInspRebuildRef.onclick = () => {
+    const hasRef = !(state.meta && state.meta.has_ref === false);
+    startResimulateRef(hasRef);
+  };
+}
+if (elTabOnlineBtn) elTabOnlineBtn.onclick = () => setActivePlotTab("online");
+if (elTabInspectorBtn) elTabInspectorBtn.onclick = () => setActivePlotTab("inspector");
+if (elChkInspPass1) {
+  elChkInspPass1.onchange = (e) => {
+    state.inspectorShowPass1 = !!e.target.checked;
+    const data = (state.inspectorSessionKey === state.sessionKey) ? state.inspectorData : null;
+    if (data && data.available) {
+      renderInspectorPlotHeaders(data);
+      drawInspectorPlots();
+    }
+  };
+}
 document.getElementById("btnResetOrig").onclick = restoreOriginal;
 
 document.getElementById("btnEqWin").onclick = () => {
@@ -3881,6 +5328,10 @@ document.querySelectorAll("[data-zoom]").forEach((btn) => {
   btn.onclick = () => zoomPreset(btn.getAttribute("data-zoom"));
 });
 
+document.getElementById("selRefVariant").onchange = (e) => {
+  state.refVariant = e.target.value;
+  if (state.activeRec) loadRecording(state.activeRec, { preserveWindow: true });
+};
 document.getElementById("selEngine").onchange = (e) => {
   const nextEng = (e.target.value === "java") ? "java" : "python";
   if (nextEng === state.engine) return;
@@ -3989,6 +5440,16 @@ window.addEventListener("resize", () => {
 // Boot
 bindPlotInteractions(elErrCanvas, false);
 bindPlotInteractions(elHmCanvas, true);
+bindInspectorCanvasInteractions(elInspCanvasPos, "pos");
+bindInspectorCanvasInteractions(elInspCanvasMount, "mount");
+bindInspectorCanvasInteractions(elInspCanvasYaw, "yaw");
+bindInspectorCanvasInteractions(elInspCanvasErr, "err");
+if (typeof ResizeObserver !== "undefined" && elInspPlotsWrap) {
+  const inspRO = new ResizeObserver(() => {
+    if (state.activePlotTab === "inspector") drawInspectorPlots();
+  });
+  inspRO.observe(elInspPlotsWrap);
+}
 sync3DToolbarUI();
 requestAnimationFrame(rafLoop);
 refreshRecordings(true).catch((err) => {
@@ -4458,7 +5919,7 @@ function createPuckPool(ledMat) {
     const g = new THREE.Group();
     const body = new THREE.Mesh(PUCK_BODY_GEO, puckDarkMat);
     const led = new THREE.Mesh(PUCK_LED_GEO, ledMat);
-    led.position.set(0, 0, -0.0095);
+    led.position.set(0, 0, 0.0095); // SlimeVR tracker housing front is local +Z.
     g.add(body);
     g.add(led);
     g.visible = false;
@@ -5710,8 +7171,9 @@ function renderSceneInner(st) {
         ? st.meta.slot_present
         : null;
       let tPtr = 0;
-      function updateStrapsFor(pucks, imuArr, bonesArr, quatsArr, xShift, yShift, colRGB) {
-        if (!imuArr) return;
+      function updateStrapsFor(pucks, imuArr, bonesArr, xShift, yShift, colRGB) {
+        const pcbQuats = st.data.pcb_quats;
+        if (!imuArr || !pcbQuats) return;
         for (let k = 0; k < 9; k++) {
           if (slotPresent ? !slotPresent[k] : (mode6t && (k === 1 || k === 7 || k === 8))) continue;
           const io = (idx * 9 + k) * 3;
@@ -5722,16 +7184,21 @@ function renderSceneInner(st) {
           const bi = SLOT_TO_BONE_9[k];
           const pk = pucks[k];
           pk.position.set(px, py, pz);
-          readQuat(quatsArr, idx, bi, pk.quaternion);
+          const qo = (idx * 9 + k) * 4;
+          pk.quaternion.fromArray(pcbQuats, qo);
+          if (!(pk.quaternion.lengthSq() > 0.25)) continue;
+          pk.quaternion.normalize();
           pk.visible = true;
 
           readBoneEndpoints(bonesArr, idx, bi, yFloor, xShift, _v0, _v1);
-          const mx = 0.5 * (_v0.x + _v1.x);
-          const my = 0.5 * (_v0.y + _v1.y) + yShift;
-          const mz = 0.5 * (_v0.z + _v1.z);
+          _v0.y += yShift;
+          _v1.y += yShift;
+          _v1.sub(_v0);
+          const along = _v6.subVectors(pk.position, _v0).dot(_v1) / Math.max(_v1.lengthSq(), 1e-12);
+          _v0.addScaledVector(_v1, THREE.MathUtils.clamp(along, 0, 1));
           if (tPtr < 20) {
             const o = tPtr * 6;
-            tetherPosArr[o + 0] = mx; tetherPosArr[o + 1] = my; tetherPosArr[o + 2] = mz;
+            tetherPosArr[o + 0] = _v0.x; tetherPosArr[o + 1] = _v0.y; tetherPosArr[o + 2] = _v0.z;
             tetherPosArr[o + 3] = px; tetherPosArr[o + 4] = py; tetherPosArr[o + 5] = pz;
             tetherColArr[o + 0] = colRGB[0]; tetherColArr[o + 1] = colRGB[1]; tetherColArr[o + 2] = colRGB[2];
             tetherColArr[o + 3] = colRGB[0]; tetherColArr[o + 4] = colRGB[1]; tetherColArr[o + 5] = colRGB[2];
@@ -5740,10 +7207,10 @@ function renderSceneInner(st) {
         }
       }
       if (showRefEff) {
-        updateStrapsFor(refPucks, st.data.ref_imu_pos, st.data.ref_bones, st.data.ref_quats, 0.0, activeAvatarDy, [0.22, 0.65, 0.95]);
+        updateStrapsFor(refPucks, st.data.ref_imu_pos, st.data.ref_bones, 0.0, activeAvatarDy, [0.22, 0.65, 0.95]);
       }
       if (st.showOn) {
-        updateStrapsFor(onPucks, st.data.on_imu_pos, st.data.on_bones, st.data.on_quats, effSplit, activeAvatarDy, [0.96, 0.52, 0.22]);
+        updateStrapsFor(onPucks, st.data.on_imu_pos, st.data.on_bones, effSplit, activeAvatarDy, [0.96, 0.52, 0.22]);
       }
       tetherGeo.attributes.position.needsUpdate = true;
       tetherGeo.attributes.color.needsUpdate = true;

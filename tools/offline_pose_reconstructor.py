@@ -21,18 +21,21 @@ Dependencies: Python stdlib + numpy + scipy + tools/read_highrate_rec.py + tools
 from __future__ import annotations
 
 import argparse
+import tempfile
 import hashlib
 import json
 import math
 import os
 import sys
 import time
+import warnings
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from scipy import linalg
 from scipy.interpolate import CubicSpline
+from scipy.spatial.transform import Rotation
 
 TOOLS_DIR = Path(__file__).resolve().parent
 PROJ_ROOT = TOOLS_DIR.parent
@@ -53,6 +56,7 @@ from forensic_reconstruct import (  # noqa: E402
     _normalize_vec,
     _smoothstep_np,
     _so3_interp_batch,
+    _solve_spatial_fg,
     _vec_from_to_rot,
     _woodbury_info_predict,
     apply_accel_polarity_corrections,
@@ -62,6 +66,7 @@ from forensic_reconstruct import (  # noqa: E402
     compute_smooth_spine_metrics,
     detect_accel_polarity_faults,
     geodesic_deg,
+    huber_2d_yaw_align,
     project_so3,
     q_to_mat,
     reconstruct_span,
@@ -75,7 +80,15 @@ from forensic_reconstruct import (  # noqa: E402
     zp_svf4,
 )
 
-REF_ALGO_VERSION = "ref_v3_2"
+from offline_attachment import (
+    NAMES as ATT_NAMES,
+    normalize_attachment_events,
+    resolve_attachment_events,
+    recover_attachments,
+)
+from offline_knee_attachment import infer_knee_twists
+
+REF_ALGO_VERSION = "ref_v4_1"
 DEFAULT_CACHE_DIR = PROJ_ROOT / "to_delete" / "ref_cache"
 
 # Full 18-bone/tracker output schema (zero SteamVR)
@@ -194,12 +207,12 @@ DEFAULT_DCS_PARAMS: dict[str, float] = {
 }
 
 
-def compute_ref_algo_hash() -> str:
+def _source_hash() -> str:
     """Compute SHA-256 of REF_ALGO_VERSION + permanent reference pipeline source files for cache versioning."""
     h = hashlib.sha256()
     h.update(REF_ALGO_VERSION.encode("ascii"))
     h.update(b"\0")
-    for fname in ("offline_pose_reconstructor.py", "forensic_reconstruct.py", "read_highrate_rec.py"):
+    for fname in ("offline_pose_reconstructor.py", "forensic_reconstruct.py", "read_highrate_rec.py", "offline_attachment.py", "offline_knee_attachment.py"):
         fpath = TOOLS_DIR / fname
         if fpath.is_file():
             h.update(fname.encode("ascii"))
@@ -207,6 +220,14 @@ def compute_ref_algo_hash() -> str:
             h.update(fpath.read_bytes())
             h.update(b"\0")
     return h.hexdigest()
+
+
+# Keep a running viewer bound to the code it actually imported.
+_LOADED_REF_HASH = _source_hash()
+
+
+def compute_ref_algo_hash() -> str:
+    return _LOADED_REF_HASH
 
 
 # ---------------------------------------------------------------------------
@@ -1285,6 +1306,8 @@ def load_calibrated_session(
             native_prior_segs.append(seg_i)
         seg_meta.append({
             "seg_idx": seg_i,
+            "reset_source": str(rst.get("source","")) if rst else "",
+            "geometry_reset": bool(rst and "proportion" in str(rst.get("source","")).lower()),
             "s0": int(s0),
             "s1": int(s1),
             "rc": rcv,
@@ -2218,11 +2241,9 @@ def _compute_dcs_accel_and_wobble(
         ok = fresh[:, p] & fresh[:, c]
         edge_res[:, ei] = np.where(ok, np.linalg.norm(aj_c - aj_p, axis=-1) / scale_t, 0.0)
 
-    u_ch_top = np.stack([
-        -u_arr[:, 1, 3],
-        bo["upperChestLength"] + bo["chestLength"] - u_arr[:, 1, 4],
-        -u_arr[:, 1, 5],
-    ], axis=-1)
+    # From the shared waist/chest joint up to the optical neck anchor.
+    u_ch_top = u_arr[:, 1, 3:].copy()
+    u_ch_top[:, 1] += bo["upperChestLength"] + bo["chestLength"]
     aj_ch_top = a_f[:, 2] + np.einsum("fij,fj->fi", k_f[:, 2], u_ch_top)
     edge_res[:, 9] = np.where(fresh[:, 2], np.linalg.norm(aj_ch_top - a_c7, axis=-1), 0.0)
     r_acc = _solve_star_node_acc_fault(edge_res, reg_lam=0.35, n_irls=12)
@@ -2861,6 +2882,225 @@ def _fit_piecewise_mount_track(
     return m_deg, t_mid, diff_raw_deg
 
 
+def _merge_time_windows(windows: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Sort and merge overlapping or touching [lo, hi] intervals."""
+    if not windows:
+        return []
+    ordered = sorted((float(lo), float(hi)) for lo, hi in windows if hi > lo)
+    if not ordered:
+        return []
+    merged: list[tuple[float, float]] = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        p_lo, p_hi = merged[-1]
+        if lo <= p_hi + 1e-6:
+            merged[-1] = (p_lo, max(p_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _fit_handling_aware_mount_track(
+    t_rel: np.ndarray,
+    t_obs_a: list[float],
+    m_obs_a: list[float],
+    s_obs_a: list[float],
+    t_obs_c: list[float],
+    m_obs_c: list[float],
+    s_obs_c: list[float],
+    t_obs_b: list[float],
+    m_obs_b: list[float],
+    s_obs_b: list[float],
+    is_torso: bool,
+    obs_win_step: float,
+    db_deg: float,
+    max_clamp_deg: float,
+    detect_twist: bool,
+    handling_windows: list[tuple[float, float]],
+    l_mount_cuts: list[float],
+) -> tuple[np.ndarray, list[float], list[tuple[float, float]], list[tuple[float, float]], bool, bool, bool]:
+    """Fit per-tracker axial mounting continuously across software resets, with smooth C1 cosine
+    ramps across this tracker's own physical handling intervals (never affecting other trackers).
+
+    Returns:
+      (m_deg, used_obs_t, blind_splits[(t_split, jump_deg)], seg_bounds, used_a, used_c, used_b)
+    """
+    n_sub = len(t_rel)
+    dur = float(t_rel[-1]) if n_sub > 0 else 0.0
+    m_zero = np.zeros(n_sub, dtype=np.float64)
+
+    # Build ordered transitions: (lo, hi, is_smooth_ramp)
+    smooth_wins = _merge_time_windows(handling_windows)
+    trans: list[tuple[float, float, bool]] = [(lo, hi, True) for lo, hi in smooth_wins]
+    for tc in sorted(set(float(v) for v in l_mount_cuts)):
+        if any(lo <= tc <= hi for lo, hi in smooth_wins):
+            continue
+        trans.append((tc, tc, False))
+    trans.sort(key=lambda item: (item[0], item[1]))
+
+    def _collect_segment_obs(lo_t: float, hi_t: float):
+        if is_torso:
+            pa = [
+                (t_v, m_v, s_v)
+                for t_v, m_v, s_v in zip(t_obs_a, m_obs_a, s_obs_a)
+                if lo_t <= t_v <= hi_t
+            ]
+            pc = [
+                (t_v, m_v, s_v)
+                for t_v, m_v, s_v in zip(t_obs_c, m_obs_c, s_obs_c)
+                if lo_t <= t_v <= hi_t
+            ]
+            ok_a = (len(pa) >= 3) and ((len(pa) * obs_win_step) >= 0.60)
+            ok_c = (len(pc) >= 10) and ((len(pc) * obs_win_step) >= 2.00)
+            if not (ok_a or ok_c):
+                return None, None, None, 0.0, False, False, False
+            pts: list[tuple[float, float, float]] = []
+            if ok_a:
+                pts.extend(pa)
+            if ok_c:
+                pts.extend(pc)
+            pts.sort(key=lambda x: x[0])
+            min_ev = 0.60 if ok_a else 2.00
+            return (
+                np.asarray([p[0] for p in pts], dtype=np.float64),
+                np.asarray([p[1] for p in pts], dtype=np.float64),
+                np.asarray([p[2] for p in pts], dtype=np.float64),
+                min_ev,
+                ok_a,
+                ok_c,
+                False,
+            )
+        pb = [
+            (t_v, m_v, s_v)
+            for t_v, m_v, s_v in zip(t_obs_b, m_obs_b, s_obs_b)
+            if lo_t <= t_v <= hi_t
+        ]
+        ok_b = (len(pb) >= 10) and ((len(pb) * obs_win_step) >= 2.00)
+        if not ok_b:
+            return None, None, None, 0.0, False, False, False
+        return (
+            np.asarray([p[0] for p in pb], dtype=np.float64),
+            np.asarray([p[1] for p in pb], dtype=np.float64),
+            np.asarray([p[2] for p in pb], dtype=np.float64),
+            2.00,
+            False,
+            False,
+            True,
+        )
+
+    # Fast path: no per-tracker handling windows or L_0 cuts -> single pooled fit over [0, dur]
+    if not trans:
+        t_obs, m_obs, s_obs, min_ev, ua, uc, ub = _collect_segment_obs(-1e9, 1e9)
+        if t_obs is None:
+            return m_zero, [], [], [(0.0, dur + 1e-3)], False, False, False
+        m_deg, t_spl, jump_deg = _fit_piecewise_mount_track(
+            t_rel,
+            t_obs,
+            m_obs,
+            s_obs,
+            obs_win_step,
+            db_deg=db_deg,
+            min_ev_s=min_ev,
+            max_clamp_deg=max_clamp_deg,
+            detect_twist=detect_twist,
+        )
+        splits = [(float(t_spl), float(jump_deg))] if t_spl is not None else []
+        bounds = [(0.0, float(t_spl)), (float(t_spl), dur + 1e-3)] if t_spl is not None else [(0.0, dur + 1e-3)]
+        return m_deg, t_obs.tolist(), splits, bounds, ua, uc, ub
+
+    # Partition [0, dur] into stationary intervals outside handling windows / L_0 cuts
+    n_seg = len(trans) + 1
+    seg_lo = [(-1e9 if j == 0 else trans[j - 1][1]) for j in range(n_seg)]
+    seg_hi = [(1e9 if j == n_seg - 1 else trans[j][0]) for j in range(n_seg)]
+    seg_vals: list[np.ndarray | None] = [None] * n_seg
+    seg_start_deg: list[float | None] = [None] * n_seg
+    seg_end_deg: list[float | None] = [None] * n_seg
+    seg_masks: list[np.ndarray] = []
+    used_obs_t: list[float] = []
+    blind_splits: list[tuple[float, float]] = []
+    bounds_out: list[tuple[float, float]] = []
+    any_a = False
+    any_c = False
+    any_b = False
+
+    for j in range(n_seg):
+        lo_t, hi_t = seg_lo[j], seg_hi[j]
+        if j == 0:
+            s_mask = t_rel <= hi_t
+        elif j == n_seg - 1:
+            s_mask = t_rel >= lo_t
+        else:
+            s_mask = (t_rel >= lo_t) & (t_rel <= hi_t)
+        seg_masks.append(s_mask)
+        t_obs, m_obs, s_obs, min_ev, ua, uc, ub = _collect_segment_obs(lo_t, hi_t)
+        if t_obs is None:
+            continue
+        any_a |= ua
+        any_c |= uc
+        any_b |= ub
+        used_obs_t.extend(t_obs.tolist())
+        t_eval = t_rel[s_mask] if np.any(s_mask) else np.array([max(0.0, lo_t)], dtype=np.float64)
+        m_seg, t_spl, jump_deg = _fit_piecewise_mount_track(
+            t_eval,
+            t_obs,
+            m_obs,
+            s_obs,
+            obs_win_step,
+            db_deg=db_deg,
+            min_ev_s=min_ev,
+            max_clamp_deg=max_clamp_deg,
+            detect_twist=detect_twist,
+        )
+        seg_vals[j] = m_seg
+        seg_start_deg[j] = float(m_seg[0])
+        seg_end_deg[j] = float(m_seg[-1])
+        b_lo = max(0.0, lo_t)
+        b_hi = min(dur + 1e-3, hi_t)
+        if t_spl is not None:
+            blind_splits.append((float(t_spl), float(jump_deg)))
+            bounds_out.append((b_lo, float(t_spl)))
+            bounds_out.append((float(t_spl), b_hi))
+        else:
+            bounds_out.append((b_lo, b_hi))
+
+    valid_js = [j for j in range(n_seg) if seg_vals[j] is not None]
+    if not valid_js:
+        return m_zero, [], [], [(0.0, dur + 1e-3)], False, False, False
+
+    # Unobserved stationary intervals inherit cleanly from their nearest observed neighbor
+    for j in range(n_seg):
+        if seg_vals[j] is not None:
+            continue
+        prev_js = [v for v in valid_js if v < j]
+        next_js = [v for v in valid_js if v > j]
+        if prev_js:
+            fill_deg = float(seg_end_deg[prev_js[-1]])
+        else:
+            fill_deg = float(seg_start_deg[next_js[0]])
+        cnt = int(np.sum(seg_masks[j]))
+        seg_vals[j] = np.full(max(1, cnt), fill_deg, dtype=np.float64)
+        seg_start_deg[j] = fill_deg
+        seg_end_deg[j] = fill_deg
+
+    m_out_k = np.zeros(n_sub, dtype=np.float64)
+    for j in range(n_seg):
+        s_mask = seg_masks[j]
+        if np.any(s_mask):
+            m_out_k[s_mask] = seg_vals[j]
+    for j, (lo_tr, hi_tr, is_smooth) in enumerate(trans):
+        v_left = float(seg_end_deg[j])
+        v_right = float(seg_start_deg[j + 1])
+        if is_smooth and hi_tr > lo_tr:
+            in_tr = (t_rel >= lo_tr) & (t_rel <= hi_tr)
+            if np.any(in_tr):
+                u = np.clip((t_rel[in_tr] - lo_tr) / max(hi_tr - lo_tr, 1e-6), 0.0, 1.0)
+                alpha = 0.5 - 0.5 * np.cos(math.pi * u)
+                m_out_k[in_tr] = v_left + alpha * (v_right - v_left)
+
+    if not bounds_out:
+        bounds_out = [(0.0, dur + 1e-3)]
+    return m_out_k, used_obs_t, blind_splits, bounds_out, any_a, any_c, any_b
+
+
 def _estimate_span_offline_mounting(
     ts_full: np.ndarray,
     ph_full: np.ndarray,
@@ -2880,6 +3120,8 @@ def _estimate_span_offline_mounting(
     detect_twist: bool,
     y_floor_m: float | None = None,
     expected_body_height_m: float = 1.60,
+    handling_windows_by_k: dict[int, list[tuple[float, float]]] | None = None,
+    l_mount_cuts_by_k: dict[int, list[float]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
     """Non-causal coupled Cue A (bends) + Cue C (walk torso) + Cue B (indoor walk legs) mounting estimator."""
     n_sub = len(ts_full)
@@ -2988,6 +3230,22 @@ def _estimate_span_offline_mounting(
     for k in range(3, 7):
         hit_l = (~tk_ok[:, k]) | (om_mag_deg[:, k] > 520.0) | (edge_diff_deg[:, k] > 550.0) | (om_hf_deg[:, k] > 350.0)
         poked[:, k] = _dilate_mask(hit_l, half_poke_fr)
+
+    # Mask per-tracker physical handling windows out of ONLY that tracker's mounting observations
+    in_handle_full = np.zeros((n_sub, 7), dtype=bool)
+    if handling_windows_by_k:
+        for k, wins in handling_windows_by_k.items():
+            if not (0 <= k < 7) or not wins:
+                continue
+            h_50 = np.zeros(ns, dtype=bool)
+            for lo_r, hi_r in wins:
+                h_50 |= (ts >= lo_r) & (ts <= hi_r)
+                in_handle_full[:, k] |= (t_rel >= lo_r) & (t_rel <= hi_r)
+            if k < 3:
+                poked_a[:, k] |= h_50
+                poked_c[:, k] |= h_50
+            else:
+                poked[:, k] |= h_50
 
     # Centered zero-phase HMD velocity & turn rate over +-0.20 s
     h_lag = max(1, int(round(0.20 / max(float(np.median(dts)), 1e-3))))
@@ -3398,9 +3656,9 @@ def _estimate_span_offline_mounting(
                         obs_mask_b[mark_sl & b_valid[:, k], k], snr_b
                     )
 
-    # Pool clean windows per tracker with Cauchy IRLS & check mid-span twist splits
+    # Pool clean windows per tracker with Cauchy IRLS & smooth handling-window ramps
     mount_shifts: list[dict[str, Any]] = []
-    split_times_k: dict[int, float | None] = {}
+    seg_bounds_k: dict[int, list[tuple[float, float]]] = {}
     frame_map = np.clip((np.arange(n_sub) + stride // 2) // stride, 0, ns - 1)
     obs_t_used: list[list[float]] = [[] for _ in range(7)]
     obs_mask_50_used = np.zeros((ns, 7), dtype=np.float64)
@@ -3408,51 +3666,48 @@ def _estimate_span_offline_mounting(
     for k in range(7):
         if (not slot_present[k]) or (mode_6t and k == 1):
             continue
-        if k < 3:
-            ok_a = (len(obs_t_a[k]) >= 3) and ((len(obs_t_a[k]) * obs_win_step) >= 0.60)
-            ok_c = (len(obs_t_c[k]) >= 10) and ((len(obs_t_c[k]) * obs_win_step) >= 2.00)
-            if not (ok_a or ok_c):
-                continue
-            pts_k: list[tuple[float, float, float]] = []
-            if ok_a:
-                pts_k.extend(zip(obs_t_a[k], obs_m_a[k], obs_s_a[k]))
-                obs_mask_50_used[:, k] = np.maximum(obs_mask_50_used[:, k], obs_mask_a[:, k])
-            if ok_c:
-                pts_k.extend(zip(obs_t_c[k], obs_m_c[k], obs_s_c[k]))
-                obs_mask_50_used[:, k] = np.maximum(obs_mask_50_used[:, k], obs_mask_c[:, k])
-            pts_k.sort(key=lambda x: x[0])
-            t_obs_k = np.asarray([p[0] for p in pts_k], dtype=np.float64)
-            m_obs_k = np.asarray([p[1] for p in pts_k], dtype=np.float64)
-            s_obs_k = np.asarray([p[2] for p in pts_k], dtype=np.float64)
-            db_use = 0.0
-            min_ev = 0.60 if ok_a else 2.00
-        else:
-            if (len(obs_t_b[k]) < 10) or ((len(obs_t_b[k]) * obs_win_step) < 2.00):
-                continue
-            t_obs_k = np.asarray(obs_t_b[k], dtype=np.float64)
-            m_obs_k = np.asarray(obs_m_b[k], dtype=np.float64)
-            s_obs_k = np.asarray(obs_s_b[k], dtype=np.float64)
-            obs_mask_50_used[:, k] = obs_mask_b[:, k]
-            db_use = 5.5 if k in (3, 4) else 10.0
-            min_ev = 2.00
+        is_torso = k < 3
+        db_use = 0.0 if is_torso else (5.5 if k in (3, 4) else 10.0)
+        wins_k = handling_windows_by_k.get(k, []) if handling_windows_by_k else []
+        cuts_k = l_mount_cuts_by_k.get(k, []) if l_mount_cuts_by_k else []
 
-        obs_t_used[k] = t_obs_k.tolist()
-        m_deg_k, t_split_rel, jump_deg = _fit_piecewise_mount_track(
+        m_deg_k, t_used_k, blind_splits_k, bounds_k, ua_k, uc_k, ub_k = _fit_handling_aware_mount_track(
             t_rel,
-            t_obs_k,
-            m_obs_k,
-            s_obs_k,
-            obs_win_step,
+            obs_t_a[k] if is_torso else [],
+            obs_m_a[k] if is_torso else [],
+            obs_s_a[k] if is_torso else [],
+            obs_t_c[k] if is_torso else [],
+            obs_m_c[k] if is_torso else [],
+            obs_s_c[k] if is_torso else [],
+            obs_t_b[k] if not is_torso else [],
+            obs_m_b[k] if not is_torso else [],
+            obs_s_b[k] if not is_torso else [],
+            is_torso=is_torso,
+            obs_win_step=obs_win_step,
             db_deg=db_use,
-            min_ev_s=min_ev,
             max_clamp_deg=30.0,
             detect_twist=detect_twist,
+            handling_windows=wins_k,
+            l_mount_cuts=cuts_k,
         )
-        split_times_k[k] = t_split_rel
+        if not t_used_k:
+            continue
+        if is_torso:
+            if ua_k:
+                obs_mask_50_used[:, k] = np.maximum(obs_mask_50_used[:, k], obs_mask_a[:, k])
+            if uc_k:
+                obs_mask_50_used[:, k] = np.maximum(obs_mask_50_used[:, k], obs_mask_c[:, k])
+        elif ub_k:
+            obs_mask_50_used[:, k] = obs_mask_b[:, k]
+
+        obs_t_used[k] = t_used_k
+        seg_bounds_k[k] = bounds_k
         m_out[:, k] = m_deg_k
         obs_k_full = obs_mask_50_used[frame_map, k]
-        obs_k_full *= (fresh_full[:, k] & (~bad_full) & (~pause_full) & (~dead_post_full)).astype(np.float64)
-        if t_split_rel is not None:
+        obs_k_full *= (
+            fresh_full[:, k] & (~bad_full) & (~pause_full) & (~dead_post_full) & (~in_handle_full[:, k])
+        ).astype(np.float64)
+        for t_split_rel, jump_deg in blind_splits_k:
             in_tw = np.abs(t_rel - t_split_rel) <= 4.0
             obs_k_full[in_tw] *= 0.25
             mount_shifts.append({
@@ -3476,8 +3731,7 @@ def _estimate_span_offline_mounting(
             continue
         # Validate thigh mounting against flexed-knee valgus/varus roll
         if np.any(np.abs(m_out[:, th_k]) > 5.5) and len(obs_t_used[th_k]) > 0:
-            t_spl = split_times_k.get(th_k)
-            bounds = [(0.0, t_spl), (t_spl, float(t_rel[-1]) + 1e-3)] if t_spl is not None else [(0.0, float(t_rel[-1]) + 1e-3)]
+            bounds = seg_bounds_k.get(th_k, [(0.0, float(t_rel[-1]) + 1e-3)])
             rb_50, pb_50, _ = relative_rpy_deg(ri[:, th_k], ri[:, sh_k])
             for p_lo, p_hi in bounds:
                 p_mask_full = (t_rel >= p_lo) & (t_rel < p_hi)
@@ -3502,8 +3756,7 @@ def _estimate_span_offline_mounting(
 
         # Validate shin mounting against calm standing vs brisk walking knee yaw (rejects dynamic duck-foot)
         if np.any(np.abs(m_out[:, sh_k]) > 5.0) and len(obs_t_used[sh_k]) > 0:
-            t_spl = split_times_k.get(sh_k)
-            bounds = [(0.0, t_spl), (t_spl, float(t_rel[-1]) + 1e-3)] if t_spl is not None else [(0.0, float(t_rel[-1]) + 1e-3)]
+            bounds = seg_bounds_k.get(sh_k, [(0.0, float(t_rel[-1]) + 1e-3)])
             ky_50 = np.degrees(wrap_rad(oy[:, sh_k] - oy[:, th_k]))
             for p_lo, p_hi in bounds:
                 p_mask_full = (t_rel >= p_lo) & (t_rel < p_hi)
@@ -3535,8 +3788,10 @@ def _estimate_offline_mounting(
     stand_hmd_y: float,
     detect_strap_shifts: bool = True,
     y_floor_m: float | None = None,
+    attachment_events: list[dict[str, Any]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
-    """Solve non-causal clean-window mounting angles & observability masks for torso/legs (0..6) across mounting epochs."""
+    """Solve non-causal clean-window mounting angles & observability masks for torso/legs (0..6)
+    continuously across software resets, with per-tracker smooth ramps across handling windows."""
     n = int(sess["n"])
     t = sess["t"]
     ph = sess["ph"]
@@ -3552,20 +3807,25 @@ def _estimate_offline_mounting(
     pause_all = sess["raw"]["pause_tracking"].astype(bool)
     dead_post_all = post_is_sit | post_is_kneel | post_is_lie
 
-    # Pool across yaw-reset segments; start a new epoch only on mounting/full reset or strap shift
-    epochs: list[dict[str, int]] = []
+    t0 = float(t[0]) if n > 0 else 0.0
+    handling_windows_by_k: dict[int, list[tuple[float, float]]] = {}
+    for ev in normalize_attachment_events(attachment_events):
+        k = ATT_NAMES.index(ev["tracker"])
+        if 0 <= k < 7:
+            handling_windows_by_k.setdefault(k, []).append((float(ev["start_s"]) - t0, float(ev["end_s"]) - t0))
+
+    # Only cut an individual tracker k if its OWN software mounting matrix L_0 jumped (> 2 deg)
+    # across a reset boundary (never split globally on proportion/yaw/mounting resets or strap shifts).
+    l_mount_cuts_by_k: dict[int, list[float]] = {}
     for sp in sub_spans:
-        s0, s1 = int(sp["s0"]), int(sp["s1"])
-        new_ep = (
-            (not epochs)
-            or (s0 != epochs[-1]["s1"])
-            or (sp["reset_type"] in ("mounting", "full"))
-            or (sp["split_kind"] == "post_strap_shift")
-        )
-        if new_ep:
-            epochs.append({"s0": s0, "s1": s1, "rc": int(sp["rc"])})
-        else:
-            epochs[-1]["s1"] = s1
+        s0 = int(sp["s0"])
+        if s0 <= 0 or s0 >= n:
+            continue
+        for k in range(7):
+            if not slot_present[k] or (mode_6t and k == 1):
+                continue
+            if float(geodesic_deg(sess["L_mount"][s0 - 1, k], sess["L_mount"][s0, k])) > 2.0:
+                l_mount_cuts_by_k.setdefault(k, []).append(float(t[s0] - t0))
 
     m_ref_deg = np.zeros((n, 9), dtype=np.float64)
     obs_mount_clean = np.zeros((n, 9), dtype=np.float64)
@@ -3579,41 +3839,41 @@ def _estimate_offline_mounting(
         2.20,
     ))
 
-    for ep in epochs:
-        s0, s1 = ep["s0"], ep["s1"]
-        m_sub, obs_sub, sp_shifts = _estimate_span_offline_mounting(
-            t[s0:s1],
-            ph[s0:s1],
-            rh[s0:s1],
-            R_aligned[s0:s1],
-            aw_aligned[s0:s1],
-            fresh_raw[s0:s1],
-            nat_ok_all[s0:s1],
-            pause_all[s0:s1],
-            bad_global[s0:s1],
-            dead_post_all[s0:s1],
-            obs_yaw_full[s0:s1],
-            sig_yaw_full[s0:s1],
-            slot_present,
-            mode_6t,
-            stand_hmd_y,
-            detect_twist=detect_strap_shifts,
-            y_floor_m=y_floor_m,
-            expected_body_height_m=exp_body_h,
-        )
-        m_ref_deg[s0:s1, :7] = m_sub
-        obs_mount_clean[s0:s1, :7] = obs_sub
+    m_sub, obs_sub, sp_shifts = _estimate_span_offline_mounting(
+        t,
+        ph,
+        rh,
+        R_aligned,
+        aw_aligned,
+        fresh_raw,
+        nat_ok_all,
+        pause_all,
+        bad_global,
+        dead_post_all,
+        obs_yaw_full,
+        sig_yaw_full,
+        slot_present,
+        mode_6t,
+        stand_hmd_y,
+        detect_twist=detect_strap_shifts,
+        y_floor_m=y_floor_m,
+        expected_body_height_m=exp_body_h,
+        handling_windows_by_k=handling_windows_by_k,
+        l_mount_cuts_by_k=l_mount_cuts_by_k,
+    )
+    m_ref_deg[:, :7] = m_sub
+    obs_mount_clean[:, :7] = obs_sub
 
-        for sh in sp_shifts:
-            t_ev = float(t[s0] + sh["t_rel_s"])
-            idx_ev = int(np.searchsorted(t, t_ev, side="left"))
-            rc_ev = int(sess["rc"][min(n - 1, max(0, idx_ev))])
-            shift_events.append({
-                "t_s": t_ev,
-                "rc": rc_ev,
-                "kind": f"mount_twist_{sh['tracker_name']}",
-                "score": sh["jump_deg"],
-            })
+    for sh in sp_shifts:
+        t_ev = float(t0 + sh["t_rel_s"])
+        idx_ev = int(np.searchsorted(t, t_ev, side="left"))
+        rc_ev = int(sess["rc"][min(n - 1, max(0, idx_ev))])
+        shift_events.append({
+            "t_s": t_ev,
+            "rc": rc_ev,
+            "kind": f"mount_twist_{sh['tracker_name']}",
+            "score": sh["jump_deg"],
+        })
 
     if mode_6t:
         obs_mount_clean[:, 1] = 0.0
@@ -3646,6 +3906,48 @@ def _marginal_info_and_var(L: np.ndarray, eps: float = 1e-6) -> tuple[np.ndarray
     return info, var
 
 
+def _detect_boundary_imu_breaks(
+    sess: dict[str, Any],
+    b_pre: int,
+    b_post: int,
+) -> np.ndarray:
+    """Return per-tracker bool mask where physical IMU raw orientation continuity broke across b_pre -> b_post."""
+    breaks = np.zeros(9, dtype=bool)
+    n = int(sess["n"])
+    if b_pre < 0 or b_post >= n or b_pre >= b_post:
+        return breaks
+    t = sess["t"]
+    r_raw = sess.get("r_raw")
+    raw = sess.get("raw") or {}
+    imu_conn = raw.get("imu_connected")
+    if r_raw is None or imu_conn is None:
+        return breaks
+    slot_present = sess["slot_present"]
+    imu_conn_b = np.asarray(imu_conn, dtype=bool)
+    lo_search = int(np.searchsorted(t, float(t[b_pre]) - 2.0, side="left"))
+    hi_search = int(np.searchsorted(t, float(t[b_post]) + 2.0, side="right"))
+
+    for k in range(9):
+        if not slot_present[k]:
+            continue
+        pre_ok = np.flatnonzero(imu_conn_b[lo_search:b_pre + 1, k])
+        post_ok = np.flatnonzero(imu_conn_b[b_post:hi_search, k])
+        if len(pre_ok) == 0 or len(post_ok) == 0:
+            breaks[k] = True
+            continue
+        i_pre = lo_search + int(pre_ok[-1])
+        i_post = b_post + int(post_ok[0])
+        dt_b = max(0.005, float(t[i_post] - t[i_pre]))
+        # Sustained disconnect (> 1.0 s) across boundary indicates potential IMU reboot
+        if dt_b > 1.0 and not bool(np.all(imu_conn_b[i_pre:i_post + 1, k])):
+            breaks[k] = True
+            continue
+        ang_jump_deg = float(geodesic_deg(r_raw[i_pre, k], r_raw[i_post, k]))
+        if ang_jump_deg > max(15.0, 1200.0 * dt_b):
+            breaks[k] = True
+    return breaks
+
+
 def _compute_robust_continuity_Q(
     mu_pre_rad: np.ndarray,
     L_pre: np.ndarray,
@@ -3655,8 +3957,16 @@ def _compute_robust_continuity_Q(
     dt_gap_s: float,
     step_active: bool,
     l_mount_diff_deg: np.ndarray | None = None,
+    imu_break_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Compute diagonal Cauchy + Bayesian-mixture continuity covariance across a pure yaw reset."""
+    """Compute diagonal Cauchy + Bayesian-mixture continuity covariance across a software reset.
+
+    Software resets (yaw, mounting, full, proportion) preserve physical r_raw continuity,
+    so a_w_0 = Ry(psi) @ a_raw shifts by exact delta_hw regardless of L_0 changes.
+    Only an actual per-tracker IMU disconnect/reboot (imu_break_mask[k]) forces slip_var;
+    otherwise the Cauchy + Bayesian slip mixture evaluates kinematic continuity per tracker.
+    """
+    _ = l_mount_diff_deg
     qv = _YAW_Q_ACT_VAR if step_active else _YAW_Q_DEAD_VAR
     dt_clamped = min(300.0, max(0.0, float(dt_gap_s)))
     q_in_var = (_YAW_CONT_SIGMA_DEG * DEG2RAD) ** 2 + qv * dt_clamped
@@ -3672,7 +3982,7 @@ def _compute_robust_continuity_Q(
     q_diag = np.full(9, q_in_var, dtype=np.float64)
 
     for k in range(9):
-        if l_mount_diff_deg is not None and float(l_mount_diff_deg[k]) >= 5.0:
+        if imu_break_mask is not None and bool(imu_break_mask[k]):
             q_diag[k] = slip_var
             continue
         if not both_obs[k]:
@@ -3725,12 +4035,11 @@ def _fuse_fb_smooth_chain(
 
 
 def _group_yaw_reset_chains(sub_spans: list[dict[str, Any]]) -> list[list[int]]:
-    """Group contiguous sub-spans across pure yaw resets; hard-split on full/mounting/strap_shift."""
+    """Group all contiguous software-reset spans into one continuous physical chain."""
     chains: list[list[int]] = []
     for i, sp in enumerate(sub_spans):
         is_yaw_cont = (
             bool(chains)
-            and (sp["reset_type"] == "yaw")
             and (sp["split_kind"] != "post_strap_shift")
             and (int(sp["s0"]) == int(sub_spans[chains[-1][-1]]["s1"]))
         )
@@ -3795,6 +4104,7 @@ def _smooth_yaw_reset_chain(
 
     delta_hw_list: list[np.ndarray] = []
     l_diff_list: list[np.ndarray] = []
+    imu_break_list: list[np.ndarray] = []
     for r in range(S - 1):
         b_pre = int(chain_spans[r]["s1"]) - 1
         b_post = int(chain_spans[r + 1]["s0"])
@@ -3803,6 +4113,7 @@ def _smooth_yaw_reset_chain(
             [float(geodesic_deg(L_arr[b_pre, k], L_arr[b_post, k])) for k in range(9)],
             dtype=np.float64,
         ))
+        imu_break_list.append(_detect_boundary_imu_breaks(sess, b_pre, b_post))
 
     first_is_reset = (
         chain_spans[0]["reset_type"] in ("mounting", "full")
@@ -3830,7 +4141,7 @@ def _smooth_yaw_reset_chain(
                 r = s - 1
                 mu_pre = wrap_rad(mu_f_all[s - 1][-1] - delta_hw_list[r])
                 L_pre = _woodbury_info_predict(L_f_all[s - 1][-1], Q_robs[r])
-                cur_mu, cur_L = _assimilate_info_linear(mu_pre, L_pre, np.zeros(9, dtype=np.float64), L_rst_use)
+                cur_mu, cur_L = _assimilate_info_linear(mu_pre, L_pre, np.zeros(9, dtype=np.float64), L_rst_use if chain_spans[s]["mount_src"].startswith("explicit_") else np.zeros_like(L_rst_use))
 
             for m in range(M):
                 if m > 0:
@@ -3864,7 +4175,7 @@ def _smooth_yaw_reset_chain(
             else:
                 r = s
                 nxt_mu_wp, nxt_L_wp = _assimilate_info_linear(
-                    mu_b_all[s + 1][0], L_b_all[s + 1][0], np.zeros(9, dtype=np.float64), L_rst_use
+                    mu_b_all[s + 1][0], L_b_all[s + 1][0], np.zeros(9, dtype=np.float64), L_rst_use if chain_spans[s+1]["mount_src"].startswith("explicit_") else np.zeros_like(L_rst_use)
                 )
                 cur_mu = wrap_rad(nxt_mu_wp + delta_hw_list[r])
                 cur_L = _woodbury_info_predict(nxt_L_wp, Q_robs[r])
@@ -3899,6 +4210,7 @@ def _smooth_yaw_reset_chain(
             mu_fk0[r][-1], L_fk0[r][-1],
             post_kin0[r][0], post_kin0[r][1],
             delta_hw_list[r], dt_gap, act_b, l_diff_list[r],
+            imu_break_mask=imu_break_list[r],
         ))
 
     # Pass 2 chained pure-kinematic Q_rob refinement across multi-reset sessions
@@ -3911,6 +4223,7 @@ def _smooth_yaw_reset_chain(
             mu_fk1[r][-1], L_fk1[r][-1],
             post_kin1[r][0], post_kin1[r][1],
             delta_hw_list[r], dt_gap, act_b, l_diff_list[r],
+            imu_break_mask=imu_break_list[r],
         ))
 
     mu_f_all, L_f_all, mu_bp_all, L_bp_all, _ = _run_unified_fb(Q_rob_2, use_reset_prior=True)
@@ -3933,6 +4246,7 @@ _ARM_HMM_D_SPAN_MIN_M = 0.08         # min d_max - d_min radial yaw modulation (
 _ARM_HMM_D_REACH_MARGIN_M = 0.03     # max allowable reach overshoot/undershoot vs d_eff (m)
 _ARM_HMM_CAUCHY_DELTA_M = 0.055      # per-frame robust Cauchy residual scale (m)
 _ARM_HMM_SIGMA_GEOM_M = 0.040        # scapular protraction + shoulder FK modeling std (m)
+_ARM_HMM_SIGMA_D_MARG_M = 0.035      # posture-dependent d_eff + wrist-flexion + protraction marginalization std (m)
 _ARM_HMM_TAU_CORR_S = 8.0            # shoulder-posture correlation time (s) -> w_max_bin = 1.0
 _ARM_HMM_Q_DEG_RT_S = 0.30           # uniform IMU yaw random walk (deg/sqrt(s))
 _ARM_HMM_RST_CONT_SIG_DEG = 0.50     # reset boundary continuity std (deg)
@@ -4188,8 +4502,32 @@ def _build_arm_bin_logliks(
     d_eff: float,
     cos_g: np.ndarray,
     sin_g: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build non-overlapping dt_bin Cauchy log-likelihood matrix (M_b, K) with physical bent-elbow gating."""
+    apply_chain_schur: bool = True,
+    return_schur: bool = False,
+) -> tuple[Any, ...]:
+    """Build non-overlapping dt_bin Cauchy log-likelihood matrix (M_b, K) with two-level
+    exact forearm-sphere leverage + Schur d_eff-marginalization.
+
+    For each bin b at conditional MAP phi_map, the exact 2x2 Gauss-Newton Fisher matrix
+    for (phi, d_eff) uses J_i = dd_i/dphi = (l_ua / d_i) * (A_i sin(phi) - B_i cos(phi))
+    and Cauchy IRLS weights w_i = 1 / (1 + (r_i / delta)^2):
+      I_pp = c_b * sum(w_i * J_i^2),  I_pd = -c_b * sum(w_i * J_i),  I_dd = c_b * sum(w_i).
+
+    Level 1 (local posture-bout Schur, +/-20 s window of consistent |dphi_map| <= 15 deg):
+      P_pp, P_pd, P_dd = sum over local consistent window
+      sch_loc[b] = 1 - P_pd^2 / (P_pp * P_dd)
+      alpha_loc[b] = (sch_loc[b] * P_dd + tau_d) / (P_dd + tau_d)
+    Diverse local windows keep alpha_loc ~ 0.7..1.0 while sustained narrow-cone bouts
+    are cleanly down-weighted without dividing tau_d by total chain length.
+
+    Level 2 (global chain/span Schur cap, zero double-shrink):
+      S_pp, S_pd, S_dd = sum over chain (or span when standalone)
+      alpha_chain = (sch_chain * S_dd + tau_d) / (S_dd + tau_d)
+      g_scale = min(1.0, alpha_chain / mean_Ipp(alpha_loc))
+      alpha[b] = alpha_loc[b] * g_scale
+    Purely collinear sessions (sch_chain -> 0) cannot beat |dphi/dd| * sigma_d_marg
+    regardless of duration, while diverse sessions (sch_chain high) keep g_scale = 1.0.
+    """
     t_sub = arm_data["t_sub"]
     dur = float(t_sub[-1] - t_sub[0]) if len(t_sub) >= 2 else 0.0
     dt_bin = _ARM_HMM_DT_BIN_S
@@ -4201,8 +4539,20 @@ def _build_arm_bin_logliks(
     w_eff = np.zeros(n_bins, dtype=np.float64)
     n_valid_b = np.zeros(n_bins, dtype=np.int32)
     idx_valid = np.empty(0, dtype=np.int64)
+    sch_eff = np.zeros(n_bins, dtype=np.float64)
+    alpha_loc = np.zeros(n_bins, dtype=np.float64)
+    alpha_arr = np.zeros(n_bins, dtype=np.float64)
+    I_pp = np.zeros(n_bins, dtype=np.float64)
+    I_pd = np.zeros(n_bins, dtype=np.float64)
+    I_dd = np.zeros(n_bins, dtype=np.float64)
+    phi_map_b = np.zeros(n_bins, dtype=np.float64)
 
     if not arm_data["valid"]:
+        if return_schur:
+            return t_b, ll, w_eff, n_valid_b, idx_valid, {
+                "sch_eff": sch_eff, "alpha_loc": alpha_loc, "alpha": alpha_arr,
+                "g_scale": 1.0, "I_pp": I_pp, "I_pd": I_pd, "I_dd": I_dd, "w_raw": w_eff.copy(),
+            }
         return t_b, ll, w_eff, n_valid_b, idx_valid
 
     t_h = arm_data["t_h"]
@@ -4222,6 +4572,11 @@ def _build_arm_bin_logliks(
 
     idx_g = np.where(ok_geom)[0]
     if len(idx_g) == 0:
+        if return_schur:
+            return t_b, ll, w_eff, n_valid_b, idx_valid, {
+                "sch_eff": sch_eff, "alpha_loc": alpha_loc, "alpha": alpha_arr,
+                "g_scale": 1.0, "I_pp": I_pp, "I_pd": I_pd, "I_dd": I_dd, "w_raw": w_eff.copy(),
+            }
         return t_b, ll, w_eff, n_valid_b, idx_valid
 
     idx_valid = arm_data["idx_h"][idx_g]
@@ -4232,8 +4587,10 @@ def _build_arm_bin_logliks(
 
     delta = _ARM_HMM_CAUCHY_DELTA_M
     inv_d2 = 1.0 / (delta * delta)
-    inv_2sig2 = 0.5 / (_ARM_HMM_SIGMA_GEOM_M ** 2)
+    sig_g2 = _ARM_HMM_SIGMA_GEOM_M ** 2
+    inv_2sig2 = 0.5 / sig_g2
     w_max_bin = dt_bin / _ARM_HMM_TAU_CORR_S
+    phis_grid = np.arctan2(sin_g, cos_g)
 
     b_ids = np.clip(np.searchsorted(t_edges, t_g, side="right") - 1, 0, n_bins - 1)
     fs_est = max(20.0, len(t_sub) / max(dur, 1.0))
@@ -4241,6 +4598,7 @@ def _build_arm_bin_logliks(
 
     starts = np.searchsorted(b_ids, np.arange(n_bins), side="left")
     ends = np.searchsorted(b_ids, np.arange(n_bins), side="right")
+    w_raw = np.zeros(n_bins, dtype=np.float64)
     for b in range(n_bins):
         i0, i1 = int(starts[b]), int(ends[b])
         cnt = i1 - i0
@@ -4248,19 +4606,72 @@ def _build_arm_bin_logliks(
             continue
         st = max(1, cnt // 60)
         sl = slice(i0, i1, st)
+        A_sl = A_g[sl]
+        B_sl = B_g[sl]
+        C_sl = C_g[sl]
         dist = np.sqrt(
-            np.maximum(1e-12, C_g[sl, None] - (2.0 * l_ua) * (A_g[sl, None] * cos_g[None, :] + B_g[sl, None] * sin_g[None, :]))
+            np.maximum(1e-12, C_sl[:, None] - (2.0 * l_ua) * (A_sl[:, None] * cos_g[None, :] + B_sl[:, None] * sin_g[None, :]))
         )
         r = dist - d_eff
         rho = (delta * delta) * np.log1p((r * r) * inv_d2)
         e_b = np.mean(rho, axis=0)
         wb = w_max_bin * min(1.0, cnt / n_full_bin)
         ll_b = -wb * inv_2sig2 * e_b
-        ll_b -= float(np.max(ll_b))
+        k_map = int(np.argmax(ll_b))
+        ll_b -= float(ll_b[k_map])
         ll[b] = ll_b
-        w_eff[b] = wb
+        w_raw[b] = wb
         n_valid_b[b] = cnt
+        phi_map_b[b] = float(phis_grid[k_map])
 
+        # Exact 2x2 Gauss-Newton Fisher matrix for (phi, d_eff) at bin conditional MAP
+        d_map = dist[:, k_map]
+        r_map = d_map - d_eff
+        w_c = 1.0 / (1.0 + (r_map * r_map) * inv_d2)
+        J_phi = (l_ua / np.maximum(d_map, 0.05)) * (A_sl * sin_g[k_map] - B_sl * cos_g[k_map])
+        c_b = wb / (max(len(d_map), 1) * sig_g2)
+        I_pp[b] = c_b * float(np.sum(w_c * J_phi * J_phi))
+        I_pd[b] = -c_b * float(np.sum(w_c * J_phi))
+        I_dd[b] = c_b * float(np.sum(w_c))
+
+    # Level 1: Local posture-bout Schur marginalization (+/-20 s consistent window, no /w_tot)
+    tau_d_loc = 1.0 / (_ARM_HMM_SIGMA_D_MARG_M ** 2)
+    act_mask = (w_raw > 0.0) & (I_pp > 1e-12) & (I_dd > 1e-12)
+    for b in range(n_bins):
+        if not act_mask[b]:
+            continue
+        dphi_deg = np.abs(wrap_deg((phi_map_b - phi_map_b[b]) * RAD2DEG))
+        m_win = act_mask & (np.abs(t_b - t_b[b]) <= 20.0) & (dphi_deg <= 15.0)
+        pp_w = float(np.sum(I_pp[m_win]))
+        pd_w = float(np.sum(I_pd[m_win]))
+        dd_w = float(np.sum(I_dd[m_win]))
+        sch_loc = float(np.clip(1.0 - (pd_w * pd_w) / max(pp_w * dd_w, 1e-18), 0.0, 1.0))
+        al_loc = float(np.clip((sch_loc * dd_w + tau_d_loc) / max(dd_w + tau_d_loc, 1e-12), 0.0, 1.0))
+        sch_eff[b] = sch_loc
+        alpha_loc[b] = al_loc
+
+    # Level 2: Global span-level Schur calibration when called standalone (multi-span chains
+    # apply this exact same calibration across the full chain in _solve_arm_controller_yaw_chains).
+    g_scale = 1.0
+    if apply_chain_schur and np.any(act_mask):
+        S_pp = float(np.sum(I_pp[act_mask]))
+        S_pd = float(np.sum(I_pd[act_mask]))
+        S_dd = float(np.sum(I_dd[act_mask]))
+        sch_glob = float(np.clip(1.0 - (S_pd * S_pd) / max(S_pp * S_dd, 1e-18), 0.0, 1.0))
+        al_glob = (sch_glob * S_dd + tau_d_loc) / max(S_dd + tau_d_loc, 1e-12)
+        mean_al_loc = float(np.sum(alpha_loc[act_mask] * I_pp[act_mask])) / max(S_pp, 1e-12)
+        g_cap = 1.5 if sch_glob >= 0.50 else 1.0
+        g_scale = float(min(g_cap, al_glob / max(mean_al_loc, 1e-6)))
+
+    alpha_arr = np.minimum(1.0, alpha_loc * g_scale)
+    ll *= alpha_arr[:, None]
+    w_eff = w_raw * alpha_arr
+
+    if return_schur:
+        return t_b, ll, w_eff, n_valid_b, idx_valid, {
+            "sch_eff": sch_eff, "alpha_loc": alpha_loc, "alpha": alpha_arr,
+            "g_scale": g_scale, "I_pp": I_pp, "I_pd": I_pd, "I_dd": I_dd, "w_raw": w_raw,
+        }
     return t_b, ll, w_eff, n_valid_b, idx_valid
 
 
@@ -4275,14 +4686,35 @@ def _run_arm_hmm_chain_1d(
     S = len(seg_bins)
     K = len(phis)
     q_rad = _ARM_HMM_Q_DEG_RT_S * DEG2RAD
-    dt_bin = _ARM_HMM_DT_BIN_S
-    k_step = _make_wrapped_gaussian_kernel(K, 0.0, q_rad * math.sqrt(dt_bin))
-
     sig_rst = _ARM_HMM_RST_PRIOR_SIG_DEG * DEG2RAD
     lp_rst = -0.5 * (phis / sig_rst) ** 2
     lp_rst -= _logsumexp_1d(lp_rst)
     lp_unif = np.full(K, -math.log(K), dtype=np.float64)
 
+    # A uniform circular density has no MAP direction. Provide a neutral
+    # common-frame placeholder and expose the unresolved heading explicitly.
+    if not first_is_reset and not any(sb.get("calibration", True) for sb in seg_bins) and all(np.ptp(sb["ll"], axis=1).max() < 1e-10 for sb in seg_bins):
+        offsets = np.r_[0.0, -np.cumsum(delta_hw_list)]
+        return [
+            dict(
+                t_b=sb["t_b"],
+                th_sm=np.full(len(sb["t_b"]), offsets[j]),
+                sig_sm=np.full(len(sb["t_b"]), 180.0),
+                w_eff=sb["w_eff"],
+            )
+            for j, sb in enumerate(seg_bins)
+        ]
+
+    # Pure physical intra-segment gyro random walk (q_arm = 0.30 deg/sqrt(s),
+    # zero motion-inflated diffusion and zero intra-segment slip bloat).
+    within = []
+    for sb in seg_bins:
+        dtm = np.diff(sb["t_b"])
+        kernels = [
+            _make_wrapped_gaussian_kernel(K, 0.0, q_rad * math.sqrt(max(float(dtv), 0.1)))
+            for dtv in dtm
+        ]
+        within.append(kernels)
     k_rst_fwd: list[np.ndarray] = []
     k_rst_bwd: list[np.ndarray] = []
     for r in range(S - 1):
@@ -4313,16 +4745,11 @@ def _run_arm_hmm_chain_1d(
                     pred = lp_rst if first_is_reset else lp_unif
                 else:
                     pred = _circular_convolve_log(log_alpha_all[s - 1][-1], k_rst_fwd[s - 1])
-                    pred = pred + lp_rst
+                    if seg_bins[s].get("calibration",True):
+                        pred = pred + lp_rst
                     pred -= _logsumexp_1d(pred)
             else:
-                dt_m = float(seg_bins[s]["t_b"][m] - seg_bins[s]["t_b"][m - 1])
-                km = (
-                    k_step
-                    if abs(dt_m - dt_bin) < 0.05
-                    else _make_wrapped_gaussian_kernel(K, 0.0, q_rad * math.sqrt(max(dt_m, 0.1)))
-                )
-                pred = _circular_convolve_log(la[m - 1], km)
+                pred = _circular_convolve_log(la[m - 1], within[s][m-1])
             cur = pred + ll[m]
             la[m] = cur - _logsumexp_1d(cur)
         log_alpha_all.append(la)
@@ -4335,19 +4762,13 @@ def _run_arm_hmm_chain_1d(
         if s == S - 1:
             lb[M - 1] = 0.0
         else:
-            nxt = log_beta_all[s + 1][0] + seg_bins[s + 1]["ll"][0] + lp_rst
+            nxt = log_beta_all[s + 1][0] + seg_bins[s + 1]["ll"][0] + (lp_rst if seg_bins[s+1].get("calibration",True) else 0.)
             nxt -= _logsumexp_1d(nxt)
             lb[M - 1] = _circular_convolve_log(nxt, k_rst_bwd[s])
         for m in range(M - 2, -1, -1):
-            dt_m = float(seg_bins[s]["t_b"][m + 1] - seg_bins[s]["t_b"][m])
-            km = (
-                k_step
-                if abs(dt_m - dt_bin) < 0.05
-                else _make_wrapped_gaussian_kernel(K, 0.0, q_rad * math.sqrt(max(dt_m, 0.1)))
-            )
             nxt = lb[m + 1] + ll[m + 1]
             nxt -= _logsumexp_1d(nxt)
-            lb[m] = _circular_convolve_log(nxt, km)
+            lb[m] = _circular_convolve_log(nxt, within[s][m])
         log_beta_all[s] = lb
 
     results: list[dict[str, np.ndarray]] = []
@@ -4377,7 +4798,7 @@ def _run_arm_hmm_chain_1d(
                 th_sm[m] = math.atan2(s_l, c_l) if math.hypot(c_l, s_l) > 1e-12 else phi_map
             else:
                 th_sm[m] = math.atan2(sx, cx) if math.hypot(cx, sx) > 1e-12 else phi_map
-            sig_sm[m] = min(_ARM_HMM_SIG_MAX_DEG, max(_ARM_HMM_SIG_MIN_DEG, sig_circ))
+            sig_sm[m] = min(180.0, max(_ARM_HMM_SIG_MIN_DEG, sig_circ))
         results.append({
             "t_b": seg_bins[s]["t_b"],
             "th_sm": th_sm,
@@ -4402,11 +4823,20 @@ def _solve_arm_controller_yaw_chains(
     post_is_kneel: np.ndarray,
     post_is_lie: np.ndarray,
     obs_mount_clean: np.ndarray | None = None,
+    d_eff_out: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Fix B (ref_v3_1+ / ref_v3_2): Exact 1D circular multimodal HMM arm yaw closure on S^1 using post-mount CHEST."""
+    """Fix B (ref_v3_1+ / ref_v4_1): Exact 1D circular multimodal HMM arm yaw closure on S^1
+    using post-mount CHEST, pure q_arm=0.30 deg/sqrt(s), and Schur d_eff marginalization."""
     solved_arm_mask = np.zeros((len(sub_spans), 2), dtype=bool)
     slot_present = sess["slot_present"]
     nat_conn_all = sess["raw"]["native_connected"]
+    if obs_mount_clean is not None:
+        # Honest invariant: offline reference never estimates arm mounting.
+        obs_mount_clean[:, 7:9] = 0.0
+    bo = sess["bo"]
+    l_la = bo["lowerArmLength"]
+    if d_eff_out is not None:
+        d_eff_out[:] = l_la + _ARM_HMM_GRIP_CTRL_M
     if not np.any(slot_present[7:9]) or not np.any(nat_conn_all[:, 1:3]):
         return solved_arm_mask
 
@@ -4416,12 +4846,10 @@ def _solve_arm_controller_yaw_chains(
     bad_global = sess["bad_global"]
     pause_all = sess["raw"]["pause_tracking"].astype(bool)
     dead_post_all = post_is_sit | post_is_kneel | post_is_lie
-    bo = sess["bo"]
 
     ws = 0.5 * bo["shouldersWidth"]
     sd = bo["shouldersDistance"]
     l_ua = bo["upperArmLength"]
-    l_la = bo["lowerArmLength"]
     max_neck_reach = max(1.45, ws + sd + l_ua + l_la + 0.40)
 
     phis = np.radians(np.linspace(-180.0, 180.0, _ARM_HMM_K_GRID, endpoint=False))
@@ -4436,9 +4864,16 @@ def _solve_arm_controller_yaw_chains(
         for sp in sub_spans
     ]
 
+    # Software resets (yaw, mounting, full, proportion) never change forearm length or controller grip.
+    grip_ids = [list(range(len(sub_spans)))] if sub_spans else []
+    grip_by_span = {}
+    for group in grip_ids:
+        d = _estimate_arm_chain_d_eff([span_geoms[i] for i in group], l_ua, l_la)
+        grip_by_span.update(dict.fromkeys(group, d))
+    if d_eff_out is not None:
+        for i, sp in enumerate(sub_spans):
+            d_eff_out[int(sp["s0"]):int(sp["s1"]), :] = float(grip_by_span[i])
     for ch_sps in chains:
-        ch_geoms = [span_geoms[idx] for idx in ch_sps]
-        d_eff = _estimate_arm_chain_d_eff(ch_geoms, l_ua, l_la)
         S = len(ch_sps)
         first_is_reset = (
             sub_spans[ch_sps[0]]["reset_type"] in ("mounting", "full")
@@ -4449,14 +4884,50 @@ def _solve_arm_controller_yaw_chains(
             if not slot_present[arm_k] or not np.any(nat_conn_all[:, nc_i]):
                 continue
 
-            seg_bins: list[dict[str, Any]] = []
-            total_w = 0.0
+            # Level 1 per-span local posture-bout Schur (+/-20 s, no /w_tot), then Level 2
+            # chain-wide global Schur cap (zero double-shrink on diverse sessions).
+            raw_spans = []
+            S_pp_ch = 0.0
+            S_pd_ch = 0.0
+            S_dd_ch = 0.0
+            S_pp_loc_ch = 0.0
             for idx_sp in ch_sps:
                 g = span_geoms[idx_sp]
-                s0 = g["s0"]
-                t_b, ll, w_eff, n_vb, idx_valid = _build_arm_bin_logliks(
-                    g["arms"][arm_k], l_ua, d_eff, cos_g, sin_g
+                tb_0, ll_0, w_0, nvb_0, idxv_0, sch_0 = _build_arm_bin_logliks(
+                    g["arms"][arm_k],
+                    l_ua,
+                    grip_by_span[idx_sp],
+                    cos_g,
+                    sin_g,
+                    apply_chain_schur=False,
+                    return_schur=True,
                 )
+                act_0 = (sch_0["w_raw"] > 0.0) & (sch_0["I_pp"] > 1e-12) & (sch_0["I_dd"] > 1e-12)
+                if np.any(act_0):
+                    S_pp_ch += float(np.sum(sch_0["I_pp"][act_0]))
+                    S_pd_ch += float(np.sum(sch_0["I_pd"][act_0]))
+                    S_dd_ch += float(np.sum(sch_0["I_dd"][act_0]))
+                    S_pp_loc_ch += float(np.sum(sch_0["alpha_loc"][act_0] * sch_0["I_pp"][act_0]))
+                raw_spans.append((idx_sp, tb_0, ll_0, w_0, nvb_0, idxv_0, sch_0["alpha_loc"], sch_0["w_raw"]))
+
+            g_scale_ch = 1.0
+            if S_pp_ch > 1e-12 and S_dd_ch > 1e-12:
+                tau_d_ch = 1.0 / (_ARM_HMM_SIGMA_D_MARG_M ** 2)
+                sch_ch = float(np.clip(1.0 - (S_pd_ch * S_pd_ch) / max(S_pp_ch * S_dd_ch, 1e-18), 0.0, 1.0))
+                al_ch = (sch_ch * S_dd_ch + tau_d_ch) / max(S_dd_ch + tau_d_ch, 1e-12)
+                mean_al_loc = S_pp_loc_ch / max(S_pp_ch, 1e-12)
+                g_cap_ch = 1.5 if sch_ch >= 0.50 else 1.0
+                g_scale_ch = float(min(g_cap_ch, al_ch / max(mean_al_loc, 1e-6)))
+
+            seg_bins: list[dict[str, Any]] = []
+            total_w = 0.0
+            for idx_sp, t_b, ll_loc, w_loc, n_vb, idx_valid, al_loc_sp, w_raw_sp in raw_spans:
+                g = span_geoms[idx_sp]
+                s0 = g["s0"]
+                al_final = np.minimum(1.0, al_loc_sp * g_scale_ch)
+                rel_scale = np.where(al_loc_sp > 1e-12, al_final / np.maximum(al_loc_sp, 1e-12), 0.0)
+                ll = ll_loc * rel_scale[:, None]
+                w_eff = w_raw_sp * al_final
                 total_w += float(np.sum(w_eff))
                 seg_bins.append({
                     "t_b": t_b,
@@ -4465,6 +4936,7 @@ def _solve_arm_controller_yaw_chains(
                     "w_eff": w_eff,
                     "n_vb": n_vb,
                     "idx_valid": idx_valid,
+                    "calibration": sub_spans[idx_sp]["mount_src"].startswith("explicit_"),
                 })
 
             if total_w <= 0.0:
@@ -4476,18 +4948,40 @@ def _solve_arm_controller_yaw_chains(
                 b_pre = int(sub_spans[ch_sps[r]]["s1"]) - 1
                 b_post = int(sub_spans[ch_sps[r + 1]]["s0"])
                 delta_hw_arm.append(float(wrap_rad(sess["psi"][b_post, arm_k] - sess["psi"][b_pre, arm_k])))
-                l_diff_arm.append(float(geodesic_deg(sess["L_mount"][b_pre, arm_k], sess["L_mount"][b_post, arm_k])))
+                imu_br = _detect_boundary_imu_breaks(sess, b_pre, b_post)
+                if bool(imu_br[arm_k]):
+                    l_diff_arm.append(90.0)
+                else:
+                    # Only a change in the arm bone +Y up-axis in PCB frame breaks u_arm = -R_ua[:, 1];
+                    # axial-only L_0 changes and proportion/yaw resets preserve exact Delta_hw continuity.
+                    u_pre = sess["L_mount"][b_pre, arm_k, :, 1]
+                    u_post = sess["L_mount"][b_post, arm_k, :, 1]
+                    up_diff_deg = math.degrees(math.acos(float(np.clip(np.dot(u_pre, u_post), -1.0, 1.0))))
+                    l_diff_arm.append(up_diff_deg)
 
             sm_res = _run_arm_hmm_chain_1d(seg_bins, delta_hw_arm, l_diff_arm, first_is_reset, phis)
 
+            interp_groups = [[0]]
+            for j in range(1,len(ch_sps)):
+                change = wrap_rad(sm_res[j]["th_sm"][0] - sm_res[j-1]["th_sm"][-1] + delta_hw_arm[j-1])
+                if abs(change) > math.radians(6) or l_diff_arm[j-1] >= 5:
+                    interp_groups.append([])
+                interp_groups[-1].append(j)
+            interpolants = {}
+            for group in interp_groups:
+                tg = np.concatenate([seg_bins[j]["t_glob_b"] for j in group])
+                total = np.unwrap(np.concatenate([sm_res[j]["th_sm"] + sess["psi"][sub_spans[ch_sps[j]]["s0"],arm_k] for j in group]))
+                sg = np.concatenate([sm_res[j]["sig_sm"] for j in group])
+                for j in group:
+                    interpolants[j] = (tg,total,sg)
             for loc_i, idx_sp in enumerate(ch_sps):
                 sp = sub_spans[idx_sp]
                 s0, s1 = int(sp["s0"]), int(sp["s1"])
                 ts = t_all[s0:s1] - t_all[s0]
                 t_b = sm_res[loc_i]["t_b"]
-                th_unw = np.unwrap(sm_res[loc_i]["th_sm"])
-                th_full = wrap_rad(np.interp(ts, t_b, th_unw))
-                sig_full = np.interp(ts, t_b, sm_res[loc_i]["sig_sm"])
+                tg,total,sg = interpolants[loc_i]
+                th_full = wrap_rad(np.interp(t_all[s0:s1],tg,total)-sess["psi"][s0:s1,arm_k])
+                sig_full = np.interp(t_all[s0:s1],tg,sg)
 
                 yaw_drift_deg[s0:s1, arm_k] = wrap_deg(th_full * RAD2DEG)
                 sigma_yaw_deg[s0:s1, arm_k] = sig_full
@@ -4522,17 +5016,9 @@ def _solve_arm_controller_yaw_chains(
                 else:
                     obs_yaw[s0:s1, arm_k] = 0.0
 
-                # Populate honest arm mount observability from Fix B's valid bent-arm frame mask
+                # Keep arm mount observability strictly 0.0 (offline ref does not estimate arm mount)
                 if obs_mount_clean is not None:
-                    om = np.zeros(s1 - s0, dtype=np.float64)
-                    idx_valid = seg_bins[loc_i]["idx_valid"]
-                    if len(idx_valid) > 0:
-                        snr_m = np.clip(1.0 - (sig_full[idx_valid] / 14.0) ** 2, 0.55, 1.0)
-                        snr_m = np.where(sig_full[idx_valid] <= 15.0, snr_m, 0.0)
-                        om[idx_valid] = snr_m
-                        om *= fresh_raw[s0:s1, arm_k].astype(np.float64) * (~bad_global[s0:s1]).astype(np.float64)
-                        om = np.where(dead_post_all[s0:s1] | pause_all[s0:s1], 0.0, om)
-                    obs_mount_clean[s0:s1, arm_k] = om
+                    obs_mount_clean[s0:s1, arm_k] = 0.0
 
                 # Re-solve drift-aligned CH->UA lever arm u_hat directly in post-mount CHEST frame
                 if s1 - s0 >= 50:
@@ -4591,372 +5077,730 @@ def _sanitize_strap_splits(
     return kept
 
 
-def reconstruct_reference(
-    session_or_path: dict[str, Any] | str | Path,
-    params: dict[str, float] | None = None,
-    detect_strap_shifts: bool = True,
-    use_meta_bo_strict: bool = False,
-    verbose: bool = True,
+_INSP_BONE_NAMES: list[str] = [
+    "Hip",
+    "Waist",
+    "Chest",
+    "L_Thigh",
+    "R_Thigh",
+    "L_Shin",
+    "R_Shin",
+    "L_Arm",
+    "R_Arm",
+]
+_INSP_EDGE_NAMES: list[str] = [
+    "Neck (HMD-CH)",
+    "CH-WA",
+    "WA-HIP",
+    "HIP-LTH",
+    "HIP-RTH",
+    "LTH-LSH",
+    "RTH-RSH",
+    "L_UA Hand Reach",
+    "R_UA Hand Reach",
+]
+_INSP_EDGE_UNITS: list[str] = [
+    "m/s^2",
+    "m/s^2",
+    "m/s^2",
+    "m/s^2",
+    "m/s^2",
+    "m/s^2",
+    "m/s^2",
+    "cm",
+    "cm",
+]
+_INSP_BONE_INCIDENT_EDGES: list[list[int]] = [
+    [2, 3, 4],
+    [1, 2],
+    [0, 1],
+    [3, 5],
+    [4, 6],
+    [5],
+    [6],
+    [7],
+    [8],
+]
+
+
+def _reconstruct_span_pass2(
+    prep: dict[str, Any],
+    L_0_span: np.ndarray,
+    L_base_p2_span: np.ndarray,
+    w_dcs_p1_span: np.ndarray,
+    anchor_start: bool = True,
+    win_s: float = 4.0,
+    step_s: float = 0.5,
+    q_active_deg_sqrt_s: float = 0.70,
+    q_dead_deg_sqrt_s: float = 1.50,
+    min_edge_info: float = 35.0,
+    start_prior_sigma_deg: np.ndarray | float | None = None,
 ) -> dict[str, Any]:
-    """Build the complete, self-consistent full-skeleton offline reference at native 160-200 Hz."""
-    t_wall0 = time.perf_counter()
-    sess = (
-        session_or_path
-        if isinstance(session_or_path, dict) and "R_meas_0" in session_or_path
-        else load_calibrated_session(
-            session_or_path, use_meta_bo_strict=use_meta_bo_strict, verbose=verbose
-        )
-    )
-    p_use = dict(DEFAULT_DCS_PARAMS)
-    if params is not None:
-        p_use.update(params)
+    """Pass 2 Stage 2 9x9 circular S^1 yaw smoother fed by Pass 1's refined torso
+    tilts / spun-knee twists (L_base_p2) and Stage 7 clean-frame wobble weights
+    (w_dcs). Solves its own regularized `solve_strap_u` in the L_base_p2 frame
+    (never overwriting u_full/u_ch_full with Stage 5's rigid bone levers) and
+    never differentiates software transforms (uses K_p2 = (k_f @ L_0^T) @ L_base_p2).
+    """
+    t = prep["t"]
+    n = int(prep["n"])
+    dt = prep["dt"]
+    fs_scale = float(prep["fs_scale"])
+    post = classify_posture(prep)
+    all_valid = np.all(prep["valid_tracker"], axis=-1)
+    upright_active = post["is_upright_obs"] & all_valid
 
-    n = int(sess["n"])
-    t = sess["t"]
-    t_abs = sess["t_abs"]
-    dt = sess["dt"]
-    ph = sess["ph"]
-    rh = sess["rh"]
-    bo = sess["bo"]
-    slot_present = sess["slot_present"]
-    mode_6t = sess["mode_6t"]
-    fresh_raw = sess["fresh_raw"]
-    bad_global = sess["bad_global"]
+    dur = float(t[-1]) if n >= 2 else 0.0
+    t_g = np.arange(0.5 * step_s, max(step_s, dur), step_s, dtype=np.float64)
+    if len(t_g) == 0:
+        t_g = np.array([0.5 * dur], dtype=np.float64)
+    M = len(t_g)
+    half_w = 0.5 * win_s
+    overlap_div = max(1.0, win_s / step_s)
 
-    # -----------------------------------------------------------------------
-    # Pass 1 & Pass 2: Segment-wise 9x9 S^1 Yaw Smoother + Automatic Strap Splits
-    # -----------------------------------------------------------------------
-    sub_spans: list[dict[str, Any]] = []
-    strap_shift_events: list[dict[str, Any]] = []
-    all_slip_events: list[dict[str, Any]] = []
-    all_bump_events: list[dict[str, Any]] = []
+    # Exact physical PCB-frame angular acceleration operator K_pcb = d^2/dt^2(Ry(psi) @ r_raw)
+    # mapped into Pass 2's refined L_base_p2 bone frame without differentiating L_base_p2(t).
+    K_pcb = np.einsum("nkij,nklj->nkil", prep["k_f"], L_0_span)
+    K_com_pcb = np.einsum("nij,nlj->nil", prep["k_com_ch"], L_0_span[:, 2])
+    K_p2 = np.einsum("nkij,nkjl->nkil", K_pcb, L_base_p2_span)
+    K_com_p2 = np.einsum("nij,njl->nil", K_com_pcb, L_base_p2_span[:, 2])
 
-    for rcm in sess["rc_segments"]:
-        s0, s1 = rcm["s0"], rcm["s1"]
-        is_reset_anchor = rcm["reset_type"] in ("mounting", "full", "yaw")
-        start_sig_rc = WIDE_RESET_PRIOR_SIGMA_DEG if is_reset_anchor else 120.0
-        prep_rc = _build_prep_slice(sess, s0, s1)
-        rec_rc = reconstruct_span(
-            prep_rc,
-            anchor_start=is_reset_anchor,
-            use_cal_debias=False,
-            start_prior_sigma_deg=start_sig_rc,
-        )
-        splits = (
-            _detect_strap_shift_splits(prep_rc, rec_rc, slot_present, mode_6t)
-            if detect_strap_shifts
-            else []
-        )
-        splits = _sanitize_strap_splits(splits, s1 - s0, min_span_frames=30)
+    w_clean_thr = 0.65
+    body_cols = (0, 2, 3, 4, 5, 6) if prep.get("mode_6t", False) else (0, 1, 2, 3, 4, 5, 6)
+    mask_u = upright_active & np.all(w_dcs_p1_span[:, body_cols] >= w_clean_thr, axis=-1)
+    if int(np.sum(mask_u)) < 25:
+        mask_u = upright_active & (w_dcs_p1_span[:, 0] >= 0.50) & (w_dcs_p1_span[:, 2] >= 0.50)
+    if int(np.sum(mask_u)) < 25:
+        mask_u = upright_active
 
-        if not splits:
-            sub_spans.append({
-                "s0": s0,
-                "s1": s1,
-                "rc": rcm["rc"],
-                "reset_type": rcm["reset_type"],
-                "mount_src": rcm["mount_src"],
-                "split_kind": "rc_only",
-                "prep": prep_rc,
-                "rec": rec_rc,
-            })
-        else:
-            cuts = [0] + [int(sp["frame_local"]) for sp in splits] + [s1 - s0]
-            for sp in splits:
-                strap_shift_events.append({
-                    "t_s": float(t[s0 + int(sp["frame_local"])]),
-                    "rc": int(rcm["rc"]),
-                    "kind": sp["kind"],
-                    "score": sp["score"],
-                })
-            for j in range(len(cuts) - 1):
-                a_loc, b_loc = cuts[j], cuts[j + 1]
-                a_glob, b_glob = s0 + a_loc, s0 + b_loc
-                is_first_sub = (j == 0) and is_reset_anchor
-                start_sig_sub = WIDE_RESET_PRIOR_SIGMA_DEG if is_first_sub else 120.0
-                prep_sub = _build_prep_slice(sess, a_glob, b_glob)
-                rec_sub = reconstruct_span(
-                    prep_sub,
-                    anchor_start=is_first_sub,
-                    use_cal_debias=False,
-                    start_prior_sigma_deg=start_sig_sub,
+    def _compute_joint_accel(u_dict: dict[int, np.ndarray], u_ch_vec: np.ndarray):
+        ap = np.zeros((n, 9, 3), dtype=np.float64)
+        ac = np.zeros((n, 9, 3), dtype=np.float64)
+        for e, p, c, _ in EDGES:
+            u_e = u_dict[e]
+            ap[:, e] = prep["a_f"][:, p] + np.einsum("nij,j->ni", K_p2[:, p], u_e[:3])
+            ac[:, e] = prep["a_f"][:, c] + np.einsum("nij,j->ni", K_p2[:, c], u_e[3:])
+        ach = prep["a_f"][:, 2] + np.einsum("nij,j->ni", K_p2[:, 2], u_ch_vec)
+        ach_c = prep["a_com_ch"] + np.einsum("nij,j->ni", K_com_p2, u_ch_vec)
+        return ap, ac, ach, ach_c
+
+    def _extract_window_obs(ap_arr, ac_arr, ach_arr, ach_com_arr):
+        d_net = np.zeros((M, 9), dtype=np.float64)
+        inf_e = np.zeros((M, 9), dtype=np.float64)
+        r_e = np.zeros((M, 9), dtype=np.float64)
+        d_ch = np.zeros(M, dtype=np.float64)
+        inf_ch = np.zeros(M, dtype=np.float64)
+        r_ch = np.zeros(M, dtype=np.float64)
+        up_frac = np.zeros(M, dtype=np.float64)
+        sit_frac = np.zeros(M, dtype=np.float64)
+        kneel_frac = np.zeros(M, dtype=np.float64)
+        lie_frac = np.zeros(M, dtype=np.float64)
+        win_act = np.zeros(M, dtype=bool)
+
+        for m in range(M):
+            tc = t_g[m]
+            i0 = int(np.searchsorted(t, tc - half_w, side="left"))
+            i1 = int(np.searchsorted(t, tc + half_w, side="right"))
+            if i1 - i0 < 10:
+                continue
+            sl_v = all_valid[i0:i1]
+            if int(sl_v.sum()) < 8:
+                continue
+            up_sl = upright_active[i0:i1]
+            up_f = float(np.mean(up_sl))
+            up_frac[m] = up_f
+            sit_frac[m] = float(np.mean(post["is_sit_chair"][i0:i1]))
+            kneel_frac[m] = float(np.mean(post["is_kneel"][i0:i1]))
+            lie_frac[m] = float(np.mean(post["is_lying"][i0:i1]))
+            if up_f < 0.45:
+                continue
+            m_act = np.where(up_sl)[0] + i0
+            if len(m_act) < 12:
+                continue
+            m_hip = m_act[w_dcs_p1_span[m_act, 0] >= 0.50]
+            m_ref = m_hip if len(m_hip) >= 10 else m_act
+            ac_rms = float(np.sqrt(np.mean(np.sum(prep["a_f"][m_ref, 0] ** 2, axis=-1))))
+            if ac_rms < 0.16 or ac_rms > 2.40:
+                continue
+            ay_rms = float(np.sqrt(np.mean(prep["a_f"][m_ref, 0, 1] ** 2)))
+            axz_rms = float(np.sqrt(np.mean(prep["a_f"][m_ref, 0, 0] ** 2 + prep["a_f"][m_ref, 0, 2] ** 2)))
+            if ay_rms > 2.0 * max(axz_rms, 0.05):
+                continue
+
+            for e, p, c, _ in EDGES:
+                clean_e = (w_dcs_p1_span[m_act, p] >= w_clean_thr) & (w_dcs_p1_span[m_act, c] >= w_clean_thr)
+                m_e = m_act[clean_e]
+                if len(m_e) < 10:
+                    continue
+                de, inf, r2 = huber_2d_yaw_align(
+                    ap_arr[m_e, e, 0], ap_arr[m_e, e, 2],
+                    ac_arr[m_e, e, 0], ac_arr[m_e, e, 2],
+                    fs_scale=fs_scale,
                 )
-                sub_spans.append({
-                    "s0": a_glob,
-                    "s1": b_glob,
-                    "rc": rcm["rc"],
-                    "reset_type": rcm["reset_type"] if j == 0 else "strap_shift",
-                    "mount_src": rcm["mount_src"],
-                    "split_kind": "rc_start" if j == 0 else "post_strap_shift",
-                    "prep": prep_sub,
-                    "rec": rec_sub,
-                })
+                d_net[m, e] = de
+                inf_e[m, e] = inf
+                r_e[m, e] = r2
 
-    # Post-loop contiguity invariant: sub_spans must partition [0, n) with zero gaps or overlaps
-    if not sub_spans or int(sub_spans[0]["s0"]) != 0 or int(sub_spans[-1]["s1"]) != n:
-        raise RuntimeError(f"sub_spans failed to partition [0, {n}): count={len(sub_spans)}")
-    for idx_sp in range(1, len(sub_spans)):
-        if int(sub_spans[idx_sp]["s0"]) != int(sub_spans[idx_sp - 1]["s1"]):
-            raise RuntimeError(
-                f"sub_spans gap/overlap at index {idx_sp}: "
-                f"prev_end={sub_spans[idx_sp - 1]['s1']} != cur_start={sub_spans[idx_sp]['s0']}"
+            torso_r = [r_e[m, e] for e in (0, 1, 8) if inf_e[m, e] >= 20.0]
+            if len(torso_r) >= 2 and min(torso_r) < 0.70:
+                continue
+            win_act[m] = True
+
+            calm = (prep["w_hmd"][m_act] <= 180.0) & (w_dcs_p1_span[m_act, 2] >= w_clean_thr)
+            m_ch = m_act[calm]
+            if len(m_ch) >= 10:
+                dch, ich, rch = huber_2d_yaw_align(
+                    prep["ah_f"][m_ch, 0], prep["ah_f"][m_ch, 2],
+                    ach_arr[m_ch, 0], ach_arr[m_ch, 2],
+                    fs_scale=fs_scale,
+                )
+                dcom, icom, rcom = huber_2d_yaw_align(
+                    prep["ah_com"][m_ch, 0], prep["ah_com"][m_ch, 2],
+                    ach_com_arr[m_ch, 0], ach_com_arr[m_ch, 2],
+                    delta=0.15, mag_thresh=0.10, fs_scale=fs_scale,
+                )
+                eff_d, eff_i, eff_r = dch, ich, rch
+                if icom >= 15.0 and rcom >= 0.90:
+                    wl = 2.0 * icom
+                    if ich >= 0.5 * min_edge_info:
+                        diff_deg = abs(float(wrap_deg((dcom - dch) * RAD2DEG)))
+                        if diff_deg <= 12.0:
+                            eff_d = float(wrap_rad(dch + (wl / (ich + wl)) * wrap_rad(dcom - dch)))
+                            eff_i = ich + wl
+                    elif rcom >= 0.94 and icom >= 25.0:
+                        eff_d, eff_i, eff_r = dcom, wl, rcom
+                d_ch[m] = eff_d
+                inf_ch[m] = eff_i
+                r_ch[m] = eff_r
+        return d_net, inf_e, r_e, d_ch, inf_ch, r_ch, up_frac, sit_frac, kneel_frac, lie_frac, win_act
+
+    q_act_var = (q_active_deg_sqrt_s * DEG2RAD) ** 2
+    q_dead_var = (q_dead_deg_sqrt_s * DEG2RAD) ** 2
+
+    def _build_q_steps(win_act_arr: np.ndarray) -> np.ndarray:
+        q_steps = np.zeros((max(1, M - 1), 9, 9), dtype=np.float64)
+        if M <= 1:
+            qv = q_act_var if (M == 1 and bool(win_act_arr[0])) else q_dead_var
+            q_steps[0] = np.eye(9, dtype=np.float64) * (qv * step_s)
+            return q_steps
+        for m in range(M - 1):
+            dt_m = t_g[m + 1] - t_g[m]
+            qv = q_act_var if (win_act_arr[m] or win_act_arr[m + 1]) else q_dead_var
+            q_steps[m] = np.eye(9, dtype=np.float64) * (qv * dt_m)
+        return q_steps
+
+    def _run_fb(
+        Q_steps: np.ndarray,
+        th_obs: np.ndarray,
+        L_obs: np.ndarray,
+        win_act_arr: np.ndarray,
+    ):
+        mu_f = np.zeros((M, 9), dtype=np.float64)
+        L_f = np.zeros((M, 9, 9), dtype=np.float64)
+        mu_fp = np.zeros((M, 9), dtype=np.float64)
+        L_fp = np.zeros((M, 9, 9), dtype=np.float64)
+        cur_mu = np.zeros(9, dtype=np.float64)
+        if start_prior_sigma_deg is not None:
+            sig_arr = np.broadcast_to(np.asarray(start_prior_sigma_deg, dtype=np.float64), (9,))
+            cur_L = np.diag(1.0 / ((sig_arr * DEG2RAD) ** 2))
+        else:
+            cur_L = np.eye(9, dtype=np.float64) / (((1.5 if anchor_start else 120.0) * DEG2RAD) ** 2)
+        for m in range(M):
+            if m > 0:
+                cur_L = _woodbury_info_predict(cur_L, Q_steps[m - 1])
+            mu_fp[m] = cur_mu
+            L_fp[m] = cur_L
+            if win_act_arr[m]:
+                cur_mu, cur_L = _assimilate_info_linear(cur_mu, cur_L, th_obs[m], L_obs[m])
+            mu_f[m] = cur_mu
+            L_f[m] = cur_L
+
+        mu_bp = np.zeros((M, 9), dtype=np.float64)
+        L_bp = np.zeros((M, 9, 9), dtype=np.float64)
+        cur_mu = np.zeros(9, dtype=np.float64)
+        cur_L = np.zeros((9, 9), dtype=np.float64)
+        for m in range(M - 1, -1, -1):
+            if m < M - 1:
+                cur_L = _woodbury_info_predict(cur_L, Q_steps[m])
+            mu_bp[m] = cur_mu
+            L_bp[m] = cur_L
+            if win_act_arr[m]:
+                cur_mu, cur_L = _assimilate_info_linear(cur_mu, cur_L, th_obs[m], L_obs[m])
+        return mu_f, L_f, mu_fp, L_fp, mu_bp, L_bp
+
+    cal_edge_locked = np.zeros(9, dtype=bool)
+    cal_arm_ok = np.zeros(2, dtype=bool)
+
+    # Pass 0: Unaligned regularized u_0 on clean frames -> coarse FB yaw alignment
+    u_raw_0, u_ch_0, _ = solve_strap_u(prep["a_f"], K_p2, prep["ah_f"], dt, mask_u, th_align_rad=None)
+    ap0, ac0, ach0, ach0_c = _compute_joint_accel(u_raw_0, u_ch_0)
+    d0, ie0, re0, dch0, ich0, rch0, _, _, _, _, wa0 = _extract_window_obs(ap0, ac0, ach0, ach0_c)
+    th0_g = np.zeros((M, 9), dtype=np.float64)
+    L0_g = np.zeros((M, 9, 9), dtype=np.float64)
+    for m in range(M):
+        if wa0[m]:
+            th0_g[m], L0_g[m], _, _ = _solve_spatial_fg(
+                d0[m], ie0[m], re0[m], dch0[m], ich0[m], rch0[m],
+                overlap_div=overlap_div, cal_arm_locked=cal_arm_ok, min_edge_info=min_edge_info,
             )
+    mu_f0, L_f0, _, _, mu_bp0, L_bp0 = _run_fb(_build_q_steps(wa0), th0_g, L0_g, wa0)
+    th_pre_g, _ = _fuse_fb_smooth_chain(mu_f0, L_f0, mu_bp0, L_bp0)
+    th_pre_full = wrap_rad(np.column_stack([np.interp(t, t_g, np.unwrap(th_pre_g[:, k])) for k in range(9)]))
 
-    # Fix A: Smooth contiguous pure-yaw-reset chains with wide per-part priors & robust Delta_hw continuity
-    yaw_reset_chains = _group_yaw_reset_chains(sub_spans)
-    for chain_idxs in yaw_reset_chains:
-        if len(chain_idxs) >= 2:
-            _smooth_yaw_reset_chain([sub_spans[idx] for idx in chain_idxs], sess)
+    # Pass 1: Drift-aligned regularized solve_strap_u in L_base_p2 frame
+    u_full, u_ch_full, u_eigs = solve_strap_u(
+        prep["a_f"], K_p2, prep["ah_f"], dt, mask_u, th_align_rad=th_pre_full
+    )
+    ap_all, ac_all, ac_ch_all, ac_ch_com = _compute_joint_accel(u_full, u_ch_full)
+    (
+        d_net_g, inf_e_g, r_e_g, d_ch_g, inf_ch_g, r_ch_g,
+        up_frac_g, sit_frac_g, kneel_frac_g, lie_frac_g, win_active,
+    ) = _extract_window_obs(ap_all, ac_all, ac_ch_all, ac_ch_com)
 
-    # Stitch sub-span yaw-corrected fields, u_hat(t), seg_id(t), and continuous obs_yaw / obs_strap
-    R_aligned = np.zeros((n, 9, 3, 3), dtype=np.float64)
-    aw_aligned = np.zeros((n, 9, 3), dtype=np.float64)
-    u_hat_arr = np.zeros((n, 9, 6), dtype=np.float64)
-    u_ch_arr = np.zeros((n, 3), dtype=np.float64)
-    yaw_drift_deg = np.zeros((n, 9), dtype=np.float64)
-    sigma_yaw_deg = np.full((n, 9), 45.0, dtype=np.float64)
-    obs_yaw = np.zeros((n, 9), dtype=np.float64)
-    obs_strap = np.zeros((n, 9), dtype=np.float64)
-    seg_id = np.zeros(n, dtype=np.int32)
-    segment_boundaries: list[dict[str, Any]] = []
+    theta_loc_g = np.zeros((M, 9), dtype=np.float64)
+    L_loc_g = np.zeros((M, 9, 9), dtype=np.float64)
+    obs_local_node = np.zeros((M, 9), dtype=bool)
+    for m in range(M):
+        if win_active[m]:
+            th_m, L_m, _, nok_m = _solve_spatial_fg(
+                d_net_g[m], inf_e_g[m], r_e_g[m],
+                d_ch_g[m], inf_ch_g[m], r_ch_g[m],
+                overlap_div=overlap_div,
+                cal_arm_locked=cal_arm_ok,
+                min_edge_info=min_edge_info,
+            )
+            theta_loc_g[m] = th_m
+            L_loc_g[m] = L_m
+            obs_local_node[m] = nok_m
 
-    post_is_upright = np.zeros(n, dtype=bool)
-    post_is_sit = np.zeros(n, dtype=bool)
-    post_is_kneel = np.zeros(n, dtype=bool)
-    post_is_lie = np.zeros(n, dtype=bool)
-    global_stand_hmd_y = float(sess.get("global_stand_hmd_y", np.percentile(ph[:, 1], 95)))
-    stand_hmd_y = global_stand_hmd_y
+    Q_base = _build_q_steps(win_active)
+    mu_f, L_f, mu_fp, L_fp, mu_bp, L_bp = _run_fb(Q_base, theta_loc_g, L_loc_g, win_active)
 
-    for sub_i, sp in enumerate(sub_spans):
-        s0, s1 = sp["s0"], sp["s1"]
-        prep_s, rec_s = sp["prep"], sp["rec"]
-        ts = prep_s["t"]
-        t_g = rec_s["t_g"]
-        seg_id[s0:s1] = sub_i
+    k_sep = max(1, int(round(half_w / step_s)))
+    delta_fb_deg = np.zeros((M, 9), dtype=np.float64)
+    z_fb = np.zeros((M, 9), dtype=np.float64)
+    for m in range(M):
+        ml = max(0, m - k_sep)
+        mr = min(M - 1, m + k_sep)
+        pf = np.diag(np.linalg.inv(L_fp[ml] + 1e-4 * np.eye(9)))
+        pb = np.diag(np.linalg.inv(L_bp[mr] + 1e-4 * np.eye(9)))
+        dt_span = max(0.0, t_g[mr] - t_g[ml])
+        have_both = (np.diag(L_fp[ml]) > 35.0) & (np.diag(L_bp[mr]) > 35.0)
+        diff = wrap_deg((mu_bp[mr] - mu_fp[ml]) * RAD2DEG)
+        sig_sum = np.sqrt(pf + pb + q_act_var * dt_span) * RAD2DEG
+        delta_fb_deg[m] = np.where(have_both, diff, 0.0)
+        z_fb[m] = np.where(have_both, np.abs(diff) / np.maximum(2.0, sig_sum), 0.0)
 
-        # Interpolate smoothed yaw correction & uncertainty onto native frames
-        th_unw = np.unwrap(rec_s["theta_smooth_deg"] * DEG2RAD, axis=0)
-        th_full = wrap_rad(np.column_stack([np.interp(ts, t_g, th_unw[:, k]) for k in range(9)]))
-        sig_full = np.column_stack([np.interp(ts, t_g, rec_s["sigma_smooth_deg"][:, k]) for k in range(9)])
-        yaw_drift_deg[s0:s1] = wrap_deg(th_full * RAD2DEG)
-        sigma_yaw_deg[s0:s1] = sig_full
+    Q_adapt = Q_base.copy()
+    slip_events: list[dict[str, Any]] = []
+    bump_events: list[dict[str, Any]] = []
+    sep = max(1, int(round(12.0 / step_s)))
+    for k in range(7):
+        obs_k = np.where(obs_local_node[:, k])[0]
+        score = z_fb[:, k]
+        cand = np.where((score >= 2.15) & (np.abs(delta_fb_deg[:, k]) >= 4.5))[0]
+        used = np.zeros(M, dtype=bool)
+        order = cand[np.argsort(-(np.abs(delta_fb_deg[cand, k]) * score[cand]))]
+        for idx_p in order:
+            if used[idx_p]:
+                continue
+            used[max(0, idx_p - sep):min(M, idx_p + sep + 1)] = True
+            tc = t_g[idx_p]
+            m_pre = obs_k[(t_g[obs_k] >= tc - 14.0) & (t_g[obs_k] <= tc - 3.0)]
+            m_pst = obs_k[(t_g[obs_k] >= tc + 3.0) & (t_g[obs_k] <= tc + 14.0)]
+            if len(m_pre) >= 3 and len(m_pst) >= 3:
+                th_loc_deg_k = wrap_deg(theta_loc_g[:, k] * RAD2DEG)
+                step_persist = abs(float(wrap_deg(np.median(th_loc_deg_k[m_pst]) - np.median(th_loc_deg_k[m_pre]))))
+                if step_persist < 3.5:
+                    continue
+            slip_events.append({
+                "tracker": SHORT_NAMES[k],
+                "tracker_idx": int(k),
+                "t_s": float(tc),
+                "t_abs": float(prep["t_abs"][0] + tc),
+                "delta_fb_deg": float(delta_fb_deg[idx_p, k]),
+                "z_fb": float(z_fb[idx_p, k]),
+            })
+            w_rad = max(1, int(round(2.5 / step_s)))
+            j0 = max(0, idx_p - w_rad)
+            j1 = min(max(0, M - 2), idx_p + w_rad)
+            if M > 1 and j1 >= j0:
+                jump_var = (max(abs(delta_fb_deg[idx_p, k]), 8.0) * DEG2RAD) ** 2
+                Q_adapt[j0:j1 + 1, k, k] += jump_var / max(1, (j1 - j0 + 1))
 
-        # Apply yaw correction to both R_meas and world acceleration consistently
-        R_al = rot_y_mat(th_full)
-        R_aligned[s0:s1] = np.einsum("nkij,nkjl->nkil", R_al, sess["R_meas_0"][s0:s1])
-        aw_aligned[s0:s1] = np.einsum("nkij,nkj->nki", R_al, sess["a_w_0"][s0:s1])
+        if len(obs_k) >= 12:
+            th_k_deg = wrap_deg(theta_loc_g[:, k] * RAD2DEG)
+            l_kk = L_loc_g[:, k, k]
+            sig_loc_k = np.where(l_kk > 1e-6, 1.0 / np.sqrt(np.maximum(1e-6, l_kk)) * RAD2DEG, 99.0)
+            for m in obs_k:
+                if sig_loc_k[m] > 4.5:
+                    continue
+                win_bg = obs_k[(np.abs(t_g[obs_k] - t_g[m]) >= 6.5) & (np.abs(t_g[obs_k] - t_g[m]) <= 22.0) & (sig_loc_k[obs_k] <= 5.5)]
+                pre_bg = win_bg[t_g[win_bg] < t_g[m]]
+                post_bg = win_bg[t_g[win_bg] > t_g[m]]
+                if len(pre_bg) < 5 or len(post_bg) < 5:
+                    continue
+                v_pre = float(np.median(th_k_deg[pre_bg]))
+                v_post = float(np.median(th_k_deg[post_bg]))
+                v_cur = float(th_k_deg[m])
+                exc = float(wrap_deg(v_cur - 0.5 * (v_pre + v_post)))
+                if abs(float(wrap_deg(v_post - v_pre))) < 3.0 and abs(exc) >= 5.5:
+                    nb = obs_k[(np.abs(t_g[obs_k] - t_g[m]) <= 2.5) & (sig_loc_k[obs_k] <= 5.0)]
+                    if len(nb) >= 7:
+                        nb_med = float(np.median(wrap_deg(th_k_deg[nb] - 0.5 * (v_pre + v_post))))
+                        if np.sign(nb_med) == np.sign(exc) and abs(nb_med) >= 5.0:
+                            bump_events.append({
+                                "tracker": SHORT_NAMES[k],
+                                "tracker_idx": int(k),
+                                "t_s": float(t_g[m]),
+                                "t_abs": float(prep["t_abs"][0] + t_g[m]),
+                                "excursion_deg": exc,
+                                "pre_post_diff_deg": float(wrap_deg(v_post - v_pre)),
+                            })
 
-        # Store piecewise u_hat per sub-span (never mixing before/after strap moves)
-        for e in range(9):
-            u_hat_arr[s0:s1, e] = rec_s["u_full"][e][None, :]
-        # Derive chest->head vector consistent with u_hat[1] and proportions
-        u_ch_arr[s0:s1] = np.array([
-            -rec_s["u_full"][1][3],
-            bo["upperChestLength"] + bo["chestLength"] - rec_s["u_full"][1][4],
-            -rec_s["u_full"][1][5],
-        ])[None, :]
+    dedup_bumps: list[dict[str, Any]] = []
+    for k in range(7):
+        bk = [b for b in bump_events if b["tracker_idx"] == k]
+        bk.sort(key=lambda x: -abs(x["excursion_deg"]))
+        kept_t: list[float] = []
+        for b in bk:
+            if all(abs(b["t_s"] - kt) > 8.0 for kt in kept_t):
+                kept_t.append(b["t_s"])
+                dedup_bumps.append(b)
+    for b in dedup_bumps:
+        idx_b = int(np.argmin(np.abs(t_g - b["t_s"])))
+        w_b = max(1, int(round(4.0 / step_s)))
+        j0 = max(0, idx_b - w_b)
+        j1 = min(max(0, M - 2), idx_b + w_b)
+        if M > 1 and j1 >= j0:
+            Q_adapt[j0:j1 + 1, b["tracker_idx"], b["tracker_idx"]] += ((max(abs(b["excursion_deg"]), 6.0) * DEG2RAD) ** 2) / max(1, (j1 - j0 + 1))
 
-        # Posture & propped-lying reclassification (floor-offset invariant drop = stand_y - ph_y)
-        pst = rec_s["posture"]
-        r_zp = prep_s["r_zp4"]
-        hp_y = r_zp[:, 0, 1, 1]
-        ch_y = r_zp[:, 2, 1, 1]
-        tl_y = r_zp[:, 3, 1, 1]
-        tr_y = r_zp[:, 4, 1, 1]
-        sh_max = np.maximum(r_zp[:, 5, 1, 1], r_zp[:, 6, 1, 1])
-        ref_sy = float(pst["stand_hmd_y"][0]) if np.any(pst["is_upright_obs"]) else global_stand_hmd_y
-        drop_m = ref_sy - prep_s["ph"][:, 1]
-        hmd_rel_g = prep_s["ph"][:, 1] / max(ref_sy, 0.8)
-        propped_lie = (
-            ((ch_y < 0.45) & (hmd_rel_g < 0.70))
-            | ((drop_m >= 0.85) & (hp_y < 0.45) & ((tl_y < 0.50) | (tr_y < 0.50) | (sh_max < 0.55) | (ch_y < 0.88)))
-        )
-        lie_s = pst["is_lying"] | propped_lie
-        sit_s = pst["is_sit_chair"] & (~lie_s)
-        kneel_s = pst["is_kneel"] & (~lie_s)
-        up_s = pst["is_upright_obs"] & (~lie_s)
+    if slip_events or dedup_bumps:
+        mu_f2, L_f2, _, _, mu_bp2, L_bp2 = _run_fb(Q_adapt, theta_loc_g, L_loc_g, win_active)
+    else:
+        mu_f2, L_f2, mu_bp2, L_bp2 = mu_f, L_f, mu_bp, L_bp
 
-        post_is_upright[s0:s1] = up_s
-        post_is_sit[s0:s1] = sit_s
-        post_is_kneel[s0:s1] = kneel_s
-        post_is_lie[s0:s1] = lie_s
-        if np.any(up_s):
-            stand_hmd_y = float(pst["stand_hmd_y"][0])
+    theta_smooth, sigma_smooth_deg = _fuse_fb_smooth_chain(mu_f2, L_f2, mu_bp2, L_bp2)
+    rec_out: dict[str, Any] = {
+        "t_g": t_g,
+        "theta_loc_rad": theta_loc_g,
+        "L_loc": L_loc_g,
+        "Q_adapt": Q_adapt,
+        "theta_smooth_deg": wrap_deg(theta_smooth * RAD2DEG),
+        "sigma_smooth_deg": sigma_smooth_deg,
+        "obs_local": obs_local_node,
+        "win_active": win_active,
+        "up_frac_g": up_frac_g,
+        "sit_frac_g": sit_frac_g,
+        "kneel_frac_g": kneel_frac_g,
+        "lie_frac_g": lie_frac_g,
+        "cal_edge_locked": cal_edge_locked,
+        "u_full": u_full,
+        "u_ch": u_ch_full,
+        "u_eigs": u_eigs,
+        "slip_events": sorted(slip_events, key=lambda x: x["t_s"]),
+        "bump_events": sorted(dedup_bumps, key=lambda x: x["t_s"]),
+        "posture": post,
+    }
+    rec_out["obs_state"] = _recompute_obs_state_from_sigma(rec_out)
+    return rec_out
 
-        obs_st = rec_s["obs_state"]
-        cal_arm_ok = rec_s["cal_edge_locked"][6:8]
-        # Map discrete OBSERVED / BRIDGED / UNOBSERVABLE + sigma_yaw_deg into continuous [0, 1] SNR
-        m_g = np.clip(np.searchsorted(t_g, ts, side="left"), 0, len(t_g) - 1)
-        m_g_prev = np.maximum(0, m_g - 1)
-        use_prev = (np.abs(ts - t_g[m_g_prev]) < np.abs(ts - t_g[m_g]))
-        m_near = np.where(use_prev, m_g_prev, m_g)
 
-        dead_post = sit_s | kneel_s | lie_s
+def _build_insp_timeline(
+    t: np.ndarray,
+    fs_hz: float,
+    rc_segments: list[dict[str, Any]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build clean decimated monotonic inspector timeline (~5 Hz >120s, ~10 Hz <=120s) and reset times."""
+    n = len(t)
+    dur_s = float(t[-1] - t[0]) if n >= 2 else 0.0
+    target_hz = 5.0 if dur_s > 120.0 else 10.0
+    step = max(1, int(round(max(fs_hz, 1.0) / target_hz)))
+    insp_idx = np.arange(0, n, step, dtype=np.int64)
+    if len(insp_idx) == 0:
+        insp_idx = np.array([0], dtype=np.int64)
+    elif int(insp_idx[-1]) != n - 1:
+        insp_idx = np.append(insp_idx, n - 1)
+    insp_t_s = t[insp_idx].astype(np.float32)
+    insp_reset_t_s = np.array(
+        [float(t[int(sp["s0"])]) for sp in rc_segments[1:] if 0 <= int(sp["s0"]) < n],
+        dtype=np.float32,
+    )
+    return insp_idx, insp_t_s, insp_reset_t_s
+
+
+def _compute_continuous_yaw_deg(yaw_drift_deg: np.ndarray, sess: dict[str, Any]) -> np.ndarray:
+    """Unwrap world yaw drift continuously across software resets by accumulating Delta_hw."""
+    n = len(yaw_drift_deg)
+    slot_present = sess["slot_present"]
+    mode_6t = bool(sess["mode_6t"])
+    psi = sess["psi"]
+    cum_delta_hw = np.zeros((n, 9), dtype=np.float64)
+    acc = np.zeros(9, dtype=np.float64)
+    for seg_i in range(1, len(sess["rc_segments"])):
+        sp_cur = sess["rc_segments"][seg_i]
+        s0, s1 = int(sp_cur["s0"]), int(sp_cur["s1"])
+        if s0 <= 0 or s0 >= n:
+            continue
+        b_pre = s0 - 1
+        imu_breaks = _detect_boundary_imu_breaks(sess, b_pre, s0)
         for k in range(9):
             if not slot_present[k]:
                 continue
-            if k in (7, 8) and not cal_arm_ok[k - 7]:
-                continue
-            st_k = obs_st[m_near, k]
-            is_obs = st_k == "OBSERVED"
-            is_br = st_k == "BRIDGED"
-            snr_obs = np.clip(1.0 - (sig_full[:, k] / 12.0) ** 2, 0.55, 1.0)
-            snr_br = np.clip(0.80 * (1.0 - sig_full[:, k] / 10.0), 0.30, 0.78)
-            oy = np.where(is_obs, snr_obs, np.where(is_br, snr_br, 0.0))
-            oy *= fresh_raw[s0:s1, k].astype(np.float64) * (~bad_global[s0:s1]).astype(np.float64)
-            # Flag motionless sit/lie/kneel dead zones strictly 0.0
-            oy = np.where(dead_post, 0.0, oy)
-            obs_yaw[s0:s1, k] = oy
+            if not imu_breaks[k]:
+                acc[k] += float(wrap_rad(psi[s0, k] - psi[b_pre, k]))
+        cum_delta_hw[s0:s1] = acc[None, :]
 
-        # Strap observability SNR: edge minEig confidence * dynamic excitation * freshness * global gate
-        adj_edges = {k: [e for e, p_e, c_e, _ in EDGES if (p_e == k or c_e == k) and (not mode_6t or e not in (0, 1, 6, 7)) and (mode_6t or e != 8)] for k in range(9)}
-        u_eigs = rec_s["u_eigs"]
-        k_norm = np.sqrt(np.sum(prep_s["k_f"] ** 2, axis=(-2, -1)))
-        k_exc = _smoothstep_np((k_norm - 1.5) / 4.5)
+    out = np.full((n, 9), np.nan, dtype=np.float64)
+    for k in range(9):
+        if (not slot_present[k]) or (mode_6t and k == 1):
+            continue
+        raw_rad = np.radians(yaw_drift_deg[:, k]) + cum_delta_hw[:, k]
+        out[:, k] = np.degrees(np.unwrap(raw_rad))
+    return out
+
+
+def _snapshot_inspector_pass(
+    sess: dict[str, Any],
+    insp_idx: np.ndarray,
+    L_mount_ref: np.ndarray,
+    pcb_to_prox: np.ndarray,
+    yaw_drift_deg: np.ndarray,
+    edge_res: np.ndarray,
+    R_aligned: np.ndarray,
+    arm_deff: np.ndarray,
+    half_win_s: float = 0.4,
+) -> dict[str, np.ndarray]:
+    """Snapshot decimated inspector time series (pos_cm, mount_deg, yaw_deg, edge_err) for one pass."""
+    t = sess["t"]
+    n = int(sess["n"])
+    t_len = len(insp_idx)
+    slot_present = sess["slot_present"]
+    mode_6t = bool(sess["mode_6t"])
+    fresh_raw = sess["fresh_raw"]
+    bad_global = sess["bad_global"]
+    bo = sess["bo"]
+
+    # 1. Tracker local position (X, Y, Z) in cm in each bone's local frame (proximal joint origin)
+    pos_cm = np.full((t_len, 9, 3), np.nan, dtype=np.float32)
+    L_ref_sub = L_mount_ref[insp_idx]
+    L_0_sub = sess["L_mount"][insp_idx]
+    v_sub = pcb_to_prox[insp_idx]
+    for k in range(9):
+        if (not slot_present[k]) or (mode_6t and k == 1):
+            continue
+        vk = v_sub[:, k]
+        fin_v = np.all(np.isfinite(vk), axis=-1)
+        if np.any(fin_v):
+            p_loc = -np.einsum("fji,fj->fi", L_ref_sub[fin_v, k], vk[fin_v]) * 100.0
+            pos_cm[fin_v, k, :] = p_loc.astype(np.float32)
+
+    # 2. Tracker local mounting (Twist/Yaw, Pitch, Roll) in deg relative to initial L_0 (YXZ Euler)
+    mount_deg = np.full((t_len, 9, 3), np.nan, dtype=np.float32)
+    R_rel_insp = np.broadcast_to(np.eye(3, dtype=np.float64), (t_len, 9, 3, 3)).copy()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
         for k in range(9):
-            if not slot_present[k] or not adj_edges[k]:
+            if (not slot_present[k]) or (mode_6t and k == 1):
                 continue
-            eig_k = max(u_eigs[e] for e in adj_edges[k])
-            q_u = min(1.0, eig_k / 40.0)
-            obs_strap[s0:s1, k] = q_u * k_exc[:, k] * fresh_raw[s0:s1, k].astype(np.float64) * (~bad_global[s0:s1]).astype(np.float64)
+            R_rel = np.einsum("fji,fjk->fik", L_0_sub[:, k], L_ref_sub[:, k])
+            R_rel_insp[:, k] = R_rel
+            mount_deg[:, k, :] = Rotation.from_matrix(R_rel).as_euler("YXZ", degrees=True).astype(np.float32)
 
-        for ev in rec_s.get("slip_events", []):
-            ev_copy = dict(ev)
-            ev_copy["t_global_s"] = float(t[s0] + ev["t_s"])
-            all_slip_events.append(ev_copy)
-        for ev in rec_s.get("bump_events", []):
-            ev_copy = dict(ev)
-            ev_copy["t_global_s"] = float(t[s0] + ev["t_s"])
-            all_bump_events.append(ev_copy)
+    # 3. Continuous unwrapped world yaw drift in deg across pure yaw resets
+    cont_yaw = _compute_continuous_yaw_deg(yaw_drift_deg, sess)
+    yaw_insp = cont_yaw[insp_idx].astype(np.float32)
 
-        segment_boundaries.append({
-            "sub_idx": sub_i,
-            "s0": int(s0),
-            "s1": int(s1),
-            "t0_s": float(t[s0]),
-            "t1_s": float(t[s1 - 1]),
-            "rc": int(sp["rc"]),
-            "reset_type": sp["reset_type"],
-            "split_kind": sp["split_kind"],
-            "mount_src": sp["mount_src"],
-            "u_min_eig": {EDGES[e][3]: round(float(rec_s["u_eigs"][e]), 2) for e in range(9)},
+    # 4. Short-window RMS physical edge error per inspector edge 0..8
+    edge_err = np.full((t_len, 9), np.nan, dtype=np.float32)
+    lo_arr = np.searchsorted(t, t[insp_idx] - half_win_s, side="left")
+    hi_arr = np.searchsorted(t, t[insp_idx] + half_win_s, side="right")
+
+    def _window_rms(val_arr: np.ndarray, ok_mask: np.ndarray) -> np.ndarray:
+        ok_f = ok_mask & np.isfinite(val_arr)
+        v2 = np.where(ok_f, val_arr * val_arr, 0.0)
+        pref_v2 = np.concatenate(([0.0], np.cumsum(v2, dtype=np.float64)))
+        pref_c = np.concatenate(([0], np.cumsum(ok_f.astype(np.int64))))
+        cnt = pref_c[hi_arr] - pref_c[lo_arr]
+        sum_v2 = np.maximum(0.0, pref_v2[hi_arr] - pref_v2[lo_arr])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rms = np.where(cnt > 0, np.sqrt(sum_v2 / np.maximum(cnt, 1)), np.nan)
+        return rms.astype(np.float32)
+
+    # Edges 0..6 (m/s^2): unscaled physical joint-accel residuals
+    accel_edge_specs = (
+        (0, edge_res[:, 9], bool(slot_present[2]), fresh_raw[:, 2] & (~bad_global)),
+        (1, edge_res[:, 1], (not mode_6t) and bool(slot_present[1] and slot_present[2]), fresh_raw[:, 1] & fresh_raw[:, 2] & (~bad_global)),
+        (2, edge_res[:, 0], (not mode_6t) and bool(slot_present[0] and slot_present[1]), fresh_raw[:, 0] & fresh_raw[:, 1] & (~bad_global)),
+        (3, edge_res[:, 2], bool(slot_present[0] and slot_present[3]), fresh_raw[:, 0] & fresh_raw[:, 3] & (~bad_global)),
+        (4, edge_res[:, 3], bool(slot_present[0] and slot_present[4]), fresh_raw[:, 0] & fresh_raw[:, 4] & (~bad_global)),
+        (5, edge_res[:, 4] * 1.20, bool(slot_present[3] and slot_present[5]), fresh_raw[:, 3] & fresh_raw[:, 5] & (~bad_global)),
+        (6, edge_res[:, 5] * 1.20, bool(slot_present[4] and slot_present[6]), fresh_raw[:, 4] & fresh_raw[:, 6] & (~bad_global)),
+    )
+    for e_idx, val_e, present_e, ok_e in accel_edge_specs:
+        if present_e:
+            edge_err[:, e_idx] = _window_rms(val_e, ok_e)
+
+    # Edges 7..8 (cm): optical hand-reach residual |d(phi) - d_eff| * 100
+    nat_conn = sess["raw"]["native_connected"]
+    nat_pos = sess["raw"]["native_pos"]
+    pause_all = sess["raw"]["pause_tracking"].astype(bool)
+    ws = 0.5 * bo["shouldersWidth"]
+    sd = bo["shouldersDistance"]
+    l_ua = bo["upperArmLength"]
+    l_la = bo["lowerArmLength"]
+    max_neck_reach = max(1.45, ws + sd + l_ua + l_la + 0.40)
+    p_nk = sess["ph"] + bo["headShift"] * sess["rh"][:, :, 2] - bo["neckLength"] * sess["rh"][:, :, 1]
+    for e_idx, arm_i, arm_k, nc_i, sgn in ((7, 0, 7, 1, -1.0), (8, 1, 8, 2, +1.0)):
+        if not (slot_present[arm_k] and slot_present[2] and np.any(nat_conn[:, nc_i])):
+            continue
+        hand_pos = nat_pos[:, nc_i].astype(np.float64)
+        fin_h = np.all(np.isfinite(hand_pos), axis=-1)
+        hp_safe = np.where(fin_h[:, None], hand_pos, 0.0)
+        d_neck = np.linalg.norm(hp_safe - p_nk, axis=-1)
+        ok_h = (
+            nat_conn[:, nc_i].astype(bool)
+            & (~bad_global)
+            & (~pause_all)
+            & fresh_raw[:, arm_k]
+            & fresh_raw[:, 2]
+            & fin_h
+            & (np.linalg.norm(hp_safe, axis=-1) > 1e-4)
+            & (d_neck <= max_neck_reach)
+        )
+        if not np.any(ok_h):
+            continue
+        p_sh = p_nk + np.einsum("fij,j->fi", R_aligned[:, 2], [sgn * ws, -sd, 0.0])
+        p_el = p_sh + l_ua * (-R_aligned[:, arm_k, :, 1])
+        d_hand = np.linalg.norm(hp_safe - p_el, axis=-1)
+        val_cm = np.abs(d_hand - arm_deff[:, arm_i]) * 100.0
+        edge_err[:, e_idx] = _window_rms(val_cm, ok_h)
+
+    return {
+        "pos_cm": pos_cm,
+        "mount_deg": mount_deg,
+        "yaw_deg": yaw_insp,
+        "edge_err": edge_err,
+        "R_rel_insp": R_rel_insp,
+    }
+
+
+def _build_insp_summary_json(
+    p1: dict[str, np.ndarray],
+    p2: dict[str, np.ndarray],
+    slot_present: np.ndarray,
+    mode_6t: bool,
+) -> str:
+    """Build strict ASCII JSON summary matching the locked V4.1 inspector schema."""
+    def _clean_float(val: float | None) -> float | None:
+        if val is None or not math.isfinite(float(val)):
+            return None
+        return float(val)
+
+    def _mean_p95(arr: np.ndarray) -> tuple[float | None, float | None]:
+        fin = arr[np.isfinite(arr)]
+        if len(fin) == 0:
+            return None, None
+        return _clean_float(float(np.mean(fin))), _clean_float(float(np.percentile(fin, 95)))
+
+    edges_summary = []
+    for e_idx in range(9):
+        p1_m, p1_95 = _mean_p95(p1["edge_err"][:, e_idx])
+        p2_m, p2_95 = _mean_p95(p2["edge_err"][:, e_idx])
+        delta_m = _clean_float(p2_m - p1_m) if (p1_m is not None and p2_m is not None) else None
+        edges_summary.append({
+            "idx": e_idx,
+            "name": _INSP_EDGE_NAMES[e_idx],
+            "unit": _INSP_EDGE_UNITS[e_idx],
+            "p1_mean": p1_m,
+            "p1_p95": p1_95,
+            "p2_mean": p2_m,
+            "p2_p95": p2_95,
+            "delta_mean": delta_m,
         })
 
-    # Re-mirror 6T WAIST after yaw alignment and keep absent arms synced cleanly to CHEST
-    if mode_6t:
-        R_aligned[:, 1] = R_aligned[:, 0]
-        aw_aligned[:, 1] = aw_aligned[:, 0]
-    for k_arm in (7, 8):
-        if not slot_present[k_arm]:
-            R_aligned[:, k_arm] = R_aligned[:, 2]
-            aw_aligned[:, k_arm] = aw_aligned[:, 2]
-
-    # Explicit post-stitch SO(3) invariant check: zero NaN/Inf, zero all-zero frames, det == +1
-    if not np.all(np.isfinite(R_aligned)):
-        raise RuntimeError("Non-finite rotation detected in stitched R_aligned")
-    frob_sq = np.sum(R_aligned * R_aligned, axis=(-2, -1))
-    if float(np.min(frob_sq)) < 2.90 or float(np.max(frob_sq)) > 3.10:
-        raise RuntimeError(
-            f"Degenerate/all-zero rotation detected in stitched R_aligned: "
-            f"frob_sq in [{float(np.min(frob_sq)):.4f}, {float(np.max(frob_sq)):.4f}]"
-        )
-    det_min = float(np.min(np.linalg.det(R_aligned)))
-    if det_min < 0.99:
-        raise RuntimeError(f"Non-SO(3) determinant detected in stitched R_aligned: min_det={det_min:.4f}")
-
-    # Pre-mounting floor reference from upright standing/walking foot y for floor-invariant h_ratio
-    up_foot_pre = post_is_upright & (~bad_global) & fresh_raw[:, 5] & fresh_raw[:, 6]
-    y_floor_pre: float | None = None
-    if int(np.sum(up_foot_pre)) >= 30:
-        idx_uf = np.where(up_foot_pre)[0]
-        if len(idx_uf) > 6000:
-            idx_uf = idx_uf[::max(1, len(idx_uf) // 6000)]
-        fk_pre = build_full_skeleton_fk(
-            ph[idx_uf], rh[idx_uf], R_aligned[idx_uf], bo, u_hat_arr[idx_uf], r_spine=None
-        )
-        y_floor_pre = float(
-            np.percentile(np.minimum(fk_pre["tail_pos"][:, 10, 1], fk_pre["tail_pos"][:, 11, 1]), 5)
-        )
-
-    # Non-causal clean-window mounting estimation for torso/legs (0..6) first so Fix B uses post-mount CHEST
-    m_ref_deg, obs_mount_clean, mount_shift_events = _estimate_offline_mounting(
-        sess,
-        sub_spans,
-        R_aligned,
-        aw_aligned,
-        post_is_sit,
-        post_is_kneel,
-        post_is_lie,
-        obs_yaw,
-        sigma_yaw_deg,
-        stand_hmd_y,
-        detect_strap_shifts=detect_strap_shifts,
-        y_floor_m=y_floor_pre,
-    )
-    if mount_shift_events:
-        strap_shift_events.extend(mount_shift_events)
-        strap_shift_events.sort(key=lambda ev: ev["t_s"])
-
-    # Apply exact SO(3) & u_hat mounting rotation for torso/legs (0..6) before Fix B arm closure
-    m_apply_rad = np.radians(m_ref_deg)
-    if mode_6t:
-        m_apply_rad[:, 1] = m_apply_rad[:, 0]
-    for k in range(7):
-        if np.any(m_apply_rad[:, k] != 0.0):
-            R_aligned[:, k] = np.einsum("fij,fjk->fik", R_aligned[:, k], rot_y_mat(-m_apply_rad[:, k]))
-    for ei, (_, p_e, c_e, _) in enumerate(EDGES):
-        if p_e < 7 and np.any(m_apply_rad[:, p_e] != 0.0):
-            u_hat_arr[:, ei, :3] = np.einsum("fij,fj->fi", rot_y_mat(m_apply_rad[:, p_e]), u_hat_arr[:, ei, :3])
-        if c_e < 7 and np.any(m_apply_rad[:, c_e] != 0.0):
-            u_hat_arr[:, ei, 3:] = np.einsum("fij,fj->fi", rot_y_mat(m_apply_rad[:, c_e]), u_hat_arr[:, ei, 3:])
-    if np.any(m_apply_rad[:, 2] != 0.0):
-        u_ch_arr = np.einsum("fij,fj->fi", rot_y_mat(m_apply_rad[:, 2]), u_ch_arr)
-    if mode_6t:
-        R_aligned[:, 1] = R_aligned[:, 0]
-
-    # Fix B (ref_v3_1+ / ref_v3_2): 1D circular multimodal HMM arm yaw closure on S^1 using post-mount CHEST R_aligned[:, 2]
-    _solve_arm_controller_yaw_chains(
-        sess,
-        sub_spans,
-        yaw_reset_chains,
-        R_aligned,
-        aw_aligned,
-        yaw_drift_deg,
-        sigma_yaw_deg,
-        obs_yaw,
-        u_hat_arr,
-        post_is_upright,
-        post_is_sit,
-        post_is_kneel,
-        post_is_lie,
-        obs_mount_clean=obs_mount_clean,
-    )
-
-    # Mirror absent arms cleanly to post-mount CHEST
-    for k_arm in (7, 8):
-        if not slot_present[k_arm]:
-            m_apply_rad[:, k_arm] = m_apply_rad[:, 2]
-            R_aligned[:, k_arm] = R_aligned[:, 2]
-            aw_aligned[:, k_arm] = aw_aligned[:, 2]
-
-    # -----------------------------------------------------------------------
-    # Pass 3: Offline 4-Step DCS + 0.75 s V2/D2_B2 Sphere + [5, 14] Hz Wobble + Banded SO(3) MAP
-    # -----------------------------------------------------------------------
-    t_filt = t.copy()
-    for seg_k in range(1, len(sub_spans)):
-        s_cut = sub_spans[seg_k]["s0"]
-        t_filt[s_cut:] += 1.0
-
-    tau4 = 1.0 / (2.0 * math.pi * 4.0)
-    z_but = 0.7071067811865476
-    ph4 = zp_filtfilt_exact(ph, t_filt, tau4, z_but)
-    rh4 = project_so3(zp_filtfilt_exact(rh.reshape(n, 9), t_filt, tau4, z_but).reshape(n, 3, 3))
-
-    fresh_eff = fresh_raw.copy()
+    bones_summary = []
     for k in range(9):
-        if not slot_present[k]:
-            fresh_eff[:, k] = True
+        present = bool(slot_present[k]) and not (mode_6t and k == 1)
+        inc = _INSP_BONE_INCIDENT_EDGES[k]
+        p1_em, p1_e95 = _mean_p95(p1["edge_err"][:, inc]) if present else (None, None)
+        p2_em, p2_e95 = _mean_p95(p2["edge_err"][:, inc]) if present else (None, None)
 
+        max_pos_shift_cm: float | None = None
+        max_mount_shift_deg: float | None = None
+        yaw_rms_deg: float | None = None
+        yaw_max_deg: float | None = None
+
+        if present:
+            pos_k = p2["pos_cm"][:, k, :]
+            fin_p = np.all(np.isfinite(pos_k), axis=-1)
+            if np.any(fin_p):
+                pv = pos_k[fin_p].astype(np.float64)
+                max_pos_shift_cm = _clean_float(float(np.max(np.linalg.norm(pv - pv[0:1], axis=-1))))
+
+            R_rel_k = p2["R_rel_insp"][:, k]
+            if len(R_rel_k) > 0:
+                ang = geodesic_deg(R_rel_k, np.broadcast_to(R_rel_k[0:1], R_rel_k.shape))
+                max_mount_shift_deg = _clean_float(float(np.max(ang)))
+
+            y1 = p1["yaw_deg"][:, k].astype(np.float64)
+            y2 = p2["yaw_deg"][:, k].astype(np.float64)
+            fin_y = np.isfinite(y1) & np.isfinite(y2)
+            if np.any(fin_y):
+                dy = wrap_deg(y2[fin_y] - y1[fin_y])
+                yaw_rms_deg = _clean_float(float(np.sqrt(np.mean(dy * dy))))
+                yaw_max_deg = _clean_float(float(np.max(np.abs(dy))))
+
+        bones_summary.append({
+            "idx": k,
+            "name": _INSP_BONE_NAMES[k],
+            "p1_edge_mean": p1_em,
+            "p2_edge_mean": p2_em,
+            "p1_edge_p95": p1_e95,
+            "p2_edge_p95": p2_e95,
+            "edge_unit": "cm" if k in (7, 8) else "m/s^2",
+            "max_pos_shift_cm": max_pos_shift_cm,
+            "max_mount_shift_deg": max_mount_shift_deg,
+            "p1_p2_yaw_rms_deg": yaw_rms_deg,
+            "p1_p2_yaw_max_deg": yaw_max_deg,
+            "present": present,
+        })
+
+    payload = {
+        "version": 1,
+        "ref_algo_version": REF_ALGO_VERSION,
+        "bone_names": list(_INSP_BONE_NAMES),
+        "edge_names": list(_INSP_EDGE_NAMES),
+        "edge_units": list(_INSP_EDGE_UNITS),
+        "bone_incident_edges": [list(row) for row in _INSP_BONE_INCIDENT_EDGES],
+        "edges": edges_summary,
+        "bones": bones_summary,
+        "has_pass2": True,
+    }
+    return json.dumps(payload, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+
+
+def _run_stage7_dcs_core(
+    ph: np.ndarray,
+    rh: np.ndarray,
+    R_aligned: np.ndarray,
+    aw_aligned: np.ndarray,
+    u_hat_arr: np.ndarray,
+    bo: dict[str, float],
+    fresh_eff: np.ndarray,
+    seg_id: np.ndarray,
+    sub_spans: list[dict[str, Any]],
+    t: np.ndarray,
+    t_filt: np.ndarray,
+    ph4: np.ndarray,
+    rh4: np.ndarray,
+    p_use: dict[str, float],
+    full_map: bool,
+    dt: np.ndarray,
+) -> dict[str, Any]:
+    """Run Stage 7 DCS + 0.75 s sphere + [5, 14] Hz wobble, optionally through banded SO(3) MAP."""
+    n = len(t)
+    z_but = 0.7071067811865476
     fk_raw = build_full_skeleton_fk(ph, rh, R_aligned, bo, u_hat_arr, r_spine=None)
     assert fk_raw["max_stretch_mm"] < 1e-4, f"Raw FK bone stretch {fk_raw['max_stretch_mm']:.6f} mm"
     p_fk_raw = fk_raw["p_imu"]
@@ -4982,7 +5826,7 @@ def reconstruct_reference(
     p_sphere = 0.5 * (p_sph_fwd + p_sph_bwd)
 
     p_free, _ = _integrate_leaky_vel_stream(a_corr, v_anchor, t_filt, tau_leak=1e6, p0=p_fk_raw)
-    d_edge, d_node = _compute_d2_sphere_edge_disagreement(
+    _, d_node = _compute_d2_sphere_edge_disagreement(
         t, p_free, p_fk_raw, p_c7, fresh_eff, seg_id, w_s=0.75
     )
 
@@ -5021,6 +5865,19 @@ def reconstruct_reference(
         ang_meas_vs_body_deg=ang_body_deg,
         use_hold_memory=True,
     )
+
+    out: dict[str, Any] = {
+        "edge_res": edge_res,
+        "r_acc": r_acc,
+        "r_acc_bp": r_acc_bp,
+        "geom": geom,
+        "d_node": d_node,
+        "p_sphere": p_sphere,
+        "S_val": S_val,
+        "w_dcs": w_dcs,
+    }
+    if not full_map:
+        return out
 
     w_chain = _compute_chain_weights(w_dcs)
     v_anc_sh = v_anchor.copy()
@@ -5062,7 +5919,6 @@ def reconstruct_reference(
 
     R_opt = slerp_so3_batch(R_body, R_aligned, w_dcs)
 
-    # Adaptive Banded Forward-Backward SO(3) MAP smoother (zero distortion when healthy)
     dt_med = float(np.median(dt))
     w_body = float(p_use.get("w_body_scale", 1.00)) * (1.0 - w_dcs)
     gap_mask = np.zeros(n, dtype=bool)
@@ -5092,8 +5948,744 @@ def reconstruct_reference(
                 step_k = rhs_k / np.maximum(diag_h[:, None], 1e-6)
             R_opt[:, k] = R_opt[:, k] @ so3_exp_mat(0.80 * step_k)
 
+    out["p_landed"] = p_landed
+    out["R_body"] = R_body
+    out["R_opt"] = R_opt
+    return out
+
+
+def reconstruct_reference(
+    session_or_path: dict[str, Any] | str | Path,
+    params: dict[str, float] | None = None,
+    detect_strap_shifts: bool = True,
+    use_meta_bo_strict: bool = False,
+    verbose: bool = True,
+    attachment_events: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build the complete, self-consistent full-skeleton offline reference at native 160-200 Hz
+    using the clean 2-pass outer feedback loop (V4.1)."""
+    t_wall0 = time.perf_counter()
+    sess = (
+        session_or_path
+        if isinstance(session_or_path, dict) and "R_meas_0" in session_or_path
+        else load_calibrated_session(
+            session_or_path, use_meta_bo_strict=use_meta_bo_strict, verbose=verbose
+        )
+    )
+    attachment_events = resolve_attachment_events(sess["path"], attachment_events)
+    p_use = dict(DEFAULT_DCS_PARAMS)
+    if params is not None:
+        p_use.update(params)
+
+    n = int(sess["n"])
+    t = sess["t"]
+    t_abs = sess["t_abs"]
+    dt = sess["dt"]
+    ph = sess["ph"]
+    rh = sess["rh"]
+    bo = sess["bo"]
+    slot_present = sess["slot_present"]
+    mode_6t = sess["mode_6t"]
+    fresh_raw = sess["fresh_raw"]
+    bad_global = sess["bad_global"]
+
+    insp_idx, insp_t_s, insp_reset_t_s = _build_insp_timeline(t, float(sess["fs_hz"]), sess["rc_segments"])
+
     # -----------------------------------------------------------------------
-    # Pass 4: Polished M2c 3D Constant-Arc-Length Spine Curve + Full 18-Bone Rigid FK
+    # Stage 1 + Pass 1 Stage 2: Segment-wise 9x9 S^1 Yaw Smoother + Automatic Strap Splits
+    # -----------------------------------------------------------------------
+    sub_spans: list[dict[str, Any]] = []
+    base_strap_shift_events: list[dict[str, Any]] = []
+
+    for rcm in sess["rc_segments"]:
+        s0, s1 = rcm["s0"], rcm["s1"]
+        is_reset_anchor = rcm["reset_type"] in ("mounting", "full", "yaw")
+        start_sig_rc = WIDE_RESET_PRIOR_SIGMA_DEG if is_reset_anchor else 120.0
+        prep_rc = _build_prep_slice(sess, s0, s1)
+        rec_rc = reconstruct_span(
+            prep_rc,
+            anchor_start=is_reset_anchor,
+            use_cal_debias=False,
+            start_prior_sigma_deg=start_sig_rc,
+        )
+        # V4.1: Bypass the legacy global 9-tracker Stage 1 _detect_strap_shift_splits
+        # guillotine. Real physical strap moves are handled strictly per-tracker in
+        # Stages 3, 5, and 6 so touching one tracker never severs the other 8.
+        sub_spans.append({
+            "s0": s0,
+            "s1": s1,
+            "rc": rcm["rc"],
+            "reset_type": rcm["reset_type"],
+            "mount_src": rcm["mount_src"],
+            "reset_source": rcm.get("reset_source", ""),
+            "geometry_reset": rcm.get("geometry_reset", False),
+            "split_kind": "rc_only",
+            "prep": prep_rc,
+            "rec": rec_rc,
+        })
+
+    # Post-loop contiguity invariant: sub_spans must partition [0, n) with zero gaps or overlaps
+    if not sub_spans or int(sub_spans[0]["s0"]) != 0 or int(sub_spans[-1]["s1"]) != n:
+        raise RuntimeError(f"sub_spans failed to partition [0, {n}): count={len(sub_spans)}")
+    for idx_sp in range(1, len(sub_spans)):
+        if int(sub_spans[idx_sp]["s0"]) != int(sub_spans[idx_sp - 1]["s1"]):
+            raise RuntimeError(
+                f"sub_spans gap/overlap at index {idx_sp}: "
+                f"prev_end={sub_spans[idx_sp - 1]['s1']} != cur_start={sub_spans[idx_sp]['s0']}"
+            )
+
+    yaw_reset_chains = _group_yaw_reset_chains(sub_spans)
+    t_filt = t.copy()
+    for seg_k in range(1, len(sub_spans)):
+        s_cut = sub_spans[seg_k]["s0"]
+        t_filt[s_cut:] += 1.0
+
+    tau4 = 1.0 / (2.0 * math.pi * 4.0)
+    z_but = 0.7071067811865476
+    ph4 = zp_filtfilt_exact(ph, t_filt, tau4, z_but)
+    rh4 = project_so3(zp_filtfilt_exact(rh.reshape(n, 9), t_filt, tau4, z_but).reshape(n, 3, 3))
+
+    fresh_eff = fresh_raw.copy()
+    for k in range(9):
+        if not slot_present[k]:
+            fresh_eff[:, k] = True
+
+    global_stand_hmd_y = float(sess.get("global_stand_hmd_y", np.percentile(ph[:, 1], 95)))
+
+    def _stitch_stage2(spans_in: list[dict[str, Any]], R_base_in: np.ndarray) -> dict[str, Any]:
+        for chain_idxs in yaw_reset_chains:
+            if len(chain_idxs) >= 2:
+                _smooth_yaw_reset_chain([spans_in[idx] for idx in chain_idxs], sess)
+
+        R_al_out = np.zeros((n, 9, 3, 3), dtype=np.float64)
+        aw_al_out = np.zeros((n, 9, 3), dtype=np.float64)
+        u_hat_out = np.zeros((n, 9, 6), dtype=np.float64)
+        u_ch_out = np.zeros((n, 3), dtype=np.float64)
+        yaw_out = np.zeros((n, 9), dtype=np.float64)
+        sig_out = np.full((n, 9), 45.0, dtype=np.float64)
+        obs_yaw_out = np.zeros((n, 9), dtype=np.float64)
+        obs_strap_out = np.zeros((n, 9), dtype=np.float64)
+        seg_id_out = np.zeros(n, dtype=np.int32)
+        seg_bounds: list[dict[str, Any]] = []
+        slip_ev: list[dict[str, Any]] = []
+        bump_ev: list[dict[str, Any]] = []
+
+        p_up = np.zeros(n, dtype=bool)
+        p_sit = np.zeros(n, dtype=bool)
+        p_kn = np.zeros(n, dtype=bool)
+        p_lie = np.zeros(n, dtype=bool)
+        sh_y = global_stand_hmd_y
+
+        # Build per-tracker continuous global interpolants in unwrapped (theta + psi) gauge
+        # across software resets so yaw_drift_deg and sigma_yaw_deg have zero boundary steps.
+        psi_all = sess["psi"]
+        span_interp: dict[tuple[int, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        for chain_idxs in yaw_reset_chains:
+            for k in range(9):
+                groups: list[list[int]] = [[chain_idxs[0]]]
+                for j in range(1, len(chain_idxs)):
+                    idx_prev = chain_idxs[j - 1]
+                    idx_cur = chain_idxs[j]
+                    b_pre = int(spans_in[idx_prev]["s1"]) - 1
+                    b_post = int(spans_in[idx_cur]["s0"])
+                    imu_br = _detect_boundary_imu_breaks(sess, b_pre, b_post)
+                    dhw_k = float(wrap_rad(psi_all[b_post, k] - psi_all[b_pre, k]))
+                    th_pre_k = float(spans_in[idx_prev]["rec"]["theta_smooth_deg"][-1, k]) * DEG2RAD
+                    th_post_k = float(spans_in[idx_cur]["rec"]["theta_smooth_deg"][0, k]) * DEG2RAD
+                    chg_k = float(wrap_rad(th_post_k - th_pre_k + dhw_k))
+                    if bool(imu_br[k]) or abs(chg_k) > math.radians(6.0):
+                        groups.append([idx_cur])
+                    else:
+                        groups[-1].append(idx_cur)
+                for grp in groups:
+                    tg_grp = np.concatenate([
+                        float(t[int(spans_in[idx]["s0"])]) + spans_in[idx]["rec"]["t_g"]
+                        for idx in grp
+                    ])
+                    tot_grp = np.unwrap(np.concatenate([
+                        spans_in[idx]["rec"]["theta_smooth_deg"][:, k] * DEG2RAD
+                        + float(psi_all[int(spans_in[idx]["s0"]), k])
+                        for idx in grp
+                    ]))
+                    sig_grp = np.concatenate([
+                        spans_in[idx]["rec"]["sigma_smooth_deg"][:, k]
+                        for idx in grp
+                    ])
+                    for idx in grp:
+                        span_interp[(idx, k)] = (tg_grp, tot_grp, sig_grp)
+
+        for sub_i, sp in enumerate(spans_in):
+            s0, s1 = sp["s0"], sp["s1"]
+            prep_s, rec_s = sp["prep"], sp["rec"]
+            ts = prep_s["t"]
+            t_g = rec_s["t_g"]
+            t_glob_s = t[s0:s1]
+            seg_id_out[s0:s1] = sub_i
+
+            th_full = np.zeros((s1 - s0, 9), dtype=np.float64)
+            sig_full = np.zeros((s1 - s0, 9), dtype=np.float64)
+            for k in range(9):
+                tg_grp, tot_grp, sig_grp = span_interp[(sub_i, k)]
+                th_full[:, k] = wrap_rad(np.interp(t_glob_s, tg_grp, tot_grp) - psi_all[s0:s1, k])
+                sig_full[:, k] = np.interp(t_glob_s, tg_grp, sig_grp)
+            yaw_out[s0:s1] = wrap_deg(th_full * RAD2DEG)
+            sig_out[s0:s1] = sig_full
+
+            R_al = rot_y_mat(th_full)
+            R_al_out[s0:s1] = np.einsum("nkij,nkjl->nkil", R_al, R_base_in[s0:s1])
+            aw_al_out[s0:s1] = np.einsum("nkij,nkj->nki", R_al, sess["a_w_0"][s0:s1])
+
+            for e in range(9):
+                u_hat_out[s0:s1, e] = rec_s["u_full"][e][None, :]
+            u_ch_out[s0:s1] = np.array([
+                rec_s["u_full"][1][3],
+                bo["upperChestLength"] + bo["chestLength"] + rec_s["u_full"][1][4],
+                rec_s["u_full"][1][5],
+            ])[None, :]
+
+            pst = rec_s["posture"]
+            r_zp = prep_s["r_zp4"]
+            hp_y = r_zp[:, 0, 1, 1]
+            ch_y = r_zp[:, 2, 1, 1]
+            tl_y = r_zp[:, 3, 1, 1]
+            tr_y = r_zp[:, 4, 1, 1]
+            sh_max = np.maximum(r_zp[:, 5, 1, 1], r_zp[:, 6, 1, 1])
+            ref_sy = float(pst["stand_hmd_y"][0]) if np.any(pst["is_upright_obs"]) else global_stand_hmd_y
+            drop_m = ref_sy - prep_s["ph"][:, 1]
+            hmd_rel_g = prep_s["ph"][:, 1] / max(ref_sy, 0.8)
+            propped_lie = (
+                ((ch_y < 0.45) & (hmd_rel_g < 0.70))
+                | ((drop_m >= 0.85) & (hp_y < 0.45) & ((tl_y < 0.50) | (tr_y < 0.50) | (sh_max < 0.55) | (ch_y < 0.88)))
+            )
+            lie_s = pst["is_lying"] | propped_lie
+            sit_s = pst["is_sit_chair"] & (~lie_s)
+            kneel_s = pst["is_kneel"] & (~lie_s)
+            up_s = pst["is_upright_obs"] & (~lie_s)
+
+            p_up[s0:s1] = up_s
+            p_sit[s0:s1] = sit_s
+            p_kn[s0:s1] = kneel_s
+            p_lie[s0:s1] = lie_s
+            if np.any(up_s):
+                sh_y = float(pst["stand_hmd_y"][0])
+
+            obs_st = rec_s["obs_state"]
+            cal_arm_ok = rec_s["cal_edge_locked"][6:8]
+            m_g = np.clip(np.searchsorted(t_g, ts, side="left"), 0, len(t_g) - 1)
+            m_g_prev = np.maximum(0, m_g - 1)
+            use_prev = (np.abs(ts - t_g[m_g_prev]) < np.abs(ts - t_g[m_g]))
+            m_near = np.where(use_prev, m_g_prev, m_g)
+
+            dead_post = sit_s | kneel_s | lie_s
+            for k in range(9):
+                if not slot_present[k]:
+                    continue
+                if k in (7, 8) and not cal_arm_ok[k - 7]:
+                    continue
+                st_k = obs_st[m_near, k]
+                is_obs = st_k == "OBSERVED"
+                is_br = st_k == "BRIDGED"
+                snr_obs = np.clip(1.0 - (sig_full[:, k] / 12.0) ** 2, 0.55, 1.0)
+                snr_br = np.clip(0.80 * (1.0 - sig_full[:, k] / 10.0), 0.30, 0.78)
+                oy = np.where(is_obs, snr_obs, np.where(is_br, snr_br, 0.0))
+                oy *= fresh_raw[s0:s1, k].astype(np.float64) * (~bad_global[s0:s1]).astype(np.float64)
+                oy = np.where(dead_post, 0.0, oy)
+                obs_yaw_out[s0:s1, k] = oy
+
+            adj_edges = {k: [e for e, p_e, c_e, _ in EDGES if (p_e == k or c_e == k) and (not mode_6t or e not in (0, 1, 6, 7)) and (mode_6t or e != 8)] for k in range(9)}
+            u_eigs = rec_s["u_eigs"]
+            k_norm = np.sqrt(np.sum(prep_s["k_f"] ** 2, axis=(-2, -1)))
+            k_exc = _smoothstep_np((k_norm - 1.5) / 4.5)
+            for k in range(9):
+                if not slot_present[k] or not adj_edges[k]:
+                    continue
+                eig_k = max(u_eigs[e] for e in adj_edges[k])
+                q_u = min(1.0, eig_k / 40.0)
+                obs_strap_out[s0:s1, k] = q_u * k_exc[:, k] * fresh_raw[s0:s1, k].astype(np.float64) * (~bad_global[s0:s1]).astype(np.float64)
+
+            for ev in rec_s.get("slip_events", []):
+                ev_copy = dict(ev)
+                ev_copy["t_global_s"] = float(t[s0] + ev["t_s"])
+                slip_ev.append(ev_copy)
+            for ev in rec_s.get("bump_events", []):
+                ev_copy = dict(ev)
+                ev_copy["t_global_s"] = float(t[s0] + ev["t_s"])
+                bump_ev.append(ev_copy)
+
+            seg_bounds.append({
+                "sub_idx": sub_i,
+                "reset_source": sp.get("reset_source", ""),
+                "geometry_reset": bool(sp.get("geometry_reset", False)),
+                "s0": int(s0),
+                "s1": int(s1),
+                "t0_s": float(t[s0]),
+                "t1_s": float(t[s1 - 1]),
+                "rc": int(sp["rc"]),
+                "reset_type": sp["reset_type"],
+                "split_kind": sp["split_kind"],
+                "mount_src": sp["mount_src"],
+                "u_min_eig": {EDGES[e][3]: round(float(rec_s["u_eigs"][e]), 2) for e in range(9)},
+            })
+
+        if mode_6t:
+            R_al_out[:, 1] = R_al_out[:, 0]
+            aw_al_out[:, 1] = aw_al_out[:, 0]
+        for k_arm in (7, 8):
+            if not slot_present[k_arm]:
+                R_al_out[:, k_arm] = R_al_out[:, 2]
+                aw_al_out[:, k_arm] = aw_al_out[:, 2]
+
+        if not np.all(np.isfinite(R_al_out)):
+            raise RuntimeError("Non-finite rotation detected in stitched R_aligned")
+        frob_sq = np.sum(R_al_out * R_al_out, axis=(-2, -1))
+        if float(np.min(frob_sq)) < 2.90 or float(np.max(frob_sq)) > 3.10:
+            raise RuntimeError(
+                f"Degenerate/all-zero rotation detected in stitched R_aligned: "
+                f"frob_sq in [{float(np.min(frob_sq)):.4f}, {float(np.max(frob_sq)):.4f}]"
+            )
+        det_min = float(np.min(np.linalg.det(R_al_out)))
+        if det_min < 0.99:
+            raise RuntimeError(f"Non-SO(3) determinant detected in stitched R_aligned: min_det={det_min:.4f}")
+
+        return {
+            "R_aligned": R_al_out,
+            "aw_aligned": aw_al_out,
+            "u_hat_arr": u_hat_out,
+            "u_ch_arr": u_ch_out,
+            "yaw_drift_deg": yaw_out,
+            "sigma_yaw_deg": sig_out,
+            "obs_yaw": obs_yaw_out,
+            "obs_strap": obs_strap_out,
+            "seg_id": seg_id_out,
+            "segment_boundaries": seg_bounds,
+            "slip_events": slip_ev,
+            "bump_events": bump_ev,
+            "post_is_upright": p_up,
+            "post_is_sit": p_sit,
+            "post_is_kneel": p_kn,
+            "post_is_lie": p_lie,
+            "stand_hmd_y": sh_y,
+        }
+
+    # =======================================================================
+    # PASS 1: Stages 2 -> 3 -> 4 -> 5 -> 6 -> 7 (up to w_dcs) + Snapshot P1
+    # =======================================================================
+    st1 = _stitch_stage2(sub_spans, sess["R_meas_0"])
+    R_al_1 = st1["R_aligned"]
+    aw_al_1 = st1["aw_aligned"]
+    u_hat_1 = st1["u_hat_arr"]
+    u_ch_1 = st1["u_ch_arr"]
+    yaw_1 = st1["yaw_drift_deg"]
+    sig_1 = st1["sigma_yaw_deg"]
+    obs_yaw_1 = st1["obs_yaw"]
+    obs_strap_1 = st1["obs_strap"]
+    seg_id = st1["seg_id"]
+
+    up_foot_pre1 = st1["post_is_upright"] & (~bad_global) & fresh_raw[:, 5] & fresh_raw[:, 6]
+    y_floor_pre1: float | None = None
+    if int(np.sum(up_foot_pre1)) >= 30:
+        idx_uf = np.where(up_foot_pre1)[0]
+        if len(idx_uf) > 6000:
+            idx_uf = idx_uf[::max(1, len(idx_uf) // 6000)]
+        fk_pre = build_full_skeleton_fk(
+            ph[idx_uf], rh[idx_uf], R_al_1[idx_uf], bo, u_hat_1[idx_uf], r_spine=None
+        )
+        y_floor_pre1 = float(
+            np.percentile(np.minimum(fk_pre["tail_pos"][:, 10, 1], fk_pre["tail_pos"][:, 11, 1]), 5)
+        )
+
+    m_ref_deg_1, obs_mount_clean_1, _ = _estimate_offline_mounting(
+        sess,
+        sub_spans,
+        R_al_1,
+        aw_al_1,
+        st1["post_is_sit"],
+        st1["post_is_kneel"],
+        st1["post_is_lie"],
+        obs_yaw_1,
+        sig_1,
+        st1["stand_hmd_y"],
+        detect_strap_shifts=detect_strap_shifts,
+        y_floor_m=y_floor_pre1,
+        attachment_events=attachment_events,
+    )
+    m_apply_s3_1 = np.radians(m_ref_deg_1)
+    if mode_6t:
+        m_apply_s3_1[:, 1] = m_apply_s3_1[:, 0]
+    for k in range(7):
+        if np.any(m_apply_s3_1[:, k] != 0.0):
+            R_al_1[:, k] = np.einsum("fij,fjk->fik", R_al_1[:, k], rot_y_mat(-m_apply_s3_1[:, k]))
+    for ei, (_, p_e, c_e, _) in enumerate(EDGES):
+        if p_e < 7 and np.any(m_apply_s3_1[:, p_e] != 0.0):
+            u_hat_1[:, ei, :3] = np.einsum("fij,fj->fi", rot_y_mat(m_apply_s3_1[:, p_e]), u_hat_1[:, ei, :3])
+        if c_e < 7 and np.any(m_apply_s3_1[:, c_e] != 0.0):
+            u_hat_1[:, ei, 3:] = np.einsum("fij,fj->fi", rot_y_mat(m_apply_s3_1[:, c_e]), u_hat_1[:, ei, 3:])
+    if np.any(m_apply_s3_1[:, 2] != 0.0):
+        u_ch_1 = np.einsum("fij,fj->fi", rot_y_mat(m_apply_s3_1[:, 2]), u_ch_1)
+    if mode_6t:
+        R_al_1[:, 1] = R_al_1[:, 0]
+
+    arm_deff_1 = np.full((n, 2), bo["lowerArmLength"] + _ARM_HMM_GRIP_CTRL_M, dtype=np.float64)
+    _solve_arm_controller_yaw_chains(
+        sess,
+        sub_spans,
+        yaw_reset_chains,
+        R_al_1,
+        aw_al_1,
+        yaw_1,
+        sig_1,
+        obs_yaw_1,
+        u_hat_1,
+        st1["post_is_upright"],
+        st1["post_is_sit"],
+        st1["post_is_kneel"],
+        st1["post_is_lie"],
+        obs_mount_clean=obs_mount_clean_1,
+        d_eff_out=arm_deff_1,
+    )
+
+    m_apply_1 = m_apply_s3_1.copy()
+    pcb_to_prox_1 = np.full((n, 9, 3), np.nan, dtype=np.float64)
+    _, L_mount_ref_1 = recover_attachments(
+        sess,
+        sub_spans,
+        yaw_1,
+        sig_1,
+        m_apply_1,
+        R_al_1,
+        aw_al_1,
+        u_hat_1,
+        u_ch_1,
+        obs_strap_1,
+        attachment_events,
+        detect_changes=detect_strap_shifts,
+        pcb_to_prox=pcb_to_prox_1,
+    )
+
+    knee_twist_1 = np.zeros((n, 9), dtype=np.float64)
+    knee_events_1: list[dict[str, Any]] = []
+    if detect_strap_shifts:
+        knee_twist_1, knee_events_1 = infer_knee_twists(sess, R_al_1)
+        for k in (3, 4, 5, 6):
+            if not np.any(knee_twist_1[:, k]):
+                continue
+            delta = np.radians(knee_twist_1[:, k])
+            R_al_1[:, k] = R_al_1[:, k] @ rot_y_mat(delta)
+            L_mount_ref_1[:, k] = L_mount_ref_1[:, k] @ rot_y_mat(delta)
+            m_apply_1[:, k] -= delta
+            m_ref_deg_1[:, k] -= knee_twist_1[:, k]
+            inverse = rot_y_mat(-delta)
+            for e, parent, child, _ in EDGES:
+                if parent == k:
+                    u_hat_1[:, e, :3] = (inverse @ u_hat_1[:, e, :3, None])[..., 0]
+                if child == k:
+                    u_hat_1[:, e, 3:] = (inverse @ u_hat_1[:, e, 3:, None])[..., 0]
+
+    if mode_6t:
+        R_al_1[:, 1] = R_al_1[:, 0]
+        aw_al_1[:, 1] = aw_al_1[:, 0]
+        L_mount_ref_1[:, 1] = L_mount_ref_1[:, 0]
+    for k_arm in (7, 8):
+        if not slot_present[k_arm]:
+            m_apply_1[:, k_arm] = m_apply_1[:, 2]
+            R_al_1[:, k_arm] = R_al_1[:, 2]
+            aw_al_1[:, k_arm] = aw_al_1[:, 2]
+            L_mount_ref_1[:, k_arm] = L_mount_ref_1[:, 2]
+
+    st7_1 = _run_stage7_dcs_core(
+        ph, rh, R_al_1, aw_al_1, u_hat_1, bo, fresh_eff, seg_id, sub_spans,
+        t, t_filt, ph4, rh4, p_use, full_map=False, dt=dt,
+    )
+    w_dcs_1 = st7_1["w_dcs"]
+    insp_p1 = _snapshot_inspector_pass(
+        sess, insp_idx, L_mount_ref_1, pcb_to_prox_1, yaw_1, st7_1["edge_res"], R_al_1, arm_deff_1
+    )
+
+    # =======================================================================
+    # PASS 2: Outer Feedback Loop
+    # Feed Pass 1's refined torso tilts (L_mount_ref_1 on 0..2), spun-knee
+    # twists (knee_twist_1 on 3..6), and Stage 7 clean-frame wobble weights
+    # (w_dcs_1) back into Stages 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 WITHOUT
+    # double-applying axial mounting, torso tilt prior, or yaw offsets, and
+    # letting Stage 2 Pass 2 solve its own regularized solve_strap_u.
+    # =======================================================================
+    L_base_p2 = sess["L_mount"].copy()
+    for k in range(3):
+        if slot_present[k] and not (mode_6t and k == 1):
+            # Strip Pass 1 Stage 3 axial mount so Pass 2 carries ONLY torso pitch/roll tilts
+            L_base_p2[:, k] = L_mount_ref_1[:, k] @ rot_y_mat(m_apply_s3_1[:, k])
+    knee_twist_rad_1 = np.radians(knee_twist_1)
+    for k in (3, 4, 5, 6):
+        if slot_present[k] and np.any(knee_twist_rad_1[:, k] != 0.0):
+            # Carry Pass 1 Stage 6 spun-knee twist into Pass 2 without Stage 3 axial mount
+            L_base_p2[:, k] = sess["L_mount"][:, k] @ rot_y_mat(knee_twist_rad_1[:, k])
+    if mode_6t:
+        L_base_p2[:, 1] = L_base_p2[:, 0]
+    for k_arm in (7, 8):
+        if not slot_present[k_arm]:
+            L_base_p2[:, k_arm] = L_base_p2[:, 2]
+
+    dL_p2 = np.einsum("fkji,fkjl->fkil", sess["L_mount"], L_base_p2)
+    R_meas_p2 = np.einsum("fkij,fkjl->fkil", sess["R_meas_0"], dL_p2)
+    if mode_6t:
+        R_meas_p2[:, 1] = R_meas_p2[:, 0]
+    for k_arm in (7, 8):
+        if not slot_present[k_arm]:
+            R_meas_p2[:, k_arm] = R_meas_p2[:, 2]
+
+    L_0_sync = sess["L_mount"].copy()
+    if mode_6t:
+        L_0_sync[:, 1] = L_0_sync[:, 0]
+    for k_arm in (7, 8):
+        if not slot_present[k_arm]:
+            L_0_sync[:, k_arm] = L_0_sync[:, 2]
+
+    sub_spans_p2: list[dict[str, Any]] = []
+    for sp in sub_spans:
+        s0, s1 = int(sp["s0"]), int(sp["s1"])
+        prep_1 = sp["prep"]
+        ts = prep_1["t"]
+        r_zp4_p2 = project_so3(
+            zp_filtfilt_exact(
+                R_meas_p2[s0:s1].reshape(s1 - s0, 81), ts, tau4, zeta=z_but, gap_reset_s=0.15
+            ).reshape(s1 - s0, 9, 3, 3)
+        )
+        prep_p2 = dict(prep_1)
+        prep_p2["r_adj"] = R_meas_p2[s0:s1]
+        prep_p2["r_zp4"] = r_zp4_p2
+
+        is_reset_anchor = (
+            sp["reset_type"] in ("mounting", "full", "yaw")
+            and sp["split_kind"] != "post_strap_shift"
+        )
+        start_sig_p2 = WIDE_RESET_PRIOR_SIGMA_DEG if is_reset_anchor else 120.0
+        rec_p2 = _reconstruct_span_pass2(
+            prep_p2,
+            L_0_sync[s0:s1],
+            L_base_p2[s0:s1],
+            w_dcs_1[s0:s1],
+            anchor_start=is_reset_anchor,
+            start_prior_sigma_deg=start_sig_p2,
+        )
+        sub_spans_p2.append({
+            "s0": s0,
+            "s1": s1,
+            "rc": sp["rc"],
+            "reset_type": sp["reset_type"],
+            "mount_src": sp["mount_src"],
+            "reset_source": sp.get("reset_source", ""),
+            "geometry_reset": sp.get("geometry_reset", False),
+            "split_kind": sp["split_kind"],
+            "prep": prep_p2,
+            "rec": rec_p2,
+        })
+
+    st2 = _stitch_stage2(sub_spans_p2, R_meas_p2)
+    R_aligned = st2["R_aligned"]
+    aw_aligned = st2["aw_aligned"]
+    u_hat_arr = st2["u_hat_arr"]
+    u_ch_arr = st2["u_ch_arr"]
+    yaw_drift_deg = st2["yaw_drift_deg"]
+    sigma_yaw_deg = st2["sigma_yaw_deg"]
+    obs_yaw = st2["obs_yaw"]
+    obs_strap = st2["obs_strap"]
+    seg_id = st2["seg_id"]
+    segment_boundaries = st2["segment_boundaries"]
+    all_slip_events = st2["slip_events"]
+    all_bump_events = st2["bump_events"]
+    post_is_upright = st2["post_is_upright"]
+    post_is_sit = st2["post_is_sit"]
+    post_is_kneel = st2["post_is_kneel"]
+    post_is_lie = st2["post_is_lie"]
+    stand_hmd_y = st2["stand_hmd_y"]
+
+    strap_shift_events: list[dict[str, Any]] = list(base_strap_shift_events)
+
+    # Pre-mounting floor reference for Pass 2 Stage 3
+    up_foot_pre = post_is_upright & (~bad_global) & fresh_raw[:, 5] & fresh_raw[:, 6]
+    y_floor_pre: float | None = None
+    if int(np.sum(up_foot_pre)) >= 30:
+        idx_uf = np.where(up_foot_pre)[0]
+        if len(idx_uf) > 6000:
+            idx_uf = idx_uf[::max(1, len(idx_uf) // 6000)]
+        fk_pre = build_full_skeleton_fk(
+            ph[idx_uf], rh[idx_uf], R_aligned[idx_uf], bo, u_hat_arr[idx_uf], r_spine=None
+        )
+        y_floor_pre = float(
+            np.percentile(np.minimum(fk_pre["tail_pos"][:, 10, 1], fk_pre["tail_pos"][:, 11, 1]), 5)
+        )
+
+    # Pass 2 Stage 3: Axial mounting estimation on 0..6 (with Pass 1 torso tilts & knee twists already in R_aligned)
+    m_ref_deg, obs_mount_clean, mount_shift_events = _estimate_offline_mounting(
+        sess,
+        sub_spans_p2,
+        R_aligned,
+        aw_aligned,
+        post_is_sit,
+        post_is_kneel,
+        post_is_lie,
+        obs_yaw,
+        sigma_yaw_deg,
+        stand_hmd_y,
+        detect_strap_shifts=detect_strap_shifts,
+        y_floor_m=y_floor_pre,
+        attachment_events=attachment_events,
+    )
+    if mount_shift_events:
+        strap_shift_events.extend(mount_shift_events)
+        strap_shift_events.sort(key=lambda ev: ev["t_s"])
+
+    m_apply_s3_2 = np.radians(m_ref_deg)
+    if mode_6t:
+        m_apply_s3_2[:, 1] = m_apply_s3_2[:, 0]
+    for k in range(7):
+        if np.any(m_apply_s3_2[:, k] != 0.0):
+            R_aligned[:, k] = np.einsum("fij,fjk->fik", R_aligned[:, k], rot_y_mat(-m_apply_s3_2[:, k]))
+    for ei, (_, p_e, c_e, _) in enumerate(EDGES):
+        if p_e < 7 and np.any(m_apply_s3_2[:, p_e] != 0.0):
+            u_hat_arr[:, ei, :3] = np.einsum("fij,fj->fi", rot_y_mat(m_apply_s3_2[:, p_e]), u_hat_arr[:, ei, :3])
+        if c_e < 7 and np.any(m_apply_s3_2[:, c_e] != 0.0):
+            u_hat_arr[:, ei, 3:] = np.einsum("fij,fj->fi", rot_y_mat(m_apply_s3_2[:, c_e]), u_hat_arr[:, ei, 3:])
+    if np.any(m_apply_s3_2[:, 2] != 0.0):
+        u_ch_arr = np.einsum("fij,fj->fi", rot_y_mat(m_apply_s3_2[:, 2]), u_ch_arr)
+    if mode_6t:
+        R_aligned[:, 1] = R_aligned[:, 0]
+
+    # Pass 2 Stage 4: Arm HMM with Pass 2 cleaner post-mount, post-tilt CHEST
+    arm_deff_2 = np.full((n, 2), bo["lowerArmLength"] + _ARM_HMM_GRIP_CTRL_M, dtype=np.float64)
+    _solve_arm_controller_yaw_chains(
+        sess,
+        sub_spans_p2,
+        yaw_reset_chains,
+        R_aligned,
+        aw_aligned,
+        yaw_drift_deg,
+        sigma_yaw_deg,
+        obs_yaw,
+        u_hat_arr,
+        post_is_upright,
+        post_is_sit,
+        post_is_kneel,
+        post_is_lie,
+        obs_mount_clean=obs_mount_clean,
+        d_eff_out=arm_deff_2,
+    )
+
+    # Pass 2 Stage 5: Re-solve continuous attachments, torso tilts, and body yaw refinements
+    # on original L_0 gauge (zero double-counting of torso tilt prior!) with w_dcs_1 weights.
+    m_apply_rad = m_apply_s3_2.copy()
+    for k in (3, 4, 5, 6):
+        m_apply_rad[:, k] -= knee_twist_rad_1[:, k]
+    m_ref_deg = np.degrees(m_apply_rad)
+    # Sync R_aligned[:, :7] to exact pre-Stage-5-tilt gauge Ry(yaw_drift_deg) @ R_meas_0 @ Ry(-m_apply_rad)
+    R_yaw_body = rot_y_mat(np.radians(yaw_drift_deg[:, :7]))
+    R_aligned[:, :7] = np.einsum(
+        "nkij,nkjm,nkml->nkil", R_yaw_body, sess["R_meas_0"][:, :7], rot_y_mat(-m_apply_rad[:, :7])
+    )
+    if mode_6t:
+        R_aligned[:, 1] = R_aligned[:, 0]
+
+    pcb_to_prox_2 = np.full((n, 9, 3), np.nan, dtype=np.float64)
+    attachment_diagnostics, L_mount_ref = recover_attachments(
+        sess,
+        sub_spans_p2,
+        yaw_drift_deg,
+        sigma_yaw_deg,
+        m_apply_rad,
+        R_aligned,
+        aw_aligned,
+        u_hat_arr,
+        u_ch_arr,
+        obs_strap,
+        attachment_events,
+        detect_changes=detect_strap_shifts,
+        frame_weights=w_dcs_1,
+        pcb_to_prox=pcb_to_prox_2,
+    )
+
+    # Pass 2 Stage 6: Residual knee axial twist check (Pass 1's twists are already in m_apply_rad)
+    attachment_diagnostics["knee_axial_events"] = list(knee_events_1)
+    if detect_strap_shifts:
+        knee_twist_2, knee_events_2 = infer_knee_twists(sess, R_aligned)
+        if knee_events_2:
+            attachment_diagnostics["knee_axial_events"].extend(knee_events_2)
+        for k in (3, 4, 5, 6):
+            if not np.any(knee_twist_2[:, k]):
+                continue
+            delta = np.radians(knee_twist_2[:, k])
+            R_aligned[:, k] = R_aligned[:, k] @ rot_y_mat(delta)
+            L_mount_ref[:, k] = L_mount_ref[:, k] @ rot_y_mat(delta)
+            m_apply_rad[:, k] -= delta
+            m_ref_deg[:, k] -= knee_twist_2[:, k]
+            inverse = rot_y_mat(-delta)
+            for e, parent, child, _ in EDGES:
+                if parent == k:
+                    u_hat_arr[:, e, :3] = (inverse @ u_hat_arr[:, e, :3, None])[..., 0]
+                if child == k:
+                    u_hat_arr[:, e, 3:] = (inverse @ u_hat_arr[:, e, 3:, None])[..., 0]
+        for knee_event in attachment_diagnostics["knee_axial_events"]:
+            for transition in ("observed_entry", "observed_exit"):
+                window = knee_event[transition]
+                if window is None:
+                    continue
+                event_time = 0.5 * (window[0] + window[1])
+                frame = min(n - 1, int(np.searchsorted(t, event_time)))
+                strap_shift_events.append(dict(
+                    t_s=event_time,
+                    rc=int(sess["rc"][frame]),
+                    kind="axial_remount_" + SHORT_NAMES[knee_event["tracker"]],
+                    score=abs(knee_event["correction_deg"]),
+                ))
+    for event in attachment_diagnostics["inferred_events"]:
+        event_time = 0.5 * (event["start_s"] + event["end_s"])
+        frame = min(n - 1, int(np.searchsorted(t, event_time)))
+        strap_shift_events.append(dict(
+            t_s=event_time,
+            rc=int(sess["rc"][frame]),
+            kind="attachment_change_" + event["tracker"],
+            score=event["score"],
+        ))
+    strap_shift_events.sort(key=lambda event: event["t_s"])
+    if mode_6t:
+        R_aligned[:, 1] = R_aligned[:, 0]
+        aw_aligned[:, 1] = aw_aligned[:, 0]
+        L_mount_ref[:, 1] = L_mount_ref[:, 0]
+
+    # Mirror absent arms cleanly to post-mount CHEST
+    for k_arm in (7, 8):
+        if not slot_present[k_arm]:
+            m_apply_rad[:, k_arm] = m_apply_rad[:, 2]
+            R_aligned[:, k_arm] = R_aligned[:, 2]
+            aw_aligned[:, k_arm] = aw_aligned[:, 2]
+            L_mount_ref[:, k_arm] = L_mount_ref[:, 2]
+
+    # -----------------------------------------------------------------------
+    # Pass 2 Stage 7: Offline 4-Step DCS + 0.75 s V2/D2_B2 Sphere + [5, 14] Hz Wobble + Banded SO(3) MAP
+    # -----------------------------------------------------------------------
+    st7_2 = _run_stage7_dcs_core(
+        ph, rh, R_aligned, aw_aligned, u_hat_arr, bo, fresh_eff, seg_id, sub_spans_p2,
+        t, t_filt, ph4, rh4, p_use, full_map=True, dt=dt,
+    )
+    edge_res = st7_2["edge_res"]
+    r_acc = st7_2["r_acc"]
+    r_acc_bp = st7_2["r_acc_bp"]
+    geom = st7_2["geom"]
+    d_node = st7_2["d_node"]
+    p_sphere = st7_2["p_sphere"]
+    p_landed = st7_2["p_landed"]
+    S_val = st7_2["S_val"]
+    w_dcs = st7_2["w_dcs"]
+    R_body = st7_2["R_body"]
+    R_opt = st7_2["R_opt"]
+
+    insp_p2 = _snapshot_inspector_pass(
+        sess, insp_idx, L_mount_ref, pcb_to_prox_2, yaw_drift_deg, edge_res, R_aligned, arm_deff_2
+    )
+    insp_summary_json = _build_insp_summary_json(insp_p1, insp_p2, slot_present, mode_6t)
+    dt_med = float(np.median(dt))
+
+    # -----------------------------------------------------------------------
+    # Stage 8: Polished M2c 3D Constant-Arc-Length Spine Curve + Full 18-Bone Rigid FK
     # -----------------------------------------------------------------------
     R_nk = np.zeros((n, 3, 3), dtype=np.float64)
     R_uc = np.zeros((n, 3, 3), dtype=np.float64)
@@ -5186,6 +6778,7 @@ def reconstruct_reference(
 
     obs_mount = obs_mount_clean.copy()
     obs_mount[in_shift_zone] *= 0.25
+    obs_mount[:, 7:9] = 0.0
     obs_strap *= np.clip((w_dcs - 0.25) / 0.50, 0.0, 1.0)
 
     for k in range(9):
@@ -5204,7 +6797,6 @@ def reconstruct_reference(
         obs_strap[:, 1] = 0.0
         obs_pose[:, 1] = 0.0
 
-    L_mount_ref = np.einsum("nkij,nkjl->nkil", sess["L_mount"], rot_y_mat(-m_apply_rad))
 
     # Floor reference from upright standing/walking foot y
     up_foot = post_is_upright & (~bad_global) & fresh_raw[:, 5] & fresh_raw[:, 6]
@@ -5222,6 +6814,9 @@ def reconstruct_reference(
         )
 
     return {
+        "detect_strap_shifts": bool(detect_strap_shifts),
+        "attachment_events": normalize_attachment_events(attachment_events),
+        "attachment_diagnostics": attachment_diagnostics,
         "ref_algo_version": REF_ALGO_VERSION,
         "ref_algo_hash": compute_ref_algo_hash(),
         "slimebin_path": sess["path"],
@@ -5311,6 +6906,18 @@ def reconstruct_reference(
         "is_sit_chair": post_is_sit,
         "is_kneel": post_is_kneel,
         "is_lying": post_is_lie,
+        # V4.1 Inspector payload (Pass 1 vs Pass 2)
+        "insp_t_s": insp_t_s,
+        "insp_reset_t_s": insp_reset_t_s,
+        "insp_p1_pos_cm": insp_p1["pos_cm"],
+        "insp_p2_pos_cm": insp_p2["pos_cm"],
+        "insp_p1_mount_deg": insp_p1["mount_deg"],
+        "insp_p2_mount_deg": insp_p2["mount_deg"],
+        "insp_p1_yaw_deg": insp_p1["yaw_deg"],
+        "insp_p2_yaw_deg": insp_p2["yaw_deg"],
+        "insp_p1_edge_err": insp_p1["edge_err"],
+        "insp_p2_edge_err": insp_p2["edge_err"],
+        "insp_summary_json": insp_summary_json,
     }
 
 
@@ -5319,6 +6926,9 @@ def reconstruct_reference(
 # ---------------------------------------------------------------------------
 
 _JSON_META_KEYS = (
+    "attachment_events",
+    "detect_strap_shifts",
+    "attachment_diagnostics",
     "ref_algo_version",
     "ref_algo_hash",
     "slimebin_path",
@@ -5406,6 +7016,16 @@ _ARRAY_KEYS = (
     "is_sit_chair",
     "is_kneel",
     "is_lying",
+    "insp_t_s",
+    "insp_reset_t_s",
+    "insp_p1_pos_cm",
+    "insp_p2_pos_cm",
+    "insp_p1_mount_deg",
+    "insp_p2_mount_deg",
+    "insp_p1_yaw_deg",
+    "insp_p2_yaw_deg",
+    "insp_p1_edge_err",
+    "insp_p2_edge_err",
 )
 
 
@@ -5440,6 +7060,7 @@ def _save_reference_npz(cache_file: Path, ref: dict[str, Any], bin_path: Path, s
     payload: dict[str, Any] = {
         "__meta_json__": np.array(json.dumps(meta_blob)),
         "__ref_algo_hash__": np.array(ref["ref_algo_hash"]),
+        "insp_summary_json": np.array(str(ref["insp_summary_json"])),
     }
     for k in _ARRAY_KEYS:
         arr = np.asarray(ref[k])
@@ -5448,12 +7069,18 @@ def _save_reference_npz(cache_file: Path, ref: dict[str, Any], bin_path: Path, s
         else:
             payload[k] = arr
 
-    tmp_path = cache_file.with_suffix(f".tmp_{os.getpid()}.npz")
-    np.savez(tmp_path, **payload)
-    os.replace(tmp_path, cache_file)
+    with tempfile.NamedTemporaryFile(dir=cache_file.parent, prefix=cache_file.stem + ".", suffix=".npz",
+                                     delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        np.savez(tmp_path, **payload)
+        os.replace(tmp_path, cache_file)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
-def _try_load_reference_npz(cache_file: Path, bin_path: Path, expected_hash: str, strict_bo: bool) -> dict[str, Any] | None:
+def _try_load_reference_npz(cache_file: Path, bin_path: Path, expected_hash: str, strict_bo: bool,
+                            events=None, detect_strap_shifts=True) -> dict[str, Any] | None:
     if not cache_file.is_file():
         return None
     try:
@@ -5462,6 +7089,9 @@ def _try_load_reference_npz(cache_file: Path, bin_path: Path, expected_hash: str
             if stored_hash != expected_hash:
                 return None
             meta_blob = json.loads(str(z["__meta_json__"].item()))
+            if (meta_blob.get("attachment_events") != normalize_attachment_events(events)
+                    or meta_blob.get("detect_strap_shifts") != bool(detect_strap_shifts)):
+                return None
             if bool(meta_blob.get("use_meta_bo_strict", False)) != bool(strict_bo):
                 return None
             if meta_blob.get("input_sig") != _input_signature(bin_path):
@@ -5469,10 +7099,22 @@ def _try_load_reference_npz(cache_file: Path, bin_path: Path, expected_hash: str
             ref: dict[str, Any] = {k: meta_blob[k] for k in _JSON_META_KEYS}
             for k in _ARRAY_KEYS:
                 ref[k] = z[k]
+            ref["insp_summary_json"] = str(z["insp_summary_json"].item())
             assert float(ref["max_bone_stretch_mm"]) < 1e-4
             return ref
     except Exception:
         return None
+
+
+def reference_cache_path(slimebin_path, cache_dir=None, *, attachment_events=None,
+                         detect_strap_shifts=True, use_meta_bo_strict=False):
+    """Versioned independent reference store. Preserve existing baseline NPZs."""
+    path = Path(slimebin_path)
+    root = Path(cache_dir) if cache_dir is not None else DEFAULT_CACHE_DIR
+    options = dict(events=resolve_attachment_events(path,attachment_events), shifts=bool(detect_strap_shifts),
+                   strict=bool(use_meta_bo_strict), input=_input_signature(path))
+    tag = hashlib.sha256(json.dumps(options, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:20]
+    return root / REF_ALGO_VERSION / compute_ref_algo_hash() / tag / (path.stem + ".ref.npz")
 
 
 def load_or_build_reference(
@@ -5482,15 +7124,18 @@ def load_or_build_reference(
     use_meta_bo_strict: bool = False,
     detect_strap_shifts: bool = True,
     verbose: bool = True,
+    attachment_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Load cached `.npz` reference if `ref_algo_hash` & input signature match; otherwise rebuild and cache."""
+    """Build the current native reference or load its matching variant."""
     bin_path = Path(slimebin_path).resolve()
-    c_dir = Path(cache_dir) if cache_dir is not None else DEFAULT_CACHE_DIR
-    cache_file = c_dir / f"{bin_path.stem}.ref.npz"
+    attachment_events = resolve_attachment_events(bin_path, attachment_events)
+    original_signature = _input_signature(bin_path)
+    cache_file = reference_cache_path(bin_path,cache_dir,attachment_events=attachment_events,
+                                     detect_strap_shifts=detect_strap_shifts,use_meta_bo_strict=use_meta_bo_strict)
     cur_hash = compute_ref_algo_hash()
 
     if not force_rebuild:
-        cached = _try_load_reference_npz(cache_file, bin_path, cur_hash, use_meta_bo_strict)
+        cached = _try_load_reference_npz(cache_file, bin_path, cur_hash, use_meta_bo_strict, attachment_events, detect_strap_shifts)
         if cached is not None:
             if verbose:
                 print(
@@ -5504,7 +7149,10 @@ def load_or_build_reference(
         detect_strap_shifts=detect_strap_shifts,
         use_meta_bo_strict=use_meta_bo_strict,
         verbose=verbose,
+        attachment_events=attachment_events,
     )
+    if original_signature != _input_signature(bin_path):
+        raise RuntimeError(f"Recording or calibration metadata changed during reconstruction: {bin_path}")
     _save_reference_npz(cache_file, ref, bin_path, use_meta_bo_strict)
     if verbose:
         sz_mb = cache_file.stat().st_size / (1024.0 * 1024.0)
@@ -5572,13 +7220,20 @@ def main() -> None:
     ap.add_argument("--no-strap-split", action="store_true", help="Disable mid-segment physical strap-shift splitting")
     ap.add_argument("--strict-meta-bo", action="store_true", help="Force exact meta.json boneOffsets without railed fallback")
     ap.add_argument("--json-out", type=Path, default=None, help="Optional JSON summary output path")
+    observations = ap.add_mutually_exclusive_group()
+    observations.add_argument("--attachment-events", type=Path, help="Use this JSON list of tracker handling intervals")
+    observations.add_argument("--blind", action="store_true", help="Ignore trusted recorded handling observations")
     args = ap.parse_args()
+    events = [] if args.blind else None
+    if args.attachment_events:
+        events = json.loads(args.attachment_events.read_text(encoding="utf-8-sig"))
 
     if args.no_cache:
         ref = reconstruct_reference(
             args.slimebin,
             detect_strap_shifts=not args.no_strap_split,
             use_meta_bo_strict=args.strict_meta_bo,
+            attachment_events=events,
             verbose=True,
         )
     else:
@@ -5587,6 +7242,7 @@ def main() -> None:
             cache_dir=args.cache_dir,
             force_rebuild=args.force,
             use_meta_bo_strict=args.strict_meta_bo,
+            attachment_events=events,
             detect_strap_shifts=not args.no_strap_split,
             verbose=True,
         )

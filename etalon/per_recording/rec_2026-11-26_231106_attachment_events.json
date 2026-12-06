@@ -1,0 +1,23 @@
+[
+  {
+    "tracker": "CHEST",
+    "start_s": 670.0,
+    "end_s": 680.5,
+    "recording_sha256": "e124eabd8ecd3c3211f0bd2cda91c4ec16c34818cf813b3b61f56dcb57f9b5b2",
+    "source": "rec_2026-11-26_231106_timeline.csv#S0103"
+  },
+  {
+    "tracker": "WAIST",
+    "start_s": 680.5,
+    "end_s": 686.0,
+    "recording_sha256": "e124eabd8ecd3c3211f0bd2cda91c4ec16c34818cf813b3b61f56dcb57f9b5b2",
+    "source": "rec_2026-11-26_231106_timeline.csv#S0104"
+  },
+  {
+    "tracker": "HIP",
+    "start_s": 686.0,
+    "end_s": 697.0,
+    "recording_sha256": "e124eabd8ecd3c3211f0bd2cda91c4ec16c34818cf813b3b61f56dcb57f9b5b2",
+    "source": "rec_2026-11-26_231106_timeline.csv#S0105"
+  }
+]

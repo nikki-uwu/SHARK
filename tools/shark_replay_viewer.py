@@ -55,8 +55,12 @@ from compare_live_vs_reference import (  # noqa: E402
     _unpack_live_flags,
     load_live_pose_bin,
 )
-from forensic_reconstruct import q_to_mat, wrap_deg  # noqa: E402
-from offline_pose_reconstructor import BONE_NAMES, BONE_TO_IMU  # noqa: E402
+from forensic_reconstruct import q_to_mat, rot_y_mat, wrap_deg  # noqa: E402
+from offline_attachment import trusted_attachment_events  # noqa: E402
+from offline_pose_reconstructor import (  # noqa: E402
+    BONE_NAMES, BONE_TO_IMU, _input_signature, compute_ref_algo_hash,
+    reference_cache_path, solve_world_heading_fix_psi,
+)
 from read_highrate_rec import HEADER_BYTES as SLIMEBIN_REC_HEADER_BYTES, REC_DTYPE as SLIMEBIN_REC_DTYPE  # noqa: E402
 from plot_ref_seeded_divergence import (  # noqa: E402
     EDGE_NAMES_9,
@@ -212,7 +216,7 @@ _DEFAULT_ENGINE: str = "python"
 SLIMEBIN_MAGIC = b"SLIMEHR1"
 SLIMEBIN_HEADER_BYTES = 32
 SLIMEBIN_RECORD_BYTES = 776
-BUNDLE_SCHEMA_VERSION = 6
+BUNDLE_SCHEMA_VERSION = 7
 EQUALIZE_SCHEMA_VERSION = 2
 DEFAULT_MAX_HZ = 30.0
 
@@ -690,6 +694,198 @@ def _read_ref_meta_fast(ref_path: Path) -> dict[str, Any] | None:
     return meta_obj
 
 
+_REF_INSP_REQUIRED_KEYS: tuple[str, ...] = (
+    "insp_t_s",
+    "insp_reset_t_s",
+    "insp_p1_pos_cm",
+    "insp_p2_pos_cm",
+    "insp_p1_mount_deg",
+    "insp_p2_mount_deg",
+    "insp_p1_yaw_deg",
+    "insp_p2_yaw_deg",
+    "insp_p1_edge_err",
+    "insp_p2_edge_err",
+    "insp_summary_json",
+)
+_REF_INSP_MISSING_MSG = (
+    "This .ref.npz does not contain Reference Inspector Pass 1/Pass 2 data "
+    "(requires ref_v4_1). Click Build/Rebuild Ref to generate it."
+)
+_REF_INSP_SUMMARY_LOCK = threading.Lock()
+_REF_INSP_SUMMARY_CACHE: OrderedDict[tuple[str, int, int], tuple[bool, dict[str, Any] | None]] = OrderedDict()
+_REF_INSP_SUMMARY_CACHE_MAX = 256
+
+
+def _sanitize_json_obj(obj: Any) -> Any:
+    """Recursively replace NaN/Inf and numpy scalars so json.dumps(..., allow_nan=False) always succeeds."""
+    if obj is None or isinstance(obj, (bool, str, int)):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        val = float(obj)
+        return val if math.isfinite(val) else None
+    if isinstance(obj, np.ndarray):
+        return _sanitize_json_obj(obj.tolist())
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json_obj(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_obj(v) for v in obj]
+    return str(obj)
+
+
+def _arr_1d_to_json(arr: np.ndarray, decimals: int = 3) -> list[float | None]:
+    """Convert a 1D numeric array to JSON-safe floats rounded to `decimals` (None for NaN/Inf)."""
+    a = np.asarray(arr, dtype=np.float64).reshape(-1)
+    if a.size == 0:
+        return []
+    finite = np.isfinite(a)
+    if bool(np.all(finite)):
+        return np.round(a, decimals).tolist()
+    rounded = np.round(np.where(finite, a, 0.0), decimals).tolist()
+    return [v if ok else None for v, ok in zip(rounded, finite.tolist())]
+
+
+def _read_ref_inspector_summary_fast(ref_path: Path | None) -> tuple[bool, dict[str, Any] | None]:
+    """Fast memoized ZIP header + insp_summary_json.npy check (<1 ms)."""
+    if ref_path is None:
+        return False, None
+    try:
+        st = ref_path.stat()
+    except OSError:
+        return False, None
+    key = (str(ref_path), st.st_mtime_ns, st.st_size)
+    with _REF_INSP_SUMMARY_LOCK:
+        if key in _REF_INSP_SUMMARY_CACHE:
+            _REF_INSP_SUMMARY_CACHE.move_to_end(key)
+            return _REF_INSP_SUMMARY_CACHE[key]
+
+    avail = False
+    summary_obj: dict[str, Any] | None = None
+    try:
+        with zipfile.ZipFile(ref_path, "r") as zf:
+            names = set(zf.namelist())
+            if all(f"{k}.npy" in names for k in _REF_INSP_REQUIRED_KEYS):
+                raw_npy = zf.read("insp_summary_json.npy")
+                arr = np.lib.format.read_array(io.BytesIO(raw_npy), allow_pickle=False)
+                parsed = json.loads(str(arr.item()))
+                if isinstance(parsed, dict):
+                    summary_obj = _sanitize_json_obj(parsed)
+                    avail = True
+    except Exception:
+        avail = False
+        summary_obj = None
+
+    result = (avail, summary_obj)
+    with _REF_INSP_SUMMARY_LOCK:
+        _REF_INSP_SUMMARY_CACHE[key] = result
+        _REF_INSP_SUMMARY_CACHE.move_to_end(key)
+        while len(_REF_INSP_SUMMARY_CACHE) > _REF_INSP_SUMMARY_CACHE_MAX:
+            _REF_INSP_SUMMARY_CACHE.popitem(last=False)
+    return result
+
+
+def _extract_ref_inspector_payload(ref_path: Path | None) -> dict[str, Any]:
+    """Extract JSON-safe Reference Inspector Pass 1 / Pass 2 time series and summary from a .ref.npz."""
+    if ref_path is None or not ref_path.is_file():
+        return {
+            "available": False,
+            "ref_algo_version": "none",
+            "ref_path": str(ref_path) if ref_path is not None else None,
+            "message": _REF_INSP_MISSING_MSG,
+        }
+
+    meta = _read_ref_meta_fast(ref_path) or {}
+    fallback_algo = str(meta.get("ref_algo_version", "legacy"))
+    try:
+        with np.load(ref_path, allow_pickle=False) as z:
+            files = set(z.files)
+            if not all(k in files for k in _REF_INSP_REQUIRED_KEYS):
+                return {
+                    "available": False,
+                    "ref_algo_version": fallback_algo,
+                    "ref_path": str(ref_path),
+                    "message": _REF_INSP_MISSING_MSG,
+                }
+
+            raw_summary = json.loads(str(z["insp_summary_json"].item()))
+            if not isinstance(raw_summary, dict):
+                raise ValueError("insp_summary_json is not a JSON object")
+            summary = _sanitize_json_obj(raw_summary)
+            ref_algo_ver = str(summary.get("ref_algo_version") or fallback_algo)
+
+            t_s = np.asarray(z["insp_t_s"], dtype=np.float64).reshape(-1)
+            reset_t_s = np.asarray(z["insp_reset_t_s"], dtype=np.float64).reshape(-1)
+            n_t = int(t_s.shape[0])
+
+            def _extract_pass(prefix: str) -> dict[str, Any]:
+                pos = np.asarray(z[f"insp_{prefix}_pos_cm"], dtype=np.float64)
+                mnt = np.asarray(z[f"insp_{prefix}_mount_deg"], dtype=np.float64)
+                yaw = np.asarray(z[f"insp_{prefix}_yaw_deg"], dtype=np.float64)
+                err = np.asarray(z[f"insp_{prefix}_edge_err"], dtype=np.float64)
+                if pos.shape != (n_t, 9, 3) or mnt.shape != (n_t, 9, 3):
+                    raise ValueError(f"Unexpected 3D inspector shape for {prefix}: pos={pos.shape}, mount={mnt.shape}")
+                if yaw.shape != (n_t, 9) or err.shape != (n_t, 9):
+                    raise ValueError(f"Unexpected 2D inspector shape for {prefix}: yaw={yaw.shape}, err={err.shape}")
+                pos_t = np.transpose(pos, (1, 2, 0))
+                mnt_t = np.transpose(mnt, (1, 2, 0))
+                yaw_t = np.transpose(yaw, (1, 0))
+                err_t = np.transpose(err, (1, 0))
+                return {
+                    "pos_cm": [[_arr_1d_to_json(pos_t[b, c], 3) for c in range(3)] for b in range(9)],
+                    "mount_deg": [[_arr_1d_to_json(mnt_t[b, c], 3) for c in range(3)] for b in range(9)],
+                    "yaw_deg": [_arr_1d_to_json(yaw_t[b], 3) for b in range(9)],
+                    "edge_err": [_arr_1d_to_json(err_t[b], 3) for b in range(9)],
+                }
+
+            return {
+                "available": True,
+                "ref_algo_version": ref_algo_ver,
+                "ref_path": str(ref_path),
+                "t_s": _arr_1d_to_json(t_s, 3),
+                "reset_t_s": _arr_1d_to_json(reset_t_s, 3),
+                "summary": summary,
+                "p1": _extract_pass("p1"),
+                "p2": _extract_pass("p2"),
+            }
+    except Exception:
+        return {
+            "available": False,
+            "ref_algo_version": fallback_algo,
+            "ref_path": str(ref_path),
+            "message": _REF_INSP_MISSING_MSG,
+        }
+
+
+def _attach_ref_inspector_manifest(manifest: dict[str, Any], ref_path: Path | None) -> tuple[bool, dict[str, Any] | None]:
+    avail, summary = _read_ref_inspector_summary_fast(ref_path)
+    manifest["ref_inspector_available"] = bool(avail)
+    manifest["ref_inspector_summary"] = summary
+    return avail, summary
+
+
+def _get_session_ref_inspector(entry: dict[str, Any]) -> dict[str, Any]:
+    ref_path = entry.get("ref_path")
+    sig: tuple[str, int, int] | None = None
+    if isinstance(ref_path, Path):
+        try:
+            st = ref_path.stat()
+            sig = (str(ref_path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+    cached = entry.get("ref_inspector_cache")
+    if cached is not None and entry.get("ref_inspector_cache_sig") == sig:
+        return cached
+    payload = _extract_ref_inspector_payload(ref_path if isinstance(ref_path, Path) else None)
+    entry["ref_inspector_cache"] = payload
+    entry["ref_inspector_cache_sig"] = sig
+    return payload
+
+
 def _ref_matches_slimebin(ref_path: Path, slimebin_path: Path, stem: str) -> bool:
     """Verify a shared flat ref_cache/<stem>.ref.npz belongs to slimebin_path."""
     try:
@@ -715,8 +911,27 @@ def _ref_matches_slimebin(ref_path: Path, slimebin_path: Path, stem: str) -> boo
     return not (SESSIONS_DIR / f"{stem}.slimebin").is_file()
 
 
-def _find_ref_path(src_id: str, stem: str, slimebin_path: Path) -> Path | None:
-    """Lookup cached .ref.npz in deterministic collision-safe priority order.
+def _guided_ref_paths(src_id: str, slimebin_path: Path) -> dict[str, Path]:
+    """Discover current caches built with handling labels for this exact input."""
+    root = _ref_build_cache_dir(src_id)
+    blind = reference_cache_path(slimebin_path, root, attachment_events=[])
+    choices = {}
+    for path in sorted(blind.parent.parent.glob(f"*/{blind.name}")):
+        if path == blind:
+            continue
+        meta = _read_ref_meta_fast(path) or {}
+        events = meta.get("attachment_events")
+        if not events or meta.get("ref_algo_hash") != blind.parent.parent.name:
+            continue
+        if meta.get("input_sig") != _input_signature(slimebin_path):
+            continue
+        if path == reference_cache_path(slimebin_path, root, attachment_events=events):
+            choices[path.parent.name] = path
+    return choices
+
+
+def _find_ref_path(src_id: str, stem: str, slimebin_path: Path, variant: str = "") -> Path | None:
+    """Prefer a current reference matching the recording and selected handling evidence.
 
     - Etalon:
       1) to_delete/ref_cache/<stem>.ref.npz
@@ -727,13 +942,39 @@ def _find_ref_path(src_id: str, stem: str, slimebin_path: Path) -> Path | None:
       3) to_delete/ref_cache/<stem>.ref.npz (verified by input_sig.bin_size)
       4) <source_dir>/<stem>.ref.npz
     """
+    if variant and variant != "blind":
+        guided = _guided_ref_paths(src_id, slimebin_path).get(variant)
+        if guided is None:
+            raise ValueError(f"Unknown label-informed reference for {stem}")
+        return guided
+
+    events = [] if variant == "blind" else trusted_attachment_events(slimebin_path)
+    current = reference_cache_path(slimebin_path, _ref_build_cache_dir(src_id), attachment_events=events)
+    if current.is_file():
+        meta = _read_ref_meta_fast(current) or {}
+        if (
+            meta.get("ref_algo_hash") == compute_ref_algo_hash()
+            and meta.get("input_sig") == _input_signature(slimebin_path)
+            and meta.get("attachment_events", []) == events
+        ):
+            return current
+    if events or variant == "blind":
+        # A requested evidence set needs its own build; an archive is not an equivalent substitute.
+        return None
+
+    def archived(path: Path) -> bool:
+        if not path.is_file():
+            return False
+        # A manually moved supervised cache must never become the default reference.
+        return not (_read_ref_meta_fast(path) or {}).get("attachment_events")
+
     if src_id == "etalon":
         cands = (
             REF_CACHE_DIR / f"{stem}.ref.npz",
             slimebin_path.parent / f"{stem}.ref.npz",
         )
         for cand in cands:
-            if cand.is_file():
+            if archived(cand):
                 return cand
         return None
 
@@ -742,17 +983,35 @@ def _find_ref_path(src_id: str, stem: str, slimebin_path: Path) -> Path | None:
         REF_CACHE_DIR / f"{src_id}__{stem}.ref.npz",
     )
     for cand in direct_cands:
-        if cand.is_file():
+        if archived(cand):
             return cand
 
     flat_cand = REF_CACHE_DIR / f"{stem}.ref.npz"
-    if flat_cand.is_file() and _ref_matches_slimebin(flat_cand, slimebin_path, stem):
+    if archived(flat_cand) and _ref_matches_slimebin(flat_cand, slimebin_path, stem):
         return flat_cand
 
     side_cand = slimebin_path.parent / f"{stem}.ref.npz"
-    if side_cand.is_file():
+    if archived(side_cand):
         return side_cand
     return None
+
+
+def _reference_origin(path: Path | None, src_id: str, slimebin_path: Path) -> dict[str, Any]:
+    if path is None:
+        return {}
+    meta = _read_ref_meta_fast(path) or {}
+    events = meta.get("attachment_events") or []
+    current = path == reference_cache_path(slimebin_path, _ref_build_cache_dir(src_id), attachment_events=events)
+    origin = "archived"
+    if current:
+        origin = "handling labels" if events else "current blind"
+    return {
+        "ref_variant": path.parent.name if current and events else "",
+        "ref_attachment_events": events,
+        "ref_algo_version": meta.get("ref_algo_version", "legacy"),
+        "ref_algo_hash": meta.get("ref_algo_hash"),
+        "ref_origin": origin,
+    }
 
 
 def _ref_build_cache_dir(src_id: str) -> Path:
@@ -1435,6 +1694,8 @@ def _quick_scan_slimebin(
         tag_index=tag_index,
     )
     ref_path = _find_ref_path(src_id, stem, slimebin_path)
+    preferred_events = trusted_attachment_events(slimebin_path)
+    preferred_id = reference_cache_path(slimebin_path, _ref_build_cache_dir(src_id), attachment_events=preferred_events).parent.name if preferred_events else ""
     live_path = _find_live_pose_path(cache_key, engine=eng)
     ref_rel: str | None = None
     if ref_path is not None:
@@ -1456,6 +1717,13 @@ def _quick_scan_slimebin(
         "resets": resets,
         "has_ref": ref_path is not None,
         "ref_source": ref_rel,
+        **_reference_origin(ref_path, src_id, slimebin_path),
+        "preferred_events": preferred_events,
+        "preferred_ref_variant": preferred_id,
+        "guided_refs": [
+            {"id": key, "events": (_read_ref_meta_fast(path) or {})["attachment_events"]}
+            for key, path in _guided_ref_paths(src_id, slimebin_path).items()
+        ],
         "has_live": live_path is not None,
         "live_source": str(live_path.name) if live_path is not None else None,
         "topology": topology,
@@ -1732,6 +2000,7 @@ BINARY_ARRAY_ORDER: tuple[tuple[str, tuple[int, ...]], ...] = (
     ("ref_quats", (18, 4)),
     ("on_quats", (18, 4)),
     ("hands", (2, 8)),
+    ("pcb_quats", (9, 4)),
     ("ref_imu_pos", (9, 3)),
     ("on_imu_pos", (9, 3)),
     ("knee_metrics", (3,)),
@@ -2335,33 +2604,100 @@ def _mat3_to_quat_xyzw(R: np.ndarray) -> np.ndarray:
     return q.reshape(shape + (4,)).astype(np.float32)
 
 
-def _compute_online_imu_pos(
-    ref_bones: np.ndarray,
-    ref_quats: np.ndarray | None,
-    ref_imu_pos: np.ndarray | None,
-    on_bones: np.ndarray,
-    on_quats: np.ndarray,
-) -> np.ndarray:
-    """Place the 9 Online strap/tracker markers on each Online bone at the physical strap offset."""
-    n = on_bones.shape[0]
-    out = np.zeros((n, 9, 3), dtype=np.float32)
-    if n == 0:
+def _recorded_pcb_quats(path: Path, frame_indices: np.ndarray) -> np.ndarray:
+    """Raw PCB attitude in room coordinates. Zero means no usable recorded orientation."""
+    out = np.zeros((len(frame_indices), 9, 4), dtype=np.float32)
+    count = (path.stat().st_size - SLIMEBIN_REC_HEADER_BYTES) // SLIMEBIN_REC_DTYPE.itemsize
+    if count <= 0 or len(frame_indices) == 0:
         return out
-    if ref_quats is None or ref_imu_pos is None:
-        for k, b in enumerate(_SLOT_TO_BONE_9):
-            out[:, k, :] = 0.5 * (on_bones[:, b, 0:3] + on_bones[:, b, 3:6])
-        return out
-    for k, b in enumerate(_SLOT_TO_BONE_9):
-        ref_mid = 0.5 * (ref_bones[:, b, 0:3].astype(np.float64) + ref_bones[:, b, 3:6].astype(np.float64))
-        on_mid = 0.5 * (on_bones[:, b, 0:3].astype(np.float64) + on_bones[:, b, 3:6].astype(np.float64))
-        d_ref = ref_imu_pos[:, k, :].astype(np.float64) - ref_mid
-        R_ref = q_to_mat(ref_quats[:, b, :])
-        R_on = q_to_mat(on_quats[:, b, :])
-        d_local = np.einsum("nji,nj->ni", R_ref, d_ref)
-        p_on = on_mid + np.einsum("nij,nj->ni", R_on, d_local)
-        finite = np.all(np.isfinite(p_on), axis=1)
-        out[:, k, :] = np.where(finite[:, None], p_on, on_mid).astype(np.float32)
+    rec = np.memmap(path, SLIMEBIN_REC_DTYPE, mode="r", offset=SLIMEBIN_REC_HEADER_BYTES, shape=(count,))
+    rc = rec["reset_counter"]
+    bounds = np.r_[0, np.flatnonzero(rc[1:] != rc[:-1]) + 1, count]
+    for start, end in zip(bounds[:-1], bounds[1:]):
+        lo, hi = np.searchsorted(frame_indices, (start, end))
+        if hi <= lo:
+            continue
+        ii = frame_indices[lo:hi]
+        # SLIMEHR1 stores raw and adjusted quaternions, but not getWorldHeadingFix().
+        # Fit its room yaw per reset epoch, allowing the separate local mount to vary by tracker.
+        sample = np.linspace(start, end - 1, min(512, end - start), dtype=np.int64)
+        raw, adj = rec["imu"]["raw_rot"][sample], rec["imu"]["adj_rot"][sample]
+        raw_at = rec["imu"]["raw_rot"][ii]
+        for k in range(9):
+            bit = 1 << (15 + k)
+            ok = ((rec["flags"][sample] & bit) != 0)
+            for quat in (raw[:, k], adj[:, k]):
+                ok &= np.isfinite(quat).all(axis=1) & (np.linalg.norm(quat, axis=1) > 0.5)
+            if np.count_nonzero(ok) < 2:
+                continue
+            r = q_to_mat(raw[ok, k])
+            # Pure room-yaw motion leaves gravity constant in the raw housing; the two yaw factors are then ambiguous.
+            if np.max(np.ptp(r[:, 1, :], axis=0)) < 1e-4:
+                continue
+            yaw, residual, _ = solve_world_heading_fix_psi(r, q_to_mat(adj[ok, k]))
+            if not np.isfinite(residual) or residual >= 3.0:  # Same usable mount-fit bound as the reference reader.
+                continue
+            q = raw_at[:, k]
+            valid = ((rec["flags"][ii] & bit) != 0) & np.isfinite(q).all(axis=1) & (np.linalg.norm(q, axis=1) > 0.5)
+            out[lo:hi, k][valid] = _mat3_to_quat_xyzw(rot_y_mat(yaw) @ q_to_mat(q[valid]))
     return out
+
+
+def _tracker_puck_positions(
+    bones: np.ndarray, quats: np.ndarray, pcb: np.ndarray, u_hat: np.ndarray | None, green: np.ndarray | None,
+) -> np.ndarray:
+    """SlimeVR preview geometry. Edge estimates locate the strap along the bone; PCB +Z gives the skin side."""
+    h = bones[:, _SLOT_TO_BONE_9, :3]
+    t = bones[:, _SLOT_TO_BONE_9, 3:6]
+    length = np.linalg.norm(h - t, axis=-1)
+    up = (h - t) / np.maximum(length[..., None], 1e-9)
+    # Pose dumps remove the shin's footShift rotation offset. Its exported X axis is
+    # unchanged by that local X rotation, and the endpoints give the actual bone Y.
+    bone_rot = q_to_mat(quats[:, _SLOT_TO_BONE_9])
+    right = bone_rot[..., 0]
+    back = np.cross(right, up)
+    # Legacy reference bundles can lack bone quaternions. Keep their nominal radial axes perpendicular.
+    bad = np.linalg.norm(back, axis=-1) < 1e-6
+    back[bad] = np.cross(up[bad], bone_rot[..., 2][bad])
+    back /= np.maximum(np.linalg.norm(back, axis=-1, keepdims=True), 1e-9)
+    right = np.cross(up, back)
+    pcb_normal = q_to_mat(pcb)[..., 2]
+    nx = np.sum(pcb_normal * right, axis=-1)
+    nz = np.sum(pcb_normal * back, axis=-1)
+    size = np.hypot(nx, nz)
+    nominal_z = np.array([1., 1., -1., -1., -1., -1., -1., 1., 1.])
+    nx = np.divide(nx, size, out=np.zeros_like(nx), where=size > 1e-4)
+    nz = np.divide(nz, size, out=np.broadcast_to(nominal_z, nz.shape).copy(), where=size > 1e-4)
+    # From IkHeadingManager.buildTrackerVisuals / makeVisual. Units are metres.
+    r_min = np.array([.035, .040, .060, .035, .035, .025, .025, .035, .035])
+    r_default = np.array([.055, .060, .100, .055, .055, .035, .035, .065, .065])
+    r_max = np.array([.090, .110, .150, .095, .095, .065, .065, .095, .095])
+    nominal_y = -length * np.array([.5, .5, .5, .5, .5, .5, .5, .45, .45])
+    # Lower-leg configured length is measured along segment Y before footShift.
+    nominal_y[:, 5:7] = .5 * np.sum((t - h)[:, 5:7] * bone_rot[:, 5:7, :, 1], axis=-1)
+    y = nominal_y
+    radius = r_default
+    if u_hat is not None:
+        valid = np.all(np.isfinite(u_hat), axis=-1) & np.any(u_hat != 0, axis=-1)
+        if green is not None:
+            valid &= green[:, :u_hat.shape[1]]
+        # Edges 2 and 3 share the pelvis. Use each qualified side once, falling back to edge 0.
+        half_width = .5 * np.linalg.norm(h[:, 3] - h[:, 4], axis=-1)
+        sides = valid[:, 2:4]
+        hip = -u_hat[:, 2:4, :3].copy()
+        hip[:, 0, 0] -= half_width
+        hip[:, 1, 0] += half_width
+        hip[:, :, 1] -= length[:, :1]
+        hip_mean = np.sum(np.where(sides[..., None], hip, 0.), axis=1) / np.maximum(sides.sum(axis=1, keepdims=True), 1)
+        offsets = np.concatenate([np.where(sides.any(axis=1)[:, None], hip_mean, -u_hat[:, 0, :3])[:, None],
+                                  -u_hat[:, 1:2, :3], -u_hat[:, 1:8, 3:6]], axis=1)
+        offsets[:, 2, 1] -= length[:, 2]
+        learned = valid[:, [0, 1, 1, 2, 3, 4, 5, 6, 7]].copy()
+        learned[:, 0] |= sides.any(axis=1)
+        y = np.where(learned, offsets[..., 1], nominal_y)
+        projection = nx * offsets[..., 0] + nz * offsets[..., 2]
+        radius = np.where(learned & (projection > 0.), np.clip(projection, r_min, r_max), r_default)
+    return (h + up * y[..., None] + (right * nx[..., None] + back * nz[..., None]) * radius[..., None]).astype(np.float32)
 
 
 def _extract_online_arrays_at_indices(
@@ -2372,8 +2708,9 @@ def _extract_online_arrays_at_indices(
     slimebin_path: Path | None = None,
     stand_hmd_y: float = 1.60,
     mode_6t: bool = False,
-    ref_quats_at_samples: np.ndarray | None = None,
-    ref_imu_pos_at_samples: np.ndarray | None = None,
+    *,
+    pcb_quats: np.ndarray,
+    seeded_straps: bool = False,
 ) -> dict[str, np.ndarray]:
     n = len(live_idx)
     app_yaw = live["applied_yaw_deg"][live_idx]
@@ -2426,12 +2763,10 @@ def _extract_online_arrays_at_indices(
     bad_q = (~np.isfinite(q_nrm[..., 0])) | (q_nrm[..., 0] < 1e-6)
     on_quats = np.where(bad_q[..., None], np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), on_quats / np.maximum(q_nrm, 1e-6))
 
-    on_imu_pos = _compute_online_imu_pos(
-        ref_bones_at_samples,
-        ref_quats_at_samples,
-        ref_imu_pos_at_samples,
-        on_bones,
-        on_quats,
+    u_hat = live.get("u_hat_live")
+    on_imu_pos = _tracker_puck_positions(
+        on_bones, on_quats, pcb_quats, u_hat[live_idx] if u_hat is not None else None,
+        None if seeded_straps else flags["edge_green"],
     )
 
     knee_metrics = _compute_knee_metrics(ref_bones_at_samples, on_bones)
@@ -2515,15 +2850,18 @@ def _bundle_cache_key(
     eng = _normalize_engine(engine)
     r_st = ref_path.stat()
     l_st = live_path.stat()
+    ref_hash = (_read_ref_meta_fast(ref_path) or {}).get("ref_algo_hash")
+    # Keep historical flat-cache bundle keys. Versioned caches also identify their options and solver.
+    ref_identity = f"{ref_hash}:{ref_path.parent.name}:" if ref_path.parent.parent.name == ref_hash else ""
     if eng == "python":
         py_mt = _min_python_replay_mtime_ns()
         sig = (
             f"v{BUNDLE_SCHEMA_VERSION}:engine=python:{cache_key}:{max_hz:.2f}:"
-            f"{r_st.st_size}:{r_st.st_mtime_ns}:"
+            f"{ref_identity}{r_st.st_size}:{r_st.st_mtime_ns}:"
             f"{l_st.st_size}:{l_st.st_mtime_ns}:"
             f"py:{py_mt}"
         )
-        h = hashlib.sha256(sig.encode("ascii")).hexdigest()[:12]
+        h = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:12]
         BUNDLES_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         return BUNDLES_CACHE_DIR / f"{cache_key}_py_{int(round(max_hz))}hz_{h}.npz"
 
@@ -2531,12 +2869,12 @@ def _bundle_cache_key(
     e_st = ETALON_RUNNER_JAVA.stat()
     sig = (
         f"v{BUNDLE_SCHEMA_VERSION}:{cache_key}:{max_hz:.2f}:"
-        f"{r_st.st_size}:{r_st.st_mtime_ns}:"
+        f"{ref_identity}{r_st.st_size}:{r_st.st_mtime_ns}:"
         f"{l_st.st_size}:{l_st.st_mtime_ns}:"
         f"{j_st.st_size}:{j_st.st_mtime_ns}:"
         f"{e_st.st_size}:{e_st.st_mtime_ns}"
     )
-    h = hashlib.sha256(sig.encode("ascii")).hexdigest()[:12]
+    h = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:12]
     BUNDLES_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     return BUNDLES_CACHE_DIR / f"{cache_key}_{int(round(max_hz))}hz_{h}.npz"
 
@@ -2669,6 +3007,7 @@ def _augment_bundle_meta(
     out["source_label"] = info["source_label"]
     out["has_ref"] = bool(has_ref)
     if ref_path is not None:
+        out.update(_reference_origin(ref_path, info["source"], info["slimebin_path"]))
         try:
             out["ref_source"] = str(ref_path.relative_to(PROJ_ROOT)).replace("\\", "/")
         except ValueError:
@@ -2727,13 +3066,15 @@ def _get_session(session_key: str) -> dict[str, Any] | None:
         return entry
 
 
-def _build_or_load_original_bundle(rec: str, max_hz: float, engine: str | None = None) -> dict[str, Any]:
+def _build_or_load_original_bundle(
+    rec: str, max_hz: float, engine: str | None = None, ref_variant: str = "",
+) -> dict[str, Any]:
     eng = _normalize_engine(engine)
     info = _resolve_recording(rec)
     norm_rec = info["rec"]
     cache_key = info["cache_key"]
     slimebin_path: Path = info["slimebin_path"]
-    ref_path = _find_ref_path(info["source"], info["stem"], slimebin_path)
+    ref_path = _find_ref_path(info["source"], info["stem"], slimebin_path, ref_variant)
     live_path = _find_live_pose_path(cache_key, engine=eng)
     if live_path is None:
         raise FileNotFoundError(f"Missing live pose dump ({eng}) for {norm_rec}")
@@ -2808,6 +3149,7 @@ def _build_or_load_original_bundle_locked(
                     engine=eng,
                 )
                 blob, manifest = _pack_binary_bundle(arrays)
+                _attach_ref_inspector_manifest(manifest, ref_path)
                 entry = {
                     "session_key": session_key,
                     "rec": norm_rec,
@@ -2817,6 +3159,9 @@ def _build_or_load_original_bundle_locked(
                     "arrays": arrays,
                     "ref_f_idx": ref_f_idx,
                     "ref_yaw_sub": ref_yaw_sub,
+                    "ref_path": ref_path,
+                    "ref_inspector_cache": None,
+                    "ref_inspector_cache_sig": None,
                     "blob": blob,
                     "manifest": manifest,
                     "eq_info": None,
@@ -2842,7 +3187,7 @@ def _build_or_load_original_bundle_locked(
             ref_nat_pos_all = np.asarray(ref_z["native_pos"], dtype=np.float32) if "native_pos" in ref_z.files else None
             ref_nat_rot_all = np.asarray(ref_z["native_rot"], dtype=np.float32) if "native_rot" in ref_z.files else None
             ref_nat_conn_all = np.asarray(ref_z["native_connected"], dtype=bool) if "native_connected" in ref_z.files else None
-            ref_p_imu_all = np.asarray(ref_z["p_imu_ref"], dtype=np.float32) if "p_imu_ref" in ref_z.files else None
+            ref_u_hat = np.asarray(ref_z["u_hat"], dtype=np.float32) if "u_hat" in ref_z.files else None
 
         live = load_live_pose_bin(live_path)
         n_live = int(live["n_frames"])
@@ -2891,17 +3236,10 @@ def _build_or_load_original_bundle_locked(
             hands[:, :, 3:7] = h_rot_u
             hands[:, :, 7] = valid_h.astype(np.float32)
 
-        if ref_p_imu_all is not None:
-            ref_imu_pos = ref_p_imu_all[ref_f_idx].astype(np.float32)
-            for k, b in enumerate(_SLOT_TO_BONE_9):
-                mid_b = 0.5 * (ref_bones[:, b, 0:3] + ref_bones[:, b, 3:6])
-                bad_p = ~np.all(np.isfinite(ref_imu_pos[:, k, :]), axis=1)
-                if np.any(bad_p):
-                    ref_imu_pos[bad_p, k, :] = mid_b[bad_p]
-        else:
-            ref_imu_pos = np.zeros((len(ref_f_idx), 9, 3), dtype=np.float32)
-            for k, b in enumerate(_SLOT_TO_BONE_9):
-                ref_imu_pos[:, k, :] = 0.5 * (ref_bones[:, b, 0:3] + ref_bones[:, b, 3:6])
+        pcb_quats = _recorded_pcb_quats(slimebin_path, live_f[idx_sub])
+        ref_imu_pos = _tracker_puck_positions(
+            ref_bones, ref_quats, pcb_quats, ref_u_hat[ref_f_idx] if ref_u_hat is not None else None, None,
+        )
 
         mode_6t = bool(ref_meta.get("mode_6t", detected_mode_6t))
         on_dict = _extract_online_arrays_at_indices(
@@ -2912,8 +3250,7 @@ def _build_or_load_original_bundle_locked(
             slimebin_path=slimebin_path,
             stand_hmd_y=float(ref_meta.get("stand_hmd_y", 1.70)),
             mode_6t=mode_6t,
-            ref_quats_at_samples=ref_quats,
-            ref_imu_pos_at_samples=ref_imu_pos,
+            pcb_quats=pcb_quats,
         )
 
         arrays: dict[str, np.ndarray] = {
@@ -2926,6 +3263,7 @@ def _build_or_load_original_bundle_locked(
             "ref_quats": ref_quats,
             "hands": hands,
             "ref_imu_pos": ref_imu_pos,
+            "pcb_quats": pcb_quats,
         }
         arrays.update(on_dict)
 
@@ -2987,6 +3325,7 @@ def _build_or_load_original_bundle_locked(
                 pass
 
         blob, manifest = _pack_binary_bundle(arrays)
+        _attach_ref_inspector_manifest(manifest, ref_path)
         entry = {
             "session_key": session_key,
             "rec": norm_rec,
@@ -2996,6 +3335,9 @@ def _build_or_load_original_bundle_locked(
             "arrays": arrays,
             "ref_f_idx": ref_f_idx,
             "ref_yaw_sub": ref_yaw_sub,
+            "ref_path": ref_path,
+            "ref_inspector_cache": None,
+            "ref_inspector_cache_sig": None,
             "blob": blob,
             "manifest": manifest,
             "eq_info": None,
@@ -3022,6 +3364,7 @@ def _build_or_load_original_bundle_locked(
                 engine=eng,
             )
             blob, manifest = _pack_binary_bundle(arrays)
+            _attach_ref_inspector_manifest(manifest, None)
             entry = {
                 "session_key": session_key,
                 "rec": norm_rec,
@@ -3031,6 +3374,9 @@ def _build_or_load_original_bundle_locked(
                 "arrays": arrays,
                 "ref_f_idx": ref_f_idx,
                 "ref_yaw_sub": ref_yaw_sub,
+                "ref_path": None,
+                "ref_inspector_cache": None,
+                "ref_inspector_cache_sig": None,
                 "blob": blob,
                 "manifest": manifest,
                 "eq_info": None,
@@ -3072,6 +3418,7 @@ def _build_or_load_original_bundle_locked(
         stand_hmd_y = 1.65
 
     hands = _extract_hands_from_slimebin(slimebin_path, ref_f_idx)
+    pcb_quats = _recorded_pcb_quats(slimebin_path, ref_f_idx)
     mode_6t = bool(detected_mode_6t) or (int(live.get("layout", 9)) == 6)
 
     on_dict = _extract_online_arrays_at_indices(
@@ -3082,8 +3429,7 @@ def _build_or_load_original_bundle_locked(
         slimebin_path=slimebin_path,
         stand_hmd_y=stand_hmd_y,
         mode_6t=mode_6t,
-        ref_quats_at_samples=None,
-        ref_imu_pos_at_samples=None,
+        pcb_quats=pcb_quats,
     )
     # Zero comparative knee errors (cols 0..1) while keeping real L_Thigh elevation (col 2)
     km = on_dict["knee_metrics"]
@@ -3101,6 +3447,7 @@ def _build_or_load_original_bundle_locked(
         "ref_quats": on_dict["on_quats"].copy(),
         "hands": hands,
         "ref_imu_pos": on_dict["on_imu_pos"].copy(),
+        "pcb_quats": pcb_quats,
     }
     arrays.update(on_dict)
 
@@ -3161,6 +3508,7 @@ def _build_or_load_original_bundle_locked(
             pass
 
     blob, manifest = _pack_binary_bundle(arrays)
+    _attach_ref_inspector_manifest(manifest, None)
     entry = {
         "session_key": session_key,
         "rec": norm_rec,
@@ -3170,6 +3518,9 @@ def _build_or_load_original_bundle_locked(
         "arrays": arrays,
         "ref_f_idx": ref_f_idx,
         "ref_yaw_sub": ref_yaw_sub,
+        "ref_path": None,
+        "ref_inspector_cache": None,
+        "ref_inspector_cache_sig": None,
         "blob": blob,
         "manifest": manifest,
         "eq_info": None,
@@ -3340,20 +3691,21 @@ def run_equalize_for_recording(
     duration_s: float,
     max_hz: float = DEFAULT_MAX_HZ,
     engine: str | None = None,
+    ref_variant: str = "",
 ) -> dict[str, Any]:
     eng = _normalize_engine(engine)
     info = _resolve_recording(rec)
     norm_rec = info["rec"]
     cache_key = info["cache_key"]
     slimebin_path: Path = info["slimebin_path"]
-    ref_path = _find_ref_path(info["source"], info["stem"], slimebin_path)
+    ref_path = _find_ref_path(info["source"], info["stem"], slimebin_path, ref_variant)
     if ref_path is None or not ref_path.is_file():
         raise ValueError(
             f"Equalize requires a cached Offline Reference (.ref.npz) for {norm_rec}. Click 'Build Ref' first."
         )
 
     # Ensure we have the original base bundle to clone (Reference stays 100% untouched!)
-    base_entry = _build_or_load_original_bundle(norm_rec, max_hz, engine=eng)
+    base_entry = _build_or_load_original_bundle(norm_rec, max_hz, engine=eng, ref_variant=ref_variant)
 
     with np.load(ref_path, allow_pickle=False) as ref_z:
         ref_dict = {k: ref_z[k] for k in ref_z.files}
@@ -3484,8 +3836,6 @@ def run_equalize_for_recording(
 
         ref_yaw_patch = ref_yaw_all[np.clip(eq_f[eq_idx], 0, len(ref_yaw_all) - 1)]
         ref_bones_patch = patched["ref_bones"][patch_indices]
-        ref_quats_patch = patched["ref_quats"][patch_indices]
-        ref_imu_patch = patched["ref_imu_pos"][patch_indices]
         on_patch = _extract_online_arrays_at_indices(
             eq_live,
             ref_yaw_patch,
@@ -3494,8 +3844,8 @@ def run_equalize_for_recording(
             slimebin_path=slimebin_path,
             stand_hmd_y=float(base_entry["meta"].get("stand_hmd_y", 1.70)),
             mode_6t=bool(base_entry["meta"].get("mode_6t", False)),
-            ref_quats_at_samples=ref_quats_patch,
-            ref_imu_pos_at_samples=ref_imu_patch,
+            pcb_quats=patched["pcb_quats"][patch_indices],
+            seeded_straps=True,
         )
         for k, arr in on_patch.items():
             patched[k][patch_indices] = arr
@@ -3530,6 +3880,7 @@ def run_equalize_for_recording(
 
     eng_pfx = "py_" if eng == "python" else ""
     session_key = f"eq_{eng_pfx}{cache_key}_{f_start}_{int(round(clamped_dur))}_{uuid.uuid4().hex[:6]}"
+    _attach_ref_inspector_manifest(manifest, ref_path)
     entry = {
         "session_key": session_key,
         "rec": norm_rec,
@@ -3539,6 +3890,9 @@ def run_equalize_for_recording(
         "arrays": patched,
         "ref_f_idx": base_entry["ref_f_idx"],
         "ref_yaw_sub": base_entry["ref_yaw_sub"],
+        "ref_path": ref_path,
+        "ref_inspector_cache": base_entry.get("ref_inspector_cache"),
+        "ref_inspector_cache_sig": base_entry.get("ref_inspector_cache_sig"),
         "blob": blob,
         "manifest": manifest,
         "eq_info": eq_info,
@@ -3813,6 +4167,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
                             "tag_mode": tag_mode,
                         },
                         "ref_cache_rules": {
+                            "first_choice": "Current reference matching the input, using verified handling observations when available",
+                            "fallback": "Archived references in the following source-specific order",
                             "etalon_lookup": [
                                 "to_delete/ref_cache/<stem>.ref.npz",
                                 "sessions_highrate/<stem>.ref.npz",
@@ -3836,6 +4192,17 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown session_key: {session_key}"})
                     return
                 self._send_bytes(HTTPStatus.OK, entry["blob"], "application/octet-stream")
+                return
+
+            if path.startswith("/api/ref_inspector/"):
+                session_key = urllib.parse.unquote(path[len("/api/ref_inspector/"):])
+                entry = _get_session(session_key)
+                if entry is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown session_key: {session_key}"})
+                    return
+                payload = _get_session_ref_inspector(entry)
+                body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                self._send_bytes(HTTPStatus.OK, body, "application/json; charset=utf-8")
                 return
 
             if path.startswith("/api/job/"):
@@ -3905,7 +4272,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 cache_key = info["cache_key"]
                 slimebin_path: Path = info["slimebin_path"]
 
-                ref_path = _find_ref_path(src_id, stem, slimebin_path)
+                variant = str(body.get("ref_variant", ""))
+                ref_path = _find_ref_path(src_id, stem, slimebin_path, variant)
                 if ref_path is None:
                     if auto_ref:
                         ref_build_dir = _ref_build_cache_dir(src_id)
@@ -3916,8 +4284,10 @@ class ViewerHandler(BaseHTTPRequestHandler):
                             str(slimebin_path),
                             "--cache-dir", str(ref_build_dir),
                         ]
+                        if variant == "blind":
+                            cmd.append("--blind")
                         job_id = _start_bg_job(
-                            "offline_ref",
+                            "offline_ref_blind" if variant == "blind" else "offline_ref",
                             norm_rec,
                             cmd,
                             on_success=lambda r=norm_rec: _invalidate_bundles_for_rec(r),
@@ -4043,7 +4413,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
                         if rc != 0:
                             raise RuntimeError(f"EtalonReplayRunner failed (rc={rc}):\n{out}\n{err}")
 
-                entry = _build_or_load_original_bundle(norm_rec, max_hz, engine=engine)
+                entry = _build_or_load_original_bundle(norm_rec, max_hz, engine=engine, ref_variant=variant)
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -4065,7 +4435,10 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 duration_s = float(body.get("duration_s", 300.0))
                 max_hz = float(body.get("max_hz", DEFAULT_MAX_HZ))
                 engine = _normalize_engine(body.get("engine"))
-                entry = run_equalize_for_recording(rec, t_start, duration_s, max_hz=max_hz, engine=engine)
+                entry = run_equalize_for_recording(
+                    rec, t_start, duration_s, max_hz=max_hz, engine=engine,
+                    ref_variant=str(body.get("ref_variant", "")),
+                )
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -4097,10 +4470,25 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     str(slimebin_path),
                     "--cache-dir", str(ref_build_dir),
                 ]
+                variant = str(body.get("ref_variant", ""))
+                if variant == "blind":
+                    cmd.append("--blind")
+                elif variant:
+                    guided = _find_ref_path(info["source"], info["stem"], slimebin_path, variant)
+                    events = _read_ref_meta_fast(guided)["attachment_events"]
+                    # Derive the CLI input from the selected archive, even for imported references.
+                    ev_path = guided.with_suffix(".handling.json")
+                    tmp = ev_path.with_name(f"{ev_path.name}.{uuid.uuid4().hex}.tmp")
+                    try:
+                        tmp.write_text(json.dumps(events, indent=2), encoding="utf-8")
+                        tmp.replace(ev_path)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+                    cmd.extend(["--attachment-events", str(ev_path)])
                 if force:
                     cmd.append("--force")
                 job_id = _start_bg_job(
-                    "resimulate_ref",
+                    f"resimulate_ref_{variant}" if variant else "resimulate_ref",
                     norm_rec,
                     cmd,
                     on_success=lambda r=norm_rec: _invalidate_bundles_for_rec(r),
