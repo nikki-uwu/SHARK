@@ -524,10 +524,21 @@ class IkHeadingManager:
             try: _cm(self.proportions, ("stop_and_solve", "stopAndSolve"), self.skeleton, yFloorM=0.0)
             finally: self.set_paused_for_auto_bone(False)
         elif act == "cancel": self._stop_calib_rec(); _cm(self.proportions, ("cancel_capture", "cancelCapture")); self.set_paused_for_auto_bone(False); _cm(self.session_shift, ("on_unpause_tracking", "onUnpauseTracking"))
-        elif act == "apply" and _cm(self.proportions, ("apply_last_proposal", "applyLastProposal"), self.skeleton, applyMounting=apply_mounting):
-            _cm(self.otpe, ("set_nominal_priors_from_skeleton", "setNominalPriorsFromSkeleton"), self.skeleton); _cm(self.bg_ref, ("set_bone_offsets_from_skeleton", "setBoneOffsetsFromSkeleton"), self.skeleton)
-            if apply_mounting: self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=True, shark_calibrated=True)
-            else: _cm(self.analytical_spine, ("reset",))
+        elif act == "apply":
+            prop = _ga(self.proportions, "lastProposal", "last_proposal")
+            warm_start = _cm(self.proportions, ("get_last_solved_strap_warm_start", "getLastSolvedStrapWarmStart"), False)
+            had_mount = bool(_ga(prop, "mountingAvailable", "mounting_available", default=False)) if prop is not None else False
+            if _cm(self.proportions, ("apply_last_proposal", "applyLastProposal"), self.skeleton, applyMounting=apply_mounting):
+                _cm(self.otpe, ("set_nominal_priors_from_skeleton", "setNominalPriorsFromSkeleton"), self.skeleton)
+                _cm(self.bg_ref, ("set_bone_offsets_from_skeleton", "setBoneOffsetsFromSkeleton"), self.skeleton)
+                if apply_mounting and had_mount:
+                    if warm_start is not None and len(warm_start) > 0:
+                        _cm(self.otpe, ("load_warm_start_per_edge_guarded", "load_warm_start", "loadWarmStartDoubleArrays"), warm_start)
+                        _cm(self.otpe, ("capture_current_mount_rot_fix", "captureCurrentMountRotFix"), self.skeleton)
+                    self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=True, shark_calibrated=True)
+                    _cm(self.session_shift, ("mark_calibrated_this_session", "markCalibratedThisSession"))
+                else:
+                    _cm(self.analytical_spine, ("reset",))
         elif act == "dismiss": self._update_cfg(lambda c: setattr(c, "proportionsPromptDismissed", True))
         return self.force_refresh_snapshot()
     def handle_mounting_action(self, action: str) -> IkStatusSnapshot:

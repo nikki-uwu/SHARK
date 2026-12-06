@@ -1,4 +1,4 @@
-"""Numba @njit(nogil=True, cache=True) math kernels matching SlimeVR-Server IkMath (0b6adc1a4).
+"""Numba @njit(nogil=True, cache=True) math kernels matching SlimeVR-Server IkMath (Wave 3).
 
 Quaternions use canonical [w, x, y, z]; mat3 uses flat row-major float64[9].
 """
@@ -14,6 +14,10 @@ DEFAULT_ZETA, DEFAULT_GAP_RESET_S, DEFAULT_SVF4_FC_HZ = 0.7071067811865476, 0.15
 DEFAULT_QUAT_TAU_S = 1.0 / (2.0 * math.pi * 4.0)
 
 @njit(nogil=True, cache=True)
+def wrap_deg(deg: float) -> float:
+    return ((deg + 180.0) % 360.0) - 180.0
+
+@njit(nogil=True, cache=True)
 def wrap_rad(rad: float) -> float:
     return ((rad + math.pi) % (2.0 * math.pi)) - math.pi
 
@@ -25,6 +29,48 @@ def is_finite_xyz(x: float, y: float, z: float) -> bool:
 def is_finite_quat(qw: float, qx: float, qy: float, qz: float, min_norm_sq: float = 1e-24) -> bool:
     n2 = qw * qw + qx * qx + qy * qy + qz * qz
     return math.isfinite(n2) and n2 > min_norm_sq
+
+@njit(nogil=True, cache=True)
+def quat_to_mat3_wxyz(qw: float, qx: float, qy: float, qz: float, out9: np.ndarray, out_off: int = 0) -> None:
+    n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    inv = (1.0 / n) if (math.isfinite(n) and n > 1e-12) else 1.0
+    nx, ny, nz, nw = qx * inv, qy * inv, qz * inv, qw * inv
+    xx, yy, zz = nx * nx, ny * ny, nz * nz
+    xy, xz, yz = nx * ny, nx * nz, ny * nz
+    xw, yw, zw = nx * nw, ny * nw, nz * nw
+    out9[out_off + 0] = 1.0 - 2.0 * (yy + zz)
+    out9[out_off + 1] = 2.0 * (xy - zw)
+    out9[out_off + 2] = 2.0 * (xz + yw)
+    out9[out_off + 3] = 2.0 * (xy + zw)
+    out9[out_off + 4] = 1.0 - 2.0 * (xx + zz)
+    out9[out_off + 5] = 2.0 * (yz - xw)
+    out9[out_off + 6] = 2.0 * (xz - yw)
+    out9[out_off + 7] = 2.0 * (yz + xw)
+    out9[out_off + 8] = 1.0 - 2.0 * (xx + yy)
+
+@njit(nogil=True, cache=True)
+def mat3_to_quat_wxyz(m9: np.ndarray, off: int = 0) -> tuple[float, float, float, float]:
+    m0, m1, m2 = np.float64(m9[off + 0]), np.float64(m9[off + 1]), np.float64(m9[off + 2])
+    m3, m4, m5 = np.float64(m9[off + 3]), np.float64(m9[off + 4]), np.float64(m9[off + 5])
+    m6, m7, m8 = np.float64(m9[off + 6]), np.float64(m9[off + 7]), np.float64(m9[off + 8])
+    tr = m0 + m4 + m8
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        w, x, y, z = 0.25 * s, (m7 - m5) / s, (m2 - m6) / s, (m3 - m1) / s
+    elif m0 > m4 and m0 > m8:
+        s = math.sqrt(1.0 + m0 - m4 - m8) * 2.0
+        w, x, y, z = (m7 - m5) / s, 0.25 * s, (m1 + m3) / s, (m2 + m6) / s
+    elif m4 > m8:
+        s = math.sqrt(1.0 + m4 - m0 - m8) * 2.0
+        w, x, y, z = (m2 - m6) / s, (m1 + m3) / s, 0.25 * s, (m5 + m7) / s
+    else:
+        s = math.sqrt(1.0 + m8 - m0 - m4) * 2.0
+        w, x, y, z = (m3 - m1) / s, (m2 + m6) / s, (m5 + m7) / s, 0.25 * s
+    n = math.sqrt(w * w + x * x + y * y + z * z)
+    if (not math.isfinite(n)) or n <= 1e-12:
+        return 1.0, 0.0, 0.0, 0.0
+    inv = 1.0 / n
+    return w * inv, x * inv, y * inv, z * inv
 
 @njit(nogil=True, cache=True)
 def hmd_yaw_rad(qw: float, qx: float, qy: float, qz: float) -> float:
@@ -42,8 +88,15 @@ def hmd_yaw_rad_from_mat3(r9: np.ndarray, off: int = 0) -> float:
 
 @njit(nogil=True, cache=True)
 def vertical_yaw_rad_from_mat3(r9: np.ndarray, off: int = 0) -> float:
-    s, c = np.float64(r9[off + 2]) - np.float64(r9[off + 6]), np.float64(r9[off + 0]) + np.float64(r9[off + 8])
-    return 0.0 if (s * s + c * c < 1e-12) else math.atan2(s, c)
+    s = np.float64(r9[off + 2]) - np.float64(r9[off + 6])
+    c = np.float64(r9[off + 0]) + np.float64(r9[off + 8])
+    if (not math.isfinite(s)) or (not math.isfinite(c)) or (s * s + c * c < 1e-12):
+        return 0.0
+    return math.atan2(s, c)
+
+@njit(nogil=True, cache=True)
+def vertical_yaw_deg_from_mat3(r9: np.ndarray, off: int = 0) -> float:
+    return vertical_yaw_rad_from_mat3(r9, off) * RAD_TO_DEG
 
 @njit(nogil=True, cache=True)
 def safe_so3_log_vec(r9: np.ndarray, off: int, out3: np.ndarray) -> None:
@@ -228,38 +281,77 @@ def _finite_prefix(values: np.ndarray, size: int) -> bool:
 
 
 @njit(nogil=True, cache=True)
-def solve_spd_cholesky(n: int, a_flat: np.ndarray, b: np.ndarray, x_out: np.ndarray, l_flat: np.ndarray, reg_eps: float = 1e-12) -> bool:
+def solve_from_cholesky_in_place(n: int, l_flat: np.ndarray, b: np.ndarray, x_out: np.ndarray) -> bool:
+    nn = n * n
+    if n <= 0 or l_flat.size < nn or b.size < n or x_out.size < n:
+        return False
+    # Forward substitution: L * y = b (store y in x_out temporarily)
+    for i in range(n):
+        i_off = i * n
+        s = np.float64(b[i])
+        for k in range(i):
+            s -= np.float64(l_flat[i_off + k]) * np.float64(x_out[k])
+        diag = np.float64(l_flat[i_off + i])
+        if (not math.isfinite(diag)) or diag <= 0.0:
+            x_out[:n] = 0.0
+            return False
+        y_i = s / diag
+        if not math.isfinite(y_i):
+            x_out[:n] = 0.0
+            return False
+        x_out[i] = y_i
+    # Backward substitution: L^T * x = y
+    for i in range(n - 1, -1, -1):
+        s = np.float64(x_out[i])
+        for k in range(i + 1, n):
+            s -= np.float64(l_flat[k * n + i]) * np.float64(x_out[k])
+        x_i = s / np.float64(l_flat[i * n + i])
+        if not math.isfinite(x_i):
+            x_out[:n] = 0.0
+            return False
+        x_out[i] = x_i
+    return True
+
+
+@njit(nogil=True, cache=True)
+def solve_spd_cholesky(n: int, a_flat: np.ndarray, b: np.ndarray, x_out: np.ndarray, l_flat: np.ndarray, reg_eps: float = 1e-12, strict_spd: bool = False) -> bool:
     nn = n * n
     if n <= 0 or not math.isfinite(reg_eps) or reg_eps <= 0.0 or a_flat.size < nn or b.size < n or x_out.size < n or l_flat.size < nn:
         return False
     if _finite_prefix(b, n) and _finite_prefix(a_flat, nn):
         l_flat[:nn] = 0.0
-        a, l_mat, sqrt_reg, ok = a_flat[:nn].reshape((n, n)), l_flat[:nn].reshape((n, n)), math.sqrt(reg_eps), True
+        sqrt_reg, ok = math.sqrt(reg_eps), True
         for i in range(n):
-            d = np.float64(a[i, i]) - np.dot(l_mat[i, :i], l_mat[i, :i])
-            l_ii = math.sqrt(d) if d > reg_eps else sqrt_reg
-            if not math.isfinite(d + l_ii) or l_ii <= 0.0:
+            i_off = i * n
+            diag_sum = 0.0
+            for k in range(i):
+                l_ik = np.float64(l_flat[i_off + k])
+                diag_sum += l_ik * l_ik
+            d = np.float64(a_flat[i_off + i]) - diag_sum
+            if (not math.isfinite(d)) or (strict_spd and d <= reg_eps):
                 ok = False
                 break
-            l_mat[i, i], inv_l = l_ii, 1.0 / l_ii
+            l_ii = math.sqrt(d) if d > reg_eps else sqrt_reg
+            if not math.isfinite(l_ii) or l_ii <= 0.0:
+                ok = False
+                break
+            l_flat[i_off + i] = l_ii
+            inv_l = 1.0 / l_ii
             for j in range(i + 1, n):
-                l_ji = (0.5 * (np.float64(a[j, i]) + np.float64(a[i, j])) - np.dot(l_mat[j, :i], l_mat[i, :i])) * inv_l
+                j_off = j * n
+                s = 0.0
+                for k in range(i):
+                    s += np.float64(l_flat[j_off + k]) * np.float64(l_flat[i_off + k])
+                a_ji = 0.5 * (np.float64(a_flat[j_off + i]) + np.float64(a_flat[i_off + j]))
+                l_ji = (a_ji - s) * inv_l
                 if not math.isfinite(l_ji):
                     ok = False
                     break
-                l_mat[j, i] = l_ji
+                l_flat[j_off + i] = l_ji
             if not ok:
                 break
         if ok:
-            for i in range(n):
-                x_out[i] = (np.float64(b[i]) - np.dot(l_mat[i, :i], x_out[:i])) / l_mat[i, i]
-            for i in range(n - 1, -1, -1):
-                s = np.float64(x_out[i])
-                for k in range(i + 1, n):
-                    s -= l_mat[k, i] * np.float64(x_out[k])
-                x_out[i] = s / l_mat[i, i]
-            if _finite_prefix(x_out, n):
-                return True
+            return solve_from_cholesky_in_place(n, l_flat, b, x_out)
     x_out[:n] = 0.0
     return False
 
@@ -344,15 +436,19 @@ def zp_filtfilt_exact(x: np.ndarray, n: int, d: int, t: np.ndarray, tau_s: float
             o2[i, c] = x_ext[n_ext - 1 - (pad + i), c]
 
 @njit(nogil=True, cache=True)
-def zp_filtfilt_quat(q_flat: np.ndarray, n: int, stride: int, off: int, t: np.ndarray, tau_s: float, gap_reset_s: float, out_q: np.ndarray, out_stride: int, out_off: int) -> None:
+def zp_filtfilt_quat_with_scratch(q_flat: np.ndarray, n: int, stride: int, off: int, t: np.ndarray, tau_s: float, gap_reset_s: float, out_q: np.ndarray, out_stride: int, out_off: int, qa: np.ndarray, qf: np.ndarray) -> None:
     if n <= 0:
         return
-    q1, o1, qa, qf = q_flat.ravel(), out_q.ravel(), np.empty((n, 4), np.float64), np.empty((n, 4), np.float64)
+    q1, o1 = q_flat.ravel(), out_q.ravel()
     for i in range(n):
         s = i * stride + off
         qw, qx, qy, qz = np.float64(q1[s]), np.float64(q1[s + 1]), np.float64(q1[s + 2]), np.float64(q1[s + 3])
         nrm = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
-        qw, qx, qy, qz = (qw / nrm, qx / nrm, qy / nrm, qz / nrm) if nrm > 1e-12 else (1.0, 0.0, 0.0, 0.0)
+        if math.isfinite(nrm) and nrm > 1e-12:
+            inv = 1.0 / nrm
+            qw, qx, qy, qz = qw * inv, qx * inv, qy * inv, qz * inv
+        else:
+            qw, qx, qy, qz = 1.0, 0.0, 0.0, 0.0
         if i > 0 and qa[i - 1, 0] * qw + qa[i - 1, 1] * qx + qa[i - 1, 2] * qy + qa[i - 1, 3] * qz < 0.0:
             qw, qx, qy, qz = -qw, -qx, -qy, -qz
         qa[i, 0], qa[i, 1], qa[i, 2], qa[i, 3] = qw, qx, qy, qz
@@ -360,7 +456,18 @@ def zp_filtfilt_quat(q_flat: np.ndarray, n: int, stride: int, off: int, t: np.nd
     for i in range(n):
         qw, qx, qy, qz = qf[i, 0], qf[i, 1], qf[i, 2], qf[i, 3]
         nrm, d = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz), i * out_stride + out_off
-        o1[d], o1[d + 1], o1[d + 2], o1[d + 3] = (qw / nrm, qx / nrm, qy / nrm, qz / nrm) if nrm > 1e-12 else (1.0, 0.0, 0.0, 0.0)
+        if math.isfinite(nrm) and nrm > 1e-12:
+            inv = 1.0 / nrm
+            o1[d], o1[d + 1], o1[d + 2], o1[d + 3] = qw * inv, qx * inv, qy * inv, qz * inv
+        else:
+            o1[d], o1[d + 1], o1[d + 2], o1[d + 3] = 1.0, 0.0, 0.0, 0.0
+
+@njit(nogil=True, cache=True)
+def zp_filtfilt_quat(q_flat: np.ndarray, n: int, stride: int, off: int, t: np.ndarray, tau_s: float, gap_reset_s: float, out_q: np.ndarray, out_stride: int, out_off: int) -> None:
+    if n <= 0:
+        return
+    qa, qf = np.empty((n, 4), np.float64), np.empty((n, 4), np.float64)
+    zp_filtfilt_quat_with_scratch(q_flat, n, stride, off, t, tau_s, gap_reset_s, out_q, out_stride, out_off, qa, qf)
 
 @njit(nogil=True, cache=True)
 def central_diff1_non_uniform(y: np.ndarray, n: int, d: int, t: np.ndarray, gap_reset_s: float, out_d1: np.ndarray) -> None:
@@ -428,3 +535,452 @@ def zp_svf4_and_accel(x: np.ndarray, n: int, d: int, t: np.ndarray, fc_hz: float
     zp_filtfilt_exact(pass1, n, d, t, tau_s, 1.0, gap_reset_s, filt)
     if out_d2 is not None:
         central_diff2_non_uniform(filt, n, d, t, gap_reset_s, out_d2)
+
+
+@njit(nogil=True, cache=True)
+def sort_in_place(buf: np.ndarray, count: int) -> None:
+    if count <= 1:
+        return
+    if count <= 64:
+        for i in range(1, count):
+            key = buf[i]
+            j = i - 1
+            while j >= 0 and buf[j] > key:
+                buf[j + 1] = buf[j]
+                j -= 1
+            buf[j + 1] = key
+    else:
+        for start in range((count >> 1) - 1, -1, -1):
+            root = start
+            while True:
+                child = (root << 1) + 1
+                if child >= count:
+                    break
+                if child + 1 < count and buf[child] < buf[child + 1]:
+                    child += 1
+                if buf[root] < buf[child]:
+                    tmp = buf[root]
+                    buf[root] = buf[child]
+                    buf[child] = tmp
+                    root = child
+                else:
+                    break
+        for end in range(count - 1, 0, -1):
+            tmp = buf[end]
+            buf[end] = buf[0]
+            buf[0] = tmp
+            root = 0
+            while True:
+                child = (root << 1) + 1
+                if child >= end:
+                    break
+                if child + 1 < end and buf[child] < buf[child + 1]:
+                    child += 1
+                if buf[root] < buf[child]:
+                    t2 = buf[root]
+                    buf[root] = buf[child]
+                    buf[child] = t2
+                    root = child
+                else:
+                    break
+
+
+@njit(nogil=True, cache=True)
+def percentile_sorted(sorted_arr: np.ndarray, count: int, pct: float) -> float:
+    if count <= 0:
+        return 0.0
+    if count == 1:
+        return float(sorted_arr[0])
+    pos = (pct / 100.0) * (count - 1)
+    lo = int(pos)
+    if lo < 0:
+        lo = 0
+    elif lo >= count:
+        lo = count - 1
+    hi = count - 1 if (lo + 1) >= count else (lo + 1)
+    frac = pos - lo
+    return float(sorted_arr[lo]) * (1.0 - frac) + float(sorted_arr[hi]) * frac
+
+
+@njit(nogil=True, cache=True)
+def median_in_place(buf: np.ndarray, count: int) -> float:
+    if count <= 0:
+        return 0.0
+    if count == 1:
+        return float(buf[0])
+    sort_in_place(buf, count)
+    mid = count >> 1
+    if (count & 1) == 1:
+        return float(buf[mid])
+    return 0.5 * (float(buf[mid - 1]) + float(buf[mid]))
+
+
+@njit(nogil=True, cache=True)
+def median_small(vals: np.ndarray, count: int) -> float:
+    if count <= 0:
+        return 0.0
+    if count == 1:
+        return float(vals[0])
+    tmp = np.empty(count, np.float64)
+    for i in range(count):
+        tmp[i] = np.float64(vals[i])
+    return median_in_place(tmp, count)
+
+
+@njit(nogil=True, cache=True)
+def so3_exp(wx: float, wy: float, wz: float, out9: np.ndarray, out_off: int = 0) -> None:
+    th2 = wx * wx + wy * wy + wz * wz
+    if (not math.isfinite(wx)) or (not math.isfinite(wy)) or (not math.isfinite(wz)) or (not math.isfinite(th2)):
+        out9[out_off + 0] = 1.0
+        out9[out_off + 1] = 0.0
+        out9[out_off + 2] = 0.0
+        out9[out_off + 3] = 0.0
+        out9[out_off + 4] = 1.0
+        out9[out_off + 5] = 0.0
+        out9[out_off + 6] = 0.0
+        out9[out_off + 7] = 0.0
+        out9[out_off + 8] = 1.0
+        return
+    th = math.sqrt(th2)
+    if th < 1e-6:
+        a = 1.0 - th2 / 6.0
+        b = 0.5 - th2 / 24.0
+    else:
+        a = math.sin(th) / th
+        b = (1.0 - math.cos(th)) / th2
+    xx = wx * wx
+    yy = wy * wy
+    zz = wz * wz
+    xy = wx * wy
+    xz = wx * wz
+    yz = wy * wz
+    out9[out_off + 0] = 1.0 - b * (yy + zz)
+    out9[out_off + 1] = -a * wz + b * xy
+    out9[out_off + 2] = a * wy + b * xz
+    out9[out_off + 3] = a * wz + b * xy
+    out9[out_off + 4] = 1.0 - b * (xx + zz)
+    out9[out_off + 5] = -a * wx + b * yz
+    out9[out_off + 6] = -a * wy + b * xz
+    out9[out_off + 7] = a * wx + b * yz
+    out9[out_off + 8] = 1.0 - b * (xx + yy)
+
+
+@njit(nogil=True, cache=True)
+def so3_log(r9: np.ndarray, r_off: int, out3: np.ndarray, out_off: int = 0) -> None:
+    r0 = np.float64(r9[r_off + 0])
+    r1 = np.float64(r9[r_off + 1])
+    r2 = np.float64(r9[r_off + 2])
+    r3 = np.float64(r9[r_off + 3])
+    r4 = np.float64(r9[r_off + 4])
+    r5 = np.float64(r9[r_off + 5])
+    r6 = np.float64(r9[r_off + 6])
+    r7 = np.float64(r9[r_off + 7])
+    r8 = np.float64(r9[r_off + 8])
+    vx = r7 - r5
+    vy = r2 - r6
+    vz = r3 - r1
+    wn = math.sqrt(vx * vx + vy * vy + vz * vz)
+    tr = r0 + r4 + r8
+    th = math.atan2(0.5 * wn, 0.5 * (tr - 1.0))
+    if not math.isfinite(th):
+        out3[out_off + 0] = 0.0
+        out3[out_off + 1] = 0.0
+        out3[out_off + 2] = 0.0
+        return
+    if th < 1e-5:
+        scale = 0.5 + (th * th) / 12.0
+        out3[out_off + 0] = scale * vx
+        out3[out_off + 1] = scale * vy
+        out3[out_off + 2] = scale * vz
+        return
+    if th < math.pi - 1e-3 and wn > 1e-12:
+        scale = th / wn
+        out3[out_off + 0] = scale * vx
+        out3[out_off + 1] = scale * vy
+        out3[out_off + 2] = scale * vz
+        return
+    # Near-pi branch: extract unit axis from largest column of 0.5 * (R + R^T) + I
+    d0 = r0 + 1.0
+    d1 = r4 + 1.0
+    d2 = r8 + 1.0
+    s01 = 0.5 * (r1 + r3)
+    s02 = 0.5 * (r2 + r6)
+    s12 = 0.5 * (r5 + r7)
+    if d0 >= d1 and d0 >= d2:
+        ax, ay, az = d0, s01, s02
+    elif d1 >= d2:
+        ax, ay, az = s01, d1, s12
+    else:
+        ax, ay, az = s02, s12, d2
+    an = math.sqrt(ax * ax + ay * ay + az * az)
+    if an > 1e-12:
+        ax /= an
+        ay /= an
+        az /= an
+        if wn > 1e-12 and (ax * vx + ay * vy + az * vz < 0.0):
+            ax = -ax
+            ay = -ay
+            az = -az
+        out3[out_off + 0] = th * ax
+        out3[out_off + 1] = th * ay
+        out3[out_off + 2] = th * az
+    else:
+        out3[out_off + 0] = 0.0
+        out3[out_off + 1] = th
+        out3[out_off + 2] = 0.0
+
+
+@njit(nogil=True, cache=True)
+def rot_y_mat3(rad: float, out9: np.ndarray, out_off: int = 0) -> None:
+    c = math.cos(rad)
+    s = math.sin(rad)
+    out9[out_off + 0] = c
+    out9[out_off + 1] = 0.0
+    out9[out_off + 2] = s
+    out9[out_off + 3] = 0.0
+    out9[out_off + 4] = 1.0
+    out9[out_off + 5] = 0.0
+    out9[out_off + 6] = -s
+    out9[out_off + 7] = 0.0
+    out9[out_off + 8] = c
+
+
+@njit(nogil=True, cache=True)
+def swing_twist_yxz(r9: np.ndarray, r_off: int, out_tilt_xz2: np.ndarray, out_off: int = 0) -> float:
+    r0 = np.float64(r9[r_off + 0])
+    r1 = np.float64(r9[r_off + 1])
+    r2 = np.float64(r9[r_off + 2])
+    r3 = np.float64(r9[r_off + 3])
+    r4 = np.float64(r9[r_off + 4])
+    r5 = np.float64(r9[r_off + 5])
+    r6 = np.float64(r9[r_off + 6])
+    r7 = np.float64(r9[r_off + 7])
+    r8 = np.float64(r9[r_off + 8])
+    if (
+        (not math.isfinite(r0))
+        or (not math.isfinite(r1))
+        or (not math.isfinite(r2))
+        or (not math.isfinite(r3))
+        or (not math.isfinite(r4))
+        or (not math.isfinite(r5))
+        or (not math.isfinite(r6))
+        or (not math.isfinite(r7))
+        or (not math.isfinite(r8))
+    ):
+        out_tilt_xz2[out_off + 0] = 0.0
+        out_tilt_xz2[out_off + 1] = 0.0
+        return 0.0
+    gamma_raw = vertical_yaw_rad_from_mat3(r9, r_off)
+    gamma = gamma_raw if math.isfinite(gamma_raw) else 0.0
+    c = math.cos(gamma)
+    s = math.sin(gamma)
+    # Q = R_y(-gamma) * R = exp([d_x, 0, d_z]_x)
+    q0 = c * r0 - s * r6
+    q1 = c * r1 - s * r7
+    q2 = c * r2 - s * r8
+    q6 = s * r0 + c * r6
+    q7 = s * r1 + c * r7
+    q8 = s * r2 + c * r8
+    vx = q7 - r5
+    vy = q2 - q6
+    vz = r3 - q1
+    wn = math.sqrt(vx * vx + vy * vy + vz * vz)
+    th = math.atan2(0.5 * wn, 0.5 * (q0 + r4 + q8 - 1.0))
+    if not math.isfinite(th):
+        out_tilt_xz2[out_off + 0] = 0.0
+        out_tilt_xz2[out_off + 1] = 0.0
+        return gamma
+    if th < 1e-5:
+        scale = 0.5 + (th * th) / 12.0
+        dx = scale * vx
+        dz = scale * vz
+    elif th < math.pi - 1e-3 and wn > 1e-12:
+        scale = th / wn
+        dx = scale * vx
+        dz = scale * vz
+    else:
+        d0 = q0 + 1.0
+        d1 = r4 + 1.0
+        d2 = q8 + 1.0
+        s01 = 0.5 * (q1 + r3)
+        s02 = 0.5 * (q2 + q6)
+        s12 = 0.5 * (r5 + q7)
+        if d0 >= d1 and d0 >= d2:
+            ax, ay, az = d0, s01, s02
+        elif d1 >= d2:
+            ax, ay, az = s01, d1, s12
+        else:
+            ax, ay, az = s02, s12, d2
+        an = math.sqrt(ax * ax + ay * ay + az * az)
+        if an > 1e-12:
+            ax /= an
+            az /= an
+            if wn > 1e-12 and (ax * vx + (ay / an) * vy + az * vz < 0.0):
+                ax = -ax
+                az = -az
+            dx = th * ax
+            dz = th * az
+        else:
+            dx = th
+            dz = 0.0
+    out_tilt_xz2[out_off + 0] = dx if math.isfinite(dx) else 0.0
+    out_tilt_xz2[out_off + 1] = dz if math.isfinite(dz) else 0.0
+    return gamma
+
+
+@njit(nogil=True, cache=True)
+def mat3_mul(a: np.ndarray, a_off: int, b: np.ndarray, b_off: int, out9: np.ndarray, out_off: int = 0) -> None:
+    a0, a1, a2 = np.float64(a[a_off + 0]), np.float64(a[a_off + 1]), np.float64(a[a_off + 2])
+    a3, a4, a5 = np.float64(a[a_off + 3]), np.float64(a[a_off + 4]), np.float64(a[a_off + 5])
+    a6, a7, a8 = np.float64(a[a_off + 6]), np.float64(a[a_off + 7]), np.float64(a[a_off + 8])
+    b0, b1, b2 = np.float64(b[b_off + 0]), np.float64(b[b_off + 1]), np.float64(b[b_off + 2])
+    b3, b4, b5 = np.float64(b[b_off + 3]), np.float64(b[b_off + 4]), np.float64(b[b_off + 5])
+    b6, b7, b8 = np.float64(b[b_off + 6]), np.float64(b[b_off + 7]), np.float64(b[b_off + 8])
+    out9[out_off + 0] = a0 * b0 + a1 * b3 + a2 * b6
+    out9[out_off + 1] = a0 * b1 + a1 * b4 + a2 * b7
+    out9[out_off + 2] = a0 * b2 + a1 * b5 + a2 * b8
+    out9[out_off + 3] = a3 * b0 + a4 * b3 + a5 * b6
+    out9[out_off + 4] = a3 * b1 + a4 * b4 + a5 * b7
+    out9[out_off + 5] = a3 * b2 + a4 * b5 + a5 * b8
+    out9[out_off + 6] = a6 * b0 + a7 * b3 + a8 * b6
+    out9[out_off + 7] = a6 * b1 + a7 * b4 + a8 * b7
+    out9[out_off + 8] = a6 * b2 + a7 * b5 + a8 * b8
+
+
+@njit(nogil=True, cache=True)
+def mat3_mul_trans_a(a: np.ndarray, a_off: int, b: np.ndarray, b_off: int, out9: np.ndarray, out_off: int = 0) -> None:
+    a0, a1, a2 = np.float64(a[a_off + 0]), np.float64(a[a_off + 1]), np.float64(a[a_off + 2])
+    a3, a4, a5 = np.float64(a[a_off + 3]), np.float64(a[a_off + 4]), np.float64(a[a_off + 5])
+    a6, a7, a8 = np.float64(a[a_off + 6]), np.float64(a[a_off + 7]), np.float64(a[a_off + 8])
+    b0, b1, b2 = np.float64(b[b_off + 0]), np.float64(b[b_off + 1]), np.float64(b[b_off + 2])
+    b3, b4, b5 = np.float64(b[b_off + 3]), np.float64(b[b_off + 4]), np.float64(b[b_off + 5])
+    b6, b7, b8 = np.float64(b[b_off + 6]), np.float64(b[b_off + 7]), np.float64(b[b_off + 8])
+    out9[out_off + 0] = a0 * b0 + a3 * b3 + a6 * b6
+    out9[out_off + 1] = a0 * b1 + a3 * b4 + a6 * b7
+    out9[out_off + 2] = a0 * b2 + a3 * b5 + a6 * b8
+    out9[out_off + 3] = a1 * b0 + a4 * b3 + a7 * b6
+    out9[out_off + 4] = a1 * b1 + a4 * b4 + a7 * b7
+    out9[out_off + 5] = a1 * b2 + a4 * b5 + a7 * b8
+    out9[out_off + 6] = a2 * b0 + a5 * b3 + a8 * b6
+    out9[out_off + 7] = a2 * b1 + a5 * b4 + a8 * b7
+    out9[out_off + 8] = a2 * b2 + a5 * b5 + a8 * b8
+
+
+@njit(nogil=True, cache=True)
+def mat3_mul_trans_b(a: np.ndarray, a_off: int, b: np.ndarray, b_off: int, out9: np.ndarray, out_off: int = 0) -> None:
+    a0, a1, a2 = np.float64(a[a_off + 0]), np.float64(a[a_off + 1]), np.float64(a[a_off + 2])
+    a3, a4, a5 = np.float64(a[a_off + 3]), np.float64(a[a_off + 4]), np.float64(a[a_off + 5])
+    a6, a7, a8 = np.float64(a[a_off + 6]), np.float64(a[a_off + 7]), np.float64(a[a_off + 8])
+    b0, b1, b2 = np.float64(b[b_off + 0]), np.float64(b[b_off + 1]), np.float64(b[b_off + 2])
+    b3, b4, b5 = np.float64(b[b_off + 3]), np.float64(b[b_off + 4]), np.float64(b[b_off + 5])
+    b6, b7, b8 = np.float64(b[b_off + 6]), np.float64(b[b_off + 7]), np.float64(b[b_off + 8])
+    out9[out_off + 0] = a0 * b0 + a1 * b1 + a2 * b2
+    out9[out_off + 1] = a0 * b3 + a1 * b4 + a2 * b5
+    out9[out_off + 2] = a0 * b6 + a1 * b7 + a2 * b8
+    out9[out_off + 3] = a3 * b0 + a4 * b1 + a5 * b2
+    out9[out_off + 4] = a3 * b3 + a4 * b4 + a5 * b5
+    out9[out_off + 5] = a3 * b6 + a4 * b7 + a5 * b8
+    out9[out_off + 6] = a6 * b0 + a7 * b1 + a8 * b2
+    out9[out_off + 7] = a6 * b3 + a7 * b4 + a8 * b5
+    out9[out_off + 8] = a6 * b6 + a7 * b7 + a8 * b8
+
+
+@njit(nogil=True, cache=True)
+def mat3_mul_vec(r: np.ndarray, r_off: int, vx: float, vy: float, vz: float, out3: np.ndarray, out_off: int = 0) -> None:
+    o0 = np.float64(r[r_off + 0]) * vx + np.float64(r[r_off + 1]) * vy + np.float64(r[r_off + 2]) * vz
+    o1 = np.float64(r[r_off + 3]) * vx + np.float64(r[r_off + 4]) * vy + np.float64(r[r_off + 5]) * vz
+    o2 = np.float64(r[r_off + 6]) * vx + np.float64(r[r_off + 7]) * vy + np.float64(r[r_off + 8]) * vz
+    out3[out_off + 0] = o0
+    out3[out_off + 1] = o1
+    out3[out_off + 2] = o2
+
+
+@njit(nogil=True, cache=True)
+def mat3_mul_trans_vec(r: np.ndarray, r_off: int, vx: float, vy: float, vz: float, out3: np.ndarray, out_off: int = 0) -> None:
+    o0 = np.float64(r[r_off + 0]) * vx + np.float64(r[r_off + 3]) * vy + np.float64(r[r_off + 6]) * vz
+    o1 = np.float64(r[r_off + 1]) * vx + np.float64(r[r_off + 4]) * vy + np.float64(r[r_off + 7]) * vz
+    o2 = np.float64(r[r_off + 2]) * vx + np.float64(r[r_off + 5]) * vy + np.float64(r[r_off + 8]) * vz
+    out3[out_off + 0] = o0
+    out3[out_off + 1] = o1
+    out3[out_off + 2] = o2
+
+
+# ---------------------------------------------------------------------------
+# Proper chiral octahedral rotation group O_24 (Wave 3 IkMath.kt L2008-2087)
+#
+# CRITICAL WARNING: This O_24 index ordering matches Kotlin IkMath:
+#   0 = I, 1 = Rx180, 2 = Ry180, 3 = Rz180 (then remaining 20 proper permutations).
+# It DIFFERS from slimevr/tracker.py O24_PERM / IkDefaults.O24_LABELS where:
+#   0 = I, 1 = Rz(+90), 2 = Rz(180), 3 = Rz(270), 4 = Rx(180), 5 = Ry(180).
+# NEVER pass an IkMath O_24 index (e.g. AccelPolarityFault.o24_index) directly
+# into Tracker.accel_polarity_op without explicit remapping!
+# ---------------------------------------------------------------------------
+O24_COUNT: int = 24
+O24_IDX_IDENTITY: int = 0
+O24_IDX_RX180: int = 1
+O24_IDX_RY180: int = 2
+O24_IDX_RZ180: int = 3
+
+
+def _build_octahedral_o24() -> tuple[np.ndarray, tuple[str, ...]]:
+    perms = (
+        (0, 1, 2),
+        (0, 2, 1),
+        (1, 0, 2),
+        (1, 2, 0),
+        (2, 0, 1),
+        (2, 1, 0),
+    )
+    signs = (-1.0, 1.0)
+    mat_list: list[np.ndarray] = []
+    lbl_list: list[str] = []
+    for p in perms:
+        for s0 in signs:
+            for s1 in signs:
+                for s2 in signs:
+                    m = np.zeros(9, dtype=np.float64)
+                    m[0 * 3 + p[0]] = s0
+                    m[1 * 3 + p[1]] = s1
+                    m[2 * 3 + p[2]] = s2
+                    det = (
+                        m[0] * (m[4] * m[8] - m[5] * m[7])
+                        - m[1] * (m[3] * m[8] - m[5] * m[6])
+                        + m[2] * (m[3] * m[7] - m[4] * m[6])
+                    )
+                    if det < 0.5:
+                        continue
+                    if p == (0, 1, 2):
+                        if s0 > 0.0 and s1 > 0.0 and s2 > 0.0:
+                            lbl = "I"
+                        elif s0 > 0.0 and s1 < 0.0 and s2 < 0.0:
+                            lbl = "Rx180"
+                        elif s0 < 0.0 and s1 > 0.0 and s2 < 0.0:
+                            lbl = "Ry180"
+                        else:
+                            lbl = "Rz180"
+                    else:
+                        c0 = "+" if s0 > 0.0 else "-"
+                        c1 = "+" if s1 > 0.0 else "-"
+                        c2 = "+" if s2 > 0.0 else "-"
+                        lbl = f"p{p[0]}{p[1]}{p[2]}s{c0}{c1}{c2}"
+                    mat_list.append(m)
+                    lbl_list.append(lbl)
+    pinned = ("I", "Rx180", "Ry180", "Rz180")
+    order: list[int] = [lbl_list.index(nm) for nm in pinned]
+    for i, lbl in enumerate(lbl_list):
+        if lbl not in pinned:
+            order.append(i)
+    mats = np.empty((O24_COUNT, 9), dtype=np.float64)
+    labels: list[str] = []
+    for out_i, src_i in enumerate(order):
+        mats[out_i] = mat_list[src_i]
+        labels.append(lbl_list[src_i])
+    mats.setflags(write=False)
+    return mats, tuple(labels)
+
+
+OCTAHEDRAL_O24_MATS: np.ndarray
+OCTAHEDRAL_O24_LABELS: tuple[str, ...]
+OCTAHEDRAL_O24_MATS, OCTAHEDRAL_O24_LABELS = _build_octahedral_o24()
+OCTAHEDRAL_O24_MATS_FLAT: np.ndarray = OCTAHEDRAL_O24_MATS.ravel()
+OCTAHEDRAL_O24_MATS_FLAT.setflags(write=False)

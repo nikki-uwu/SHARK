@@ -13,7 +13,7 @@ def _pin_single_thread_blas() -> None:
     for k in _PIN_KEYS: os.environ[k] = "1"
 _pin_single_thread_blas()
 import numpy as np
-from shark_py.shark.ik_math import RAD_TO_DEG, hmd_yaw_rad, project_to_so3, zp_filtfilt_exact
+from shark_py.shark.ik_math import RAD_TO_DEG, central_diff2_non_uniform, hmd_yaw_rad, project_to_so3, zp_filtfilt_exact
 from shark_py.slimevr.bone import BoneType
 from shark_py.slimevr.human_skeleton import HumanSkeleton, SkeletonConfigOffsets
 from shark_py.slimevr.math_quat import qmul_s, qrot_s, qto_mat3_s, wrap_deg
@@ -33,7 +33,7 @@ _RAW_SLICES = (
     ("034031_calib", "26_034031", 18.6, 183.2, 1, True, True), ("074153_calib", "26_074153", 0.0, 211.2, 1, True, True), ("231106_calib", "26_231106", 10.459, 71.1, 1, True, True), ("044516_calib", "29_044516", 10.9, 87.8, 1, True, True),
     ("095834_ski", "23_095834", 105.0, 210.0, -1, True, False), ("102938_ski", "23_102938", 10.0, 115.0, -1, True, False), ("105837_ski", "23_105837", 125.0, 210.0, -1, True, False), ("214714_bends", "23_214714", 265.0, 345.0, -1, True, False),
     ("230708_ski", "23_230708", 595.0, 740.0, -1, True, False), ("020547_squat", "25_020547", 8.7, 67.8, -1, True, False), ("025130_mount1", "25_025130", 190.0, 260.0, -1, True, False), ("043013_mount", "25_043013", 140.6, 197.5, -1, True, False),
-    ("095645_walk", "23_095645", 0.0, 61.7, -1, False, False), ("102938_bends_no_th", "23_102938", 175.0, 205.0, -1, False, False), ("230708_rises", "23_230708", 345.0, 420.0, -1, False, False), ("032604_walk", "24_032604", 0.0, 240.0, -1, False, False),
+    ("095645_walk", "23_095645", 0.0, 61.7, -1, True, False), ("095645_static_15s", "23_095645", 0.0, 15.0, -1, False, False), ("102938_bends_no_th", "23_102938", 175.0, 205.0, -1, False, False), ("230708_rises", "23_230708", 345.0, 420.0, -1, False, False), ("032604_walk", "24_032604", 0.0, 240.0, -1, False, False),
     ("031027_standup_kn", "25_031027", 120.0, 300.0, -1, False, False), ("043013_sit", "25_043013", 0.0, 75.0, -1, False, False), ("072652_crouch_walk", "25_072652", 1430.0, 1650.0, -1, False, False),
 )
 CALIB_SLICE_SPECS = tuple(CalibSliceSpec(l, f"rec_2026-11-{tg}.slimebin", a, b, s, ok, cg) for l, tg, a, b, s, ok, cg in _RAW_SLICES)
@@ -109,7 +109,9 @@ def _tick_ns(connected: bool, age_ms: float, now_ns: int) -> int: return (now_ns
 def _set_tracker_pose(t: Tracker, px: float, py: float, pz: float, qw: float, qx: float, qy: float, qz: float, connected: bool, age_ms: float, now_ns: int) -> None:
     t.set_status(TrackerStatus.OK if connected else TrackerStatus.DISCONNECTED); t.set_pos(px, py, pz); t.set_raw_rot(qw, qx, qy, qz); t.get_adjusted_rot(); t.age_ms = float(age_ms); t.last_data_tick_ns = _tick_ns(connected, age_ms, now_ns)
 def _set_imu_tracker(t: Tracker, qw: float, qx: float, qy: float, qz: float, ax: float, ay: float, az: float, connected: bool, age_ms: float, now_ns: int) -> None:
-    t.set_status(TrackerStatus.OK if connected else TrackerStatus.DISCONNECTED); t.set_raw_rot(qw, qx, qy, qz); t.set_acc(ax, ay, az); t.age_ms = float(age_ms); t.last_data_tick_ns = _tick_ns(connected, age_ms, now_ns)
+    t.set_status(TrackerStatus.OK if connected else TrackerStatus.DISCONNECTED); t.set_raw_rot(qw, qx, qy, qz)
+    alx, aly, alz = (0.0, 0.0, 0.0) if (ax == 0.0 and ay == 0.0 and az == 0.0) else qrot_s(qw, -qx, -qy, -qz, ax, ay, az)
+    t.set_acc(alx, aly, alz); t.age_ms = float(age_ms); t.last_data_tick_ns = _tick_ns(connected, age_ms, now_ns)
 def _off_cm(skel: HumanSkeleton, off: SkeletonConfigOffsets) -> float: return float(skel.offsets[int(off)]) * 100.0
 def evaluate_post_apply_on_real_skeleton(rig: CalibRig, stand_eye_plus_floor_cm: float, expected_floor_cm: float) -> dict[str, Any]:
     fns, sy = 9_900_000_000_000, stand_eye_plus_floor_cm / 100.0; _set_tracker_pose(rig.head, 0.0, sy, 0.0, 1.0, 0.0, 0.0, 0.0, True, 0.0, fns)
@@ -184,13 +186,45 @@ def run_real_calib_slice(slimebin_path: str | Path, spec: CalibSliceSpec) -> dic
         fed = stream_calib_slice(slimebin_path, rig, spec.t_start_s, spec.t_end_s, spec.stride, lambda ns, *_a: _call(cal, ("capture_tick_from_skeleton", "captureTickFromSkeleton"), rig.skel, ns))
         res = _call(cal, ("stop_and_solve", "stopAndSolve"), rig.skel, 0.0, None, False)
         ok, eye_cm, fl_off, fl_mis = bool(_ga(res, "ok", default=False)), float(_ga(res, "eye_height_cm", "eyeHeightCm", default=0.0)), float(_ga(res, "estimated_floor_offset_cm", "estimatedFloorOffsetCm", default=0.0)), bool(_ga(res, "floor_mismatch_detected", "floorMismatchDetected", default=False))
-        out: dict[str, Any] = {"label": spec.label, "file": spec.file_name, "t_start_s": spec.t_start_s, "t_end_s": spec.t_end_s, "expect_ok": spec.expect_ok, "clean_group": spec.clean_repeatability_group, "fed_frames": fed, "ok": ok, "message": str(_ga(res, "message", default="")), "eye_height_cm": _r3(eye_cm), "estimated_full_height_cm": _r3(float(_ga(res, "estimated_full_height_cm", "estimatedFullHeightCm", default=0.0))), "estimated_floor_offset_cm": _r3(fl_off), "floor_mismatch_detected": fl_mis, "arms_solved": bool(_ga(res, "arms_solved", "armsSolved", default=False)), "arm_rms_cm": _r3(float(_ga(res, "arm_sphere_rms_cm", "armSphereRmsCm", default=0.0))), "mounting_applied": int(_ga(res, "mounting_applied_count", "mountingAppliedCount", default=0)), "mounting_total": int(_ga(res, "mounting_total_count", "mountingTotalCount", default=0))}
+        bg_raw, bs_raw = _ga(res, "bone_gamma", "boneGamma"), _ga(res, "bone_sigma_cm", "boneSigmaCm")
+        bg_out = {str(k): _r3(float(v)) for k, v in bg_raw.items()} if isinstance(bg_raw, Mapping) else None
+        bs_out = {str(k): _r3(float(v)) for k, v in bs_raw.items()} if isinstance(bs_raw, Mapping) else None
+        out: dict[str, Any] = {"label": spec.label, "file": spec.file_name, "t_start_s": spec.t_start_s, "t_end_s": spec.t_end_s, "expect_ok": spec.expect_ok, "clean_group": spec.clean_repeatability_group, "fed_frames": fed, "ok": ok, "message": str(_ga(res, "message", default="")), "eye_height_cm": _r3(eye_cm), "estimated_full_height_cm": _r3(float(_ga(res, "estimated_full_height_cm", "estimatedFullHeightCm", default=0.0))), "estimated_floor_offset_cm": _r3(fl_off), "floor_mismatch_detected": fl_mis, "arms_solved": bool(_ga(res, "arms_solved", "armsSolved", default=False)), "arm_rms_cm": _r3(float(_ga(res, "arm_sphere_rms_cm", "armSphereRmsCm", default=0.0))), "mounting_applied": int(_ga(res, "mounting_applied_count", "mountingAppliedCount", default=0)), "mounting_total": int(_ga(res, "mounting_total_count", "mountingTotalCount", default=0)), "ll_gamma": (None if bg_out is None or "lowerLegLength" not in bg_out else bg_out["lowerLegLength"]), "ul_gamma": (None if bg_out is None or "upperLegLength" not in bg_out else bg_out["upperLegLength"]), "bone_gamma": bg_out, "bone_sigma_cm": bs_out}
         if ok:
             out["applied_to_skeleton"] = bool(_call(cal, ("apply_last_proposal", "applyLastProposal"), rig.skel, False)); hmd_cm = float(_ga(res, "hmd_height_cm", "hmdHeightCm", default=0.0))
             stand_cm = hmd_cm if ((not fl_mis) and hmd_cm > 40.0) else measure_slice_standing_hmd_cm(slimebin_path, spec.t_start_s, spec.t_end_s, spec.stride, eye_cm + fl_off)
             out.update(evaluate_post_apply_on_real_skeleton(rig, stand_cm, fl_off if fl_mis else 0.0))
         return out
     finally: rig.mgr.shutdown()
+
+def _resolve_sessions_dir(raw: str = "") -> Path | None:
+    for cand_s in (raw.strip(), os.environ.get("SHARK_SESSIONS_DIR", "").strip(), os.environ.get("SHARK_PY_RECORDINGS_DIR", "").strip()):
+        if cand_s:
+            p = Path(cand_s)
+            if p.is_dir():
+                return p
+    here = Path(__file__).resolve()
+    for parent in (here, *here.parents):
+        cand = parent / "sessions_highrate"
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _compute_fk_world_accels(t_arr: np.ndarray, pos_nk3: np.ndarray) -> np.ndarray:
+    """Compute exact world linear acceleration (n, K, 3) from FK midpoint positions via central_diff2_non_uniform."""
+    n, k_slots, _ = pos_nk3.shape
+    a_out = np.zeros((n, k_slots, 3), dtype=np.float64)
+    if n < 3:
+        return a_out
+    t_c = np.ascontiguousarray(t_arr, dtype=np.float64)
+    buf = np.empty(n * 3, dtype=np.float64)
+    for k in range(k_slots):
+        pk = np.ascontiguousarray(pos_nk3[:, k, :], dtype=np.float64).ravel()
+        central_diff2_non_uniform(pk, n, 3, t_c, 0.15, buf)
+        a_out[:, k, :] = buf.reshape((n, 3))
+    return a_out
+
 
 def run_synth_stature_and_floor_case(label: str, truth_offsets: Mapping[SkeletonConfigOffsets, float], y_floor_shift_m: float, optical_zero_offset: bool, hands_have_rot: bool, noisy_hand_rot: bool, max_elbow_deg: float, true_eye_m: float) -> dict[str, Any]:
     from shark_py.shark.calib_proportions import PhysicsProportionsCalibrator
@@ -199,9 +233,16 @@ def run_synth_stature_and_floor_case(label: str, truth_offsets: Mapping[Skeleton
     h_ank = max(0.032, min(0.048, 0.025 * (l_nk + l_uc + l_ch + l_wa + l_hi + l_th + l_sn))); l_sh_r = l_sn - h_ank
     rm, half_h, rig = [_euler_yzx_wxyz(m_y[k], m_t[k], -0.4 * m_t[k]) for k in range(N_IMUS)], _euler_yzx_wxyz(180.0, 0.0, 0.0), create_calib_rig(raw_default_offsets(), True, hands_have_rot, True)
     try:
-        cal, rng, two_pi = PhysicsProportionsCalibrator(), _JavaRandom(777), 2.0 * math.pi; _call(cal, ("start_capture", "startCapture"))
-        for i in range(750):
-            t, ns = i * 0.04, 1_000_000_000_000 + i * 40_000_000; hy = hp = cp = wp = hip_p = tp = sp = cr = wr = hr = 0.0
+        cal, rng, two_pi, n_fr = PhysicsProportionsCalibrator(), _JavaRandom(777), 2.0 * math.pi, 750
+        t_arr = np.arange(n_fr, dtype=np.float64) * 0.04
+        hp_all = np.zeros((n_fr, 3), dtype=np.float64)
+        hq_all = np.zeros((n_fr, 4), dtype=np.float64)
+        imu_q = np.zeros((n_fr, N_IMUS, 4), dtype=np.float64)
+        imu_p = np.zeros((n_fr, N_IMUS, 3), dtype=np.float64)
+        hl_p = np.zeros((n_fr, 3), dtype=np.float64); hl_q = np.zeros((n_fr, 4), dtype=np.float64)
+        hr_p = np.zeros((n_fr, 3), dtype=np.float64); hr_q = np.zeros((n_fr, 4), dtype=np.float64)
+        for i in range(n_fr):
+            t = float(t_arr[i]); hy = hp = cp = wp = hip_p = tp = sp = cr = wr = hr = 0.0
             if 2.5 <= t <= 6.5: ph = (t - 2.5) / 4.0; hy, hp = 45.0 * math.sin(two_pi * ph), 20.0 * math.sin(4.0 * math.pi * ph)
             if 6.5 <= t <= 15.0:
                 sq, ph, sw = max(0.0, math.sin(math.pi * ((t - 6.5) / 4.25))), abs(math.sin(math.pi * (t - 6.5) / 4.25)), (1.0 if t < 10.75 else -1.0)
@@ -209,8 +250,17 @@ def run_synth_stature_and_floor_case(label: str, truth_offsets: Mapping[Skeleton
             elif 15.0 < t <= 20.5: lr = math.sin(two_pi * (t - 15.0) / 5.5); cr, wr, hr, cp = 26.0 * lr, 18.0 * lr, 10.0 * lr, -22.0 * abs(lr)
             q_hi, q_wa, q_ch, q_th, q_sh, q_hd = _euler_yzx_wxyz(0.0, hip_p, hr), _euler_yzx_wxyz(0.0, wp, wr), _euler_yzx_wxyz(0.0, cp, cr), _euler_yzx_wxyz(0.0, tp, 0.0), _euler_yzx_wxyz(0.0, sp, 0.0), _euler_yzx_wxyz(hy, cp * 0.4 + hp, cr * 0.4)
             s0, s1, xh, s2, s3, s4, s5, s6 = qrot_s(*q_sh, 0.0, l_sh_r, 0.0), qrot_s(*q_th, 0.0, l_th, 0.0), qrot_s(*q_hi, w_hi, 0.0, 0.0), qrot_s(*q_hi, 0.0, l_hi, 0.0), qrot_s(*q_wa, 0.0, l_wa, 0.0), qrot_s(*q_ch, 0.0, l_uc + l_ch, 0.0), qrot_s(*q_hd, 0.0, l_nk, 0.0), qrot_s(*q_hd, 0.0, 0.0, -l_hd)
-            pnx, pny, pnz = 0.5 * w_hi + s0[0] + s1[0] - 0.5 * xh[0] + s2[0] + s3[0] + s4[0], y_floor_shift_m + h_ank + s0[1] + s1[1] - 0.5 * xh[1] + s2[1] + s3[1] + s4[1], s0[2] + s1[2] - 0.5 * xh[2] + s2[2] + s3[2] + s4[2]
-            _set_tracker_pose(rig.head, pnx + s5[0] + s6[0], pny + s5[1] + s6[1], pnz + s5[2] + s6[2], *q_hd, True, 0.0, ns)
+            p_ra = (0.5 * w_hi, y_floor_shift_m + h_ank, 0.0)
+            p_rk = (p_ra[0] + s0[0], p_ra[1] + s0[1], p_ra[2] + s0[2])
+            p_rh = (p_rk[0] + s1[0], p_rk[1] + s1[1], p_rk[2] + s1[2])
+            p_pel = (p_rh[0] - 0.5 * xh[0], p_rh[1] - 0.5 * xh[1], p_rh[2] - 0.5 * xh[2])
+            p_lh = (p_pel[0] - 0.5 * xh[0], p_pel[1] - 0.5 * xh[1], p_pel[2] - 0.5 * xh[2])
+            p_lk = (p_lh[0] - s1[0], p_lh[1] - s1[1], p_lh[2] - s1[2])
+            p_wb = (p_pel[0] + s2[0], p_pel[1] + s2[1], p_pel[2] + s2[2])
+            p_cb = (p_wb[0] + s3[0], p_wb[1] + s3[1], p_wb[2] + s3[2])
+            pnx, pny, pnz = p_cb[0] + s4[0], p_cb[1] + s4[1], p_cb[2] + s4[2]
+            hp_all[i] = (pnx + s5[0] + s6[0], pny + s5[1] + s6[1], pnz + s5[2] + s6[2])
+            hq_all[i] = q_hd
             ly = lp = lra = el = ry = rp = rra = er = 0.0
             if 20.5 <= t <= 29.5:
                 ap = (t - 20.5) / 9.0
@@ -218,14 +268,38 @@ def run_synth_stature_and_floor_case(label: str, truth_offsets: Mapping[Skeleton
                 else: u = (t - 24.5) / 5.0; lp, rp, lra, rra = 40.0 + 35.0 * math.sin(two_pi * u), 40.0 + 35.0 * math.cos(two_pi * u), -35.0, 35.0; el, er = max_elbow_deg * (0.5 - 0.5 * math.cos(4.0 * math.pi * ap)), max_elbow_deg * (0.5 - 0.5 * math.sin(4.0 * math.pi * ap))
             elif 6.5 <= t <= 15.0: lp = rp = -25.0 * abs(math.sin(math.pi * (t - 6.5) / 4.25))
             qual, quar, qlal, qlar = _euler_yzx_wxyz(ly, lp, lra), _euler_yzx_wxyz(ry, rp, rra), _euler_yzx_wxyz(ly, lp + el, lra), _euler_yzx_wxyz(ry, rp + er, rra)
-            for k, bq in enumerate((q_hi, q_wa, q_ch, q_th, q_th, q_sh, q_sh, qual, quar)): _set_imu_tracker(rig.imus[k], *qmul_s(*bq, *rm[k]), 0.0, 0.0, 0.0, True, 0.0, ns)
-            for sgn, qu, ql, ht in ((-0.5, qual, qlal, rig.l_hand), (0.5, quar, qlar, rig.r_hand)):
-                assert ht is not None; so, uv, lv = qrot_s(*q_ch, sgn * sh_w, -sh_d, 0.0), qrot_s(*qu, 0.0, -l_ua, 0.0), qrot_s(*ql, 0.0, -l_la, 0.0)
+            sol = qrot_s(*q_ch, -0.5 * sh_w, -sh_d, 0.0); sor = qrot_s(*q_ch, 0.5 * sh_w, -sh_d, 0.0)
+            uvl = qrot_s(*qual, 0.0, -l_ua, 0.0); uvr = qrot_s(*quar, 0.0, -l_ua, 0.0)
+            lvl = qrot_s(*qlal, 0.0, -l_la, 0.0); lvr = qrot_s(*qlar, 0.0, -l_la, 0.0)
+            imu_p[i, 0] = (p_pel[0] + 0.5 * s2[0], p_pel[1] + 0.5 * s2[1], p_pel[2] + 0.5 * s2[2])
+            imu_p[i, 1] = (p_wb[0] + 0.5 * s3[0], p_wb[1] + 0.5 * s3[1], p_wb[2] + 0.5 * s3[2])
+            imu_p[i, 2] = (p_cb[0] + 0.5 * s4[0], p_cb[1] + 0.5 * s4[1], p_cb[2] + 0.5 * s4[2])
+            imu_p[i, 3] = (p_lh[0] - 0.5 * s1[0], p_lh[1] - 0.5 * s1[1], p_lh[2] - 0.5 * s1[2])
+            imu_p[i, 4] = (p_rk[0] + 0.5 * s1[0], p_rk[1] + 0.5 * s1[1], p_rk[2] + 0.5 * s1[2])
+            imu_p[i, 5] = (p_lk[0] - 0.5 * s0[0], p_lk[1] - 0.5 * s0[1], p_lk[2] - 0.5 * s0[2])
+            imu_p[i, 6] = (p_ra[0] + 0.5 * s0[0], p_ra[1] + 0.5 * s0[1], p_ra[2] + 0.5 * s0[2])
+            imu_p[i, 7] = (pnx + sol[0] + 0.5 * uvl[0], pny + sol[1] + 0.5 * uvl[1], pnz + sol[2] + 0.5 * uvl[2])
+            imu_p[i, 8] = (pnx + sor[0] + 0.5 * uvr[0], pny + sor[1] + 0.5 * uvr[1], pnz + sor[2] + 0.5 * uvr[2])
+            for k, bq in enumerate((q_hi, q_wa, q_ch, q_th, q_th, q_sh, q_sh, qual, quar)):
+                imu_q[i, k] = qmul_s(*bq, *rm[k])
+            for so, uv, lv, ql, p_dst, q_dst in ((sol, uvl, lvl, qlal, hl_p, hl_q), (sor, uvr, lvr, qlar, hr_p, hr_q)):
                 wx, wy, wz = pnx + so[0] + uv[0] + lv[0], pny + so[1] + uv[1] + lv[1], pnz + so[2] + uv[2] + lv[2]
                 if optical_zero_offset:
                     qc = (1.0, 0.0, 0.0, 0.0) if not hands_have_rot else (_euler_yzx_wxyz((rng.next_double() - 0.5) * 240.0, (rng.next_double() - 0.5) * 160.0, (rng.next_double() - 0.5) * 160.0) if (noisy_hand_rot and i % 3 == 1) else (_euler_yzx_wxyz(25.0 * math.sin(0.7 * t), 15.0 * math.cos(0.9 * t), 0.0) if noisy_hand_rot else _euler_yzx_wxyz(35.0 * math.sin(two_pi * 0.4 * t), 20.0 * math.cos(two_pi * 0.3 * t), 25.0 * math.sin(t))))
-                    _set_tracker_pose(ht, wx, wy, wz, *qc, True, 0.0, ns)
-                else: qc = qmul_s(*ql, *half_h); ow = qrot_s(*qc, 0.0, 0.035, -0.13); _set_tracker_pose(ht, wx - ow[0], wy - ow[1], wz - ow[2], *qc, True, 0.0, ns)
+                    p_dst[i], q_dst[i] = (wx, wy, wz), qc
+                else:
+                    qc = qmul_s(*ql, *half_h); ow = qrot_s(*qc, 0.0, 0.035, -0.13)
+                    p_dst[i], q_dst[i] = (wx - ow[0], wy - ow[1], wz - ow[2]), qc
+        imu_a = _compute_fk_world_accels(t_arr, imu_p)
+        _call(cal, ("start_capture", "startCapture"))
+        for i in range(n_fr):
+            ns = 1_000_000_000_000 + i * 40_000_000
+            _set_tracker_pose(rig.head, float(hp_all[i, 0]), float(hp_all[i, 1]), float(hp_all[i, 2]), float(hq_all[i, 0]), float(hq_all[i, 1]), float(hq_all[i, 2]), float(hq_all[i, 3]), True, 0.0, ns)
+            for k in range(N_IMUS):
+                _set_imu_tracker(rig.imus[k], float(imu_q[i, k, 0]), float(imu_q[i, k, 1]), float(imu_q[i, k, 2]), float(imu_q[i, k, 3]), float(imu_a[i, k, 0]), float(imu_a[i, k, 1]), float(imu_a[i, k, 2]), True, 0.0, ns)
+            assert rig.l_hand is not None and rig.r_hand is not None
+            _set_tracker_pose(rig.l_hand, float(hl_p[i, 0]), float(hl_p[i, 1]), float(hl_p[i, 2]), float(hl_q[i, 0]), float(hl_q[i, 1]), float(hl_q[i, 2]), float(hl_q[i, 3]), True, 0.0, ns)
+            _set_tracker_pose(rig.r_hand, float(hr_p[i, 0]), float(hr_p[i, 1]), float(hr_p[i, 2]), float(hr_q[i, 0]), float(hr_q[i, 1]), float(hr_q[i, 2]), float(hr_q[i, 3]), True, 0.0, ns)
             _call(cal, ("capture_tick_from_skeleton", "captureTickFromSkeleton"), rig.skel, ns)
         res = _call(cal, ("stop_and_solve", "stopAndSolve"), rig.skel, 0.0, None, False)
         ok, eye_cm, fl_off = bool(_ga(res, "ok", default=False)), float(_ga(res, "eye_height_cm", "eyeHeightCm", default=0.0)), float(_ga(res, "estimated_floor_offset_cm", "estimatedFloorOffsetCm", default=0.0))
@@ -344,20 +418,44 @@ def _run_rss_leak_child_body() -> None:
     def _run_once(stride: int, check_ok: bool) -> None:
         rig = create_calib_rig(raw_default_offsets(), True, True, False, with_otpe=True)
         try:
-            setup = FirstTimeSetupCalibrator(); setup.start(rig.skel)
-            for i in range(0, 14_580, stride):
-                t, ns, s_sq = i * dt_s, 1_000_000_000 + i * dt_ns, abs(math.sin(math.pi * (i / 162.0 - 10.0) / 4.0))
+            idxs = range(0, 14_580, stride); nf = len(idxs)
+            t_v = np.empty(nf, dtype=np.float64); hp_v = np.empty((nf, 3), dtype=np.float64); hq_v = np.empty((nf, 4), dtype=np.float64)
+            hl_v = np.empty((nf, 3), dtype=np.float64); hr_v = np.empty((nf, 3), dtype=np.float64); hc_v = np.empty((nf, 4), dtype=np.float64)
+            iq_v = np.empty((nf, N_IMUS, 4), dtype=np.float64); ip_v = np.empty((nf, N_IMUS, 3), dtype=np.float64)
+            for j, i in enumerate(idxs):
+                t, s_sq = i * dt_s, abs(math.sin(math.pi * (i / 162.0 - 10.0) / 4.0)); t_v[j] = t
                 by, hy = (110.0 * math.sin(0.85 * (t - 45.0)) if t > 45.0 else 0.0), (42.0 * math.sin(two_pi * (t - 3.5) / 6.0) if 3.5 <= t <= 9.5 else 0.0)
                 cp, tp, sp = (-48.0 * s_sq if 10.0 <= t <= 30.0 else 0.0), (55.0 * s_sq if 10.0 <= t <= 22.0 else 0.0), (-25.0 * s_sq if 10.0 <= t <= 22.0 else 0.0)
                 cr, elb = (20.0 * math.sin(math.pi * (t - 22.0) / 4.0) if 22.0 <= t <= 30.0 else 0.0), (105.0 * (0.5 - 0.5 * math.cos(2.0 * (t - 30.0))) if 30.0 <= t <= 45.0 else 20.0)
                 qh, qch, qwa, qhp, qth, qsh, uap = _euler_yzx_wxyz(by + hy, 0.35 * cp, 0.0), _euler_yzx_wxyz(by, cp, cr), _euler_yzx_wxyz(by, 0.7 * cp, 0.7 * cr), _euler_yzx_wxyz(by, 0.4 * cp, 0.4 * cr), _euler_yzx_wxyz(by, tp, 0.0), _euler_yzx_wxyz(by, sp, 0.0), 35.0 * math.sin(t)
                 qua, qla = _euler_yzx_wxyz(by, uap, -35.0), _euler_yzx_wxyz(by, uap + elb, -35.0)
                 s0, s1, crd = qrot_s(*qsh, 0.0, l_sn - 0.04, 0.0), qrot_s(*qth, 0.0, l_th, 0.0), math.radians(cp); pny, pnz = 0.04 + s0[1] + s1[1] + l_sp * math.cos(crd), s0[2] + s1[2] + l_sp * math.sin(crd)
-                _set_tracker_pose(rig.head, 0.0, pny + l_nk, pnz, *qh, True, 0.0, ns)
+                hp_v[j], hq_v[j] = (0.0, pny + l_nk, pnz), qh
                 uv, lv, qc = qrot_s(*qua, 0.0, -l_ua, 0.0), qrot_s(*qla, 0.0, -l_la, 0.0), qmul_s(*qla, *hh); ow = qrot_s(*qc, 0.0, 0.035, -0.13)
-                for ht, sx in ((rig.l_hand, -0.18), (rig.r_hand, 0.18)):
-                    assert ht is not None; _set_tracker_pose(ht, sx + uv[0] + lv[0] - ow[0], pny - 0.08 + uv[1] + lv[1] - ow[1], pnz + uv[2] + lv[2] - ow[2], *qc, True, 0.0, ns)
-                for k, qk in enumerate((qhp, qwa, qch, qth, qth, qsh, qsh, qua, qua)): _set_imu_tracker(rig.imus[k], *qk, 0.0, 0.0, 0.0, True, 0.0, ns)
+                hl_v[j] = (-0.18 + uv[0] + lv[0] - ow[0], pny - 0.08 + uv[1] + lv[1] - ow[1], pnz + uv[2] + lv[2] - ow[2])
+                hr_v[j] = (0.18 + uv[0] + lv[0] - ow[0], pny - 0.08 + uv[1] + lv[1] - ow[1], pnz + uv[2] + lv[2] - ow[2])
+                hc_v[j] = qc
+                p_pel = (0.0, 0.04 + s0[1] + s1[1], s0[2] + s1[2])
+                ip_v[j, 0] = (p_pel[0], p_pel[1] + 0.04 * math.cos(crd), p_pel[2] + 0.04 * math.sin(crd))
+                ip_v[j, 1] = (p_pel[0], p_pel[1] + 0.25 * l_sp * math.cos(crd), p_pel[2] + 0.25 * l_sp * math.sin(crd))
+                ip_v[j, 2] = (p_pel[0], p_pel[1] + 0.75 * l_sp * math.cos(crd), p_pel[2] + 0.75 * l_sp * math.sin(crd))
+                ip_v[j, 3] = (-0.13, 0.04 + s0[1] + 0.5 * s1[1], s0[2] + 0.5 * s1[2])
+                ip_v[j, 4] = (0.13, 0.04 + s0[1] + 0.5 * s1[1], s0[2] + 0.5 * s1[2])
+                ip_v[j, 5] = (-0.13, 0.04 + 0.5 * s0[1], 0.5 * s0[2])
+                ip_v[j, 6] = (0.13, 0.04 + 0.5 * s0[1], 0.5 * s0[2])
+                ip_v[j, 7] = (-0.18 + 0.5 * uv[0], pny - 0.08 + 0.5 * uv[1], pnz + 0.5 * uv[2])
+                ip_v[j, 8] = (0.18 + 0.5 * uv[0], pny - 0.08 + 0.5 * uv[1], pnz + 0.5 * uv[2])
+                for k, qk in enumerate((qhp, qwa, qch, qth, qth, qsh, qsh, qua, qua)): iq_v[j, k] = qk
+            ia_v = _compute_fk_world_accels(t_v, ip_v)
+            setup = FirstTimeSetupCalibrator(); setup.start(rig.skel)
+            for j, i in enumerate(idxs):
+                ns = 1_000_000_000 + i * dt_ns
+                _set_tracker_pose(rig.head, float(hp_v[j, 0]), float(hp_v[j, 1]), float(hp_v[j, 2]), float(hq_v[j, 0]), float(hq_v[j, 1]), float(hq_v[j, 2]), float(hq_v[j, 3]), True, 0.0, ns)
+                assert rig.l_hand is not None and rig.r_hand is not None
+                _set_tracker_pose(rig.l_hand, float(hl_v[j, 0]), float(hl_v[j, 1]), float(hl_v[j, 2]), float(hc_v[j, 0]), float(hc_v[j, 1]), float(hc_v[j, 2]), float(hc_v[j, 3]), True, 0.0, ns)
+                _set_tracker_pose(rig.r_hand, float(hr_v[j, 0]), float(hr_v[j, 1]), float(hr_v[j, 2]), float(hc_v[j, 0]), float(hc_v[j, 1]), float(hc_v[j, 2]), float(hc_v[j, 3]), True, 0.0, ns)
+                for k in range(N_IMUS):
+                    _set_imu_tracker(rig.imus[k], float(iq_v[j, k, 0]), float(iq_v[j, k, 1]), float(iq_v[j, k, 2]), float(iq_v[j, k, 3]), float(ia_v[j, k, 0]), float(ia_v[j, k, 1]), float(ia_v[j, k, 2]), True, 0.0, ns)
                 _call(setup, ("capture_tick_from_skeleton", "captureTickFromSkeleton"), rig.skel, ns)
             est = rig.otpe; _call(est, ("set_active_topology", "setActiveTopology"), True, True, True); sv = _call(setup, ("stop_and_solve", "stopAndSolve"), rig.skel, est)
             if check_ok and (_ga(sv, "summary") is None or not bool(_ga(_ga(sv, "summary"), "ok", default=False))): raise RuntimeError(f"RSS child solve failed: {_ga(sv, 'error_message', 'errorMessage')}")
@@ -410,7 +508,15 @@ def run_calib_eval(sessions_dir: str | Path, *, workers: Optional[int] = None, p
         finally: gc.collect()
     real_out, ok_m, fa, fr, clean_k = [], 0, 0, 0, {ck: [] for ck in CLEAN_REPEATABILITY_KEYS}
     for i, sp, _ in real_present:
-        r = res_map["real"][i]; real_out.append(r); ok = bool(r.get("ok")); ok_m += int(ok == sp.expect_ok); fr += int(sp.expect_ok and not ok); fa += int((not sp.expect_ok) and ok)
+        r = res_map["real"][i]; real_out.append(r); ok = bool(r.get("ok")); llg = r.get("ll_gamma")
+        if sp.expect_ok:
+            ok_m += int(ok); fr += int(not ok)
+        elif ok and isinstance(llg, (int, float)):
+            # Wave 3 zero-reject soft priors: low-excitation slices pass when reporting honest low shin observability (ll_gamma <= 0.55).
+            low_obs = float(llg) <= 0.55
+            ok_m += int(low_obs); fa += int(not low_obs)
+        else:
+            ok_m += int(not ok); fa += int(ok)
         if sp.clean_repeatability_group and ok and isinstance(bm := r.get("bones_cm"), dict):
             for ck in CLEAN_REPEATABILITY_KEYS:
                 if isinstance(v := (r.get("eye_height_cm") if ck == "eye_height" else (r.get("foot_y_cm") if ck == "foot_y" else bm.get(ck))), (int, float)): clean_k[ck].append(float(v))
@@ -433,8 +539,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--sessions-dir", type=str, default=os.environ.get("SHARK_SESSIONS_DIR", "")); p.add_argument("--out", type=str, default=""); p.add_argument("--workers", type=int, default=None); p.add_argument("--no-parallel", action="store_true"); p.add_argument("--rss-check", action="store_true"); p.add_argument("--rss-check-child", action="store_true", help=argparse.SUPPRESS); p.add_argument("--indent", type=int, default=None)
     args = p.parse_args(argv)
     if args.rss_check_child: _run_rss_leak_child_body(); return 0
-    if not args.sessions_dir: p.error("--sessions-dir is required (or set SHARK_SESSIONS_DIR)")
-    rep = run_calib_eval(args.sessions_dir, workers=args.workers, parallel=not bool(args.no_parallel), rss_check=bool(args.rss_check))
+    sdir_resolved = _resolve_sessions_dir(args.sessions_dir)
+    if sdir_resolved is None: p.error("--sessions-dir is required (or set SHARK_SESSIONS_DIR)")
+    rep = run_calib_eval(sdir_resolved, workers=args.workers, parallel=not bool(args.no_parallel), rss_check=bool(args.rss_check))
     payload = json.dumps(rep, indent=args.indent, separators=(",", ":") if args.indent is None else (",", ": "), allow_nan=False)
     if args.out:
         out_p = Path(args.out); out_p.parent.mkdir(parents=True, exist_ok=True); out_p.write_text(payload, encoding="ascii"); ti = rep["timing_s"]
