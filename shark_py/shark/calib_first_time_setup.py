@@ -773,6 +773,7 @@ class FirstTimeSetupCalibrator:
                     cur_sum.snrLr,
                     cur_sum.lrConfident,
                     keep_msg,
+                    warm_override=eff_warm,
                 )
                 self._last_error = None
                 self._capture_state = SetupState.IDLE
@@ -1169,6 +1170,8 @@ class FirstTimeSetupCalibrator:
             blindUnassignedMode=blind_mode,
         )
 
+    _UNSET: Any = object()
+
     def _build_summary(
         self,
         skel: HumanSkeleton,
@@ -1179,13 +1182,14 @@ class FirstTimeSetupCalibrator:
         snr_lr: float,
         lr_c: bool,
         extra: Optional[str],
+        warm_override: Any = _UNSET,
     ) -> SetupSummaryView:
         hw = bool(np.any(canon == SLOT_WAIST))
         hla = bool(np.any(canon == SLOT_L_UA))
         hra = bool(np.any(canon == SLOT_R_UA))
         tot_edges = (2 if hw else 1) + 4 + int(hla) + int(hra)
         ready_edges = 0
-        warm = prop.solvedStrapWarmStart
+        warm = prop.solvedStrapWarmStart if warm_override is self._UNSET else warm_override
         if prop.ok and warm is not None and len(warm) > 0:
             from shark_py.shark.otpe import OnlineTrackerPositionEstimator
 

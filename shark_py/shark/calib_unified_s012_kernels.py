@@ -338,7 +338,7 @@ def prep_ctrl_pos(
                 if d_good > lim:
                     jump = True
         ri = near_idx[u]
-        if (not jump) and ri > 0 and ri < n_hh and hh[ri] and hh[ri - 1]:
+        if (not jump) and ri > 0 and ri < n_hh and ri < n_hp and hh[ri] and hh[ri - 1]:
             dt_raw = t_raw[ri] - t_raw[ri - 1]
             if 0.0 < dt_raw < 0.015:
                 rdx = hp[ri, 0] - hp[ri - 1, 0]
@@ -350,7 +350,7 @@ def prep_ctrl_pos(
             ht = u - trim
             hx, hy, hz = hmd_pos_trim[ht, 0], hmd_pos_trim[ht, 1], hmd_pos_trim[ht, 2]
         else:
-            hx, hy, hz = hmd_pos_raw[ri, 0], hmd_pos_raw[ri, 1], hmd_pos_raw[ri, 2]
+            hx, hy, hz = hmd_pos_raw[ri, 0], hmd_pos_raw[ri, 1] - y_step_corr[ri], hmd_pos_raw[ri, 2]
         rx = work3_a[u, 0] - hx
         ry = work3_a[u, 1] - hy
         rz = work3_a[u, 2] - hz

@@ -85,6 +85,7 @@ from shark_py.shark.ik_math import (
     OCTAHEDRAL_O24_MATS,
     RAD_TO_DEG,
     cyclic_jacobi_symmetric,
+    hmd_yaw_rad_from_mat3,
     is_finite_quat,
     median_small,
     percentile_sorted,
@@ -1559,7 +1560,7 @@ def select_stand_anchor(
     if stand_anchor is not None and math.isfinite(stand_anchor.hmd_yaw_stand_rad):
         psi_hmd0 = float(wrap_rad(float(stand_anchor.hmd_yaw_stand_rad)))
     else:
-        psi_hmd0 = math.atan2(float(r_hmd0[2]), float(r_hmd0[8]))
+        psi_hmd0 = float(hmd_yaw_rad_from_mat3(r_hmd0, 0))
 
     return Stage1AnchorResult(
         i0=best_i0,

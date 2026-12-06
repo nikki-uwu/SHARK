@@ -497,23 +497,26 @@ class PhysicsProportionsCalibrator:
 
     set_slot_imu_flags = setSlotImuFlags
 
+    def _begin_capture_locked(self) -> None:
+        self._release_capture_frames()
+        self.capBuf.ensure_allocated()
+        self.armsResetModes = [ArmsResetModes.BACK] * self.MAX_SLOTS
+        self.slotIsImuFlags.fill(True)
+        self.slotHasAccelFlags.fill(True)
+        self.slotAllowMountingFlags.fill(True)
+        self._pendingMountingOutcome = None
+        self._lastCanonicalStrapWarmStart = None
+        self._lastRawSlotForCanonical = np.arange(self.MAX_SLOTS, dtype=np.int32)
+        self.lastProposal = None
+        self.lastError = None
+        self.startNs = 0
+        self.liveHeadTurnFrames = 0
+        self.liveSquatBendFrames = 0
+        self.captureState = CaptureState.CAPTURING
+
     def startCapture(self) -> None:
         with self._lock:
-            self._release_capture_frames()
-            self.capBuf.ensure_allocated()
-            self.armsResetModes = [ArmsResetModes.BACK] * self.MAX_SLOTS
-            self.slotIsImuFlags.fill(True)
-            self.slotHasAccelFlags.fill(True)
-            self.slotAllowMountingFlags.fill(True)
-            self._pendingMountingOutcome = None
-            self._lastCanonicalStrapWarmStart = None
-            self._lastRawSlotForCanonical = np.arange(self.MAX_SLOTS, dtype=np.int32)
-            self.lastProposal = None
-            self.lastError = None
-            self.startNs = 0
-            self.liveHeadTurnFrames = 0
-            self.liveSquatBendFrames = 0
-            self.captureState = CaptureState.CAPTURING
+            self._begin_capture_locked()
 
     def cancelCapture(self) -> None:
         with self._lock:
@@ -608,7 +611,8 @@ class PhysicsProportionsCalibrator:
         hasHandRotR: Optional[bool] = None,
     ) -> None:
         with self._lock:
-            self.captureState = CaptureState.CAPTURING
+            if self.captureState != CaptureState.CAPTURING:
+                self._begin_capture_locked()
             seq = self.directSampleIndex
             self.directSampleIndex = seq + 1
             if self.directSampleStride > 1 and (seq & (self.directSampleStride - 1)) != 0:
@@ -1233,6 +1237,7 @@ class PhysicsProportionsCalibrator:
                 if self.captureState == CaptureState.CAPTURING:
                     self.captureState = CaptureState.IDLE
                 self.lastError = self.lastError or "Proportions calibration failed unexpectedly."
+                self.lastProposal = None
                 self._pendingMountingOutcome = None
                 self._lastCanonicalStrapWarmStart = None
                 self._lastRawSlotForCanonical = np.arange(self.MAX_SLOTS, dtype=np.int32)
@@ -1373,6 +1378,7 @@ class PhysicsProportionsCalibrator:
         if not keep_state:
             self.captureState = CaptureState.ERROR
             self.lastError = reason
+            self.lastProposal = None
             self._pendingMountingOutcome = None
             self._lastCanonicalStrapWarmStart = None
             self._lastRawSlotForCanonical = np.arange(self.MAX_SLOTS, dtype=np.int32)

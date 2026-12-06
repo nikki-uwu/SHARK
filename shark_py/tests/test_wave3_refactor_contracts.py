@@ -550,3 +550,447 @@ def test_solve_result_schema() -> None:
     for k, v in res.strap_warm_start.items():
         assert k in valid_edges, f"unexpected strap_warm_start key {k!r}"
         assert isinstance(v, np.ndarray) and v.shape == (6,) and v.dtype == np.float64
+
+
+# ---------------------------------------------------------------------------
+# PR Review Regression Contracts (5 fixes: 1 P1 + 4 P2)
+# ---------------------------------------------------------------------------
+
+
+def test_pr_fix1_prep_ctrl_pos_edge_y_step_corr_and_short_hp() -> None:
+    """P1: prep_ctrl_pos applies y_step_corr on edge frames and guards ri < n_hp on jump check."""
+    from shark_py.shark.calib_unified_s012_kernels import prep_ctrl_pos
+
+    n_u = 30
+    trim = 4
+    n_trim = n_u - 2 * trim
+    t_raw = np.arange(n_u, dtype=np.float64) * 0.01
+    t_u = t_raw.copy()
+    near_idx = np.arange(n_u, dtype=np.int32)
+    gap_ok = np.ones(n_u, dtype=np.bool_)
+    # Large vertical step offset (+2.0 m): without subtracting y_step_corr from hmd_pos_raw,
+    # edge frames (u < trim, u >= trim + n_trim) compute reach = |1.0 - 3.6| = 2.6 > 1.55 (invalid).
+    y_step_corr = np.full(n_u, 2.0, dtype=np.float64)
+    hh = np.ones(n_u, dtype=np.bool_)
+    hp = np.zeros((n_u, 3), dtype=np.float64)
+    hp[:, 0] = 0.25 + 0.002 * np.arange(n_u, dtype=np.float64)
+    hp[:, 1] = 3.0  # cy = 3.0 - 2.0 = 1.0
+    hp[:, 2] = -0.20
+    hmd_pos_raw = np.zeros((n_u, 3), dtype=np.float64)
+    hmd_pos_raw[:, 1] = 3.6  # corrected hy = 3.6 - 2.0 = 1.6 -> vertical diff = 0.6 m
+    hmd_pos_trim = np.zeros((n_trim, 3), dtype=np.float64)
+    hmd_pos_trim[:, 1] = 1.6
+
+    work3_a = np.zeros((n_u, 3), dtype=np.float64)
+    valid_u = np.zeros(n_u, dtype=np.bool_)
+    filt_valid_u = np.zeros(n_u, dtype=np.bool_)
+    coreset_valid_u = np.zeros(n_u, dtype=np.bool_)
+
+    ok_edge = prep_ctrl_pos(
+        t_raw,
+        t_u,
+        near_idx,
+        gap_ok,
+        y_step_corr,
+        hh,
+        hp,
+        hmd_pos_raw,
+        hmd_pos_trim,
+        trim,
+        n_trim,
+        100.0,
+        work3_a,
+        valid_u,
+        filt_valid_u,
+        coreset_valid_u,
+    )
+    assert ok_edge == 1
+    assert np.all(valid_u[:trim]), "Leading edge frames must remain valid with y_step_corr applied"
+    assert np.all(valid_u[trim + n_trim :]), "Trailing edge frames must remain valid with y_step_corr applied"
+
+    # Case B: hp shorter than hh / near_idx with dt_raw < 0.015 (exercises L341 ri < n_hp guard)
+    n_short = 10
+    hp_short = np.ascontiguousarray(hp[:n_short].copy(), dtype=np.float64)
+    valid_u2 = np.zeros(n_u, dtype=np.bool_)
+    filt_valid_u2 = np.zeros(n_u, dtype=np.bool_)
+    coreset_valid_u2 = np.zeros(n_u, dtype=np.bool_)
+    work3_a2 = np.zeros((n_u, 3), dtype=np.float64)
+
+    ok_short = prep_ctrl_pos(
+        t_raw,
+        t_u,
+        near_idx,
+        gap_ok,
+        y_step_corr,
+        hh,
+        hp_short,
+        hmd_pos_raw,
+        hmd_pos_trim,
+        trim,
+        n_trim,
+        100.0,
+        work3_a2,
+        valid_u2,
+        filt_valid_u2,
+        coreset_valid_u2,
+    )
+    assert ok_short == 1
+    assert np.all(valid_u2[:n_short])
+    assert not np.any(valid_u2[n_short:])
+
+
+def test_pr_fix2_select_stand_anchor_pitch_gimbal_guard() -> None:
+    """P2: select_stand_anchor fallback heading uses pitch-gimbal guard (hypot(fx, fz) >= 0.25)."""
+    from shark_py.shark.calib_unified_s012 import select_stand_anchor
+    from shark_py.shark.calib_unified_types import PreprocessedCapture
+
+    def _make_proc(r_hmd_3x3: np.ndarray) -> PreprocessedCapture:
+        n = 25
+        q_hmd = np.repeat(mats_to_quats(r_hmd_3x3.reshape(1, 3, 3)), n, axis=0)
+        q_id = np.zeros((n, 4), dtype=np.float64)
+        q_id[:, 0] = 1.0
+        z3 = np.zeros((n, 3), dtype=np.float64)
+        hmd_pos = np.zeros((n, 3), dtype=np.float64)
+        hmd_pos[:, 1] = 1.65
+        q_filt: list[np.ndarray | None] = [None] * MAX_BODY_SLOTS
+        w_filt: list[np.ndarray | None] = [None] * MAX_BODY_SLOTS
+        a_filt: list[np.ndarray | None] = [None] * MAX_BODY_SLOTS
+        alpha_filt: list[np.ndarray | None] = [None] * MAX_BODY_SLOTS
+        imu_ok: list[np.ndarray | None] = [None] * MAX_BODY_SLOTS
+        q_filt[SLOT_HIP] = q_id.copy()
+        w_filt[SLOT_HIP] = z3.copy()
+        a_filt[SLOT_HIP] = z3.copy()
+        alpha_filt[SLOT_HIP] = z3.copy()
+        imu_ok[SLOT_HIP] = np.ones(n, dtype=np.bool_)
+        return PreprocessedCapture(
+            fs=50.0,
+            dt=0.02,
+            n=n,
+            t_sec=np.arange(n, dtype=np.float64) * 0.02,
+            active_slots=np.array([SLOT_HIP], dtype=np.int32),
+            raw_idx_for_slot=np.full(MAX_BODY_SLOTS, -1, dtype=np.int32),
+            slot_is_imu=np.ones(MAX_BODY_SLOTS, dtype=np.bool_),
+            slot_has_accel=np.zeros(MAX_BODY_SLOTS, dtype=np.bool_),
+            hmd_pos=hmd_pos,
+            hmd_vel=z3.copy(),
+            hmd_acc=z3.copy(),
+            hmd_quat=q_hmd,
+            hmd_w=z3.copy(),
+            hmd_alpha=z3.copy(),
+            hmd_ok=np.ones(n, dtype=np.bool_),
+            ctrl_pos=[None, None],
+            ctrl_acc=[None, None],
+            ctrl_valid=np.zeros((2, n), dtype=np.bool_),
+            has_hand_rot_input=False,
+            ctrl_rot=[None, None],
+            ctrl_need_reset=[None, None],
+            ctrl_rot_usable=np.zeros(2, dtype=np.bool_),
+            q_filt=q_filt,
+            a_filt=a_filt,
+            w_filt=w_filt,
+            alpha_filt=alpha_filt,
+            imu_ok=imu_ok,
+            tracker_pos_opt=[None] * MAX_BODY_SLOTS,
+            arms_reset_modes=np.zeros(MAX_BODY_SLOTS, dtype=np.int32),
+            splice_break_times=np.empty(0, dtype=np.float64),
+        )
+
+    for psi_true, pitch_rad in ((1.15, 0.5 * math.pi), (-0.85, -0.5 * math.pi), (0.65, 0.0)):
+        ry = rot_y_batch(np.array([psi_true], dtype=np.float64))[0]
+        rx = so3_exp_batch(np.array([[pitch_rad, 0.0, 0.0]], dtype=np.float64))[0]
+        r_mat = ry @ rx
+        if abs(pitch_rad) > 1.0:
+            assert math.hypot(-float(r_mat[0, 2]), -float(r_mat[2, 2])) < 0.25
+        anchor = select_stand_anchor(_make_proc(r_mat), stand_anchor=None)
+        err = abs(math.atan2(math.sin(anchor.psi_hmd0 - psi_true), math.cos(anchor.psi_hmd0 - psi_true)))
+        assert err < 1e-6, f"psi_true={psi_true}, pitch={pitch_rad}, got={anchor.psi_hmd0}"
+
+
+def test_pr_fix3_map_camelcase_pacer_and_nonfinite_bone_sanitization() -> None:
+    """P2: run_box_lm supports camelCase maybeYield; make_map_x0 sanitizes NaN/Inf bones."""
+    from shark_py.shark.calib_proportions import ProportionsStatus
+    from shark_py.shark.calib_unified_map import _slimevr_bones_to_internal, build_map_problem, make_map_x0
+    from shark_py.shark.calib_unified_s012 import run_stages_0_to_2
+
+    # 1. Non-finite entries in initial_bone_lengths_m[0..12]
+    bad_bones = DEFAULT_BONES13_M.copy()
+    bad_bones[0] = float("nan")
+    bad_bones[2] = float("inf")
+    bad_bones[6] = float("-inf")
+    bad_bones[9] = float("nan")
+    internal = _slimevr_bones_to_internal(bad_bones)
+    assert internal.shape == (NUM_BONES,)
+    assert np.all(np.isfinite(internal))
+    np.testing.assert_allclose(internal, _slimevr_bones_to_internal(DEFAULT_BONES13_M), rtol=0.0, atol=0.0)
+
+    # 2. CamelCase-only pacer (only maybeYield, no maybe_yield) in solve_unified_calibration -> run_box_lm
+    class _CamelPacer:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def maybeYield(self, _cost: int) -> None:
+            self.calls += 1
+
+    syn = fx.generate_ucst_synthetic_capture(seed=303, dur_sec=18.0, fs_hz=50.0, mount_mode="haar")
+    cap = syn.capture.to_capture_input(t_mod.CaptureInput)
+    pacer = _CamelPacer()
+    cfg = SolveConfig(
+        fixed_bone_lengths=False,
+        initial_bone_lengths_m=bad_bones.copy(),
+        pacer=pacer,
+    )
+    res = solve_unified_calibration(cap, cfg)
+    assert res.solved is True
+    assert pacer.calls > 0
+    assert np.all(np.isfinite(res.bone_lengths_m))
+
+    # 3. Direct make_map_x0 check on use_calibrated_fixed_ratios branch with NaN/Inf in pri.fixed_bones_ref
+    s012 = run_stages_0_to_2(cap, cfg)
+    assert s012 is not None
+    ctx = build_map_problem(
+        active_slots=s012.active_slots,
+        slot_is_imu=s012.slot_is_imu,
+        slot_has_accel=s012.slot_has_accel,
+        quarantined=s012.pol.quarantined_for_solver,
+        fault_detected_mask=s012.post_fault_mask,
+        dur_sec=s012.dur_sec,
+        t_start_sec=s012.t_start_sec,
+        t_end_sec=s012.t_end_sec,
+        splice_break_times=s012.splice_break_times,
+        stand=s012.stand,
+        coresets=s012.coresets,
+        s1_init=s012.s1_init,
+        config=dataclasses.replace(cfg, prior_status=ProportionsStatus.CALIBRATED),
+    )
+    pri_bad = ctx.problem.priors._replace(
+        use_calibrated_fixed_ratios=True,
+        has_fixed_bones_ref=True,
+        fixed_bones_ref=np.array(
+            [float("nan"), float("inf"), float("-inf"), 0.0, 0.04, float("nan"), 0.4, 0.4, 0.05, float("inf"), 0.08, 0.3, float("nan")],
+            dtype=np.float64,
+        ),
+    )
+    ctx_bad = dataclasses.replace(ctx, problem=ctx.problem._replace(priors=pri_bad))
+    x0 = make_map_x0(ctx_bad, y_floor_init=0.0)
+    assert np.all(np.isfinite(x0[:13]))
+    assert np.all(x0[:13] >= pri_bad.lb[:13])
+    assert np.all(x0[:13] <= pri_bad.ub[:13])
+
+
+def test_pr_fix4_proportions_failed_solve_and_direct_sample_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P2: failed 2nd solve clears lastProposal; addDirectSampleV2 resets stale state; applyLastProposal preserves."""
+    from shark_py.shark import calib_proportions as cp_mod
+    from shark_py.shark.calib_proportions import CaptureState, PhysicsProportionsCalibrator
+    from shark_py.slimevr.human_skeleton import HumanSkeleton, SkeletonConfigOffsets
+    from shark_py.slimevr.math_quat import Quaternion
+
+    cal = PhysicsProportionsCalibrator()
+    skel = HumanSkeleton()
+    dummy_ws = {ALL_EDGES[0].name: np.zeros(6, dtype=np.float64)}
+    dummy_prop = cp_mod.CalibrationProposal(
+        ok=True,
+        message="ok",
+        hmdHeightCm=165.0,
+        eyeHeightCm=165.0,
+        estimatedFullHeightCm=176.0,
+        footSlideOldCm=3.0,
+        footSlideNewCm=1.0,
+        headTurnFrames=20,
+        squatBendFrames=25,
+        mountingAvailable=False,
+        mountingAppliedCount=0,
+        mountingTotalCount=0,
+        mountingSkippedParts=[],
+        mountingMermaidRefined=False,
+        mountingSummary="",
+        armsSolved=False,
+        armFrames=0,
+        armSphereRmsCm=0.0,
+        armSummary="",
+        floorMismatchDetected=False,
+        estimatedFloorOffsetCm=0.0,
+        diffs=[],
+        proposedMeters={SkeletonConfigOffsets.NECK: 0.09},
+        solvedStrapWarmStart=dummy_ws,
+    )
+    cal.lastProposal = dummy_prop
+    cal._lastCanonicalStrapWarmStart = dummy_ws
+    cal.captureState = CaptureState.SOLVED
+
+    # Verify applyLastProposal preserves lastProposal & _lastCanonicalStrapWarmStart (test_ppct_22 contract)
+    assert cal.applyLastProposal(skel, applyMounting=False) is True
+    assert cal.lastProposal is dummy_prop
+    assert cal._lastCanonicalStrapWarmStart is dummy_ws
+    assert cal.getLastSolvedStrapWarmStart(True) is dummy_ws
+
+    # 1. Failed 2nd solve via _fail_solve(keep_state=False) must clear lastProposal & warm-start
+    cal.captureState = CaptureState.CAPTURING
+    cal._pendingMountingOutcome = object()
+    fail_prop = cal.stopAndSolve(skel)
+    assert fail_prop.ok is False
+    assert cal.captureState == CaptureState.ERROR
+    assert cal.lastProposal is None
+    assert cal._pendingMountingOutcome is None
+    assert cal._lastCanonicalStrapWarmStart is None
+
+    # 2. Unexpected exception inside _solve_from_capture_input must also clear lastProposal
+    cal.lastProposal = dummy_prop
+    cal._lastCanonicalStrapWarmStart = dummy_ws
+    cal._pendingMountingOutcome = object()
+    cal.captureState = CaptureState.CAPTURING
+
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("synthetic solver failure")
+
+    monkeypatch.setattr(cp_mod.UnifiedCalibrationSolver, "solve", staticmethod(_boom))
+    cap_in = t_mod.CaptureInput(
+        n_frames=100,
+        k_slots=7,
+        t_sec=np.linspace(0.0, 2.0, 100, dtype=np.float64),
+        hmd_pos=np.tile(np.array([0.0, 1.6, 0.0], dtype=np.float64), (100, 1)),
+        hmd_rot=np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64), (100, 1)),
+        conn_mask=np.full(100, 0x7F, dtype=np.int32),
+        fresh_mask=None,
+        conn_per_slot=None,
+        fresh_per_slot=None,
+        q_raw=np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64), (100, 7, 1)),
+        a_raw=np.zeros((100, 7, 3), dtype=np.float64),
+    )
+    with pytest.raises(RuntimeError, match="synthetic solver failure"):
+        cal._solve_from_capture_input(
+            n_frames=100,
+            total_dur_s=2.0,
+            cap_input=cap_in,
+            hpm=skel,
+            y_floor_m=0.0,
+            u_nom_priors=None,
+            using_learned_u=False,
+            live_head_turn_count=0,
+            live_squat_bend_count=0,
+            run_assigned_swaps=False,
+            blind_unassigned_mode=False,
+            slot_mapping=None,
+            slot_mountable_flags=None,
+        )
+    assert cal.lastProposal is None
+    assert cal._pendingMountingOutcome is None
+    assert cal._lastCanonicalStrapWarmStart is None
+
+    # 3. addDirectSampleV2 transitioning from non-CAPTURING state resets stale fields cleanly
+    cal.captureState = CaptureState.SOLVED
+    cal.lastProposal = dummy_prop
+    cal.lastError = "stale error"
+    cal._pendingMountingOutcome = object()
+    cal._lastCanonicalStrapWarmStart = dummy_ws
+    cal.liveHeadTurnFrames = 42
+    cal.liveSquatBendFrames = 17
+    cal.slotIsImuFlags[:] = False
+    cal.slotHasAccelFlags[:] = False
+    cal.slotAllowMountingFlags[:] = False
+    q9 = np.zeros((9, 4), dtype=np.float64)
+    q9[:, 0] = 1.0
+    cal.addDirectSampleV2(0.0, 0x7F, 0.0, 1.6, 0.0, Quaternion.IDENTITY, q9)
+    assert cal.captureState == CaptureState.CAPTURING
+    assert cal.lastProposal is None
+    assert cal.lastError is None
+    assert cal._pendingMountingOutcome is None
+    assert cal._lastCanonicalStrapWarmStart is None
+    assert cal.liveHeadTurnFrames == 0
+    assert cal.liveSquatBendFrames == 0
+    assert np.all(cal.slotIsImuFlags)
+    assert np.all(cal.slotHasAccelFlags)
+    assert np.all(cal.slotAllowMountingFlags)
+    assert cal.capBuf.count == 1
+
+
+def test_pr_fix5_first_time_setup_summary_uses_filtered_eff_warm() -> None:
+    """P2: apply(applySwaps=False) passes filtered eff_warm into _build_summary for ready count."""
+    from shark_py.shark.calib_first_time_setup import FirstTimeSetupCalibrator, SetupState
+    from shark_py.shark.calib_mounting import ContinuousMountingCalibrator
+    from shark_py.shark.calib_proportions import CalibrationProposal, PhysicsProportionsCalibrator
+    from shark_py.shark.otpe import OnlineTrackerPositionEstimator, build_anat_cold_priors
+    from shark_py.slimevr.human_skeleton import HumanSkeleton, OFFSET_DEFAULTS, SkeletonConfigOffsets
+
+    skel = HumanSkeleton()
+    otpe = OnlineTrackerPositionEstimator()
+    ft = FirstTimeSetupCalibrator()
+
+    # Build a full valid warm-start map using nominal anatomical cold priors for all 7 lower/torso edges
+    cold = build_anat_cold_priors(
+        float(OFFSET_DEFAULTS[int(SkeletonConfigOffsets.UPPER_CHEST)]),
+        float(OFFSET_DEFAULTS[int(SkeletonConfigOffsets.CHEST)]),
+        float(OFFSET_DEFAULTS[int(SkeletonConfigOffsets.WAIST)]),
+        float(OFFSET_DEFAULTS[int(SkeletonConfigOffsets.HIP)]),
+        float(OFFSET_DEFAULTS[int(SkeletonConfigOffsets.UPPER_LEG)]),
+        float(OFFSET_DEFAULTS[int(SkeletonConfigOffsets.LOWER_LEG)]),
+        float(OFFSET_DEFAULTS[int(SkeletonConfigOffsets.UPPER_ARM)]),
+        float(OFFSET_DEFAULTS[int(SkeletonConfigOffsets.HIPS_WIDTH)]),
+        float(OFFSET_DEFAULTS[int(SkeletonConfigOffsets.SHOULDERS_WIDTH)]),
+    )
+    raw_warm = {e.name: cold[e.index].copy() for e in ALL_EDGES if e.index < 6}
+    canon_7 = np.array([SLOT_HIP, SLOT_WAIST, SLOT_CHEST, SLOT_L_TH, SLOT_R_TH, SLOT_L_SH, SLOT_R_SH], dtype=np.int32)
+    # Simulate L_TH <-> R_TH swap detected (predicted differs from initial)
+    pred_7 = np.array([SLOT_HIP, SLOT_WAIST, SLOT_CHEST, SLOT_R_TH, SLOT_L_TH, SLOT_L_SH, SLOT_R_SH], dtype=np.int32)
+    raw_slot_map = ft._build_orig_slot_for_canonical(canon_7, pred_7)
+    eff_warm = ContinuousMountingCalibrator.filterStrapWarmStartForUnswapped(raw_warm, raw_slot_map)
+    assert eff_warm is not None
+    assert len(eff_warm) < len(raw_warm)
+
+    prop = CalibrationProposal(
+        ok=True,
+        message="Solved",
+        hmdHeightCm=165.0,
+        eyeHeightCm=165.0,
+        estimatedFullHeightCm=176.0,
+        footSlideOldCm=2.5,
+        footSlideNewCm=1.0,
+        headTurnFrames=25,
+        squatBendFrames=30,
+        mountingAvailable=True,
+        mountingAppliedCount=7,
+        mountingTotalCount=7,
+        mountingSkippedParts=[],
+        mountingMermaidRefined=False,
+        mountingSummary="ok",
+        armsSolved=False,
+        armFrames=0,
+        armSphereRmsCm=0.0,
+        armSummary="",
+        floorMismatchDetected=False,
+        estimatedFloorOffsetCm=0.0,
+        diffs=[],
+        proposedMeters={SkeletonConfigOffsets.NECK: float(OFFSET_DEFAULTS[int(SkeletonConfigOffsets.NECK)])},
+        solvedStrapWarmStart=raw_warm,
+    )
+
+    pcal = PhysicsProportionsCalibrator()
+    pcal.lastProposal = prop
+    pcal._lastRawSlotForCanonical = raw_slot_map.copy()
+
+    # Pre-apply summary uses unfiltered raw_warm (6/6 ready)
+    pre_sum = ft._build_summary(skel, prop, pred_7, [], ["swap"], 5.0, True, None)
+    assert pre_sum.strapWarmStartReadyCount == len(raw_warm)
+
+    # _build_summary with warm_override=None must report 0 (never fall back to raw_warm)
+    zero_sum = ft._build_summary(skel, prop, canon_7, [], ["swap"], 5.0, True, None, warm_override=None)
+    assert zero_sum.strapWarmStartReadyCount == 0
+
+    # Set pending state and call apply(..., applySwaps=False) -> keep_assigned_unswapped=True
+    ft._capture_state = SetupState.SOLVED
+    ft._k_total = 7
+    ft._pending_cal = pcal
+    ft._pending_prop = prop
+    ft._last_summary = pre_sum
+    ft._pending_blind_mode = False
+    ft._pending_lr_confident = True
+    ft._pending_swaps = ["swap"]
+    ft._pending_initial_canon_slots = canon_7.copy()
+    ft._pending_predicted_slots = pred_7.copy()
+    ft._pending_raw_slot_for_canonical = raw_slot_map.copy()
+
+    ft.apply(skel, otpe, applyMounting=True, applySwaps=False)
+    post_sum = ft._last_summary
+    assert post_sum is not None
+    assert post_sum.strapWarmStartReadyCount == len(eff_warm)
+    assert post_sum.strapWarmStartReadyCount < pre_sum.strapWarmStartReadyCount
+

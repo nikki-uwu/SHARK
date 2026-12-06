@@ -116,31 +116,50 @@ _EMPTY_F64.setflags(write=False)
 # ---------------------------------------------------------------------------
 
 
+def _maybe_yield(pacer: Any) -> None:
+    if pacer is None:
+        return
+    fn = getattr(pacer, "maybe_yield", None) or getattr(pacer, "maybeYield", None)
+    if fn is not None:
+        fn(0)
+
+
+def _finite_bone(b: np.ndarray, idx: int, default: float) -> float:
+    if idx < b.size:
+        v = float(b[idx])
+        if math.isfinite(v):
+            return v
+    return default
+
+
 def _slimevr_bones_to_internal(bones13: np.ndarray) -> np.ndarray:
     """Convert 13 SlimeVR bone lengths into the internal 13-element MAP bone parameterization."""
     b = np.asarray(bones13, dtype=np.float64).ravel()
-    n = b.size
-    l_head = float(b[BONE_HEAD]) if n > BONE_HEAD else 0.10
-    l_neck = float(b[BONE_NECK]) if n > BONE_NECK else 0.085
-    l_uch = float(b[BONE_UPPER_CHEST]) if n > BONE_UPPER_CHEST else 0.180
-    l_ch = float(b[BONE_CHEST]) if n > BONE_CHEST else 0.180
-    l_wa = float(b[BONE_WAIST]) if n > BONE_WAIST else 0.215
+    l_head = _finite_bone(b, BONE_HEAD, 0.10)
+    l_neck = _finite_bone(b, BONE_NECK, 0.085)
+    l_uch = _finite_bone(b, BONE_UPPER_CHEST, 0.180)
+    l_ch = _finite_bone(b, BONE_CHEST, 0.180)
+    l_wa = _finite_bone(b, BONE_WAIST, 0.215)
     l_sp = l_uch + l_ch + l_wa
     d_spl = (l_uch + l_ch) - 0.6154 * l_sp
-    l_hip = float(b[BONE_HIP]) if n > BONE_HIP else 0.040
-    w_hip = float(b[BONE_HIPS_WIDTH]) if n > BONE_HIPS_WIDTH else 0.260
-    l_th = float(b[BONE_UPPER_LEG]) if n > BONE_UPPER_LEG else 0.410
-    l_lleg = float(b[BONE_LOWER_LEG]) if n > BONE_LOWER_LEG else 0.495
+    l_hip = _finite_bone(b, BONE_HIP, 0.040)
+    w_hip = _finite_bone(b, BONE_HIPS_WIDTH, 0.260)
+    l_th = _finite_bone(b, BONE_UPPER_LEG, 0.410)
+    l_lleg = _finite_bone(b, BONE_LOWER_LEG, 0.495)
     h_ank = 0.125 * l_lleg
     l_ti = max(0.20, l_lleg - h_ank)
-    w_sh = float(b[BONE_SHOULDERS_WIDTH]) if n > BONE_SHOULDERS_WIDTH else 0.360
-    d_sh = float(b[BONE_SHOULDERS_DISTANCE]) if n > BONE_SHOULDERS_DISTANCE else 0.090
-    l_ua = float(b[BONE_UPPER_ARM]) if n > BONE_UPPER_ARM else 0.310
-    l_la = float(b[BONE_LOWER_ARM]) if n > BONE_LOWER_ARM else 0.290
+    w_sh = _finite_bone(b, BONE_SHOULDERS_WIDTH, 0.360)
+    d_sh = _finite_bone(b, BONE_SHOULDERS_DISTANCE, 0.090)
+    l_ua = _finite_bone(b, BONE_UPPER_ARM, 0.310)
+    l_la = _finite_bone(b, BONE_LOWER_ARM, 0.290)
     return np.array(
         (l_head, l_neck, l_sp, d_spl, l_hip, w_hip, l_th, l_ti, h_ank, w_sh, d_sh, l_ua, l_la),
         dtype=np.float64,
     )
+
+
+_DEFAULT_INTERNAL_BONES13 = _slimevr_bones_to_internal(_EMPTY_F64)
+_DEFAULT_INTERNAL_BONES13.setflags(write=False)
 
 
 def _factor_spd(mat_flat: np.ndarray, n: int) -> tuple[np.ndarray, bool]:
@@ -1443,7 +1462,8 @@ def make_map_x0(ctx: MapContext, y_floor_init: float) -> np.ndarray:
     fl_max = float(ub[layout.idx_floor]) - 0.1
     if layout.solve_bones:
         if pri.use_calibrated_fixed_ratios and pri.has_fixed_bones_ref:
-            x0[:13] = np.clip(pri.fixed_bones_ref, lb[:13], ub[:13])
+            ref_b = np.where(np.isfinite(pri.fixed_bones_ref), pri.fixed_bones_ref, _DEFAULT_INTERNAL_BONES13)
+            x0[:13] = np.clip(ref_b, lb[:13], ub[:13])
             if math.isfinite(ctx.calibrated_w_sh_m):
                 x0[9] = max(float(lb[9]), min(float(ub[9]), ctx.calibrated_w_sh_m))
         else:
@@ -1518,8 +1538,7 @@ def run_box_lm(
     pacer = ctx.config.pacer
 
     for _ in range(max_iter):
-        if pacer is not None:
-            pacer.maybe_yield(0)
+        _maybe_yield(pacer)
         ctx.total_lm_iters += 1
         status, f0, lam = box_lm_step(
             prob, ctx.fw, x, dw, use_w, huber_k, ftol, xtol, stage_mode, f0, lam, r0, jac, hess
