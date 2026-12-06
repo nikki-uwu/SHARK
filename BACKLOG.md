@@ -19,7 +19,14 @@ One separate packet-level check for the raw-mount override is a raw XYZW quatern
 
 ## Split Windows + DGX Spark corpus runner (idea from nikki)
 
-Because the Windows PC (`9950X3D`) and DGX Spark (`GB10`, ARM64) mirror the exact same codebase and produce byte-exact verification outputs, a future coordinator script could split the `28`-clip corpus dynamically across both machines at once - e.g. dispatching the longest critical-path clips (like `230708`) to fast Windows cores while Spark runs the remaining clips in parallel, merging the partial JSON results into one unified `28/28` report. This would cut full-corpus wall time by spreading work across both hosts simultaneously.
+Because the Windows PC (`9950X3D`, `64 GiB` RAM) and DGX Spark (`GB10`, ARM64, `128 GB` unified RAM) mirror the exact same codebase and produce matching verification outputs, a future coordinator script should split the `29`-clip corpus dynamically across both machines at once - putting the largest multi-GB recordings (`230708`, `032604`, `072652`, `031027`, `023041`, `004611`, `065729`) on high-RAM DGX Spark (measured ~2x faster than 64 GiB Windows under 3-way mega-clip load) while Windows `9950X3D` rips through the medium/short clips in parallel, merging partial JSON results into one unified report.
+
+## Offline Reference: Unified Continuous Model & CFAR / Continuous SNR Quality Surface (idea from nikki)
+
+Replace the stacked legacy stages (`ref_v4_1`) with one unified continuous forward-backward factor graph and a continuous **CFAR / Fisher-information SNR quality surface** per tracker (no brittle `0.48 m/s` straight-walk cliffs):
+- Stage 1 (physical clutter rejection): block known systematic-bias regimes (non-upright sit/kneel/lie, `< 20 deg` knee screw-home, `> 50 deg` quad bulge, high axial twist, rigid `CH -> UA` shoulder accel).
+- Stage 2 (continuous SNR / Hessian weighting): score every surviving window continuously by its SVD anisotropy / 2x2 Seel Hessian `lambda_min` (`Olsson SEQAD`) for leg mounting, 3D lever `minEig` for offsets, and geometric leverage x Schur `sch` for arms - honestly holding the Auto Mount anchor when no clean peaks rise above the noise floor.
+- Keep torso `Pitch/Roll` anchored by gravity (calibrated mounts + quiet upright windows before/after yaw taps), never unconstrained straight-stick joint acceleration.
 
 ## Parked Track: Wave 3 (Unified Continuous Calibration)
 

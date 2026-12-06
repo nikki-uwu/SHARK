@@ -447,7 +447,7 @@ def _native_tilt(ab):
     return S
 
 
-def _loosen(link, tk, events, layout):
+def _loosen(link, tk, events, layout, loosen_tilt=True):
     """A handling bracket says *when* continuity may weaken, never its sign."""
     for ev in events:
         k = NAMES.index(ev["tracker"])
@@ -460,7 +460,8 @@ def _loosen(link, tk, events, layout):
         # Share a finite slip variance across the bracket, including one whose
         # motion is hidden. Heading is a room quantity distinct from remount.
         ids = np.flatnonzero(overlap)
-        add = np.array([0.12**2] * 3 + [0.0] + ([math.radians(18) ** 2] * 2 if k < 3 else []))
+        tilt_add = [math.radians(18) ** 2] * 2 if (k < 3 and loosen_tilt) else ([0.0, 0.0] if k < 3 else [])
+        add = np.array([0.12**2] * 3 + [0.0] + tilt_add)
         inter = np.minimum(tk[ids + 1], ev["end_s"]) - np.maximum(tk[ids], ev["start_s"])
         sl = np.ix_(ids, cols)
         link[sl] = 1.0 / (1.0 / link[sl] + inter[:, None] / inter.sum() * add)
@@ -596,6 +597,7 @@ def recover_attachments(
     detect_changes=True,
     frame_weights=None,
     pcb_to_prox=None,
+    fit_torso_tilt=False,
 ):
     """Fit latent board positions, heading refinements, and local torso tilt.
     Updates native arrays used by downstream FK and acceleration passes.
@@ -674,21 +676,29 @@ def recover_attachments(
                     native_up, _ = _split_mount(charts[k], base)
                     native_up[:, 0] = np.unwrap(native_up[:, 0])
                     center[:, cols[4:]] = native_up
-                    prior[:, cols[4:]] = 1.0 / np.radians(10.0) ** 2 * 0.25
-                    walk[cols[4:]] = np.radians(0.11)
-                    for sp in sess["rc_segments"]:
-                        if sp["is_explicit_mount"] and start <= sp["s0"] < end:
-                            j = int(np.argmin(abs(tk - t[sp["s0"]])))
-                            observed, _ = _split_mount(charts[k], final_local[sp["s0"], k])
-                            observed[0] += (
-                                2 * np.pi * np.round((center[j, cols[4]] - observed[0]) / (2 * np.pi))
-                            )
-                            old = prior[j, cols[4:]]
-                            extra = 1.0 / np.radians(2.0) ** 2
-                            center[j, cols[4:]] = (old * center[j, cols[4:]] + extra * observed) / (old + extra)
-                            prior[j, cols[4:]] = old + extra
+                    if fit_torso_tilt:
+                        prior[:, cols[4:]] = 1.0 / np.radians(10.0) ** 2 * 0.25
+                        walk[cols[4:]] = np.radians(0.11)
+                        for sp in sess["rc_segments"]:
+                            if sp["is_explicit_mount"] and start <= sp["s0"] < end:
+                                j = int(np.argmin(abs(tk - t[sp["s0"]])))
+                                observed, _ = _split_mount(charts[k], final_local[sp["s0"], k])
+                                observed[0] += (
+                                    2 * np.pi * np.round((center[j, cols[4]] - observed[0]) / (2 * np.pi))
+                                )
+                                old = prior[j, cols[4:]]
+                                extra = 1.0 / np.radians(2.0) ** 2
+                                center[j, cols[4:]] = (old * center[j, cols[4:]] + extra * observed) / (old + extra)
+                                prior[j, cols[4:]] = old + extra
+                    else:
+                        # Straight-stick joint acceleration without gravity systematically
+                        # absorbs real human spine curvature into fake torso pitch/roll
+                        # (+17..+22 deg Hip pitch, +55 deg Hip roll). Lock torso up to
+                        # gravity-calibrated L_mount unless explicitly enabled.
+                        prior[:, cols[4:]] = 1.0e12
+                        walk[cols[4:]] = 1.0e-6
             link = 1.0 / (np.maximum(0.001, np.diff(tk))[:, None] * walk[None, :] ** 2)
-            _loosen(link, tk, events, layout)
+            _loosen(link, tk, events, layout, loosen_tilt=fit_torso_tilt)
             _loosen_heading_breaks(link, tk, sess, layout)
             x, G, g, cov, first_fit = _fit(center, blocks, layout, center, prior, link)
             inferred = _blind_changes(x, G, g, tk, layout) if detect_changes else []
@@ -705,12 +715,14 @@ def recover_attachments(
             diagnostics["inferred_events"].extend(inferred)
             final_fit = first_fit
             if inferred:
-                _loosen(link, tk, inferred, layout)
+                _loosen(link, tk, inferred, layout, loosen_tilt=fit_torso_tilt)
                 x, G, g, cov, final_fit = _fit(x, blocks, layout, center, prior, link)
             path = np.column_stack([np.interp(t[ids], tk, x[:, j]) for j in range(d)])
             weak = np.ones(d)
-            for cols in layout.values():
-                weak[cols[3:]] = 1.0 / np.radians(90.0) ** 2
+            for k_w, cols in layout.items():
+                weak[cols[3]] = 1.0 / np.radians(90.0) ** 2
+                if k_w < 3:
+                    weak[cols[4:]] = (1.0 / np.radians(90.0) ** 2) if fit_torso_tilt else 1.0e12
             local_cov = np.linalg.inv(G + np.diag(weak))
             weak_h = 1.0 / np.radians(90.0) ** 2
             for k, cols in layout.items():
@@ -737,13 +749,16 @@ def recover_attachments(
                 )
                 local_trim = np.empty((n, 0))
                 if k < 3:
-                    base = final_local[ids, k]
-                    native_up, Y = _split_mount(charts[k], base)
-                    fitted = charts[k] @ _native_tilt(path[:, cols[4:]]) @ Y
-                    local_delta = base.transpose(0, 2, 1) @ fitted
-                    aligned[ids, k] = aligned[ids, k] @ local_delta
-                    final_local[ids, k] = fitted
-                    local_trim = _up_angles(local_delta[picks - start, :, 1])
+                    if fit_torso_tilt:
+                        base = final_local[ids, k]
+                        native_up, Y = _split_mount(charts[k], base)
+                        fitted = charts[k] @ _native_tilt(path[:, cols[4:]]) @ Y
+                        local_delta = base.transpose(0, 2, 1) @ fitted
+                        aligned[ids, k] = aligned[ids, k] @ local_delta
+                        final_local[ids, k] = fitted
+                        local_trim = _up_angles(local_delta[picks - start, :, 1])
+                    else:
+                        local_trim = np.zeros((n, 2), dtype=np.float64)
                 s = np.sqrt(np.maximum(0.0, np.diagonal(cov[:, cols[:, None], cols], axis1=1, axis2=2)))
                 ls = np.sqrt(np.maximum(0.0, np.diagonal(local_cov[:, cols[:, None], cols], axis1=1, axis2=2)))
                 quality = 1.0 / (1.0 + (np.max(ls[:, :3], axis=1) / 0.025) ** 2)
