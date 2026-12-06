@@ -1360,7 +1360,11 @@ def load_calibrated_session(
             sm["mount_conf"] = slot_present.copy()
             sm["mount_src"] = f"explicit_{sm['reset_type']}_rc{sm['rc']}"
         elif explicit_mount_segs:
-            best_j = min(explicit_mount_segs, key=lambda j: abs(seg_meta[j]["t_mid"] - sm["t_mid"]))
+            earlier_js = [j for j in explicit_mount_segs if seg_meta[j]["rc"] < sm["rc"]]
+            if earlier_js:
+                best_j = max(earlier_js, key=lambda j: seg_meta[j]["rc"])
+            else:
+                best_j = min(explicit_mount_segs, key=lambda j: seg_meta[j]["rc"])
             if (
                 (not bad_slots)
                 and sm["rc"] > seg_meta[best_j]["rc"]
@@ -2744,14 +2748,292 @@ _MOUNT_LEG_ZONES: tuple[tuple[int, int], ...] = (
 
 def _dilate_mask(hit: np.ndarray, half_fr: int) -> np.ndarray:
     """Temporally dilate a boolean 1D mask by +-half_fr samples."""
-    out = hit.copy()
-    if half_fr > 0 and np.any(hit):
-        for sh in range(-half_fr, half_fr + 1):
-            if sh > 0:
-                out[sh:] |= hit[:-sh]
-            elif sh < 0:
-                out[:sh] |= hit[-sh:]
+    if half_fr <= 0 or not np.any(hit):
+        return hit.copy()
+    cs = np.concatenate(([0], np.cumsum(hit.astype(np.int32))))
+    n = len(hit)
+    idx = np.arange(n)
+    lo = np.maximum(0, idx - half_fr)
+    hi = np.minimum(n, idx + half_fr + 1)
+    return (cs[hi] - cs[lo]) > 0
+
+
+def _moving_mean(arr: np.ndarray, half_fr: int) -> np.ndarray:
+    """Centered O(N) boxcar moving mean along axis 0."""
+    if half_fr <= 0:
+        return arr.copy()
+    n = arr.shape[0]
+    cs = np.concatenate([np.zeros((1,) + arr.shape[1:], dtype=np.float64), np.cumsum(arr, axis=0)], axis=0)
+    idx = np.arange(n)
+    lo = np.maximum(0, idx - half_fr)
+    hi = np.minimum(n, idx + half_fr + 1)
+    cnt = (hi - lo).astype(np.float64)
+    while cnt.ndim < arr.ndim:
+        cnt = cnt[..., None]
+    return (cs[hi] - cs[lo]) / np.maximum(cnt, 1.0)
+
+
+def _calc_walk_bout_dur(
+    step_mask: np.ndarray,
+    soft_mask: np.ndarray,
+    ts: np.ndarray,
+    dts: np.ndarray,
+    max_gap_s: float = 0.25,
+) -> np.ndarray:
+    """Contiguous bout duration (s) for each frame inside a walking bout."""
+    ns = len(step_mask)
+    out = np.zeros(ns, dtype=np.float64)
+    ir = 0
+    while ir < ns:
+        if not step_mask[ir]:
+            ir += 1
+            continue
+        jr = ir
+        ga = 0.0
+        lt = ir
+        while jr < ns and (step_mask[jr] or soft_mask[jr]) and ga <= max_gap_s:
+            if step_mask[jr]:
+                lt = jr
+                ga = 0.0
+            else:
+                ga += float(dts[jr])
+            jr += 1
+        out[ir:lt + 1] = float(ts[lt] - ts[ir])
+        ir = max(jr, lt + 1)
     return out
+
+
+def _robust_weighted_mean_deg(vals: np.ndarray, weights: np.ndarray, c_scale: float = 5.0) -> float:
+    """Weighted median initialization + 8-step Cauchy IRLS robust mean (deg)."""
+    ok = np.isfinite(vals) & np.isfinite(weights) & (weights > 0.0)
+    if not np.any(ok):
+        return 0.0
+    v = vals[ok]
+    w = weights[ok]
+    order = np.argsort(v)
+    vs, ws = v[order], w[order]
+    cdf = np.cumsum(ws)
+    mu = float(vs[np.searchsorted(cdf, 0.5 * cdf[-1])])
+    for _ in range(8):
+        r = (v - mu) / c_scale
+        we = w / (1.0 + r * r)
+        s = float(np.sum(we))
+        if s <= 1e-12:
+            break
+        mu = float(np.sum(we * v) / s)
+    return mu
+
+
+def _solve_rts_1d_segment(
+    bin_t: np.ndarray,
+    bin_y: np.ndarray,
+    bin_w: np.ndarray,
+    q_drift_deg_per_sqrt_s: float = 0.14,
+    cauchy_c_deg: float = 5.0,
+) -> np.ndarray | None:
+    """1D forward-backward banded RTS smoother with 5-iteration Cauchy IRLS on a single segment."""
+    m_len = len(bin_t)
+    if m_len == 0:
+        return None
+    obs_m = np.isfinite(bin_y) & np.isfinite(bin_w) & (bin_w > 0.0)
+    if not np.any(obs_m):
+        return None
+    if m_len == 1:
+        return np.array([float(bin_y[0])], dtype=np.float64)
+
+    mu0 = _robust_weighted_mean_deg(bin_y[obs_m], bin_w[obs_m], c_scale=cauchy_c_deg)
+    m_cur = np.full(m_len, mu0, dtype=np.float64)
+    q_var_rate = max(1e-6, q_drift_deg_per_sqrt_s ** 2)
+    dt_b = np.maximum(np.diff(bin_t), 1e-3)
+    edge_prec = 1.0 / (q_var_rate * dt_b)
+
+    for _ in range(5):
+        w_eff = np.zeros(m_len, dtype=np.float64)
+        r = np.where(obs_m, (bin_y - m_cur) / cauchy_c_deg, 0.0)
+        w_eff[obs_m] = bin_w[obs_m] / (1.0 + r[obs_m] * r[obs_m])
+        diag = w_eff.copy() + 1e-8
+        diag[:-1] += edge_prec
+        diag[1:] += edge_prec
+        rhs = np.where(obs_m, w_eff * bin_y, 0.0) + 1e-8 * mu0
+        ab = np.zeros((3, m_len), dtype=np.float64)
+        ab[0, 1:] = -edge_prec
+        ab[1, :] = diag
+        ab[2, :-1] = -edge_prec
+        m_cur = linalg.solve_banded((1, 1), ab, rhs)
+    return m_cur
+
+
+def _fit_rts_mount_track(
+    t_rel: np.ndarray,
+    ts: np.ndarray,
+    dts: np.ndarray,
+    Q_k: np.ndarray,
+    m_k: np.ndarray,
+    is_leg: bool,
+    handling_windows: list[tuple[float, float]],
+    l_mount_cuts: list[float],
+    q_flash_min: float = 0.60,
+    q_drift_deg_per_sqrt_s: float = 0.14,
+    cauchy_c_deg: float = 5.0,
+    max_clamp_deg: float = 30.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit smooth forward-backward RTS mounting trajectory per L_mount epoch, with smooth C1
+    cosine ramps across per-tracker handling windows. Never copies residuals across L_mount cuts.
+
+    Returns:
+      (m_deg_full[n_sub], q_acc_50[ns])
+    """
+    n_sub = len(t_rel)
+    ns = len(ts)
+    m_out_k = np.zeros(n_sub, dtype=np.float64)
+    q_acc_50 = np.zeros(ns, dtype=np.float64)
+    if n_sub == 0 or ns == 0:
+        return m_out_k, q_acc_50
+
+    dur = float(t_rel[-1])
+    cuts_clean = sorted(set(float(ct) for ct in l_mount_cuts if 0.0 < float(ct) < dur))
+    ep_bounds = [0.0] + cuts_clean + [dur + 1e-6]
+    all_wins = _merge_time_windows(handling_windows)
+
+    for ep_i in range(len(ep_bounds) - 1):
+        e_lo = ep_bounds[ep_i]
+        e_hi = ep_bounds[ep_i + 1]
+        is_last_ep = ep_i == (len(ep_bounds) - 2)
+        ep_full = (t_rel >= e_lo) & (t_rel <= e_hi if is_last_ep else t_rel < e_hi)
+        ep_50 = (ts >= e_lo) & (ts <= e_hi if is_last_ep else ts < e_hi)
+        if not np.any(ep_full) or not np.any(ep_50):
+            continue
+
+        ep_wins = _merge_time_windows(
+            [(max(e_lo, lo), min(e_hi, hi)) for lo, hi in all_wins if hi > e_lo and lo < e_hi]
+        )
+        n_iv = len(ep_wins) + 1
+        iv_lo = [e_lo if j == 0 else ep_wins[j - 1][1] for j in range(n_iv)]
+        iv_hi = [e_hi if j == n_iv - 1 else ep_wins[j][0] for j in range(n_iv)]
+
+        iv_vals: list[np.ndarray | None] = [None] * n_iv
+        iv_start_deg: list[float | None] = [None] * n_iv
+        iv_end_deg: list[float | None] = [None] * n_iv
+        iv_full_masks: list[np.ndarray] = []
+
+        for j in range(n_iv):
+            s_lo, s_hi = iv_lo[j], iv_hi[j]
+            is_last_iv = is_last_ep and (j == n_iv - 1)
+            f_mask = ep_full & (t_rel >= s_lo) & (t_rel <= s_hi if is_last_iv else t_rel < s_hi)
+            iv_full_masks.append(f_mask)
+            if s_hi <= s_lo + 1e-6:
+                continue
+
+            m50 = ep_50 & (ts >= s_lo) & (ts <= s_hi if is_last_iv else ts < s_hi)
+            idx_iv = np.where(m50)[0]
+            if len(idx_iv) == 0:
+                continue
+
+            ts_iv = ts[idx_iv]
+            dts_iv = dts[idx_iv]
+            q_iv = Q_k[idx_iv]
+            m_iv = m_k[idx_iv]
+            ok_iv = (q_iv >= q_flash_min) & np.isfinite(m_iv)
+            if not np.any(ok_iv):
+                continue
+
+            span_len = max(1e-3, s_hi - s_lo)
+            if is_leg:
+                bin_step = 1.00
+                n_bins = max(1, int(math.ceil(span_len / bin_step)))
+                bin_t = np.minimum(s_lo + (np.arange(n_bins, dtype=np.float64) + 0.5) * bin_step, s_hi)
+                bidx_all = np.clip(((ts_iv - s_lo) / bin_step).astype(np.int64), 0, n_bins - 1)
+                b_ok = bidx_all[ok_iv]
+                q_ok = q_iv[ok_iv]
+                m_ok = m_iv[ok_iv]
+                dt_ok = dts_iv[ok_iv]
+                dt_sum = np.bincount(b_ok, weights=dt_ok, minlength=n_bins)
+                w_f = (q_ok * q_ok) * dt_ok
+                w_sum = np.bincount(b_ok, weights=w_f, minlength=n_bins)
+                my_sum = np.bincount(b_ok, weights=w_f * m_ok, minlength=n_bins)
+                has_b = (dt_sum >= 0.08) & (w_sum > 1e-6)
+                bin_y = np.full(n_bins, np.nan, dtype=np.float64)
+                bin_w = np.zeros(n_bins, dtype=np.float64)
+                bin_y[has_b] = my_sum[has_b] / w_sum[has_b]
+                bin_w[has_b] = (w_sum[has_b] / 0.25) / (3.0 ** 2)
+            else:
+                bin_step = 0.20
+                n_bins = max(1, int(math.floor(span_len / bin_step)) + 1)
+                bin_t = np.minimum(s_lo + np.arange(n_bins, dtype=np.float64) * bin_step, s_hi)
+                bidx_all = np.clip(np.round((ts_iv - s_lo) / bin_step).astype(np.int64), 0, n_bins - 1)
+                b_ok = bidx_all[ok_iv]
+                q_ok = q_iv[ok_iv]
+                m_ok = m_iv[ok_iv]
+                dt_ok = dts_iv[ok_iv]
+                w_f = (q_ok * q_ok) * dt_ok
+                w_sum = np.bincount(b_ok, weights=w_f, minlength=n_bins)
+                my_sum = np.bincount(b_ok, weights=w_f * m_ok, minlength=n_bins)
+                has_b = w_sum > 1e-6
+                bin_y = np.full(n_bins, np.nan, dtype=np.float64)
+                bin_w = np.zeros(n_bins, dtype=np.float64)
+                bin_y[has_b] = my_sum[has_b] / w_sum[has_b]
+                bin_w[has_b] = (w_sum[has_b] / bin_step) / (3.0 ** 2)
+
+            if not np.any(has_b):
+                continue
+
+            m_bins = _solve_rts_1d_segment(
+                bin_t,
+                bin_y,
+                bin_w,
+                q_drift_deg_per_sqrt_s=q_drift_deg_per_sqrt_s,
+                cauchy_c_deg=cauchy_c_deg,
+            )
+            if m_bins is None:
+                continue
+
+            m_bins = np.clip(m_bins, -max_clamp_deg, max_clamp_deg)
+            acc_local = ok_iv & has_b[bidx_all]
+            q_acc_50[idx_iv[acc_local]] = q_iv[acc_local]
+
+            if np.any(f_mask):
+                iv_vals[j] = np.interp(t_rel[f_mask], bin_t, m_bins)
+            else:
+                iv_vals[j] = np.array([float(m_bins[0])], dtype=np.float64)
+            iv_start_deg[j] = float(m_bins[0])
+            iv_end_deg[j] = float(m_bins[-1])
+
+        valid_ivs = [j for j in range(n_iv) if iv_vals[j] is not None]
+        if not valid_ivs:
+            # Unobserved L_mount epoch stays strictly 0.0 relative to its own L_mount.
+            continue
+
+        # Within the same L_mount epoch, unobserved sub-intervals inherit from nearest observed neighbor
+        for j in range(n_iv):
+            if iv_vals[j] is not None:
+                continue
+            prev_ivs = [v for v in valid_ivs if v < j]
+            next_ivs = [v for v in valid_ivs if v > j]
+            if prev_ivs:
+                fill_deg = float(iv_end_deg[prev_ivs[-1]])
+            else:
+                fill_deg = float(iv_start_deg[next_ivs[0]])
+            cnt = int(np.sum(iv_full_masks[j]))
+            iv_vals[j] = np.full(max(1, cnt), fill_deg, dtype=np.float64)
+            iv_start_deg[j] = fill_deg
+            iv_end_deg[j] = fill_deg
+
+        for j in range(n_iv):
+            f_mask = iv_full_masks[j]
+            if np.any(f_mask):
+                m_out_k[f_mask] = iv_vals[j]
+
+        for j, (lo_tr, hi_tr) in enumerate(ep_wins):
+            v_left = float(iv_end_deg[j])
+            v_right = float(iv_start_deg[j + 1])
+            if hi_tr > lo_tr:
+                in_tr = ep_full & (t_rel >= lo_tr) & (t_rel <= hi_tr)
+                if np.any(in_tr):
+                    u = np.clip((t_rel[in_tr] - lo_tr) / max(hi_tr - lo_tr, 1e-6), 0.0, 1.0)
+                    alpha = 0.5 - 0.5 * np.cos(math.pi * u)
+                    m_out_k[in_tr] = v_left + alpha * (v_right - v_left)
+
+    return np.clip(m_out_k, -max_clamp_deg, max_clamp_deg), np.clip(q_acc_50, 0.0, 1.0)
 
 
 def _ramp_deadband_rad(m_raw: float, db_deg: float, width_deg: float = 4.0) -> float:
@@ -2770,20 +3052,24 @@ def _ramp_deadband_rad(m_raw: float, db_deg: float, width_deg: float = 4.0) -> f
 def _svd2x2_mount_axis(sxx: float, sxz: float, szz: float) -> tuple[float, float, float, float]:
     """Analytic 2x2 symmetric principal eigenvector returning (vx, vz, planarity, lambda1)."""
     tr = sxx + szz
-    det = sxx * szz - sxz * sxz
-    disc = math.sqrt(max(0.0, 0.25 * tr * tr - det))
-    l1 = 0.5 * tr + disc
-    l2 = max(1e-12, 0.5 * tr - disc)
-    if abs(sxz) > 1e-12 or abs(sxx - l1) > 1e-12:
-        vx, vz = sxz, l1 - sxx
-        nrm = math.hypot(vx, vz)
-        if nrm > 1e-12:
-            vx, vz = vx / nrm, vz / nrm
-        else:
-            vx, vz = 1.0, 0.0
+    diff = sxx - szz
+    disc = math.sqrt(max(0.0, diff * diff + 4.0 * sxz * sxz))
+    l1 = 0.5 * (tr + disc)
+    l2 = max(0.0, 0.5 * (tr - disc))
+    if abs(sxz) > 1e-12:
+        vx = l1 - szz
+        vz = sxz
+    elif sxx >= szz:
+        vx, vz = 1.0, 0.0
+    else:
+        vx, vz = 0.0, 1.0
+    nrm = math.hypot(vx, vz)
+    if nrm > 1e-12:
+        vx /= nrm
+        vz /= nrm
     else:
         vx, vz = 1.0, 0.0
-    plan = math.sqrt(max(l1, 0.0) / l2) if l1 > 1e-12 else 0.0
+    plan = math.sqrt(l1 / max(l2, 1e-12)) if l1 > 1e-12 else 0.0
     return vx, vz, plan, l1
 
 
@@ -3066,16 +3352,27 @@ def _fit_handling_aware_mount_track(
     if not valid_js:
         return m_zero, [], [], [(0.0, dur + 1e-3)], False, False, False
 
-    # Unobserved stationary intervals inherit cleanly from their nearest observed neighbor
+    # Assign each stationary interval to its L_mount epoch (broken only by non-smooth L_mount cuts)
+    seg_epoch = [0] * n_seg
+    ep_cur = 0
+    for j in range(1, n_seg):
+        if not trans[j - 1][2]:
+            ep_cur += 1
+        seg_epoch[j] = ep_cur
+
+    # Unobserved stationary intervals inherit only within the same L_mount epoch (never across an L_mount cut)
     for j in range(n_seg):
         if seg_vals[j] is not None:
             continue
-        prev_js = [v for v in valid_js if v < j]
-        next_js = [v for v in valid_js if v > j]
+        same_ep_js = [v for v in valid_js if seg_epoch[v] == seg_epoch[j]]
+        prev_js = [v for v in same_ep_js if v < j]
+        next_js = [v for v in same_ep_js if v > j]
         if prev_js:
             fill_deg = float(seg_end_deg[prev_js[-1]])
-        else:
+        elif next_js:
             fill_deg = float(seg_start_deg[next_js[0]])
+        else:
+            fill_deg = 0.0
         cnt = int(np.sum(seg_masks[j]))
         seg_vals[j] = np.full(max(1, cnt), fill_deg, dtype=np.float64)
         seg_start_deg[j] = fill_deg
@@ -3123,7 +3420,10 @@ def _estimate_span_offline_mounting(
     handling_windows_by_k: dict[int, list[tuple[float, float]]] | None = None,
     l_mount_cuts_by_k: dict[int, list[float]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
-    """Non-causal coupled Cue A (bends) + Cue C (walk torso) + Cue B (indoor walk legs) mounting estimator."""
+    """Non-causal v2 continuous Leg (valgus-free knee-hinge Q_leg * q_ab + 1.0 s bouts) +
+    Torso (planted co-planar lean + sustained progression walk Q_torso) + 1D smooth RTS
+    trajectory mounting estimator for slots 0..6."""
+    _ = aw_full, detect_twist
     n_sub = len(ts_full)
     m_out = np.zeros((n_sub, 7), dtype=np.float64)
     obs_out = np.zeros((n_sub, 7), dtype=np.float64)
@@ -3132,12 +3432,6 @@ def _estimate_span_offline_mounting(
 
     t_rel = ts_full - ts_full[0]
     dt_med = float(np.median(np.diff(t_rel))) if n_sub >= 2 else 0.00625
-    z_but = 0.7071067811865476
-
-    # Zero-phase HMD position & CHEST 4.2 Hz SVF4 world accel at native rate before 50 Hz decimation
-    ph_sm_full = zp_filtfilt_exact(ph_full, t_rel, 1.0 / (2.0 * math.pi * 3.0), zeta=z_but, gap_reset_s=0.15)
-    a_ch_f_full = zp_svf4(aw_full[:, 2], t_rel, fc_hz=4.2, gap_reset_s=0.15)
-    ac_ch_xz_env = _ema_smooth_bwd_fwd(np.hypot(a_ch_f_full[:, 0], a_ch_f_full[:, 2])[:, None], t_rel, tau=0.35)[:, 0]
 
     stride = max(1, int(round(0.02 / max(dt_med, 1e-4))))
     idx_50 = np.arange(0, n_sub, stride)
@@ -3147,24 +3441,14 @@ def _estimate_span_offline_mounting(
 
     ts = t_rel[idx_50]
     dts = np.clip(np.diff(ts, prepend=ts[0] - 0.02), 1e-3, 0.25)
-    ph_d = ph_sm_full[idx_50]
-    rh_d = rh_full[idx_50]
-    ri = R_full[idx_50, :7]
-    a_ch_d = a_ch_f_full[idx_50]
-    ac_ch_xz = ac_ch_xz_env[idx_50]
-    ac_ch_y = np.abs(a_ch_d[:, 1])
-    ac_ch_mag = np.linalg.norm(a_ch_d, axis=-1)
+    dt50_med = float(np.median(dts))
+    ph_d = ph_full[idx_50].astype(np.float64)
+    rh_d = rh_full[idx_50].astype(np.float64)
+    ri = R_full[idx_50, :7].astype(np.float64)
 
-    gap_step = np.diff(ts, prepend=ts[0] - 0.02) > 0.12
+    gap_step = np.diff(ts, prepend=ts[0] - dt50_med) > 0.12
     gap_cs = np.cumsum(gap_step)
-    is_gap_50 = gap_step.copy()
-    if np.any(gap_step):
-        for gi in np.where(gap_step)[0]:
-            m_g = np.abs(ts - ts[gi]) <= 0.40
-            is_gap_50 |= m_g
-
-    hy = _hmd_yaw_rad_array(rh_d)
-    oy = vertical_yaw_rad(ri)
+    is_gap_50 = _dilate_mask(gap_step, max(1, int(round(0.25 / max(dt50_med, 1e-3)))))
 
     hmd_ok = (~bad_full[idx_50]) & (~pause_full[idx_50]) & nat_ok_full[idx_50] & (~is_gap_50)
     tk_ok = np.zeros((ns, 7), dtype=bool)
@@ -3176,103 +3460,37 @@ def _estimate_span_offline_mounting(
     if mode_6t:
         tk_ok[:, 1] = tk_ok[:, 0]
 
-    # Angular velocity in body & world frame + zero-phase poke/impact detection
-    dR_all = np.einsum("tkji,tkjl->tkil", ri[:-1], ri[1:])
-    om_loc = np.zeros((ns, 7, 3), dtype=np.float64)
-    om_loc[1:, :, 0] = 0.5 * (dR_all[:, :, 2, 1] - dR_all[:, :, 1, 2]) / dts[1:, None]
-    om_loc[1:, :, 1] = 0.5 * (dR_all[:, :, 0, 2] - dR_all[:, :, 2, 0]) / dts[1:, None]
-    om_loc[1:, :, 2] = 0.5 * (dR_all[:, :, 1, 0] - dR_all[:, :, 0, 1]) / dts[1:, None]
-    om_loc[is_gap_50] = 0.0
-    om_w = np.zeros((ns, 7, 3), dtype=np.float64)
-    om_w[1:] = np.einsum("tkij,tkj->tki", ri[:-1], om_loc[1:])
-    om_mag_deg = np.degrees(np.linalg.norm(om_loc, axis=-1))
+    # Per-tracker L_mount epoch IDs and derivative-adjacency guards across > 2 deg L_mount cuts
+    epoch_id_50 = np.zeros((ns, 7), dtype=np.int32)
+    cut_adj_50 = np.zeros((ns, 7), dtype=bool)
+    if l_mount_cuts_by_k:
+        for k, cuts in l_mount_cuts_by_k.items():
+            if not (0 <= k < 7) or not cuts:
+                continue
+            for ct in sorted(set(float(v) for v in cuts)):
+                epoch_id_50[ts >= ct, k] += 1
+                ic = int(np.searchsorted(ts, ct, side="left"))
+                lo_c = max(0, ic - 2)
+                hi_c = min(ns, ic + 2)
+                cut_adj_50[lo_c:hi_c, k] = True
+        if mode_6t:
+            epoch_id_50[:, 1] = epoch_id_50[:, 0]
+            cut_adj_50[:, 1] = cut_adj_50[:, 0]
 
-    # Pure world-frame bone swing cross(u, du/dt) with zero axial om_y twist contamination
-    u_axis_w = ri[:, :, :, 1]
-    du_axis_w = np.zeros_like(u_axis_w)
-    du_axis_w[1:] = (u_axis_w[1:] - u_axis_w[:-1]) / dts[1:, None, None]
-    om_swing_w = np.cross(u_axis_w, du_axis_w)
-    om_swing_w[is_gap_50] = 0.0
-
-    oy_yaw_50 = obs_yaw_full[idx_50, :7]
-    sig_yaw_50 = sig_yaw_full[idx_50, :7]
-
-    om_sm = _ema_smooth_bwd_fwd(om_loc.reshape(ns, 21), ts, tau=0.12).reshape(ns, 7, 3)
-    om_hf_deg = np.degrees(np.linalg.norm(om_loc - om_sm, axis=-1))
-
-    edge_diff_deg = np.zeros((ns, 7), dtype=np.float64)
-    torso_ed_deg = np.zeros((ns, 3), dtype=np.float64)
-    for k in range(7):
-        nbrs = [nb for nb in _MOUNT_NEIGHBORS[k] if (not mode_6t or nb != 1) and slot_present[nb]]
-        if not nbrs and mode_6t and k == 1:
-            nbrs = [0, 2]
-        if nbrs:
-            diffs = [np.degrees(np.linalg.norm(om_w[:, k] - om_w[:, nb], axis=-1)) for nb in nbrs]
-            edge_diff_deg[:, k] = np.min(np.stack(diffs, axis=0), axis=0)
-        if k < 3:
-            t_nbrs = [nb for nb in _MOUNT_TORSO_NEIGHBORS[k] if (not mode_6t or nb != 1) and slot_present[nb]]
-            if not t_nbrs and mode_6t:
-                t_nbrs = [2] if k == 0 else ([0] if k == 2 else [0, 2])
-            if t_nbrs:
-                t_diffs = [np.degrees(np.linalg.norm(om_w[:, k] - om_w[:, nb], axis=-1)) for nb in t_nbrs]
-                torso_ed_deg[:, k] = np.min(np.stack(t_diffs, axis=0), axis=0)
-
-    poked = np.zeros((ns, 7), dtype=bool)
-    poked_a = np.zeros((ns, 3), dtype=bool)
-    poked_c = np.zeros((ns, 3), dtype=bool)
-    half_poke_fr = max(1, int(round(0.45 / max(float(np.median(dts)), 1e-3))))
-    half_poke_c_fr = max(1, int(round(0.35 / max(float(np.median(dts)), 1e-3))))
-    for k in range(3):
-        hit_a = (~tk_ok[:, k]) | (om_mag_deg[:, k] > 175.0) | (torso_ed_deg[:, k] > 75.0) | (om_hf_deg[:, k] > 50.0)
-        hit_c = (~tk_ok[:, k]) | (om_mag_deg[:, k] > 260.0) | (torso_ed_deg[:, k] > 125.0) | (om_hf_deg[:, k] > 115.0)
-        poked_a[:, k] = _dilate_mask(hit_a, half_poke_fr)
-        poked_c[:, k] = _dilate_mask(hit_c, half_poke_c_fr)
-    for k in range(3, 7):
-        hit_l = (~tk_ok[:, k]) | (om_mag_deg[:, k] > 520.0) | (edge_diff_deg[:, k] > 550.0) | (om_hf_deg[:, k] > 350.0)
-        poked[:, k] = _dilate_mask(hit_l, half_poke_fr)
-
-    # Mask per-tracker physical handling windows out of ONLY that tracker's mounting observations
+    # Mask per-tracker physical handling windows out of ONLY that tracker's observations
+    in_handle_50 = np.zeros((ns, 7), dtype=bool)
     in_handle_full = np.zeros((n_sub, 7), dtype=bool)
     if handling_windows_by_k:
         for k, wins in handling_windows_by_k.items():
             if not (0 <= k < 7) or not wins:
                 continue
-            h_50 = np.zeros(ns, dtype=bool)
             for lo_r, hi_r in wins:
-                h_50 |= (ts >= lo_r) & (ts <= hi_r)
+                in_handle_50[:, k] |= (ts >= lo_r) & (ts <= hi_r)
                 in_handle_full[:, k] |= (t_rel >= lo_r) & (t_rel <= hi_r)
-            if k < 3:
-                poked_a[:, k] |= h_50
-                poked_c[:, k] |= h_50
-            else:
-                poked[:, k] |= h_50
-
-    # Centered zero-phase HMD velocity & turn rate over +-0.20 s
-    h_lag = max(1, int(round(0.20 / max(float(np.median(dts)), 1e-3))))
-    i0_v = np.maximum(0, np.arange(ns) - h_lag)
-    i1_v = np.minimum(ns - 1, np.arange(ns) + h_lag)
-    dt_v = ts[i1_v] - ts[i0_v]
-    v_valid = (dt_v >= 0.15) & (gap_cs[i1_v] == gap_cs[i0_v])
-    dt_vs = np.maximum(dt_v, 1e-3)
-    vx = np.where(v_valid, (ph_d[i1_v, 0] - ph_d[i0_v, 0]) / dt_vs, 0.0)
-    vy_h = np.where(v_valid, (ph_d[i1_v, 1] - ph_d[i0_v, 1]) / dt_vs, 0.0)
-    vz = np.where(v_valid, (ph_d[i1_v, 2] - ph_d[i0_v, 2]) / dt_vs, 0.0)
-    spd = np.hypot(vx, vz)
-    wdir = np.arctan2(-vx, -vz)
-    w_hy_deg = np.where(v_valid, np.degrees(wrap_rad(hy[i1_v] - hy[i0_v])) / dt_vs, 999.0)
-    w_hp_deg = np.where(v_valid, np.degrees(wrap_rad(oy[i1_v, 0] - oy[i0_v, 0])) / dt_vs, 999.0)
-
-    # Own-yaw-removed up vector
-    c_oy, s_oy = np.cos(-oy), np.sin(-oy)
-    ux_w, uz_w = ri[:, :, 0, 1], ri[:, :, 2, 1]
-    v_own_x = c_oy * ux_w + s_oy * uz_w
-    v_own_z = -s_oy * ux_w + c_oy * uz_w
 
     dead_post_50 = dead_post_full[idx_50].copy()
-    # Pad only sustained sitting/lying/kneeling blocks (>= 6 s) to suppress chair/bed entry/exit without eating squat bottoms
     if np.any(dead_post_50):
-        half_dead_fr = max(1, int(round(1.50 / max(float(np.median(dts)), 1e-3))))
-        min_sust_fr = max(1, int(round(6.0 / max(float(np.median(dts)), 1e-3))))
+        min_sust_fr = max(1, int(round(6.0 / max(dt50_med, 1e-3))))
         sust_mask = np.zeros(ns, dtype=bool)
         i_d = 0
         while i_d < ns:
@@ -3286,26 +3504,19 @@ def _estimate_span_offline_mounting(
                 sust_mask[i_d:j_d] = True
             i_d = j_d
         if np.any(sust_mask):
-            dead_post_50 |= _dilate_mask(sust_mask, half_dead_fr)
-    r_y = ri[:, :, 1, 1]
+            dead_post_50 |= _dilate_mask(sust_mask, max(1, int(round(1.50 / max(dt50_med, 1e-3)))))
+
+    # Floor-invariant standing HMD height & h_ratio
     has_y_floor = (y_floor_m is not None) and math.isfinite(float(y_floor_m))
     min_stand_y = (float(y_floor_m) + 0.80) if has_y_floor else 0.80
     hmd_pos_nz = np.sum(ph_d * ph_d, axis=1) > 1e-6
-    strict_up = (
-        hmd_ok
-        & (~dead_post_50)
-        & np.all(tk_ok, axis=1)
-        & (np.min(r_y, axis=1) > 0.86)
-        & (np.max(om_mag_deg, axis=1) < 60.0)
-        & hmd_pos_nz
-        & (ph_d[:, 1] > min_stand_y)
-    )
-    if int(np.sum(strict_up)) >= 15:
-        y_stand_ref = float(np.median(ph_d[strict_up, 1]))
-        has_stand = True
-    elif math.isfinite(float(stand_hmd_fallback)) and float(stand_hmd_fallback) > min_stand_y:
+    if math.isfinite(float(stand_hmd_fallback)) and float(stand_hmd_fallback) > min_stand_y:
         y_stand_ref = float(stand_hmd_fallback)
         has_stand = True
+    elif np.any(hmd_ok & hmd_pos_nz):
+        p95 = float(np.percentile(ph_d[hmd_ok & hmd_pos_nz, 1], 95))
+        y_stand_ref = p95
+        has_stand = p95 > min_stand_y
     else:
         y_stand_ref = 0.0
         has_stand = False
@@ -3318,461 +3529,488 @@ def _estimate_span_offline_mounting(
     else:
         h_ratio = np.zeros(ns, dtype=np.float64)
 
-    # Nearest upright distance (forward + backward) within 5.0 s
-    dist_up_s = np.full(ns, 1e9, dtype=np.float64)
-    if np.any(strict_up):
-        last_t = -1e9
-        fwd_d = np.full(ns, 1e9, dtype=np.float64)
-        for i in range(ns):
-            if strict_up[i]:
-                last_t = float(ts[i])
-            fwd_d[i] = float(ts[i]) - last_t
-        next_t = 1e9
-        bwd_d = np.full(ns, 1e9, dtype=np.float64)
-        for i in range(ns - 1, -1, -1):
-            if strict_up[i]:
-                next_t = float(ts[i])
-            bwd_d[i] = next_t - float(ts[i])
-        dist_up_s = np.minimum(fwd_d, bwd_d)
-    near_upright = (dist_up_s <= 5.0) if np.any(strict_up) else np.full(ns, has_stand, dtype=bool)
+    # Centered SO(3) log angular velocity (zero half-step lag, guarded across gaps & L_mount cuts)
+    om_loc = np.zeros((ns, 7, 3), dtype=np.float64)
+    om_w = np.zeros((ns, 7, 3), dtype=np.float64)
+    if ns >= 3:
+        dt_c = ts[2:] - ts[:-2]
+        ok_c = (dt_c > 1e-3) & (dt_c < 0.25) & (~is_gap_50[1:-1])
+        dR_c = np.einsum("fkji,fkjl->fkil", ri[:-2], ri[2:])
+        rv_c = so3_log_vec(dR_c)
+        om_mid = rv_c / np.maximum(dt_c[:, None, None], 1e-3)
+        om_mid[~ok_c] = 0.0
+        om_mid[cut_adj_50[1:-1]] = 0.0
+        om_loc[1:-1] = om_mid
+        om_w[1:-1] = np.einsum("fkij,fkj->fki", ri[1:-1], om_loc[1:-1])
+    om_mag_deg = np.degrees(np.linalg.norm(om_loc, axis=-1))
 
-    # Frame-level Cue A torso eligibility (full-torso bends: HIP >= 25, WAIST >= 25, CHEST >= 20, <= 12 deg)
-    cos_25 = math.cos(math.radians(25.0))
-    cos_wa = math.cos(math.radians(25.0))
-    cos_ch = math.cos(math.radians(20.0))
-    cos_82 = math.cos(math.radians(82.0))
+    om_sm = _moving_mean(om_loc, max(1, int(round(0.12 / max(dt50_med, 1e-3)))))
+    om_hf_deg = np.degrees(np.linalg.norm(om_loc - om_sm, axis=-1))
+    poked_torso = np.zeros((ns, 3), dtype=bool)
+    half_poke = max(1, int(round(0.35 / max(dt50_med, 1e-3))))
+    for k in range(3):
+        hit = (~tk_ok[:, k]) | (om_mag_deg[:, k] > 210.0) | (om_hf_deg[:, k] > 75.0) | in_handle_50[:, k] | cut_adj_50[:, k]
+        poked_torso[:, k] = _dilate_mask(hit, half_poke)
 
-    wh_abs = np.abs(w_hy_deg)
-    whp_abs = np.abs(w_hp_deg)
-    sh_up = tk_ok[:, 5] & tk_ok[:, 6] & (r_y[:, 5] > 0.84) & (r_y[:, 6] > 0.84)
-    th_not_seat = tk_ok[:, 3] & tk_ok[:, 4] & (r_y[:, 3] > 0.45) & (r_y[:, 4] > 0.45)
-    az_ch = np.arctan2(-ux_w[:, 2], -uz_w[:, 2])
-    az_hp = np.arctan2(-ux_w[:, 0], -uz_w[:, 0])
-    ch_hp_ok = np.abs(np.degrees(wrap_rad(az_ch - az_hp))) <= 12.0
-    ch_hmd_ok = np.abs(np.degrees(wrap_rad(az_ch - hy))) <= 12.0
+    hy = _hmd_yaw_rad_array(rh_d)
+    oy = vertical_yaw_rad(ri)
+    r_y = ri[:, :, 1, 1]
+    ux_w = ri[:, :, 0, 1]
+    uz_w = ri[:, :, 2, 1]
+    hmd_roll_deg = np.abs(np.degrees(np.arcsin(np.clip(rh_d[:, 1, 0], -1.0, 1.0))))
 
-    torso_ok = (
+    c_oy, s_oy = np.cos(-oy), np.sin(-oy)
+    v_own_x = c_oy * ux_w + s_oy * uz_w
+    v_own_z = -s_oy * ux_w + c_oy * uz_w
+
+    # Centered +-0.20 s HMD velocity & turn rates
+    h_lag = max(1, int(round(0.20 / max(dt50_med, 1e-3))))
+    i0_v = np.maximum(0, np.arange(ns) - h_lag)
+    i1_v = np.minimum(ns - 1, np.arange(ns) + h_lag)
+    dt_v = ts[i1_v] - ts[i0_v]
+    v_ok = (dt_v >= 0.15) & (gap_cs[i1_v] == gap_cs[i0_v]) & hmd_ok
+    dt_vs = np.maximum(dt_v, 1e-3)
+    vx = np.where(v_ok, (ph_d[i1_v, 0] - ph_d[i0_v, 0]) / dt_vs, 0.0)
+    vy_h = np.where(v_ok, (ph_d[i1_v, 1] - ph_d[i0_v, 1]) / dt_vs, 0.0)
+    vz = np.where(v_ok, (ph_d[i1_v, 2] - ph_d[i0_v, 2]) / dt_vs, 0.0)
+    hmd_spd = np.hypot(vx, vz)
+    wdir = np.arctan2(-vx, -vz)
+    w_hy_deg = np.where(v_ok, np.degrees(wrap_rad(hy[i1_v] - hy[i0_v])) / dt_vs, 999.0)
+    w_hp_deg = np.where(v_ok, np.degrees(wrap_rad(oy[i1_v, 0] - oy[i0_v, 0])) / dt_vs, 999.0)
+
+    # 2.0 s sliding net horizontal HMD displacement & path straightness (rejects stationary hip sway/hops)
+    p_xz = ph_d[:, [0, 2]]
+    seg_step_xz = np.hypot(np.diff(p_xz[:, 0], prepend=p_xz[0, 0]), np.diff(p_xz[:, 1], prepend=p_xz[0, 1]))
+    seg_step_xz = np.where(is_gap_50 | (~hmd_ok), 0.0, seg_step_xz)
+    cs_path = np.cumsum(seg_step_xz)
+    w_prog_half = max(1, int(round(1.00 / max(dt50_med, 1e-3))))
+    j0_p = np.maximum(0, np.arange(ns) - w_prog_half)
+    j1_p = np.minimum(ns - 1, np.arange(ns) + w_prog_half)
+    p_ok = (ts[j1_p] - ts[j0_p] >= 1.40) & (gap_cs[j1_p] == gap_cs[j0_p]) & hmd_ok
+    net_disp_2s = np.where(p_ok, np.hypot(p_xz[j1_p, 0] - p_xz[j0_p, 0], p_xz[j1_p, 1] - p_xz[j0_p, 1]), 0.0)
+    path_len_2s = np.where(p_ok, cs_path[j1_p] - cs_path[j0_p], 1e9)
+    path_eff_2s = net_disp_2s / np.maximum(path_len_2s, 0.05)
+
+    # Nearest upright stance (forward + backward) and continuous upright streak
+    strict_up = (
         hmd_ok
         & has_stand
-        & near_upright
         & (~dead_post_50)
-        & sh_up
-        & th_not_seat
-        & (wh_abs <= 35.0)
-        & (whp_abs <= 40.0)
-        & (h_ratio >= 0.52)
-        & (h_ratio <= 0.87)
-        & tk_ok[:, 0]
-        & tk_ok[:, 2]
-        & (r_y[:, 0] < cos_25)
-        & (r_y[:, 1] < cos_wa)
-        & (r_y[:, 2] < cos_ch)
-        & ch_hp_ok
-        & ch_hmd_ok
+        & np.all(tk_ok[:, :7], axis=1)
+        & (np.min(r_y[:, :7], axis=1) > 0.86)
+        & (np.max(om_mag_deg[:, :7], axis=1) < 65.0)
+        & (h_ratio > 0.80)
+    )
+    dist_up_s = np.full(ns, 1e9, dtype=np.float64)
+    hy_up_ref = hy.copy()
+    if np.any(strict_up):
+        fwd_t = np.full(ns, -1e9, dtype=np.float64)
+        fwd_hy = np.zeros(ns, dtype=np.float64)
+        lt, lhy = -1e9, 0.0
+        for i in range(ns):
+            if strict_up[i]:
+                lt, lhy = float(ts[i]), float(hy[i])
+            fwd_t[i], fwd_hy[i] = lt, lhy
+        bwd_t = np.full(ns, 1e9, dtype=np.float64)
+        bwd_hy = np.zeros(ns, dtype=np.float64)
+        nt, nhy = 1e9, 0.0
+        for i in range(ns - 1, -1, -1):
+            if strict_up[i]:
+                nt, nhy = float(ts[i]), float(hy[i])
+            bwd_t[i], bwd_hy[i] = nt, nhy
+        fd = ts - fwd_t
+        bd = bwd_t - ts
+        use_fwd = fd <= bd
+        dist_up_s = np.where(use_fwd, fd, bd)
+        hy_up_ref = np.where(use_fwd, fwd_hy, bwd_hy)
+
+    up_streak_s = np.zeros(ns, dtype=np.float64)
+    acc_st = 0.0
+    for i in range(ns):
+        if (not dead_post_50[i]) and (not is_gap_50[i]) and (r_y[i, 0] > 0.65):
+            acc_st += float(dts[i])
+        else:
+            acc_st = 0.0
+        up_streak_s[i] = acc_st
+
+    # -----------------------------------------------------------------------
+    # 1. LEGS v2: Q_leg(t) with m-invariant |mA - mB1| valgus-free gate
+    #    (zero HMD walking-speed gate, zero 5.5 / 10 deg deadbands)
+    # -----------------------------------------------------------------------
+    Q_leg = np.zeros((ns, 4), dtype=np.float64)
+    m_leg = np.full((ns, 4), np.nan, dtype=np.float64)
+    leg_pairs = ((3, 5, 0, 2), (4, 6, 1, 3))
+    tw_win_half = max(1, int(round(0.10 / max(dt50_med, 1e-3))))
+
+    for th_k, sh_k, th_c, sh_c in leg_pairs:
+        if not (slot_present[th_k] and slot_present[sh_k]):
+            continue
+        R_th = ri[:, th_k]
+        R_sh = ri[:, sh_k]
+        b_th = -R_th[:, :, 1]
+        b_sh = -R_sh[:, :, 1]
+        cos_phi = np.clip(np.einsum("fi,fi->f", b_th, b_sh), -1.0, 1.0)
+        phi_deg = np.degrees(np.arccos(cos_phi))
+
+        b_sh_in_th = np.einsum("fji,fj->fi", R_th, b_sh)
+        b_th_in_sh = np.einsum("fji,fj->fi", R_sh, b_th)
+        sin_phi = np.maximum(np.sin(np.radians(phi_deg)), 0.05)
+        back_ok = _smoothstep_np((b_sh_in_th[:, 2] / sin_phi - 0.50) / 0.35)
+
+        w_rel_w = om_w[:, sh_k] - om_w[:, th_k]
+        w_rel_th = np.einsum("fji,fj->fi", R_th, w_rel_w)
+        w_rel_sh = np.einsum("fji,fj->fi", R_sh, w_rel_w)
+        wn = np.linalg.norm(w_rel_w, axis=-1)
+
+        wy_max = np.maximum(np.abs(w_rel_th[:, 1]), np.abs(w_rel_sh[:, 1]))
+        tw_inst = wy_max / np.maximum(wn, 1e-9)
+        win_tw = _moving_mean(wy_max * wn, tw_win_half) / (_moving_mean(wn * wn, tw_win_half) + 1e-9)
+
+        valid_pair = (
+            tk_ok[:, th_k]
+            & tk_ok[:, sh_k]
+            & tk_ok[:, 0]
+            & has_stand
+            & (~dead_post_50)
+            & (~in_handle_50[:, th_k])
+            & (~in_handle_50[:, sh_k])
+            & (~cut_adj_50[:, th_k])
+            & (~cut_adj_50[:, sh_k])
+            & (om_mag_deg[:, th_k] < 520.0)
+            & (om_mag_deg[:, sh_k] < 520.0)
+        )
+        q_up = (
+            _smoothstep_np((up_streak_s - 0.15) / 0.35)
+            * _smoothstep_np((r_y[:, 0] - 0.65) / 0.20)
+            * _smoothstep_np((r_y[:, th_k] - 0.35) / 0.25)
+            * _smoothstep_np((r_y[:, sh_k] - 0.35) / 0.25)
+            * _smoothstep_np((h_ratio - 0.52) / 0.22)
+        )
+        q_phi = _smoothstep_np((phi_deg - 14.0) / 8.0) * (1.0 - _smoothstep_np((phi_deg - 46.0) / 10.0))
+        w_hinge = np.minimum(
+            np.hypot(w_rel_th[:, 0], w_rel_th[:, 2]),
+            np.hypot(w_rel_sh[:, 0], w_rel_sh[:, 2]),
+        )
+        q_hinge_spd = _smoothstep_np((w_hinge - 0.50) / 0.75)
+        q_twist = (1.0 - _smoothstep_np((tw_inst - 0.05) / 0.25)) * (1.0 - _smoothstep_np((win_tw - 0.32) / 0.20))
+
+        sgn_th = np.where(w_rel_th[:, 0] >= 0.0, 1.0, -1.0)
+        sgn_sh = np.where(w_rel_sh[:, 0] >= 0.0, 1.0, -1.0)
+        m_th = np.degrees(np.arctan2(sgn_th * w_rel_th[:, 2], np.abs(w_rel_th[:, 0]) + 1e-12))
+        m_sh = np.degrees(np.arctan2(sgn_sh * w_rel_sh[:, 2], np.abs(w_rel_sh[:, 0]) + 1e-12))
+
+        mB1_th = np.degrees(np.arctan2(-b_sh_in_th[:, 0], np.maximum(b_sh_in_th[:, 2], 1e-6)))
+        mB1_sh = np.degrees(np.arctan2(b_th_in_sh[:, 0], np.maximum(-b_th_in_sh[:, 2], 1e-6)))
+        diff_ab = np.maximum(np.abs(wrap_deg(m_th - mB1_th)), np.abs(wrap_deg(m_sh - mB1_sh)))
+        q_ab = 1.0 - _smoothstep_np((diff_ab - 3.0) / 9.0)
+
+        q_pair = valid_pair.astype(np.float64) * q_up * back_ok * q_phi * q_hinge_spd * q_twist * q_ab
+        Q_leg[:, th_c] = q_pair
+        Q_leg[:, sh_c] = q_pair
+        m_leg[:, th_c] = np.where(q_pair > 0.01, m_th, np.nan)
+        m_leg[:, sh_c] = np.where(q_pair > 0.01, m_sh, np.nan)
+
+    # -----------------------------------------------------------------------
+    # 2. TORSO v2: Hardened Q_lean (planted stance + whole-torso bend + co-planarity)
+    #              and Q_walk (genuine forward progression + bilateral gait reversals)
+    # -----------------------------------------------------------------------
+    Q_lean = np.zeros((ns, 3), dtype=np.float64)
+    m_lean = np.full((ns, 3), np.nan, dtype=np.float64)
+    Q_walk = np.zeros((ns, 3), dtype=np.float64)
+    m_walk = np.full((ns, 3), np.nan, dtype=np.float64)
+
+    oy_yaw_50 = obs_yaw_full[idx_50, :7]
+    sig_yaw_50 = sig_yaw_full[idx_50, :7]
+    om_y_abs_sm = _moving_mean(np.abs(np.degrees(om_loc[:, :3, 1])), max(1, int(round(0.20 / max(dt50_med, 1e-3)))))
+    wh_abs = np.abs(w_hy_deg)
+    whp_abs = np.abs(w_hp_deg)
+    tilt_torso_deg = np.degrees(np.arccos(np.clip(r_y[:, :3], -1.0, 1.0)))
+    th_min_y = np.minimum(r_y[:, 3], r_y[:, 4])
+    sh_min_y = np.minimum(r_y[:, 5], r_y[:, 6])
+
+    # Bilateral planted-stance factor (rejects 1-leg stance / lifted ankle)
+    leg_drop_L = 0.42 * r_y[:, 3] + 0.51 * r_y[:, 5]
+    leg_drop_R = 0.42 * r_y[:, 4] + 0.51 * r_y[:, 6]
+    leg_asym_cm = np.abs(leg_drop_L - leg_drop_R) * 100.0
+    sh_asym = np.abs(r_y[:, 5] - r_y[:, 6])
+    th_asym = np.abs(r_y[:, 3] - r_y[:, 4])
+    q_planted = (
+        tk_ok[:, 3].astype(np.float64)
+        * tk_ok[:, 4].astype(np.float64)
+        * tk_ok[:, 5].astype(np.float64)
+        * tk_ok[:, 6].astype(np.float64)
+        * _smoothstep_np((sh_min_y - 0.80) / 0.08)
+        * (1.0 - _smoothstep_np((sh_asym - 0.06) / 0.08))
+        * (1.0 - _smoothstep_np((th_asym - 0.10) / 0.10))
+        * (1.0 - _smoothstep_np((leg_asym_cm - 4.0) / 5.0))
     )
 
-    a_valid = np.zeros((ns, 3), dtype=bool)
-    a_sin = np.zeros((ns, 3), dtype=np.float64)
-    for k, th_c, lim_az in ((0, cos_25, 12.0), (1, cos_wa, 22.0), (2, cos_ch, 12.0)):
-        if mode_6t and k == 1:
-            continue
-        az_k = np.arctan2(-ux_w[:, k], -uz_w[:, k])
-        a_valid[:, k] = (
-            torso_ok
-            & tk_ok[:, k]
-            & (~poked_a[:, k])
-            & (om_mag_deg[:, k] <= 150.0)
-            & (torso_ed_deg[:, k] <= 55.0)
-            & (r_y[:, k] > cos_82)
-            & (r_y[:, k] < th_c)
-            & (np.abs(np.degrees(wrap_rad(az_k - hy))) <= lim_az)
-        )
-        a_sin[:, k] = np.sqrt(np.maximum(1e-4, 1.0 - r_y[:, k] ** 2))
+    # Whole-torso bend engagement (6T omits absent Waist slot)
+    q_engage = (
+        _smoothstep_np((tilt_torso_deg[:, 0] - 12.0) / 6.0)
+        * _smoothstep_np((tilt_torso_deg[:, 2] - 18.0) / 8.0)
+    )
+    if not mode_6t:
+        q_engage = q_engage * _smoothstep_np((tilt_torso_deg[:, 1] - 16.0) / 8.0)
 
-    # Frame-level Cue C (drift-separated indoor walk torso) & Cue B (normal indoor walk legs >= 0.48 m/s)
+    q_head_level = 1.0 - _smoothstep_np((hmd_roll_deg - 8.0) / 10.0)
+
+    # Strict torso bend co-planarity across Hip, (Waist), Chest, and HMD
+    az_torso = np.arctan2(-ux_w[:, :3], -uz_w[:, :3])
+    d_az_ch_hp = np.abs(np.degrees(wrap_rad(az_torso[:, 2] - az_torso[:, 0])))
+    d_az_ch_wa = np.abs(np.degrees(wrap_rad(az_torso[:, 2] - az_torso[:, 1])))
+    d_hy_hp = np.abs(np.degrees(wrap_rad(hy - oy[:, 0])))
+    q_coplanar = (
+        (1.0 - _smoothstep_np((d_hy_hp - 6.0) / 9.0))
+        * (1.0 - _smoothstep_np((d_az_ch_hp - 7.0) / 9.0))
+    )
+    if not mode_6t:
+        q_coplanar = q_coplanar * (1.0 - _smoothstep_np((d_az_ch_wa - 7.0) / 9.0))
+
+    q_post_base = (
+        hmd_ok.astype(np.float64)
+        * float(has_stand)
+        * (~dead_post_50).astype(np.float64)
+        * _smoothstep_np((h_ratio - 0.45) / 0.15)
+        * (1.0 - _smoothstep_np((dist_up_s - 6.0) / 4.0))
+        * _smoothstep_np((th_min_y - 0.30) / 0.20)
+        * q_planted
+        * q_engage
+        * q_head_level
+        * q_coplanar
+    )
+
+    q_lean_frame = np.zeros((ns, 3), dtype=np.float64)
+    for k in range(3):
+        if (not slot_present[k]) or (mode_6t and k == 1):
+            continue
+        q_depth = _smoothstep_np((tilt_torso_deg[:, k] - 13.0) / 8.0) * (
+            1.0 - _smoothstep_np((tilt_torso_deg[:, k] - 65.0) / 15.0)
+        )
+        q_no_tw = (
+            (1.0 - _smoothstep_np((om_y_abs_sm[:, k] - 15.0) / 22.0))
+            * (1.0 - _smoothstep_np((wh_abs - 20.0) / 24.0))
+            * (1.0 - _smoothstep_np((whp_abs - 22.0) / 26.0))
+        )
+        d_az_hy = np.abs(np.degrees(wrap_rad(az_torso[:, k] - hy)))
+        d_az_up = np.abs(np.degrees(wrap_rad(az_torso[:, k] - hy_up_ref)))
+        q_az_k = (1.0 - _smoothstep_np((d_az_hy - 8.0) / 10.0)) * (1.0 - _smoothstep_np((d_az_up - 12.0) / 14.0))
+        ok_k = tk_ok[:, k] & (~poked_torso[:, k]) & (~in_handle_50[:, k]) & (~cut_adj_50[:, k])
+        q_lean_frame[:, k] = ok_k.astype(np.float64) * q_post_base * q_depth * q_no_tw * q_az_k
+
+    # Walk cue v2: genuine forward/backward walking progression + bilateral thigh swing reversals
+    c_h, s_h = np.cos(-hy), np.sin(-hy)
     dw_hy = np.abs(np.degrees(wrap_rad(wdir - hy)))
-    svf_band = (ac_ch_xz >= 0.12) & (ac_ch_xz <= 1.35) & (ac_ch_y <= 2.8) & (ac_ch_mag <= 3.5)
-    base_walk_ok = (
+    walk_dir_err = np.minimum(dw_hy, 180.0 - dw_hy)
+    walk_step_strict = (
         hmd_ok
         & has_stand
         & (~dead_post_50)
         & (h_ratio >= 0.80)
-        & (vy_h >= -0.15)
-        & (np.abs(vy_h) <= 0.25)
-        & svf_band
-        & tk_ok[:, 0]
-        & tk_ok[:, 2]
-        & (r_y[:, 0] >= 0.80)
-        & (r_y[:, 2] >= 0.78)
-        & (spd >= 0.48)
-        & (wh_abs <= 26.0)
-        & (whp_abs <= 34.0)
+        & (np.abs(vy_h) <= 0.22)
+        & (r_y[:, 0] >= 0.84)
+        & (r_y[:, 2] >= 0.82)
+        & (hmd_spd >= 0.38)
+        & (walk_dir_err <= 16.0)
+        & (wh_abs <= 24.0)
+        & (whp_abs <= 28.0)
     )
-    walk_c_ok = base_walk_ok & ((dw_hy <= 16.0) | (dw_hy >= 164.0))
-    walk_b_ok = base_walk_ok & (dw_hy <= 16.0)
+    walk_step_soft = (
+        hmd_ok
+        & has_stand
+        & (~dead_post_50)
+        & (h_ratio >= 0.80)
+        & (hmd_spd >= 0.28)
+        & (wh_abs <= 26.0)
+    )
+    walk_bout_s = _calc_walk_bout_dur(walk_step_strict, walk_step_soft, ts, dts, max_gap_s=0.25)
 
-    def _calc_bout_dur(step_mask: np.ndarray) -> np.ndarray:
-        out = np.zeros(ns, dtype=np.float64)
-        soft = step_mask | (hmd_ok & (~dead_post_50) & (~is_gap_50) & (wh_abs <= 26.0) & (spd >= 0.38))
-        ir = 0
-        while ir < ns:
-            if not step_mask[ir]:
-                ir += 1
-                continue
-            jr = ir
-            ga = 0.0
-            lt = ir
-            while jr < ns and soft[jr] and ga <= 0.25:
-                if step_mask[jr]:
-                    lt = jr
-                    ga = 0.0
-                else:
-                    ga += float(dts[jr])
-                jr += 1
-            out[ir:lt + 1] = float(ts[lt] - ts[ir])
-            ir = max(jr, lt + 1)
-        return out
+    q_walk_base = (
+        hmd_ok.astype(np.float64)
+        * float(has_stand)
+        * (~dead_post_50).astype(np.float64)
+        * _smoothstep_np((h_ratio - 0.80) / 0.08)
+        * (1.0 - _smoothstep_np((np.abs(vy_h) - 0.16) / 0.10))
+        * _smoothstep_np((r_y[:, 0] - 0.82) / 0.08)
+        * _smoothstep_np((r_y[:, 2] - 0.80) / 0.08)
+        * _smoothstep_np((hmd_spd - 0.36) / 0.16)
+        * _smoothstep_np((walk_bout_s - 0.90) / 0.40)
+        * _smoothstep_np((net_disp_2s - 0.65) / 0.25)
+        * _smoothstep_np((path_eff_2s - 0.78) / 0.12)
+        * (1.0 - _smoothstep_np((walk_dir_err - 10.0) / 10.0))
+        * (1.0 - _smoothstep_np((wh_abs - 18.0) / 14.0))
+        * (1.0 - _smoothstep_np((whp_abs - 22.0) / 16.0))
+    )
 
-    walk_bout_c = _calc_bout_dur(walk_c_ok)
-    b_valid = np.zeros((ns, 7), dtype=bool)
-    walk_bout_zone = np.zeros((ns, 2), dtype=np.float64)
-    for z_idx, (th_k, sh_k) in enumerate(_MOUNT_LEG_ZONES):
-        th_step = walk_b_ok & tk_ok[:, th_k] & (~poked[:, th_k]) & (r_y[:, th_k] >= 0.58)
-        sh_step = th_step & tk_ok[:, sh_k] & (~poked[:, sh_k]) & (r_y[:, sh_k] >= 0.65)
-        b_valid[:, th_k] = th_step
-        b_valid[:, sh_k] = sh_step
-        walk_bout_zone[:, z_idx] = _calc_bout_dur(th_step)
-
-    # Evaluate centered sliding windows every 0.20 s (no causal lag!)
-    obs_win_step = 0.20
-    tick_centers = np.arange(0.0, float(ts[-1]) + 1e-6, obs_win_step)
-    obs_t_a: list[list[float]] = [[] for _ in range(3)]
-    obs_m_a: list[list[float]] = [[] for _ in range(3)]
-    obs_s_a: list[list[float]] = [[] for _ in range(3)]
-    obs_t_c: list[list[float]] = [[] for _ in range(3)]
-    obs_m_c: list[list[float]] = [[] for _ in range(3)]
-    obs_s_c: list[list[float]] = [[] for _ in range(3)]
-    obs_t_b: list[list[float]] = [[] for _ in range(7)]
-    obs_m_b: list[list[float]] = [[] for _ in range(7)]
-    obs_s_b: list[list[float]] = [[] for _ in range(7)]
-    obs_mask_a = np.zeros((ns, 3), dtype=np.float64)
-    obs_mask_c = np.zeros((ns, 3), dtype=np.float64)
-    obs_mask_b = np.zeros((ns, 7), dtype=np.float64)
-
-    c_h, s_h = np.cos(-hy), np.sin(-hy)
-    n_b_min = max(14, int(round(0.70 / max(float(np.median(dts)), 1e-3))))
-    dt_upd_half = 0.12
+    bin_step_torso = 0.20
+    tick_centers = np.arange(0.0, float(ts[-1]) + 1e-6, bin_step_torso)
+    dt_mark_half = 0.105
+    has_both_thighs = bool(slot_present[3] and slot_present[4])
 
     for tc in tick_centers:
         c_idx = int(np.clip(np.searchsorted(ts, tc, side="left"), 0, ns - 1))
-        mark_sl = (ts >= tc - dt_upd_half) & (ts <= tc + dt_upd_half)
+        mark_sl = (ts >= tc - dt_mark_half) & (ts <= tc + dt_mark_half)
+        if not np.any(mark_sl):
+            continue
 
-        # Zone 1A: Cue A Torso forward bends centered 2.5 s window ([tc - 1.25, tc + 1.25])
-        a0 = int(np.searchsorted(ts, tc - 1.25, side="left"))
-        a1 = int(np.searchsorted(ts, tc + 1.25, side="right"))
-        if a1 - a0 >= 4:
-            for k in (0, 1, 2):
-                if mode_6t and k == 1:
+        # Lean-plane centered 1.6 s window (epoch-isolated per tracker)
+        a0 = int(np.searchsorted(ts, tc - 0.80, side="left"))
+        a1 = int(np.searchsorted(ts, tc + 0.80, side="right"))
+        if a1 - a0 >= 6:
+            for k in range(3):
+                if (not slot_present[k]) or (mode_6t and k == 1):
                     continue
-                if not a_valid[c_idx, k]:
-                    continue
-                va = a_valid[a0:a1, k]
-                if int(np.sum(va)) < 4:
+                ep_k = epoch_id_50[c_idx, k]
+                qf_sl = q_lean_frame[a0:a1, k]
+                va = (qf_sl > 0.08) & (tilt_torso_deg[a0:a1, k] >= 13.0) & (epoch_id_50[a0:a1, k] == ep_k)
+                if int(np.sum(va)) < 5:
                     continue
                 ax = v_own_x[a0:a1, k][va]
                 az = v_own_z[a0:a1, k][va]
-                vx_a, vz_a, plan_a, _ = _svd2x2_mount_axis(
-                    float(np.sum(ax * ax)), float(np.sum(ax * az)), float(np.sum(az * az))
-                )
-                mx_a, mz_a = float(np.mean(ax)), float(np.mean(az))
+                w_a = qf_sl[va]
+                sxx = float(np.sum(w_a * ax * ax))
+                sxz = float(np.sum(w_a * ax * az))
+                szz = float(np.sum(w_a * az * az))
+                vx_a, vz_a, plan_a, _ = _svd2x2_mount_axis(sxx, sxz, szz)
+                wsum = float(np.sum(w_a))
+                mx_a = float(np.sum(w_a * ax) / max(wsum, 1e-9))
+                mz_a = float(np.sum(w_a * az) / max(wsum, 1e-9))
                 if mx_a * vx_a + mz_a * vz_a < 0.0:
                     vx_a, vz_a = -vx_a, -vz_a
-                if plan_a < 2.5 or math.hypot(mx_a, mz_a) < 0.20:
+                m_a_deg = math.degrees(math.atan2(vx_a, -vz_a))
+                if abs(m_a_deg) > 45.0:
                     continue
-                m_a = math.atan2(vx_a, -vz_a)
-                if abs(m_a) > math.radians(40.0):
-                    continue
-                mean_sin = float(np.mean(a_sin[a0:a1, k][va]))
-                base_sig = 2.0 if mean_sin >= 0.5 else 3.0
-                sig_a = math.radians(base_sig) / max(0.40, mean_sin)
-                obs_t_a[k].append(float(tc))
-                obs_m_a[k].append(m_a)
-                obs_s_a[k].append(sig_a)
-                snr_a = min(1.0, max(0.50, 0.50 + 0.50 * min(1.0, (plan_a - 2.5) / 5.0) * min(1.0, mean_sin / 0.45)))
-                obs_mask_a[mark_sl & a_valid[:, k], k] = np.maximum(obs_mask_a[mark_sl & a_valid[:, k], k], snr_a)
-
-        # Zone 1C (walking torso) & Zones 2/3 (Cue B indoor walking legs) centered 3.0 s window
-        b0 = int(np.searchsorted(ts, tc - 1.50, side="left"))
-        b1 = int(np.searchsorted(ts, tc + 1.50, side="right"))
-        if b1 - b0 >= n_b_min:
-            # Cue C: Drift-separated walking torso anchored to coupled bilateral thigh swing axis
-            if (
-                walk_c_ok[c_idx]
-                and walk_bout_c[c_idx] >= 0.80
-                and slot_present[3]
-                and slot_present[4]
-                and (~poked[c_idx, 3])
-                and (~poked[c_idx, 4])
-            ):
-                wc = (
-                    walk_c_ok[b0:b1]
-                    & np.all(tk_ok[b0:b1, :5], axis=1)
-                    & (~poked[b0:b1, 3])
-                    & (~poked[b0:b1, 4])
-                    & (oy_yaw_50[b0:b1, 3] >= 0.75)
-                    & (oy_yaw_50[b0:b1, 4] >= 0.75)
-                    & (sig_yaw_50[b0:b1, 3] <= 6.0)
-                    & (sig_yaw_50[b0:b1, 4] <= 6.0)
+                q_aniso = float(_smoothstep_np((plan_a - 2.4) / 3.2)) * float(
+                    _smoothstep_np((math.hypot(mx_a, mz_a) - 0.18) / 0.12)
                 )
-                if int(np.sum(wc)) >= n_b_min:
+                if q_aniso <= 0.01:
+                    continue
+                mark_k = mark_sl & (epoch_id_50[:, k] == ep_k)
+                q_eff_sl = q_lean_frame[mark_k, k] * q_aniso
+                upd = q_eff_sl > Q_lean[mark_k, k]
+                if np.any(upd):
+                    idx_upd = np.where(mark_k)[0][upd]
+                    Q_lean[idx_upd, k] = q_eff_sl[upd]
+                    m_lean[idx_upd, k] = m_a_deg
+
+        # Walk torso centered 2.5 s window (requires both thighs active + sagittal swing reversals)
+        b0 = int(np.searchsorted(ts, tc - 1.25, side="left"))
+        b1 = int(np.searchsorted(ts, tc + 1.25, side="right"))
+        if has_both_thighs and (b1 - b0 >= 18):
+            wc_f = (
+                (q_walk_base[b0:b1] > 0.25)
+                & tk_ok[b0:b1, 3]
+                & tk_ok[b0:b1, 4]
+                & (oy_yaw_50[b0:b1, 3] >= 0.70)
+                & (oy_yaw_50[b0:b1, 4] >= 0.70)
+                & (sig_yaw_50[b0:b1, 3] <= 6.5)
+                & (sig_yaw_50[b0:b1, 4] <= 6.5)
+            )
+            if int(np.sum(wc_f)) >= 18:
+                both_rev = True
+                for tk in (3, 4):
+                    seq = om_loc[b0:b1, tk, 0][wc_f]
+                    seq_nz = seq[np.abs(seq) >= 0.35]
+                    if len(seq_nz) < 3 or int(np.sum(np.diff(np.sign(seq_nz)) != 0)) < 1:
+                        both_rev = False
+                        break
+                if both_rev:
                     th_sw: list[float] = []
                     th_pvs: list[float] = []
                     for tk in (3, 4):
-                        uy = ri[b0:b1, tk, :, 1][wc]
-                        uxh = c_h[b0:b1][wc] * uy[:, 0] + s_h[b0:b1][wc] * uy[:, 2]
-                        uzh = -s_h[b0:b1][wc] * uy[:, 0] + c_h[b0:b1][wc] * uy[:, 2]
+                        uy = ri[b0:b1, tk, :, 1][wc_f]
+                        uxh = c_h[b0:b1][wc_f] * uy[:, 0] + s_h[b0:b1][wc_f] * uy[:, 2]
+                        uzh = -s_h[b0:b1][wc_f] * uy[:, 0] + c_h[b0:b1][wc_f] * uy[:, 2]
                         dx = uxh - float(np.mean(uxh))
                         dz = uzh - float(np.mean(uzh))
-                        vx_p, vz_p, pv, l1_th_u = _svd2x2_mount_axis(
+                        vx_p, vz_p, pv, l1_u = _svd2x2_mount_axis(
                             float(np.sum(dx * dx)), float(np.sum(dx * dz)), float(np.sum(dz * dz))
                         )
                         if vz_p > 0.0:
                             vx_p, vz_p = -vx_p, -vz_p
-                        if pv >= 2.2 and l1_th_u >= 0.05:
+                        if pv >= 2.2 and l1_u >= 0.05:
                             ang_sw = math.atan2(-vx_p, -vz_p)
                             if abs(math.degrees(ang_sw)) <= 22.0:
                                 th_sw.append(ang_sw)
                                 th_pvs.append(pv)
-                    if len(th_sw) == 2 and abs(math.degrees(float(wrap_rad(th_sw[0] - th_sw[1])))) <= 12.0:
-                        th_bias = 0.5 * (th_sw[0] + th_sw[1])
-                        min_pv = min(th_pvs)
-                        for k in (0, 1, 2):
-                            if mode_6t and k == 1:
-                                continue
-                            if (not tk_ok[c_idx, k]) or poked_c[c_idx, k] or (oy_yaw_50[c_idx, k] < 0.75) or (sig_yaw_50[c_idx, k] > 6.0):
-                                continue
-                            wk = wc & (~poked_c[b0:b1, k]) & (oy_yaw_50[b0:b1, k] >= 0.75) & (sig_yaw_50[b0:b1, k] <= 6.0)
-                            if int(np.sum(wk)) < n_b_min:
-                                continue
-                            mc = float(wrap_rad(float(np.median(wrap_rad(oy[b0:b1, k][wk] - hy[b0:b1][wk]))) - th_bias))
-                            if abs(mc) > math.radians(40.0):
-                                continue
-                            obs_t_c[k].append(float(tc))
-                            obs_m_c[k].append(mc)
-                            obs_s_c[k].append(math.radians(4.5))
-                            snr_c = min(1.0, max(0.50, 0.50 + 0.50 * min(1.0, (min_pv - 2.2) / 3.0)))
-                            wc_k_full = walk_c_ok & (~poked_c[:, k]) & (oy_yaw_50[:, k] >= 0.75) & (sig_yaw_50[:, k] <= 6.0)
-                            obs_mask_c[mark_sl & wc_k_full, k] = np.maximum(obs_mask_c[mark_sl & wc_k_full, k], snr_c)
+                    if len(th_sw) == 2:
+                        lr_diff = abs(math.degrees(float(wrap_rad(th_sw[0] - th_sw[1]))))
+                        if lr_diff <= 14.0:
+                            th_bias = 0.5 * (th_sw[0] + th_sw[1])
+                            q_th_sync = float(_smoothstep_np((min(th_pvs) - 2.0) / 2.5)) * float(
+                                1.0 - _smoothstep_np((lr_diff - 6.0) / 8.0)
+                            )
+                            for k in range(3):
+                                if (not slot_present[k]) or (mode_6t and k == 1):
+                                    continue
+                                ep_k = epoch_id_50[c_idx, k]
+                                wk = (
+                                    wc_f
+                                    & (epoch_id_50[b0:b1, k] == ep_k)
+                                    & tk_ok[b0:b1, k]
+                                    & (~poked_torso[b0:b1, k])
+                                    & (~in_handle_50[b0:b1, k])
+                                    & (oy_yaw_50[b0:b1, k] >= 0.70)
+                                    & (sig_yaw_50[b0:b1, k] <= 6.5)
+                                )
+                                if int(np.sum(wk)) < 18:
+                                    continue
+                                mc_deg = math.degrees(
+                                    float(wrap_rad(float(np.median(wrap_rad(oy[b0:b1, k][wk] - hy[b0:b1][wk]))) - th_bias))
+                                )
+                                if abs(mc_deg) > 45.0:
+                                    continue
+                                mark_k = mark_sl & (epoch_id_50[:, k] == ep_k)
+                                q_k_sl = (
+                                    q_walk_base[mark_k]
+                                    * q_th_sync
+                                    * (tk_ok[mark_k, k] & (~poked_torso[mark_k, k]) & (~in_handle_50[mark_k, k])).astype(np.float64)
+                                    * _smoothstep_np((oy_yaw_50[mark_k, k] - 0.65) / 0.25)
+                                )
+                                upd = q_k_sl > Q_walk[mark_k, k]
+                                if np.any(upd):
+                                    idx_upd = np.where(mark_k)[0][upd]
+                                    Q_walk[idx_upd, k] = q_k_sl[upd]
+                                    m_walk[idx_upd, k] = mc_deg
 
-            # Cue B: Normal indoor forward walking legs
-            for z_idx, (th_k, sh_k) in enumerate(_MOUNT_LEG_ZONES):
-                if walk_bout_zone[c_idx, z_idx] < 0.80:
-                    continue
-                vb_th = b_valid[b0:b1, th_k]
-                if int(np.sum(vb_th)) < n_b_min:
-                    continue
-                seq = np.where(vb_th, om_loc[b0:b1, th_k, 0], 0.0)
-                seq_nz = seq[np.abs(seq) >= 0.35]
-                reversals = int(np.sum(np.diff(np.sign(seq_nz)) != 0)) if len(seq_nz) >= 3 else 0
-                if reversals < 1:
-                    continue
+    use_lean = Q_lean >= Q_walk
+    Q_torso = np.where(use_lean, Q_lean, Q_walk)
+    m_torso = np.where(use_lean, m_lean, m_walk)
+    Q_all = np.concatenate([Q_torso, Q_leg], axis=1)
+    m_all = np.concatenate([m_torso, m_leg], axis=1)
 
-                zone_world_ang: dict[int, float] = {}
-                zone_obs: dict[int, tuple[float, float, float]] = {}
-                for k in (th_k, sh_k):
-                    if not b_valid[c_idx, k]:
-                        continue
-                    vm = b_valid[b0:b1, k]
-                    if int(np.sum(vm)) < n_b_min:
-                        continue
-                    om_k = om_loc[b0:b1, k][vm]
-                    sxx = float(np.mean(om_k[:, 0] ** 2))
-                    sxz = float(np.mean(om_k[:, 0] * om_k[:, 2]))
-                    szz = float(np.mean(om_k[:, 2] ** 2))
-                    wy2 = float(np.mean(om_k[:, 1] ** 2))
-                    vx_p, vz_p, plan_om, l1_om = _svd2x2_mount_axis(sxx, sxz, szz)
-                    if vx_p < 0.0:
-                        vx_p, vz_p = -vx_p, -vz_p
-                    l1_sqrt = math.sqrt(max(0.0, l1_om))
-                    min_l1 = 0.95 if k == th_k else 1.25
-                    wy_rat = math.sqrt(max(0.0, wy2)) / max(1e-6, l1_sqrt)
-                    max_wy = 1.35 if k == th_k else 0.55
-                    if plan_om < math.sqrt(4.5) or l1_sqrt < min_l1 or wy_rat > max_wy:
-                        continue
-                    ang_om = math.atan2(vz_p, vx_p)
-
-                    vxo = v_own_x[b0:b1, k][vm]
-                    vzo = v_own_z[b0:b1, k][vm]
-                    dx = vxo - float(np.mean(vxo))
-                    dz = vzo - float(np.mean(vzo))
-                    ux, uz, plan_v, _ = _svd2x2_mount_axis(
-                        float(np.sum(dx * dx)), float(np.sum(dx * dz)), float(np.sum(dz * dz))
-                    )
-                    c_om, s_om = math.sin(ang_om), -math.cos(ang_om)
-                    if ux * c_om + uz * s_om < 0.0:
-                        ux, uz = -ux, -uz
-                    if plan_v < 2.2:
-                        continue
-                    ang_vown = math.atan2(ux, -uz)
-                    if abs(math.degrees(float(wrap_rad(ang_vown - ang_om)))) > 12.0:
-                        continue
-
-                    m_raw_leg = float(wrap_rad(0.70 * ang_om + 0.30 * ang_vown))
-                    if abs(m_raw_leg) > math.radians(40.0):
-                        continue
-
-                    omsw_k = om_swing_w[b0:b1, k][vm]
-                    wvx, wvz, _, _ = _svd2x2_mount_axis(
-                        float(np.mean(omsw_k[:, 0] ** 2)),
-                        float(np.mean(omsw_k[:, 0] * omsw_k[:, 2])),
-                        float(np.mean(omsw_k[:, 2] ** 2)),
-                    )
-                    rx, rz = math.cos(float(wdir[c_idx])), -math.sin(float(wdir[c_idx]))
-                    if wvx * rx + wvz * rz < 0.0:
-                        wvx, wvz = -wvx, -wvz
-                    zone_world_ang[k] = math.atan2(wvz, wvx)
-
-                    sig_b = math.radians(3.8) * math.sqrt(6.0 / min(plan_om * plan_om, 25.0))
-                    snr_b = min(
-                        1.0,
-                        max(
-                            0.50,
-                            0.50 + 0.50 * min(1.0, (plan_om - math.sqrt(4.5)) / 3.0) * min(1.0, (plan_v - 2.2) / 3.0),
-                        ),
-                    )
-                    zone_obs[k] = (m_raw_leg, sig_b, snr_b)
-
-                if sh_k in zone_obs:
-                    if (th_k not in zone_world_ang) or (
-                        abs(math.degrees(float(wrap_rad(zone_world_ang[sh_k] - zone_world_ang[th_k])))) > 14.0
-                    ):
-                        zone_obs.pop(sh_k, None)
-
-                for k, (m_b, sig_b, snr_b) in zone_obs.items():
-                    obs_t_b[k].append(float(tc))
-                    obs_m_b[k].append(m_b)
-                    obs_s_b[k].append(sig_b)
-                    obs_mask_b[mark_sl & b_valid[:, k], k] = np.maximum(
-                        obs_mask_b[mark_sl & b_valid[:, k], k], snr_b
-                    )
-
-    # Pool clean windows per tracker with Cauchy IRLS & smooth handling-window ramps
-    mount_shifts: list[dict[str, Any]] = []
-    seg_bounds_k: dict[int, list[tuple[float, float]]] = {}
+    # -----------------------------------------------------------------------
+    # 3. Per-tracker smooth forward-backward RTS trajectories (split cleanly
+    #    on handling windows & > 2 deg L_mount cuts; never crossing L_mount cuts)
+    # -----------------------------------------------------------------------
     frame_map = np.clip((np.arange(n_sub) + stride // 2) // stride, 0, ns - 1)
-    obs_t_used: list[list[float]] = [[] for _ in range(7)]
-    obs_mask_50_used = np.zeros((ns, 7), dtype=np.float64)
-
     for k in range(7):
         if (not slot_present[k]) or (mode_6t and k == 1):
             continue
-        is_torso = k < 3
-        db_use = 0.0 if is_torso else (5.5 if k in (3, 4) else 10.0)
         wins_k = handling_windows_by_k.get(k, []) if handling_windows_by_k else []
         cuts_k = l_mount_cuts_by_k.get(k, []) if l_mount_cuts_by_k else []
-
-        m_deg_k, t_used_k, blind_splits_k, bounds_k, ua_k, uc_k, ub_k = _fit_handling_aware_mount_track(
+        m_deg_k, q_acc_50_k = _fit_rts_mount_track(
             t_rel,
-            obs_t_a[k] if is_torso else [],
-            obs_m_a[k] if is_torso else [],
-            obs_s_a[k] if is_torso else [],
-            obs_t_c[k] if is_torso else [],
-            obs_m_c[k] if is_torso else [],
-            obs_s_c[k] if is_torso else [],
-            obs_t_b[k] if not is_torso else [],
-            obs_m_b[k] if not is_torso else [],
-            obs_s_b[k] if not is_torso else [],
-            is_torso=is_torso,
-            obs_win_step=obs_win_step,
-            db_deg=db_use,
-            max_clamp_deg=30.0,
-            detect_twist=detect_twist,
+            ts,
+            dts,
+            Q_all[:, k],
+            m_all[:, k],
+            is_leg=(k >= 3),
             handling_windows=wins_k,
             l_mount_cuts=cuts_k,
+            q_flash_min=0.60,
+            q_drift_deg_per_sqrt_s=0.14,
+            cauchy_c_deg=5.0,
+            max_clamp_deg=30.0,
         )
-        if not t_used_k:
-            continue
-        if is_torso:
-            if ua_k:
-                obs_mask_50_used[:, k] = np.maximum(obs_mask_50_used[:, k], obs_mask_a[:, k])
-            if uc_k:
-                obs_mask_50_used[:, k] = np.maximum(obs_mask_50_used[:, k], obs_mask_c[:, k])
-        elif ub_k:
-            obs_mask_50_used[:, k] = obs_mask_b[:, k]
-
-        obs_t_used[k] = t_used_k
-        seg_bounds_k[k] = bounds_k
         m_out[:, k] = m_deg_k
-        obs_k_full = obs_mask_50_used[frame_map, k]
+        obs_k_full = q_acc_50_k[frame_map]
         obs_k_full *= (
             fresh_full[:, k] & (~bad_full) & (~pause_full) & (~dead_post_full) & (~in_handle_full[:, k])
         ).astype(np.float64)
-        for t_split_rel, jump_deg in blind_splits_k:
-            in_tw = np.abs(t_rel - t_split_rel) <= 4.0
-            obs_k_full[in_tw] *= 0.25
-            mount_shifts.append({
-                "tracker_idx": k,
-                "tracker_name": SHORT_NAMES[k],
-                "t_rel_s": float(t_split_rel),
-                "jump_deg": round(float(jump_deg), 2),
-            })
         obs_out[:, k] = np.clip(obs_k_full, 0.0, 1.0)
 
-    # Physical knee-flexion roll & calm stance-vs-walk invariants for leg trackers (k=3..6)
-    up_stand_50 = (
-        hmd_ok
-        & (~dead_post_50)
-        & np.all(tk_ok, axis=1)
-        & (np.min(r_y, axis=1) > 0.94)
-        & (np.max(om_mag_deg, axis=1) < 40.0)
-    )
-    for th_k, sh_k in _MOUNT_LEG_ZONES:
-        if not (slot_present[th_k] and slot_present[sh_k]):
-            continue
-        # Validate thigh mounting against flexed-knee valgus/varus roll
-        if np.any(np.abs(m_out[:, th_k]) > 5.5) and len(obs_t_used[th_k]) > 0:
-            bounds = seg_bounds_k.get(th_k, [(0.0, float(t_rel[-1]) + 1e-3)])
-            rb_50, pb_50, _ = relative_rpy_deg(ri[:, th_k], ri[:, sh_k])
-            for p_lo, p_hi in bounds:
-                p_mask_full = (t_rel >= p_lo) & (t_rel < p_hi)
-                if not np.any(np.abs(m_out[p_mask_full, th_k]) > 5.5):
-                    continue
-                t_obs_arr = np.asarray(obs_t_used[th_k], dtype=np.float64)
-                in_p = t_obs_arr[(t_obs_arr >= p_lo) & (t_obs_arr < p_hi)]
-                if len(in_p) == 0:
-                    continue
-                t_w_lo = max(p_lo, float(in_p[0]) - 45.0)
-                t_w_hi = min(p_hi, float(in_p[-1]) + 45.0)
-                fl_50 = (ts >= t_w_lo) & (ts < t_w_hi) & (np.abs(pb_50) > 22.0) & (~dead_post_50) & tk_ok[:, th_k] & tk_ok[:, sh_k]
-                if int(np.sum(fl_50)) >= 15:
-                    r_bef = float(np.median(np.abs(rb_50[fl_50])))
-                    m_p_50 = m_out[idx_50, th_k]
-                    ri_th_fix = np.einsum("fij,fjk->fik", ri[fl_50, th_k], rot_y_mat(-np.radians(m_p_50[fl_50])))
-                    ra_50, _, _ = relative_rpy_deg(ri_th_fix, ri[fl_50, sh_k])
-                    r_aft = float(np.median(np.abs(ra_50)))
-                    if r_aft > r_bef + 2.0:
-                        m_out[p_mask_full, th_k] = 0.0
-                        obs_out[p_mask_full, th_k] = 0.0
-
-        # Validate shin mounting against calm standing vs brisk walking knee yaw (rejects dynamic duck-foot)
-        if np.any(np.abs(m_out[:, sh_k]) > 5.0) and len(obs_t_used[sh_k]) > 0:
-            bounds = seg_bounds_k.get(sh_k, [(0.0, float(t_rel[-1]) + 1e-3)])
-            ky_50 = np.degrees(wrap_rad(oy[:, sh_k] - oy[:, th_k]))
-            for p_lo, p_hi in bounds:
-                p_mask_full = (t_rel >= p_lo) & (t_rel < p_hi)
-                if not np.any(np.abs(m_out[p_mask_full, sh_k]) > 5.0):
-                    continue
-                in_p_50 = (ts >= p_lo) & (ts < p_hi)
-                st_p = up_stand_50 & in_p_50
-                wk_p = in_p_50 & (obs_mask_50_used[:, sh_k] >= 0.50)
-                if int(np.sum(st_p)) >= 10 and int(np.sum(wk_p)) >= 8:
-                    k_st = float(np.median(ky_50[st_p]))
-                    k_wk = float(np.median(ky_50[wk_p]))
-                    if abs(math.degrees(float(wrap_rad(math.radians(k_wk - k_st))))) > 6.5:
-                        m_out[p_mask_full, sh_k] = 0.0
-                        obs_out[p_mask_full, sh_k] = 0.0
-
-    return m_out, obs_out, mount_shifts
+    return m_out, obs_out, []
 
 
 def _estimate_offline_mounting(
