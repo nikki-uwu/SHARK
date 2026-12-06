@@ -805,11 +805,11 @@ The next Spark scan covered all 5,992,214 frames in 181.98 s. Of 384 KPI rows, 3
 
 ## 2026-12-05 CET - Optical arm anchors in Python replay
 
-The Python viewer now holds the unsupported +11.11° right-arm turn on `085001` and can use optical hand motion between background updates. Both arm heading-error integrals improved over committed Python across the 28 ordinary recordings. The blind test found an earlier left-arm correction and no usable optical match in a 150 s right-arm gap. The frozen research suite passed 62/66, with four arm-output differences against pinned Kotlin goldens. [Research and validation report](results/research/OPTICAL_ARM_ANCHOR_20261205.md)
+The Python viewer now holds the unsupported +11.11 deg right-arm turn on `085001` and can use optical hand motion between background updates. Both arm heading-error integrals improved over committed Python across the 28 ordinary recordings. The blind test found an earlier left-arm correction and no usable optical match in a 150 s right-arm gap. The frozen research suite passed 62/66, with four arm-output differences against pinned Kotlin goldens. [Research and validation report](results/research/OPTICAL_ARM_ANCHOR_20261205.md)
 
 ## 2026-12-05 CET - Optical arm heading on SlimeVR-Server alpha/v1
 
-Ported Python `9d1477e` to server `091b27aec` with the causal Java replay runner in SHARK `079b2bf`. Spark replayed 35 inputs and verified zero steady-state allocations in the measured capture and fusion paths. Across the 28 ordinary recordings, the largest applied arm-heading discrepancy attributable to the port was 0.000019°. [Server port and Spark validation](results/research/OPTICAL_ARM_SERVER_PORT_20261205.md)
+Ported Python `9d1477e` to server `091b27aec` with the causal Java replay runner in SHARK `079b2bf`. Spark replayed 35 inputs and verified zero steady-state allocations in the measured capture and fusion paths. Across the 28 ordinary recordings, the largest applied arm-heading discrepancy attributable to the port was 0.000019 deg. [Server port and Spark validation](results/research/OPTICAL_ARM_SERVER_PORT_20261205.md)
 
 ## 2026-12-06 CET - Offline Reference `ref_v4_1`, Viewer `Reference Inspector`, Equalize Fix & 29/29 Split Rebuild
 
@@ -820,3 +820,9 @@ Ported Python `9d1477e` to server `091b27aec` with the causal Java replay runner
 ## 2026-12-06 CET - Lock Stage 5 Torso Pitch/Roll to Calibrated Gravity (`b3a214ed...`)
 
 Eyeball inspection of Contain (`062454` at `414.75 s`) plus a 29-clip corpus scan revealed that `offline_attachment.py`'s unconstrained straight-stick (`Z=0`) torso pitch/roll fit systematically bent upright torsos backward across 28/29 recordings (`Hip` pitch up to `+22.41 deg`, `Waist` up to `+13.30 deg`, `Chest` down to `-9.98 deg`, and `Hip` roll up to `+55.06 deg` on `095645`). Defaulted `fit_torso_tilt=False` in `tools/offline_attachment.py` (`23/23` tests PASS), restoring exact `ref_v3_2` upright posture (`Contain 414.75 s`: `Hip -0.81`, `Waist -1.42`, `Chest +1.03 deg`; `095645` `Hip Roll +0.96 deg`) while preserving all V4.1 continuous 3D position, reset-continuity, arm, and inspector gains.
+
+## 2026-12-05 to 2026-12-06 CET - Dec 5-6 Rollup: Stage 3 v2 RTS Mounting & Auto Mount Floor Fix
+
+- **Dec 5 (Optical Arm & New Captures):** Landed optical-arm heading commits in SHARK (`9d1477e`, `079b2bf`, `1e3a661`) and `SlimeVR-Server` (`ae1e07ae6`, `091b27aec`, `b79e8ba4a`), and captured new field sessions including Contain (`062454`, added to `etalon/`) and `080559`.
+- **Dec 6 (Offline Reference `ref_v4_1` & Stage 3 v2 RTS Mounting):** Stabilized `ref_v4_1` (`ea61968`, `7c6ac8d`) and upgraded Stage 3 offline mounting (`1e4a30d`) to Cauchy-IRLS RTS trajectories with valgus-free `|m_A - m_B1|` knee-hinge bouts and bilateral planted co-planar torso twist gating, verified `29/29` on Windows + DGX Spark.
+- **Dec 6 (Auto Mount Floor Fix):** Removed the spurious `legTweaks.resetFloorLevel()` call from `ContinuousMountingCalibrator` apply in both Kotlin (`SlimeVR-Server` `alpha/v1 @ feb834a99`) and Python (`shark_py/shark/calib_mounting.py`), leaving floor ownership strictly with Full Reset and Proportions.

@@ -309,7 +309,6 @@ class ContinuousMountingCalibrator:
                 if ex is not None and ex.allow_reset and (not ex.is_computed) and (not ex.has_pos) and ex.send_data and (not ex.is_external_6dof) and (ex.needs_reset or not ex.has_reset_applied): ex.reset_full(href)
             lt, loc = getattr(skeleton, "leg_tweaks", None), getattr(skeleton, "localizer", None)
             if lt is not None:
-                if (loc is None or not getattr(loc, "enabled", False)) and hasattr(lt, "reset_floor_level"): lt.reset_floor_level()
                 if hasattr(lt, "reset_buffer"): lt.reset_buffer()
             if loc is not None and hasattr(loc, "reset"): loc.reset()
         return applied
