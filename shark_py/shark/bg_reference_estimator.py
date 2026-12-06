@@ -3347,7 +3347,8 @@ def bgref_snapshot_for_solve_njit(
     f0 = bg.ingest_i64[BG_I_FIRST_TICK_NS]
     bg.solve_f64[BG_SF_T_NOW_SEC] = (trigger_ns - f0) * 1e-9 if f0 != 0 else 0.0
     bg.solve_f64[BG_SF_LAG_S] = bg.ingest_f64[BG_F_NOMINAL_LAG_S]
-    bg.solve_f64[BG_SF_SOLVE_STRIDE_S] = bg.ingest_f64[BG_F_SOLVE_STRIDE_S]
+    raw_stride = bg.ingest_f64[BG_F_SOLVE_STRIDE_S]
+    bg.solve_f64[BG_SF_SOLVE_STRIDE_S] = max(1.0, raw_stride) if math.isfinite(raw_stride) else STRIDE_S
     bg.solve_u8[BG_SU_WARM_START] = bg.ingest_u8[BG_U_WARM_START]
     bg.solve_u8[BG_SU_USE_CAL_DEBIAS] = bg.ingest_u8[BG_U_USE_CAL_DEBIAS]
     bg.solve_u8[BG_SU_RUN_MOUNTING] = bg.ingest_u8[BG_U_RUN_MOUNTING_PASS]
@@ -4392,7 +4393,8 @@ def bgref_solve_window_njit(bg: BgRefState) -> bool:
     snap_mep = int(bg.solve_i64[BG_SI_MOUNT_EPOCH])
     opt_mask = int(bg.solve_i64[BG_SI_OPTICAL_MASK])
     lag_s = bg.solve_f64[BG_SF_LAG_S]
-    stride_s = bg.solve_f64[BG_SF_SOLVE_STRIDE_S]
+    raw_stride_s = bg.solve_f64[BG_SF_SOLVE_STRIDE_S]
+    stride_s = max(1.0, raw_stride_s) if math.isfinite(raw_stride_s) else STRIDE_S
     # Snapshot persistent priors into working snap slots (Group B only)
     snap_ex = bg.solve_f64[BG_SF_LAST_EXITED_T_SEC]
     bg.solve_f64[BG_SF_SNAP_LAST_EXITED_T_SEC] = snap_ex
@@ -5362,12 +5364,15 @@ class BackgroundReferenceEstimator:
         p = getattr(tr, "position", None) or (tr.getPosition() if hasattr(tr, "getPosition") else None); return self._pack_hand_xyz(off, float(p.x), float(p.y), float(p.z)) if p is not None else self._pack_hand_xyz(off, 0.0, 0.0, 0.0)
     def _is_push_due(self, nowNs: int) -> bool:
         return bool(self._ingest_u8[BG_U_PEND_RC_JUMP]) or int(self._ingest_i64[BG_I_LAST_PUSH_NS]) == 0 or (nowNs - int(self._ingest_i64[BG_I_LAST_PUSH_NS])) >= PUSH_INTERVAL_NS
+    def _safe_stride_s(self) -> float:
+        s = self.solveStrideS
+        return max(1.0, s) if math.isfinite(s) else STRIDE_S
     def _maybe_wake_worker(self, nowNs: int, pushed: bool) -> None:
         if pushed:
             if self._workerAnchorNs == 0:
                 self._workerAnchorNs = nowNs
             if self.startBackgroundWorker and self.workerRunning.get():
-                min_stride_ns = int(max(self.solveStrideS, 1.0) * 1e9)
+                min_stride_ns = int(self._safe_stride_s() * 1e9)
                 ref_ns = self._lastSolveStartNs if self._lastSolveStartNs != 0 else self._workerAnchorNs
                 if ref_ns != 0 and (nowNs - ref_ns) >= min_stride_ns and self._lastUnparkedRefNs != ref_ns:
                     self._lastUnparkedRefNs = ref_ns
@@ -5441,14 +5446,14 @@ class BackgroundReferenceEstimator:
                 ref_ns = self._lastSolveStartNs if self._lastSolveStartNs != 0 else self._workerAnchorNs
                 if now_ns == 0 or ref_ns == 0 or end_seq <= last_end_seq or (end_seq - floor_seq) < 25:
                     self._workerWakeEvent.wait(0.2); self._workerWakeEvent.clear(); continue
-                min_stride_ns = int(max(self.solveStrideS, 1.0) * 1e9)
+                min_stride_ns = int(self._safe_stride_s() * 1e9)
                 elapsed_ns = now_ns - ref_ns
                 if elapsed_ns < min_stride_ns:
                     rem_s = min(0.2, (min_stride_ns - elapsed_ns) * 1e-9)
                     self._workerWakeEvent.wait(rem_s); self._workerWakeEvent.clear(); continue
-                self._lastSolveStartNs = now_ns
-                last_end_seq = end_seq
-                self.executeWindowSolve(end_seq, self.currentSimTimeSec(), epoch, True, self.nominalLagS, True)
+                self.executeWindowSolve(end_seq, self.currentSimTimeSec(), epoch, True, self.nominalLagS, True, worker_start_ns=now_ns)
+                if self._lastSolveStartNs == now_ns:
+                    last_end_seq = end_seq
         except Exception as exc: _LOG.warning("[BackgroundReferenceEstimator] Worker loop error: %s", exc)
         finally: self.workerRunning.set(False)
     def solveWindowSyncForReplay(self, nowNs: int, publishDelayS: float = DEFAULT_REPLAY_LATENCY_S) -> bool:
@@ -5471,12 +5476,15 @@ class BackgroundReferenceEstimator:
             self._sync_result_from_pub(dst)
             self.liveResult, self.nextPublishSlotIdx = dst, 1 - self.nextPublishSlotIdx
             return True
-    def executeWindowSolve(self, endSeq: int, tNowSec: float, epoch: int, paced: bool, lagS: float, publishDirect: bool, replayPublishAtNs: int = 0) -> bool:
+    def executeWindowSolve(self, endSeq: int, tNowSec: float, epoch: int, paced: bool, lagS: float, publishDirect: bool, replayPublishAtNs: int = 0, worker_start_ns: int = 0) -> bool:
         if (not self.enabled) or self.pausedForCalibration or self.pausedForTracking or self.hmdStabilizing or self.state is None: return False
         ws_ns = time.perf_counter_ns()
         with self.arenaLock:
             st = self.state
-            if st is None or self.solveEpoch.get() != epoch: return False
+            if st is None or self.arena is None or self.solveEpoch.get() != epoch or (not self.enabled) or self.pausedForCalibration or self.pausedForTracking or self.hmdStabilizing:
+                return False
+            if worker_start_ns != 0:
+                self._lastSolveStartNs = int(worker_start_ns)
             prev_lag = float(self._ingest_f64[BG_F_NOMINAL_LAG_S])
             self._ingest_f64[BG_F_NOMINAL_LAG_S] = float(lagS)
             trig_ns = int(self._ingest_i64[BG_I_LAST_INGEST_NS])
@@ -5523,6 +5531,8 @@ class BackgroundReferenceEstimator:
         return BackgroundReferenceSnapshot(self.enabled, bool(self.workerRunning.get()), self.arena is not None, self.totalAllocatedBytes(), r.valid, int(r.solveSeq), self.solvesCompleted, self.solvesSkippedIdle, self.solvesAborted, self.lastSolveCpuMs, self.lastSolveWallMs, self.lastDutyCycle, rf, rf * 0.02, self.lastPubLagSec, self.currentRc, self.currentMountEpoch, os_, ge, mo)
     def getLastExitedTSecForTest(self) -> float:
         with self.arenaLock: return float(self._solve_f64[BG_SF_LAST_EXITED_T_SEC])
+    def getLastSolveStartNsForTest(self) -> int:
+        return int(self._lastSolveStartNs)
     def readRingAccForTest(self, seq: int, slot: int, out3: Any) -> bool:
         if (a := self.arena) is None or seq < self.validFloorSeq.get() or seq >= self.writeCommitSeq.get() or not (0 <= slot < 9): return False
         o = (seq & RING_MASK) * 27 + slot * 3; out3[:3] = a.ringImuAcc[o : o + 3]; return True

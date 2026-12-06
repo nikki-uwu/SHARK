@@ -645,7 +645,8 @@ def _run_compiled_loop(
     cfg_i64[CFG_I_SKEL_HAS_RH] = skel_has_rh
 
     cfg_f64 = np.zeros(CFG_F_LEN, dtype=np.float64)
-    cfg_f64[CFG_F_BG_STRIDE_S] = float(getattr(mgr.bg_ref, "solveStrideS", getattr(type(mgr.bg_ref), "STRIDE_S", DEFAULT_BG_REF_STRIDE_S)))
+    raw_bg_stride = float(getattr(mgr.bg_ref, "solveStrideS", getattr(type(mgr.bg_ref), "STRIDE_S", DEFAULT_BG_REF_STRIDE_S)))
+    cfg_f64[CFG_F_BG_STRIDE_S] = max(1.0, raw_bg_stride) if math.isfinite(raw_bg_stride) else DEFAULT_BG_REF_STRIDE_S
     if trace_cfg is not None:
         tr_t0, tr_t1, tr_step, _ = trace_cfg
         cfg_f64[CFG_F_TR_T0], cfg_f64[CFG_F_TR_T1], cfg_f64[CFG_F_TR_STEP] = tr_t0, tr_t1, tr_step
