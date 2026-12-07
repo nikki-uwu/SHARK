@@ -939,7 +939,7 @@ def _step_core_njit(dt_s: float, is_gap: bool, is_rc: bool, k9: K9State) -> None
             vb1[0] = abs(ph[1] - f64[K9_F_PPHY]) / clamp(dt_s, 1e-4, 0.15)
         _lpli_reset(False, 9, vb1, 0, t_s, lp_f, lp_t0)
         vyt = (lp_f[1, 241] - 0.35) / 0.50
-        ns[N_SF:, :] = 0.0
+        ns[N_SF:N_TAP_SUPPRESS, :] = 0.0
         dv[D_UA, :] = 0.0
         for k in range(9):
             pk[0, k], pk[1, k] = clamp(max((lp_f[1, 232 + k] - 1.5) / 2.5, vyt), 0.0, 1.0), 0.0
@@ -1582,7 +1582,9 @@ def k9_on_tap_impulse_njit(k9: K9State, slot: int, hold_s: float = 1.5) -> None:
     if not (0 <= slot < 9):
         return
     k9_clear_slot_njit(k9, slot)
-    until_s = k9.f64[K9_F_CLK] + max(0.0, hold_s)
+    if not math.isfinite(hold_s):
+        return
+    until_s = k9.f64[K9_F_CLK] + min(10.0, max(0.0, hold_s))
     if until_s > k9.ns[N_TAP_SUPPRESS, slot]:
         k9.ns[N_TAP_SUPPRESS, slot] = until_s
 

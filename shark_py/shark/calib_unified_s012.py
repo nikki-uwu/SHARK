@@ -4835,9 +4835,9 @@ def resolve_arm_wrist_targets(
                     cand_adpt = (float(lua_a), float(lla_a), float(rms_a), float(sv_a), bool(fl_a), pw_adpt, phi_adpt)
                     adpt_ratio = cand_adpt[1] / max(cand_adpt[0], 1e-6)
                     if (
-                        is_geom_valid(cand_adpt)
+                        (is_valid(cand_adpt) if is_valid(winner) else is_geom_valid(cand_adpt))
                         and (0.62 <= adpt_ratio <= 1.25)
-                        and (cand_adpt[2] <= winner[2] + 0.35)
+                        and (cand_adpt[2] < winner[2] - 1e-4)
                         and all(bool(np.all(np.isfinite(pw))) for pw in cand_adpt[5])
                     ):
                         winner = cand_adpt

@@ -395,6 +395,7 @@ def test_bug2_wave3_recalibration_unpins_stock_035_and_preserves_custom() -> Non
     assert is_custom_calibrated_shoulders_width(ProportionsStatus.CALIBRATED, 0.32) is True
     assert is_custom_calibrated_shoulders_width(ProportionsStatus.CALIBRATED, 0.10) is False
     assert is_custom_calibrated_shoulders_width(ProportionsStatus.CALIBRATED, float("nan")) is False
+    assert is_custom_calibrated_shoulders_width(ProportionsStatus.CALIBRATED, None) is False
     assert is_custom_calibrated_shoulders_width(ProportionsStatus.RAW_DEFAULT, 0.41) is False
 
     # Subject with narrower true shoulders (31.5 cm) recalibrating over a CALIBRATED vrconfig
@@ -492,6 +493,41 @@ def test_bug3_quest_pro_angled_grip_recovers_wrist_and_shoulders_distance() -> N
     assert abs(ua_cm - 31.0) <= 2.0, f"Quest Pro grip biased upperArm={ua_cm:.2f} cm (true 31.0 cm)"
     assert abs(la_cm - 29.0) <= 2.0, f"Quest Pro grip biased lowerArm={la_cm:.2f} cm (true 29.0 cm)"
     assert float(res.arm_rms_cm) <= 2.5, f"Quest Pro grip arm_rms too high: {res.arm_rms_cm:.2f} cm"
+
+    # Negative guard: standard SteamVR Vive wand (-Z_ctrl aligned along forearm, c_vive = (0, h_y, -h_z) / d_hand)
+    # must NOT be shifted or degraded by c_hat grip refinement.
+    bundle_v = fx.generate_ppct_proportional_9t_capture(
+        eye_m=1.70,
+        sh_width_override_m=0.33,
+        sh_dist_override_m=0.105,
+        ua_len_override_m=0.31,
+        la_len_override_m=0.29,
+        include_hands=True,
+    )
+    cap_v = bundle_v.capture
+    c_vive = np.array([0.0, fx.R_RAD_CTRL, -fx.R_AX_CTRL], dtype=np.float64)
+    q_l2c_v = _make_q_la_to_ctrl(c_vive)
+    for i in range(int(cap_v.n_frames)):
+        for q_h_arr, p_h_arr in (
+            (cap_v.hand_rot_l_wxyz, cap_v.hand_pos_l),
+            (cap_v.hand_rot_r_wxyz, cap_v.hand_pos_r),
+        ):
+            qc = q_h_arr[i]
+            ow = qrot_s(float(qc[0]), float(qc[1]), float(qc[2]), float(qc[3]), 0.0, fx.R_RAD_CTRL, -fx.R_AX_CTRL)
+            p_w = p_h_arr[i] + np.array(ow, dtype=np.float64)
+            q_la = qmul_s(float(qc[0]), float(qc[1]), float(qc[2]), float(qc[3]), *half_h)
+            u_in = np.array(qrot_s(*q_la, 0.0, 1.0, 0.0), dtype=np.float64)
+            p_h_arr[i] = p_w - d_hand * u_in
+            q_h_arr[i] = qmul_s(*q_la, *q_l2c_v)
+    res_v = solve_unified_calibration(
+        cap_v.to_capture_input(CaptureInput),
+        SolveConfig(initial_bone_lengths_m=fx.RAW_DEFAULT_BONES_13, fixed_bone_lengths=False),
+    )
+    assert res_v.solved and res_v.arms_solved
+    assert abs(float(res_v.bone_lengths_m[BONE_SHOULDERS_DISTANCE]) * 100.0 - 10.5) <= 1.0
+    assert abs(float(res_v.bone_lengths_m[BONE_UPPER_ARM]) * 100.0 - 31.0) <= 1.0
+    assert abs(float(res_v.bone_lengths_m[BONE_LOWER_ARM]) * 100.0 - 29.0) <= 1.0
+    assert float(res_v.arm_rms_cm) <= 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -609,10 +645,21 @@ def test_bug5_bug6_wave3_mounting_chest_tap_hdtf_and_yaw_reset_seam() -> None:
         assert not hdf.is_slot_damped(2), "Tap-suppressed CHEST slot must NOT be damped"
         hdf.copyEffectiveSlotQuatWxyz(2, out4)
         assert _quat_angle_deg(out4, q_meas_arr) < 0.5, "Tap-suppressed CHEST leaked phiHold tilt offset"
-    # Return chest to upright and step for 0.3 s -> still clean, zero latched tilt!
+    # Return chest to upright, fire a yaw reset (rc: 0 -> 1) while inside the 1.5 s tap-suppression window,
+    # then apply a follow-through chest knock: N_TAP_SUPPRESS must survive is_rc (on_yaw_reset)!
     q_id_arr = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
-    for _ in range(30):
-        hdf.stepDirect(0.01, p_hmd, q_id, [q_id] * 9, a0, fr9, True, True, True, True, None, None, ag9, 0)
+    # Also guard non-finite hold_s (must not poison N_TAP_SUPPRESS with NaN or +inf)
+    ikm.on_tap_impulse(2, hold_s=float("nan"))
+    ikm.on_tap_impulse(2, hold_s=float("inf"))
+    assert math.isfinite(float(hdf.state.ns[10, 2])) and float(hdf.state.ns[10, 2]) <= float(hdf.state.f64[0]) + 10.1
+    hdf.stepDirect(0.01, p_hmd, q_id, [q_id] * 9, a0, fr9, True, True, True, True, None, None, ag9, 1)
+    for _ in range(10):
+        hdf.stepDirect(0.01, p_hmd, q_id, q_knock, a_knock, fr9, True, True, True, True, None, None, ag9, 1)
+        assert not hdf.is_slot_damped(2), "Tap suppression was wiped by is_rc yaw reset"
+        hdf.copyEffectiveSlotQuatWxyz(2, out4)
+        assert _quat_angle_deg(out4, q_meas_arr) < 0.5, "Post-rc follow-through knock leaked phiHold tilt"
+    for _ in range(20):
+        hdf.stepDirect(0.01, p_hmd, q_id, [q_id] * 9, a0, fr9, True, True, True, True, None, None, ag9, 1)
     hdf.copyEffectiveSlotQuatWxyz(2, out4)
     assert not hdf.is_slot_damped(2)
     assert _quat_angle_deg(out4, q_id_arr) < 0.5, f"Residual torso tilt latched after chest tap: {_quat_angle_deg(out4, q_id_arr):.2f} deg"
@@ -642,7 +689,7 @@ def test_bug5_bug6_wave3_mounting_chest_tap_hdtf_and_yaw_reset_seam() -> None:
     )
     assert abs(wrap_deg(ch_yaw_post)) < 0.5, f"CHEST yaw reset expected ~0 deg, got {ch_yaw_post:.2f} deg"
 
-    # 5. Full reset / clear mounting MUST clear yaw_reset_offset_rad back to 0.0!
+    # 5. Full reset / clear mounting / reset mounting MUST all clear yaw_reset_offset_rad back to 0.0!
     body[7].reset_full(head.rot)
     body[8].clear_mounting()
     assert abs(float(body[7]._soa.yaw_reset_offset_rad[body[7]._slot])) < 1e-9
@@ -651,3 +698,11 @@ def test_bug5_bug6_wave3_mounting_chest_tap_hdtf_and_yaw_reset_seam() -> None:
     body[8].reset_yaw(head.rot)
     assert abs(wrap_deg(_quat_yaw_deg(body[7].get_adjusted_rot()))) < 0.5
     assert abs(wrap_deg(_quat_yaw_deg(body[8].get_adjusted_rot()))) < 0.5
+
+    # Re-apply outcome and verify reset_mounting() also clears yaw_reset_offset_rad
+    assert ContinuousMountingCalibrator.applyOutcomeToSkeleton(outcome, skel) == 9
+    assert abs(math.degrees(float(body[7]._soa.yaw_reset_offset_rad[body[7]._slot])) - l_stance_deg) < 1e-6
+    body[7].reset_mounting(head.rot)
+    assert abs(float(body[7]._soa.yaw_reset_offset_rad[body[7]._slot])) < 1e-9
+    body[7].reset_yaw(head.rot)
+    assert abs(wrap_deg(_quat_yaw_deg(body[7].get_adjusted_rot()))) < 0.5
