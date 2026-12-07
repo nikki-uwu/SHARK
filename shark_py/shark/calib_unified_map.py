@@ -91,6 +91,7 @@ from shark_py.shark.calib_unified_types import (
     compute_stance_episodes,
     compute_stand_canonical_mount,
     is_calibrated_prior,
+    is_custom_calibrated_shoulders_width,
     is_live_stand_lock,
     rot_y_batch,
     so3_exp_batch,
@@ -394,6 +395,7 @@ class LaplaceState:
     arm_idx: np.ndarray
     h_data_bb: np.ndarray
     h_data_disp_bb: np.ndarray
+    h_data_disp_ll_bb: np.ndarray
     h_prior_bb: np.ndarray
     h_data_aa: np.ndarray
     h_data_disp_aa: np.ndarray
@@ -1160,10 +1162,8 @@ def build_map_problem(
 
     lb, ub = _build_box_bounds(layout, quarantined, fault_detected_mask, y_floor_hint, y_ref_kin)
     if (
-        is_calibrated_prior(config.prior_status)
-        and init_b.size > BONE_SHOULDERS_WIDTH
-        and math.isfinite(float(init_b[BONE_SHOULDERS_WIDTH]))
-        and float(init_b[BONE_SHOULDERS_WIDTH]) > 0.15
+        init_b.size > BONE_SHOULDERS_WIDTH
+        and is_custom_calibrated_shoulders_width(config.prior_status, float(init_b[BONE_SHOULDERS_WIDTH]))
     ):
         calibrated_w_sh_m = float(init_b[BONE_SHOULDERS_WIDTH])
     else:
@@ -1807,7 +1807,9 @@ def _compute_episode_dof_scale(ep: np.ndarray, n_ep: int, weights: np.ndarray, m
     return max(1.0, min(8.0, dof_scale * t_quant_sq))
 
 
-def compute_block_dispersion_and_autocorr(ctx: MapContext, r0: np.ndarray) -> np.ndarray:
+def compute_block_dispersion_and_autocorr(
+    ctx: MapContext, r0: np.ndarray, include_r2_episode_dof: bool = True
+) -> np.ndarray:
     """Split 7-block residual dispersion + lag-2 Bartlett Newey-West inflation (UCS:10040-10151)."""
     lay = ctx.problem.layout
     r_layout = ctx.r_layout
@@ -1851,11 +1853,19 @@ def compute_block_dispersion_and_autocorr(ctx: MapContext, r0: np.ndarray) -> np
             len_r3 += m_l
         if len_r2l > 0:
             base_l = _finalize_block_inflate(acc_r2l, len_r2l, dof_ratio)
-            ep_scale_l = _compute_episode_dof_scale(ctx.ep_r2_l, ctx.n_ep_r2_l, ctx.coresets.lower_w * ctx.coresets.lower_sp_l, m_l)
+            ep_scale_l = (
+                _compute_episode_dof_scale(ctx.ep_r2_l, ctx.n_ep_r2_l, ctx.coresets.lower_w * ctx.coresets.lower_sp_l, m_l)
+                if include_r2_episode_dof
+                else 1.0
+            )
             inflate[1] = max(1.0, min(12.0, base_l * ep_scale_l))
         if len_r2r > 0:
             base_r = _finalize_block_inflate(acc_r2r, len_r2r, dof_ratio)
-            ep_scale_r = _compute_episode_dof_scale(ctx.ep_r2_r, ctx.n_ep_r2_r, ctx.coresets.lower_w * ctx.coresets.lower_sp_r, m_l)
+            ep_scale_r = (
+                _compute_episode_dof_scale(ctx.ep_r2_r, ctx.n_ep_r2_r, ctx.coresets.lower_w * ctx.coresets.lower_sp_r, m_l)
+                if include_r2_episode_dof
+                else 1.0
+            )
             inflate[2] = max(1.0, min(12.0, base_r * ep_scale_r))
         if len_r6 > 0:
             inflate[3] = _finalize_block_inflate(acc_r6, len_r6, dof_ratio)
@@ -2076,7 +2086,8 @@ def compute_laplace_covariance(
     r0 = np.zeros(lay.n_tot, dtype=np.float64)
     residuals(prob, ctx.fw, x_buf, w_buf, True, BIT_ALL, STAGE_ALL, r0)
 
-    block_inflate = compute_block_dispersion_and_autocorr(ctx, r0)
+    block_inflate = compute_block_dispersion_and_autocorr(ctx, r0, include_r2_episode_dof=True)
+    block_inflate_ll = compute_block_dispersion_and_autocorr(ctx, r0, include_r2_episode_dof=False)
     svf_edge_kappa, svf_edge_inflate = compute_svf_edge_curvature_and_inflate(ctx, r0, x_buf, w_buf)
 
     jac = np.zeros((lay.p_dim, lay.n_tot), dtype=np.float64)
@@ -2094,6 +2105,25 @@ def compute_laplace_covariance(
     ) = central_diff_hessians(
         prob, jac, block_inflate, svf_edge_kappa, svf_edge_inflate, layout.body_idx, layout.arm_idx
     )
+    if (
+        r_layout.r236_len > 0
+        and (abs(block_inflate[1] - block_inflate_ll[1]) > 1e-12 or abs(block_inflate[2] - block_inflate_ll[2]) > 1e-12)
+    ):
+        h_data_disp_ll_bb = h_data_disp_bb.copy()
+        m_l_r2 = lay.m_l
+        m_diff_r2 = max(0, m_l_r2 - 1)
+        r2_len_side = m_l_r2 * 2 + m_diff_r2 * 2
+        ptr_r2 = r_layout.r236_start
+        for side_i, (has_leg, has_foot) in enumerate(((ctx.has_leg_l, ctx.has_foot_l), (ctx.has_leg_r, ctx.has_foot_r))):
+            if not has_leg:
+                continue
+            delta_inf = float(block_inflate[1 + side_i] - block_inflate_ll[1 + side_i])
+            if abs(delta_inf) > 1e-12 and r2_len_side > 0:
+                jb_side = jac[layout.body_idx, ptr_r2 : ptr_r2 + r2_len_side]
+                h_data_disp_ll_bb -= delta_inf * (jb_side @ jb_side.T).ravel()
+            ptr_r2 += r2_len_side + m_l_r2 * (6 if has_foot else 3)
+    else:
+        h_data_disp_ll_bb = h_data_disp_bb
 
     g_cluster_b, g_cluster_a = _accumulate_cluster_scores(ctx, jac, r0)
     active_clusters_b, active_cluster_idx_b, cluster_scale_b = _build_cluster_meat_scales(
@@ -2161,6 +2191,7 @@ def compute_laplace_covariance(
         arm_idx=layout.arm_idx,
         h_data_bb=h_data_bb,
         h_data_disp_bb=h_data_disp_bb,
+        h_data_disp_ll_bb=h_data_disp_ll_bb,
         h_prior_bb=h_prior_bb,
         h_data_aa=h_data_aa,
         h_data_disp_aa=h_data_disp_aa,
@@ -2331,7 +2362,7 @@ def compute_lower_leg_obs_from_laplace(ctx: MapContext, lap: LaplaceState) -> fl
             d_b = lap.g_cluster_b[act_b] @ z_b
             meat_quad = float(np.sum(lap.cluster_scale_b[act_b] * (d_b * d_b)))
         prior_quad = float(z_b @ (lap.h_prior_bb.reshape(p_b, p_b) @ z_b)) + w_up_cond * float(np.sum(z_b[up_sub] ** 2))
-        disp_quad = float(z_b @ (lap.h_data_disp_bb.reshape(p_b, p_b) @ z_b))
+        disp_quad = float(z_b @ (lap.h_data_disp_ll_bb.reshape(p_b, p_b) @ z_b))
         pq = max(0.0, prior_quad)
         var_ll_kin = max(var_naive, meat_quad + pq, max(0.0, disp_quad) + pq)
     else:

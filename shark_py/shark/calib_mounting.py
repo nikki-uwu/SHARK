@@ -354,6 +354,7 @@ class SolveOutcome:
     verifiedRoleSlots: Optional[List[int]] = None
     accelPolarityFaults: List[Any] = field(default_factory=list)
     rawSlotForCanonical: np.ndarray = field(default_factory=lambda: np.arange(MAX_BODY_SLOTS, dtype=np.int32))
+    stanceDyRad: Optional[np.ndarray] = None
 
     @property
     def stand_locked(self) -> bool: return self.standLocked
@@ -391,6 +392,8 @@ class SolveOutcome:
     def accel_polarity_faults(self) -> List[Any]: return self.accelPolarityFaults
     @property
     def raw_slot_for_canonical(self) -> np.ndarray: return self.rawSlotForCanonical
+    @property
+    def stance_dy_rad(self) -> Optional[np.ndarray]: return self.stanceDyRad
 
 
 class ContinuousMountingCalibrator:
@@ -669,6 +672,7 @@ class ContinuousMountingCalibrator:
         mounted_mask = [0]
         raw_map = outcome.rawSlotForCanonical
         end_dr = outcome.endDriftRad
+        st_dy = outcome.stanceDyRad
 
         for c in range(cls.NUM_TRACKERS):
             if rolesSwappedToCanonical:
@@ -684,10 +688,15 @@ class ContinuousMountingCalibrator:
             if bool(outcome.confident[c]) and tr.allow_mounting:
                 drift_c = float(end_dr[c]) if (end_dr is not None and c < len(end_dr)) else 0.0
                 hmd_yaw_eff = world_yaw_stand - drift_c
+                # Preserve calibrated anatomical humeral resting yaw (stance_dy) across yaw resets for upper arms.
+                arm_stance_dy = 0.0
+                if c in (7, 8) and st_dy is not None and c < len(st_dy) and math.isfinite(float(st_dy[c])):
+                    arm_stance_dy = max(-0.7853981633974483, min(0.7853981633974483, float(st_dy[c])))
                 tr.apply_continuous_mounting_from_stand(
                     np.asarray(outcome.qRawStand[c], dtype=np.float64),
                     f32(hmd_yaw_eff),
                     f32(float(outcome.phiRad[c])),
+                    yaw_reset_offset_rad=arm_stance_dy,
                 )
                 mounted_mask[0] |= 1 << target_slot
                 actually_applied += 1
@@ -988,6 +997,7 @@ class ContinuousMountingCalibrator:
             verifiedRoleSlots=[int(v) for v in res.predicted_slots.tolist()],
             accelPolarityFaults=pol_diags,
             rawSlotForCanonical=raw_map,
+            stanceDyRad=np.array(res.stance_dy_rad[: cls.NUM_TRACKERS], dtype=np.float64, copy=True),
         )
 
     @classmethod

@@ -65,6 +65,7 @@ from shark_py.shark.calib_unified_types import (
     active_tree_edges,
     compute_stance_episodes,
     is_calibrated_prior,
+    is_custom_calibrated_shoulders_width,
     is_live_stand_lock,
     quats_to_mats,
     rot_y_batch,
@@ -4560,7 +4561,7 @@ def resolve_arm_wrist_targets(
     rot_y_mat3(phi_ch, ry_ch_l, 0)
     rot_y_mat3(psi_body0 - phi_ch, ry_ch_r, 0)
     grid36 = -math.pi + _TWO_PI * np.arange(36, dtype=np.float64) / 36.0
-    sig_w_sh_cm = 0.25 if is_calibrated_prior(cfg.prior_status) else 7.0
+    sig_w_sh_cm = 0.25 if is_custom_calibrated_shoulders_width(cfg.prior_status, w_sh_n) else 7.0
 
     def is_geom_valid(c: tuple[float, float, float, float, bool, list[np.ndarray], np.ndarray]) -> bool:
         lua, lla, rms_in_cm, _, _, _, phi_arr = c
@@ -4682,6 +4683,8 @@ def resolve_arm_wrist_targets(
             )
             return float(lua), float(lla), float(rms_in_cm), float(sv_ok_cond), bool(flex_ok), pw_per, phi_per
 
+        picked_ctrl_with_rot = False
+        picked_flip_z = False
         if not has_rot:
             cand_opt = eval_cand(False, True, False)
             cand_ctrl = eval_cand(False, False, True)
@@ -4730,11 +4733,114 @@ def resolve_arm_wrist_targets(
                     )
                 )
                 winner = cand_opt if pick_opt else best_ctrl
+            if winner is best_ctrl:
+                picked_ctrl_with_rot = True
+                picked_flip_z = bool(pick_flip)
 
         if not is_geom_valid(winner):
             continue
         if not all(bool(np.all(np.isfinite(pw))) for pw in winner[5]):
             continue
+
+        # Hardware-agnostic ergonomic grip-direction refinement for handheld VR controllers:
+        # controllers with angled pistol grips (e.g. Quest Pro/2/3, Index) pitch +20..35 deg
+        # relative to the Vive-wand (0, +h_y, -h_z) axis, shifting T-pose wrists downward.
+        # Estimate the mirror-symmetric controller-frame forearm direction from winner's rough
+        # elbow kinematics and validate through the same IRLS-GN geometry gate.
+        d_hand = math.hypot(h_y, h_z)
+        if picked_ctrl_with_rot and d_hand > 1e-4:
+            sum_u = np.zeros(3, dtype=np.float64)
+            w_lua_init = float(winner[0])
+            for a_idx, ad in enumerate(group):
+                if ad.r_hand is None or ad.need_reset is None:
+                    continue
+                phi_u = float(winner[6][a_idx])
+                cp, sp = math.cos(phi_u), math.sin(phi_u)
+                ry0 = cp * rt_ua_y0_per[a_idx] + sp * rt_ua_y2_per[a_idx]
+                ry1 = rt_ua_y1_per[a_idx]
+                ry2 = -sp * rt_ua_y0_per[a_idx] + cp * rt_ua_y2_per[a_idx]
+                p_sh = p_sh0_per[a_idx] - d_sh_n * r_ch_y_per[a_idx]
+                vx = (p_sh[:, 0] - w_lua_init * ry0) - ad.p_hand[:, 0]
+                vy = (p_sh[:, 1] - w_lua_init * ry1) - ad.p_hand[:, 1]
+                vz = (p_sh[:, 2] - w_lua_init * ry2) - ad.p_hand[:, 2]
+                vn = np.maximum(np.sqrt(vx * vx + vy * vy + vz * vz), 1e-6)
+                ux, uy, uz = vx / vn, vy / vn, vz / vn
+                rh = ad.r_hand
+                lx = rh[:, 0] * ux + rh[:, 3] * uy + rh[:, 6] * uz
+                ly = rh[:, 1] * ux + rh[:, 4] * uy + rh[:, 7] * uz
+                lz = rh[:, 2] * ux + rh[:, 5] * uy + rh[:, 8] * uz
+                use_neg_z = (~ad.need_reset) if picked_flip_z else ad.need_reset
+                sgn_z = np.where(use_neg_z, 1.0, -1.0)
+                wa = ad.w
+                sum_u[0] += float(np.sum((-ad.sign * lx) * wa))
+                sum_u[1] += float(np.sum(ly * wa))
+                sum_u[2] += float(np.sum((sgn_z * lz) * wa))
+            unorm = float(np.linalg.norm(sum_u))
+            if unorm > 1e-6:
+                c_hat = sum_u / unorm
+                nom_dir = np.array((0.0, h_y / d_hand, -h_z / d_hand), dtype=np.float64)
+                cos_ang = float(np.clip(np.dot(c_hat, nom_dir), -1.0, 1.0))
+                ang_deg = math.degrees(math.acos(cos_ang))
+                if 5.0 <= ang_deg <= 40.0 and c_hat[2] < -0.35:
+                    pw_adpt: list[np.ndarray] = []
+                    phi_adpt = np.empty(n_g, dtype=np.float64)
+                    for a_idx, ad in enumerate(group):
+                        rh = ad.r_hand
+                        use_neg_z = (~ad.need_reset) if picked_flip_z else ad.need_reset
+                        ox = -ad.sign * float(c_hat[0]) * d_hand
+                        oy = float(c_hat[1]) * d_hand
+                        oz = np.where(use_neg_z, float(c_hat[2]) * d_hand, -float(c_hat[2]) * d_hand)
+                        pw = np.empty_like(ad.p_hand)
+                        pw[:, 0] = ad.p_hand[:, 0] + rh[:, 0] * ox + rh[:, 1] * oy + rh[:, 2] * oz
+                        pw[:, 1] = ad.p_hand[:, 1] + rh[:, 3] * ox + rh[:, 4] * oy + rh[:, 5] * oz
+                        pw[:, 2] = ad.p_hand[:, 2] + rh[:, 6] * ox + rh[:, 7] * oy + rh[:, 8] * oz
+                        pw_adpt.append(pw)
+                        phi_adpt[a_idx] = _refine_arm_phi_for_wrist(
+                            pw,
+                            p_sh0_per[a_idx],
+                            r_ch_y_per[a_idx],
+                            rt_ua_y0_per[a_idx],
+                            rt_ua_y1_per[a_idx],
+                            rt_ua_y2_per[a_idx],
+                            ad.w,
+                            sw_per[a_idx],
+                            s1_phi_per[a_idx],
+                            d_sh_n,
+                            l_ua_n,
+                            0.50,
+                            grid36,
+                        )
+                    pw_adpt_a = np.ascontiguousarray(np.concatenate(pw_adpt, axis=0), dtype=np.float64)
+                    lua_a, lla_a, rms_a, sv_a, fl_a = _wrist_irls_gn(
+                        n_g,
+                        total_m,
+                        p_sh0_a,
+                        r_ch_y_a,
+                        r_ch_x_a,
+                        rt_ua_y0_a,
+                        rt_ua_y1_a,
+                        rt_ua_y2_a,
+                        arm_of_obs,
+                        pw_adpt_a,
+                        phi_adpt,
+                        l_ua_n,
+                        l_la_n,
+                        d_sh_n,
+                        w_sh_n,
+                        h_y,
+                        h_z,
+                        False,
+                        sig_w_sh_cm,
+                    )
+                    cand_adpt = (float(lua_a), float(lla_a), float(rms_a), float(sv_a), bool(fl_a), pw_adpt, phi_adpt)
+                    adpt_ratio = cand_adpt[1] / max(cand_adpt[0], 1e-6)
+                    if (
+                        is_geom_valid(cand_adpt)
+                        and (0.62 <= adpt_ratio <= 1.25)
+                        and (cand_adpt[2] <= winner[2] + 0.35)
+                        and all(bool(np.all(np.isfinite(pw))) for pw in cand_adpt[5])
+                    ):
+                        winner = cand_adpt
 
         winner_lua = winner[0]
         for a_idx, ad in enumerate(group):

@@ -85,7 +85,7 @@ _EYE9 = np.tile(np.array((1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0), dtype=np
 R_CUR, R_PREV, R_TRUE, R_EST = 0, 1, 2, 3
 Q_MEAS, Q_EST, Q_DISP = 0, 1, 2
 D_OM, D_PH, D_PO, D_VO, D_PLP, D_P11, D_P12, D_P22, D_RO, D_RH, D_WST, D_UA = range(12)
-N_BAD, N_SF, N_SM, N_SA, N_CM, N_DF, N_DM, N_DA, N_PJ, N_OSC = range(10)
+N_BAD, N_SF, N_SM, N_SA, N_CM, N_DF, N_DM, N_DA, N_PJ, N_OSC, N_TAP_SUPPRESS = range(11)
 B_FRESH, B_OPT, B_UNTR, B_DISP, B_MUTE, B_DZ, B_QACT, B_DAMP = range(8)
 
 # Scalar bank indices for K9State.f64 (6,), K9State.i64 (4,), K9State.u8 (14,)
@@ -154,7 +154,7 @@ class K9State(NamedTuple):
     sm_out: np.ndarray      # (50,) float64
     pk_cur: np.ndarray      # (2, 9) float64
     dob_v: np.ndarray       # (12, 27) float64
-    ns: np.ndarray          # (10, 9) float64
+    ns: np.ndarray          # (11, 9) float64
     nb: np.ndarray          # (8, 9) bool_
     oke: np.ndarray         # (10,) bool_
     pvc7: np.ndarray        # (2, 3) float64
@@ -1147,6 +1147,21 @@ def _step_core_njit(dt_s: float, is_gap: bool, is_rc: bool, k9: K9State) -> None
     for ti in range(tlen):
         k = topo[ti]
         o, ok_v = k * 3, ns[N_OSC, k]
+        if t_s < ns[N_TAP_SUPPRESS, k]:
+            for a in range(3):
+                ia = o + a
+                dv[D_RO, ia] = 0.0
+                dv[D_RH, ia] = 0.0
+                dv[D_PH, ia] = 0.0
+                dv[D_PO, ia] = 0.0
+                dv[D_VO, ia] = 0.0
+                dv[D_PLP, ia] = 0.0
+                qon[ia] = 0.0
+                qhn[ia] = 0.0
+            sn[k] = 1.0
+            if not nb[B_DZ, k]:
+                all_c = False
+            continue
         if k >= 3:
             s_arc = 1.0 + 7.0 * _ss((lp_f[1, 195 + k] - 3.8) / 2.2)
             drok = math.exp(-dt_s / max(0.012, trob / s_arc))
@@ -1347,9 +1362,10 @@ def _step_core_njit(dt_s: float, is_gap: bool, is_rc: bool, k9: K9State) -> None
         k = topo[ti]
         o, mo, hq = k * 3, k * 9, nb[B_QACT, k]
         act = sw if k == 1 else (hla if k == 7 else (hra if k == 8 else True))
-        if nb[B_OPT, k] or (nb[B_DZ, k] and not hq):
-            _set_clean(k, rmat, qbuf, dv, weights, nb, lp_f, 2 if nb[B_OPT, k] else 1)
-            if nb[B_OPT, k]:
+        tap_sup = t_s < ns[N_TAP_SUPPRESS, k]
+        if nb[B_OPT, k] or tap_sup or (nb[B_DZ, k] and not hq):
+            _set_clean(k, rmat, qbuf, dv, weights, nb, lp_f, 2 if (nb[B_OPT, k] or tap_sup) else 1)
+            if nb[B_OPT, k] or tap_sup:
                 nb[B_QACT, k] = False
             continue
         os0, os1, os2 = sx[o] * idt, sx[o + 1] * idt, sx[o + 2] * idt
@@ -1456,6 +1472,7 @@ def k9_reset_njit(k9: K9State) -> None:
     k9.f64[K9_F_MINW] = 1.0
     k9.ns[:, :] = 0.0
     k9.ns[N_BAD, :] = -1e9
+    k9.ns[N_TAP_SUPPRESS, :] = -1e9
     k9.weights[:] = 1.0
     k9.age2[1, :] = MAX_PACKET_AGE_MS
     k9.nb[:, :] = False
@@ -1537,7 +1554,7 @@ def k9_clear_slot_njit(k9: K9State, slot: int) -> None:
     k9.nb[B_DAMP, slot] = False
     k9.nb[B_QACT, slot] = False
     k9.nb[B_MUTE, slot] = False
-    k9.ns[N_SF:, slot] = 0.0
+    k9.ns[N_SF:N_TAP_SUPPRESS, slot] = 0.0
     k9.weights[slot] = 1.0
     k9.ns[N_BAD, slot] = k9.f64[K9_F_CLK]
     k9.qbuf[Q_EST, slot, :] = k9.qbuf[Q_MEAS, slot, :]
@@ -1557,6 +1574,17 @@ def k9_clear_slot_njit(k9: K9State, slot: int) -> None:
     k9.f64[K9_F_MINW] = mw
     k9.i64[K9_I_DAMPED_COUNT] = dc
     k9.i64[K9_I_DAMPED_SLOT] = ws if dc > 0 else -1
+
+
+@njit(nogil=True, cache=True)
+def k9_on_tap_impulse_njit(k9: K9State, slot: int, hold_s: float = 1.5) -> None:
+    """Clear any damped hold on a tapped tracker slot and suppress phiHold latching during tap-reset."""
+    if not (0 <= slot < 9):
+        return
+    k9_clear_slot_njit(k9, slot)
+    until_s = k9.f64[K9_F_CLK] + max(0.0, hold_s)
+    if until_s > k9.ns[N_TAP_SUPPRESS, slot]:
+        k9.ns[N_TAP_SUPPRESS, slot] = until_s
 
 
 @njit(nogil=True, cache=True)
@@ -2004,7 +2032,7 @@ def make_k9_state(enabled: bool = False) -> K9State:
         sm_out=np.zeros(50, dtype=np.float64),
         pk_cur=np.zeros((2, 9), dtype=np.float64),
         dob_v=np.zeros((12, 27), dtype=np.float64),
-        ns=np.zeros((10, 9), dtype=np.float64),
+        ns=np.zeros((11, 9), dtype=np.float64),
         nb=np.zeros((8, 9), dtype=np.bool_),
         oke=np.zeros(10, dtype=np.bool_),
         pvc7=np.zeros((2, 3), dtype=np.float64),
@@ -2109,6 +2137,11 @@ class HighDisturbanceTrackerFilter:
 
     def clear_slot_state(self, slot: int) -> None:
         k9_clear_slot_njit(self.state, int(slot))
+
+    def on_tap_impulse(self, slot: int, hold_s: float = 1.5) -> None:
+        k9_on_tap_impulse_njit(self.state, int(slot), float(hold_s))
+
+    onTapImpulse = on_tap_impulse
 
     def is_slot_damped(self, slot: int) -> bool:
         return bool(k9_is_slot_damped_njit(self.state, int(slot)))
@@ -2474,6 +2507,7 @@ __all__ = [
     "k9_set_paused_tracking_njit",
     "k9_on_unpause_tracking_njit",
     "k9_clear_slot_njit",
+    "k9_on_tap_impulse_njit",
     "k9_is_slot_damped_njit",
     "k9_is_slot_disturbed_njit",
     "k9_get_lying_prob_njit",

@@ -446,6 +446,11 @@ class IkHeadingManager:
         for obj, ns in ((self.accel_polarity, ("on_full_reset", "onFullReset")), (self.otpe, ("on_yaw_reset", "onYawReset")), (self.auto_heading, ("on_yaw_reset", "onYawReset")), (self.bg_ref, ("on_yaw_reset", "onYawReset")), (self.session_shift, ("on_yaw_reset", "onYawReset")), (self.high_disturbance, ("on_yaw_reset", "onYawOrRecenterReset")), (self.online_mounting, ("on_yaw_reset", "onYawOrRecenterPause"))): _cm(obj, ns)
         self.latest_snapshot = self._build_snapshot()
 
+    def on_tap_impulse(self, slot: int, hold_s: float = 1.5) -> None:
+        _cm(self.high_disturbance, ("on_tap_impulse", "onTapImpulse"), int(slot), float(hold_s))
+
+    onTapImpulse = on_tap_impulse
+
     def on_mounting_reset(self, yaw_reset_included: bool = False, *, clear_mounting_result: bool = True, shark_calibrated: bool = False) -> None:
         self._sync_calibrated_mounting_mode(shark_calibrated)
         _cm(self.accel_polarity, ("on_full_reset", "onFullReset")); _cm(self.otpe, ("on_mounting_reset", "onMountingOrFullReset"), self.skeleton)

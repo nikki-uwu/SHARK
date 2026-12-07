@@ -4064,7 +4064,7 @@ def _bgref_run_arm_hmm_njit(
                 if w1 > 0.0: ab_ch1 += 1
                 if glw[LOCW_BIN_SWAP + mm] > 0.5: sb_ch1 += 1
             bg.arena_work_f64[WK_ARM_CH2_STATS + 5 + side] += float(ab_ch1)
-            if not (sb_ch1 >= 2 or (sb_ch1 >= 1 and sb_ch1 >= ab_ch1 and ab_ch1 > 0)):
+            if not (sb_ch1 >= 1 and sb_ch1 >= ab_ch1 and ab_ch1 > 0):
                 ch2_pack = _arm_pack_ch2_njit(bg.snap_t, bg.snap_q3, seg_valid, seg_start, seg_end, seg_dt, ch_h, n_segs, s_seq, asl, sgn * ws, sd, n_ok, filt_f, filt_t, filt_x, bg.arena_hmd_ahf, bg.arena_trk_b, bg.arena_trk_a)
                 m_cur = bg.arena_work_f64[WK_ARM_CH2_M_RAD + side]
                 m_val = bg.arena_work_f64[WK_ARM_CH2_M_VALID + side]
@@ -4127,7 +4127,7 @@ def _bgref_run_arm_hmm_njit(
                 ab += 1
             if glw[LOCW_BIN_SWAP + mm] > 0.5:
                 sb += 1
-        if sb >= 2 or (sb >= 1 and sb >= ab) or (ab == 0 and (not use_ep)):
+        if (sb >= 1 and sb >= ab) or (ab == 0 and (not use_ep)):
             continue
         _arm_circular_hmm_1d_njit(gobs, glw, chain_dhw, chain_ldiff, seg_t0, seg_rc, arm_cand_v, arm_cand_rc, arm_cand_t, side, asl, n_bins, is_fa, use_ep, spt, t_next, use_ws)
         lb0 = -1; lb1 = -1

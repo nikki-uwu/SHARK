@@ -240,6 +240,12 @@ def _default_prior_status() -> Any:
     return ProportionsStatus.RAW_DEFAULT
 
 
+# Untouched SlimeVR stock shouldersWidth default (SkeletonConfigOffsets.SHOULDERS_WIDTH = 0.35 m)
+# and UnifiedCalibrationSolver fallback (DEFAULT_BONES13_M[BONE_SHOULDERS_WIDTH] = 0.36 m).
+STOCK_DEFAULT_SHOULDERS_WIDTH_M: float = 0.35
+DEFAULT_SHOULDERS_WIDTH_TOL_M: float = 0.002
+
+
 def is_calibrated_prior(status: Any) -> bool:
     """Return True if prior_status corresponds to ProportionsStatus.CALIBRATED."""
     return (
@@ -247,6 +253,20 @@ def is_calibrated_prior(status: Any) -> bool:
         or getattr(status, "value", None) == "CALIBRATED"
         or getattr(status, "name", None) == "CALIBRATED"
     )
+
+
+def is_custom_calibrated_shoulders_width(status: Any, shoulders_width_m: float) -> bool:
+    """Return True only when CALIBRATED prior carries a non-default user-measured shouldersWidth."""
+    if not is_calibrated_prior(status):
+        return False
+    w = float(shoulders_width_m)
+    if (not math.isfinite(w)) or w <= 0.15:
+        return False
+    if abs(w - STOCK_DEFAULT_SHOULDERS_WIDTH_M) <= DEFAULT_SHOULDERS_WIDTH_TOL_M:
+        return False
+    if abs(w - float(DEFAULT_BONES13_M[BONE_SHOULDERS_WIDTH])) <= DEFAULT_SHOULDERS_WIDTH_TOL_M:
+        return False
+    return True
 
 
 def is_live_stand_lock(cfg: SolveConfig) -> bool:

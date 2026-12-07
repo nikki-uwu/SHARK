@@ -155,6 +155,7 @@ class TrackerSoA(NamedTuple):
     age_ms: np.ndarray           # (N,) float64
     nom_dt_ms: np.ndarray        # (N,) float64
     sa_yaw_rad: np.ndarray       # (N,) float64
+    yaw_reset_offset_rad: np.ndarray  # (N,) float64 calibrated anatomical resting yaw offset (upper arms)
     imu_yaw_rate_rad_s: np.ndarray  # (N,) float64
     last_ns: np.ndarray          # (N,) int64
     rc: np.ndarray               # (N,) int64
@@ -219,6 +220,7 @@ def make_tracker_soa(n_slots: int = N_SLOTS) -> TrackerSoA:
         age_ms=np.zeros(n, dtype=np.float64),
         nom_dt_ms=np.zeros(n, dtype=np.float64),
         sa_yaw_rad=np.zeros(n, dtype=np.float64),
+        yaw_reset_offset_rad=np.zeros(n, dtype=np.float64),
         imu_yaw_rate_rad_s=np.full(n, _DEFAULT_IMU_YAW_RATE_RAD_S, dtype=np.float64),
         last_ns=np.zeros(n, dtype=np.int64),
         rc=np.zeros(n, dtype=np.int64),
@@ -268,6 +270,7 @@ def _copy_soa_slot(src: TrackerSoA, s0: int, dst: TrackerSoA, s1: int) -> None:
     dst.age_ms[s1] = src.age_ms[s0]
     dst.nom_dt_ms[s1] = src.nom_dt_ms[s0]
     dst.sa_yaw_rad[s1] = src.sa_yaw_rad[s0]
+    dst.yaw_reset_offset_rad[s1] = src.yaw_reset_offset_rad[s0]
     dst.imu_yaw_rate_rad_s[s1] = src.imu_yaw_rate_rad_s[s0]
     dst.last_ns[s1] = src.last_ns[s0]
     dst.rc[s1] = src.rc[s0]
@@ -600,6 +603,7 @@ def tracker_reset_full_njit(trk: TrackerSoA, slot: int, ref_w: float, ref_x: flo
     trk.flags[slot] = np.uint8(int(trk.flags[slot]) & (0xFF ^ F_NEED_RST))
     trk.rc[slot] += 1
     trk.sa_yaw_rad[slot] = 0.0
+    trk.yaw_reset_offset_rad[slot] = 0.0
 
 
 @njit(nogil=True, cache=True)
@@ -614,8 +618,13 @@ def tracker_reset_yaw_njit(trk: TrackerSoA, slot: int, ref_w: float, ref_x: floa
         rw, rx, ry, rz,
         trk.mount_ori[slot, 0], trk.mount_ori[slot, 1], trk.mount_ori[slot, 2], trk.mount_ori[slot, 3],
     )
+    eff_rw, eff_rx, eff_ry, eff_rz = ref_w, ref_x, ref_y, ref_z
+    yr_off = trk.yaw_reset_offset_rad[slot]
+    if abs(yr_off) > 1e-6:
+        ow, ox, oy, oz = qrot_y_s(yr_off)
+        eff_rw, eff_rx, eff_ry, eff_rz = qmul_s(ref_w, ref_x, ref_y, ref_z, ow, ox, oy, oz)
     trk.yaw_fix[slot, 0], trk.yaw_fix[slot, 1], trk.yaw_fix[slot, 2], trk.yaw_fix[slot, 3] = _fix_yaw_slot_s(
-        trk, slot, mw, mx, my, mz, ref_w, ref_x, ref_y, ref_z
+        trk, slot, mw, mx, my, mz, eff_rw, eff_rx, eff_ry, eff_rz
     )
     sw, sx, sy, sz = qmul_s(
         trk.nm_fixes[slot, 0, 0], trk.nm_fixes[slot, 0, 1], trk.nm_fixes[slot, 0, 2], trk.nm_fixes[slot, 0, 3],
@@ -675,6 +684,7 @@ def tracker_reset_mounting_njit(trk: TrackerSoA, slot: int, ref_w: float, ref_x:
     if not is_th and not (arms_mode == 1 and (is_la or is_ra)) and not (arms_mode == 0 and (is_lla or is_rla)):
         yaw -= _PI
     trk.mount_fix[slot, 0], trk.mount_fix[slot, 1], trk.mount_fix[slot, 2], trk.mount_fix[slot, 3] = qrot_y_s(yaw)
+    trk.yaw_reset_offset_rad[slot] = 0.0
     _update_left_fix_slot_njit(trk, slot)
 
 
@@ -683,6 +693,7 @@ def tracker_continuous_mount_njit(
     trk: TrackerSoA, slot: int,
     q_stand_w: float, q_stand_x: float, q_stand_y: float, q_stand_z: float,
     hmd_yaw_rad: float, mount_phi_rad: float,
+    yaw_reset_offset_rad: float = 0.0,
 ) -> None:
     if trk.data_type[slot] != 0:
         return
@@ -728,11 +739,13 @@ def tracker_continuous_mount_njit(
     trk.flags[slot] = np.uint8(int(trk.flags[slot]) & (0xFF ^ F_NEED_RST))
     trk.rc[slot] += 1
     trk.sa_yaw_rad[slot] = 0.0
+    trk.yaw_reset_offset_rad[slot] = yaw_reset_offset_rad if math.isfinite(yaw_reset_offset_rad) else 0.0
 
 
 @njit(nogil=True, cache=True)
 def tracker_clear_mounting_njit(trk: TrackerSoA, slot: int) -> None:
     trk.mount_fix[slot, 0], trk.mount_fix[slot, 1], trk.mount_fix[slot, 2], trk.mount_fix[slot, 3] = 1.0, 0.0, 0.0, 0.0
+    trk.yaw_reset_offset_rad[slot] = 0.0
     _update_left_fix_slot_njit(trk, slot)
 
 
@@ -1334,11 +1347,19 @@ class Tracker:
     def reset_mounting(self, ref_q4: np.ndarray, now_ms: Optional[int] = None) -> None:
         tracker_reset_mounting_njit(self._soa, self._slot, float(ref_q4[0]), float(ref_q4[1]), float(ref_q4[2]), float(ref_q4[3]))
 
-    def apply_continuous_mounting_from_stand(self, q_raw_stand4: np.ndarray, hmd_yaw_stand_rad: float, mount_phi_rad: float, now_ms: Optional[int] = None) -> None:
+    def apply_continuous_mounting_from_stand(
+        self,
+        q_raw_stand4: np.ndarray,
+        hmd_yaw_stand_rad: float,
+        mount_phi_rad: float,
+        now_ms: Optional[int] = None,
+        yaw_reset_offset_rad: float = 0.0,
+    ) -> None:
         tracker_continuous_mount_njit(
             self._soa, self._slot,
             float(q_raw_stand4[0]), float(q_raw_stand4[1]), float(q_raw_stand4[2]), float(q_raw_stand4[3]),
             float(hmd_yaw_stand_rad), float(mount_phi_rad),
+            float(yaw_reset_offset_rad),
         )
         if self.data_type == TrackerDataType.ROTATION and self.stay_aligned is not None and hasattr(self.stay_aligned, "reset"):
             self.stay_aligned.reset()

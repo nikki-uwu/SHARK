@@ -30,6 +30,7 @@ from shark_py.shark.calib_unified_types import (
     BONE_UPPER_CHEST,
     BONE_UPPER_LEG,
     BONE_WAIST,
+    is_custom_calibrated_shoulders_width,
     MAX_BODY_SLOTS,
     NUM_BONES,
     SLOT_L_FOOT,
@@ -1057,7 +1058,7 @@ class PhysicsProportionsCalibrator:
                 diffs.append(mk("upperArmLength", cur_ua, s_ua))
                 diffs.append(mk("lowerArmLength", cur_la, s_la))
                 diffs.append(mk("shouldersDistance", cur_shd, s_shd))
-                if det_before.status != ProportionsStatus.CALIBRATED and abs(s_shw - cur_shw) > 1e-4:
+                if (not is_custom_calibrated_shoulders_width(det_before.status, cur_shw)) and abs(s_shw - cur_shw) > 1e-4:
                     proposed_map[O.SHOULDERS_WIDTH] = f32(s_shw)
                     diffs.append(mk("shouldersWidth", cur_shw, s_shw))
 
@@ -1158,6 +1159,7 @@ class PhysicsProportionsCalibrator:
                 verifiedRoleSlots=[int(v) for v in res.predicted_slots.tolist()],
                 accelPolarityFaults=pol_diags,
                 rawSlotForCanonical=raw_slot_map,
+                stanceDyRad=np.array(res.stance_dy_rad[: self.NUM_TRACKERS], dtype=np.float64, copy=True),
             )
 
             bone_gamma_map = {self.BONE_KEYS_13[j]: float(res.bone_gamma[j]) for j in range(NUM_BONES)}
