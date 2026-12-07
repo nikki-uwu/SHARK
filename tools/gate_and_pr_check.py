@@ -102,7 +102,7 @@ def _check_ascii_and_hygiene(files: list[Path], repo: Path, base_ref: str | None
             else:
                 lines_to_scan = list(enumerate(text.splitlines(), 1))
             for ln_no, ln in lines_to_scan:
-                if (SCRATCH_DIR_TOKEN in ln or SCRATCH_DIR_BS in ln) and "offline_pose_reconstructor" not in rel_norm:
+                if SCRATCH_DIR_TOKEN in ln or SCRATCH_DIR_BS in ln:
                     tag = f"{rel_norm}:{ln_no}" if ln_no else f"{rel_norm}:+diff"
                     scratch_hits.append(tag)
         if "server/core/src/main/" in rel_norm and p.suffix.lower() in (".kt", ".java"):

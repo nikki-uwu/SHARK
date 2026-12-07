@@ -26,6 +26,7 @@ from shark_py.io.slimebin_feeder import (
     SB_I64_T0_NS, allocate_live_pose_out, build_slimebin_arrays,
     load_slimebin, lookup_seg_psi_njit, write_live_pose_bulk,
 )
+from shark_py.shark.analytical_smooth_spine import SP_U8_ENABLED
 from shark_py.shark.auto_heading_recovery import (
     AHR_B_CAL_EDGE_LOCKED, AHR_B_SVF_MASK,
     AHR_F_CAL_AC_RMS, AHR_F_CAL_CH_INFO, AHR_F_CAL_CH_YAW, AHR_F_ELAPSED_SINCE_RESET_S,
@@ -34,7 +35,7 @@ from shark_py.shark.auto_heading_recovery import (
     AHR_I_PREP_EN25, AHR_I_RECENTER_EPOCH, AHR_I_RESET_EPOCH, AHR_I_RING5_N, AHR_I_RING5_W,
     AHR_META_DROP_MASK_BITS, AHR_META_EFF_T, AHR_META_EQ_EPOCH, AHR_META_LEN,
     AHR_META_RECENTER_EPOCH, AHR_META_RESET_EPOCH, AHR_META_WS_CRC64,
-    AHR_U_CAL_CH_LOCKED, AHR_U_CAL_LOCKED, AHR_U_LAST_SVF_BAND_OK, AHR_U_RECENT_POSTURE_HOLD,
+    AHR_U_CAL_CH_LOCKED, AHR_U_CAL_LOCKED, AHR_U_ENABLED, AHR_U_LAST_SVF_BAND_OK, AHR_U_RECENT_POSTURE_HOLD,
     CAL_WINDOW_MAX_S, MIN_EDGE_INFO, RING_5HZ_CAP,
     ahr_bump_eq_epoch_njit, ahr_finish_infer_njit, ahr_prepare_infer_njit,
 )
@@ -44,6 +45,7 @@ from shark_py.shark.bg_reference_estimator import (
     bgref_set_frozen_online_strap_njit,
     bgref_snapshot_for_solve_njit, bgref_solve_window_njit,
 )
+from shark_py.shark.high_disturbance_filter import K9_U_ENABLED
 from shark_py.shark.ik_heading_manager import (
     CFG_F_BG_STRIDE_S, CFG_F_LEN, CFG_F_TR_STEP, CFG_F_TR_T0, CFG_F_TR_T1, CFG_F_YAW_D_BASE,
     CFG_I_ASYNC_SWAP, CFG_I_BG_EN, CFG_I_DUMP_LV2, CFG_I_ENFORCE_C, CFG_I_IS_6T, CFG_I_LEN,
@@ -62,17 +64,20 @@ from shark_py.shark.ik_heading_manager import (
 )
 from shark_py.shark.ik_math import hmd_yaw_rad, vertical_yaw_rad_from_mat3
 from shark_py.shark.live_swap_monitor import (
-    SW_U8_ACTIVE_ALERT, SW_U8_CLEAR_ALERT_PENDING, live_swap_snapshot_njit,
+    SW_I64_MIN_DT_NS, SW_U8_ACTIVE_ALERT, SW_U8_CLEAR_ALERT_PENDING, live_swap_snapshot_njit,
 )
+from shark_py.shark.online_mounting import OM_U8_ENABLED
 from shark_py.shark.otpe import (
+    U_ENABLED as OTPE_U_ENABLED,
     otpe_copy_heading_snapshot_njit, otpe_copy_online_strap_snapshot_njit,
     otpe_get_expected_eye_height_njit, otpe_get_online_strap_version_njit,
     otpe_is_torso_leg_all_green_njit,
 )
-from shark_py.shark.seated_lying_drift import seated_drift_feed_svf_njit
+from shark_py.shark.seated_lying_drift import SD_U8_ENABLED, seated_drift_feed_svf_njit
+from shark_py.shark.session_shift_detector import SH_U8_ENABLED
 from shark_py.slimevr.human_skeleton import HumanSkeleton, SkeletonConfigOffsets, SkeletonConfigToggles
 from shark_py.slimevr.leg_tweaks import LT_F64_FLOOR_LEVEL, LegTweaks, LegTweaksConfig
-from shark_py.slimevr.math_quat import RAD_TO_DEG, f32, qto_mat3_s, wrap_deg
+from shark_py.slimevr.math_quat import DEG_TO_RAD, RAD_TO_DEG, f32, qmul_s, qto_mat3_s, wrap_deg
 from shark_py.slimevr.tracker import (
     NUM_EDGES, NUM_IMUS, SPINE_OUT_DIM, TOTAL_EDGE_SLOTS,
     Tracker, TrackerDataType, TrackerPosition, TrackerStatus,
@@ -613,6 +618,128 @@ class _ReplayWorkers:
             self._t_aux.join()
 
 
+def _disable_shark_bundle(b: Any) -> None:
+    b.ahr.u8[AHR_U_ENABLED] = np.uint8(0)
+    b.om.u8[OM_U8_ENABLED] = np.uint8(0)
+    b.sp.u8[SP_U8_ENABLED] = np.uint8(0)
+    b.k9.u8[K9_U_ENABLED] = np.uint8(0)
+    b.sh.u8[SH_U8_ENABLED] = np.uint8(0)
+    b.sd.u8[SD_U8_ENABLED] = np.uint8(0)
+    b.otpe.u8[OTPE_U_ENABLED] = np.uint8(0)
+    b.sw.i64[SW_I64_MIN_DT_NS] = np.int64(10**15)
+
+
+def _disable_shark_manager(mgr: ReplayIkHeadingManager) -> None:
+    mgr.shark_master_enabled = False
+    mgr.live_swap_dismissed = True
+    mgr.otpe.enabled = False
+    mgr.analytical_spine.enabled = False
+    mgr.high_disturbance.enabled = False
+    mgr.online_mounting.enabled = False
+    _cm(mgr.auto_heading, ("set_enabled", "set_enabled_state", "setEnabledState"), False)
+    _cm(mgr.auto_heading, ("set_seated_drift_enabled", "set_seated_drift_enabled_state", "setSeatedDriftEnabledState"), False)
+    _cm(mgr.bg_ref, ("set_enabled_state", "setEnabledState"), False)
+    if hasattr(mgr.auto_heading, "state"):
+        mgr.auto_heading.state.u8[AHR_U_ENABLED] = np.uint8(0)
+    if hasattr(mgr.online_mounting, "state"):
+        mgr.online_mounting.state.u8[OM_U8_ENABLED] = np.uint8(0)
+    if hasattr(mgr.analytical_spine, "state"):
+        mgr.analytical_spine.state.u8[SP_U8_ENABLED] = np.uint8(0)
+    if hasattr(mgr.high_disturbance, "state"):
+        mgr.high_disturbance.state.u8[K9_U_ENABLED] = np.uint8(0)
+    if hasattr(mgr.session_shift, "state"):
+        mgr.session_shift.state.u8[SH_U8_ENABLED] = np.uint8(0)
+    if hasattr(mgr.otpe, "state"):
+        mgr.otpe.state.u8[OTPE_U_ENABLED] = np.uint8(0)
+
+
+def _bake_stock_ref_alignment(
+    sb: Any,
+    rc0: int,
+    f_start: int,
+    f_last: int,
+    yaw_d: Sequence[float],
+    m_ref_deg: Sequence[float],
+    use_rmo: bool,
+    rmo_rc: int,
+) -> None:
+    """Bake initial Ref yaw (+yaw_d left) and local mount (-m_ref_deg right) into rc0 for Stock Equalize."""
+    rmo_active = bool(use_rmo) and int(rmo_rc) == int(rc0)
+    if rmo_active:
+        for j in range(N_IMU):
+            yr = float(yaw_d[j]) * DEG_TO_RAD
+            lyw, lyy = math.cos(0.5 * yr), math.sin(0.5 * yr)
+            lw, lx, ly, lz = qmul_s(
+                lyw, 0.0, lyy, 0.0,
+                float(sb.rmo_l_wxyz[j, 0]), float(sb.rmo_l_wxyz[j, 1]),
+                float(sb.rmo_l_wxyz[j, 2]), float(sb.rmo_l_wxyz[j, 3]),
+            )
+            n2 = lw * lw + lx * lx + ly * ly + lz * lz
+            inv = (1.0 / math.sqrt(n2)) if n2 > 1e-12 else 1.0
+            sb.rmo_l_wxyz[j, 0] = lw * inv
+            sb.rmo_l_wxyz[j, 1] = lx * inv
+            sb.rmo_l_wxyz[j, 2] = ly * inv
+            sb.rmo_l_wxyz[j, 3] = lz * inv
+            if j < N_MOUNT_SLOTS and abs(float(m_ref_deg[j])) > 1e-7:
+                mr = -float(m_ref_deg[j]) * DEG_TO_RAD
+                rmw, rmy = math.cos(0.5 * mr), math.sin(0.5 * mr)
+                rw, rx, ry, rz = qmul_s(
+                    float(sb.rmo_r_wxyz[j, 0]), float(sb.rmo_r_wxyz[j, 1]),
+                    float(sb.rmo_r_wxyz[j, 2]), float(sb.rmo_r_wxyz[j, 3]),
+                    rmw, 0.0, rmy, 0.0,
+                )
+                n2r = rw * rw + rx * rx + ry * ry + rz * rz
+                invr = (1.0 / math.sqrt(n2r)) if n2r > 1e-12 else 1.0
+                sb.rmo_r_wxyz[j, 0] = rw * invr
+                sb.rmo_r_wxyz[j, 1] = rx * invr
+                sb.rmo_r_wxyz[j, 2] = ry * invr
+                sb.rmo_r_wxyz[j, 3] = rz * invr
+        return
+
+    rc_slice = sb.rc[f_start : f_last + 1]
+    rel_idx = np.flatnonzero(rc_slice == int(rc0))
+    if rel_idx.size == 0:
+        return
+    f_idx = rel_idx + int(f_start)
+    for j in range(N_IMU):
+        yr = float(yaw_d[j]) * DEG_TO_RAD
+        mr = (-float(m_ref_deg[j]) * DEG_TO_RAD) if j < N_MOUNT_SLOTS else 0.0
+        if abs(yr) <= 1e-7 and abs(mr) <= 1e-7:
+            continue
+        q = sb.imu_adj_q[f_idx, j, :].astype(np.float64)
+        w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+        n = np.sqrt(w * w + x * x + y * y + z * z)
+        good = np.isfinite(n) & (n > 1e-6)
+        if not bool(np.any(good)):
+            continue
+        inv_n = np.where(good, 1.0 / np.maximum(n, 1e-12), 0.0)
+        w, x, y, z = w * inv_n, x * inv_n, y * inv_n, z * inv_n
+        if abs(yr) > 1e-7:
+            cw, cy = math.cos(0.5 * yr), math.sin(0.5 * yr)
+            w, x, y, z = (
+                cw * w - cy * y,
+                cw * x + cy * z,
+                cw * y + cy * w,
+                cw * z - cy * x,
+            )
+        if abs(mr) > 1e-7:
+            mw, my = math.cos(0.5 * mr), math.sin(0.5 * mr)
+            w, x, y, z = (
+                w * mw - y * my,
+                x * mw - z * my,
+                y * mw + w * my,
+                z * mw + x * my,
+            )
+        n2 = np.sqrt(w * w + x * x + y * y + z * z)
+        inv2 = np.where(good & np.isfinite(n2) & (n2 > 1e-12), 1.0 / np.maximum(n2, 1e-12), 0.0)
+        out_q = sb.imu_adj_q[f_idx, j, :].copy()
+        out_q[good, 0] = (w * inv2)[good].astype(np.float32)
+        out_q[good, 1] = (x * inv2)[good].astype(np.float32)
+        out_q[good, 2] = (y * inv2)[good].astype(np.float32)
+        out_q[good, 3] = (z * inv2)[good].astype(np.float32)
+        sb.imu_adj_q[f_idx, j, :] = out_q
+
+
 def _run_compiled_loop(
     *,
     skel: HumanSkeleton, mgr: ReplayIkHeadingManager, sb: Any, out: Any,
@@ -621,12 +748,15 @@ def _run_compiled_loop(
     dump_lv2: bool, trace_cfg: tuple[float, float, float, Path] | None,
     ref_seeded: bool, yaw_d: Sequence[float] | None,
     pre_transitions: Sequence[Any] | None, reset_types: Mapping[int, str],
-    num_threads: int, prof: StageProfile,
+    num_threads: int, prof: StageProfile, shark_enabled: bool = True,
 ) -> dict[str, Any]:
     is_6t = layout == 6
     active_slots = SLOTS_6T if is_6t else SLOTS_9T
-    use_workers = int(num_threads) > 1
+    shark_en = bool(shark_enabled)
+    use_workers = (int(num_threads) > 1) and shark_en
     b = build_pipeline_bundle(skel, mgr)
+    if not shark_en:
+        _disable_shark_bundle(b)
     skel_has_lh = int(b.skel.pos_slot_map[17] >= 0)
     skel_has_rh = int(b.skel.pos_slot_map[18] >= 0)
 
@@ -634,7 +764,7 @@ def _run_compiled_loop(
     cfg_i64[CFG_I_IS_6T] = 1 if is_6t else 0
     cfg_i64[CFG_I_ENFORCE_C] = 1 if enforce_c else 0
     cfg_i64[CFG_I_LT_EN] = 1 if lt_en else 0
-    cfg_i64[CFG_I_BG_EN] = 1 if bg_en else 0
+    cfg_i64[CFG_I_BG_EN] = 1 if (bg_en and shark_en) else 0
     cfg_i64[CFG_I_DUMP_LV2] = 1 if dump_lv2 else 0
     cfg_i64[CFG_I_TRACE_EN] = 1 if trace_cfg is not None else 0
     cfg_i64[CFG_I_REF_SEEDED] = 1 if ref_seeded else 0
@@ -737,7 +867,9 @@ def _run_compiled_loop(
                     rt = tr.reset_type if tr is not None else reset_types.get(rc_new, "yaw")
                 pa = list(b.ahr.applied_deg.tolist()) if not ref_seeded else None
                 pt_arr = list(mgr.auto_heading.get_combined_target_yaw_deg_copy()) if not ref_seeded else None
-                _dispatch_reset(rt, skel, mgr, bg_en, reset_floor=not ref_seeded)
+                _dispatch_reset(rt, skel, mgr, bg_en and shark_en, reset_floor=not ref_seeded)
+                if not shark_en:
+                    _disable_shark_bundle(b)
                 last_online_strap_ver = -1
                 cur_swap_active = bool(b.sw.u8[SW_U8_ACTIVE_ALERT])
                 if bg_en:
@@ -804,6 +936,8 @@ def _run_compiled_loop(
                 run_i64[RUN_I_BG_HAS_PENDING] = 0
 
             elif evt == EVT_SWAP_EVAL:
+                if not shark_en:
+                    continue
                 prof.tic("live_swap")
                 cur_oi = int(run_i64[RUN_I_OUT_IDX])
                 floor_y = float(b.lt.f64[LT_F64_FLOOR_LEVEL]) if lt_en else 0.0
@@ -835,6 +969,8 @@ def _run_compiled_loop(
                 prof.toc("live_swap")
 
             elif evt == EVT_AH_TINYORI:
+                if not shark_en:
+                    continue
                 prof.tic("ah_inference")
                 eh = float(otpe_get_expected_eye_height_njit(b.otpe))
                 need = int(ahr_prepare_infer_njit(b.ahr, eh, True, ws_q, ws_v, ws_meta))
@@ -964,7 +1100,7 @@ class EtalonReplayConfig:
     max_frames: int | None = None; end_time_s: float | None = None; bg_ref_enabled: bool = True
     bg_ref_lag_s: float = DEFAULT_BG_REF_LAG_S; bg_ref_latency_s: float = DEFAULT_BG_REF_LATENCY_S
     profile_stages: bool = True; use_memmap: bool = True; server_version: str = "shark_py"
-    num_threads: int = 3; calibrated_mounting_mode: bool = False
+    num_threads: int = 3; calibrated_mounting_mode: bool = False; shark_enabled: bool = True
 
 
 def _resolve_trace(cfg: EtalonReplayConfig) -> tuple[float, float, float, Path] | None:
@@ -1002,16 +1138,17 @@ def run_etalon_replay(config: EtalonReplayConfig, *, profile: StageProfile | Non
             enf_c, rigid_pip = apply_meta_skeleton_config(skel, meta, leg_tweaks_enabled=lt_en)
             mgr = ReplayIkHeadingManager(skel)
             strap, ah, pg, sp, om, bg = mgr.otpe, mgr.auto_heading, mgr.high_disturbance, mgr.analytical_spine, mgr.online_mounting, mgr.bg_ref
-            bg_en = bool(config.bg_ref_enabled)
+            shark_en = bool(config.shark_enabled)
+            bg_en = bool(config.bg_ref_enabled) and shark_en
             _cm(bg, ("set_enabled_state", "setEnabledState"), bg_en)
             setattr(bg, "nominalLagS", float(config.bg_ref_lag_s))
             _cm(bg, ("set_bone_offsets_from_skeleton", "setBoneOffsetsFromSkeleton"), skel)
-            sp.enabled = rigid_pip
+            sp.enabled = rigid_pip and shark_en
             _cm(strap, ("set_nominal_priors_from_skeleton", "setNominalPriorsFromSkeleton"), skel)
             if is_6t:
                 _cm(strap, ("set_active_topology", "setActiveTopology"), False, False, False)
                 _cm(ah, ("set_active_topology", "set_active_topology_for_test", "setActiveTopologyForTest"), False, False, False)
-            if config.warm_start:
+            if config.warm_start and shark_en:
                 wm, tmp = {}, np.zeros(6)
                 for e in range(N_EDGES):
                     if _cm(strap, ("is_edge_active", "isEdgeActive"), e):
@@ -1019,7 +1156,9 @@ def run_etalon_replay(config: EtalonReplayConfig, *, profile: StageProfile | Non
                         wm[_EDGE_NAMES[e]] = tmp.tolist()
                 _cm(strap, ("load_warm_start", "load_warm_start_double_arrays", "loadWarmStartDoubleArrays"), wm)
             _dispatch_reset("full", skel, mgr, bg_en, reset_floor=False)
-            if config.calibrated_mounting_mode:
+            if not shark_en:
+                _disable_shark_manager(mgr)
+            elif config.calibrated_mounting_mode:
                 _cm(ah, ("set_calibrated_mounting_mode", "setCalibratedMountingMode"), True)
                 _cm(bg, ("set_calibrated_mounting_mode", "setCalibratedMountingMode"), True)
             sb = build_slimebin_arrays(rec, layout=config.layout, f_start=0, f_end=end_f, has_hand_l=pre.any_l_hand_conn, has_hand_r=pre.any_r_hand_conn)
@@ -1034,7 +1173,7 @@ def run_etalon_replay(config: EtalonReplayConfig, *, profile: StageProfile | Non
             enforce_c=enf_c, lt_en=lt_en, bg_en=bg_en, bg_lat=float(config.bg_ref_latency_s),
             dump_lv2=dump_lv2, trace_cfg=trace_cfg, ref_seeded=False, yaw_d=None,
             pre_transitions=pre.transitions, reset_types=rtypes,
-            num_threads=int(config.num_threads), prof=prof,
+            num_threads=int(config.num_threads), prof=prof, shark_enabled=shark_en,
         )
 
         if dump_lv2:
@@ -1070,6 +1209,7 @@ def run_etalon_replay(config: EtalonReplayConfig, *, profile: StageProfile | Non
         }
         root: dict[str, Any] = {
             "recording": sb_path.name, "slimebin_path": str(sb_path.resolve()), "server_version": config.server_version,
+            "shark_enabled": bool(shark_en),
             "capture_server_version": cap_ver, "layout": int(config.layout), "active_slots": list(active_slots),
             "stride": int(config.stride), "n_frames_total": int(pre.n_total), "n_frames_replayed": replayed,
             "duration_s": _round_n(pre.duration_s, 3), "elapsed_s": _round_n(el_s, 3), "fps": _round_n(replayed / max(1e-6, el_s), 1),
@@ -1088,7 +1228,7 @@ def run_etalon_replay(config: EtalonReplayConfig, *, profile: StageProfile | Non
         sp_path = Path(config.dump_status_json_path) if config.dump_status_json_path else (Path(f"{config.dump_live_pose_path}.status.json") if config.dump_live_pose_path else None)
         if sp_path is not None:
             sp_path.parent.mkdir(parents=True, exist_ok=True)
-            sp_path.write_text(json.dumps({**{k: root[k] for k in ("recording", "layout", "stride", "n_frames_replayed", "duration_s", "server_version", "capture_server_version", "summary", "strap_self_id", "online_mounting", "seated_drift", "high_disturbance", "session_shift", "live_swap", "leg_tweaks", "background_reference", "resets", "automount_windows")}, "schema_version": 2}, separators=(",", ":"), allow_nan=False), encoding="utf-8")
+            sp_path.write_text(json.dumps({**{k: root[k] for k in ("recording", "layout", "stride", "n_frames_replayed", "duration_s", "server_version", "shark_enabled", "capture_server_version", "summary", "strap_self_id", "online_mounting", "seated_drift", "high_disturbance", "session_shift", "live_swap", "leg_tweaks", "background_reference", "resets", "automount_windows")}, "schema_version": 2}, separators=(",", ":"), allow_nan=False), encoding="utf-8")
         if config.out_json_path is not None:
             op = Path(config.out_json_path); op.parent.mkdir(parents=True, exist_ok=True)
             op.write_text(json.dumps(root, indent=2, allow_nan=False), encoding="utf-8")
@@ -1214,7 +1354,7 @@ class RefSeededReplayConfig:
     seed_data: dict[str, Any] | None = None; dump_status_json_path: str | Path | None = None; no_leg_tweaks: bool = False
     bg_ref_enabled: bool = True; bg_ref_lag_s: float = DEFAULT_BG_REF_LAG_S; bg_ref_latency_s: float = DEFAULT_BG_REF_LATENCY_S
     max_frames: int | None = None; profile_stages: bool = True; use_memmap: bool = True; server_version: str = "shark_py"
-    num_threads: int = 3
+    num_threads: int = 3; shark_enabled: bool = True
 
 
 def carry_attachment(arrays, recording, seed, f_start):
@@ -1308,22 +1448,36 @@ def run_ref_seeded_replay(config: RefSeededReplayConfig, *, profile: StageProfil
             skel = HumanSkeleton(skel_tr, build_offsets_map(meta))
             if unass_h: setattr(skel, "fallback_trackers_override", unass_h)
             enf_c, rigid_pip = apply_meta_skeleton_config(skel, meta, leg_tweaks_enabled=lt_en)
-            mgr, bg_en = ReplayIkHeadingManager(skel), bool(config.bg_ref_enabled)
+            shark_en = bool(config.shark_enabled)
+            mgr, bg_en = ReplayIkHeadingManager(skel), bool(config.bg_ref_enabled) and shark_en
             _cm(mgr.bg_ref, ("set_enabled_state", "setEnabledState"), bg_en)
             setattr(mgr.bg_ref, "nominalLagS", float(config.bg_ref_lag_s))
             _cm(mgr.bg_ref, ("set_bone_offsets_from_skeleton", "setBoneOffsetsFromSkeleton"), skel)
-            mgr.analytical_spine.enabled = rigid_pip
-            seed_online_from_reference(
-                skel=skel, strap=mgr.otpe, online_mounting=mgr.online_mounting, ah=mgr.auto_heading, spine=mgr.analytical_spine,
-                is_six_tracker=is_6t, yaw_drift_deg=yaw_d, u_hat_ref_9x6=u_ref,
-                u_min_eig_9=_read_f64(seed.get("u_min_eig"), TOTAL_EDGE_SLOTS, 60.0),
-                u_ch_vec_3=_read_f64(seed.get("u_ch_vec"), 3, 0.0),
-                m_ref_deg_9=_read_f64(seed.get("m_ref_deg"), N_IMU, 0.0),
-                stand_hmd_y=float(seed.get("stand_hmd_y", 1.70)),
-                is_upright_start=bool(seed.get("is_upright_start", True)),
-                spine_w_sm=float(seed.get("spine_w_sm", 0.0)),
-                spine_floor_gain=float(seed.get("spine_floor_gain", 1.0)),
-            )
+            mgr.analytical_spine.enabled = rigid_pip and shark_en
+            m_ref_deg = _read_f64(seed.get("m_ref_deg"), N_IMU, 0.0)
+            if shark_en:
+                seed_online_from_reference(
+                    skel=skel, strap=mgr.otpe, online_mounting=mgr.online_mounting, ah=mgr.auto_heading, spine=mgr.analytical_spine,
+                    is_six_tracker=is_6t, yaw_drift_deg=yaw_d, u_hat_ref_9x6=u_ref,
+                    u_min_eig_9=_read_f64(seed.get("u_min_eig"), TOTAL_EDGE_SLOTS, 60.0),
+                    u_ch_vec_3=_read_f64(seed.get("u_ch_vec"), 3, 0.0),
+                    m_ref_deg_9=m_ref_deg,
+                    stand_hmd_y=float(seed.get("stand_hmd_y", 1.70)),
+                    is_upright_start=bool(seed.get("is_upright_start", True)),
+                    spine_w_sm=float(seed.get("spine_w_sm", 0.0)),
+                    spine_floor_gain=float(seed.get("spine_floor_gain", 1.0)),
+                )
+            else:
+                if is_6t:
+                    _cm(mgr.otpe, ("set_active_topology", "setActiveTopology"), False, False, False)
+                    _cm(mgr.auto_heading, ("set_active_topology", "set_active_topology_for_test", "setActiveTopologyForTest"), False, False, False)
+                _disable_shark_manager(mgr)
+                if hasattr(mgr.auto_heading, "state"):
+                    for k in range(N_IMU):
+                        mgr.auto_heading.state.applied_deg[k] = float(yaw_d[k])
+                        mgr.auto_heading.state.applied_rad[k] = float(yaw_d[k]) * DEG_TO_RAD
+                else:
+                    _cm(mgr.auto_heading, ("set_applied_yaw_deg", "set_applied_yaw_deg_for_test", "setAppliedYawDegForTest"), [float(v) for v in yaw_d[:N_IMU]])
             win_rcs = np.unique(rec.records["reset_counter"][f_start : f_last + 1]).tolist()
             rc0 = int(rec.records["reset_counter"][f_start])
             seg_psi_ovr: dict[int, list[float]] = {rc0: cur_psi}
@@ -1338,6 +1492,8 @@ def run_ref_seeded_replay(config: RefSeededReplayConfig, *, profile: StageProfil
                 has_hand_l=any_l, has_hand_r=any_r,
             )
             carry_attachment(sb, rec, seed, f_start)
+            if not shark_en:
+                _bake_stock_ref_alignment(sb, rc0, f_start, f_last, yaw_d, m_ref_deg, use_rmo, rmo_rc)
             out = allocate_live_pose_out(f_last - f_start + 1, enabled=True)
 
         loop_res = _run_compiled_loop(
@@ -1346,7 +1502,7 @@ def run_ref_seeded_replay(config: RefSeededReplayConfig, *, profile: StageProfil
             enforce_c=enf_c, lt_en=lt_en, bg_en=bg_en, bg_lat=float(config.bg_ref_latency_s),
             dump_lv2=True, trace_cfg=None, ref_seeded=True, yaw_d=yaw_d,
             pre_transitions=None, reset_types=rtypes,
-            num_threads=int(config.num_threads), prof=prof,
+            num_threads=int(config.num_threads), prof=prof, shark_enabled=shark_en,
         )
         prof.tic("dump_slimelv2")
         write_live_pose_bulk(dump_path, out, int(out.out_i64[OUT_I64_N_WRITTEN]), layout=layout, stride=1)
@@ -1361,6 +1517,7 @@ def run_ref_seeded_replay(config: RefSeededReplayConfig, *, profile: StageProfil
             "layout": layout, "f_start": f_start, "f_end": f_last, "n_frames_replayed": n_out,
             "t0_max_err_deg": _round_n(t0_err, 4), "raw_mount_override": use_rmo, "raw_mount_override_rc": rmo_rc,
             "psi_updates_midclip": int(loop_res["psi_upd"]), "server_version": config.server_version,
+            "shark_enabled": bool(shark_en),
             "capture_server_version": str(meta.get("serverVersion", "unknown")) if isinstance(meta, Mapping) else "unknown",
             "background_reference": _build_bg_json(bg_en, config.bg_ref_lag_s, config.bg_ref_latency_s, _cm(mgr.bg_ref, ("get_snapshot", "getSnapshot"))),
         }
@@ -1416,7 +1573,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--slimebin", required=True); p.add_argument("--seed-json", default=None); p.add_argument("--events", default=None); p.add_argument("--out", default=None); p.add_argument("--dump-live-pose", default=None); p.add_argument("--dump-status-json", default=None)
     p.add_argument("--trace-window", type=_parse_trace_window_arg, default=None); p.add_argument("--trace-hz", type=float, default=10.0); p.add_argument("--trace-out", default=None); p.add_argument("--no-leg-tweaks", action="store_true"); p.add_argument("--warm-start", action="store_true")
     p.add_argument("--stride", type=int, default=1); p.add_argument("--layout", type=int, choices=(6, 9), default=9); p.add_argument("--max-frames", type=int, default=None); p.add_argument("--end-time-s", type=float, default=None)
-    p.add_argument("--no-bg-ref", action="store_true"); p.add_argument("--bg-ref-lag-s", type=float, default=DEFAULT_BG_REF_LAG_S); p.add_argument("--bg-ref-latency-s", type=float, default=DEFAULT_BG_REF_LATENCY_S); p.add_argument("--no-profile", action="store_true")
+    p.add_argument("--no-bg-ref", action="store_true"); p.add_argument("--no-shark", action="store_true"); p.add_argument("--bg-ref-lag-s", type=float, default=DEFAULT_BG_REF_LAG_S); p.add_argument("--bg-ref-latency-s", type=float, default=DEFAULT_BG_REF_LATENCY_S); p.add_argument("--no-profile", action="store_true")
     p.add_argument("--threads", type=int, default=3)
     return p
 
@@ -1425,10 +1582,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = build_arg_parser(); ns = p.parse_args(argv); prof = StageProfile(enabled=not bool(ns.no_profile))
     if ns.seed_json is not None:
         if ns.dump_live_pose is None: p.error("--dump-live-pose required with --seed-json")
-        res = run_ref_seeded_replay(RefSeededReplayConfig(ns.slimebin, ns.dump_live_pose, seed_json_path=ns.seed_json, dump_status_json_path=ns.dump_status_json, no_leg_tweaks=ns.no_leg_tweaks, bg_ref_enabled=not ns.no_bg_ref, bg_ref_lag_s=ns.bg_ref_lag_s, bg_ref_latency_s=ns.bg_ref_latency_s, max_frames=ns.max_frames, profile_stages=prof.enabled, num_threads=int(ns.threads)), profile=prof)
+        res = run_ref_seeded_replay(RefSeededReplayConfig(ns.slimebin, ns.dump_live_pose, seed_json_path=ns.seed_json, dump_status_json_path=ns.dump_status_json, no_leg_tweaks=ns.no_leg_tweaks, bg_ref_enabled=not ns.no_bg_ref, bg_ref_lag_s=ns.bg_ref_lag_s, bg_ref_latency_s=ns.bg_ref_latency_s, max_frames=ns.max_frames, profile_stages=prof.enabled, num_threads=int(ns.threads), shark_enabled=not ns.no_shark), profile=prof)
         print(f"REF_SEEDED_OK frames={res['n_frames_replayed']} range=[{res['f_start']}..{res['f_end']}] layout={res['layout']}T t0_max_err={res['t0_max_err_deg']:.4f} deg bg_solves={res['background_reference'].get('solves_completed', 0)} wall={res['wall_s']:.2f}s")
     else:
-        res = run_etalon_replay(EtalonReplayConfig(ns.slimebin, events_path=ns.events, out_json_path=ns.out, dump_live_pose_path=ns.dump_live_pose, dump_status_json_path=ns.dump_status_json, trace_window=ns.trace_window, trace_hz=ns.trace_hz, trace_out_path=ns.trace_out, no_leg_tweaks=ns.no_leg_tweaks, warm_start=ns.warm_start, stride=ns.stride, layout=ns.layout, max_frames=ns.max_frames, end_time_s=ns.end_time_s, bg_ref_enabled=not ns.no_bg_ref, bg_ref_lag_s=ns.bg_ref_lag_s, bg_ref_latency_s=ns.bg_ref_latency_s, profile_stages=prof.enabled, num_threads=int(ns.threads)), profile=prof)
+        res = run_etalon_replay(EtalonReplayConfig(ns.slimebin, events_path=ns.events, out_json_path=ns.out, dump_live_pose_path=ns.dump_live_pose, dump_status_json_path=ns.dump_status_json, trace_window=ns.trace_window, trace_hz=ns.trace_hz, trace_out_path=ns.trace_out, no_leg_tweaks=ns.no_leg_tweaks, warm_start=ns.warm_start, stride=ns.stride, layout=ns.layout, max_frames=ns.max_frames, end_time_s=ns.end_time_s, bg_ref_enabled=not ns.no_bg_ref, bg_ref_lag_s=ns.bg_ref_lag_s, bg_ref_latency_s=ns.bg_ref_latency_s, profile_stages=prof.enabled, num_threads=int(ns.threads), shark_enabled=not ns.no_shark), profile=prof)
         sm = res["summary"]
         print(f"ETALON_OK recording={res['recording']} frames={res['n_frames_replayed']} layout={res['layout']}T stride={res['stride']} n_green={sm['final_n_green']}/{sm['final_active_edges']} nans={sm['nan_count']} max_stretch_mm={sm['max_bone_stretch_mm']:.6f} bg_solves={res['background_reference'].get('solves_completed', 0)} fps={res['fps']:.1f} wall={res['elapsed_s']:.2f}s")
     if prof.enabled: print(prof.format_report())

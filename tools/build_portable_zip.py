@@ -36,7 +36,7 @@ import zipfile
 TOOLS_DIR = Path(__file__).resolve().parent
 PROJ_ROOT = TOOLS_DIR.parent
 DEFAULT_SERVER_DIR = PROJ_ROOT.parent / "SlimeVR-Server"
-DEFAULT_CACHE_DIR = PROJ_ROOT / "to_delete" / "electron_linux_cache"
+DEFAULT_CACHE_DIR = PROJ_ROOT / "processing_cache" / "electron_linux_cache"
 
 PORTABLE_MJS = """import { app } from 'electron';
 import { mkdirSync } from 'node:fs';

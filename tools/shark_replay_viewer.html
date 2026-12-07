@@ -681,6 +681,72 @@ select.sel {
   flex-shrink: 0;
 }
 .job-banner.show { display: flex; }
+.job-banner.compiling {
+  background: #fffbeb;
+  border-bottom-color: #fbbf24;
+  color: #92400e;
+}
+.bg-jobs-pill {
+  padding: 2px 7px;
+  border-radius: 10px;
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  border: 1px solid #a5b4fc;
+  background: #eef2ff;
+  color: #3730a3;
+  white-space: nowrap;
+  display: none;
+  cursor: default;
+}
+.bg-jobs-pill.show { display: inline-block; }
+.bg-jobs-pill.compiling {
+  border-color: #f59e0b;
+  background: #fef3c7;
+  color: #92400e;
+}
+.activity-banner {
+  display: none;
+  padding: 4px 10px;
+  background: #eff6ff;
+  border-bottom: 1px solid #93c5fd;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: #1e3a8a;
+  flex-shrink: 0;
+}
+.activity-banner.show { display: flex; }
+.activity-banner.compiling {
+  background: #fffbeb;
+  border-bottom-color: #fbbf24;
+  color: #92400e;
+}
+.activity-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #2563eb;
+  flex-shrink: 0;
+  animation: sharkPulse 1.2s ease-in-out infinite;
+}
+.activity-banner.compiling .activity-dot {
+  background: #d97706;
+}
+.activity-banner.error {
+  background: #fef2f2;
+  border-bottom-color: #fca5a5;
+  color: #991b1b;
+}
+.activity-banner.error .activity-dot {
+  background: #dc2626;
+  animation: none;
+}
+@keyframes sharkPulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1.0; transform: scale(1.1); }
+}
 
 /* --- Plots Stack & Tabs --- */
 .plots-area {
@@ -1437,6 +1503,7 @@ select.sel {
 }
 .hud-tag-ref { color: #38a0e8; font-weight: 700; }
 .hud-tag-on { color: #f26b21; font-weight: 700; }
+.hud-tag-stock { color: #f59e0b; font-weight: 700; }
 .hud-tag-lk { color: #facc15; font-weight: 700; }
 .ah-badge {
   display: inline-block;
@@ -1598,6 +1665,7 @@ select.sel {
         <button class="btn sm" id="btnResimRef" disabled title="Rebuild offline Reference (.ref.npz) for current recording">Resimulate Ref</button>
         <button class="btn sm" id="btnAddComment" disabled title="Add timestamped bookmark/comment at cursor">+ Comment</button>
         <span class="tb-spacer"></span>
+        <span class="bg-jobs-pill" id="bgJobsPill" title=""></span>
         <span class="rec-ctx-pill" id="activeRecPill"></span>
         <span class="status-pill" id="statusPill">IDLE</span>
       </div>
@@ -1606,6 +1674,11 @@ select.sel {
     <div class="job-banner" id="jobBanner">
       <span id="jobText">Running...</span>
       <button class="btn sm danger" id="btnCancelJob">Cancel</button>
+    </div>
+
+    <div class="activity-banner" id="activityBanner">
+      <span class="activity-dot" aria-hidden="true"></span>
+      <span id="activityText"></span>
     </div>
 
     <div class="plots-area">
@@ -1779,7 +1852,8 @@ select.sel {
         <span style="flex:1"></span>
         <label class="v3-chk"><input type="checkbox" id="chkFollowHips" checked>Follow Hips</label>
         <label class="v3-chk" id="lblShowRef" style="color:#38a0e8;"><input type="checkbox" id="chkShowRef" checked>Ref</label>
-        <label class="v3-chk" style="color:#f26b21;"><input type="checkbox" id="chkShowOn" checked>Online</label>
+        <label class="v3-chk" style="color:#f26b21;"><input type="checkbox" id="chkShowOn" checked>SHARK</label>
+        <label class="v3-chk" id="lblShowStock" style="color:#f59e0b;" title="Overlay or switch to pure Stock SlimeVR (SHARK OFF, live Leg Tweaks ON)"><input type="checkbox" id="chkShowStock">Stock (No SHARK)</label>
         <label class="v3-chk" style="color:#cbd5e1;"><input type="checkbox" id="chkShowAxes" checked>Axes</label>
         <label class="v3-chk" style="color:#cbd5e1;"><input type="checkbox" id="chkShowStraps" title="Recorded tracker orientation with estimated strap placement" checked>Straps</label>
         <label class="v3-chk" style="color:#cbd5e1;"><input type="checkbox" id="chkShowHands" checked>Hands</label>
@@ -1789,7 +1863,7 @@ select.sel {
       <canvas id="glCanvas"></canvas>
       <div class="hud-top">
         <div class="hud-card" id="hudTopLeft">
-          <div><span class="hud-tag-ref">REF</span> Blue &nbsp;|&nbsp; <span class="hud-tag-on">ONLINE</span> Orange &nbsp;|&nbsp; <span class="hud-tag-lk">Joint Diff</span> Yellow</div>
+          <div id="hudLegendLine"><span class="hud-tag-ref">REF</span> Blue &nbsp;|&nbsp; <span class="hud-tag-on">SHARK</span> Orange &nbsp;|&nbsp; <span class="hud-tag-lk">Joint Diff</span> Yellow</div>
           <div id="hudTimeLine">t = -- s | Floor Y=0</div>
           <div id="hudKneeLine">L_Knee 3D: -- cm | Lat: -- cm | L_Thigh Elev: -- deg</div>
         </div>
@@ -2006,6 +2080,9 @@ const state = {
 
   visibleTrackers: [true, true, true, true, true, true, true, true, true],
   busy: false,
+  busyLabel: "",
+  busyStartMs: 0,
+  lastActivity: null,
   activeJobId: null,
   isQuit: false,
 
@@ -2033,6 +2110,16 @@ const state = {
   followHips: true,
   showRef: true,
   showOn: true,
+  showStock: false,
+  stockData: null,
+  stockMeta: null,
+  stockSessionKey: null,
+  stockLoading: false,
+  stockStartMs: 0,
+  stockError: "",
+  stockErrorTimer: null,
+  stockSeq: 0,
+  stockAbortCtrl: null,
   showAxes: true,
   showStraps: true,
   showHands: true,
@@ -2061,9 +2148,12 @@ const elAnnList = document.getElementById("annList");
 const elAnnCount = document.getElementById("annCountBadge");
 const elResetBtns = document.getElementById("resetBtns");
 const elActiveRecPill = document.getElementById("activeRecPill");
+const elBgJobsPill = document.getElementById("bgJobsPill");
 const elStatusPill = document.getElementById("statusPill");
 const elJobBanner = document.getElementById("jobBanner");
 const elJobText = document.getElementById("jobText");
+const elActivityBanner = document.getElementById("activityBanner");
+const elActivityText = document.getElementById("activityText");
 const elLegendBar = document.getElementById("legendBar");
 const elErrCanvas = document.getElementById("errCanvas");
 const elHmScroll = document.getElementById("hmScroll");
@@ -2136,6 +2226,7 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("focus", sendHeartbeatOnce);
 
 function stopHeartbeatTransport() {
+  if (typeof stopActivityPolling === "function") stopActivityPolling();
   clearInterval(hbTimer);
   if (hbWorker) {
     try { hbWorker.terminate(); } catch (_) {}
@@ -2802,6 +2893,267 @@ function renderSegmentJumpStrip() {
   elSegJumpStrip.classList.add("show");
 }
 
+let activityPollTimer = null;
+let activityAbortCtrl = null;
+let activityPollInFlight = false;
+
+function formatBgKindShort(kind) {
+  if (kind === "full_replay_py") return "live_py";
+  if (kind === "full_replay") return "live_java";
+  if (kind === "offline_ref") return "ref";
+  if (kind === "offline_ref_blind") return "ref_blind";
+  if (typeof kind === "string" && kind.startsWith("resimulate_ref")) return "resim_ref";
+  return String(kind || "job");
+}
+
+function isNumbaPhaseText(text) {
+  const low = String(text || "").toLowerCase();
+  return low.includes("numba") && (low.includes("compil") || low.includes("wait"));
+}
+
+function renderBgJobsPill(act) {
+  if (!elBgJobsPill) return;
+  const jobs = (act && Array.isArray(act.bg_jobs)) ? act.bg_jobs : [];
+  if (jobs.length === 0) {
+    elBgJobsPill.className = "bg-jobs-pill";
+    elBgJobsPill.textContent = "";
+    elBgJobsPill.title = "";
+    return;
+  }
+  const j0 = jobs[0];
+  const s0 = Math.max(0, Math.floor(Number(j0.elapsed_s) || 0));
+  const summary = `${j0.stem || j0.rec} ${formatBgKindShort(j0.kind)}, ${s0}s`;
+  const extra = jobs.length > 1 ? ` +${jobs.length - 1}` : "";
+  elBgJobsPill.textContent = `BG: ${jobs.length} ${jobs.length === 1 ? "job" : "jobs"} (${summary}${extra})`;
+  const anyCompiling = jobs.some((j) => isNumbaPhaseText(j.phase) || isNumbaPhaseText(j.progress_line));
+  elBgJobsPill.className = anyCompiling ? "bg-jobs-pill show compiling" : "bg-jobs-pill show";
+  elBgJobsPill.title = jobs.map((j) => {
+    const sec = Math.max(0, Math.floor(Number(j.elapsed_s) || 0));
+    const desc = j.phase || j.progress_line || "Running...";
+    return `${j.stem || j.rec} [${formatBgKindShort(j.kind)}] ${sec}s - ${desc}`;
+  }).join("\n");
+}
+
+function formatActivityMessage(act) {
+  const ops = (act && Array.isArray(act.operations)) ? act.operations : [];
+  const op = ops.find((o) => o.kind === "equalize") || ops.find((o) => o.kind === "stock_overlay") || ops[0] || null;
+  if (op) {
+    const sec = Math.max(0, Math.floor(Number(op.elapsed_s) || 0));
+    const phase = String(op.phase || "Working...");
+    const low = phase.toLowerCase();
+    const isCompiling = low.includes("compil") && low.includes("numba");
+    const isWaiting = low.includes("wait") && low.includes("numba");
+    const stem = op.stem || op.rec || "";
+    if (op.kind === "equalize") {
+      const hasWin = typeof op.t_start_s === "number" && typeof op.t_end_s === "number";
+      const winStr = hasWin
+        ? `${op.t_start_s.toFixed(1)}s..${op.t_end_s.toFixed(1)}s${op.full_clip ? ", full clip" : ""}`
+        : "";
+      if (isCompiling) {
+        return {
+          banner: `Compiling Python Numba kernels (first run after code update, ~1-2 min one-time)... [${sec}s]`,
+          pill: `COMPILING NUMBA... [${sec}s]`,
+          compiling: true,
+        };
+      }
+      if (isWaiting) {
+        return {
+          banner: `Equalizing ${stem}${winStr ? " (" + winStr + ")" : ""} - Waiting for Numba compilation... [${sec}s]`,
+          pill: `WAITING NUMBA... [${sec}s]`,
+          compiling: true,
+        };
+      }
+      return {
+        banner: `Equalizing ${stem}${winStr ? " (" + winStr + ")" : ""} - ${phase} [${sec}s]`,
+        pill: `EQUALIZING ${stem} [${sec}s]`,
+        compiling: false,
+      };
+    }
+    if (op.kind === "stock_overlay") {
+      if (isCompiling) {
+        return {
+          banner: `Compiling Python Numba kernels (first run after code update, ~1-2 min one-time)... [${sec}s]`,
+          pill: `COMPILING NUMBA... [${sec}s]`,
+          compiling: true,
+        };
+      }
+      if (isWaiting) {
+        return {
+          banner: `Stock (SHARK OFF) ${stem} - Waiting for Numba compilation... [${sec}s]`,
+          pill: `WAITING NUMBA... [${sec}s]`,
+          compiling: true,
+        };
+      }
+      return {
+        banner: `Stock (SHARK OFF) ${stem} - ${phase} [${sec}s]`,
+        pill: `STOCK ${stem} [${sec}s]`,
+        compiling: false,
+      };
+    }
+    if (isCompiling) {
+      return {
+        banner: `Compiling Python Numba kernels (first run after code update, ~1-2 min one-time)... [${sec}s]`,
+        pill: `COMPILING NUMBA... [${sec}s]`,
+        compiling: true,
+      };
+    }
+    if (isWaiting) {
+      return {
+        banner: `Loading ${stem} - Waiting for Numba compilation... [${sec}s]`,
+        pill: `WAITING NUMBA... [${sec}s]`,
+        compiling: true,
+      };
+    }
+    return {
+      banner: `Loading ${stem} - ${phase} [${sec}s]`,
+      pill: `LOADING ${stem} [${sec}s]`,
+      compiling: false,
+    };
+  }
+  if (state.stockLoading && !state.busy) {
+    const localSec = state.stockStartMs > 0
+      ? Math.max(0, Math.floor((performance.now() - state.stockStartMs) / 1000))
+      : 0;
+    const stem = state.activeRec || "";
+    const lbl = stem ? `Computing Stock (SHARK OFF) ${stem}...` : "Computing Stock (SHARK OFF)...";
+    return {
+      banner: `${lbl} [${localSec}s]`,
+      pill: localSec > 0 ? `STOCK [${localSec}s]` : "STOCK...",
+      compiling: false,
+    };
+  }
+  const localSec = state.busyStartMs > 0
+    ? Math.max(0, Math.floor((performance.now() - state.busyStartMs) / 1000))
+    : 0;
+  const baseLbl = state.busyLabel || "WORKING...";
+  return {
+    banner: `${baseLbl} [${localSec}s]`,
+    pill: localSec > 0 ? `${baseLbl} [${localSec}s]` : baseLbl,
+    compiling: false,
+  };
+}
+
+function renderActivityUI(act) {
+  renderBgJobsPill(act);
+  const ops = (act && Array.isArray(act.operations)) ? act.operations : [];
+  const hasOps = ops.length > 0;
+  if (!state.busy && !state.stockLoading && !hasOps) {
+    if (state.stockError) {
+      if (elActivityBanner && elActivityText) {
+        elActivityText.textContent = state.stockError;
+        elActivityBanner.className = "activity-banner show error";
+      }
+    } else {
+      if (elActivityBanner) {
+        elActivityBanner.className = "activity-banner";
+      }
+      if (elActivityText) elActivityText.textContent = "";
+    }
+    if (!state.activeJobId && !state.isQuit) {
+      updateModePill();
+    }
+    return;
+  }
+  if (state.activeJobId) {
+    // Dedicated jobBanner (with Cancel button) is active; avoid duplicate banners.
+    if (elActivityBanner) elActivityBanner.className = "activity-banner";
+    const jobs = (act && Array.isArray(act.bg_jobs)) ? act.bg_jobs : [];
+    const curJob = jobs.find((j) => j.id === state.activeJobId);
+    if (curJob) {
+      const sec = Math.max(0, Math.floor(Number(curJob.elapsed_s) || 0));
+      const low = String(curJob.phase || curJob.progress_line || "").toLowerCase();
+      if (low.includes("compil") && low.includes("numba")) {
+        elStatusPill.className = "status-pill busy";
+        elStatusPill.textContent = `COMPILING NUMBA... [${sec}s]`;
+        elStatusPill.title = curJob.progress_line || curJob.phase || "";
+      } else if (low.includes("wait") && low.includes("numba")) {
+        elStatusPill.className = "status-pill busy";
+        elStatusPill.textContent = `WAITING NUMBA... [${sec}s]`;
+        elStatusPill.title = curJob.progress_line || curJob.phase || "";
+      }
+    }
+    return;
+  }
+  const msg = formatActivityMessage(act);
+  if (elActivityBanner && elActivityText) {
+    elActivityText.textContent = msg.banner;
+    elActivityBanner.className = msg.compiling ? "activity-banner show compiling" : "activity-banner show";
+  }
+  elStatusPill.className = "status-pill busy";
+  elStatusPill.textContent = msg.pill;
+  elStatusPill.title = msg.banner;
+  if (elEmptyOverlay && elEmptyOverlay.classList.contains("show") && elEmptyMsg) {
+    elEmptyMsg.textContent = msg.banner;
+  }
+}
+
+function stopActivityPolling() {
+  if (activityPollTimer !== null) {
+    clearTimeout(activityPollTimer);
+    activityPollTimer = null;
+  }
+  if (activityAbortCtrl) {
+    try { activityAbortCtrl.abort(); } catch (_) {}
+    activityAbortCtrl = null;
+  }
+  activityPollInFlight = false;
+}
+
+function scheduleNextActivityPoll(delayMs) {
+  if (state.isQuit) return;
+  if (activityPollTimer !== null) {
+    clearTimeout(activityPollTimer);
+  }
+  activityPollTimer = setTimeout(() => {
+    activityPollTimer = null;
+    pollActivityOnce();
+  }, delayMs);
+}
+
+async function pollActivityOnce() {
+  if (state.isQuit || activityPollInFlight) return;
+  activityPollInFlight = true;
+  if (activityAbortCtrl) {
+    try { activityAbortCtrl.abort(); } catch (_) {}
+  }
+  const ac = (typeof AbortController !== "undefined") ? new AbortController() : null;
+  activityAbortCtrl = ac;
+  let act = null;
+  try {
+    const res = await fetch("/api/activity", {
+      method: "GET",
+      cache: "no-store",
+      signal: ac ? ac.signal : undefined,
+    });
+    if (res.ok) {
+      act = await res.json();
+      state.lastActivity = act;
+      renderActivityUI(act);
+    }
+  } catch (_) {
+    if ((state.busy || state.stockLoading) && !state.isQuit) {
+      renderActivityUI(state.lastActivity);
+    }
+  } finally {
+    if (activityAbortCtrl === ac) activityAbortCtrl = null;
+    activityPollInFlight = false;
+  }
+  const hasServerActivity = !!(act && Number(act.active_count) > 0);
+  if (!state.isQuit && (state.busy || state.activeJobId || state.stockLoading || hasServerActivity)) {
+    scheduleNextActivityPoll(1000);
+  }
+}
+
+function startActivityPolling() {
+  if (state.isQuit) return;
+  if (activityPollInFlight) return;
+  if (activityPollTimer !== null) {
+    clearTimeout(activityPollTimer);
+    activityPollTimer = null;
+  }
+  pollActivityOnce();
+}
+
 function setBusy(isBusy, label) {
   state.busy = isBusy;
   const hasData = !!state.data;
@@ -2837,10 +3189,24 @@ function setBusy(isBusy, label) {
   const elSelEngine = document.getElementById("selEngine");
   if (elSelEngine) elSelEngine.disabled = isBusy;
   if (isBusy) {
+    state.busyLabel = label || "WORKING...";
+    state.busyStartMs = performance.now();
     elStatusPill.className = "status-pill busy";
-    elStatusPill.textContent = label || "WORKING...";
+    elStatusPill.textContent = state.busyLabel;
+    renderActivityUI(state.lastActivity);
+    startActivityPolling();
   } else {
-    updateModePill();
+    state.busyLabel = "";
+    state.busyStartMs = 0;
+    if (!state.stockLoading) {
+      if (elActivityBanner) elActivityBanner.className = "activity-banner";
+      if (elActivityText) elActivityText.textContent = "";
+      updateModePill();
+    } else {
+      renderActivityUI(state.lastActivity);
+    }
+    // Refresh once to clear finished ops or keep BG badge accurate; stops if idle.
+    startActivityPolling();
   }
 }
 
@@ -2913,23 +3279,34 @@ function hideEmptyState() {
 
 async function pollJobUntilDone(jobId, onDone, expectedSeq = null) {
   state.activeJobId = jobId;
+  if (elActivityBanner) elActivityBanner.className = "activity-banner";
   elJobBanner.classList.add("show");
+  elJobBanner.classList.remove("compiling");
+  startActivityPolling();
   while (state.activeJobId === jobId && (expectedSeq === null || state.loadSeq === expectedSeq)) {
     try {
       const snap = await apiJson("/api/job/" + encodeURIComponent(jobId));
       if (state.activeJobId !== jobId || (expectedSeq !== null && state.loadSeq !== expectedSeq)) {
         return;
       }
-      elJobText.textContent = `[${snap.kind}] ${snap.elapsed_s.toFixed(1)}s | ${snap.progress_line}`;
+      const isNumbaStep = isNumbaPhaseText(snap.phase) || isNumbaPhaseText(snap.progress_line);
+      elJobBanner.classList.toggle("compiling", isNumbaStep);
+      const sec = Math.max(0, Math.floor(Number(snap.elapsed_s) || 0));
+      const stem = snap.stem || snap.rec || "";
+      const jobMsg = `[${formatBgKindShort(snap.kind)}] ${stem} - ${snap.progress_line} [${sec}s]`;
+      elJobText.textContent = jobMsg;
+      if (elEmptyOverlay && elEmptyOverlay.classList.contains("show") && elEmptyMsg) {
+        elEmptyMsg.textContent = snap.progress_line + ` [${sec}s]`;
+      }
       if (snap.status === "done") {
         state.activeJobId = null;
-        elJobBanner.classList.remove("show");
+        elJobBanner.classList.remove("show", "compiling");
         await onDone();
         return;
       }
       if (snap.status === "error" || snap.status === "cancelled") {
         state.activeJobId = null;
-        elJobBanner.classList.remove("show");
+        elJobBanner.classList.remove("show", "compiling");
         setBusy(false);
         if (snap.status === "error") {
           alert("Job failed: " + (snap.error || "Unknown error"));
@@ -2941,7 +3318,7 @@ async function pollJobUntilDone(jobId, onDone, expectedSeq = null) {
         return;
       }
       state.activeJobId = null;
-      elJobBanner.classList.remove("show");
+      elJobBanner.classList.remove("show", "compiling");
       setBusy(false);
       alert("Job polling error: " + err.message);
       return;
@@ -2955,6 +3332,8 @@ async function loadRecording(rec, opts = {}) {
   if (state.loadAbortCtrl) {
     try { state.loadAbortCtrl.abort(); } catch (_) {}
   }
+  cancelStockOverlayRequest();
+  clearStockError();
   const ac = (typeof AbortController !== "undefined") ? new AbortController() : null;
   state.loadAbortCtrl = ac;
   state.activeJobId = null;
@@ -3013,6 +3392,11 @@ async function loadRecording(rec, opts = {}) {
       state.inspectorData = null;
       state.inspectorSessionKey = null;
       state.inspectorHoverT = null;
+      cancelStockOverlayRequest();
+      clearStockError();
+      state.stockData = null;
+      state.stockMeta = null;
+      state.stockSessionKey = null;
       updateInspectorTabBadge();
       renderInspectorUI();
       setBusy(false);
@@ -3064,9 +3448,14 @@ function applyLoadedSession(sessionKey, meta, views, isOriginal, resetWindow, ma
     state.inspectorSummary = manifest.ref_inspector_summary || null;
   }
   if (prevKey !== sessionKey) {
+    cancelStockOverlayRequest();
+    clearStockError();
     state.inspectorData = null;
     state.inspectorSessionKey = null;
     state.inspectorHoverT = null;
+    state.stockData = null;
+    state.stockMeta = null;
+    state.stockSessionKey = null;
   }
   if (isOriginal) {
     state.originalCache = { sessionKey, meta, data: views, manifest: manifest || null };
@@ -3102,7 +3491,128 @@ function applyLoadedSession(sessionKey, meta, views, isOriginal, resetWindow, ma
   if (state.activePlotTab === "inspector") {
     ensureInspectorLoaded();
   }
+  if (state.showStock) {
+    ensureStockOverlayLoaded(false);
+  }
   renderAll();
+}
+
+function clearStockError() {
+  if (state.stockErrorTimer !== null) {
+    clearTimeout(state.stockErrorTimer);
+    state.stockErrorTimer = null;
+  }
+  state.stockError = "";
+}
+
+function setStockError(msg) {
+  clearStockError();
+  state.stockError = String(msg || "Stock overlay failed");
+  state.stockErrorTimer = setTimeout(() => {
+    state.stockErrorTimer = null;
+    state.stockError = "";
+    renderActivityUI(state.lastActivity);
+    update3DHud();
+    renderAll();
+  }, 10000);
+}
+
+function cancelStockOverlayRequest() {
+  state.stockSeq = (state.stockSeq || 0) + 1;
+  if (state.stockAbortCtrl) {
+    try { state.stockAbortCtrl.abort(); } catch (_) {}
+    state.stockAbortCtrl = null;
+  }
+  state.stockLoading = false;
+  state.stockStartMs = 0;
+}
+
+function updateStockUiState() {
+  update3DHud();
+  renderActivityUI(state.lastActivity);
+}
+
+async function ensureStockOverlayLoaded(forceRefresh = false) {
+  if (!state.showStock || !state.activeRec || !state.data || !state.meta) {
+    cancelStockOverlayRequest();
+    updateStockUiState();
+    return;
+  }
+  const reqSessionKey = state.sessionKey;
+  if (!forceRefresh && state.stockData && state.stockSessionKey === reqSessionKey) {
+    state.stockLoading = false;
+    state.stockStartMs = 0;
+    clearStockError();
+    updateStockUiState();
+    renderAll();
+    return;
+  }
+  const mySeq = (state.stockSeq = (state.stockSeq || 0) + 1);
+  if (state.stockAbortCtrl) {
+    try { state.stockAbortCtrl.abort(); } catch (_) {}
+  }
+  const ac = (typeof AbortController !== "undefined") ? new AbortController() : null;
+  state.stockAbortCtrl = ac;
+  clearStockError();
+  state.stockLoading = true;
+  state.stockStartMs = performance.now();
+  updateStockUiState();
+  if (typeof startActivityPolling === "function") startActivityPolling();
+
+  let aborted = false;
+  try {
+    const isEq = (state.meta.mode === "equalized" && state.meta.eq_info);
+    const eqDur = isEq
+      ? Math.max(1.0, Number(state.meta.eq_info.duration_s) || (Number(state.meta.eq_info.t_end_s) - Number(state.meta.eq_info.t_start_s)))
+      : 300.0;
+    const resp = await apiJson("/api/stock_overlay", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: ac ? ac.signal : undefined,
+      body: JSON.stringify({
+        rec: state.activeRec,
+        mode: isEq ? "equalized" : "original",
+        t_start: isEq ? Number(state.meta.eq_info.t_start_s) : 0.0,
+        duration_s: eqDur,
+        max_hz: state.maxHz,
+        ref_variant: state.refVariant,
+        no_leg_tweaks: false,
+        engine: state.engine || "python",
+        session_key: reqSessionKey,
+      }),
+    });
+    if (mySeq !== state.stockSeq || state.sessionKey !== reqSessionKey || !state.showStock) return;
+    const views = await fetchBinaryBundle(resp.data_url, resp.manifest, resp.total_bytes, ac ? ac.signal : undefined);
+    if (mySeq !== state.stockSeq || state.sessionKey !== reqSessionKey || !state.showStock) return;
+    state.stockData = views;
+    state.stockMeta = resp;
+    state.stockSessionKey = reqSessionKey;
+    clearStockError();
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      aborted = true;
+      return;
+    }
+    if (mySeq !== state.stockSeq) return;
+    const errMsg = (err && err.message) ? err.message : String(err || "Unknown error");
+    console.error("[Stock Overlay] load failed:", err);
+    setStockError("Stock overlay failed: " + errMsg);
+  } finally {
+    if (state.stockAbortCtrl === ac) state.stockAbortCtrl = null;
+    if (mySeq === state.stockSeq) {
+      state.stockLoading = false;
+      state.stockStartMs = 0;
+      if (!aborted && state.lastActivity && Array.isArray(state.lastActivity.operations)) {
+        state.lastActivity = {
+          ...state.lastActivity,
+          operations: state.lastActivity.operations.filter((o) => o && o.kind !== "stock_overlay"),
+        };
+      }
+      updateStockUiState();
+      renderAll();
+      if (typeof pollActivityOnce === "function") pollActivityOnce();
+    }
+  }
 }
 
 async function runEqualize(tStart, durationS) {
@@ -3345,16 +3855,21 @@ function updateLegendValues() {
   if (!state.data || !state.meta) return;
   const idx = state.curIdx;
   const err = state.data.signed_err_deg;
+  const hasStock = !!(state.showStock && state.stockData && state.stockData.stock_signed_err_deg && state.stockData.stock_signed_err_deg.length === err.length);
+  const stErr = hasStock ? state.stockData.stock_signed_err_deg : null;
+  const useStockPrimary = hasStock && !state.showOn;
   const sp = getSlotPresent(state.meta);
   for (let k = 0; k < 9; k++) {
     const el = document.getElementById("legVal" + k);
     if (!el) continue;
     if (!sp[k]) {
       el.textContent = "--";
+      el.style.color = "#475569";
       continue;
     }
-    const v = err[idx * 9 + k];
+    const v = useStockPrimary ? stErr[idx * 9 + k] : err[idx * 9 + k];
     el.textContent = (v >= 0 ? "+" : "") + v.toFixed(1);
+    el.style.color = useStockPrimary ? "#d97706" : "#475569";
   }
 }
 
@@ -3452,6 +3967,9 @@ function drawErrPlot() {
 
   const tArr = state.data.t_s;
   const errArr = state.data.signed_err_deg;
+  const hasStock = !!(state.showStock && state.stockData && state.stockData.stock_signed_err_deg && state.stockData.stock_signed_err_deg.length === errArr.length);
+  const stockErrArr = hasStock ? state.stockData.stock_signed_err_deg : null;
+  const showSharkCurve = state.showOn || !hasStock;
   const t0 = state.viewT0;
   const t1 = state.viewT1;
   const spanT = Math.max(1e-6, t1 - t0);
@@ -3459,16 +3977,23 @@ function drawErrPlot() {
   const iStart = Math.max(0, findIndexForTime(tArr, t0) - 1);
   const iEnd = Math.min(tArr.length - 1, findIndexForTime(tArr, t1) + 1);
 
-  // Auto-scale Y across visible trackers in current window
+  // Auto-scale Y across visible trackers in current window (SHARK + Stock when enabled)
   let yMin = -4.0;
   let yMax = 4.0;
   for (let i = iStart; i <= iEnd; i++) {
     const base = i * 9;
     for (let k = 0; k < 9; k++) {
       if (!state.visibleTrackers[k]) continue;
-      const v = errArr[base + k];
-      if (v < yMin) yMin = v;
-      if (v > yMax) yMax = v;
+      if (showSharkCurve) {
+        const v = errArr[base + k];
+        if (v < yMin) yMin = v;
+        if (v > yMax) yMax = v;
+      }
+      if (hasStock) {
+        const sv = stockErrArr[base + k];
+        if (sv < yMin) yMin = sv;
+        if (sv > yMax) yMax = sv;
+      }
     }
   }
   const padY = Math.max(1.2, (yMax - yMin) * 0.08);
@@ -3609,26 +4134,83 @@ function drawErrPlot() {
   // Draw 9 signed yaw error curves (decimated smoothly if dense)
   const nVis = iEnd - iStart + 1;
   const stride = Math.max(1, Math.floor(nVis / Math.max(400, plotW * 1.5)));
-  for (let k = 0; k < 9; k++) {
-    if (!state.visibleTrackers[k]) continue;
-    const st = TRACKER_STYLES[k];
-    ctx.strokeStyle = st.color;
-    ctx.lineWidth = st.lw;
-    ctx.setLineDash(st.dash);
-    ctx.beginPath();
-    let started = false;
-    for (let i = iStart; i <= iEnd; i += stride) {
-      const px = tx(tArr[i]);
-      const py = ty(errArr[i * 9 + k]);
-      if (!started) { ctx.moveTo(px, py); started = true; }
-      else ctx.lineTo(px, py);
+  if (hasStock) {
+    ctx.save();
+    ctx.strokeStyle = "#f59e0b";
+    ctx.lineWidth = showSharkCurve ? 1.6 : 1.9;
+    ctx.globalAlpha = showSharkCurve ? 0.85 : 1.0;
+    ctx.setLineDash([6, 4]);
+    for (let k = 0; k < 9; k++) {
+      if (!state.visibleTrackers[k]) continue;
+      ctx.beginPath();
+      let started = false;
+      for (let i = iStart; i <= iEnd; i += stride) {
+        const px = tx(tArr[i]);
+        const py = ty(stockErrArr[i * 9 + k]);
+        if (!started) { ctx.moveTo(px, py); started = true; }
+        else ctx.lineTo(px, py);
+      }
+      if ((iEnd - iStart) % stride !== 0) {
+        ctx.lineTo(tx(tArr[iEnd]), ty(stockErrArr[iEnd * 9 + k]));
+      }
+      ctx.stroke();
     }
-    if ((iEnd - iStart) % stride !== 0) {
-      ctx.lineTo(tx(tArr[iEnd]), ty(errArr[iEnd * 9 + k]));
+    ctx.restore();
+  }
+  if (showSharkCurve) {
+    for (let k = 0; k < 9; k++) {
+      if (!state.visibleTrackers[k]) continue;
+      const st = TRACKER_STYLES[k];
+      ctx.strokeStyle = st.color;
+      ctx.lineWidth = st.lw;
+      ctx.setLineDash(st.dash);
+      ctx.beginPath();
+      let started = false;
+      for (let i = iStart; i <= iEnd; i += stride) {
+        const px = tx(tArr[i]);
+        const py = ty(errArr[i * 9 + k]);
+        if (!started) { ctx.moveTo(px, py); started = true; }
+        else ctx.lineTo(px, py);
+      }
+      if ((iEnd - iStart) % stride !== 0) {
+        ctx.lineTo(tx(tArr[iEnd]), ty(errArr[iEnd * 9 + k]));
+      }
+      ctx.stroke();
     }
-    ctx.stroke();
   }
   ctx.setLineDash([]);
+
+  // Compact Stock overlay badge in top-right of yaw plot
+  if (state.showStock) {
+    ctx.save();
+    ctx.font = "bold 10px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
+    let badgeTxt = "--- Stock (No SHARK)";
+    if (state.stockLoading && !hasStock) {
+      badgeTxt = "Stock (No SHARK): computing...";
+    } else if (state.stockError && !hasStock) {
+      badgeTxt = "Stock (No SHARK): failed";
+    } else if (hasStock && state.stockMeta && state.stockMeta.summary && state.stockMeta.summary.overall) {
+      const sMean = state.stockMeta.summary.overall.mean_abs_deg;
+      const shMean = (state.stockMeta.shark_summary && state.stockMeta.shark_summary.overall)
+        ? state.stockMeta.shark_summary.overall.mean_abs_deg : null;
+      badgeTxt = shMean != null
+        ? `--- Stock mean ${sMean.toFixed(1)} deg | SHARK mean ${shMean.toFixed(1)} deg`
+        : `--- Stock (No SHARK) mean ${sMean.toFixed(1)} deg`;
+    }
+    const tw = ctx.measureText(badgeTxt).width;
+    const bx = x0 + plotW - tw - 14;
+    const by = y0 + 5;
+    ctx.fillStyle = "rgba(255, 251, 235, 0.92)";
+    ctx.strokeStyle = "#f59e0b";
+    ctx.lineWidth = 1;
+    ctx.fillRect(bx, by, tw + 10, 16);
+    ctx.strokeRect(bx + 0.5, by + 0.5, tw + 9, 15);
+    ctx.fillStyle = "#b45309";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(badgeTxt, bx + 5, by + 8.5);
+    ctx.restore();
+  }
   ctx.restore();
 
   // Plot frame border
@@ -3987,19 +4569,36 @@ function drawOverview() {
   const tArr = state.data.t_s;
   const err = state.data.signed_err_deg;
 
-  // Envelope of max |err| across 9 trackers
-  ctx.fillStyle = "#cbd5e1";
+  // Envelope of max |err| across 9 trackers (Stock amber behind SHARK slate when enabled)
+  const hasStock = !!(state.showStock && state.stockData && state.stockData.stock_signed_err_deg && state.stockData.stock_signed_err_deg.length === err.length);
+  const stockErr = hasStock ? state.stockData.stock_signed_err_deg : null;
   const bins = Math.min(Math.floor(w), 400);
   const bw = w / bins;
-  for (let b = 0; b < bins; b++) {
-    const i = Math.min(tArr.length - 1, Math.floor((b / bins) * tArr.length));
-    let mx = 0;
-    for (let k = 0; k < 9; k++) {
-      const a = Math.abs(err[i * 9 + k]);
-      if (a > mx) mx = a;
+  if (hasStock) {
+    ctx.fillStyle = "rgba(245, 158, 11, 0.42)";
+    for (let b = 0; b < bins; b++) {
+      const i = Math.min(tArr.length - 1, Math.floor((b / bins) * tArr.length));
+      let mx = 0;
+      for (let k = 0; k < 9; k++) {
+        const a = Math.abs(stockErr[i * 9 + k]);
+        if (a > mx) mx = a;
+      }
+      const bh = clamp(mx / 25.0, 0.05, 1.0) * (h - 4);
+      ctx.fillRect(b * bw, h - bh, Math.max(1, bw), bh);
     }
-    const bh = clamp(mx / 25.0, 0.05, 1.0) * (h - 4);
-    ctx.fillRect(b * bw, h - bh, Math.max(1, bw), bh);
+  }
+  if (state.showOn || !hasStock) {
+    ctx.fillStyle = hasStock ? "rgba(100, 116, 139, 0.65)" : "#cbd5e1";
+    for (let b = 0; b < bins; b++) {
+      const i = Math.min(tArr.length - 1, Math.floor((b / bins) * tArr.length));
+      let mx = 0;
+      for (let k = 0; k < 9; k++) {
+        const a = Math.abs(err[i * 9 + k]);
+        if (a > mx) mx = a;
+      }
+      const bh = clamp(mx / 25.0, 0.05, 1.0) * (h - 4);
+      ctx.fillRect(b * bw, h - bh, Math.max(1, bw), bh);
+    }
   }
 
   // Equalized span highlight
@@ -4127,11 +4726,24 @@ function bindPlotInteractions(canvas, isHeatmap) {
 
     if (!isHeatmap) {
       const err = state.data.signed_err_deg;
+      const hasStock = !!(state.showStock && state.stockData && state.stockData.stock_signed_err_deg && state.stockData.stock_signed_err_deg.length === err.length);
+      const stErr = hasStock ? state.stockData.stock_signed_err_deg : null;
       const lines = [`t = ${tHover.toFixed(2)}s (${fmtMMSS(tHover)})`];
       for (let k = 0; k < 9; k++) {
         if (!state.visibleTrackers[k]) continue;
         const v = err[idx * 9 + k];
-        lines.push(`${trackerShort(k).padEnd(7)} ${(v >= 0 ? "+" : "") + v.toFixed(2)} deg  [${trackerFull(k)}]`);
+        const vStr = (v >= 0 ? "+" : "") + v.toFixed(1);
+        if (hasStock) {
+          const sv = stErr[idx * 9 + k];
+          const svStr = (sv >= 0 ? "+" : "") + sv.toFixed(1);
+          if (state.showOn) {
+            lines.push(`${trackerShort(k).padEnd(7)} SHARK: ${vStr} deg | Stock: ${svStr} deg  [${trackerFull(k)}]`);
+          } else {
+            lines.push(`${trackerShort(k).padEnd(7)} Stock: ${svStr} deg  [${trackerFull(k)}]`);
+          }
+        } else {
+          lines.push(`${trackerShort(k).padEnd(7)} ${(v >= 0 ? "+" : "") + v.toFixed(2)} deg  [${trackerFull(k)}]`);
+        }
       }
       elHoverTip.textContent = lines.join("\n");
     } else if (state.hmLayout) {
@@ -4273,22 +4885,51 @@ function update3DHud() {
   const km = state.data.knee_metrics;
   const gg = state.data.on_global_gate;
   const err = state.data.signed_err_deg;
+  const hasStock = !!(state.showStock && state.stockData && state.stockData.stock_signed_err_deg && state.stockData.stock_signed_err_deg.length === err.length);
+  const stErr = hasStock ? state.stockData.stock_signed_err_deg : null;
+  const stKm = (hasStock && state.stockData.stock_knee_metrics) ? state.stockData.stock_knee_metrics : null;
+
+  const legEl = document.getElementById("hudLegendLine");
+  if (legEl) {
+    const parts = [];
+    if (hasRef && state.showRef) parts.push(`<span class="hud-tag-ref">REF</span> Blue`);
+    if (state.showOn) parts.push(`<span class="hud-tag-on">SHARK</span> Orange`);
+    if (state.showStock) {
+      parts.push(`<span class="hud-tag-stock">STOCK</span> ${state.stockLoading && !hasStock ? "Loading..." : "Amber"}`);
+    }
+    parts.push(`<span class="hud-tag-lk">Joint Diff</span> Yellow`);
+    legEl.innerHTML = parts.join(" &nbsp;|&nbsp; ");
+  }
 
   const modeLbl = (state.viewMode === "avatar" && state.avatarAvailable) ? "Avatar" : "Rig";
   const splitLbl = (!hasRef)
     ? "Live Only"
-    : (state.splitOffset >= 0.025 ? `Split +${state.splitOffset.toFixed(2)}m` : "Overlay 0m");
+    : (state.splitOffset >= 0.025 ? `Split ${state.splitOffset.toFixed(2)}m` : "Overlay 0m");
   document.getElementById("hudTimeLine").textContent =
     `t = ${state.curT.toFixed(2)} s (${fmtMMSS(state.curT)}) | ${modeLbl} | ${splitLbl}`;
-  document.getElementById("hudKneeLine").textContent = hasRef
-    ? `L_Knee 3D: ${km[idx * 3].toFixed(1)} cm | Lat: ${km[idx * 3 + 1].toFixed(1)} cm | L_Thigh Elev: ${km[idx * 3 + 2].toFixed(1)} deg`
-    : `L_Thigh Elev: ${km[idx * 3 + 2].toFixed(1)} deg | No Ref (Online pose only)`;
+  if (hasRef) {
+    if (hasStock && stKm && !state.showOn) {
+      document.getElementById("hudKneeLine").textContent =
+        `Stock L_Knee 3D: ${stKm[idx * 3].toFixed(1)} cm | Lat: ${stKm[idx * 3 + 1].toFixed(1)} cm | L_Thigh Elev: ${stKm[idx * 3 + 2].toFixed(1)} deg`;
+    } else if (hasStock && stKm && state.showOn) {
+      document.getElementById("hudKneeLine").textContent =
+        `L_Knee 3D: SHARK ${km[idx * 3].toFixed(1)} cm | Stock ${stKm[idx * 3].toFixed(1)} cm | L_Thigh Elev: ${km[idx * 3 + 2].toFixed(1)} deg`;
+    } else {
+      document.getElementById("hudKneeLine").textContent =
+        `L_Knee 3D: ${km[idx * 3].toFixed(1)} cm | Lat: ${km[idx * 3 + 1].toFixed(1)} cm | L_Thigh Elev: ${km[idx * 3 + 2].toFixed(1)} deg`;
+    }
+  } else {
+    document.getElementById("hudKneeLine").textContent =
+      `L_Thigh Elev: ${km[idx * 3 + 2].toFixed(1)} deg | No Ref (Online pose only)`;
+  }
 
   const errTitleEl = document.getElementById("hudErrTitle");
   if (errTitleEl) {
-    errTitleEl.innerHTML = hasRef
-      ? "Signed Yaw Error (Online - Ref, deg) &nbsp;|&nbsp; Drag: Orbit &nbsp;|&nbsp; Wheel: Zoom &nbsp;|&nbsp; Right-Drag: XZ Pan"
-      : "Online Applied Yaw (deg, No Ref) &nbsp;|&nbsp; Drag: Orbit &nbsp;|&nbsp; Wheel: Zoom &nbsp;|&nbsp; Right-Drag: XZ Pan";
+    let titleHead = hasRef ? "Signed Yaw Error (SHARK - Ref, deg)" : "SHARK Applied Yaw (deg, No Ref)";
+    if (hasRef && hasStock) {
+      titleHead = state.showOn ? "Signed Yaw Error (SHARK / Stock, deg)" : "Signed Yaw Error (Stock - Ref, deg)";
+    }
+    errTitleEl.innerHTML = titleHead + " &nbsp;|&nbsp; Drag: Orbit &nbsp;|&nbsp; Wheel: Zoom &nbsp;|&nbsp; Right-Drag: XZ Pan";
   }
 
   const ahCode = Math.round(gg[idx * 2 + 1]);
@@ -4313,7 +4954,17 @@ function update3DHud() {
     const col = hasRef
       ? (av >= 8.0 ? "#f87171" : (av >= 3.0 ? "#fbbf24" : "#cbd5e1"))
       : "#cbd5e1";
-    html += `<div title="${trackerFull(k)} [${rawKey}]"><span style="color:#94a3b8;">${trackerShort(k).padEnd(7)}</span> <span style="color:${col};font-weight:700;">${(v >= 0 ? "+" : "") + v.toFixed(1)}</span></div>`;
+    if (hasStock && state.showOn) {
+      const sv = stErr[idx * 9 + k];
+      html += `<div title="${trackerFull(k)} [${rawKey}]"><span style="color:#94a3b8;">${trackerShort(k).padEnd(6)}</span> <span style="color:${col};font-weight:700;">${(v >= 0 ? "+" : "") + v.toFixed(1)}</span><span style="color:#64748b;">/</span><span style="color:#f59e0b;font-weight:700;">${(sv >= 0 ? "+" : "") + sv.toFixed(1)}</span></div>`;
+    } else if (hasStock && !state.showOn) {
+      const sv = stErr[idx * 9 + k];
+      const sav = Math.abs(sv);
+      const scol = hasRef ? (sav >= 8.0 ? "#f87171" : "#f59e0b") : "#f59e0b";
+      html += `<div title="${trackerFull(k)} [${rawKey}]"><span style="color:#94a3b8;">${trackerShort(k).padEnd(7)}</span> <span style="color:${scol};font-weight:700;">${(sv >= 0 ? "+" : "") + sv.toFixed(1)}</span></div>`;
+    } else {
+      html += `<div title="${trackerFull(k)} [${rawKey}]"><span style="color:#94a3b8;">${trackerShort(k).padEnd(7)}</span> <span style="color:${col};font-weight:700;">${(v >= 0 ? "+" : "") + v.toFixed(1)}</span></div>`;
+    }
   }
   grid.innerHTML = html;
 }
@@ -5370,8 +6021,23 @@ document.querySelectorAll("[data-cam]").forEach((btn) => {
   btn.onclick = () => setCameraPreset(btn.getAttribute("data-cam"));
 });
 document.getElementById("chkFollowHips").onchange = (e) => { state.followHips = e.target.checked; render3D(); };
-document.getElementById("chkShowRef").onchange = (e) => { state.showRef = e.target.checked; render3D(); };
-document.getElementById("chkShowOn").onchange = (e) => { state.showOn = e.target.checked; render3D(); };
+document.getElementById("chkShowRef").onchange = (e) => { state.showRef = e.target.checked; render3D(); update3DHud(); };
+document.getElementById("chkShowOn").onchange = (e) => { state.showOn = e.target.checked; renderAll(); };
+document.getElementById("chkShowStock").onchange = (e) => {
+  state.showStock = e.target.checked;
+  if (state.showStock) {
+    clearStockError();
+    ensureStockOverlayLoaded(false);
+  } else {
+    cancelStockOverlayRequest();
+    clearStockError();
+    state.stockData = null;
+    state.stockMeta = null;
+    state.stockSessionKey = null;
+    updateStockUiState();
+  }
+  renderAll();
+};
 document.getElementById("chkShowAxes").onchange = (e) => { state.showAxes = e.target.checked; render3D(); };
 document.getElementById("chkShowStraps").onchange = (e) => { state.showStraps = e.target.checked; render3D(); };
 document.getElementById("chkShowHands").onchange = (e) => { state.showHands = e.target.checked; render3D(); };
@@ -5455,6 +6121,7 @@ requestAnimationFrame(rafLoop);
 refreshRecordings(true).catch((err) => {
   showEmptyState("Failed to connect to local server", err.message, false);
 });
+startActivityPolling();
 </script>
 
 <script type="module">
@@ -5470,6 +6137,7 @@ const UP_Y = new THREE.Vector3(0, 1, 0);
 
 const REF_BLUE_HEX = 0x0072bd;
 const ON_ORANGE_HEX = 0xd95319;
+const STOCK_AMBER_HEX = 0xf59e0b;
 const DIFF_YELLOW_HEX = 0xfacc15;
 
 // Reusable scratch math objects (zero per-frame allocations)
@@ -5688,8 +6356,10 @@ function createPillSprite(label, borderHex, textHex) {
 
 const refFloorRing = createFloorRing(REF_BLUE_HEX);
 const onFloorRing = createFloorRing(ON_ORANGE_HEX);
+const stockFloorRing = createFloorRing(STOCK_AMBER_HEX);
 const refTagSprite = createPillSprite('REF', '#0072BD', '#7dd3fc');
-const onTagSprite = createPillSprite('ONLINE', '#D95319', '#fdba74');
+const onTagSprite = createPillSprite('SHARK', '#D95319', '#fdba74');
+const stockTagSprite = createPillSprite('STOCK', '#F59E0B', '#fde68a');
 
 // ---------------------------------------------------------------------------
 // Authentic SlimeVR-Style Octahedral Rig Mode
@@ -5811,9 +6481,10 @@ function createSlimeRigVisual(baseHex, bridgeHex, jointHex, headHex, isOnline) {
     new THREE.Vector3(-0.064,  0.030, -0.060),
     new THREE.Vector3(-0.064, -0.026, -0.060),
   ];
+  const rimColor = isOnline === 'stock' ? 0xfbbf24 : (isOnline ? 0xfb923c : 0x38bdf8);
   const rimLine = new THREE.Line(
     new THREE.BufferGeometry().setFromPoints(rimPts),
-    new THREE.LineBasicMaterial({ color: isOnline ? 0xfb923c : 0x38bdf8 })
+    new THREE.LineBasicMaterial({ color: rimColor })
   );
   headGroup.add(rimLine);
   root.add(headGroup);
@@ -5833,6 +6504,7 @@ function createSlimeRigVisual(baseHex, bridgeHex, jointHex, headHex, isOnline) {
 
 const refSlimeRig = createSlimeRigVisual(REF_BLUE_HEX, 0x0f5c94, 0x38a0e8, 0x2674a8, false);
 const onSlimeRig = createSlimeRigVisual(ON_ORANGE_HEX, 0xb24212, 0xfb923c, 0xc2541d, true);
+const stockSlimeRig = createSlimeRigVisual(STOCK_AMBER_HEX, 0xb45309, 0xfcd34d, 0xd97706, 'stock');
 
 // Yellow joint-diff connector lines + 2 solid knee diff pins (shown ONLY in Overlay mode)
 const MAX_DIFF_VERTS = 40;
@@ -5868,7 +6540,7 @@ for (const p of kneeDiffPins) {
 // ---------------------------------------------------------------------------
 // Always-On-Top 3D Orientation Crosses (Lines + Crisp Forward Arrowhead Tips)
 // ---------------------------------------------------------------------------
-const MAX_CROSS_SEGS = 220; // 5 segments per cross * up to 44 crosses
+const MAX_CROSS_SEGS = 330; // 5 segments per cross * up to 66 crosses (3 actors + controllers)
 const crossPosArr = new Float32Array(MAX_CROSS_SEGS * 2 * 3);
 const crossColArr = new Float32Array(MAX_CROSS_SEGS * 2 * 3);
 const crossGeo = new THREE.BufferGeometry();
@@ -5892,10 +6564,11 @@ scene.add(crossLines);
 const ARROW_TIP_GEO = new THREE.ConeGeometry(0.0085, 0.026, 6);
 const refArrowMat = new THREE.MeshBasicMaterial({ color: 0x0095ff, depthTest: false, depthWrite: false });
 const onArrowMat = new THREE.MeshBasicMaterial({ color: 0xff4800, depthTest: false, depthWrite: false });
+const stockArrowMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b, depthTest: false, depthWrite: false });
 const handArrowMat = new THREE.MeshBasicMaterial({ color: 0xdbeafe, depthTest: false, depthWrite: false });
 
 const arrowTipPool = [];
-for (let i = 0; i < 24; i++) {
+for (let i = 0; i < 36; i++) {
   const m = new THREE.Mesh(ARROW_TIP_GEO, refArrowMat);
   m.renderOrder = 1000;
   m.frustumCulled = false;
@@ -5912,6 +6585,7 @@ const PUCK_LED_GEO = new THREE.BoxGeometry(0.032, 0.009, 0.004);
 const puckDarkMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.45 });
 const puckRefLedMat = new THREE.MeshBasicMaterial({ color: 0x00a8ff });
 const puckOnLedMat = new THREE.MeshBasicMaterial({ color: 0xff6a1a });
+const puckStockLedMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b });
 
 function createPuckPool(ledMat) {
   const arr = [];
@@ -5931,9 +6605,11 @@ function createPuckPool(ledMat) {
 }
 const refPucks = createPuckPool(puckRefLedMat);
 const onPucks = createPuckPool(puckOnLedMat);
+const stockPucks = createPuckPool(puckStockLedMat);
 
-const tetherPosArr = new Float32Array(20 * 2 * 3);
-const tetherColArr = new Float32Array(20 * 2 * 3);
+const MAX_TETHERS = 30;
+const tetherPosArr = new Float32Array(MAX_TETHERS * 2 * 3);
+const tetherColArr = new Float32Array(MAX_TETHERS * 2 * 3);
 const tetherGeo = new THREE.BufferGeometry();
 tetherGeo.setAttribute('position', new THREE.BufferAttribute(tetherPosArr, 3));
 tetherGeo.setAttribute('color', new THREE.BufferAttribute(tetherColArr, 3));
@@ -5952,6 +6628,7 @@ const ctrlGripMat = new THREE.MeshStandardMaterial({ color: 0x263142, roughness:
 const ctrlRingMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.35, metalness: 0.4 });
 const ctrlRefDotMat = new THREE.MeshBasicMaterial({ color: 0x7dd3fc });
 const ctrlOnDotMat = new THREE.MeshBasicMaterial({ color: 0xfdba74 });
+const ctrlStockDotMat = new THREE.MeshBasicMaterial({ color: 0xfcd34d });
 
 function createControllerVisual(dotMat) {
   const g = new THREE.Group();
@@ -5970,10 +6647,12 @@ function createControllerVisual(dotMat) {
   return g;
 }
 const ctrlVisuals = [
-  createControllerVisual(ctrlRefDotMat), // Ref L
-  createControllerVisual(ctrlRefDotMat), // Ref R
-  createControllerVisual(ctrlOnDotMat),  // Online L (Split / Solo)
-  createControllerVisual(ctrlOnDotMat),  // Online R (Split / Solo)
+  createControllerVisual(ctrlRefDotMat),   // Ref L
+  createControllerVisual(ctrlRefDotMat),   // Ref R
+  createControllerVisual(ctrlOnDotMat),    // SHARK L (Split / Solo)
+  createControllerVisual(ctrlOnDotMat),    // SHARK R (Split / Solo)
+  createControllerVisual(ctrlStockDotMat), // Stock L (Split / Solo)
+  createControllerVisual(ctrlStockDotMat), // Stock R (Split / Solo)
 ];
 
 // ---------------------------------------------------------------------------
@@ -5995,6 +6674,7 @@ const avatarState = {
   toeSoleOffsetUnscaled: 0.018,
   ref: null, // { group, root, bones: Map, materials: [], isGhost }
   on: null,
+  stock: null,
 };
 
 const UPPER_CHEST_ALIASES = ['upper_chest', 'upperChest', 'upperchest', 'UpperChest', 'Upper_Chest'];
@@ -6155,7 +6835,7 @@ async function initAvatarAssets() {
       st.viewMode = 'rig';
       if (btnModeAvatar) {
         btnModeAvatar.disabled = true;
-        btnModeAvatar.title = 'Avatar GLB unavailable (to_delete/viewer_cache/avatar/nikki_momoko.glb missing) - using SlimeVR Rig mode';
+        btnModeAvatar.title = 'Avatar GLB unavailable (processing_cache/viewer_cache/avatar/nikki_momoko.glb missing) - using SlimeVR Rig mode';
       }
       if (badgeEl) {
         badgeEl.textContent = 'Rig Mode (No GLB)';
@@ -6197,6 +6877,7 @@ async function initAvatarAssets() {
     captureRestPose(gltf.scene, avatarState.minYM);
     avatarState.ref = cloneSkinnedAvatar(gltf.scene);
     avatarState.on = cloneSkinnedAvatar(gltf.scene);
+    avatarState.stock = cloneSkinnedAvatar(gltf.scene);
     avatarState.loaded = true;
     st.avatarLoaded = true;
 
@@ -6746,11 +7427,13 @@ function push3DOrientationCross(pos, quat, armLen, fwdLen, xCol, yCol, fCol, tip
   }
 }
 
-function addActorCrosses(bonesArr, quatsArr, idx, yFloor, xShift, avatarRig, isOnline) {
-  const xCol = isOnline ? [0.95, 0.45, 0.12] : [0.04, 0.56, 0.96];
-  const yCol = isOnline ? [0.96, 0.70, 0.10] : [0.06, 0.74, 0.76];
-  const fCol = isOnline ? [1.00, 0.28, 0.00] : [0.00, 0.66, 1.00];
-  const tipMat = isOnline ? onArrowMat : refArrowMat;
+function addActorCrosses(bonesArr, quatsArr, idx, yFloor, xShift, avatarRig, actorKind) {
+  const isStock = actorKind === 'stock';
+  const isOnline = actorKind === true || actorKind === 'on';
+  const xCol = isStock ? [0.96, 0.72, 0.14] : (isOnline ? [0.95, 0.45, 0.12] : [0.04, 0.56, 0.96]);
+  const yCol = isStock ? [0.98, 0.85, 0.30] : (isOnline ? [0.96, 0.70, 0.10] : [0.06, 0.74, 0.76]);
+  const fCol = isStock ? [0.96, 0.62, 0.04] : (isOnline ? [1.00, 0.28, 0.00] : [0.00, 0.66, 1.00]);
+  const tipMat = isStock ? stockArrowMat : (isOnline ? onArrowMat : refArrowMat);
 
   function jointPos(boneName, slimeIdx, useTail, useMid) {
     const b = getRigBone(avatarRig, boneName);
@@ -6807,31 +7490,68 @@ function effectiveShowRef(st) {
   return !(st && st.meta && st.meta.has_ref === false) && !!(st && st.showRef);
 }
 
+function effectiveShowStock(st) {
+  return !!(st && st.showStock && st.stockData && st.stockData.stock_bones && st.stockData.stock_quats);
+}
+
+function computeActorShifts(st) {
+  const showRefEff = effectiveShowRef(st);
+  const showOn = !!(st && st.showOn);
+  const showStockEff = effectiveShowStock(st);
+  const split = st ? (st.splitOffset || 0.0) : 0.0;
+  const isSplit = split >= 0.05;
+  const refShift = 0.0;
+  let onShift = 0.0;
+  let stockShift = 0.0;
+  if (isSplit) {
+    if (showRefEff && showOn && showStockEff) {
+      onShift = split;
+      stockShift = -split;
+    } else if (showRefEff && showOn) {
+      onShift = split;
+    } else if (showRefEff && showStockEff) {
+      stockShift = split;
+    } else if (showOn && showStockEff) {
+      stockShift = split;
+    }
+  }
+  const nVisible = (showRefEff ? 1 : 0) + (showOn ? 1 : 0) + (showStockEff ? 1 : 0);
+  const span = isSplit
+    ? ((showRefEff && showOn && showStockEff) ? 2.0 * split : (nVisible >= 2 ? split : 0.0))
+    : 0.0;
+  return { showRefEff, showOn, showStockEff, split, isSplit, refShift, onShift, stockShift, nVisible, span };
+}
+
 function computeFocusXZ(st) {
   if (!st || !st.data || !st.meta) return { x: 0, z: 0 };
   const idx = st.curIdx;
-  const showRefEff = effectiveShowRef(st);
-  const split = showRefEff ? (st.splitOffset || 0) : 0;
-  if (showRefEff && st.showOn) {
-    const o = (idx * 18 + 5) * 6;
-    const rx = st.data.ref_bones[o + 0];
-    const rz = st.data.ref_bones[o + 2];
-    const ox = st.data.on_bones[o + 0] + split;
-    const oz = st.data.on_bones[o + 2];
-    return { x: 0.5 * (rx + ox), z: 0.5 * (rz + oz) };
-  }
-  const src = showRefEff ? st.data.ref_bones : st.data.on_bones;
   const o = (idx * 18 + 5) * 6;
-  return {
-    x: src[o + 0] + (!showRefEff && st.showOn ? split : 0),
-    z: src[o + 2],
-  };
+  const lay = computeActorShifts(st);
+  let sx = 0, sz = 0, cnt = 0;
+  if (lay.showRefEff && st.data.ref_bones) {
+    sx += st.data.ref_bones[o + 0] + lay.refShift;
+    sz += st.data.ref_bones[o + 2];
+    cnt++;
+  }
+  if (lay.showOn && st.data.on_bones) {
+    sx += st.data.on_bones[o + 0] + lay.onShift;
+    sz += st.data.on_bones[o + 2];
+    cnt++;
+  }
+  if (lay.showStockEff) {
+    sx += st.stockData.stock_bones[o + 0] + lay.stockShift;
+    sz += st.stockData.stock_bones[o + 2];
+    cnt++;
+  }
+  if (cnt > 0) return { x: sx / cnt, z: sz / cnt };
+  const src = st.data.ref_bones || st.data.on_bones;
+  return { x: src[o + 0], z: src[o + 2] };
 }
 
 function computeActorFacingYaw(st) {
   if (!st || !st.data || !st.data.ref_quats) return Math.PI;
-  const showRefEff = effectiveShowRef(st);
-  const srcQ = showRefEff ? st.data.ref_quats : st.data.on_quats;
+  const lay = computeActorShifts(st);
+  const srcQ = lay.showRefEff ? st.data.ref_quats : (lay.showOn ? st.data.on_quats : (lay.showStockEff ? st.stockData.stock_quats : st.data.on_quats));
   readQuat(srcQ, st.curIdx, 5, _q0);
   _v0.set(0, 0, -1).applyQuaternion(_q0);
   const h = Math.hypot(_v0.x, _v0.z);
@@ -6842,8 +7562,8 @@ function computeActorFacingYaw(st) {
 function applyCameraPreset(preset, st) {
   resizeRenderer();
   const focus = computeFocusXZ(st);
-  const showRefEff = effectiveShowRef(st);
-  const split = (showRefEff && st && st.showOn) ? (st.splitOffset || 0) : 0;
+  const lay = computeActorShifts(st);
+  const split = lay.span;
   const faceYaw = computeActorFacingYaw(st);
 
   // Aspect-aware studio framing so both avatars + floor rings + tags clear top/bottom HUD cleanly
@@ -6993,33 +7713,40 @@ function renderSceneInner(st) {
   // Hide everything by default
   if (avatarState.ref) avatarState.ref.group.visible = false;
   if (avatarState.on) avatarState.on.group.visible = false;
+  if (avatarState.stock) avatarState.stock.group.visible = false;
   refSlimeRig.root.visible = false;
   onSlimeRig.root.visible = false;
+  stockSlimeRig.root.visible = false;
   refFloorRing.visible = false;
   onFloorRing.visible = false;
+  stockFloorRing.visible = false;
   refTagSprite.visible = false;
   onTagSprite.visible = false;
+  stockTagSprite.visible = false;
   diffLineMesh.visible = false;
   kneeDiffPins[0].visible = false;
   kneeDiffPins[1].visible = false;
   for (const p of refPucks) p.visible = false;
   for (const p of onPucks) p.visible = false;
+  for (const p of stockPucks) p.visible = false;
   for (const c of ctrlVisuals) c.visible = false;
   tetherLines.visible = false;
   resetCrosses();
 
   if (hasData) {
-    const showRefEff = effectiveShowRef(st);
-    const effSplit = showRefEff ? split : 0.0;
+    const lay = computeActorShifts(st);
+    const { showRefEff, showOn, showStockEff, isSplit, refShift, onShift, stockShift, nVisible } = lay;
     const handsData = readHands(st.data.hands, idx, yFloor);
-    const isOverlay = (effSplit < 0.05 && showRefEff && st.showOn);
-    const showMarkers = useAvatar || (effSplit >= 0.05 && showRefEff && st.showOn);
+    const isOverlay = (!isSplit && nVisible >= 2);
+    const onGhost = (!isSplit && showRefEff && showOn);
+    const stockGhost = (!isSplit && (showRefEff || showOn) && showStockEff);
+    const showMarkers = useAvatar || (isSplit && nVisible >= 2) || showStockEff;
     let sharedDy = null;
 
     if (useAvatar) {
       // Compute ONE shared floor-lock dy from Reference's HMD-rooted pose when Ref exists
       if (showRefEff && avatarState.ref && st.data.ref_bones) {
-        const refRes = updateAvatarPose(avatarState.ref, st.data.ref_bones, st.data.ref_quats, handsData, idx, st.meta, 0.0, null);
+        const refRes = updateAvatarPose(avatarState.ref, st.data.ref_bones, st.data.ref_quats, handsData, idx, st.meta, refShift, null);
         sharedDy = refRes.dy;
         debugSnapshot.refFootMinY = refRes.footMinY;
         avatarState.ref.group.visible = true;
@@ -7027,26 +7754,41 @@ function renderSceneInner(st) {
       } else if (avatarState.ref) {
         avatarState.ref.group.visible = false;
       }
-      if (st.showOn && avatarState.on && st.data.on_bones) {
+      if (showOn && avatarState.on && st.data.on_bones) {
         avatarState.on.group.visible = true;
-        setAvatarGhost(avatarState.on, isOverlay);
-        const onRes = updateAvatarPose(avatarState.on, st.data.on_bones, st.data.on_quats, handsData, idx, st.meta, effSplit, sharedDy);
+        setAvatarGhost(avatarState.on, onGhost);
+        const onRes = updateAvatarPose(avatarState.on, st.data.on_bones, st.data.on_quats, handsData, idx, st.meta, onShift, sharedDy);
         if (sharedDy === null) {
           sharedDy = onRes.dy;
         }
         debugSnapshot.onFootMinY = onRes.footMinY;
       }
+      if (showStockEff && avatarState.stock) {
+        avatarState.stock.group.visible = true;
+        setAvatarGhost(avatarState.stock, stockGhost);
+        const stRes = updateAvatarPose(avatarState.stock, st.stockData.stock_bones, st.stockData.stock_quats, handsData, idx, st.meta, stockShift, sharedDy);
+        if (sharedDy === null) {
+          sharedDy = stRes.dy;
+        }
+      }
     } else {
       if (showRefEff) {
-        updateSlimeRig(refSlimeRig, st.data.ref_bones, st.data.ref_quats, handsData, idx, yFloor, 0.0, st.showHands, false, true);
+        updateSlimeRig(refSlimeRig, st.data.ref_bones, st.data.ref_quats, handsData, idx, yFloor, refShift, st.showHands, false, true);
       }
-      if (st.showOn) {
-        const showOnHead = (!showRefEff || effSplit >= 0.05);
-        updateSlimeRig(onSlimeRig, st.data.on_bones, st.data.on_quats, handsData, idx, yFloor, effSplit, st.showHands, isOverlay, showOnHead);
+      if (showOn) {
+        const showOnHead = (!showRefEff || isSplit);
+        updateSlimeRig(onSlimeRig, st.data.on_bones, st.data.on_quats, handsData, idx, yFloor, onShift, st.showHands, onGhost, showOnHead);
+      }
+      if (showStockEff) {
+        const showStockHead = ((!showRefEff && !showOn) || isSplit);
+        updateSlimeRig(stockSlimeRig, st.stockData.stock_bones, st.stockData.stock_quats, handsData, idx, yFloor, stockShift, st.showHands, stockGhost, showStockHead);
       }
 
       // Yellow joint-diff connector lines & knee diff pins in Overlay mode ONLY
-      if (isOverlay) {
+      const cmpBones = (!isSplit && showRefEff)
+        ? (showOn ? st.data.on_bones : (showStockEff ? st.stockData.stock_bones : null))
+        : null;
+      if (cmpBones) {
         const diffJoints = [
           { b: 3, tail: false, pin: -1 }, { b: 4, tail: false, pin: -1 }, { b: 5, tail: false, pin: -1 },
           { b: 16, tail: false, pin: 0 }, { b: 17, tail: false, pin: 1 },
@@ -7057,7 +7799,7 @@ function renderSceneInner(st) {
         let dp = 0;
         for (const dj of diffJoints) {
           readBoneEndpoints(st.data.ref_bones, idx, dj.b, yFloor, 0.0, _v0, _v1);
-          readBoneEndpoints(st.data.on_bones, idx, dj.b, yFloor, 0.0, _v2, _v3);
+          readBoneEndpoints(cmpBones, idx, dj.b, yFloor, 0.0, _v2, _v3);
           const rp = dj.tail ? _v1 : _v0;
           const op = dj.tail ? _v3 : _v2;
           const sep = rp.distanceTo(op);
@@ -7080,8 +7822,9 @@ function renderSceneInner(st) {
       }
     }
 
-    // Floor rings + floating REF/ONLINE pills
+    // Floor rings + floating REF / SHARK / STOCK pills
     if (showMarkers) {
+      let overlayTagStack = 0;
       if (showRefEff) {
         const refHips = useAvatar ? getRigBone(avatarState.ref, 'hips') : null;
         const refHead = useAvatar ? getRigBone(avatarState.ref, 'head') : null;
@@ -7089,76 +7832,106 @@ function renderSceneInner(st) {
           refHips.getWorldPosition(_v0);
           refHead.getWorldPosition(_v1);
         } else {
-          readBoneEndpoints(st.data.ref_bones, idx, 5, yFloor, 0.0, _v0, _v2);
-          readBoneEndpoints(st.data.ref_bones, idx, 0, yFloor, 0.0, _v1, _v2);
+          readBoneEndpoints(st.data.ref_bones, idx, 5, yFloor, refShift, _v0, _v2);
+          readBoneEndpoints(st.data.ref_bones, idx, 0, yFloor, refShift, _v1, _v2);
         }
         refFloorRing.position.set(_v0.x, 0.003, _v0.z);
         refFloorRing.visible = true;
         refTagSprite.position.set(_v1.x, _v1.y + (useAvatar ? 0.36 : 0.24), _v1.z);
         refTagSprite.visible = true;
+        overlayTagStack++;
       }
-      if (st.showOn) {
+      if (showOn) {
         const onHips = useAvatar ? getRigBone(avatarState.on, 'hips') : null;
         const onHead = useAvatar ? getRigBone(avatarState.on, 'head') : null;
         if (onHips && onHead) {
           onHips.getWorldPosition(_v0);
           onHead.getWorldPosition(_v1);
         } else {
-          readBoneEndpoints(st.data.on_bones, idx, 5, yFloor, effSplit, _v0, _v2);
-          readBoneEndpoints(st.data.on_bones, idx, 0, yFloor, effSplit, _v1, _v2);
+          readBoneEndpoints(st.data.on_bones, idx, 5, yFloor, onShift, _v0, _v2);
+          readBoneEndpoints(st.data.on_bones, idx, 0, yFloor, onShift, _v1, _v2);
         }
         onFloorRing.position.set(_v0.x, 0.003, _v0.z);
         onFloorRing.visible = true;
-        onTagSprite.position.set(_v1.x, _v1.y + (useAvatar ? 0.36 : 0.24), _v1.z);
-        // Slightly offset tag when overlaid at 0m so REF and ONLINE tags never cover each other
-        if (isOverlay && showRefEff) {
-          onTagSprite.position.y += 0.11;
-        }
+        onTagSprite.position.set(_v1.x, _v1.y + (useAvatar ? 0.36 : 0.24) + (isOverlay ? 0.11 * overlayTagStack : 0), _v1.z);
         onTagSprite.visible = true;
+        overlayTagStack++;
+      }
+      if (showStockEff) {
+        const stHips = useAvatar ? getRigBone(avatarState.stock, 'hips') : null;
+        const stHead = useAvatar ? getRigBone(avatarState.stock, 'head') : null;
+        if (stHips && stHead) {
+          stHips.getWorldPosition(_v0);
+          stHead.getWorldPosition(_v1);
+        } else {
+          readBoneEndpoints(st.stockData.stock_bones, idx, 5, yFloor, stockShift, _v0, _v2);
+          readBoneEndpoints(st.stockData.stock_bones, idx, 0, yFloor, stockShift, _v1, _v2);
+        }
+        stockFloorRing.position.set(_v0.x, 0.003, _v0.z);
+        stockFloorRing.visible = true;
+        stockTagSprite.position.set(_v1.x, _v1.y + (useAvatar ? 0.36 : 0.24) + (isOverlay ? 0.11 * overlayTagStack : 0), _v1.z);
+        stockTagSprite.visible = true;
       }
     }
 
     // Always-on-top 3D Orientation Crosses
     if (st.showAxes) {
       if (showRefEff) {
-        addActorCrosses(st.data.ref_bones, st.data.ref_quats, idx, yFloor, 0.0, useAvatar ? avatarState.ref : null, false);
+        addActorCrosses(st.data.ref_bones, st.data.ref_quats, idx, yFloor, refShift, useAvatar ? avatarState.ref : null, false);
       }
-      if (st.showOn) {
-        addActorCrosses(st.data.on_bones, st.data.on_quats, idx, yFloor, effSplit, useAvatar ? avatarState.on : null, true);
+      if (showOn) {
+        addActorCrosses(st.data.on_bones, st.data.on_quats, idx, yFloor, onShift, useAvatar ? avatarState.on : null, true);
+      }
+      if (showStockEff) {
+        addActorCrosses(st.stockData.stock_bones, st.stockData.stock_quats, idx, yFloor, stockShift, useAvatar ? avatarState.stock : null, 'stock');
       }
     }
 
     const activeAvatarDy = (useAvatar && typeof sharedDy === 'number' && Number.isFinite(sharedDy)) ? sharedDy : 0.0;
     debugSnapshot.sharedDy = activeAvatarDy;
 
-    // VR Controllers (at Ref +0 and at Online +effSplit when split >= 0.05 or Ref hidden; shifted by sharedDy in Avatar mode)
+    // VR Controllers (Ref, SHARK, Stock shifted cleanly in Split or Solo mode)
     if (st.showHands) {
       const showRefHands = showRefEff;
-      const showOnHands = st.showOn && (effSplit >= 0.05 || !showRefEff);
+      const showOnHands = showOn && (isSplit || !showRefEff);
+      const showStockHands = showStockEff && (isSplit || (!showRefEff && !showOn));
       for (let side = 0; side < 2; side++) {
         const h = handsData[side];
         if (!h) continue;
         if (showRefHands) {
           const cv = ctrlVisuals[side];
           cv.position.copy(h.pos);
+          cv.position.x += refShift;
           cv.position.y += activeAvatarDy;
           cv.quaternion.copy(h.quat);
           cv.visible = true;
           if (st.showAxes) {
-            _v6.copy(h.pos); _v6.y += activeAvatarDy;
+            _v6.copy(h.pos); _v6.x += refShift; _v6.y += activeAvatarDy;
             push3DOrientationCross(_v6, h.quat, 0.036, 0.068, [0.75, 0.84, 0.92], [0.75, 0.84, 0.92], [0.85, 0.95, 1.0], handArrowMat);
           }
         }
         if (showOnHands) {
           const cv = ctrlVisuals[2 + side];
           cv.position.copy(h.pos);
-          cv.position.x += effSplit;
+          cv.position.x += onShift;
           cv.position.y += activeAvatarDy;
           cv.quaternion.copy(h.quat);
           cv.visible = true;
           if (st.showAxes) {
-            _v6.copy(h.pos); _v6.x += effSplit; _v6.y += activeAvatarDy;
+            _v6.copy(h.pos); _v6.x += onShift; _v6.y += activeAvatarDy;
             push3DOrientationCross(_v6, h.quat, 0.036, 0.068, [0.92, 0.82, 0.72], [0.92, 0.82, 0.72], [1.0, 0.88, 0.75], handArrowMat);
+          }
+        }
+        if (showStockHands) {
+          const cv = ctrlVisuals[4 + side];
+          cv.position.copy(h.pos);
+          cv.position.x += stockShift;
+          cv.position.y += activeAvatarDy;
+          cv.quaternion.copy(h.quat);
+          cv.visible = true;
+          if (st.showAxes) {
+            _v6.copy(h.pos); _v6.x += stockShift; _v6.y += activeAvatarDy;
+            push3DOrientationCross(_v6, h.quat, 0.036, 0.068, [0.96, 0.85, 0.55], [0.96, 0.85, 0.55], [1.0, 0.92, 0.65], handArrowMat);
           }
         }
       }
@@ -7196,7 +7969,7 @@ function renderSceneInner(st) {
           _v1.sub(_v0);
           const along = _v6.subVectors(pk.position, _v0).dot(_v1) / Math.max(_v1.lengthSq(), 1e-12);
           _v0.addScaledVector(_v1, THREE.MathUtils.clamp(along, 0, 1));
-          if (tPtr < 20) {
+          if (tPtr < MAX_TETHERS) {
             const o = tPtr * 6;
             tetherPosArr[o + 0] = _v0.x; tetherPosArr[o + 1] = _v0.y; tetherPosArr[o + 2] = _v0.z;
             tetherPosArr[o + 3] = px; tetherPosArr[o + 4] = py; tetherPosArr[o + 5] = pz;
@@ -7207,10 +7980,13 @@ function renderSceneInner(st) {
         }
       }
       if (showRefEff) {
-        updateStrapsFor(refPucks, st.data.ref_imu_pos, st.data.ref_bones, 0.0, activeAvatarDy, [0.22, 0.65, 0.95]);
+        updateStrapsFor(refPucks, st.data.ref_imu_pos, st.data.ref_bones, refShift, activeAvatarDy, [0.22, 0.65, 0.95]);
       }
-      if (st.showOn) {
-        updateStrapsFor(onPucks, st.data.on_imu_pos, st.data.on_bones, effSplit, activeAvatarDy, [0.96, 0.52, 0.22]);
+      if (showOn) {
+        updateStrapsFor(onPucks, st.data.on_imu_pos, st.data.on_bones, onShift, activeAvatarDy, [0.96, 0.52, 0.22]);
+      }
+      if (showStockEff && st.stockData.stock_imu_pos) {
+        updateStrapsFor(stockPucks, st.stockData.stock_imu_pos, st.stockData.stock_bones, stockShift, activeAvatarDy, [0.96, 0.72, 0.14]);
       }
       tetherGeo.attributes.position.needsUpdate = true;
       tetherGeo.attributes.color.needsUpdate = true;

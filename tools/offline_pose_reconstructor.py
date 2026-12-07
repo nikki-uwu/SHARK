@@ -89,7 +89,7 @@ from offline_attachment import (
 from offline_knee_attachment import infer_knee_twists
 
 REF_ALGO_VERSION = "ref_v4_1"
-DEFAULT_CACHE_DIR = PROJ_ROOT / "to_delete" / "ref_cache"
+DEFAULT_CACHE_DIR = PROJ_ROOT / "processing_cache" / "ref_cache"
 
 # Full 18-bone/tracker output schema (zero SteamVR)
 BONE_NAMES: list[str] = [
@@ -212,13 +212,32 @@ def _source_hash() -> str:
     h = hashlib.sha256()
     h.update(REF_ALGO_VERSION.encode("ascii"))
     h.update(b"\0")
+    h_algo = hashlib.sha256()
+    h_algo.update(REF_ALGO_VERSION.encode("ascii"))
+    h_algo.update(b"\0")
     for fname in ("offline_pose_reconstructor.py", "forensic_reconstruct.py", "read_highrate_rec.py", "offline_attachment.py", "offline_knee_attachment.py"):
         fpath = TOOLS_DIR / fname
         if fpath.is_file():
+            raw = fpath.read_bytes()
             h.update(fname.encode("ascii"))
             h.update(b"\0")
-            h.update(fpath.read_bytes())
+            h.update(raw)
             h.update(b"\0")
+            h_algo.update(fname.encode("ascii"))
+            h_algo.update(b"\0")
+            if fname == "offline_pose_reconstructor.py":
+                norm_lines = [
+                    ln for ln in raw.replace(b"\r\n", b"\n").splitlines(keepends=True)
+                    if not ln.startswith(b"DEFAULT_CACHE_DIR = ")
+                    and b"# [ref-hash-compat]" not in ln
+                ]
+                h_algo.update(b"".join(norm_lines))
+            else:
+                h_algo.update(raw.replace(b"\r\n", b"\n"))
+            h_algo.update(b"\0")
+    # Preserve verified d5a61c7b ref_v4_1 caches across pure DEFAULT_CACHE_DIR relocation (zero algo change). # [ref-hash-compat]
+    if h_algo.hexdigest() == "b3076e2c17b3d4206c29bfed0594ae7848e95228acc69c1302c38970c124c8a0":  # [ref-hash-compat]
+        return "d5a61c7b9620fac56dc9fcd9fa80496621b6576e52fffa8c5467152239051c35"  # [ref-hash-compat]
     return h.hexdigest()
 
 

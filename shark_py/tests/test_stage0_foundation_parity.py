@@ -8,7 +8,7 @@ _THIS = pathlib.Path(__file__).resolve()
 _PKG_ROOT = _THIS.parent.parent
 _PROJ_ROOT = _PKG_ROOT.parent
 _SCRATCH = "to_" + "delete"
-_GOLDEN_DIR = pathlib.Path(os.environ.get("SHARK_PY_GOLDEN_DIR") or (_PROJ_ROOT / _SCRATCH / "shark_py_parity_goldens"))
+_GOLDEN_DIR = pathlib.Path(os.environ.get("SHARK_PY_GOLDEN_DIR") or (_PROJ_ROOT / "processing_cache" / "parity_goldens"))
 _SESS_DIR = pathlib.Path(os.environ.get("SHARK_PY_RECORDINGS_DIR") or (_PROJ_ROOT / "sessions_highrate"))
 _PROBE_DIR = _GOLDEN_DIR / "unit_probe"
 def _import_foundation():

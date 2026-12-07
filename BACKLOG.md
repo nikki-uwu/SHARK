@@ -28,20 +28,18 @@ Replace the stacked legacy stages (`ref_v4_1`) with one unified continuous forwa
 - Stage 2 (continuous SNR / Hessian weighting): score every surviving window continuously by its SVD anisotropy / 2x2 Seel Hessian `lambda_min` (`Olsson SEQAD`) for leg mounting, 3D lever `minEig` for offsets, and geometric leverage x Schur `sch` for arms - honestly holding the Auto Mount anchor when no clean peaks rise above the noise floor.
 - Keep torso `Pitch/Roll` anchored by gravity (calibrated mounts + quiet upright windows before/after yaw taps), never unconstrained straight-stick joint acceleration.
 
-## Parked Track: Wave 3 (Unified Continuous Calibration)
+## Open Dec 6-7 Live Forensic Issues (`results/research/DEC6_7_LIVE_FORENSICS_AND_OPEN_ISSUES_20261207.md`)
 
-Paused cleanly on `2026-12-05 00:40` at a 100% green Python checkpoint (`68/68` Wave 3 tests, `42/42` existing suites, `calib-eval 20/20 + 15/15`, `27/27` CMU SIL, Card-6 closed via `CS_c065_sb07_q60`, `35`-case golden saved, idiomatic rewrite worktrees staged) so Elbow Fix and the Dec 5 field issues could be resolved first.
+*(Note: Wave 3 Unified Calibration, Wave 4A+4B + Ch2, `BgRef` 15 s throttled free-run cadence, the 6 Dec 6-7 live-event bugfixes, and clean portable startup migration are all merged and shipped in `SHARK 203716f` / `SlimeVR-Server 6158423a9`.)*
 
-- **Story & continuity map (read first):** `to_delete/WAVE3_WAVE4_CONTINUITY_HANDOFF_20261206.md`
-- **Authoritative Wave 3 handoff:** `to_delete/SESSION_HANDOFF_20261205_0040/02_WAVE3_HANDOFF.md`
-- **Isolated Python clone & rewrite staging:** `to_delete/wave3/SHARK/` (`branch: wave3/python-unified-calib`, `HEAD: 76fb0e3`), `to_delete/wave3/golden_wave3_py_v1.json`, `to_delete/wave3/WAVE3_REFACTOR_PLAN.md`, `to_delete/wave3/wt_{ref,A,B,C}/`
-- **Parked Kotlin clone (Phase C after Python):** `to_delete/unified_sysid_isolated/SlimeVR-Server` (`branch: wave3/rebased-alpha-v2`)
+1. **Pre-`BgRef` online `R_UA` wrong-direction pull (`003517` `t = 60..150 s`):** On clean standing motion before `BgRef` acquires arms, online arm auto-heading pulled `R_UA` to `-24.3 deg` vs true `+9.4 deg` (`-33.7 deg` error) before `BgRef` + Ch2 rescued it at `t = 570-645 s` (`3.66 deg` MAE for the remaining 57 min). Also review two minor `003517` items: `5` seated non-committing `LiveSwap` FP evaluations and `R_UA` Ch2's brief initial `m_deg_R = +15.8 deg` overshoot (`t = 645..700 s`).
+2. **Equalize seeding bug (`shark_py/io/replay_runner.py:1189`):** `seed_online_from_reference` hard-locks `cal_edge_yaw[:] = 0.0` (`cal_edge_info[:] = 1000.0`), discarding physical `SVF4` shoulder-accel edge biases (`-20.6 / +26.4 deg` on `232252`) and poisoning Equalize `SVF4` across `rc=0`.
+3. **Channel 2 Pass-1 `m_ua_eff` starvation & sit/stand `d_eff` shift (`232252`):** `bg_reference_estimator.py:4064` runs Ch2 calibration with `use_ep = False` and `BM_SIGLOC <= 8.0 deg`, starving Ch2 (`0/40` solves) on sparse Ch1 windows even with `6,088` clean bent-elbow frames; meanwhile, a `6-8 cm` sit/stand reach shift (`0.325..0.368` vs `0.401..0.425 m`) pulls `BgRef Ch1` to `-20..-22 deg` vs `-1.32 deg` true drift. Also check Waist quiet-stand `BgRef` lag (`seq=5` `+2.64 deg` lag nudge, `seq=7` `22 s` motion wait).
+4. **Async `stopAndSolve()` in `SlimeVR-Server` (`001316` `t = 401.45 s`):** Move `PhysicsProportionsCalibrator.stopAndSolve` and `FirstTimeSetupCalibrator.stopAndSolve` (`IkHeadingManager.kt:1325, 1454`) onto a background executor with a monotonic generation counter for `cancelCapture()` to eliminate the `1.26 s` synchronous pose/recorder stall.
+5. **Minor Wave 3 geometry & UX follow-ups:** Review post-Apply `L_UA`/`R_UA` `slouch_xz` `~5-6 deg` local tilt bias (`001316` T-pose forward elbow bow; note undoing `R_UA slouch_xz` hurts `R_UA` RMS) and canonical `61.54%` spine-split prior vs stock `54.1%`; consider nikki's optional *"enter/confirm known eye height to recalculate"* UI control for `2-4 cm` Quest Guardian floor bias inside the IMU noise floor, plus a future detector for a controller resting on the wearer's body with gentle breathing/tremor at plausible forearm reach (`30-45 cm`).
 
-## Parked Track: Wave 4 (Wave 4A Heading / Anti-Unwind / Arm `d_eff` / Soft-Hint Yaw + Wave 4B `M3`/`M4a` Strap Re-Anchor)
+## Optional Wave 2 Maintainability Cleanup (`SlimeVR-Server`)
 
-Fully implemented, locally verified (`830` JUnit, soak, `27/27` CMU SIL), and independently PR-approved (`0 P0 / 0 P1 / 0 P2`) in an isolated Kotlin clone on `2026-12-03`, waiting to rebase after Wave 3 lands. Note: Wave 4A Item 2 (`BgRef` arm `d_eff`) was built atop `0b6adc1a4` before the Dec 5 optical-arm commits (`ae1e07ae6..b79e8ba4a`) and will need explicit reconciliation with those arm changes during rebase.
-
-- **Story & continuity map (read first):** `to_delete/WAVE3_WAVE4_CONTINUITY_HANDOFF_20261206.md`
-- **Authoritative Wave 4 handoffs:** `to_delete/wave4_isolated/WAVE4_COMPLETE_SESSION_HANDOFF_20261203.md` and `to_delete/wave4_isolated/WAVE4_REBASE_READY_HANDOFF.md`
-- **Isolated Kotlin clone & logs:** `to_delete/wave4_isolated/SlimeVR-Server` (`branch: wave4-isolated`, `HEAD: ad2c462e5`), `to_delete/wave4_isolated/replay_results/`
-- **Source blueprints:** `to_delete/wave4a_heading_research/WAVE4A_HEADING_BLUEPRINT.md` and `to_delete/wave4b_strap_creep_research/WAVE4B_STRAP_CREEP_REPORT.md`
+Non-blocking refactor backlog retained from the Wave 2 cleanup audit (note: the `ContinuousMountingCalibrator.kt` corridor item was already superseded and removed by Wave 3):
+- Simplify `TrackerAccelPolarityMonitor.kt` (`1,954` L 4-stage/`O_24`/peeling state machine) and remove `BlindTrackerAutoId.kt:isExplainedByInPlaceAccelPolarity` + `polBackupSlotA` mutation plumbing if firmware/4-op `R_z(k*90)` suffices (also trimming `IkDefaults.kt` `O24_PERM` tables).
+- Unify `OnlineTrackerPositionEstimator.kt` dual SVF4 path (`stepContiguousSteadySvf4` vs `stepSlotSvf4`), remove redundant `Tracker.kt:physCacheLock`, simplify `TrackerResetsHandler.kt` dual lock/composite caches (`fixWriteLock`), deduplicate `HighDisturbanceTrackerFilter.kt` display-residual math (`fastHypotNonNeg` -> `sqrt`), and split monolithic `Wave2DropInsAndProtocolP0Test.kt` (`2,705` L).

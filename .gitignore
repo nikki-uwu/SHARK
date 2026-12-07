@@ -8,6 +8,7 @@ data/cmu_mocap/**/*.npz
 dist/
 to_delete/
 backups/
+processing_cache/
 
 # Personal local notes
 NIKKI_LISTEN_STORY_AND_REFLECTION.txt

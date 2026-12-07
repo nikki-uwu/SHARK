@@ -38,6 +38,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS", "TORCH_NUM_THREADS"):
     os.environ.setdefault(_k, "1")
 
@@ -74,7 +79,7 @@ from run_etalon_check import build_replay_jvm_flags  # noqa: E402
 # Project directories (read-only caches + viewer_cache write root)
 SESSIONS_DIR = PROJ_ROOT / "sessions_highrate"
 USERS_SESSIONS_DIR = PROJ_ROOT / "sessions_users"
-REF_CACHE_DIR = PROJ_ROOT / "to_delete" / "ref_cache"
+REF_CACHE_DIR = PROJ_ROOT / "processing_cache" / "ref_cache"
 
 RECORDING_SOURCES: tuple[dict[str, Any], ...] = (
     {
@@ -112,13 +117,15 @@ RECORDING_SOURCES: tuple[dict[str, Any], ...] = (
 )
 RECORDING_SOURCE_MAP: dict[str, dict[str, Any]] = {s["id"]: s for s in RECORDING_SOURCES}
 
-VIEWER_CACHE_DIR = PROJ_ROOT / "to_delete" / "viewer_cache"
+VIEWER_CACHE_DIR = PROJ_ROOT / "processing_cache" / "viewer_cache"
 ETALON_CLASSES_DIR = VIEWER_CACHE_DIR / "etalon_classes"
 LOCAL_REF_SEEDED_CLASSES_DIR = VIEWER_CACHE_DIR / "ref_seeded_classes"
 BUNDLES_CACHE_DIR = VIEWER_CACHE_DIR / "bundles"
 EQUALIZE_CACHE_DIR = VIEWER_CACHE_DIR / "equalize"
 ANNOTATIONS_PATH = VIEWER_CACHE_DIR / "annotations.json"
 RECORDING_TAGS_PATH = VIEWER_CACHE_DIR / "recording_tags.json"
+NUMBA_WARM_STAMP_PATH = VIEWER_CACHE_DIR / ".numba_warm_mtime_ns.txt"
+NUMBA_COMPILE_LOCK_PATH = VIEWER_CACHE_DIR / ".numba_compile.lock"
 
 DEFAULT_TAG_CATALOG: tuple[dict[str, str], ...] = (
     {
@@ -416,6 +423,239 @@ def _watchdog_loop() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Live Activity Tracker & Cold Numba Compile Guard
+# ---------------------------------------------------------------------------
+_ACTIVITY_LOCK = threading.Lock()
+_ACTIVE_OPS: dict[str, dict[str, Any]] = {}
+_NUMBA_COMPILING_COUNT = 0
+_NUMBA_COMPILE_THREAD_LOCK = threading.Lock()
+
+
+def _rec_stem(rec: str) -> str:
+    return rec.split("/", 1)[-1] if "/" in rec else rec
+
+
+def _begin_activity_op(kind: str, rec: str, engine: str, phase: str, **extra: Any) -> str:
+    op_id = uuid.uuid4().hex[:10]
+    now_mono = time.monotonic()
+    op: dict[str, Any] = {
+        "id": op_id,
+        "kind": kind,
+        "rec": rec,
+        "stem": _rec_stem(rec),
+        "engine": engine,
+        "phase": phase,
+        "started_at": round(time.time(), 3),
+        "started_ts": now_mono,
+    }
+    op.update(extra)
+    with _ACTIVITY_LOCK:
+        _ACTIVE_OPS[op_id] = op
+    return op_id
+
+
+def _update_activity_op(op_id: str, phase: str | None = None, **extra: Any) -> None:
+    with _ACTIVITY_LOCK:
+        op = _ACTIVE_OPS.get(op_id)
+        if op is None:
+            return
+        if phase is not None:
+            op["phase"] = phase
+        if extra:
+            op.update(extra)
+
+
+def _end_activity_op(op_id: str) -> None:
+    with _ACTIVITY_LOCK:
+        _ACTIVE_OPS.pop(op_id, None)
+
+
+def _try_acquire_os_lock(lock_path: Path) -> int | None:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+    try:
+        if os.name == "nt":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+    try:
+        info = f"pid={os.getpid()} ts={int(time.time())}\n".ljust(48).encode("ascii")
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, info)
+        os.lseek(fd, 0, os.SEEK_SET)
+    except OSError:
+        pass
+    return fd
+
+
+def _release_os_lock(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        if os.name == "nt":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+class _NumbaCompileGuard:
+    """Serialize cold-cache Numba JIT compilation across threads and processes.
+
+    When the Numba cache is already warm, exits immediately with no locks held
+    so parallel background jobs run without serialization.
+    """
+
+    def __init__(
+        self,
+        on_waiting: Any = None,
+        on_compiling: Any = None,
+        on_warm: Any = None,
+        cancel_check: Any = None,
+    ) -> None:
+        self._on_waiting = on_waiting
+        self._on_compiling = on_compiling
+        self._on_warm = on_warm
+        self._cancel_check = cancel_check
+        self._thread_locked = False
+        self._os_lock_fd: int | None = None
+        self.compiling = False
+        self.cancelled = False
+
+    def _is_cancelled(self) -> bool:
+        return bool(self._cancel_check is not None and self._cancel_check())
+
+    def __enter__(self) -> "_NumbaCompileGuard":
+        global _NUMBA_COMPILING_COUNT
+        if not _is_numba_cache_cold(force_refresh=True):
+            if self._on_warm is not None:
+                self._on_warm()
+            return self
+
+        notified_wait = False
+        while not _NUMBA_COMPILE_THREAD_LOCK.acquire(timeout=0.25):
+            if self._is_cancelled():
+                self.cancelled = True
+                return self
+            if not notified_wait:
+                notified_wait = True
+                if self._on_waiting is not None:
+                    self._on_waiting()
+        self._thread_locked = True
+
+        if not _is_numba_cache_cold(force_refresh=True):
+            _NUMBA_COMPILE_THREAD_LOCK.release()
+            self._thread_locked = False
+            if self._on_warm is not None:
+                self._on_warm()
+            return self
+
+        while True:
+            if self._is_cancelled():
+                self.cancelled = True
+                _NUMBA_COMPILE_THREAD_LOCK.release()
+                self._thread_locked = False
+                return self
+            fd = _try_acquire_os_lock(NUMBA_COMPILE_LOCK_PATH)
+            if fd is not None:
+                self._os_lock_fd = fd
+                break
+            if not notified_wait:
+                notified_wait = True
+                if self._on_waiting is not None:
+                    self._on_waiting()
+            time.sleep(0.25)
+
+        if not _is_numba_cache_cold(force_refresh=True):
+            _release_os_lock(self._os_lock_fd)
+            self._os_lock_fd = None
+            _NUMBA_COMPILE_THREAD_LOCK.release()
+            self._thread_locked = False
+            if self._on_warm is not None:
+                self._on_warm()
+            return self
+
+        self.compiling = True
+        with _ACTIVITY_LOCK:
+            _NUMBA_COMPILING_COUNT += 1
+        if self._on_compiling is not None:
+            self._on_compiling()
+        return self
+
+    def mark_warm(self) -> None:
+        if self.compiling:
+            _mark_numba_warm()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        global _NUMBA_COMPILING_COUNT
+        if self.compiling:
+            self.compiling = False
+            with _ACTIVITY_LOCK:
+                _NUMBA_COMPILING_COUNT = max(0, _NUMBA_COMPILING_COUNT - 1)
+        if self._os_lock_fd is not None:
+            _release_os_lock(self._os_lock_fd)
+            self._os_lock_fd = None
+        if self._thread_locked:
+            _NUMBA_COMPILE_THREAD_LOCK.release()
+            self._thread_locked = False
+
+
+def _get_activity_snapshot() -> dict[str, Any]:
+    now_mono = time.monotonic()
+    ops_out: list[dict[str, Any]] = []
+    with _ACTIVITY_LOCK:
+        compiling_count = _NUMBA_COMPILING_COUNT
+        ops_list = sorted(_ACTIVE_OPS.values(), key=lambda o: float(o.get("started_ts", 0.0)))
+        for op in ops_list:
+            item = {k: v for k, v in op.items() if k != "started_ts"}
+            item["elapsed_s"] = round(max(0.0, now_mono - float(op["started_ts"])), 2)
+            ops_out.append(item)
+
+    bg_out: list[dict[str, Any]] = []
+    with _JOBS_LOCK:
+        running = [j for j in _JOBS.values() if j.get("status") == "running"]
+        running.sort(key=lambda j: float(j.get("started_ts", 0.0)))
+        for job in running:
+            bg_out.append(
+                {
+                    "id": job["id"],
+                    "kind": job["kind"],
+                    "rec": job["rec"],
+                    "stem": job.get("stem") or _rec_stem(str(job["rec"])),
+                    "status": job["status"],
+                    "phase": job.get("phase") or job.get("progress_line") or "",
+                    "progress_line": job.get("progress_line") or "",
+                    "started_at": job.get("started_at"),
+                    "elapsed_s": round(max(0.0, now_mono - float(job["started_ts"])), 2),
+                }
+            )
+
+    numba_cold = _is_numba_cache_cold()
+    return {
+        "ok": True,
+        "numba_cold": bool(numba_cold),
+        "numba_compiling": bool(compiling_count > 0),
+        "operations": ops_out,
+        "bg_jobs": bg_out,
+        "active_count": len(ops_out) + len(bg_out),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Background Job Manager (Ref Reconstruction / Full Live Replay)
 # ---------------------------------------------------------------------------
 _JOBS_LOCK = threading.Lock()
@@ -430,14 +670,29 @@ def _find_running_bg_job(kind: str, rec: str) -> str | None:
     return None
 
 
+def _default_bg_phase(kind: str) -> str:
+    if kind == "full_replay_py":
+        return "Preparing Python replay..."
+    if kind == "full_replay":
+        return "Running Java replay..."
+    if kind.startswith("offline_ref") or kind.startswith("resimulate_ref"):
+        return "Building offline Reference..."
+    return f"Running {kind}..."
+
+
 def _start_bg_job(kind: str, rec: str, cmd: list[str] | Any, on_success: Any = None) -> str:
     """Start (or reuse existing running) tracked background job for (kind, rec)."""
     job_id = uuid.uuid4().hex[:10]
+    stem = _rec_stem(rec)
+    init_phase = _default_bg_phase(kind)
     job: dict[str, Any] = {
         "id": job_id,
         "kind": kind,
         "rec": rec,
+        "stem": stem,
         "status": "running",
+        "phase": init_phase,
+        "started_at": round(time.time(), 3),
         "started_ts": time.monotonic(),
         "ended_ts": None,
         "pid": None,
@@ -455,46 +710,98 @@ def _start_bg_job(kind: str, rec: str, cmd: list[str] | Any, on_success: Any = N
                 return existing_id
         _JOBS[job_id] = job
 
+    def _set_job_phase(phase: str, progress: str | None = None) -> None:
+        with _JOBS_LOCK:
+            if job["status"] != "running":
+                return
+            job["phase"] = phase
+            if progress is not None:
+                job["progress_line"] = progress
+
+    def _is_job_cancelled() -> bool:
+        with _JOBS_LOCK:
+            return job["status"] == "cancelled"
+
+    def _run_job_proc(guard: _NumbaCompileGuard | None) -> None:
+        if _is_job_cancelled():
+            with _JOBS_LOCK:
+                if job["ended_ts"] is None:
+                    job["ended_ts"] = time.monotonic()
+            return
+        resolved_cmd = cmd() if callable(cmd) else cmd
+        proc = spawn_tracked(resolved_cmd, cwd=PROJ_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        with _JOBS_LOCK:
+            job["pid"] = proc.pid
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if not line:
+                continue
+            with _JOBS_LOCK:
+                job["progress_line"] = line[:180]
+                if kind == "full_replay_py" and (
+                    line.startswith("ETALON_OK") or line.startswith("REF_SEEDED_OK")
+                ):
+                    job["phase"] = "Finalizing Python replay..."
+                tail = job["log_tail"]
+                tail.append(line[:240])
+                if len(tail) > 40:
+                    del tail[:-40]
+        rc = proc.wait()
+        with _PROC_LOCK:
+            _ACTIVE_PROCS.pop(proc.pid, None)
+        with _JOBS_LOCK:
+            if job["status"] == "cancelled":
+                job["ended_ts"] = time.monotonic()
+                return
+        if rc != 0:
+            with _JOBS_LOCK:
+                job["status"] = "error"
+                job["phase"] = f"Failed (code {rc})"
+                job["error"] = f"{kind} exited with code {rc}"
+                job["ended_ts"] = time.monotonic()
+            return
+        if guard is not None:
+            guard.mark_warm()
+        if on_success is not None:
+            on_success()
+        with _JOBS_LOCK:
+            job["status"] = "done"
+            job["phase"] = "Done"
+            job["progress_line"] = f"Completed {kind} for {rec}."
+            job["ended_ts"] = time.monotonic()
+
     def _worker() -> None:
         try:
-            resolved_cmd = cmd() if callable(cmd) else cmd
-            proc = spawn_tracked(resolved_cmd, cwd=PROJ_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            with _JOBS_LOCK:
-                job["pid"] = proc.pid
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                with _JOBS_LOCK:
-                    job["progress_line"] = line[:180]
-                    tail = job["log_tail"]
-                    tail.append(line[:240])
-                    if len(tail) > 40:
-                        del tail[:-40]
-            rc = proc.wait()
-            with _PROC_LOCK:
-                _ACTIVE_PROCS.pop(proc.pid, None)
-            with _JOBS_LOCK:
-                if job["status"] == "cancelled":
-                    job["ended_ts"] = time.monotonic()
-                    return
-            if rc != 0:
-                with _JOBS_LOCK:
-                    job["status"] = "error"
-                    job["error"] = f"{kind} exited with code {rc}"
-                    job["ended_ts"] = time.monotonic()
-                return
-            if on_success is not None:
-                on_success()
-            with _JOBS_LOCK:
-                job["status"] = "done"
-                job["progress_line"] = f"Completed {kind} for {rec}."
-                job["ended_ts"] = time.monotonic()
+            if kind == "full_replay_py":
+                with _NumbaCompileGuard(
+                    on_waiting=lambda: _set_job_phase(
+                        "Waiting for Numba compilation...",
+                        "Waiting for another process to finish Numba compilation...",
+                    ),
+                    on_compiling=lambda: _set_job_phase(
+                        "Compiling Python Numba kernels (one-time after code update)...",
+                        "Compiling Python Numba kernels (first run after code update, ~1-2 min one-time)...",
+                    ),
+                    on_warm=lambda: _set_job_phase(
+                        "Running Python replay...",
+                        f"Running Python replay for {stem}...",
+                    ),
+                    cancel_check=_is_job_cancelled,
+                ) as guard:
+                    if guard.cancelled:
+                        with _JOBS_LOCK:
+                            if job["ended_ts"] is None:
+                                job["ended_ts"] = time.monotonic()
+                        return
+                    _run_job_proc(guard)
+            else:
+                _run_job_proc(None)
         except Exception as exc:
             with _JOBS_LOCK:
                 if job["status"] != "cancelled":
                     job["status"] = "error"
+                    job["phase"] = "Error"
                     job["error"] = str(exc)
                 job["ended_ts"] = time.monotonic()
         finally:
@@ -516,7 +823,9 @@ def _get_job_snapshot(job_id: str) -> dict[str, Any] | None:
             "id": job["id"],
             "kind": job["kind"],
             "rec": job["rec"],
+            "stem": job.get("stem") or _rec_stem(str(job["rec"])),
             "status": job["status"],
+            "phase": job.get("phase") or "",
             "elapsed_s": round(float(end_ts - job["started_ts"]), 2),
             "progress_line": job["progress_line"],
             "log_tail": list(job["log_tail"][-15:]),
@@ -540,7 +849,7 @@ def _cancel_job(job_id: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Annotations Store (to_delete/viewer_cache/annotations.json)
+# Annotations Store (processing_cache/viewer_cache/annotations.json)
 # ---------------------------------------------------------------------------
 _ANN_LOCK = threading.Lock()
 
@@ -934,12 +1243,12 @@ def _find_ref_path(src_id: str, stem: str, slimebin_path: Path, variant: str = "
     """Prefer a current reference matching the recording and selected handling evidence.
 
     - Etalon:
-      1) to_delete/ref_cache/<stem>.ref.npz
+      1) processing_cache/ref_cache/<stem>.ref.npz
       2) <source_dir>/<stem>.ref.npz
     - Non-Etalon (user1, user2, nikki_2h_staged):
-      1) to_delete/ref_cache/<source_id>/<stem>.ref.npz
-      2) to_delete/ref_cache/<source_id>__<stem>.ref.npz
-      3) to_delete/ref_cache/<stem>.ref.npz (verified by input_sig.bin_size)
+      1) processing_cache/ref_cache/<source_id>/<stem>.ref.npz
+      2) processing_cache/ref_cache/<source_id>__<stem>.ref.npz
+      3) processing_cache/ref_cache/<stem>.ref.npz (verified by input_sig.bin_size)
       4) <source_dir>/<stem>.ref.npz
     """
     if variant and variant != "blind":
@@ -1041,7 +1350,11 @@ def _min_python_replay_mtime_ns() -> int:
         return 0
     best = 0
     for p in SHARK_PY_DIR.rglob("*.py"):
-        if "__pycache__" in p.parts:
+        try:
+            rel_parts = p.relative_to(SHARK_PY_DIR).parts
+        except ValueError:
+            rel_parts = p.parts
+        if "__pycache__" in rel_parts or "tests" in rel_parts:
             continue
         try:
             mt = p.stat().st_mtime_ns
@@ -1052,11 +1365,128 @@ def _min_python_replay_mtime_ns() -> int:
     return best
 
 
+_NUMBA_COLD_CACHE_LOCK = threading.Lock()
+_NUMBA_COLD_CACHE_TS = 0.0
+_NUMBA_COLD_CACHE_VAL = False
+_NUMBA_COLD_CACHE_TTL_S = 2.0
+
+
+def _has_any_numba_nbi() -> bool:
+    if not SHARK_PY_DIR.is_dir():
+        return False
+    for p in SHARK_PY_DIR.rglob("*.nbi"):
+        try:
+            rel_parts = p.relative_to(SHARK_PY_DIR).parts
+        except ValueError:
+            rel_parts = p.parts
+        if "__pycache__" in rel_parts and "tests" not in rel_parts:
+            return True
+    return False
+
+
+def _newest_numba_nbi_mtime_ns() -> int:
+    if not SHARK_PY_DIR.is_dir():
+        return 0
+    best = 0
+    for p in SHARK_PY_DIR.rglob("*.nbi"):
+        try:
+            rel_parts = p.relative_to(SHARK_PY_DIR).parts
+        except ValueError:
+            rel_parts = p.parts
+        if "__pycache__" not in rel_parts or "tests" in rel_parts:
+            continue
+        try:
+            mt = p.stat().st_mtime_ns
+            if mt > best:
+                best = mt
+        except OSError:
+            continue
+    return best
+
+
+def _is_numba_cache_cold(force_refresh: bool = False) -> bool:
+    """Return True if shark_py Numba JIT cache is missing or older than shark_py sources."""
+    global _NUMBA_COLD_CACHE_TS, _NUMBA_COLD_CACHE_VAL
+    now = time.monotonic()
+    if not force_refresh:
+        with _NUMBA_COLD_CACHE_LOCK:
+            if _NUMBA_COLD_CACHE_TS > 0.0 and (now - _NUMBA_COLD_CACHE_TS) < _NUMBA_COLD_CACHE_TTL_S:
+                return _NUMBA_COLD_CACHE_VAL
+
+    if not SHARK_PY_DIR.is_dir():
+        cold = False
+    else:
+        py_mt = _min_python_replay_mtime_ns()
+        if py_mt <= 0:
+            cold = False
+        else:
+            stamp_ok = False
+            if NUMBA_WARM_STAMP_PATH.is_file():
+                try:
+                    stamp_ns = int(NUMBA_WARM_STAMP_PATH.read_text(encoding="ascii").strip())
+                    if stamp_ns >= py_mt and _has_any_numba_nbi():
+                        stamp_ok = True
+                except (OSError, ValueError):
+                    stamp_ok = False
+            if stamp_ok:
+                cold = False
+            else:
+                newest_nbi = _newest_numba_nbi_mtime_ns()
+                cold = not (newest_nbi > 0 and newest_nbi >= py_mt)
+
+    with _NUMBA_COLD_CACHE_LOCK:
+        _NUMBA_COLD_CACHE_TS = time.monotonic()
+        _NUMBA_COLD_CACHE_VAL = cold
+    return cold
+
+
+def _mark_numba_warm(py_mt_ns: int | None = None) -> None:
+    """Record current shark_py mtime after a successful Python replay or equalize."""
+    global _NUMBA_COLD_CACHE_TS, _NUMBA_COLD_CACHE_VAL
+    mt = int(py_mt_ns) if py_mt_ns is not None else _min_python_replay_mtime_ns()
+    try:
+        NUMBA_WARM_STAMP_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = NUMBA_WARM_STAMP_PATH.with_name(f".numba_warm_{os.getpid()}_{uuid.uuid4().hex[:6]}.tmp")
+        tmp.write_text(f"{mt}\n", encoding="ascii")
+        tmp.replace(NUMBA_WARM_STAMP_PATH)
+    except OSError:
+        pass
+    with _NUMBA_COLD_CACHE_LOCK:
+        _NUMBA_COLD_CACHE_TS = time.monotonic()
+        _NUMBA_COLD_CACHE_VAL = False
+
+
 def _live_pose_dump_path(cache_key: str, engine: str | None = None) -> Path:
     eng = _normalize_engine(engine)
     if eng == "python":
         return VIEWER_CACHE_DIR / f"{cache_key}.py.full.live_pose.bin"
     return VIEWER_CACHE_DIR / f"{cache_key}.full.live_pose.bin"
+
+
+def _stock_full_dump_path(cache_key: str, no_leg_tweaks: bool = False) -> Path:
+    lt_tag = ".nolt" if no_leg_tweaks else ""
+    return VIEWER_CACHE_DIR / f"{cache_key}.py.stock{lt_tag}.full.live_pose.bin"
+
+
+def _find_stock_full_pose_path(cache_key: str, no_leg_tweaks: bool = False) -> Path | None:
+    if not SHARK_PY_REPLAY_RUNNER.is_file():
+        return None
+    min_mtime_ns = _min_python_replay_mtime_ns()
+    cand = _stock_full_dump_path(cache_key, no_leg_tweaks=no_leg_tweaks)
+    status_path = Path(str(cand) + ".status.json")
+    if not cand.is_file() or not status_path.is_file():
+        return None
+    try:
+        c_st = cand.stat()
+        s_st = status_path.stat()
+    except OSError:
+        return None
+    if c_st.st_size <= 32 or c_st.st_mtime_ns < min_mtime_ns or s_st.st_mtime_ns < min_mtime_ns:
+        return None
+    st_obj = _read_status_json(cand)
+    if not isinstance(st_obj, dict) or st_obj.get("shark_enabled") is not False:
+        return None
+    return cand
 
 
 def _read_status_json(live_path: Path) -> dict[str, Any] | None:
@@ -1405,7 +1835,7 @@ def _default_recording_tags_index() -> dict[str, Any]:
 
 
 def _load_recording_tags_index() -> dict[str, Any]:
-    """Load to_delete/viewer_cache/recording_tags.json with mtime/size caching and graceful empty fallback."""
+    """Load processing_cache/viewer_cache/recording_tags.json with mtime/size caching and graceful empty fallback."""
     with _RECORDING_TAGS_LOCK:
         if not RECORDING_TAGS_PATH.is_file():
             _RECORDING_TAGS_CACHE["mtime_ns"] = None
@@ -1928,7 +2358,14 @@ def _build_python_etalon_cmd(slimebin_path: Path, dump_out_path: Path, layout: i
     ]
 
 
-def _run_python_etalon_inprocess(slimebin_path: Path, dump_out_path: Path, layout: int = 9) -> dict[str, Any]:
+def _run_python_etalon_inprocess(
+    slimebin_path: Path,
+    dump_out_path: Path,
+    layout: int = 9,
+    *,
+    shark_enabled: bool = True,
+    no_leg_tweaks: bool = False,
+) -> dict[str, Any]:
     if str(PROJ_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJ_ROOT))
     from shark_py.io.replay_runner import EtalonReplayConfig, run_etalon_replay
@@ -1939,7 +2376,9 @@ def _run_python_etalon_inprocess(slimebin_path: Path, dump_out_path: Path, layou
         dump_live_pose_path=dump_out_path,
         stride=1,
         layout=int(layout),
+        no_leg_tweaks=bool(no_leg_tweaks),
         profile_stages=False,
+        shark_enabled=bool(shark_enabled),
     )
     return run_etalon_replay(cfg)
 
@@ -1949,6 +2388,9 @@ def _run_python_equalize_inprocess(
     seed: dict[str, Any],
     dump_bin: Path,
     dump_status: Path,
+    *,
+    shark_enabled: bool = True,
+    no_leg_tweaks: bool = False,
 ) -> dict[str, Any]:
     if str(PROJ_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJ_ROOT))
@@ -1960,7 +2402,9 @@ def _run_python_equalize_inprocess(
         dump_live_pose_path=dump_bin,
         seed_data=seed,
         dump_status_json_path=dump_status,
+        no_leg_tweaks=bool(no_leg_tweaks),
         profile_stages=False,
+        shark_enabled=bool(shark_enabled),
     )
     return run_ref_seeded_replay(cfg)
 
@@ -2004,6 +2448,14 @@ BINARY_ARRAY_ORDER: tuple[tuple[str, tuple[int, ...]], ...] = (
     ("ref_imu_pos", (9, 3)),
     ("on_imu_pos", (9, 3)),
     ("knee_metrics", (3,)),
+)
+
+STOCK_BINARY_ARRAY_ORDER: tuple[tuple[str, tuple[int, ...]], ...] = (
+    ("stock_signed_err_deg", (9,)),
+    ("stock_bones", (18, 6)),
+    ("stock_quats", (18, 4)),
+    ("stock_imu_pos", (9, 3)),
+    ("stock_knee_metrics", (3,)),
 )
 
 
@@ -2789,11 +3241,14 @@ def _extract_online_arrays_at_indices(
     }
 
 
-def _pack_binary_bundle(arrays: dict[str, np.ndarray]) -> tuple[bytes, dict[str, Any]]:
+def _pack_binary_bundle(
+    arrays: dict[str, np.ndarray],
+    order: tuple[tuple[str, tuple[int, ...]], ...] = BINARY_ARRAY_ORDER,
+) -> tuple[bytes, dict[str, Any]]:
     chunks: list[bytes] = []
     manifest: dict[str, Any] = {}
     offset = 0
-    for name, _ in BINARY_ARRAY_ORDER:
+    for name, _ in order:
         arr = np.ascontiguousarray(arrays[name], dtype="<f4")
         raw = arr.tobytes()
         manifest[name] = {
@@ -3037,8 +3492,28 @@ _SESSIONS_LOCK = threading.Lock()
 _SESSIONS: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _MAX_CACHED_SESSIONS = 6
 
+_STOCK_SESSIONS_LOCK = threading.Lock()
+_STOCK_SESSIONS: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_MAX_CACHED_STOCK_SESSIONS = 8
+
 _BUNDLE_BUILD_LOCKS_GUARD = threading.Lock()
 _BUNDLE_BUILD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _put_stock_session(stock_key: str, entry: dict[str, Any]) -> None:
+    with _STOCK_SESSIONS_LOCK:
+        _STOCK_SESSIONS[stock_key] = entry
+        _STOCK_SESSIONS.move_to_end(stock_key)
+        while len(_STOCK_SESSIONS) > _MAX_CACHED_STOCK_SESSIONS:
+            _STOCK_SESSIONS.popitem(last=False)
+
+
+def _get_stock_session(stock_key: str) -> dict[str, Any] | None:
+    with _STOCK_SESSIONS_LOCK:
+        entry = _STOCK_SESSIONS.get(stock_key)
+        if entry is not None:
+            _STOCK_SESSIONS.move_to_end(stock_key)
+        return entry
 
 
 def _get_bundle_lock(session_key: str) -> threading.Lock:
@@ -3705,8 +4180,50 @@ def run_equalize_for_recording(
         )
 
     # Ensure we have the original base bundle to clone (Reference stays 100% untouched!)
+    op_id = _begin_activity_op(
+        "equalize",
+        norm_rec,
+        eng,
+        "Loading base bundle...",
+        t_start_s=round(float(t_start), 2),
+        t_end_s=round(float(t_start + duration_s), 2),
+        duration_s=round(float(duration_s), 2),
+        full_clip=False,
+    )
+    try:
+        return _run_equalize_for_recording_tracked(
+            op_id=op_id,
+            eng=eng,
+            info=info,
+            norm_rec=norm_rec,
+            cache_key=cache_key,
+            slimebin_path=slimebin_path,
+            ref_path=ref_path,
+            t_start=t_start,
+            duration_s=duration_s,
+            max_hz=max_hz,
+            ref_variant=ref_variant,
+        )
+    finally:
+        _end_activity_op(op_id)
+
+
+def _run_equalize_for_recording_tracked(
+    op_id: str,
+    eng: str,
+    info: dict[str, Any],
+    norm_rec: str,
+    cache_key: str,
+    slimebin_path: Path,
+    ref_path: Path,
+    t_start: float,
+    duration_s: float,
+    max_hz: float,
+    ref_variant: str,
+) -> dict[str, Any]:
     base_entry = _build_or_load_original_bundle(norm_rec, max_hz, engine=eng, ref_variant=ref_variant)
 
+    _update_activity_op(op_id, "Extracting Ref seed...")
     with np.load(ref_path, allow_pickle=False) as ref_z:
         ref_dict = {k: ref_z[k] for k in ref_z.files}
         # Decode scalar string arrays so extract_ref_seed works cleanly
@@ -3715,6 +4232,17 @@ def run_equalize_for_recording(
         rec_end = float(ref_dict["t_s"][-1])
         clamped_t_start = float(np.clip(t_start, 0.0, max(0.0, rec_end - 0.5)))
         clamped_dur = float(np.clip(duration_s, 1.0, max(1.0, rec_end - clamped_t_start)))
+        eq_t_end_est = clamped_t_start + clamped_dur
+        full_clip = (rec_end > 0.0) and ((clamped_dur / rec_end) >= 0.95)
+        _update_activity_op(
+            op_id,
+            "Extracting Ref seed...",
+            t_start_s=round(clamped_t_start, 2),
+            t_end_s=round(eq_t_end_est, 2),
+            duration_s=round(clamped_dur, 2),
+            rec_duration_s=round(rec_end, 2),
+            full_clip=bool(full_clip),
+        )
 
         f_start, start_label = resolve_start_frame(ref_dict, f"{clamped_t_start:.6f}")
         seed = extract_ref_seed(ref_dict, f_start, clamped_dur)
@@ -3779,9 +4307,19 @@ def run_equalize_for_recording(
                 pass
         if eng == "python":
             t0 = time.perf_counter()
-            _run_python_equalize_inprocess(slimebin_path, seed, dump_bin, dump_status)
+            with _NumbaCompileGuard(
+                on_waiting=lambda: _update_activity_op(op_id, "Waiting for Numba compilation..."),
+                on_compiling=lambda: _update_activity_op(
+                    op_id,
+                    "Compiling Python Numba kernels (one-time after code update)...",
+                ),
+                on_warm=lambda: _update_activity_op(op_id, "Running Python Equalize replay..."),
+            ) as guard:
+                _run_python_equalize_inprocess(slimebin_path, seed, dump_bin, dump_status)
+                guard.mark_warm()
             wall_s = time.perf_counter() - t0
         else:
+            _update_activity_op(op_id, "Running Java Equalize replay...")
             cls_dir, java = ensure_ref_seeded_compiled()
             cp = f"{cls_dir}{os.pathsep}{DEFAULT_JAR}"
             cmd = [
@@ -3800,7 +4338,10 @@ def run_equalize_for_recording(
             wall_s = time.perf_counter() - t0
             if rc != 0:
                 raise RuntimeError(f"RefSeededReplayRunner failed (rc={rc}):\n{out}\n{err}")
+    else:
+        _update_activity_op(op_id, "Loading cached Equalize replay...")
 
+    _update_activity_op(op_id, "Building display bundle...")
     eq_live = load_live_pose_bin(dump_bin)
     eq_f = eq_live["frame_idx"]
     eq_t = eq_live["t_s"]
@@ -3899,6 +4440,350 @@ def run_equalize_for_recording(
     }
     _put_session(session_key, entry)
     return entry
+
+
+def _nearest_live_indices(live_t: np.ndarray, target_t: np.ndarray) -> np.ndarray:
+    pos = np.searchsorted(live_t, target_t, side="left")
+    pos = np.clip(pos, 0, max(0, len(live_t) - 1))
+    prev_pos = np.maximum(pos - 1, 0)
+    choose_prev = np.abs(live_t[prev_pos] - target_t) < np.abs(live_t[pos] - target_t)
+    return np.where(choose_prev, prev_pos, pos)
+
+
+def _extract_stock_arrays_at_indices(
+    live: dict[str, Any],
+    ref_yaw_at_samples: np.ndarray | None,
+    ref_bones_at_samples: np.ndarray | None,
+    live_idx: np.ndarray,
+    pcb_quats: np.ndarray,
+) -> dict[str, np.ndarray]:
+    n = len(live_idx)
+    app_yaw = live["applied_yaw_deg"][live_idx]
+    if ref_yaw_at_samples is not None:
+        signed_err = wrap_deg(app_yaw - ref_yaw_at_samples).astype(np.float32)
+    else:
+        signed_err = app_yaw.astype(np.float32)
+
+    stock_bones = np.concatenate(
+        [live["head_pos"][live_idx], live["tail_pos"][live_idx]],
+        axis=2,
+    ).astype(np.float32)
+
+    stock_quats = live["quat_xyzw"][live_idx].astype(np.float32)
+    q_nrm = np.linalg.norm(stock_quats, axis=-1, keepdims=True)
+    bad_q = (~np.isfinite(q_nrm[..., 0])) | (q_nrm[..., 0] < 1e-6)
+    stock_quats = np.where(
+        bad_q[..., None],
+        np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        stock_quats / np.maximum(q_nrm, 1e-6),
+    )
+
+    stock_imu_pos = _tracker_puck_positions(stock_bones, stock_quats, pcb_quats, None, None)
+
+    if ref_bones_at_samples is not None:
+        stock_knee_metrics = _compute_knee_metrics(ref_bones_at_samples, stock_bones)
+    else:
+        stock_knee_metrics = np.zeros((n, 3), dtype=np.float32)
+
+    return {
+        "stock_signed_err_deg": signed_err,
+        "stock_bones": stock_bones,
+        "stock_quats": stock_quats,
+        "stock_imu_pos": stock_imu_pos,
+        "stock_knee_metrics": stock_knee_metrics,
+    }
+
+
+def _compute_drift_summary(
+    err_deg: np.ndarray,
+    slot_present: list[bool],
+    idx_mask: np.ndarray | None = None,
+) -> dict[str, Any]:
+    sub = err_deg[idx_mask] if (idx_mask is not None and len(idx_mask) > 0) else err_deg
+    if sub.size == 0:
+        return {"overall": {"mean_abs_deg": 0.0, "p95_abs_deg": 0.0, "max_abs_deg": 0.0}, "per_tracker": []}
+    abs_err = np.abs(sub.astype(np.float64))
+    per_tracker: list[dict[str, Any]] = []
+    active_cols: list[int] = []
+    for k in range(9):
+        present = bool(slot_present[k]) if k < len(slot_present) else True
+        col = abs_err[:, k]
+        col = col[np.isfinite(col)]
+        if present and col.size > 0:
+            if k < 7:
+                active_cols.append(k)
+            per_tracker.append({
+                "slot": k,
+                "name": SLOT_NAMES[k],
+                "present": True,
+                "mean_abs_deg": round(float(np.mean(col)), 3),
+                "p95_abs_deg": round(float(np.percentile(col, 95)), 3),
+                "max_abs_deg": round(float(np.max(col)), 3),
+            })
+        else:
+            per_tracker.append({
+                "slot": k,
+                "name": SLOT_NAMES[k],
+                "present": False,
+                "mean_abs_deg": None,
+                "p95_abs_deg": None,
+                "max_abs_deg": None,
+            })
+    if active_cols:
+        ov = abs_err[:, active_cols].ravel()
+        ov = ov[np.isfinite(ov)]
+    else:
+        ov = abs_err.ravel()
+        ov = ov[np.isfinite(ov)]
+    overall = {
+        "mean_abs_deg": round(float(np.mean(ov)), 3) if ov.size > 0 else 0.0,
+        "p95_abs_deg": round(float(np.percentile(ov, 95)), 3) if ov.size > 0 else 0.0,
+        "max_abs_deg": round(float(np.max(ov)), 3) if ov.size > 0 else 0.0,
+    }
+    return {"overall": overall, "per_tracker": per_tracker}
+
+
+def run_stock_overlay_for_recording(
+    rec: str,
+    mode: str = "original",
+    t_start: float = 0.0,
+    duration_s: float = 300.0,
+    max_hz: float = DEFAULT_MAX_HZ,
+    ref_variant: str = "",
+    no_leg_tweaks: bool = False,
+    engine: str | None = None,
+    session_key: str | None = None,
+) -> dict[str, Any]:
+    """Compute or reuse cached Stock (SHARK OFF) overlay aligned to the active viewer grid."""
+    eng = _normalize_engine(engine)
+    norm_mode = "equalized" if str(mode).strip().lower() == "equalized" else "original"
+    info = _resolve_recording(rec)
+    norm_rec = info["rec"]
+    cache_key = info["cache_key"]
+    slimebin_path: Path = info["slimebin_path"]
+    ref_path = _find_ref_path(info["source"], info["stem"], slimebin_path, ref_variant)
+
+    op_id = _begin_activity_op(
+        "stock_overlay",
+        norm_rec,
+        "python",
+        "Computing Stock (SHARK OFF)...",
+        mode=norm_mode,
+        no_leg_tweaks=bool(no_leg_tweaks),
+    )
+    try:
+        base_entry = _get_session(session_key) if session_key else None
+        if base_entry is None or base_entry.get("rec") != norm_rec:
+            base_entry = _build_or_load_original_bundle(norm_rec, max_hz, engine=eng, ref_variant=ref_variant)
+
+        base_arrays = base_entry["arrays"]
+        base_meta = base_entry["meta"]
+        t_sub = base_arrays["t_s"].astype(np.float64)
+        n_sub = int(len(t_sub))
+        has_ref = bool(base_meta.get("has_ref", ref_path is not None)) and (ref_path is not None) and ref_path.is_file()
+        ref_yaw_sub = base_entry.get("ref_yaw_sub") if has_ref else None
+        ref_bones_sub = base_arrays.get("ref_bones") if has_ref else None
+        pcb_quats = base_arrays["pcb_quats"]
+        slot_present = list(base_meta.get("slot_present") or [True] * 9)
+        mode_6t = bool(base_meta.get("mode_6t", False))
+        layout = 6 if mode_6t else 9
+
+        wall_s = 0.0
+        cached_reuse = False
+        eq_meta: dict[str, Any] | None = None
+        summary_mask: np.ndarray | None = None
+
+        if norm_mode == "equalized":
+            if not has_ref or ref_path is None:
+                raise ValueError(f"Equalized Stock requires a cached Offline Reference for {norm_rec}.")
+
+            _update_activity_op(op_id, "Extracting Ref seed for Stock...")
+            with np.load(ref_path, allow_pickle=False) as ref_z:
+                ref_dict = {k: ref_z[k] for k in ref_z.files}
+                if "__meta_json__" in ref_dict:
+                    ref_dict["__meta_json__"] = str(ref_dict["__meta_json__"].item())
+                rec_end = float(ref_dict["t_s"][-1])
+                clamped_t_start = float(np.clip(t_start, 0.0, max(0.0, rec_end - 0.5)))
+                clamped_dur = float(np.clip(duration_s, 1.0, max(1.0, rec_end - clamped_t_start)))
+                f_start, start_label = resolve_start_frame(ref_dict, f"{clamped_t_start:.6f}")
+                seed = extract_ref_seed(ref_dict, f_start, clamped_dur)
+                _augment_seed_with_ref_mount_and_spine(seed, ref_dict, f_start)
+                ref_yaw_all = np.asarray(ref_dict["yaw_drift_deg"], dtype=np.float64)
+
+            EQUALIZE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            seed_json_text = json.dumps(seed, indent=2, sort_keys=True)
+            seed_hash = hashlib.sha256(seed_json_text.encode("utf-8")).hexdigest()[:12]
+            rf_st = ref_path.stat()
+            py_mt = _min_python_replay_mtime_ns()
+            min_eq_mtime_ns = max(py_mt, rf_st.st_mtime_ns)
+            lt_tag = "_nolt" if no_leg_tweaks else ""
+            eq_sig = (
+                f"v{BUNDLE_SCHEMA_VERSION}:eqv{EQUALIZE_SCHEMA_VERSION}:stock:nolt={int(bool(no_leg_tweaks))}:"
+                f"{cache_key}:{f_start}:{int(round(clamped_dur))}:py:{py_mt}:"
+                f"{rf_st.st_size}:{rf_st.st_mtime_ns}:{seed_hash}"
+            )
+            eq_hash = hashlib.sha256(eq_sig.encode("ascii")).hexdigest()[:10]
+            tag = f"{cache_key}_py_stock{lt_tag}_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
+            dump_bin = EQUALIZE_CACHE_DIR / f"{tag}.live_pose.bin"
+            dump_status = Path(str(dump_bin) + ".status.json")
+
+            can_reuse = False
+            if dump_bin.is_file() and dump_status.is_file():
+                try:
+                    db_st = dump_bin.stat()
+                    ds_st = dump_status.stat()
+                    if (
+                        db_st.st_size > 32
+                        and db_st.st_mtime_ns >= min_eq_mtime_ns
+                        and ds_st.st_mtime_ns >= min_eq_mtime_ns
+                    ):
+                        st_obj = _read_status_json(dump_bin)
+                        if isinstance(st_obj, dict) and st_obj.get("shark_enabled") is False:
+                            can_reuse = True
+                except OSError:
+                    can_reuse = False
+
+            if not can_reuse:
+                if dump_status.is_file():
+                    try:
+                        dump_status.unlink()
+                    except OSError:
+                        pass
+                t0 = time.perf_counter()
+                with _NumbaCompileGuard(
+                    on_waiting=lambda: _update_activity_op(op_id, "Waiting for Numba compilation..."),
+                    on_compiling=lambda: _update_activity_op(
+                        op_id,
+                        "Compiling Python Numba kernels (one-time after code update)...",
+                    ),
+                    on_warm=lambda: _update_activity_op(op_id, "Computing Stock (SHARK OFF) Equalize..."),
+                ) as guard:
+                    _run_python_equalize_inprocess(
+                        slimebin_path, seed, dump_bin, dump_status,
+                        shark_enabled=False, no_leg_tweaks=bool(no_leg_tweaks),
+                    )
+                    guard.mark_warm()
+                wall_s = time.perf_counter() - t0
+            else:
+                cached_reuse = True
+                _update_activity_op(op_id, "Loading cached Stock (SHARK OFF)...")
+
+            eq_live = load_live_pose_bin(dump_bin)
+            eq_f = eq_live["frame_idx"]
+            eq_t = eq_live["t_s"]
+            if len(eq_f) == 0:
+                raise RuntimeError("Stock Equalize replay produced 0 frames")
+
+            t0_err = wrap_deg(eq_live["applied_yaw_deg"][0] - ref_yaw_all[int(eq_f[0])])
+            max_init_err_deg = float(np.max(np.abs(t0_err)))
+
+            # Initialize baseline outside [eq_t0..eq_t1]: use cached full Stock if present, else exact raw drift + on_bones
+            cached_full = _find_stock_full_pose_path(cache_key, no_leg_tweaks=bool(no_leg_tweaks))
+            if cached_full is not None:
+                full_live = load_live_pose_bin(cached_full)
+                full_idx = _nearest_live_indices(full_live["t_s"], t_sub)
+                stock_arrays = _extract_stock_arrays_at_indices(
+                    full_live, ref_yaw_sub, ref_bones_sub, full_idx, pcb_quats,
+                )
+            else:
+                raw_err = wrap_deg(-ref_yaw_sub).astype(np.float32) if ref_yaw_sub is not None else np.zeros((n_sub, 9), dtype=np.float32)
+                stock_arrays = {
+                    "stock_signed_err_deg": raw_err,
+                    "stock_bones": np.array(base_arrays["on_bones"], copy=True),
+                    "stock_quats": np.array(base_arrays["on_quats"], copy=True),
+                    "stock_imu_pos": np.array(base_arrays["on_imu_pos"], copy=True),
+                    "stock_knee_metrics": np.array(base_arrays["knee_metrics"], copy=True),
+                }
+
+            eq_t0 = float(eq_t[0])
+            eq_t1 = float(eq_t[-1])
+            mask = (t_sub >= eq_t0 - 1e-4) & (t_sub <= eq_t1 + 1e-4)
+            patch_indices = np.where(mask)[0]
+            summary_mask = patch_indices
+            if len(patch_indices) > 0:
+                eq_idx = _nearest_live_indices(eq_t, t_sub[patch_indices])
+                step_est = float(np.median(np.diff(t_sub))) if len(t_sub) > 1 else (1.0 / DEFAULT_MAX_HZ)
+                if abs(t_sub[patch_indices[0]] - eq_t0) <= 0.6 * step_est:
+                    eq_idx[0] = 0
+                ref_yaw_patch = ref_yaw_all[np.clip(eq_f[eq_idx], 0, len(ref_yaw_all) - 1)]
+                ref_bones_patch = ref_bones_sub[patch_indices] if ref_bones_sub is not None else None
+                st_patch = _extract_stock_arrays_at_indices(
+                    eq_live, ref_yaw_patch, ref_bones_patch, eq_idx, pcb_quats[patch_indices],
+                )
+                for k, arr in st_patch.items():
+                    stock_arrays[k][patch_indices] = arr
+
+            eq_meta = {
+                "f_start": int(f_start),
+                "f_end": int(seed["f_end"]),
+                "t_start_s": round(eq_t0, 3),
+                "t_end_s": round(eq_t1, 3),
+                "duration_s": round(float(eq_t1 - eq_t0), 3),
+                "start_label": start_label,
+                "max_init_err_deg": round(max_init_err_deg, 5),
+                "patched_samples": int(len(patch_indices)),
+            }
+        else:
+            stock_path = _find_stock_full_pose_path(cache_key, no_leg_tweaks=bool(no_leg_tweaks))
+            if stock_path is None:
+                VIEWER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                stock_path = _stock_full_dump_path(cache_key, no_leg_tweaks=bool(no_leg_tweaks))
+                stale_status = Path(str(stock_path) + ".status.json")
+                if stale_status.is_file():
+                    try:
+                        stale_status.unlink()
+                    except OSError:
+                        pass
+                t0 = time.perf_counter()
+                with _NumbaCompileGuard(
+                    on_waiting=lambda: _update_activity_op(op_id, "Waiting for Numba compilation..."),
+                    on_compiling=lambda: _update_activity_op(
+                        op_id,
+                        "Compiling Python Numba kernels (one-time after code update)...",
+                    ),
+                    on_warm=lambda: _update_activity_op(op_id, "Computing Stock (SHARK OFF)..."),
+                ) as guard:
+                    _run_python_etalon_inprocess(
+                        slimebin_path, stock_path, layout=layout,
+                        shark_enabled=False, no_leg_tweaks=bool(no_leg_tweaks),
+                    )
+                    guard.mark_warm()
+                wall_s = time.perf_counter() - t0
+            else:
+                cached_reuse = True
+                _update_activity_op(op_id, "Loading cached Stock (SHARK OFF)...")
+
+            stock_live = load_live_pose_bin(stock_path)
+            if int(stock_live["n_frames"]) == 0:
+                raise RuntimeError("Stock full replay produced 0 frames")
+            st_idx = _nearest_live_indices(stock_live["t_s"], t_sub)
+            stock_arrays = _extract_stock_arrays_at_indices(
+                stock_live, ref_yaw_sub, ref_bones_sub, st_idx, pcb_quats,
+            )
+
+        blob, manifest = _pack_binary_bundle(stock_arrays, order=STOCK_BINARY_ARRAY_ORDER)
+        stock_summary = _compute_drift_summary(stock_arrays["stock_signed_err_deg"], slot_present, summary_mask)
+        shark_summary = _compute_drift_summary(base_arrays["signed_err_deg"], slot_present, summary_mask)
+
+        stock_key = f"stock_{cache_key}_{norm_mode}_{uuid.uuid4().hex[:8]}"
+        entry = {
+            "stock_key": stock_key,
+            "rec": norm_rec,
+            "mode": norm_mode,
+            "no_leg_tweaks": bool(no_leg_tweaks),
+            "n_samples": n_sub,
+            "blob": blob,
+            "manifest": manifest,
+            "summary": stock_summary,
+            "shark_summary": shark_summary,
+            "eq_info": eq_meta,
+            "replay_wall_s": round(wall_s, 3),
+            "cached_reuse": bool(cached_reuse),
+        }
+        _put_stock_session(stock_key, entry)
+        return entry
+    finally:
+        _end_activity_op(op_id)
 
 
 # ---------------------------------------------------------------------------
@@ -4043,7 +4928,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
-        touch_hb = path not in ("/api/health", "/favicon.ico")
+        touch_hb = path not in ("/api/health", "/api/activity", "/favicon.ico")
         _begin_http_request(touch_hb=touch_hb)
 
         try:
@@ -4089,6 +4974,10 @@ class ViewerHandler(BaseHTTPRequestHandler):
 
             if path == "/api/health":
                 self._send_json(HTTPStatus.OK, {"ok": True, "pid": os.getpid()})
+                return
+
+            if path == "/api/activity":
+                self._send_json(HTTPStatus.OK, _get_activity_snapshot())
                 return
 
             if path == "/api/recordings":
@@ -4170,16 +5059,16 @@ class ViewerHandler(BaseHTTPRequestHandler):
                             "first_choice": "Current reference matching the input, using verified handling observations when available",
                             "fallback": "Archived references in the following source-specific order",
                             "etalon_lookup": [
-                                "to_delete/ref_cache/<stem>.ref.npz",
+                                "processing_cache/ref_cache/<stem>.ref.npz",
                                 "sessions_highrate/<stem>.ref.npz",
                             ],
                             "non_etalon_lookup": [
-                                "to_delete/ref_cache/<source_id>/<stem>.ref.npz",
-                                "to_delete/ref_cache/<source_id>__<stem>.ref.npz",
-                                "to_delete/ref_cache/<stem>.ref.npz (verified by input_sig.bin_size)",
+                                "processing_cache/ref_cache/<source_id>/<stem>.ref.npz",
+                                "processing_cache/ref_cache/<source_id>__<stem>.ref.npz",
+                                "processing_cache/ref_cache/<stem>.ref.npz (verified by input_sig.bin_size)",
                                 "sessions_users/<source_id>/<stem>.ref.npz",
                             ],
-                            "non_etalon_build_dir": "to_delete/ref_cache/<source_id>/",
+                            "non_etalon_build_dir": "processing_cache/ref_cache/<source_id>/",
                         },
                     },
                 )
@@ -4190,6 +5079,15 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 entry = _get_session(session_key)
                 if entry is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown session_key: {session_key}"})
+                    return
+                self._send_bytes(HTTPStatus.OK, entry["blob"], "application/octet-stream")
+                return
+
+            if path.startswith("/api/stock_data/"):
+                stock_key = urllib.parse.unquote(path[len("/api/stock_data/"):])
+                entry = _get_stock_session(stock_key)
+                if entry is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown stock_key: {stock_key}"})
                     return
                 self._send_bytes(HTTPStatus.OK, entry["blob"], "application/octet-stream")
                 return
@@ -4367,7 +5265,24 @@ class ViewerHandler(BaseHTTPRequestHandler):
                                 stale_status.unlink()
                             except OSError:
                                 pass
-                        _run_python_etalon_inprocess(slimebin_path, out_dump, layout=layout)
+                        load_op_id = _begin_activity_op("load", norm_rec, engine, "Preparing Python replay...")
+                        try:
+                            with _NumbaCompileGuard(
+                                on_waiting=lambda: _update_activity_op(
+                                    load_op_id, "Waiting for Numba compilation..."
+                                ),
+                                on_compiling=lambda: _update_activity_op(
+                                    load_op_id,
+                                    "Compiling Python Numba kernels (one-time after code update)...",
+                                ),
+                                on_warm=lambda: _update_activity_op(
+                                    load_op_id, "Running Python replay..."
+                                ),
+                            ) as guard:
+                                _run_python_etalon_inprocess(slimebin_path, out_dump, layout=layout)
+                                guard.mark_warm()
+                        finally:
+                            _end_activity_op(load_op_id)
                     else:
                         java_ok = (
                             DEFAULT_JAR.is_file()
@@ -4413,7 +5328,11 @@ class ViewerHandler(BaseHTTPRequestHandler):
                         if rc != 0:
                             raise RuntimeError(f"EtalonReplayRunner failed (rc={rc}):\n{out}\n{err}")
 
-                entry = _build_or_load_original_bundle(norm_rec, max_hz, engine=engine, ref_variant=variant)
+                bundle_op_id = _begin_activity_op("load", norm_rec, engine, "Building display bundle...")
+                try:
+                    entry = _build_or_load_original_bundle(norm_rec, max_hz, engine=engine, ref_variant=variant)
+                finally:
+                    _end_activity_op(bundle_op_id)
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -4451,6 +5370,49 @@ class ViewerHandler(BaseHTTPRequestHandler):
                         "meta": entry["meta"],
                         "eq_info": entry["eq_info"],
                         "max_init_err_deg": entry["eq_info"]["max_init_err_deg"],
+                    },
+                )
+                return
+
+            if path == "/api/stock_overlay":
+                body = self._read_json_body()
+                rec = str(body.get("rec", "")).strip()
+                mode = str(body.get("mode", "original")).strip().lower()
+                t_start = float(body.get("t_start", 0.0))
+                duration_s = float(body.get("duration_s", 300.0))
+                max_hz = float(body.get("max_hz", DEFAULT_MAX_HZ))
+                ref_variant = str(body.get("ref_variant", ""))
+                no_leg_tweaks = bool(body.get("no_leg_tweaks", False))
+                engine = _normalize_engine(body.get("engine"))
+                session_key = str(body.get("session_key", "")).strip() or None
+                entry = run_stock_overlay_for_recording(
+                    rec=rec,
+                    mode=mode,
+                    t_start=t_start,
+                    duration_s=duration_s,
+                    max_hz=max_hz,
+                    ref_variant=ref_variant,
+                    no_leg_tweaks=no_leg_tweaks,
+                    engine=engine,
+                    session_key=session_key,
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "status": "ready",
+                        "stock_key": entry["stock_key"],
+                        "rec": entry["rec"],
+                        "mode": entry["mode"],
+                        "no_leg_tweaks": entry["no_leg_tweaks"],
+                        "n_samples": entry["n_samples"],
+                        "data_url": f"/api/stock_data/{entry['stock_key']}",
+                        "total_bytes": len(entry["blob"]),
+                        "manifest": entry["manifest"],
+                        "summary": entry["summary"],
+                        "shark_summary": entry["shark_summary"],
+                        "eq_info": entry["eq_info"],
+                        "replay_wall_s": entry["replay_wall_s"],
+                        "cached_reuse": entry["cached_reuse"],
                     },
                 )
                 return
