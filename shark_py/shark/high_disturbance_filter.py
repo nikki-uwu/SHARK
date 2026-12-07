@@ -2366,6 +2366,7 @@ class HighDisturbanceTrackerFilter:
             else:
                 s_acc[sl * 3 : sl * 3 + 3] = 0.0
 
+        s_f9[2, :] = 0.0
         ah_live = False
         if auto_heading is not None:
             ah_live = bool((getattr(auto_heading, "is_applying_live", None) or getattr(auto_heading, "isApplyingLive", lambda: False))())
@@ -2373,6 +2374,16 @@ class HighDisturbanceTrackerFilter:
                 fn_y = getattr(auto_heading, "get_applied_yaw_rad", None) or getattr(auto_heading, "getAppliedYawRad", lambda _: 0.0)
                 for sl in range(9):
                     s_f9[2, sl] = float(fn_y(sl))
+        om_yc_nz = False
+        if online_mounting is not None:
+            fn_yc = getattr(online_mounting, "get_yaw_comp_rad", None) or getattr(online_mounting, "getYawCompRad", None)
+            if fn_yc is not None:
+                for sl in range(7):
+                    yc = float(fn_yc(sl))
+                    if abs(yc) > 1e-5:
+                        s_f9[2, sl] += yc
+                        om_yc_nz = True
+        eff_yaw_live = ah_live or om_yc_nz
         has_est, e8_green = _extract_est_levers(tracker_position_estimator, k9.in_est_u)
         om_mask = (
             int((getattr(online_mounting, "copy_mount_sin_cos7", None) or online_mounting.copyMountSinCos7)(k9.om_wy[0], k9.om_wy[1]))
@@ -2401,7 +2412,7 @@ class HighDisturbanceTrackerFilter:
             s_phys,
             s_adj,
             s_acc,
-            ah_live,
+            eff_yaw_live,
             s_f9[2],
             has_est,
             k9.in_est_u,

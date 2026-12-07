@@ -1668,11 +1668,22 @@ class HumanSkeleton:
             if ((not parts) or (int(BodyPart.HEAD) in parts)) and ht.allow_reset and (not ht.is_computed):
                 ht.reset_yaw(ref, now_ms=now_ms)
             ht.get_adjusted_rot(ref)
+        ik = self.ik_heading_manager
+        cal_mode = False
+        if ik is not None:
+            fn_cal = getattr(ik, "is_shark_mounting_calibrated", None) or getattr(ik, "isSharkMountingCalibrated", None)
+            cal_mode = bool(fn_cal()) if fn_cal is not None else False
+        fn_off = (
+            (getattr(ik, "get_online_mount_yaw_reset_offset_rad", None) or getattr(ik, "getOnlineMountYawResetOffsetRad", None))
+            if cal_mode
+            else None
+        )
         for tr in self._iter_reset_trackers():
             if tr.send_data and tr.allow_reset and ((not parts) or (tr.position.body_part in parts)):
-                tr.reset_yaw(ref, now_ms=now_ms)
-        if self.ik_heading_manager is not None:
-            self.ik_heading_manager.on_yaw_reset()
+                extra = float(fn_off(tr)) if fn_off is not None else 0.0
+                tr.reset_yaw(ref, now_ms=now_ms, extra_yaw_offset_rad=extra)
+        if ik is not None:
+            ik.on_yaw_reset()
         if self.leg_tweaks is not None and hasattr(self.leg_tweaks, "reset_buffer"):
             self.leg_tweaks.reset_buffer()
 

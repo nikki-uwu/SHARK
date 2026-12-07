@@ -3735,9 +3735,31 @@ class AutoHeadingRecovery:
         if ah_ok or om_ok or damped:
             use_ah = ah_ok and self.is_applying_live()
             st = self.state
-            if use_ah:
-                ahr_copy_yaw_sincos7_njit(st, bool(skeleton.has_separate_waist), st.down_w7, st.down_y7)
-            skeleton.recompute_extended_models_post_auto_heading(use_ah, st.down_w7, st.down_y7, disturbance_filter if damped else None, online_mounting if om_ok else None)
+            hw = bool(skeleton.has_separate_waist)
+            fn_yc = (
+                (getattr(online_mounting, "get_yaw_comp_rad", None) or getattr(online_mounting, "getYawCompRad", None))
+                if online_mounting is not None
+                else None
+            )
+            om_yc_nz = False
+            if use_ah or fn_yc is not None:
+                for i in range(7):
+                    s = 0 if (i == 1 and not hw) else i
+                    rad = float(st.applied_rad[s]) if use_ah else 0.0
+                    if fn_yc is not None:
+                        yc = float(fn_yc(s))
+                        if abs(yc) > 1e-5:
+                            rad += yc
+                            om_yc_nz = True
+                    if rad != 0.0:
+                        st.down_w7[i] = math.cos(0.5 * rad)
+                        st.down_y7[i] = math.sin(0.5 * rad)
+                    else:
+                        st.down_w7[i] = 1.0
+                        st.down_y7[i] = 0.0
+            skeleton.recompute_extended_models_post_auto_heading(
+                use_ah or om_yc_nz, st.down_w7, st.down_y7, disturbance_filter if damped else None, online_mounting if om_ok else None
+            )
 
     def _build_snapshot(self) -> HeadingSnapshot:
         st = self.state

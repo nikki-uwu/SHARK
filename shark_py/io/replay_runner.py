@@ -206,7 +206,7 @@ class ReplayIkHeadingManager:
         _s = lambda m, c: getattr(importlib.import_module(f"shark_py.shark.{m}"), c)
         self.hmd_recenter_guard, self.otpe = _s("hmd_recenter_guard", "HmdRecenterGuard")(), _s("otpe", "OnlineTrackerPositionEstimator")()
         self.auto_heading, self.high_disturbance = _s("auto_heading_recovery", "AutoHeadingRecovery")(self.otpe), _s("high_disturbance_filter", "HighDisturbanceTrackerFilter")(enabled=False)
-        self.analytical_spine = _s("analytical_smooth_spine", "AnalyticalSmoothSpine")(skeleton=skeleton, auto_heading_provider=lambda: self.auto_heading, disturbance_filter_provider=lambda: self.high_disturbance)
+        self.analytical_spine = _s("analytical_smooth_spine", "AnalyticalSmoothSpine")(skeleton=skeleton, auto_heading_provider=lambda: self.auto_heading, disturbance_filter_provider=lambda: self.high_disturbance, online_mounting_provider=lambda: self.online_mounting)
         self.online_mounting, self.session_shift = _s("online_mounting", "OnlineMountingEstimator")(), _s("session_shift_detector", "SessionShiftDetector")(recenter_guard=self.hmd_recenter_guard)
         self.live_swap, self.bg_ref = _s("live_swap_monitor", "LiveSwapMonitor")(), _s("bg_reference_estimator", "BackgroundReferenceEstimator")(startBackgroundWorker=False)
         self.latest_snapshot: ReplayStatusSnapshot | None = None
@@ -220,11 +220,23 @@ class ReplayIkHeadingManager:
         return (tr is pt[15] and bool(_ga(self.auto_heading, "has_left_arm", "hasLeftArm", default=False)) and not tr.needs_reset) or (tr is pt[16] and bool(_ga(self.auto_heading, "has_right_arm", "hasRightArm", default=False)) and not tr.needs_reset)
     def is_tracker_controlled_by_shark(self, tr: Tracker | None) -> bool:
         return bool(tr is not None and tr.send_data and self.should_pause_stock_stay_aligned() and self.is_tracker_controlled_by_shark_operational(tr))
+    def is_shark_mounting_calibrated(self) -> bool:
+        return bool(_cm(self.auto_heading, ("is_calibrated_mounting_mode", "isCalibratedMountingMode")) or False)
+    def get_online_mount_yaw_reset_offset_rad(self, tr: Tracker | None) -> float:
+        if (not self.shark_master_enabled) or tr is None or (not tr.send_data) or tr.is_external_6dof or (not bool(getattr(self.online_mounting, "enabled", False))): return 0.0
+        pt = self.skeleton.pos_trackers
+        slot = (0 if tr is pt[6] else (1 if (pt[6] is not None and pt[6].send_data) else 0) if tr is pt[5] else 2 if (tr is pt[4] or ((pt[4] is None or not pt[4].send_data) and tr is pt[3])) else 3 if tr is pt[7] else 4 if tr is pt[8] else 5 if tr is pt[9] else 6 if tr is pt[10] else -1)
+        if slot < 0: return 0.0
+        rad = float(_cm(self.online_mounting, ("get_applied_mount_offset_deg", "getAppliedMountOffsetDeg"), slot) or 0.0) * DEG_TO_RAD
+        return rad if abs(rad) > 1e-5 else 0.0
     def get_downstream_yaw_rad_for_tracker(self, tr: Tracker | None) -> float:
-        if (not self.shark_master_enabled) or tr is None or (not tr.send_data) or tr.is_external_6dof or (not _cm(self.auto_heading, ("is_applying_live", "isApplyingLive"))): return 0.0
+        if (not self.shark_master_enabled) or tr is None or (not tr.send_data) or tr.is_external_6dof: return 0.0
         pt = self.skeleton.pos_trackers
         slot = (0 if tr is pt[6] else (1 if (pt[6] is not None and pt[6].send_data) else 0) if tr is pt[5] else 2 if (tr is pt[4] or ((pt[4] is None or not pt[4].send_data) and tr is pt[3])) else 3 if tr is pt[7] else 4 if tr is pt[8] else 5 if tr is pt[9] else 6 if tr is pt[10] else 7 if (tr is pt[15] and bool(_ga(self.auto_heading, "has_left_arm", "hasLeftArm", default=False))) else 8 if (tr is pt[16] and bool(_ga(self.auto_heading, "has_right_arm", "hasRightArm", default=False))) else -1)
-        return float(_cm(self.auto_heading, ("get_applied_yaw_rad", "getAppliedYawRad"), slot)) if slot >= 0 else 0.0
+        if slot < 0: return 0.0
+        ah_rad = float(_cm(self.auto_heading, ("get_applied_yaw_rad", "getAppliedYawRad"), slot)) if _cm(self.auto_heading, ("is_applying_live", "isApplyingLive")) else 0.0
+        om_rad = float(_cm(self.online_mounting, ("get_yaw_comp_rad", "getYawCompRad"), slot) or 0.0) if slot < 7 else 0.0
+        return ah_rad + om_rad
     def pre_update_pose(self, now_ns: int) -> None: self.prev_pre_update_ns = int(now_ns)
     def apply_auto_heading_downstream(self, now_ns: int) -> None:
         if (not self.shark_master_enabled) or not (self.auto_heading.enabled or self.high_disturbance.enabled or self.online_mounting.enabled): return
@@ -263,7 +275,7 @@ class ReplayIkHeadingManager:
             except Exception: pass
     for _cc, _sc in (("sharkMasterEnabled", "shark_master_enabled"), ("hmdRecenterGuard", "hmd_recenter_guard"), ("trackerPositionEstimator", "otpe"), ("autoHeading", "auto_heading"), ("highDisturbanceFilter", "high_disturbance"), ("analyticalSpine", "analytical_spine"), ("onlineMounting", "online_mounting"), ("sessionShiftDetector", "session_shift"), ("liveSwapMonitor", "live_swap"), ("backgroundReferenceEstimator", "bg_ref"), ("latestSnapshot", "latest_snapshot")):
         locals()[_cc] = property(lambda self, _s=_sc: getattr(self, _s))
-    for _cc, _sc in (("shouldPauseStockStayAligned", "should_pause_stock_stay_aligned"), ("isTrackerControlledBySharkOperational", "is_tracker_controlled_by_shark_operational"), ("isTrackerControlledByShark", "is_tracker_controlled_by_shark"), ("getDownstreamYawRadForTracker", "get_downstream_yaw_rad_for_tracker"), ("applyAutoHeadingDownstream", "apply_auto_heading_downstream"), ("applySpineIk", "apply_spine_ik"), ("didSpineIkModifyBones", "did_spine_ik_modify_bones"), ("forceRefreshSnapshot", "force_refresh_snapshot"), ("evaluateLiveAlertsNow", "evaluate_live_alerts_now"), ("onUnpauseTracking", "on_unpause_tracking"), ("onFullReset", "on_full_reset"), ("onYawReset", "on_yaw_reset"), ("onMountingReset", "on_mounting_reset")):
+    for _cc, _sc in (("isSharkMountingCalibrated", "is_shark_mounting_calibrated"), ("getOnlineMountYawResetOffsetRad", "get_online_mount_yaw_reset_offset_rad"), ("shouldPauseStockStayAligned", "should_pause_stock_stay_aligned"), ("isTrackerControlledBySharkOperational", "is_tracker_controlled_by_shark_operational"), ("isTrackerControlledByShark", "is_tracker_controlled_by_shark"), ("getDownstreamYawRadForTracker", "get_downstream_yaw_rad_for_tracker"), ("applyAutoHeadingDownstream", "apply_auto_heading_downstream"), ("applySpineIk", "apply_spine_ik"), ("didSpineIkModifyBones", "did_spine_ik_modify_bones"), ("forceRefreshSnapshot", "force_refresh_snapshot"), ("evaluateLiveAlertsNow", "evaluate_live_alerts_now"), ("onUnpauseTracking", "on_unpause_tracking"), ("onFullReset", "on_full_reset"), ("onYawReset", "on_yaw_reset"), ("onMountingReset", "on_mounting_reset")):
         locals()[_cc] = locals()[_sc]
 
 
@@ -344,7 +356,8 @@ def _dispatch_reset(r_type: str, skel: HumanSkeleton, mgr: ReplayIkHeadingManage
         _cm(mgr.session_shift, ("on_yaw_reset", "onYawReset"))
         if bg_en: _cm(mgr.bg_ref, ("on_yaw_reset", "onYawReset"))
         _cm(mgr.high_disturbance, ("on_recenter_shift", "onYawOrRecenterReset"))
-        _cm(mgr.online_mounting, ("on_recenter_shift", "onYawOrRecenterPause"))
+        cal_mode = bool(_cm(mgr.auto_heading, ("is_calibrated_mounting_mode", "isCalibratedMountingMode")) or False)
+        _cm(mgr.online_mounting, ("on_yaw_reset", "onYawReset"), not cal_mode)
     if skel.leg_tweaks is not None: skel.leg_tweaks.reset_buffer()
 
 

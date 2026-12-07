@@ -43,7 +43,9 @@ Single clean narrated diagnostic capture (`<= 15 min`, `767.74 s`, `124,152` fra
 | `04:44 - 06:41` | `284.62 - 401.45` | **Floor-reset Wave 3 calibration dance (`001800`):** concurrent with `autocalib_setup_2026-12-07_001800.slimebin` (`startWallMs` offset `+284.623 s`, duration `116.83 s`). |
 | `06:49` | `409.54` | **Wave 3 Apply (`rc=2`):** `PhysicsProportionsV2` mounting + proportions apply (`160/170 cm`: `eyeHeight=159.75 cm`, `fullHeight=170.68 cm`). |
 | `07:35 - 08:54` | `455.0 - 534.0` | **T-pose elbow bow:** post-Apply T-pose check showing elbow bow / upper-arm yaw geometry. |
+| `07:37 - 08:00` | `457.0 - 480.0` | **`[ref_v4_1]` Known Chest +4 deg ref wiggle:** during T-pose + sharp head turns (raw CH-WA gyro stable `<0.6 deg`; SHARK held `0.00 deg`). |
 | `08:54 - 09:30` | `534.0 - 570.0` | **Both controllers in left hand (36 s) -> swap-bin kill:** deliberate 36 s single-hand dual-controller hold testing hand-swap ambiguity / swap-bin kill behavior. |
+| `09:32 - 10:45` | `572.0 - 645.0` | **Bicep curls with -1.5 cm wrist-grip shortening:** high `d_eff` lever-arm sensitivity stress test for `BgRef` Ch1. |
 | `10:35 - 12:48` | `635.0 - 767.74` | **Arm stress battery & ending T-poses:** bicep curls -> chicken dance -> 4x locked-wrist curls -> ending normal T-pose vs tucked T-pose comparison. |
 
 ### `ref_v4_1` Offline Reference Summary (`d5a61c7b9620fac5`)
@@ -105,5 +107,6 @@ All 5 resets are HDTF chest-tap yaw resets (`type=yaw`, `source=TapDetection`, `
 
 ## 6. Viewer Annotations & Cache Parity
 
-- **Replay Viewer annotations:** Appended 16 timestamped entries (8 for `001316`, 1 for `001800`, 1 for `225832`, 6 for `231822`) into `to_delete/viewer_cache/annotations.json` while preserving all prior entries.
+- **Replay Viewer annotations:** Appended 16 timestamped entries (8 for `001316`, 1 for `001800`, 1 for `225832`, 6 for `231822`) into `to_delete/viewer_cache/annotations.json` while preserving all prior entries; `processing_cache/viewer_cache/annotations.json` now holds 19 entries (+2 for `001316` at `457.0 - 480.0 s` and `572.0 - 645.0 s`, +1 cross-reference for `023041`).
+- **Cross-reference (`rec_2026-11-30_023041 @ 1150.0 s`):** R1 manual yaw reset while `R_SH` has `-18 deg` physical mounting offset (tests `resetYaw <-> OnlineMounting` preservation).
 - **Exact Win == Spark parity:** All 12 promoted files (`4 x {.slimebin, .meta.json, _resets.jsonl}`) carry identical SHA-256 and 100 ns-aligned `mtime_ns` between Windows and DGX Spark so both hosts share identical `ref_v4_1` cache tags (`619bdc6ea8d86cf5e90f` for `001316` and `5d209f2a793470e58554` for `231822`) with instant Cache HITs.

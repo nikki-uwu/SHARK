@@ -17,6 +17,9 @@ Read this card first on any delegated task. It is the single source of truth for
 - **Investigator / Fixer Worker:** Owns one bounded bug, check, or edit. Reads assigned brief/line slices (`<= 250` L on large files), runs targeted checks directly, and pauses to report if scope widens or hits a design trade-off.
 - **Read-Only Scout / Researcher:** Verifies raw signals, live `file:line`, or prior research and writes concise evidence-backed briefs.
 - **Reviewer (`Model: "pro"`):** Read-only check against `engineering_review/CHECKLIST.md` and `engineering_review/REVIEWER_PLAYBOOK.md` after local checks pass (flags both correctness bugs and structural shortcuts).
+- **3-Layer Orchestration & Context Watchdog:**
+  - **Manager -> Sub-Manager -> Workers:** Manager delegates multi-step tracks to Sub-Managers (organize waves, retain subsystem knowledge, stay `< 35%`), who dispatch narrow Workers (bounded file reads/edits/runs, `< 43%` clean handoff).
+  - **Watchdog Timer:** Every active Manager or Sub-Manager schedules a `10-15 min` `get_context_tree` checkup timer while children are active and cancels it once idle.
 
 ## 3. Standard R&D, Debugging & Sweep Flow
 1. **Short Pre-Plan Before Acting (4 lines):** Before writing a script or running tests, state: (a) exact question/hypothesis, (b) whether you will test/inspect directly in the real code vs genuinely needing a separate script, (c) what variants/clips to run together in parallel (routing heavy multi-clip sweeps to DGX Spark when free so Windows stays untouched), and (d) rough time cost vs the build/run itself. Never build a workaround that takes longer than the build/run it tries to avoid.
@@ -27,6 +30,11 @@ Read this card first on any delegated task. It is the single source of truth for
    - Trace backwards from frame `t`, jump straight to the owning function via `CODE_MAP.md`, and separate **true regressions** (degrading valid physics) from **unmasking** (exposing hidden bugs/blind spots).
 4. **Build Once, Sweep in Parallel by Default:** Put competing hypotheses/ablations behind runtime parameters, do ONE verified clean build (confirming edited code actually executed - after cross-file `200 Hz` edits in `shark_py/`, clear stale `ik_heading_manager` `.nbc`/`.nbi` binaries until `BACKLOG.md` auto-invalidation ships), and run all candidate variants x target clips (always including the primary repro clip) in parallel across free cores into one side-by-side comparison table. Never chain independent multi-clip or multi-variant runs sequentially.
 5. **Time-Boxed Stop / Escalate Judgment:** When pass criteria are reached or a small discrepancy remains, weigh the fix cost against time already spent: if the fix/improvement is quick and clear right in front of you, finish it; if it is costly, uncertain, or widens scope, stop, report the trade-off clearly, and ask.
+- **4-Tier Go/No-Go Acceptance Bar (`+-1 deg` Noise Floor):**
+  1. Strictly better everywhere -> **GO**.
+  2. Eliminates a real artifact / holds cleanly while staying within `+-1 deg` elsewhere -> **GO (clean win)**.
+  3. Same performance within `+-1 deg` with no artifact win -> **NO-GO** (unless simpler/faster).
+  4. Fixes one artifact while creating/shifting another, or worse overall -> **NO-GO (dig deeper)**.
 
 ## 4. Build Right First (Prevent Review Rework)
 - **`shark_py/` compiled hygiene:** Keep `@njit(nogil=True)` helper signatures narrow (pass only the 2-4 module states a helper actually uses - never mega-structs), keep `200 Hz` loops zero-alloc, and verify real end-to-end replay + single-file edit rebuild times (never trust tiny dummy smoke tests).

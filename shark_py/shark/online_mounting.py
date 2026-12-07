@@ -48,7 +48,7 @@ INIT_VAR = (20.0 * DEG_TO_RAD) ** 2
 SLIP_VAR = (12.0 * DEG_TO_RAD) ** 2
 PLAN_OM_MIN = math.sqrt(4.5)
 
-# sf (7, 13) float64 column indices
+# sf (7, 17) float64 column indices
 OM_SF_M_EST = 0
 OM_SF_VAR = 1
 OM_SF_M_ON = 2
@@ -62,6 +62,10 @@ OM_SF_LAST_PERS = 9
 OM_SF_CACHE_RAD = 10
 OM_SF_CACHE_W = 11
 OM_SF_CACHE_Y = 12
+OM_SF_YAW_COMP = 13
+OM_SF_COMP_CACHE_RAD = 14
+OM_SF_COMP_CACHE_W = 15
+OM_SF_COMP_CACHE_Y = 16
 
 # si (7, 5) int8 column indices
 OM_SI_ACT = 0
@@ -130,7 +134,7 @@ OM_U8_BG_FUSION_EN = 1
 
 
 class OmState(NamedTuple):
-    sf: np.ndarray           # (7, 13) float64
+    sf: np.ndarray           # (7, 17) float64
     si: np.ndarray           # (7, 5) int8
     gf: np.ndarray           # (22,) float64
     gi: np.ndarray           # (18,) int64
@@ -178,11 +182,13 @@ class OmState(NamedTuple):
 
 
 def make_om_state(enabled: bool = True, bg_mount_fusion_enabled: bool = False) -> OmState:
-    sf = np.zeros((NUM_SLOTS, 13), dtype=np.float64)
+    sf = np.zeros((NUM_SLOTS, 17), dtype=np.float64)
     sf[:, OM_SF_VAR] = INIT_VAR
     sf[:, OM_SF_MAX_AGE] = 50.0
     sf[:, OM_SF_CACHE_RAD] = math.nan
     sf[:, OM_SF_CACHE_W] = 1.0
+    sf[:, OM_SF_COMP_CACHE_RAD] = math.nan
+    sf[:, OM_SF_COMP_CACHE_W] = 1.0
     si = np.zeros((NUM_SLOTS, 5), dtype=np.int8)
     si[:, OM_SI_ACC_T] = 1
     gf = np.zeros(22, dtype=np.float64)
@@ -324,22 +330,41 @@ def _svf4_vec3(
 
 
 @njit(nogil=True, cache=True)
-def _rot_bone_y_njit(lrot: np.ndarray, roff: np.ndarray, b: int, mw: float, my: float) -> None:
+def _rot_bone_lr_y_njit(
+    lrot: np.ndarray, roff: np.ndarray, b: int, lw: float, ly: float, rw: float, ry: float
+) -> None:
+    has_l = lw != 1.0 or ly != 0.0
+    has_r = rw != 1.0 or ry != 0.0
+    if (not has_l) and (not has_r):
+        return
+    lw0, lx0, ly0, lz0 = lrot[b, 0], lrot[b, 1], lrot[b, 2], lrot[b, 3]
+    if not has_r:
+        cw0, cx0, cy0, cz0 = qmul_s(lw, 0.0, ly, 0.0, lw0, lx0, ly0, lz0)
+        cw, cx, cy, cz = qnorm_s(cw0, cx0, cy0, cz0)
+        lrot[b, 0], lrot[b, 1], lrot[b, 2], lrot[b, 3] = cw, cx, cy, cz
+        return
     ow, ox, oy, oz = roff[b, 0], roff[b, 1], roff[b, 2], roff[b, 3]
-    lw, lx, ly, lz = lrot[b, 0], lrot[b, 1], lrot[b, 2], lrot[b, 3]
     is_id = ow == 1.0 and ox == 0.0 and oy == 0.0 and oz == 0.0
     if is_id:
-        ww, wx, wy, wz = lw, lx, ly, lz
+        ww, wx, wy, wz = lw0, lx0, ly0, lz0
     else:
         iw, ix, iy, iz = qinv_s(ow, ox, oy, oz)
-        mw0, mx0, my0, mz0 = qmul_s(lw, lx, ly, lz, iw, ix, iy, iz)
+        mw0, mx0, my0, mz0 = qmul_s(lw0, lx0, ly0, lz0, iw, ix, iy, iz)
         ww, wx, wy, wz = qnorm_s(mw0, mx0, my0, mz0)
-    cw0, cx0, cy0, cz0 = qmul_s(ww, wx, wy, wz, mw, 0.0, my, 0.0)
+    cw0, cx0, cy0, cz0 = qmul_s(ww, wx, wy, wz, rw, 0.0, ry, 0.0)
     cw, cx, cy, cz = qnorm_s(cw0, cx0, cy0, cz0)
+    if has_l:
+        cw2, cx2, cy2, cz2 = qmul_s(lw, 0.0, ly, 0.0, cw, cx, cy, cz)
+        cw, cx, cy, cz = qnorm_s(cw2, cx2, cy2, cz2)
     if not is_id:
         cw1, cx1, cy1, cz1 = qmul_s(cw, cx, cy, cz, ow, ox, oy, oz)
         cw, cx, cy, cz = qnorm_s(cw1, cx1, cy1, cz1)
     lrot[b, 0], lrot[b, 1], lrot[b, 2], lrot[b, 3] = cw, cx, cy, cz
+
+
+@njit(nogil=True, cache=True)
+def _rot_bone_y_njit(lrot: np.ndarray, roff: np.ndarray, b: int, mw: float, my: float) -> None:
+    _rot_bone_lr_y_njit(lrot, roff, b, 1.0, 0.0, mw, my)
 
 
 @njit(nogil=True, cache=True)
@@ -373,6 +398,18 @@ def _slot_wy_njit(om: OmState, s: int) -> tuple[float, float]:
 
 
 @njit(nogil=True, cache=True)
+def _slot_comp_wy_njit(om: OmState, s: int) -> tuple[float, float]:
+    if om.u8[OM_U8_ENABLED] == 0 or s < 0 or s >= NUM_SLOTS or om.si[s, OM_SI_OPT] != 0 or abs(om.sf[s, OM_SF_YAW_COMP]) <= 1e-5:
+        return 1.0, 0.0
+    rad = om.sf[s, OM_SF_YAW_COMP]
+    if rad != om.sf[s, OM_SF_COMP_CACHE_RAD]:
+        om.sf[s, OM_SF_COMP_CACHE_RAD] = rad
+        om.sf[s, OM_SF_COMP_CACHE_W] = math.cos(0.5 * rad)
+        om.sf[s, OM_SF_COMP_CACHE_Y] = math.sin(0.5 * rad)
+    return om.sf[s, OM_SF_COMP_CACHE_W], om.sf[s, OM_SF_COMP_CACHE_Y]
+
+
+@njit(nogil=True, cache=True)
 def om_copy_mount_sin_cos7_njit(om: OmState, out_w7: np.ndarray, out_y7: np.ndarray) -> int:
     mask = 0
     for s in range(NUM_SLOTS):
@@ -381,6 +418,19 @@ def om_copy_mount_sin_cos7_njit(om: OmState, out_w7: np.ndarray, out_y7: np.ndar
         out_y7[s] = y
         if w != 1.0 or y != 0.0:
             mask |= 1 << s
+    return mask
+
+
+@njit(nogil=True, cache=True)
+def om_copy_yaw_comp_rad7_njit(om: OmState, out_rad7: np.ndarray) -> int:
+    mask = 0
+    en = om.u8[OM_U8_ENABLED] != 0
+    for s in range(NUM_SLOTS):
+        if en and om.si[s, OM_SI_OPT] == 0 and abs(om.sf[s, OM_SF_YAW_COMP]) > 1e-5:
+            out_rad7[s] = om.sf[s, OM_SF_YAW_COMP]
+            mask |= 1 << s
+        else:
+            out_rad7[s] = 0.0
     return mask
 
 
@@ -418,7 +468,7 @@ def om_clear_buffers_njit(om: OmState) -> None:
 
 
 @njit(nogil=True, cache=True)
-def om_reset_yaw_njit(om: OmState) -> None:
+def om_pause_njit(om: OmState) -> None:
     om.gf[OM_GF_RST_CD] = 0.8
     om.gf[OM_GF_YS_DW] = 0.0
     om.gf[OM_GF_YS_FR] = 0.0
@@ -428,17 +478,34 @@ def om_reset_yaw_njit(om: OmState) -> None:
 
 
 @njit(nogil=True, cache=True)
+def om_reset_yaw_njit(om: OmState, latch_yaw_comp: bool = True) -> None:
+    om_pause_njit(om)
+    en = om.u8[OM_U8_ENABLED] != 0
+    for k in range(NUM_SLOTS):
+        mh = om.sf[k, OM_SF_M_HAT]
+        if latch_yaw_comp and en and om.si[k, OM_SI_OPT] == 0 and abs(mh) > 1e-5:
+            om.sf[k, OM_SF_YAW_COMP] = mh
+        else:
+            om.sf[k, OM_SF_YAW_COMP] = 0.0
+        om.sf[k, OM_SF_COMP_CACHE_RAD] = math.nan
+        om.sf[k, OM_SF_COMP_CACHE_W] = 1.0
+        om.sf[k, OM_SF_COMP_CACHE_Y] = 0.0
+
+
+@njit(nogil=True, cache=True)
 def om_reset_full_njit(om: OmState) -> None:
     om.gi[OM_GI_MOUNT_EPOCH] += 1
     for i in range(1, 5):
         om.gi[i] = 0
     for k in range(NUM_SLOTS):
-        for j in range(13):
+        for j in range(17):
             om.sf[k, j] = 0.0
         om.sf[k, OM_SF_VAR] = INIT_VAR
         om.sf[k, OM_SF_MAX_AGE] = 50.0
         om.sf[k, OM_SF_CACHE_RAD] = math.nan
         om.sf[k, OM_SF_CACHE_W] = 1.0
+        om.sf[k, OM_SF_COMP_CACHE_RAD] = math.nan
+        om.sf[k, OM_SF_COMP_CACHE_W] = 1.0
         om.si[k, 0] = 0
         om.si[k, 1] = 0
         om.si[k, 2] = 0
@@ -495,6 +562,10 @@ def om_load_saved_offsets_njit(om: OmState, deg7: np.ndarray) -> bool:
         om.sf[k, OM_SF_CACHE_RAD] = math.nan
         om.sf[k, OM_SF_CACHE_W] = 1.0
         om.sf[k, OM_SF_CACHE_Y] = 0.0
+        om.sf[k, OM_SF_YAW_COMP] = 0.0
+        om.sf[k, OM_SF_COMP_CACHE_RAD] = math.nan
+        om.sf[k, OM_SF_COMP_CACHE_W] = 1.0
+        om.sf[k, OM_SF_COMP_CACHE_Y] = 0.0
         om.si[k, OM_SI_BG_APP] = 0
         om.offsets_deg[k] = r * RAD_TO_DEG
     om.gi[OM_GI_HAS_BG] = 0
@@ -684,6 +755,10 @@ def _run_window_update(
             sf[k, OM_SF_M_HAT] = 0.0
             sf[k, OM_SF_EV_S] = 0.0
             sf[k, OM_SF_CACHE_RAD] = math.nan
+            sf[k, OM_SF_YAW_COMP] = 0.0
+            sf[k, OM_SF_COMP_CACHE_RAD] = math.nan
+            sf[k, OM_SF_COMP_CACHE_W] = 1.0
+            sf[k, OM_SF_COMP_CACHE_Y] = 0.0
             continue
         if si[k, OM_SI_ACC_T] == 0:
             continue
@@ -1161,8 +1236,8 @@ def _step_50hz_njit(
         and tk_ok[2]
     )
     if t_ok and ry[0] < COS_HIP_BEND and (is6t or (tk_ok[1] and ry[1] < COS_WA)) and ry[2] < COS_CH:
-        az_c = wrap_rad(math.atan2(-ux_w[2], -uz_w[2]) + ah_yaw[2] * DEG_TO_RAD)
-        az_h = wrap_rad(math.atan2(-ux_w[0], -uz_w[0]) + ah_yaw[0] * DEG_TO_RAD)
+        az_c = wrap_rad(math.atan2(-ux_w[2], -uz_w[2]) + ah_yaw[2] * DEG_TO_RAD + sf[2, OM_SF_YAW_COMP])
+        az_h = wrap_rad(math.atan2(-ux_w[0], -uz_w[0]) + ah_yaw[0] * DEG_TO_RAD + sf[0, OM_SF_YAW_COMP])
         if (
             abs(wrap_rad(az_c - az_h) * RAD_TO_DEG) <= 12.0
             and abs(wrap_rad(az_c - hy) * RAD_TO_DEG) <= 12.0
@@ -1179,7 +1254,7 @@ def _step_50hz_njit(
                     and ed_diff[k] <= 55.0
                     and COS_82 < ry[k] < (COS_HIP_BEND if k == 0 else (COS_WA if k == 1 else COS_CH))
                 ):
-                    if abs(wrap_rad(wrap_rad(math.atan2(-ux_w[k], -uz_w[k]) + ah_yaw[k] * DEG_TO_RAD) - hy) * RAD_TO_DEG) <= (
+                    if abs(wrap_rad(wrap_rad(math.atan2(-ux_w[k], -uz_w[k]) + ah_yaw[k] * DEG_TO_RAD + sf[k, OM_SF_YAW_COMP]) - hy) * RAD_TO_DEG) <= (
                         20.0 if k == 1 else 12.0
                     ):
                         wa_f[ap, k, 0] = vox[k]
@@ -1230,8 +1305,8 @@ def _step_50hz_njit(
             and ah_info[k] >= (90.0 if k == 2 else 180.0)
             and abs(wrap_deg(ah_svf[k] - ah_yaw[k])) <= 3.5
         ):
-            ra = wrap_rad(oy[k] + ah_yaw[k] * DEG_TO_RAD - hy)
-            rs = wrap_rad(oy[k] + ah_svf[k] * DEG_TO_RAD - hy)
+            ra = wrap_rad(oy[k] + ah_yaw[k] * DEG_TO_RAD + sf[k, OM_SF_YAW_COMP] - hy)
+            rs = wrap_rad(oy[k] + ah_svf[k] * DEG_TO_RAD + sf[k, OM_SF_YAW_COMP] - hy)
             if abs(ra) <= 35.0 * DEG_TO_RAD and abs(rs) <= 35.0 * DEG_TO_RAD:
                 wtw_r[twp, k] = (min(abs(ra), abs(rs)) * (1.0 if ra >= 0.0 else -1.0)) if ra * rs > 0.0 else 0.0
                 wtw_v[twp, k] = True
@@ -1360,6 +1435,10 @@ def om_ingest_njit(
             om.sf[s, OM_SF_M_HAT] = 0.0
             om.sf[s, OM_SF_EV_S] = 0.0
             om.sf[s, OM_SF_CACHE_RAD] = math.nan
+            om.sf[s, OM_SF_YAW_COMP] = 0.0
+            om.sf[s, OM_SF_COMP_CACHE_RAD] = math.nan
+            om.sf[s, OM_SF_COMP_CACHE_W] = 1.0
+            om.sf[s, OM_SF_COMP_CACHE_Y] = 0.0
             om.offsets_deg[s] = 0.0
 
     ran = _step_50hz_njit(now_s, dt, hp3, hr_xyzw4, hmd_v, brots_xyzw36, baccs27, bages9, bval9, is6t, om)
@@ -1396,6 +1475,10 @@ def om_apply_bgref_njit(
             sf[k, OM_SF_M_ON] = 0.0
             sf[k, OM_SF_M_HAT] = 0.0
             sf[k, OM_SF_CACHE_RAD] = math.nan
+            sf[k, OM_SF_YAW_COMP] = 0.0
+            sf[k, OM_SF_COMP_CACHE_RAD] = math.nan
+            sf[k, OM_SF_COMP_CACHE_W] = 1.0
+            sf[k, OM_SF_COMP_CACHE_Y] = 0.0
             continue
         if si[k, OM_SI_ACC_T] == 0 or (gate_on_active_motion and si[k, OM_SI_ACT] == 0):
             continue
@@ -1487,7 +1570,7 @@ def om_apply_downstream_njit(
         return False
     any_nz = False
     for k in range(NUM_SLOTS):
-        if om.si[k, OM_SI_OPT] == 0 and abs(om.sf[k, OM_SF_M_HAT]) > 1e-5:
+        if om.si[k, OM_SI_OPT] == 0 and (abs(om.sf[k, OM_SF_M_HAT]) > 1e-5 or abs(om.sf[k, OM_SF_YAW_COMP]) > 1e-5):
             any_nz = True
             break
     if not any_nz:
@@ -1525,12 +1608,13 @@ def om_apply_downstream_njit(
     elif has_uch:
         hip_slot, hip_opt = 2, opt_uch
     if hip_slot >= 0 and (not hip_opt):
-        w, y = _slot_wy_njit(om, hip_slot)
-        if w != 1.0 or y != 0.0:
-            _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 7, w, y)
-            _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 8, w, y)
-            _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 9, w, y)
-            _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 10, w, y)
+        rw, ry = _slot_wy_njit(om, hip_slot)
+        lw, ly = _slot_comp_wy_njit(om, hip_slot)
+        if lw != 1.0 or ly != 0.0 or rw != 1.0 or ry != 0.0:
+            _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 7, lw, ly, rw, ry)
+            _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 8, lw, ly, rw, ry)
+            _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 9, lw, ly, rw, ry)
+            _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 10, lw, ly, rw, ry)
 
     # Waist bone (6)
     wa_slot = -1
@@ -1545,57 +1629,63 @@ def om_apply_downstream_njit(
     elif has_uch:
         wa_slot, wa_opt = 2, opt_uch
     if wa_slot >= 0 and (not wa_opt):
-        w, y = _slot_wy_njit(om, wa_slot)
-        if w != 1.0 or y != 0.0:
-            _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 6, w, y)
+        rw, ry = _slot_wy_njit(om, wa_slot)
+        lw, ly = _slot_comp_wy_njit(om, wa_slot)
+        if lw != 1.0 or ly != 0.0 or rw != 1.0 or ry != 0.0:
+            _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 6, lw, ly, rw, ry)
 
     # Chest bone (5) and optional upper chest (3, 4) + derived arm sync
     if has_ch or has_uch:
         ch_opt = opt_ch if has_ch else opt_uch
         if not ch_opt:
-            w, y = _slot_wy_njit(om, 2)
-            if w != 1.0 or y != 0.0:
-                _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 5, w, y)
+            rw, ry = _slot_wy_njit(om, 2)
+            lw, ly = _slot_comp_wy_njit(om, 2)
+            if lw != 1.0 or ly != 0.0 or rw != 1.0 or ry != 0.0:
+                _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 5, lw, ly, rw, ry)
                 if (not has_uch) or (not has_ch):
-                    _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 3, w, y)
-                    _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 4, w, y)
+                    _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 3, lw, ly, rw, ry)
+                    _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 4, lw, ly, rw, ry)
                     _sync_upper_chest_arms_njit(
                         bone_local_rot, bone_rot_offset, pres_mask, l_arm_from_ctrl, r_arm_from_ctrl
                     )
 
     # Left thigh (11, optional 13)
     if has_lth and (not opt_lth):
-        w, y = _slot_wy_njit(om, 3)
-        if w != 1.0 or y != 0.0:
-            _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 11, w, y)
+        rw, ry = _slot_wy_njit(om, 3)
+        lw, ly = _slot_comp_wy_njit(om, 3)
+        if lw != 1.0 or ly != 0.0 or rw != 1.0 or ry != 0.0:
+            _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 11, lw, ly, rw, ry)
             if not (extended_knee and has_lsh):
-                _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 13, w, y)
+                _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 13, lw, ly, rw, ry)
 
     # Right thigh (12, optional 14)
     if has_rth and (not opt_rth):
-        w, y = _slot_wy_njit(om, 4)
-        if w != 1.0 or y != 0.0:
-            _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 12, w, y)
+        rw, ry = _slot_wy_njit(om, 4)
+        lw, ly = _slot_comp_wy_njit(om, 4)
+        if lw != 1.0 or ly != 0.0 or rw != 1.0 or ry != 0.0:
+            _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 12, lw, ly, rw, ry)
             if not (extended_knee and has_rsh):
-                _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 14, w, y)
+                _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 14, lw, ly, rw, ry)
 
     # Left shin (15, optional 17, 19)
     if has_lsh and (not opt_lsh):
-        w, y = _slot_wy_njit(om, 5)
-        if w != 1.0 or y != 0.0:
-            _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 15, w, y)
+        rw, ry = _slot_wy_njit(om, 5)
+        lw, ly = _slot_comp_wy_njit(om, 5)
+        if lw != 1.0 or ly != 0.0 or rw != 1.0 or ry != 0.0:
+            _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 15, lw, ly, rw, ry)
             if not has_lf:
-                _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 17, w, y)
-                _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 19, w, y)
+                _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 17, lw, ly, rw, ry)
+                _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 19, lw, ly, rw, ry)
 
     # Right shin (16, optional 18, 20)
     if has_rsh and (not opt_rsh):
-        w, y = _slot_wy_njit(om, 6)
-        if w != 1.0 or y != 0.0:
-            _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 16, w, y)
+        rw, ry = _slot_wy_njit(om, 6)
+        lw, ly = _slot_comp_wy_njit(om, 6)
+        if lw != 1.0 or ly != 0.0 or rw != 1.0 or ry != 0.0:
+            _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 16, lw, ly, rw, ry)
             if not has_rf:
-                _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 18, w, y)
-                _rot_bone_y_njit(bone_local_rot, bone_rot_offset, 20, w, y)
+                _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 18, lw, ly, rw, ry)
+                _rot_bone_lr_y_njit(bone_local_rot, bone_rot_offset, 20, lw, ly, rw, ry)
 
     return True
 
@@ -1695,6 +1785,13 @@ class OnlineMountingEstimator:
             return float(st.sf[slot, OM_SF_M_ON] * RAD_TO_DEG)
         return 0.0
 
+    def get_yaw_comp_rad(self, slot: int) -> float:
+        st = self.state
+        if st.u8[OM_U8_ENABLED] != 0 and 0 <= slot < NUM_SLOTS and st.si[slot, OM_SI_OPT] == 0:
+            yc = float(st.sf[slot, OM_SF_YAW_COMP])
+            return yc if abs(yc) > 1e-5 else 0.0
+        return 0.0
+
     def set_persist_callback(self, cb: Optional[Callable[[list[float]], None]]) -> None:
         self._persist_cb = cb
 
@@ -1727,12 +1824,15 @@ class OnlineMountingEstimator:
     def on_mounting_reset(self, yaw_reset_included: bool = False) -> None:
         om_reset_mounting_njit(self.state)
 
-    def on_yaw_reset(self) -> None:
-        om_reset_yaw_njit(self.state)
+    def on_yaw_reset(self, latch_yaw_comp: bool = True) -> None:
+        om_reset_yaw_njit(self.state, bool(latch_yaw_comp))
+
+    def on_yaw_or_recenter_pause(self) -> None:
+        om_pause_njit(self.state)
 
     def set_paused_for_tracking(self, paused: bool) -> None:
         if paused:
-            om_reset_yaw_njit(self.state)
+            om_pause_njit(self.state)
 
     def clear_background_state(self) -> None:
         om_clear_background_njit(self.state)
@@ -1848,7 +1948,7 @@ class OnlineMountingEstimator:
         if st.u8[OM_U8_ENABLED] == 0:
             return
         if skeleton.pause_tracking:
-            om_reset_yaw_njit(st)
+            om_pause_njit(st)
             return
 
         def _lv(t: Optional[Tracker]) -> Optional[Tracker]:
@@ -1865,7 +1965,7 @@ class OnlineMountingEstimator:
         has_w = lhi is not None and lwa is not None
         check_list = (pelv, lwa, ch, lth, rth, lsh, rsh) if has_w else (pelv, ch, lth, rth, lsh, rsh)
         if any((not t.is_external_6dof) and t.needs_reset for t in check_list if t is not None):
-            om_reset_yaw_njit(st)
+            om_pause_njit(st)
             return
 
         t_ns = time.monotonic_ns() if nowNs is None else int(nowNs)
@@ -1981,6 +2081,14 @@ class OnlineMountingEstimator:
             outY7[s] = float(self._s_y7[s])
         return mask
 
+    def copy_yaw_comp_rad7(self, outRad7: Any) -> int:
+        if isinstance(outRad7, np.ndarray) and outRad7.dtype == np.float64 and outRad7.flags.c_contiguous:
+            return int(om_copy_yaw_comp_rad7_njit(self.state, outRad7))
+        mask = int(om_copy_yaw_comp_rad7_njit(self.state, self._s_y7))
+        for s in range(NUM_SLOTS):
+            outRad7[s] = float(self._s_y7[s])
+        return mask
+
     def apply_downstream_to_bones(self, skeleton: Any) -> bool:
         pt = skeleton.pos_trackers
         pres_mask = 0
@@ -2017,6 +2125,10 @@ class OnlineMountingEstimator:
         st.sf[:n, OM_SF_M_ON] = r
         st.sf[:n, OM_SF_M_HAT] = r
         st.sf[:n, OM_SF_CACHE_RAD] = math.nan
+        st.sf[:n, OM_SF_YAW_COMP] = 0.0
+        st.sf[:n, OM_SF_COMP_CACHE_RAD] = math.nan
+        st.sf[:n, OM_SF_COMP_CACHE_W] = 1.0
+        st.sf[:n, OM_SF_COMP_CACHE_Y] = 0.0
         st.offsets_deg[:n] = r * RAD_TO_DEG
 
     def set_bg_active_gate_for_test(
@@ -2033,12 +2145,14 @@ class OnlineMountingEstimator:
         arr = r if (isinstance(r, np.ndarray) and r.dtype == np.float64 and r.flags.c_contiguous) else np.ascontiguousarray(r, dtype=np.float64)
         return float(hmd_yaw_rad_from_mat3(arr, 0))
 
-    on_recenter_shift = on_yaw_reset
-    on_unpause_tracking = on_yaw_reset
-    onYawOrRecenterPause = on_yaw_reset
+    on_recenter_shift = on_yaw_or_recenter_pause
+    on_unpause_tracking = on_yaw_or_recenter_pause
+    onYawOrRecenterPause = on_yaw_or_recenter_pause
     onYawReset = on_yaw_reset
-    onRecenterShift = on_yaw_reset
-    onUnpauseTracking = on_yaw_reset
+    onRecenterShift = on_yaw_or_recenter_pause
+    onUnpauseTracking = on_yaw_or_recenter_pause
+    getYawCompRad = get_yaw_comp_rad
+    copyYawCompRad7 = copy_yaw_comp_rad7
     reset = on_full_reset
     onFullReset = on_full_reset
     onMountingReset = on_mounting_reset
@@ -2083,6 +2197,10 @@ __all__ = [
     "OM_SF_CACHE_RAD",
     "OM_SF_CACHE_W",
     "OM_SF_CACHE_Y",
+    "OM_SF_YAW_COMP",
+    "OM_SF_COMP_CACHE_RAD",
+    "OM_SF_COMP_CACHE_W",
+    "OM_SF_COMP_CACHE_Y",
     "OM_SI_ACT",
     "OM_SI_BG_APP",
     "OM_SI_SLIP",
@@ -2144,8 +2262,10 @@ __all__ = [
     "om_ingest_njit",
     "om_apply_bgref_njit",
     "om_copy_mount_sin_cos7_njit",
+    "om_copy_yaw_comp_rad7_njit",
     "om_apply_downstream_njit",
     "om_clear_buffers_njit",
+    "om_pause_njit",
     "om_reset_full_njit",
     "om_reset_yaw_njit",
     "om_reset_mounting_njit",

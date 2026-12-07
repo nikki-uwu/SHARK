@@ -682,6 +682,7 @@ class AnalyticalSmoothSpine:
         "skeleton",
         "auto_heading_provider",
         "disturbance_filter_provider",
+        "online_mounting_provider",
         "state",
         "_qb7",
         "_k9q7",
@@ -700,12 +701,14 @@ class AnalyticalSmoothSpine:
         skeleton: Optional[Any] = None,
         auto_heading_provider: Optional[Callable[[], Any]] = None,
         disturbance_filter_provider: Optional[Callable[[], Any]] = None,
+        online_mounting_provider: Optional[Callable[[], Any]] = None,
         enabled: bool = True,
         paused_for_auto_bone: bool = False,
     ) -> None:
         self.skeleton = skeleton
         self.auto_heading_provider = auto_heading_provider
         self.disturbance_filter_provider = disturbance_filter_provider
+        self.online_mounting_provider = online_mounting_provider
         self.state: SpineState = make_spine_state(enabled=enabled)
         self.state.u8[SP_U8_PAUSED_AUTO_BONE] = 1 if paused_for_auto_bone else 0
         self._qb7 = np.zeros((7, 4), dtype=np.float64)
@@ -855,12 +858,18 @@ class AnalyticalSmoothSpine:
             return False
         ah = self.auto_heading_provider() if self.auto_heading_provider is not None else None
         pg = self.disturbance_filter_provider() if self.disturbance_filter_provider is not None else None
+        om = (
+            self.online_mounting_provider()
+            if self.online_mounting_provider is not None
+            else (getattr(skel.ik_heading_manager, "online_mounting", None) if skel.ik_heading_manager is not None else None)
+        )
         ph = hd.pos
         qh = hd.get_adjusted_rot(self._qh4)
         w_slot = 1 if (hi is not None and wa_t is not None) else 0
         fn_d = (getattr(pg, "is_slot_damped", None) or getattr(pg, "isSlotDamped", None)) if pg is not None else None
         fn_c = (getattr(pg, "copy_effective_slot_quat_wxyz", None) or getattr(pg, "copyEffectiveSlotQuatWxyz", None)) if pg is not None else None
         fn_y = (getattr(ah, "get_applied_yaw_rad", None) or getattr(ah, "getAppliedYawRad", None)) if ah is not None else None
+        fn_yc = (getattr(om, "get_yaw_comp_rad", None) or getattr(om, "getYawCompRad", None)) if om is not None else None
         k9_mask = 0
         qb7, k9q7, ahy7 = self._qb7, self._k9q7, self._ahy7
         for idx, (tr, slot) in enumerate(((pelvis, 0), (waist, w_slot), (chest, 2), (pt[7], 3), (pt[8], 4), (pt[9], 5), (pt[10], 6))):
@@ -869,7 +878,7 @@ class AnalyticalSmoothSpine:
                 fn_c(slot, k9q7[slot])
             else:
                 tr.get_adjusted_rot(qb7[idx])
-                ahy7[slot] = float(fn_y(slot)) if fn_y is not None else 0.0
+                ahy7[slot] = (float(fn_y(slot)) if fn_y is not None else 0.0) + (float(fn_yc(slot)) if fn_yc is not None else 0.0)
         fn_oh = (getattr(ah, "is_hmd_off_head_latest", None) or getattr(ah, "isHmdOffHeadLatest", None)) if ah is not None else None
         off_head = bool(fn_oh()) if fn_oh is not None else False
         snap = (getattr(ah, "last_snapshot", None) or getattr(ah, "lastSnapshot", None)) if ah is not None else None

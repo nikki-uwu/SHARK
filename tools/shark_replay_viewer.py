@@ -2458,6 +2458,10 @@ STOCK_BINARY_ARRAY_ORDER: tuple[tuple[str, tuple[int, ...]], ...] = (
     ("stock_knee_metrics", (3,)),
 )
 
+TAU_BINARY_ARRAY_ORDER: tuple[tuple[str, tuple[int, ...]], ...] = (
+    ("tau_signed_err_deg", (9,)),
+)
+
 
 def _compute_knee_metrics(ref_bones: np.ndarray, on_bones: np.ndarray) -> np.ndarray:
     """Compute (N, 3) float32: [L_KNEE 3D err cm, L_KNEE lateral err cm, L_TH elev deg]."""
@@ -3386,6 +3390,10 @@ def _invalidate_bundles_for_rec(rec: str) -> None:
         drop_keys = [k for k, v in _SESSIONS.items() if v.get("rec") in (rec, norm_rec)]
         for k in drop_keys:
             _SESSIONS.pop(k, None)
+    with _TAU_SESSIONS_LOCK:
+        drop_tau = [k for k, v in _TAU_SESSIONS.items() if v.get("rec") in (rec, norm_rec)]
+        for k in drop_tau:
+            _TAU_SESSIONS.pop(k, None)
 
 
 def _extract_hands_from_slimebin(slimebin_path: Path, frame_indices: np.ndarray) -> np.ndarray:
@@ -3496,6 +3504,10 @@ _STOCK_SESSIONS_LOCK = threading.Lock()
 _STOCK_SESSIONS: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _MAX_CACHED_STOCK_SESSIONS = 8
 
+_TAU_SESSIONS_LOCK = threading.Lock()
+_TAU_SESSIONS: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_MAX_CACHED_TAU_SESSIONS = 24
+
 _BUNDLE_BUILD_LOCKS_GUARD = threading.Lock()
 _BUNDLE_BUILD_LOCKS: dict[str, threading.Lock] = {}
 
@@ -3513,6 +3525,22 @@ def _get_stock_session(stock_key: str) -> dict[str, Any] | None:
         entry = _STOCK_SESSIONS.get(stock_key)
         if entry is not None:
             _STOCK_SESSIONS.move_to_end(stock_key)
+        return entry
+
+
+def _put_tau_session(tau_key: str, entry: dict[str, Any]) -> None:
+    with _TAU_SESSIONS_LOCK:
+        _TAU_SESSIONS[tau_key] = entry
+        _TAU_SESSIONS.move_to_end(tau_key)
+        while len(_TAU_SESSIONS) > _MAX_CACHED_TAU_SESSIONS:
+            _TAU_SESSIONS.popitem(last=False)
+
+
+def _get_tau_session(tau_key: str) -> dict[str, Any] | None:
+    with _TAU_SESSIONS_LOCK:
+        entry = _TAU_SESSIONS.get(tau_key)
+        if entry is not None:
+            _TAU_SESSIONS.move_to_end(tau_key)
         return entry
 
 
@@ -4356,6 +4384,7 @@ def _run_equalize_for_recording_tracked(
 
     # Clone original arrays and patch ONLY online arrays over [eq_t_start .. eq_t_end]
     patched: dict[str, np.ndarray] = {k: np.array(v, copy=True) for k, v in base_entry["arrays"].items()}
+    ref_yaw_eq = np.array(base_entry["ref_yaw_sub"], copy=True)
     t_sub = patched["t_s"].astype(np.float64)
     eq_t0 = float(eq_t[0])
     eq_t1 = float(eq_t[-1])
@@ -4376,6 +4405,7 @@ def _run_equalize_for_recording_tracked(
             eq_idx[0] = 0
 
         ref_yaw_patch = ref_yaw_all[np.clip(eq_f[eq_idx], 0, len(ref_yaw_all) - 1)]
+        ref_yaw_eq[patch_indices] = ref_yaw_patch.astype(ref_yaw_eq.dtype, copy=False)
         ref_bones_patch = patched["ref_bones"][patch_indices]
         on_patch = _extract_online_arrays_at_indices(
             eq_live,
@@ -4430,7 +4460,7 @@ def _run_equalize_for_recording_tracked(
         "meta": meta,
         "arrays": patched,
         "ref_f_idx": base_entry["ref_f_idx"],
-        "ref_yaw_sub": base_entry["ref_yaw_sub"],
+        "ref_yaw_sub": ref_yaw_eq,
         "ref_path": ref_path,
         "ref_inspector_cache": base_entry.get("ref_inspector_cache"),
         "ref_inspector_cache_sig": base_entry.get("ref_inspector_cache_sig"),
@@ -4786,6 +4816,295 @@ def run_stock_overlay_for_recording(
         _end_activity_op(op_id)
 
 
+def _get_session_tau_inputs(entry: dict[str, Any]) -> dict[str, Any]:
+    """Extract and cache (t_s, applied_yaw_deg, ref_yaw_deg, snap_mask, summary_mask) in RAM per session."""
+    cached = entry.get("tau_inputs_cache")
+    if isinstance(cached, dict):
+        return cached
+
+    arrays = entry["arrays"]
+    meta = entry["meta"]
+    t_s = np.asarray(arrays["t_s"], dtype=np.float64)
+    n = int(len(t_s))
+    signed_err = np.asarray(arrays["signed_err_deg"], dtype=np.float64)
+    ref_yaw_raw = entry.get("ref_yaw_sub")
+    if ref_yaw_raw is not None and len(ref_yaw_raw) == n:
+        ref_yaw = np.asarray(ref_yaw_raw, dtype=np.float64)
+    else:
+        ref_yaw = np.zeros((n, 9), dtype=np.float64)
+    # applied_yaw_deg = wrap(ref_yaw + signed_err) is exact mod 360 for original, equalized, and live_only sessions
+    applied_yaw = wrap_deg(ref_yaw + signed_err)
+
+    snap_mask = np.zeros(n, dtype=bool)
+    if n > 0:
+        snap_mask[0] = True
+    if n > 1:
+        dt = np.diff(t_s)
+        snap_mask[1:] |= (dt > 1.0)
+        resets = meta.get("resets") or []
+        if resets:
+            ref_f_idx = entry.get("ref_f_idx")
+            r_frames = sorted(int(r["frame"]) for r in resets if isinstance(r, dict) and "frame" in r)
+            if r_frames and ref_f_idx is not None and len(ref_f_idx) == n:
+                rc_step = np.searchsorted(
+                    np.asarray(r_frames, dtype=np.int64),
+                    np.asarray(ref_f_idx, dtype=np.int64),
+                    side="right",
+                )
+                snap_mask[1:] |= (rc_step[1:] != rc_step[:-1])
+            else:
+                r_times = sorted(float(r["t_s"]) for r in resets if isinstance(r, dict) and "t_s" in r)
+                if r_times:
+                    rc_step = np.searchsorted(np.asarray(r_times, dtype=np.float64), t_s, side="right")
+                    snap_mask[1:] |= (rc_step[1:] != rc_step[:-1])
+
+    summary_mask: np.ndarray | None = None
+    eq_info = entry.get("eq_info") or meta.get("eq_info")
+    if entry.get("mode") == "equalized" and isinstance(eq_info, dict):
+        eq_t0 = float(eq_info.get("t_start_s", 0.0))
+        eq_t1 = float(eq_info.get("t_end_s", 0.0))
+        eq_idx = np.where((t_s >= eq_t0 - 1e-4) & (t_s <= eq_t1 + 1e-4))[0]
+        if len(eq_idx) > 0:
+            snap_mask[int(eq_idx[0])] = True
+            if int(eq_idx[-1]) + 1 < n:
+                snap_mask[int(eq_idx[-1]) + 1] = True
+            summary_mask = eq_idx
+
+    slot_present = list(meta.get("slot_present") or [True] * 9)
+    shark_summary = _compute_tau_summary(signed_err, t_s, snap_mask, slot_present, summary_mask)
+
+    payload = {
+        "t_s": t_s,
+        "applied_yaw": applied_yaw,
+        "ref_yaw": ref_yaw,
+        "snap_mask": snap_mask,
+        "summary_mask": summary_mask,
+        "slot_present": slot_present,
+        "shark_summary": shark_summary,
+    }
+    entry["tau_inputs_cache"] = payload
+    return payload
+
+
+def _apply_causal_circular_ema(
+    t_s: np.ndarray,
+    applied_yaw: np.ndarray,
+    snap_mask: np.ndarray,
+    tau_s: float,
+) -> np.ndarray:
+    """Exact Step 3 causal, circular, reset-safe first-order EMA on (N, 9) yaw angles (deg).
+
+    At i == 0, snap_mask[i], or dt > 1.0 s: snap out = wrap_deg(applied[i]).
+    Otherwise: alpha = 1 - exp(-dt / tau_s),
+               out = wrap_deg(out + alpha * wrap_deg(applied[i] - out)).
+    """
+    n, c_dim = applied_yaw.shape
+    if n == 0:
+        return np.empty((0, c_dim), dtype=np.float64)
+
+    is_snap = np.asarray(snap_mask, dtype=bool).copy()
+    is_snap[0] = True
+    if n > 1:
+        dt_all = np.diff(t_s)
+        is_snap[1:] |= (dt_all > 1.0)
+
+    seg_starts = np.where(is_snap)[0]
+    seg_ends = np.append(seg_starts[1:], n)
+    out = np.empty((n, c_dim), dtype=np.float64)
+    # Keep exp(dt_block / tau_s) <= exp(10) ~ 22026 for full float64 precision
+    max_block_dt = min(10.0 * float(tau_s), 1e6)
+
+    for s0, s1 in zip(seg_starts, seg_ends):
+        m = int(s1 - s0)
+        seg_app = applied_yaw[s0:s1]
+        if m == 1:
+            out[s0] = ((seg_app[0] + 180.0) % 360.0) - 180.0
+            continue
+
+        seg_t = t_s[s0:s1]
+        seg_dt = np.maximum(np.diff(seg_t), 0.0)
+        finite_cols = np.all(np.isfinite(seg_app), axis=0)
+
+        # Fast exact vectorized path on unwrapped angle (verified per column below)
+        safe_app = np.where(np.isfinite(seg_app), seg_app, 0.0)
+        d_step = ((np.diff(safe_app, axis=0) + 180.0) % 360.0) - 180.0
+        u = np.empty_like(safe_app)
+        u[0] = ((safe_app[0] + 180.0) % 360.0) - 180.0
+        u[1:] = u[0] + np.cumsum(d_step, axis=0)
+
+        y = np.empty_like(u)
+        y[0] = u[0]
+        cum_dt = np.empty(m, dtype=np.float64)
+        cum_dt[0] = 0.0
+        cum_dt[1:] = np.cumsum(seg_dt)
+
+        b0 = 0
+        while b0 < m - 1:
+            t_lim = cum_dt[b0] + max_block_dt
+            b1 = int(np.searchsorted(cum_dt, t_lim, side="right")) - 1
+            if b1 <= b0:
+                b1 = b0 + 1
+            if b1 > m - 1:
+                b1 = m - 1
+            rel_t = cum_dt[b0 : b1 + 1] - cum_dt[b0]
+            exp_t = np.exp(rel_t / float(tau_s))
+            d_exp = np.diff(exp_t)
+            weighted = y[b0] + np.cumsum(d_exp[:, None] * u[b0 + 1 : b1 + 1], axis=0)
+            y[b0 + 1 : b1 + 1] = weighted / exp_t[1:, None]
+            b0 = b1
+
+        # Exact circular recurrence equals linear unwrapped recurrence iff |u[k] - y[k-1]| < 180 for all k >= 1
+        diff_prev = u[1:] - y[:-1]
+        bad_cols = (~finite_cols) | np.any((diff_prev >= 179.999) | (diff_prev <= -179.999), axis=0)
+        if np.any(bad_cols):
+            al = (1.0 - np.exp(-seg_dt / float(tau_s))).tolist()
+            for col_idx in np.where(bad_cols)[0]:
+                col = seg_app[:, col_idx].tolist()
+                res = [0.0] * m
+                cur = col[0]
+                if math.isfinite(cur):
+                    cur = ((cur + 180.0) % 360.0) - 180.0
+                res[0] = cur
+                for i in range(1, m):
+                    v = col[i]
+                    if not math.isfinite(v):
+                        res[i] = cur
+                        continue
+                    if not math.isfinite(cur):
+                        cur = ((v + 180.0) % 360.0) - 180.0
+                        res[i] = cur
+                        continue
+                    d = v - cur
+                    if d >= 180.0 or d < -180.0:
+                        d = (d + 180.0) % 360.0 - 180.0
+                    cur += al[i - 1] * d
+                    if cur >= 180.0 or cur < -180.0:
+                        cur = (cur + 180.0) % 360.0 - 180.0
+                    res[i] = cur
+                y[:, col_idx] = res
+
+        out[s0:s1] = np.where(np.isfinite(y), ((y + 180.0) % 360.0) - 180.0, y)
+    return out
+
+
+def _compute_tau_summary(
+    err_deg: np.ndarray,
+    t_s: np.ndarray,
+    snap_mask: np.ndarray,
+    slot_present: list[bool],
+    idx_mask: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Compute drift summary (mean/p95/max abs deg) plus reset-safe wander_deg_per_min."""
+    summary = _compute_drift_summary(err_deg, slot_present, idx_mask)
+    if idx_mask is not None and len(idx_mask) > 0:
+        sub_err = np.asarray(err_deg[idx_mask], dtype=np.float64)
+        sub_t = np.asarray(t_s[idx_mask], dtype=np.float64)
+        sub_snap = np.asarray(snap_mask[idx_mask], dtype=bool)
+    else:
+        sub_err = np.asarray(err_deg, dtype=np.float64)
+        sub_t = np.asarray(t_s, dtype=np.float64)
+        sub_snap = np.asarray(snap_mask, dtype=bool)
+
+    per_wander: list[float | None] = [None] * 9
+    active_wanders: list[float] = []
+    if len(sub_t) > 1:
+        dt = np.diff(sub_t)
+        valid_step = (~sub_snap[1:]) & (dt > 0.0) & (dt <= 1.0)
+        total_min = float(np.sum(dt[valid_step])) / 60.0
+        if total_min > 1e-6 and np.any(valid_step):
+            d_err = np.abs(wrap_deg(sub_err[1:] - sub_err[:-1]))
+            d_valid = d_err[valid_step]
+            for k in range(9):
+                present = bool(slot_present[k]) if k < len(slot_present) else True
+                if not present:
+                    continue
+                col = d_valid[:, k]
+                fin = col[np.isfinite(col)]
+                if fin.size > 0:
+                    w_val = float(np.sum(fin)) / total_min
+                    per_wander[k] = round(w_val, 3)
+                    if k < 7:
+                        active_wanders.append(w_val)
+        else:
+            for k in range(9):
+                present = bool(slot_present[k]) if k < len(slot_present) else True
+                if present:
+                    per_wander[k] = 0.0
+                    if k < 7:
+                        active_wanders.append(0.0)
+    else:
+        for k in range(9):
+            present = bool(slot_present[k]) if k < len(slot_present) else True
+            if present:
+                per_wander[k] = 0.0
+                if k < 7:
+                    active_wanders.append(0.0)
+
+    for item in summary.get("per_tracker", []):
+        k = int(item.get("slot", -1))
+        if 0 <= k < 9:
+            item["wander_deg_per_min"] = per_wander[k]
+    if active_wanders:
+        ov_wander = float(np.mean(active_wanders))
+    else:
+        vals = [w for w in per_wander if w is not None]
+        ov_wander = float(np.mean(vals)) if vals else 0.0
+    summary["overall"]["wander_deg_per_min"] = round(ov_wander, 3)
+    return summary
+
+
+def run_tau_preview_for_session(session_key: str, tau_s: float) -> dict[str, Any]:
+    """Compute (or hit RAM cache for) Step 3 causal circular EMA preview for an active session."""
+    entry = _get_session(session_key)
+    if entry is None:
+        raise KeyError(f"Unknown session_key: {session_key}")
+    if not math.isfinite(tau_s) or tau_s <= 0.0 or tau_s > 3600.0:
+        raise ValueError(f"Invalid tau_s: {tau_s} (expected 0 < tau_s <= 3600)")
+
+    tau_norm = round(float(tau_s), 3)
+    tau_key = f"tau_{session_key}_{tau_norm:.3f}"
+    cached = _get_tau_session(tau_key)
+    if cached is not None:
+        return {**cached, "cached": True, "compute_ms": 0.0}
+
+    t0 = time.perf_counter()
+    inp = _get_session_tau_inputs(entry)
+    t_s = inp["t_s"]
+    applied_yaw = inp["applied_yaw"]
+    ref_yaw = inp["ref_yaw"]
+    snap_mask = inp["snap_mask"]
+    summary_mask = inp["summary_mask"]
+    slot_present = inp["slot_present"]
+    shark_summary = inp["shark_summary"]
+
+    ema_yaw = _apply_causal_circular_ema(t_s, applied_yaw, snap_mask, tau_norm)
+    tau_signed_err = wrap_deg(ema_yaw - ref_yaw).astype(np.float32)
+    tau_summary = _compute_tau_summary(tau_signed_err, t_s, snap_mask, slot_present, summary_mask)
+
+    blob, manifest = _pack_binary_bundle(
+        {"tau_signed_err_deg": tau_signed_err},
+        order=TAU_BINARY_ARRAY_ORDER,
+    )
+    compute_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    tau_entry = {
+        "tau_key": tau_key,
+        "session_key": session_key,
+        "rec": entry.get("rec", ""),
+        "mode": entry.get("mode", "original"),
+        "tau_s": tau_norm,
+        "n_samples": int(len(t_s)),
+        "blob": blob,
+        "manifest": manifest,
+        "shark_summary": shark_summary,
+        "tau_summary": tau_summary,
+        "compute_ms": compute_ms,
+        "cached": False,
+    }
+    _put_tau_session(tau_key, tau_entry)
+    return tau_entry
+
+
 # ---------------------------------------------------------------------------
 # Vendor Static Assets & Optional Local Avatar Helpers (Zero to_delete/ Hard Deps)
 # ---------------------------------------------------------------------------
@@ -5088,6 +5407,15 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 entry = _get_stock_session(stock_key)
                 if entry is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown stock_key: {stock_key}"})
+                    return
+                self._send_bytes(HTTPStatus.OK, entry["blob"], "application/octet-stream")
+                return
+
+            if path.startswith("/api/tau_data/"):
+                tau_key = urllib.parse.unquote(path[len("/api/tau_data/"):])
+                entry = _get_tau_session(tau_key)
+                if entry is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown tau_key: {tau_key}"})
                     return
                 self._send_bytes(HTTPStatus.OK, entry["blob"], "application/octet-stream")
                 return
@@ -5413,6 +5741,46 @@ class ViewerHandler(BaseHTTPRequestHandler):
                         "eq_info": entry["eq_info"],
                         "replay_wall_s": entry["replay_wall_s"],
                         "cached_reuse": entry["cached_reuse"],
+                    },
+                )
+                return
+
+            if path == "/api/tau_preview":
+                body = self._read_json_body()
+                session_key = str(body.get("session_key", "")).strip()
+                if not session_key:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing session_key"})
+                    return
+                try:
+                    tau_s = float(body.get("tau_s", 0.0))
+                except (TypeError, ValueError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid tau_s"})
+                    return
+                try:
+                    entry = run_tau_preview_for_session(session_key, tau_s)
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                    return
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "status": "ready",
+                        "tau_key": entry["tau_key"],
+                        "session_key": entry["session_key"],
+                        "rec": entry["rec"],
+                        "mode": entry["mode"],
+                        "tau_s": entry["tau_s"],
+                        "n_samples": entry["n_samples"],
+                        "data_url": f"/api/tau_data/{urllib.parse.quote(entry['tau_key'], safe='')}",
+                        "total_bytes": len(entry["blob"]),
+                        "manifest": entry["manifest"],
+                        "shark_summary": entry["shark_summary"],
+                        "tau_summary": entry["tau_summary"],
+                        "compute_ms": entry["compute_ms"],
+                        "cached": entry["cached"],
                     },
                 )
                 return

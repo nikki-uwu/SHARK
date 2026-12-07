@@ -667,6 +667,19 @@ select.sel {
   display: none;
 }
 .rec-ctx-pill.show { display: inline-block; }
+.tau-note-pill {
+  padding: 2px 7px;
+  border-radius: 10px;
+  font-size: 10px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  border: 1px solid #f472b6;
+  background: #fdf2f8;
+  color: #9d174d;
+  white-space: nowrap;
+  display: none;
+}
+.tau-note-pill.show { display: inline-block; }
 .job-banner {
   display: none;
   padding: 4px 8px;
@@ -1659,6 +1672,18 @@ select.sel {
         <button class="btn sm" id="btnEqCur" disabled title="Seed Online stack from exact Ref state at dashed cursor forward">Equalize @ Cursor</button>
         <button class="btn sm" id="btnResetOrig" disabled title="Restore original un-equalized online replay">Reset to Original</button>
         <span class="tb-sep"></span>
+        <label style="font-size:11px;color:var(--text-muted);" title="Preview causal circular Step 3 output EMA stiffness on Yaw Error plot (plots only)">Tau EMA:
+          <select class="sel" id="selTauPreview" title="Preview Step 3 output EMA stiffness on Yaw Error plot (plots only)">
+            <option value="0" selected>Off (0s)</option>
+            <option value="15">15s</option>
+            <option value="30">30s</option>
+            <option value="45">45s</option>
+            <option value="60">60s</option>
+            <option value="120">120s</option>
+          </select>
+        </label>
+        <span class="tau-note-pill" id="tauNotePill" title="Tau EMA preview updates the Yaw Error plot and summary metrics only (3D rig shows tau=0)"></span>
+        <span class="tb-sep"></span>
         <label id="refVariantControl" hidden>Reference
           <select class="sel" id="selRefVariant" title="Choose the evidence used by the offline reference"></select>
         </label>
@@ -2120,6 +2145,15 @@ const state = {
   stockErrorTimer: null,
   stockSeq: 0,
   stockAbortCtrl: null,
+  tauS: 0,
+  tauData: null,
+  tauMeta: null,
+  tauSessionKey: null,
+  tauLoadedTauS: 0,
+  tauLoading: false,
+  tauError: "",
+  tauSeq: 0,
+  tauAbortCtrl: null,
   showAxes: true,
   showStraps: true,
   showHands: true,
@@ -2150,6 +2184,8 @@ const elResetBtns = document.getElementById("resetBtns");
 const elActiveRecPill = document.getElementById("activeRecPill");
 const elBgJobsPill = document.getElementById("bgJobsPill");
 const elStatusPill = document.getElementById("statusPill");
+const elSelTauPreview = document.getElementById("selTauPreview");
+const elTauNotePill = document.getElementById("tauNotePill");
 const elJobBanner = document.getElementById("jobBanner");
 const elJobText = document.getElementById("jobText");
 const elActivityBanner = document.getElementById("activityBanner");
@@ -3188,6 +3224,7 @@ function setBusy(isBusy, label) {
   document.getElementById("btnResetOrig").disabled = isBusy || !hasData || !(state.meta && state.meta.mode === "equalized");
   const elSelEngine = document.getElementById("selEngine");
   if (elSelEngine) elSelEngine.disabled = isBusy;
+  if (elSelTauPreview) elSelTauPreview.disabled = isBusy;
   if (isBusy) {
     state.busyLabel = label || "WORKING...";
     state.busyStartMs = performance.now();
@@ -3397,6 +3434,13 @@ async function loadRecording(rec, opts = {}) {
       state.stockData = null;
       state.stockMeta = null;
       state.stockSessionKey = null;
+      cancelTauPreviewRequest();
+      state.tauData = null;
+      state.tauMeta = null;
+      state.tauSessionKey = null;
+      state.tauLoadedTauS = 0;
+      state.tauError = "";
+      updateTauNotePill();
       updateInspectorTabBadge();
       renderInspectorUI();
       setBusy(false);
@@ -3456,6 +3500,12 @@ function applyLoadedSession(sessionKey, meta, views, isOriginal, resetWindow, ma
     state.stockData = null;
     state.stockMeta = null;
     state.stockSessionKey = null;
+    cancelTauPreviewRequest();
+    state.tauData = null;
+    state.tauMeta = null;
+    state.tauSessionKey = null;
+    state.tauLoadedTauS = 0;
+    state.tauError = "";
   }
   if (isOriginal) {
     state.originalCache = { sessionKey, meta, data: views, manifest: manifest || null };
@@ -3494,6 +3544,10 @@ function applyLoadedSession(sessionKey, meta, views, isOriginal, resetWindow, ma
   if (state.showStock) {
     ensureStockOverlayLoaded(false);
   }
+  if (state.tauS > 0) {
+    ensureTauPreviewLoaded(false);
+  }
+  updateTauNotePill();
   renderAll();
 }
 
@@ -3611,6 +3665,105 @@ async function ensureStockOverlayLoaded(forceRefresh = false) {
       updateStockUiState();
       renderAll();
       if (typeof pollActivityOnce === "function") pollActivityOnce();
+    }
+  }
+}
+
+function formatTauLabel(tauS) {
+  const n = Number(tauS) || 0;
+  return Number.isInteger(n) ? `${n}s` : `${n.toFixed(1)}s`;
+}
+
+function updateTauNotePill() {
+  if (!elTauNotePill) return;
+  if (state.tauS > 0) {
+    const lbl = formatTauLabel(state.tauS);
+    elTauNotePill.textContent = state.tauLoading
+      ? `Tau ${lbl} preview (computing...)`
+      : `Tau ${lbl} preview (plots only)`;
+    elTauNotePill.classList.add("show");
+  } else {
+    elTauNotePill.textContent = "";
+    elTauNotePill.classList.remove("show");
+  }
+}
+
+function cancelTauPreviewRequest() {
+  state.tauSeq = (state.tauSeq || 0) + 1;
+  if (state.tauAbortCtrl) {
+    try { state.tauAbortCtrl.abort(); } catch (_) {}
+    state.tauAbortCtrl = null;
+  }
+  state.tauLoading = false;
+}
+
+async function ensureTauPreviewLoaded(forceRefresh = false) {
+  const reqTauS = Number(state.tauS) || 0;
+  if (reqTauS <= 0 || !state.sessionKey || !state.data) {
+    cancelTauPreviewRequest();
+    state.tauData = null;
+    state.tauMeta = null;
+    state.tauSessionKey = null;
+    state.tauLoadedTauS = 0;
+    state.tauError = "";
+    updateTauNotePill();
+    drawErrPlot();
+    return;
+  }
+  const reqSessionKey = state.sessionKey;
+  if (
+    !forceRefresh &&
+    state.tauData &&
+    state.tauSessionKey === reqSessionKey &&
+    state.tauLoadedTauS === reqTauS
+  ) {
+    state.tauLoading = false;
+    state.tauError = "";
+    updateTauNotePill();
+    drawErrPlot();
+    return;
+  }
+  const mySeq = (state.tauSeq = (state.tauSeq || 0) + 1);
+  if (state.tauAbortCtrl) {
+    try { state.tauAbortCtrl.abort(); } catch (_) {}
+  }
+  const ac = (typeof AbortController !== "undefined") ? new AbortController() : null;
+  state.tauAbortCtrl = ac;
+  state.tauLoading = true;
+  state.tauError = "";
+  updateTauNotePill();
+  drawErrPlot();
+
+  try {
+    const resp = await apiJson("/api/tau_preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: ac ? ac.signal : undefined,
+      body: JSON.stringify({
+        session_key: reqSessionKey,
+        tau_s: reqTauS,
+      }),
+    });
+    if (mySeq !== state.tauSeq || state.sessionKey !== reqSessionKey || state.tauS !== reqTauS) return;
+    const views = await fetchBinaryBundle(resp.data_url, resp.manifest, resp.total_bytes, ac ? ac.signal : undefined);
+    if (mySeq !== state.tauSeq || state.sessionKey !== reqSessionKey || state.tauS !== reqTauS) return;
+    state.tauData = views;
+    state.tauMeta = resp;
+    state.tauSessionKey = reqSessionKey;
+    state.tauLoadedTauS = reqTauS;
+    state.tauError = "";
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    if (mySeq !== state.tauSeq) return;
+    const errMsg = (err && err.message) ? err.message : String(err || "Unknown error");
+    console.error("[Tau Preview] load failed:", err);
+    state.tauError = errMsg;
+  } finally {
+    if (state.tauAbortCtrl === ac) state.tauAbortCtrl = null;
+    if (mySeq === state.tauSeq) {
+      state.tauLoading = false;
+      updateTauNotePill();
+      drawErrPlot();
     }
   }
 }
@@ -3969,6 +4122,8 @@ function drawErrPlot() {
   const errArr = state.data.signed_err_deg;
   const hasStock = !!(state.showStock && state.stockData && state.stockData.stock_signed_err_deg && state.stockData.stock_signed_err_deg.length === errArr.length);
   const stockErrArr = hasStock ? state.stockData.stock_signed_err_deg : null;
+  const hasTau = !!(state.tauS > 0 && state.tauData && state.tauData.tau_signed_err_deg && state.tauData.tau_signed_err_deg.length === errArr.length);
+  const tauErrArr = hasTau ? state.tauData.tau_signed_err_deg : null;
   const showSharkCurve = state.showOn || !hasStock;
   const t0 = state.viewT0;
   const t1 = state.viewT1;
@@ -3977,7 +4132,7 @@ function drawErrPlot() {
   const iStart = Math.max(0, findIndexForTime(tArr, t0) - 1);
   const iEnd = Math.min(tArr.length - 1, findIndexForTime(tArr, t1) + 1);
 
-  // Auto-scale Y across visible trackers in current window (SHARK + Stock when enabled)
+  // Auto-scale Y across visible trackers in current window (SHARK + Stock + Tau EMA when enabled)
   let yMin = -4.0;
   let yMax = 4.0;
   for (let i = iStart; i <= iEnd; i++) {
@@ -3993,6 +4148,11 @@ function drawErrPlot() {
         const sv = stockErrArr[base + k];
         if (sv < yMin) yMin = sv;
         if (sv > yMax) yMax = sv;
+      }
+      if (hasTau) {
+        const tv = tauErrArr[base + k];
+        if (tv < yMin) yMin = tv;
+        if (tv > yMax) yMax = tv;
       }
     }
   }
@@ -4178,34 +4338,104 @@ function drawErrPlot() {
       ctx.stroke();
     }
   }
+  if (hasTau) {
+    ctx.save();
+    ctx.strokeStyle = "#ec4899";
+    ctx.lineWidth = 1.9;
+    ctx.globalAlpha = 0.92;
+    ctx.setLineDash([8, 3, 2, 3]);
+    for (let k = 0; k < 9; k++) {
+      if (!state.visibleTrackers[k]) continue;
+      ctx.beginPath();
+      let started = false;
+      for (let i = iStart; i <= iEnd; i += stride) {
+        const px = tx(tArr[i]);
+        const py = ty(tauErrArr[i * 9 + k]);
+        if (!started) { ctx.moveTo(px, py); started = true; }
+        else ctx.lineTo(px, py);
+      }
+      if ((iEnd - iStart) % stride !== 0) {
+        ctx.lineTo(tx(tArr[iEnd]), ty(tauErrArr[iEnd * 9 + k]));
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
   ctx.setLineDash([]);
 
-  // Compact Stock overlay badge in top-right of yaw plot
-  if (state.showStock) {
+  // Compact comparison badge in top-right of yaw plot (SHARK / Tau EMA / Stock)
+  const showCmpBadge = state.showStock || state.tauS > 0;
+  if (showCmpBadge) {
     ctx.save();
     ctx.font = "bold 10px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
-    let badgeTxt = "--- Stock (No SHARK)";
-    if (state.stockLoading && !hasStock) {
-      badgeTxt = "Stock (No SHARK): computing...";
-    } else if (state.stockError && !hasStock) {
-      badgeTxt = "Stock (No SHARK): failed";
-    } else if (hasStock && state.stockMeta && state.stockMeta.summary && state.stockMeta.summary.overall) {
-      const sMean = state.stockMeta.summary.overall.mean_abs_deg;
-      const shMean = (state.stockMeta.shark_summary && state.stockMeta.shark_summary.overall)
-        ? state.stockMeta.shark_summary.overall.mean_abs_deg : null;
-      badgeTxt = shMean != null
-        ? `--- Stock mean ${sMean.toFixed(1)} deg | SHARK mean ${shMean.toFixed(1)} deg`
-        : `--- Stock (No SHARK) mean ${sMean.toFixed(1)} deg`;
+    const tauLbl = formatTauLabel(state.tauS);
+    const sMean = (hasStock && state.stockMeta && state.stockMeta.summary && state.stockMeta.summary.overall)
+      ? state.stockMeta.summary.overall.mean_abs_deg : null;
+    const shMeanFromStock = (hasStock && state.stockMeta && state.stockMeta.shark_summary && state.stockMeta.shark_summary.overall)
+      ? state.stockMeta.shark_summary.overall.mean_abs_deg : null;
+    const shMeanFromTau = (hasTau && state.tauMeta && state.tauMeta.shark_summary && state.tauMeta.shark_summary.overall)
+      ? state.tauMeta.shark_summary.overall.mean_abs_deg : null;
+    const tMean = (hasTau && state.tauMeta && state.tauMeta.tau_summary && state.tauMeta.tau_summary.overall)
+      ? state.tauMeta.tau_summary.overall.mean_abs_deg : null;
+    const shWander = (hasTau && state.tauMeta && state.tauMeta.shark_summary && state.tauMeta.shark_summary.overall)
+      ? state.tauMeta.shark_summary.overall.wander_deg_per_min : null;
+    const tWander = (hasTau && state.tauMeta && state.tauMeta.tau_summary && state.tauMeta.tau_summary.overall)
+      ? state.tauMeta.tau_summary.overall.wander_deg_per_min : null;
+    const shMean = shMeanFromTau != null ? shMeanFromTau : shMeanFromStock;
+
+    let badgeTxt = "";
+    if (state.tauS > 0) {
+      const parts = [];
+      if (shMean != null) {
+        parts.push(`SHARK: ${shMean.toFixed(1)}`);
+      }
+      if (state.tauLoading && !hasTau) {
+        parts.push(`Tau(${tauLbl}): ...`);
+      } else if (state.tauError && !hasTau) {
+        parts.push(`Tau(${tauLbl}): err`);
+      } else if (tMean != null) {
+        parts.push(`Tau(${tauLbl}): ${tMean.toFixed(1)}`);
+      }
+      if (state.showStock) {
+        if (state.stockLoading && !hasStock) {
+          parts.push("Stock: ...");
+        } else if (state.stockError && !hasStock) {
+          parts.push("Stock: err");
+        } else if (sMean != null) {
+          parts.push(`Stock: ${sMean.toFixed(1)}`);
+        }
+      }
+      let extra = "";
+      if (!state.showStock && shWander != null && tWander != null) {
+        extra = ` | wander ${shWander.toFixed(1)}->${tWander.toFixed(1)}/m`;
+      }
+      badgeTxt = `-.- ${parts.join(" | ")} deg${extra}`;
+    } else {
+      badgeTxt = "--- Stock (No SHARK)";
+      if (state.stockLoading && !hasStock) {
+        badgeTxt = "Stock (No SHARK): computing...";
+      } else if (state.stockError && !hasStock) {
+        badgeTxt = "Stock (No SHARK): failed";
+      } else if (sMean != null) {
+        badgeTxt = shMean != null
+          ? `--- Stock mean ${sMean.toFixed(1)} deg | SHARK mean ${shMean.toFixed(1)} deg`
+          : `--- Stock (No SHARK) mean ${sMean.toFixed(1)} deg`;
+      }
     }
     const tw = ctx.measureText(badgeTxt).width;
     const bx = x0 + plotW - tw - 14;
     const by = y0 + 5;
-    ctx.fillStyle = "rgba(255, 251, 235, 0.92)";
-    ctx.strokeStyle = "#f59e0b";
+    if (state.tauS > 0) {
+      ctx.fillStyle = state.showStock ? "rgba(255, 255, 255, 0.95)" : "rgba(253, 242, 248, 0.94)";
+      ctx.strokeStyle = "#ec4899";
+    } else {
+      ctx.fillStyle = "rgba(255, 251, 235, 0.92)";
+      ctx.strokeStyle = "#f59e0b";
+    }
     ctx.lineWidth = 1;
     ctx.fillRect(bx, by, tw + 10, 16);
     ctx.strokeRect(bx + 0.5, by + 0.5, tw + 9, 15);
-    ctx.fillStyle = "#b45309";
+    ctx.fillStyle = state.tauS > 0 ? "#9d174d" : "#b45309";
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     ctx.fillText(badgeTxt, bx + 5, by + 8.5);
@@ -4224,7 +4454,7 @@ function drawErrPlot() {
     ctx.font = "bold 10px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
     const tw = ctx.measureText(badgeTxt).width + 12;
     const bx = x0 + plotW - tw - 6;
-    const by = y0 + 6;
+    const by = y0 + (showCmpBadge ? 25 : 6);
     ctx.fillStyle = "rgba(254, 243, 199, 0.94)";
     ctx.strokeStyle = "#f59e0b";
     ctx.lineWidth = 1;
@@ -4728,19 +4958,26 @@ function bindPlotInteractions(canvas, isHeatmap) {
       const err = state.data.signed_err_deg;
       const hasStock = !!(state.showStock && state.stockData && state.stockData.stock_signed_err_deg && state.stockData.stock_signed_err_deg.length === err.length);
       const stErr = hasStock ? state.stockData.stock_signed_err_deg : null;
+      const hasTau = !!(state.tauS > 0 && state.tauData && state.tauData.tau_signed_err_deg && state.tauData.tau_signed_err_deg.length === err.length);
+      const tauErr = hasTau ? state.tauData.tau_signed_err_deg : null;
+      const tauLbl = formatTauLabel(state.tauS);
       const lines = [`t = ${tHover.toFixed(2)}s (${fmtMMSS(tHover)})`];
       for (let k = 0; k < 9; k++) {
         if (!state.visibleTrackers[k]) continue;
         const v = err[idx * 9 + k];
         const vStr = (v >= 0 ? "+" : "") + v.toFixed(1);
-        if (hasStock) {
-          const sv = stErr[idx * 9 + k];
-          const svStr = (sv >= 0 ? "+" : "") + sv.toFixed(1);
-          if (state.showOn) {
-            lines.push(`${trackerShort(k).padEnd(7)} SHARK: ${vStr} deg | Stock: ${svStr} deg  [${trackerFull(k)}]`);
-          } else {
-            lines.push(`${trackerShort(k).padEnd(7)} Stock: ${svStr} deg  [${trackerFull(k)}]`);
+        if (hasTau || hasStock) {
+          const cols = [];
+          if (state.showOn || !hasStock) cols.push(`SHARK: ${vStr}`);
+          if (hasTau) {
+            const tv = tauErr[idx * 9 + k];
+            cols.push(`Tau(${tauLbl}): ${(tv >= 0 ? "+" : "") + tv.toFixed(1)}`);
           }
+          if (hasStock) {
+            const sv = stErr[idx * 9 + k];
+            cols.push(`Stock: ${(sv >= 0 ? "+" : "") + sv.toFixed(1)}`);
+          }
+          lines.push(`${trackerShort(k).padEnd(7)} ${cols.join(" | ")} deg  [${trackerFull(k)}]`);
         } else {
           lines.push(`${trackerShort(k).padEnd(7)} ${(v >= 0 ? "+" : "") + v.toFixed(2)} deg  [${trackerFull(k)}]`);
         }
@@ -5990,6 +6227,24 @@ document.getElementById("selEngine").onchange = (e) => {
   refreshRecordings(false).catch(() => {});
   if (state.activeRec) loadRecording(state.activeRec, { preserveWindow: true });
 };
+if (elSelTauPreview) {
+  elSelTauPreview.onchange = (e) => {
+    const nextTau = Number(e.target.value) || 0;
+    state.tauS = nextTau > 0 ? nextTau : 0;
+    updateTauNotePill();
+    if (state.tauS > 0 && state.sessionKey && state.data) {
+      ensureTauPreviewLoaded(false);
+    } else {
+      cancelTauPreviewRequest();
+      state.tauData = null;
+      state.tauMeta = null;
+      state.tauSessionKey = null;
+      state.tauLoadedTauS = 0;
+      state.tauError = "";
+      drawErrPlot();
+    }
+  };
+}
 
 document.getElementById("selHz").onchange = (e) => {
   state.maxHz = Number(e.target.value) || 30.0;

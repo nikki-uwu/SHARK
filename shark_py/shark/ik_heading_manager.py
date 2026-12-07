@@ -222,7 +222,7 @@ class IkHeadingManager:
         for _attr, _kw, _cls in (("accel_polarity", "trackerAccelPolarityMonitor", "TrackerAccelPolarityMonitor"), ("otpe", "trackerPositionEstimator", "OnlineTrackerPositionEstimator"), ("high_disturbance", "highDisturbanceFilter", "HighDisturbanceTrackerFilter"), ("hmd_recenter_guard", "hmdRecenterGuard", "HmdRecenterGuard"), ("proportions", "proportions", "PhysicsProportionsCalibrator"), ("mounting", "mounting", "ContinuousMountingCalibrator"), ("online_mounting", "onlineMounting", "OnlineMountingEstimator"), ("session_shift", "sessionShiftDetector", "SessionShiftDetector"), ("live_swap", "liveSwapMonitor", "LiveSwapMonitor"), ("first_time_setup", "firstTimeSetup", "FirstTimeSetupCalibrator")):
             setattr(self, _attr, kw.get(_kw) or _load_cls(_cls)())
         self.auto_heading = kw.get("autoHeading") or _load_cls("AutoHeadingRecovery")(self.otpe)
-        self.analytical_spine = kw.get("analyticalSpine") or _load_cls("AnalyticalSmoothSpine")(skeleton, auto_heading_provider=lambda: self.auto_heading, disturbance_filter_provider=lambda: self.high_disturbance)
+        self.analytical_spine = kw.get("analyticalSpine") or _load_cls("AnalyticalSmoothSpine")(skeleton, auto_heading_provider=lambda: self.auto_heading, disturbance_filter_provider=lambda: self.high_disturbance, online_mounting_provider=lambda: self.online_mounting)
         self.bg_ref = kw.get("backgroundReferenceEstimator") or _load_cls("BackgroundReferenceEstimator")(startBackgroundWorker=self._start_bg)
 
         self.spine_ik_mode, self.max_calib_duration_ns, self.shark_master_enabled, self.shark_mounting_calibrated = IkDefaults.SPINE_MODE_ANALYTICAL, self.MAX_CALIB_DURATION_NS, True, False
@@ -324,11 +324,21 @@ class IkHeadingManager:
         if tr in (pt[6], pt[5], pt[4], pt[7], pt[8], pt[9], pt[10]) or ((pt[4] is None or not pt[4].send_data) and tr is pt[3]): return True
         return (tr is pt[15] and bool(_ga(self.auto_heading, "has_left_arm", "hasLeftArm", default=False)) and not tr.needs_reset) or (tr is pt[16] and bool(_ga(self.auto_heading, "has_right_arm", "hasRightArm", default=False)) and not tr.needs_reset)
     def is_tracker_controlled_by_shark(self, tr: Optional[Tracker]) -> bool: return bool(tr is not None and tr.send_data and self.should_pause_stock_stay_aligned() and self.is_tracker_controlled_by_shark_operational(tr))
+    def get_online_mount_yaw_reset_offset_rad(self, tr: Optional[Tracker]) -> float:
+        if (not self.shark_master_enabled) or tr is None or (not tr.send_data) or tr.is_external_6dof or (not bool(getattr(self.online_mounting, "enabled", False))): return 0.0
+        pt = self.skeleton.pos_trackers
+        slot = (0 if tr is pt[6] else (1 if (pt[6] is not None and pt[6].send_data) else 0) if tr is pt[5] else 2 if (tr is pt[4] or ((pt[4] is None or not pt[4].send_data) and tr is pt[3])) else 3 if tr is pt[7] else 4 if tr is pt[8] else 5 if tr is pt[9] else 6 if tr is pt[10] else -1)
+        if slot < 0: return 0.0
+        rad = float(_cm(self.online_mounting, ("get_applied_mount_offset_deg", "getAppliedMountOffsetDeg"), slot) or 0.0) * DEG_TO_RAD
+        return rad if abs(rad) > 1e-5 else 0.0
     def get_downstream_yaw_rad_for_tracker(self, tr: Optional[Tracker]) -> float:
-        if (not self.shark_master_enabled) or tr is None or (not tr.send_data) or tr.is_external_6dof or (not _cm(self.auto_heading, ("is_applying_live", "isApplyingLive"))): return 0.0
+        if (not self.shark_master_enabled) or tr is None or (not tr.send_data) or tr.is_external_6dof: return 0.0
         pt = self.skeleton.pos_trackers
         slot = (0 if tr is pt[6] else (1 if (pt[6] is not None and pt[6].send_data) else 0) if tr is pt[5] else 2 if (tr is pt[4] or ((pt[4] is None or not pt[4].send_data) and tr is pt[3])) else 3 if tr is pt[7] else 4 if tr is pt[8] else 5 if tr is pt[9] else 6 if tr is pt[10] else 7 if (tr is pt[15] and bool(_ga(self.auto_heading, "has_left_arm", "hasLeftArm", default=False))) else 8 if (tr is pt[16] and bool(_ga(self.auto_heading, "has_right_arm", "hasRightArm", default=False))) else -1)
-        return float(_cm(self.auto_heading, ("get_applied_yaw_rad", "getAppliedYawRad"), slot)) if slot >= 0 else 0.0
+        if slot < 0: return 0.0
+        ah_rad = float(_cm(self.auto_heading, ("get_applied_yaw_rad", "getAppliedYawRad"), slot)) if _cm(self.auto_heading, ("is_applying_live", "isApplyingLive")) else 0.0
+        om_rad = float(_cm(self.online_mounting, ("get_yaw_comp_rad", "getYawCompRad"), slot) or 0.0) if slot < 7 else 0.0
+        return ah_rad + om_rad
 
     def pre_update_pose(self, now_ns: Optional[int] = None) -> None:
         now, tick_dt = (time.perf_counter_ns() if now_ns is None else int(now_ns)), 0.0
@@ -443,7 +453,8 @@ class IkHeadingManager:
         _cm(self.online_mounting, ("on_full_reset", "reset")); self._clear_saved_mounting_and_set_provenance(False); self.latest_snapshot = self._build_snapshot()
 
     def on_yaw_reset(self) -> None:
-        for obj, ns in ((self.accel_polarity, ("on_full_reset", "onFullReset")), (self.otpe, ("on_yaw_reset", "onYawReset")), (self.auto_heading, ("on_yaw_reset", "onYawReset")), (self.bg_ref, ("on_yaw_reset", "onYawReset")), (self.session_shift, ("on_yaw_reset", "onYawReset")), (self.high_disturbance, ("on_yaw_reset", "onYawOrRecenterReset")), (self.online_mounting, ("on_yaw_reset", "onYawOrRecenterPause"))): _cm(obj, ns)
+        for obj, ns in ((self.accel_polarity, ("on_full_reset", "onFullReset")), (self.otpe, ("on_yaw_reset", "onYawReset")), (self.auto_heading, ("on_yaw_reset", "onYawReset")), (self.bg_ref, ("on_yaw_reset", "onYawReset")), (self.session_shift, ("on_yaw_reset", "onYawReset")), (self.high_disturbance, ("on_yaw_reset", "onYawOrRecenterReset"))): _cm(obj, ns)
+        _cm(self.online_mounting, ("on_yaw_reset", "onYawReset"), not self.shark_mounting_calibrated)
         self.latest_snapshot = self._build_snapshot()
 
     def on_tap_impulse(self, slot: int, hold_s: float = 1.5) -> None:
@@ -665,7 +676,7 @@ class IkHeadingManager:
 
     for _cc, _sc in (("configManager", "config_manager"), ("trackerAccelPolarityMonitor", "accel_polarity"), ("trackerPositionEstimator", "otpe"), ("autoHeading", "auto_heading"), ("highDisturbanceFilter", "high_disturbance"), ("analyticalSpine", "analytical_spine"), ("hmdRecenterGuard", "hmd_recenter_guard"), ("onlineMounting", "online_mounting"), ("sessionShiftDetector", "session_shift"), ("liveSwapMonitor", "live_swap"), ("firstTimeSetup", "first_time_setup"), ("backgroundReferenceEstimator", "bg_ref"), ("latestSnapshot", "latest_snapshot")):
         locals()[_cc] = property(lambda self, _s=_sc: getattr(self, _s))
-    for _cc, _sc in (("isSharkMountingCalibrated", "is_shark_mounting_calibrated"), ("resolveAnonymizedTrackerId", "resolve_anonymized_tracker_id"), ("applyConfigToModules", "apply_config_to_modules"), ("shouldPauseStockStayAligned", "should_pause_stock_stay_aligned"), ("isTrackerControlledBySharkOperational", "is_tracker_controlled_by_shark_operational"), ("isTrackerControlledByShark", "is_tracker_controlled_by_shark"), ("getDownstreamYawRadForTracker", "get_downstream_yaw_rad_for_tracker"), ("preUpdatePose", "pre_update_pose"), ("applyAutoHeadingDownstream", "apply_auto_heading_downstream"), ("applySpineIk", "apply_spine_ik"), ("isSpineIkActive", "is_spine_ik_active"), ("didSpineIkModifyBones", "did_spine_ik_modify_bones"), ("writeActiveSpineDeltasTo", "write_active_spine_deltas_to"), ("postUpdatePose", "post_update_pose"), ("onFullReset", "on_full_reset"), ("onYawReset", "on_yaw_reset"), ("onMountingReset", "on_mounting_reset"), ("onRecenterShift", "on_recenter_shift"), ("onUnpauseTracking", "on_unpause_tracking"), ("setPausedForAutoBone", "set_paused_for_auto_bone"), ("forceRefreshSnapshot", "force_refresh_snapshot"), ("evaluateLiveAlertsNow", "evaluate_live_alerts_now"), ("updateConfigPatch", "update_config_patch"), ("resetStrapsCold", "reset_straps_cold"), ("resetAllLearnedState", "reset_all_learned_state"), ("handleProportionsAction", "handle_proportions_action"), ("handleMountingAction", "handle_mounting_action"), ("handleFirstTimeSetupAction", "handle_first_time_setup_action"), ("dismissShiftAlert", "dismiss_shift_alert"), ("dismissSwapAlert", "dismiss_swap_alert"), ("applyLiveSwapFix", "apply_live_swap_fix"), ("buildSupportSummary", "build_support_summary")):
+    for _cc, _sc in (("isSharkMountingCalibrated", "is_shark_mounting_calibrated"), ("getOnlineMountYawResetOffsetRad", "get_online_mount_yaw_reset_offset_rad"), ("resolveAnonymizedTrackerId", "resolve_anonymized_tracker_id"), ("applyConfigToModules", "apply_config_to_modules"), ("shouldPauseStockStayAligned", "should_pause_stock_stay_aligned"), ("isTrackerControlledBySharkOperational", "is_tracker_controlled_by_shark_operational"), ("isTrackerControlledByShark", "is_tracker_controlled_by_shark"), ("getDownstreamYawRadForTracker", "get_downstream_yaw_rad_for_tracker"), ("preUpdatePose", "pre_update_pose"), ("applyAutoHeadingDownstream", "apply_auto_heading_downstream"), ("applySpineIk", "apply_spine_ik"), ("isSpineIkActive", "is_spine_ik_active"), ("didSpineIkModifyBones", "did_spine_ik_modify_bones"), ("writeActiveSpineDeltasTo", "write_active_spine_deltas_to"), ("postUpdatePose", "post_update_pose"), ("onFullReset", "on_full_reset"), ("onYawReset", "on_yaw_reset"), ("onMountingReset", "on_mounting_reset"), ("onRecenterShift", "on_recenter_shift"), ("onUnpauseTracking", "on_unpause_tracking"), ("setPausedForAutoBone", "set_paused_for_auto_bone"), ("forceRefreshSnapshot", "force_refresh_snapshot"), ("evaluateLiveAlertsNow", "evaluate_live_alerts_now"), ("updateConfigPatch", "update_config_patch"), ("resetStrapsCold", "reset_straps_cold"), ("resetAllLearnedState", "reset_all_learned_state"), ("handleProportionsAction", "handle_proportions_action"), ("handleMountingAction", "handle_mounting_action"), ("handleFirstTimeSetupAction", "handle_first_time_setup_action"), ("dismissShiftAlert", "dismiss_shift_alert"), ("dismissSwapAlert", "dismiss_swap_alert"), ("applyLiveSwapFix", "apply_live_swap_fix"), ("buildSupportSummary", "build_support_summary")):
         locals()[_cc] = locals()[_sc]
     onPauseTracking = lambda self: self.set_paused_for_tracking(True)
 
@@ -897,13 +908,15 @@ from shark_py.shark.online_mounting import (
     DT_STEP_MIN_S as _OM_DT_MIN,
     OM_GF_LAST_ST as _OM_GF_LAST,
     OM_GI_HAS_ST as _OM_GI_HAS_ST,
+    OM_SF_YAW_COMP as _OM_SF_YAW_COMP,
+    OM_SI_OPT as _OM_SI_OPT,
     OM_U8_ENABLED as _OM_U_EN,
     OmState,
     om_apply_bgref_njit as _om_apply_bgref_njit,
     om_apply_downstream_njit as _om_apply_downstream_njit,
     om_copy_mount_sin_cos7_njit as _om_copy_sc7_njit,
     om_ingest_njit as _om_ingest_njit,
-    om_reset_yaw_njit as _om_reset_yaw_njit,
+    om_pause_njit as _om_pause_njit,
     om_sync_coupling_njit as _om_sync_coupling_njit,
 )
 from shark_py.shark.otpe import (
@@ -1447,7 +1460,7 @@ def _step_om_ingest_njit(
     if om.u8[_OM_U_EN] == 0:
         return
     if pause_trk:
-        _om_reset_yaw_njit(om)
+        _om_pause_njit(om)
         return
     if (trk.flags[_SL_HEAD] & np.uint8(_TF_SEND)) == 0:
         return
@@ -1759,10 +1772,20 @@ def _step_k9_pose_njit(
                 k9.in_q[1, s, 0] = trk.rot[sl, 0]; k9.in_q[1, s, 1] = trk.rot[sl, 1]
                 k9.in_q[1, s, 2] = trk.rot[sl, 2]; k9.in_q[1, s, 3] = trk.rot[sl, 3]
                 k9.in_acc[s * 3] = trk.acc[sl, 0]; k9.in_acc[s * 3 + 1] = trk.acc[sl, 1]; k9.in_acc[s * 3 + 2] = trk.acc[sl, 2]
+        eff_live = ah_live
+        om_en = om.u8[_OM_U_EN] != 0
+        for s in range(9):
+            v = applied_rad[s] if ah_live else 0.0
+            if s < 7 and om_en and om.si[s, _OM_SI_OPT] == 0:
+                yc = om.sf[s, _OM_SF_YAW_COMP]
+                if abs(yc) > 1e-5:
+                    v += yc
+                    eff_live = True
+            k9.in_f9[2, s] = v
         _k9_step_njit(
             k9, now_ns, False, h_ok, h_fr, trk.pos[_SL_HEAD], trk.rot[_SL_HEAD],
             False, _ID_Q4_F64, k9.in_flags, k9.in_last_ns, k9.in_f9[0], k9.in_f9[1],
-            k9.in_q[0], k9.in_q[1], k9.in_acc, ah_live, applied_rad,
+            k9.in_q[0], k9.in_q[1], k9.in_acc, eff_live, k9.in_f9[2],
             True, u_hat, edge8_green,
             skel.offsets, skel.bone_local_rot, skel.bone_rot_offset,
             pres_m, ext_k, l_ctrl, r_ctrl, om_m, k9.om_wy[0], k9.om_wy[1],
@@ -1774,8 +1797,8 @@ def _step_k9_pose_njit(
 
 @_njit(nogil=True, cache=True)
 def _recompute_pose_njit(
-    skel: SkeletonState, trk: TrackerSoA, k9: K9State, om: OmState, use_ah: bool, ah_ok: bool,
-    om_ok: bool, damped: bool, down_w7: np.ndarray, down_y7: np.ndarray,
+    skel: SkeletonState, trk: TrackerSoA, ahr: AhrState, k9: K9State, om: OmState,
+    use_ah: bool, ah_ok: bool, om_ok: bool, damped: bool,
 ) -> None:
     if ah_ok or om_ok or damped:
         k9_dm = 0
@@ -1784,21 +1807,40 @@ def _recompute_pose_njit(
                 if _k9_is_damped_njit(k9, s):
                     k9_dm |= 1 << s
         om_m2 = int(_om_copy_sc7_njit(om, skel.om_w7, skel.om_y7)) if om_ok else 0
+        hw = skel.u8[_SK_U_SEP_W] != 0
+        om_en = om.u8[_OM_U_EN] != 0
+        om_yc_nz = False
+        for i in range(7):
+            s = 0 if (i == 1 and not hw) else i
+            rad = ahr.applied_rad[s] if use_ah else 0.0
+            if om_en and om.si[s, _OM_SI_OPT] == 0:
+                yc = om.sf[s, _OM_SF_YAW_COMP]
+                if abs(yc) > 1e-5:
+                    rad += yc
+                    om_yc_nz = True
+            if rad != 0.0:
+                ahr.down_w7[i] = math.cos(0.5 * rad)
+                ahr.down_y7[i] = math.sin(0.5 * rad)
+            else:
+                ahr.down_w7[i] = 1.0
+                ahr.down_y7[i] = 0.0
         _skel_recompute_post_ah_raw_njit(
-            skel, trk, use_ah, down_w7, down_y7, k9_dm, k9.eff_q, om_m2, skel.om_w7, skel.om_y7,
+            skel, trk, use_ah or om_yc_nz, ahr.down_w7, ahr.down_y7, k9_dm, k9.eff_q, om_m2, skel.om_w7, skel.om_y7,
         )
 
 
 @_njit(nogil=True, cache=True)
 def _step_spine_pose_njit(
-    skel: SkeletonState, trk: TrackerSoA, sp: SpineState, k9: K9State, now_ns: int, enforce_c: bool,
-    is_lost: bool, off_head: bool, standing: float, applied_rad: np.ndarray,
+    skel: SkeletonState, trk: TrackerSoA, sp: SpineState, k9: K9State, om: OmState, now_ns: int, enforce_c: bool,
+    is_lost: bool, off_head: bool, standing: float, ah_live: bool, applied_rad: np.ndarray,
 ) -> None:
     if sp.u8[_SP_U_EN] != 0 and sp.u8[_SP_U_PAUSED] == 0 and not is_lost:
         pm = skel.pos_slot_map
         hw = skel.u8[_SK_U_SEP_W] != 0
         w_slot = 1 if hw else 0
         qb7 = sp.input_quats
+        eff_rad = np.empty(7, dtype=np.float64)
+        om_en = om.u8[_OM_U_EN] != 0
         k9_dm = 0
         for idx in range(7):
             sl = 0 if (idx == 1 and not hw) else idx
@@ -1806,6 +1848,12 @@ def _step_spine_pose_njit(
                 k9_dm |= 1 << sl
             qb7[idx, 0] = trk.rot[sl, 0]; qb7[idx, 1] = trk.rot[sl, 1]
             qb7[idx, 2] = trk.rot[sl, 2]; qb7[idx, 3] = trk.rot[sl, 3]
+            v = applied_rad[sl] if ah_live else 0.0
+            if om_en and om.si[sl, _OM_SI_OPT] == 0:
+                yc = om.sf[sl, _OM_SF_YAW_COMP]
+                if abs(yc) > 1e-5:
+                    v += yc
+            eff_rad[idx] = v
         arm_m = (
             (1 if pm[19] >= 0 else 0)
             | (2 if pm[15] >= 0 else 0)
@@ -1829,7 +1877,7 @@ def _step_spine_pose_njit(
         mod = _spine_update_njit(
             sp, now_ns, False, False, True,
             has_hip_t, has_waist_t, ded_nk, ded_uc,
-            trk.pos[_SL_HEAD], trk.rot[_SL_HEAD], qb7, k9_dm, k9.eff_q, applied_rad,
+            trk.pos[_SL_HEAD], trk.rot[_SL_HEAD], qb7, k9_dm, k9.eff_q, eff_rad,
             ah_off_h, standing,
             skel.bone_len, skel.bone_local_rot, skel.bone_rot_offset, skel.bone_global_rot,
             skel.bone_head, skel.bone_tail, skel.bone_local_pos,
@@ -1956,7 +2004,7 @@ def _summarize_yaw_njit(
 
 @_njit(nogil=True, cache=True)
 def _write_pose_njit(
-    skel: SkeletonState, otpe: OtpeState, ahr: AhrState, out: LivePoseOutArrays, oi: int, f: int,
+    skel: SkeletonState, otpe: OtpeState, ahr: AhrState, om: OmState, out: LivePoseOutArrays, oi: int, f: int,
     rc: int, t_s: float, n_green: int, leg_blend: float, run_i64: np.ndarray,
 ) -> None:
     out.t_s[oi] = t_s
@@ -1964,8 +2012,14 @@ def _write_pose_njit(
     out.rc[oi] = np.int32(rc)
     _extract_bones_row_njit(skel.bone_head, skel.bone_tail, skel.bone_global_rot, skel.bone_rot_offset, _DUMP_BONE_IDX, out.bones, oi)
     _extract_legs_row_njit(skel.comp_pos, skel.bone_tail, _LEG_FB_IDX, out.computed_leg_pos, oi)
+    om_en = om.u8[_OM_U_EN] != 0
     for k in range(9):
-        out.applied_yaw_deg[oi, k] = np.float32(ahr.applied_deg[k])
+        app_deg = ahr.applied_deg[k]
+        if k < 7 and om_en and om.si[k, _OM_SI_OPT] == 0:
+            yc = om.sf[k, _OM_SF_YAW_COMP]
+            if abs(yc) > 1e-5:
+                app_deg = _wrap_deg_s(app_deg + yc * RAD_TO_DEG)
+        out.applied_yaw_deg[oi, k] = np.float32(app_deg)
         out.target_yaw_deg[oi, k] = np.float32(_ahr_comb_tgt_slot_njit(ahr, k))
         out.edge_min_eig[oi, k] = np.float32(otpe.edge_f[_OT_EF_SNAP_MEIG, k] if _edge_active_s(otpe, k) else 0.0)
         out.svf_node_info[oi, k] = np.float32(ahr.svf_ni[k])
@@ -2260,14 +2314,14 @@ def step_chunk_njit(
                 if bg_en:
                     _bg_on_recenter_njit(bg)
                 _k9_on_recenter_njit(k9)
-                _om_reset_yaw_njit(om)
+                _om_pause_njit(om)
             elif rec_ev != 0 and not was_stab:
                 _otpe_reset_yaw_njit(otpe, _HRG_RET_DEB)
                 _k9_on_recenter_njit(k9)
-                _om_reset_yaw_njit(om)
+                _om_pause_njit(om)
             elif (hrg.u8[_HRG_U_STAB] != 0) and not was_stab:
                 _k9_on_recenter_njit(k9)
-                _om_reset_yaw_njit(om)
+                _om_pause_njit(om)
             stab = hrg.u8[_HRG_U_STAB] != 0
             if bg_en:
                 _bg_set_stab_njit(bg, stab)
@@ -2287,7 +2341,7 @@ def step_chunk_njit(
             if bg_en:
                 _bg_on_recenter_njit(bg)
             _k9_on_recenter_njit(k9)
-            _om_reset_yaw_njit(om)
+            _om_pause_njit(om)
             stab = hrg.u8[_HRG_U_STAB] != 0
             if bg_en:
                 _bg_set_stab_njit(bg, stab)
@@ -2381,9 +2435,9 @@ def step_chunk_njit(
 
         pause_trk = skel.u8[_SK_U_PAUSE] != 0
         _skel_update_transforms_njit(skel, trk)
+        ah_live = ahr.u8[_AHR_U_EN] != 0 and ahr.u8[_AHR_U_PCAL] == 0 and ahr.u8[_AHR_U_PTRK] == 0
         if not pause_trk:
             ah_ok, om_ok, pres_m, ext_k, l_ctrl, r_ctrl = _apply_heading_mount_njit(skel, trk, ahr, om)
-            ah_live = ahr.u8[_AHR_U_EN] != 0 and ahr.u8[_AHR_U_PCAL] == 0 and ahr.u8[_AHR_U_PTRK] == 0
             damped = False
             if k9.u8[_K9_U_EN] != 0:
                 damped = _step_k9_pose_njit(
@@ -2391,9 +2445,7 @@ def step_chunk_njit(
                     ah_live, ahr.applied_rad, otpe.u_hat, bool(otpe.edge_b[_OT_EB_GREEN, 8]),
                 )
             use_ah = ah_ok and ah_live
-            if use_ah:
-                _ahr_copy_yaw_sincos7_njit(ahr, skel.u8[_SK_U_SEP_W] != 0, ahr.down_w7, ahr.down_y7)
-            _recompute_pose_njit(skel, trk, k9, om, use_ah, ah_ok, om_ok, damped, ahr.down_w7, ahr.down_y7)
+            _recompute_pose_njit(skel, trk, ahr, k9, om, use_ah, ah_ok, om_ok, damped)
 
         _skel_update_bones_njit(skel)
         if enforce_c and not pause_trk:
@@ -2401,8 +2453,8 @@ def step_chunk_njit(
         run_i64[RUN_I_SKEL_CALLS] += 1
         if not pause_trk:
             _step_spine_pose_njit(
-                skel, trk, sp, k9, now_ns, enforce_c, hrg.u8[_HRG_U_LOST] != 0,
-                ahr.u8[_AHR_U_OFF_H] != 0, ahr.stand_st[0], ahr.applied_rad,
+                skel, trk, sp, k9, om, now_ns, enforce_c, hrg.u8[_HRG_U_LOST] != 0,
+                ahr.u8[_AHR_U_OFF_H] != 0, ahr.stand_st[0], ah_live, ahr.applied_rad,
             )
         run_i64[RUN_I_SPINE_CALLS] += 1
         _skel_update_computed_njit(skel, now_ns)
@@ -2418,7 +2470,7 @@ def step_chunk_njit(
         if dump_lv2 and out.out_u8[_OU_EN] != 0:
             oi = int(run_i64[RUN_I_OUT_IDX])
             _write_pose_njit(
-                skel, otpe, ahr, out, oi, f, rc, t_s, n_green,
+                skel, otpe, ahr, om, out, oi, f, rc, t_s, n_green,
                 lt.f64[_LT_F_BLEND] if lt_en else 0.0, run_i64,
             )
             _write_motion_njit(om, k9, sd, sp, out, oi)

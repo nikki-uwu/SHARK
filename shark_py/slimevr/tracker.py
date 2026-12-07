@@ -607,7 +607,9 @@ def tracker_reset_full_njit(trk: TrackerSoA, slot: int, ref_w: float, ref_x: flo
 
 
 @njit(nogil=True, cache=True)
-def tracker_reset_yaw_njit(trk: TrackerSoA, slot: int, ref_w: float, ref_x: float, ref_y: float, ref_z: float) -> None:
+def tracker_reset_yaw_njit(
+    trk: TrackerSoA, slot: int, ref_w: float, ref_x: float, ref_y: float, ref_z: float, extra_yaw_offset_rad: float = 0.0
+) -> None:
     if trk.data_type[slot] != 0:
         return
     pw0, px0, py0, pz0 = tracker_get_phys_rot_s_njit(trk, slot)
@@ -619,7 +621,8 @@ def tracker_reset_yaw_njit(trk: TrackerSoA, slot: int, ref_w: float, ref_x: floa
         trk.mount_ori[slot, 0], trk.mount_ori[slot, 1], trk.mount_ori[slot, 2], trk.mount_ori[slot, 3],
     )
     eff_rw, eff_rx, eff_ry, eff_rz = ref_w, ref_x, ref_y, ref_z
-    yr_off = trk.yaw_reset_offset_rad[slot]
+    extra_off = extra_yaw_offset_rad if math.isfinite(extra_yaw_offset_rad) else 0.0
+    yr_off = trk.yaw_reset_offset_rad[slot] + extra_off
     if abs(yr_off) > 1e-6:
         ow, ox, oy, oz = qrot_y_s(yr_off)
         eff_rw, eff_rx, eff_ry, eff_rz = qmul_s(ref_w, ref_x, ref_y, ref_z, ow, ox, oy, oz)
@@ -1339,8 +1342,10 @@ class Tracker:
         if self.data_type == TrackerDataType.ROTATION and self.stay_aligned is not None and hasattr(self.stay_aligned, "reset"):
             self.stay_aligned.reset()
 
-    def reset_yaw(self, ref_q4: np.ndarray, now_ms: Optional[int] = None) -> None:
-        tracker_reset_yaw_njit(self._soa, self._slot, float(ref_q4[0]), float(ref_q4[1]), float(ref_q4[2]), float(ref_q4[3]))
+    def reset_yaw(self, ref_q4: np.ndarray, now_ms: Optional[int] = None, extra_yaw_offset_rad: float = 0.0) -> None:
+        tracker_reset_yaw_njit(
+            self._soa, self._slot, float(ref_q4[0]), float(ref_q4[1]), float(ref_q4[2]), float(ref_q4[3]), float(extra_yaw_offset_rad)
+        )
         if self.data_type == TrackerDataType.ROTATION and self.stay_aligned is not None and hasattr(self.stay_aligned, "reset"):
             self.stay_aligned.reset()
 
