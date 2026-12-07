@@ -206,69 +206,142 @@ function Sync-DirectoryTree([string]$SrcDir, [string]$DstDir) {
     }
 }
 
-function Convert-VrConfigFiltersNone([string]$RawText) {
+function Convert-VrConfigCleanPortable([string]$RawText) {
+    $useCrLf = $RawText.Contains("`r`n")
+    $nl = if ($useCrLf) { "`r`n" } else { "`n" }
+    $lines = $RawText -split "\r?\n"
+
+    $trackersLines = New-Object System.Collections.Generic.List[string]
+    $skeletonOffsetsLines = New-Object System.Collections.Generic.List[string]
+    $skeletonHmdHeight = $null
+    $tapLines = New-Object System.Collections.Generic.List[string]
+    $modelVersionLine = 'modelVersion: "15"'
+
+    $allowedTapKeys = @{
+        'yawResetTaps'         = $true
+        'yawResetTracker'      = $true
+        'yawResetEnabled'      = $true
+        'fullResetEnabled'     = $true
+        'mountingResetEnabled' = $true
+        'fullResetTaps'        = $true
+        'fullResetTracker'     = $true
+        'mountingResetTaps'    = $true
+        'mountingResetTracker' = $true
+    }
+    $seenTapKeys = @{}
+
+    $section = ''
+    $inSkelOffsets = $false
+    $skelOffsetsIndent = -1
+
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        $trimmed = $line.Trim()
+
+        if ($trimmed -eq '---' -or $trimmed -eq '...') {
+            $section = ''
+            $inSkelOffsets = $false
+            continue
+        }
+
+        if ($line -match '^([A-Za-z0-9_]+)\s*:(.*)$') {
+            $topKey = $Matches[1]
+            $topRest = $Matches[2]
+            $inSkelOffsets = $false
+            $skelOffsetsIndent = -1
+            if ($topKey -eq 'modelVersion') {
+                $modelVersionLine = $line.TrimEnd()
+                $section = ''
+            } elseif ($topKey -eq 'trackers') {
+                $trackersLines.Clear()
+                $trackersLines.Add($line.TrimEnd())
+                $section = if ($topRest.Trim() -eq '' -or $topRest.Trim().StartsWith('#')) { 'trackers' } else { '' }
+            } elseif ($topKey -eq 'skeleton') {
+                $section = if ($topRest.Trim() -eq '' -or $topRest.Trim().StartsWith('#')) { 'skeleton' } else { '' }
+            } elseif ($topKey -eq 'tapDetection') {
+                $section = if ($topRest.Trim() -eq '' -or $topRest.Trim().StartsWith('#')) { 'tapDetection' } else { '' }
+            } else {
+                $section = ''
+            }
+            continue
+        }
+
+        if ($trimmed -eq '' -or $trimmed.StartsWith('#')) {
+            continue
+        }
+
+        if ($section -eq 'trackers') {
+            $trackersLines.Add($line.TrimEnd())
+        } elseif ($section -eq 'skeleton') {
+            $indent = $line.Length - $line.TrimStart(' ').Length
+            if ($inSkelOffsets) {
+                if ($indent -gt $skelOffsetsIndent) {
+                    $skeletonOffsetsLines.Add($line.TrimEnd())
+                    continue
+                }
+                $inSkelOffsets = $false
+            }
+            if ($line -match '^(\s+)offsets\s*:(.*)$') {
+                $offIndent = $Matches[1].Length
+                $offRest = $Matches[2].Trim()
+                $skeletonOffsetsLines.Clear()
+                $skeletonOffsetsLines.Add($line.TrimEnd())
+                if ($offRest -eq '' -or $offRest.StartsWith('#')) {
+                    $inSkelOffsets = $true
+                    $skelOffsetsIndent = $offIndent
+                }
+            } elseif ($line -match '^\s+hmdHeight\s*:\s*(\S+.*)$') {
+                $skeletonHmdHeight = '  hmdHeight: ' + $Matches[1].Trim()
+            }
+        } elseif ($section -eq 'tapDetection') {
+            if ($line -match '^\s+([A-Za-z0-9_]+)\s*:\s*(.*)$') {
+                $tk = $Matches[1]
+                $tv = $Matches[2].Trim()
+                if ($allowedTapKeys.ContainsKey($tk) -and -not $seenTapKeys.ContainsKey($tk)) {
+                    $seenTapKeys[$tk] = $true
+                    $tapLines.Add("  ${tk}: ${tv}")
+                }
+            }
+        }
+    }
+
+    $out = New-Object System.Collections.Generic.List[string]
+    $out.Add('---')
+    $out.Add('filters:')
+    $out.Add('  type: "none"')
+    $out.Add('  amount: 0.0')
+    $out.Add('tapDetection:')
+    $out.Add('  yawResetDelay: 2.0')
+    foreach ($tl in $tapLines) { $out.Add($tl) }
+    if ($skeletonOffsetsLines.Count -gt 0 -or $null -ne $skeletonHmdHeight) {
+        $out.Add('skeleton:')
+        foreach ($sl in $skeletonOffsetsLines) { $out.Add($sl) }
+        if ($null -ne $skeletonHmdHeight) { $out.Add($skeletonHmdHeight) }
+    }
+    foreach ($trl in $trackersLines) { $out.Add($trl) }
+    $out.Add($modelVersionLine)
+    return ($out -join $nl) + $nl
+}
+
+function Convert-IkHeadingConfigPortable([string]$RawText) {
     $useCrLf = $RawText.Contains("`r`n")
     $nl = if ($useCrLf) { "`r`n" } else { "`n" }
     $lines = $RawText -split "\r?\n"
     $out = New-Object System.Collections.Generic.List[string]
-    $inFilters = $false
-    $sawFilters = $false
-    $wroteType = $false
-    $wroteAmount = $false
-
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        $line = $lines[$i]
-        if ($inFilters) {
-            if ($line -match '^\S') {
-                if (-not $wroteType)   { $out.Add('  type: "none"') }
-                if (-not $wroteAmount) { $out.Add('  amount: 0.0') }
-                $inFilters = $false
-            } else {
-                if ($line -match '^(\s+)type\s*:') {
-                    $out.Add(($Matches[1]) + 'type: "none"')
-                    $wroteType = $true
-                    continue
-                }
-                if ($line -match '^(\s+)amount\s*:') {
-                    $out.Add(($Matches[1]) + 'amount: 0.0')
-                    $wroteAmount = $true
-                    continue
-                }
-                $out.Add($line)
-                continue
-            }
-        }
-
-        if ($line -match '^filters\s*:\s*\{\s*\}\s*(#.*)?$') {
-            $out.Add('filters:')
-            $out.Add('  type: "none"')
-            $out.Add('  amount: 0.0')
-            $sawFilters = $true
-            $wroteType = $true
-            $wroteAmount = $true
-            continue
-        }
-        if ($line -match '^filters\s*:\s*(#.*)?$') {
+    $sawGuard = $false
+    foreach ($line in $lines) {
+        if ($line -match '^(\s*)poseDisagreementGuardEnabled\s*:') {
+            $out.Add(($Matches[1]) + 'poseDisagreementGuardEnabled: false')
+            $sawGuard = $true
+        } else {
             $out.Add($line)
-            $inFilters = $true
-            $sawFilters = $true
-            $wroteType = $false
-            $wroteAmount = $false
-            continue
         }
-        $out.Add($line)
     }
-
-    if ($inFilters) {
-        if (-not $wroteType)   { $out.Add('  type: "none"') }
-        if (-not $wroteAmount) { $out.Add('  amount: 0.0') }
+    if (-not $sawGuard) {
+        while ($out.Count -gt 0 -and $out[$out.Count - 1] -eq '') { $out.RemoveAt($out.Count - 1) }
+        $out.Add('poseDisagreementGuardEnabled: false')
     }
-    if (-not $sawFilters) {
-        $out.Add('filters:')
-        $out.Add('  type: "none"')
-        $out.Add('  amount: 0.0')
-    }
-    return ($out -join $nl)
+    return ($out -join $nl).TrimEnd("`r", "`n") + $nl
 }
 
 # 1. Verify SlimeVR ports are free
@@ -309,7 +382,7 @@ if (Test-Path $srcUnpacked) {
     Sync-DirectoryTree $srcUnpacked (Join-Path $dstResources 'app.asar.unpacked')
 }
 
-# 5. First-run only: clone real vrconfig.yml + gui-settings.dat + ik_heading_config.yml (if present) into local data\ and force Filtering = OFF on clone
+# 5. First-run only: cleanly migrate hardware/body/tap preferences into isolated data\ with verified SHARK defaults
 $realSlimeDir = Join-Path $env:APPDATA 'dev.slimevr.SlimeVR'
 $isoDataRoot = Join-Path $PortableRoot 'data'
 $isoSlimeDir = Join-Path $isoDataRoot 'dev.slimevr.SlimeVR'
@@ -323,13 +396,13 @@ if (-not (Test-Path $isoVrConfig)) {
     if (Test-Path $realVrConfig) {
         $raw = [System.IO.File]::ReadAllText($realVrConfig, [System.Text.Encoding]::UTF8)
         [System.IO.File]::WriteAllText((Join-Path $isoSlimeDir 'vrconfig.stock_snapshot.yml'), $raw, $utf8NoBom)
-        $patched = Convert-VrConfigFiltersNone $raw
+        $patched = Convert-VrConfigCleanPortable $raw
         [System.IO.File]::WriteAllText($isoVrConfig, $patched, $utf8NoBom)
-        Write-Host "Cloned vrconfig.yml locally and set Filtering = OFF on isolated copy."
+        Write-Host "Migrated trackers, skeleton proportions, and tap triggers locally with clean SHARK defaults."
     } else {
-        $minimal = "---`r`nfilters:`r`n  type: `"none`"`r`n  amount: 0.0`r`nmodelVersion: `"15`"`r`n"
+        $minimal = "---`r`nfilters:`r`n  type: `"none`"`r`n  amount: 0.0`r`ntapDetection:`r`n  yawResetDelay: 2.0`r`nmodelVersion: `"15`"`r`n"
         [System.IO.File]::WriteAllText($isoVrConfig, $minimal, $utf8NoBom)
-        Write-Host "Created fresh local vrconfig.yml with Filtering = OFF."
+        Write-Host "Created fresh local vrconfig.yml with clean SHARK defaults."
     }
 }
 
@@ -347,8 +420,11 @@ $isoIkConfig = Join-Path $isoSlimeDir 'ik_heading_config.yml'
 if (-not (Test-Path $isoIkConfig)) {
     $realIkConfig = Join-Path $realSlimeDir 'ik_heading_config.yml'
     if (Test-Path $realIkConfig) {
-        Copy-Item -Path $realIkConfig -Destination $isoIkConfig -Force
-        Write-Host "Cloned ik_heading_config.yml locally (learned strap offsets preserved on isolated copy)."
+        $rawIk = [System.IO.File]::ReadAllText($realIkConfig, [System.Text.Encoding]::UTF8)
+        [System.IO.File]::WriteAllText((Join-Path $isoSlimeDir 'ik_heading_config.stock_snapshot.yml'), $rawIk, $utf8NoBom)
+        $patchedIk = Convert-IkHeadingConfigPortable $rawIk
+        [System.IO.File]::WriteAllText($isoIkConfig, $patchedIk, $utf8NoBom)
+        Write-Host "Cloned ik_heading_config.yml locally with poseDisagreementGuardEnabled = false."
     }
 }
 
@@ -493,62 +569,144 @@ export_java_env() {
   export PATH="$(dirname "$jbin"):$PATH"
 }
 
-patch_vrconfig_filters_none() {
+migrate_vrconfig_clean_portable() {
   local src_file="$1"
   local dst_file="$2"
   awk '
     BEGIN {
-      in_filters = 0; saw_filters = 0; wrote_type = 0; wrote_amount = 0;
+      section = "";
+      in_skel_offsets = 0;
+      skel_offsets_indent = -1;
+      n_trk = 0;
+      n_off = 0;
+      n_tap = 0;
+      hmd_height = "";
+      model_ver = "modelVersion: \"15\"";
+      allowed["yawResetTaps"] = 1;
+      allowed["yawResetTracker"] = 1;
+      allowed["yawResetEnabled"] = 1;
+      allowed["fullResetEnabled"] = 1;
+      allowed["mountingResetEnabled"] = 1;
+      allowed["fullResetTaps"] = 1;
+      allowed["fullResetTracker"] = 1;
+      allowed["mountingResetTaps"] = 1;
+      allowed["mountingResetTracker"] = 1;
     }
     {
       sub(/\r$/, "");
       line = $0;
-      if (in_filters) {
-        if (line ~ /^[^[:space:]]/) {
-          if (!wrote_type)   print "  type: \"none\"";
-          if (!wrote_amount) print "  amount: 0.0";
-          in_filters = 0;
+      trimmed = line;
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", trimmed);
+      if (trimmed == "---" || trimmed == "...") {
+        section = "";
+        in_skel_offsets = 0;
+        next;
+      }
+      if (line ~ /^[A-Za-z0-9_]+[[:space:]]*:/) {
+        sub(/[[:space:]]+$/, "", line);
+        pos = index(line, ":");
+        top_key = substr(line, 1, pos - 1);
+        gsub(/[[:space:]]+$/, "", top_key);
+        top_rest = substr(line, pos + 1);
+        gsub(/^[[:space:]]+/, "", top_rest);
+        in_skel_offsets = 0;
+        skel_offsets_indent = -1;
+        if (top_key == "modelVersion") {
+          model_ver = line;
+          section = "";
+        } else if (top_key == "trackers") {
+          n_trk = 0;
+          trk[++n_trk] = line;
+          section = (top_rest == "" || substr(top_rest, 1, 1) == "#") ? "trackers" : "";
+        } else if (top_key == "skeleton") {
+          section = (top_rest == "" || substr(top_rest, 1, 1) == "#") ? "skeleton" : "";
+        } else if (top_key == "tapDetection") {
+          section = (top_rest == "" || substr(top_rest, 1, 1) == "#") ? "tapDetection" : "";
         } else {
-          if (line ~ /^[[:space:]]+type[[:space:]]*:/) {
-            match(line, /^[[:space:]]+/);
-            print substr(line, 1, RLENGTH) "type: \"none\"";
-            wrote_type = 1;
+          section = "";
+        }
+        next;
+      }
+      if (trimmed == "" || substr(trimmed, 1, 1) == "#") next;
+      sub(/[[:space:]]+$/, "", line);
+      if (section == "trackers") {
+        trk[++n_trk] = line;
+      } else if (section == "skeleton") {
+        match(line, /^[ ]*/);
+        indent = RLENGTH;
+        if (in_skel_offsets) {
+          if (indent > skel_offsets_indent) {
+            off[++n_off] = line;
             next;
           }
-          if (line ~ /^[[:space:]]+amount[[:space:]]*:/) {
-            match(line, /^[[:space:]]+/);
-            print substr(line, 1, RLENGTH) "amount: 0.0";
-            wrote_amount = 1;
-            next;
+          in_skel_offsets = 0;
+        }
+        if (line ~ /^[[:space:]]+offsets[[:space:]]*:/) {
+          pos = index(line, ":");
+          orest = substr(line, pos + 1);
+          gsub(/^[[:space:]]+/, "", orest);
+          n_off = 0;
+          off[++n_off] = line;
+          if (orest == "" || substr(orest, 1, 1) == "#") {
+            in_skel_offsets = 1;
+            skel_offsets_indent = indent;
           }
-          print line;
-          next;
+        } else if (line ~ /^[[:space:]]+hmdHeight[[:space:]]*:/) {
+          pos = index(line, ":");
+          hval = substr(line, pos + 1);
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", hval);
+          if (hval != "") hmd_height = "  hmdHeight: " hval;
+        }
+      } else if (section == "tapDetection") {
+        if (line ~ /^[[:space:]]+[A-Za-z0-9_]+[[:space:]]*:/) {
+          pos = index(line, ":");
+          tk = substr(line, 1, pos - 1);
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", tk);
+          tv = substr(line, pos + 1);
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", tv);
+          if ((tk in allowed) && !(tk in seen_tap)) {
+            seen_tap[tk] = 1;
+            tap[++n_tap] = "  " tk ": " tv;
+          }
         }
       }
-      if (line ~ /^filters[[:space:]]*:[[:space:]]*\{[[:space:]]*\}[[:space:]]*(#.*)?$/) {
-        print "filters:";
-        print "  type: \"none\"";
-        print "  amount: 0.0";
-        saw_filters = 1; wrote_type = 1; wrote_amount = 1;
-        next;
-      }
-      if (line ~ /^filters[[:space:]]*:[[:space:]]*(#.*)?$/) {
-        print line;
-        in_filters = 1; saw_filters = 1; wrote_type = 0; wrote_amount = 0;
-        next;
-      }
-      print line;
     }
     END {
-      if (in_filters) {
-        if (!wrote_type)   print "  type: \"none\"";
-        if (!wrote_amount) print "  amount: 0.0";
+      print "---";
+      print "filters:";
+      print "  type: \"none\"";
+      print "  amount: 0.0";
+      print "tapDetection:";
+      print "  yawResetDelay: 2.0";
+      for (i = 1; i <= n_tap; i++) print tap[i];
+      if (n_off > 0 || hmd_height != "") {
+        print "skeleton:";
+        for (i = 1; i <= n_off; i++) print off[i];
+        if (hmd_height != "") print hmd_height;
       }
-      if (!saw_filters) {
-        print "filters:";
-        print "  type: \"none\"";
-        print "  amount: 0.0";
+      for (i = 1; i <= n_trk; i++) print trk[i];
+      print model_ver;
+    }
+  ' "$src_file" > "$dst_file"
+}
+
+patch_ik_heading_config_portable() {
+  local src_file="$1"
+  local dst_file="$2"
+  awk '
+    BEGIN { saw = 0; }
+    {
+      sub(/\r$/, "");
+      if ($0 ~ /^[[:space:]]*poseDisagreementGuardEnabled[[:space:]]*:/) {
+        match($0, /^[[:space:]]*/);
+        print substr($0, 1, RLENGTH) "poseDisagreementGuardEnabled: false";
+        saw = 1;
+        next;
       }
+      print $0;
+    }
+    END {
+      if (!saw) print "poseDisagreementGuardEnabled: false";
     }
   ' "$src_file" > "$dst_file"
 }
@@ -587,17 +745,19 @@ prepare_isolated_data() {
   if [ ! -f "$iso_vrconfig" ]; then
     if src_vrconfig="$(find_first_existing_file "vrconfig.yml" "${real_dirs[@]}")"; then
       cp -f "$src_vrconfig" "$ISO_SLIME_DIR/vrconfig.stock_snapshot.yml"
-      patch_vrconfig_filters_none "$src_vrconfig" "$iso_vrconfig"
-      printf 'Cloned vrconfig.yml locally from %s and set Filtering = OFF on isolated copy.\n' "$src_vrconfig"
+      migrate_vrconfig_clean_portable "$src_vrconfig" "$iso_vrconfig"
+      printf 'Migrated trackers, skeleton proportions, and tap triggers locally from %s with clean SHARK defaults.\n' "$src_vrconfig"
     else
       cat > "$iso_vrconfig" <<'EOF'
 ---
 filters:
   type: "none"
   amount: 0.0
+tapDetection:
+  yawResetDelay: 2.0
 modelVersion: "15"
 EOF
-      printf 'Created fresh local vrconfig.yml with Filtering = OFF.\n'
+      printf 'Created fresh local vrconfig.yml with clean SHARK defaults.\n'
     fi
   fi
 
@@ -619,8 +779,9 @@ EOF
   local src_ik_cfg
   if [ ! -f "$iso_ik_cfg" ]; then
     if src_ik_cfg="$(find_first_existing_file "ik_heading_config.yml" "${real_dirs[@]}")"; then
-      cp -f "$src_ik_cfg" "$iso_ik_cfg"
-      printf 'Cloned ik_heading_config.yml locally from %s (learned offsets preserved on isolated copy).\n' "$src_ik_cfg"
+      cp -f "$src_ik_cfg" "$ISO_SLIME_DIR/ik_heading_config.stock_snapshot.yml"
+      patch_ik_heading_config_portable "$src_ik_cfg" "$iso_ik_cfg"
+      printf 'Cloned ik_heading_config.yml locally from %s with poseDisagreementGuardEnabled = false.\n' "$src_ik_cfg"
     fi
   fi
 
@@ -1130,6 +1291,162 @@ def build_linux_tarball(server_dir: Path, tar_prefix: str, cache_dir: Path) -> P
                     put_bytes(f".runtime/resources/{rel}", fpath.read_bytes(), 0o644)
 
     return tar_path
+
+
+ALLOWED_PORTABLE_TAP_KEYS: tuple[str, ...] = (
+    "yawResetTaps",
+    "yawResetTracker",
+    "yawResetEnabled",
+    "fullResetEnabled",
+    "mountingResetEnabled",
+    "fullResetTaps",
+    "fullResetTracker",
+    "mountingResetTaps",
+    "mountingResetTracker",
+)
+
+
+def migrate_vrconfig_text(raw_text: str) -> str:
+    """Cleanly migrate stock vrconfig.yml preserving only trackers, skeleton offsets/hmdHeight, and tap triggers."""
+    nl = "\r\n" if "\r\n" in raw_text else "\n"
+    lines = raw_text.splitlines()
+    allowed_tap = set(ALLOWED_PORTABLE_TAP_KEYS)
+    seen_tap: set[str] = set()
+
+    trackers_lines: list[str] = []
+    skeleton_offsets_lines: list[str] = []
+    skeleton_hmd_height: str | None = None
+    tap_lines: list[str] = []
+    model_version_line = 'modelVersion: "15"'
+
+    section = ""
+    in_skel_offsets = False
+    skel_offsets_indent = -1
+
+    for line in lines:
+        trimmed = line.strip()
+        if trimmed in ("---", "..."):
+            section = ""
+            in_skel_offsets = False
+            continue
+
+        if line and not line[0].isspace() and ":" in line:
+            top_key, top_rest = line.split(":", 1)
+            top_key = top_key.strip()
+            top_rest_s = top_rest.strip()
+            in_skel_offsets = False
+            skel_offsets_indent = -1
+            if top_key == "modelVersion":
+                model_version_line = line.rstrip()
+                section = ""
+            elif top_key == "trackers":
+                trackers_lines = [line.rstrip()]
+                section = "trackers" if (not top_rest_s or top_rest_s.startswith("#")) else ""
+            elif top_key == "skeleton":
+                section = "skeleton" if (not top_rest_s or top_rest_s.startswith("#")) else ""
+            elif top_key == "tapDetection":
+                section = "tapDetection" if (not top_rest_s or top_rest_s.startswith("#")) else ""
+            else:
+                section = ""
+            continue
+
+        if not trimmed or trimmed.startswith("#"):
+            continue
+
+        if section == "trackers":
+            trackers_lines.append(line.rstrip())
+        elif section == "skeleton":
+            indent = len(line) - len(line.lstrip(" "))
+            if in_skel_offsets:
+                if indent > skel_offsets_indent:
+                    skeleton_offsets_lines.append(line.rstrip())
+                    continue
+                in_skel_offsets = False
+            if ":" in line:
+                sub_k, sub_v = line.split(":", 1)
+                sub_k_s = sub_k.strip()
+                sub_v_s = sub_v.strip()
+                if sub_k_s == "offsets":
+                    skeleton_offsets_lines = [line.rstrip()]
+                    if not sub_v_s or sub_v_s.startswith("#"):
+                        in_skel_offsets = True
+                        skel_offsets_indent = indent
+                elif sub_k_s == "hmdHeight" and sub_v_s:
+                    skeleton_hmd_height = f"  hmdHeight: {sub_v_s}"
+        elif section == "tapDetection":
+            if ":" in line:
+                tk, tv = line.split(":", 1)
+                tk_s = tk.strip()
+                tv_s = tv.strip()
+                if tk_s in allowed_tap and tk_s not in seen_tap:
+                    seen_tap.add(tk_s)
+                    tap_lines.append(f"  {tk_s}: {tv_s}")
+
+    out: list[str] = [
+        "---",
+        "filters:",
+        '  type: "none"',
+        "  amount: 0.0",
+        "tapDetection:",
+        "  yawResetDelay: 2.0",
+        *tap_lines,
+    ]
+    if skeleton_offsets_lines or skeleton_hmd_height is not None:
+        out.append("skeleton:")
+        out.extend(skeleton_offsets_lines)
+        if skeleton_hmd_height is not None:
+            out.append(skeleton_hmd_height)
+    out.extend(trackers_lines)
+    out.append(model_version_line)
+    return nl.join(out) + nl
+
+
+def migrate_ik_heading_config_text(raw_text: str) -> str:
+    """Force poseDisagreementGuardEnabled: false on cloned portable ik_heading_config.yml."""
+    nl = "\r\n" if "\r\n" in raw_text else "\n"
+    lines = raw_text.splitlines()
+    out: list[str] = []
+    saw_guard = False
+    for line in lines:
+        stripped = line.lstrip(" \t")
+        if stripped.startswith("poseDisagreementGuardEnabled") and ":" in stripped:
+            key_part = stripped.split(":", 1)[0].strip()
+            if key_part == "poseDisagreementGuardEnabled":
+                indent = line[: len(line) - len(stripped)]
+                out.append(f"{indent}poseDisagreementGuardEnabled: false")
+                saw_guard = True
+                continue
+        out.append(line)
+    if not saw_guard:
+        while out and out[-1] == "":
+            out.pop()
+        out.append("poseDisagreementGuardEnabled: false")
+    return nl.join(out) + nl
+
+
+def migrate_portable_configs(src_slime_dir: Path, iso_slime_dir: Path) -> None:
+    """First-run portable migration: snapshots stock files read-only and writes clean isolated configs."""
+    iso_slime_dir.mkdir(parents=True, exist_ok=True)
+    iso_vr = iso_slime_dir / "vrconfig.yml"
+    if not iso_vr.exists():
+        src_vr = src_slime_dir / "vrconfig.yml"
+        if src_vr.is_file():
+            raw = src_vr.read_text(encoding="utf-8")
+            (iso_slime_dir / "vrconfig.stock_snapshot.yml").write_text(raw, encoding="utf-8")
+            iso_vr.write_text(migrate_vrconfig_text(raw), encoding="utf-8")
+        else:
+            iso_vr.write_text(
+                '---\nfilters:\n  type: "none"\n  amount: 0.0\ntapDetection:\n  yawResetDelay: 2.0\nmodelVersion: "15"\n',
+                encoding="utf-8",
+            )
+
+    iso_ik = iso_slime_dir / "ik_heading_config.yml"
+    if not iso_ik.exists():
+        src_ik = src_slime_dir / "ik_heading_config.yml"
+        if src_ik.is_file():
+            raw_ik = src_ik.read_text(encoding="utf-8")
+            (iso_slime_dir / "ik_heading_config.stock_snapshot.yml").write_text(raw_ik, encoding="utf-8")
+            iso_ik.write_text(migrate_ik_heading_config_text(raw_ik), encoding="utf-8")
 
 
 def main() -> int:

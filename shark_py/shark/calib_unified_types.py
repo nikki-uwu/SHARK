@@ -255,7 +255,7 @@ def is_calibrated_prior(status: Any) -> bool:
     )
 
 
-def is_custom_calibrated_shoulders_width(status: Any, shoulders_width_m: Optional[float]) -> bool:
+def is_custom_calibrated_shoulders_width(status: Any, shoulders_width_m: float | None) -> bool:
     """Return True only when CALIBRATED prior carries a non-default user-measured shouldersWidth."""
     if shoulders_width_m is None or (not is_calibrated_prior(status)):
         return False
