@@ -844,3 +844,16 @@ Eyeball inspection of Contain (`062454` at `414.75 s`) plus a 29-clip corpus sca
 - **Wave 3 Unified Calibration + BgRef Throttled Free-Run (`SHARK origin/main` & `SlimeVR-Server origin/alpha/v1 @ 37cc03d42`):** Merged Wave 3 Unified Calibration (`e6f5e78`) and `BgRef` throttled free-run cadence (`15.0 s` floor, `dt`-invariant EMAs, lock-guarded `lastSolveStartNs`, `cb098cc`) into `SHARK origin/main` and `SlimeVR-Server origin/alpha/v1 @ 37cc03d42`.
 - **Verification & Portables (`37cc03d4`):** Stripped non-deterministic wall-clock `background_reference.last_solve_cpu_ms` from deterministic status JSON equality checks in `shark_py/tests/test_e2e_parity.py` (`2/2` targeted PASS, `136/136` combined). Built fresh `dist/slimevr.jar` (`29,338,424 B`), portable Windows `dist/SlimeVR_Custom_Portable_37cc03d4.zip` (`49,902,184 B`), and portable Linux x64 `dist/SlimeVR_Custom_Portable_Linux_x64_37cc03d4.tar.gz` (`164,873,575 B`).
 
+## 2026-12-07 CET - Dec 7 Live-Event Bugfixes, Clean Portable Startup Migration & Narrated Captures (`a2e39e4` / `6158423a9`)
+
+- **6 Live-Event Bugfixes (`SHARK` `769f155` + `1f36df7`; `SlimeVR-Server` `6158423a9`):**
+  1. `BgRef` swap-bin window kill: transient same-hand controller-swap episodes (e.g. 36 s test in `001316`) no longer abort arm solves over the 300 s window, while persistent full-window L/R swaps still reject cleanly.
+  2. Wave 3 `shouldersWidth` re-calibration: re-calibrating over a `CALIBRATED` `vrconfig` with stock `0.35 m` `shouldersWidth` now solves freely while custom user-measured widths stay pinned.
+  3. Wave 3 Quest Pro upward-tilted ergonomic grip (`c_hat` refinement with strict gate and finite/None guards) prevents downward wrist bias and `shouldersDistance` drop while leaving optical/Vive setups untouched.
+  4. Wave 3 deep-squat `llGamma`: single continuous planted deep squat blocks (`~85 cm` drop) now report positive lower-leg gamma (`llGamma > 0`) while stand-only stays `0.0`.
+  5. K9 HDTF chest-tap suppression (`is_rc`-aware tap-impulse guard) prevents 7-16 deg torso tilt latches during tap-triggered yaw resets.
+  6. Upper-arm calibrated `stance_dy` preservation across `reset_trackers_yaw()` (within `< 1 deg`, cleared back to `0` on full/mounting reset or mounting clear).
+- **Clean Portable Startup Migration (`a2e39e4`):** Updated `tools/build_portable_zip.py` (Windows PowerShell + Linux launchers, verified by `shark_py/tests/test_portable_config_migration.py`) to snapshot stock `vrconfig.yml`/`ik_heading_config.yml` reversibly without modifying the source directory, preserve only hardware/body/tap-trigger preferences, force verified SHARK optimal defaults (`filters: none`, `yawResetDelay: 2.0`, `poseDisagreementGuardEnabled: false`), and drop conflicting legacy settings.
+- **Promoted Dec 6-7 Narrated Captures (`results/research/DEC6_7_LIVE_PORTABLE_LABELS.md`):** Documented and promoted narrated diagnostic captures `rec_2026-12-06_231822` (22.0 min) and `rec_2026-12-07_001316` (12.8 min) with verified Win == Spark `ref_v4_1` offline references and exact reset logs.
+- **Verification:** SHARK `pytest` (`test_dec7_live_bugfixes.py` + `test_portable_config_migration.py`: `7/7 PASS`) and `python -m shark_py verify-clean` (`PASS`, `53` files, `0` non-ASCII).
+
