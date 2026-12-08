@@ -919,6 +919,20 @@ Eyeball inspection of Contain (`062454` at `414.75 s`) plus a 29-clip corpus sca
   - Targeted `pytest` (`test_numba_cache_locator.py`, `test_numba_seams.py`, `test_arm_ch1_schur_guard.py`, `test_e2e_parity.py::test_warm_nbc_cache_two_subprocess_load`): **`14 / 14 PASSED`** (`24.21 s`).
   - Live parity: `023041` 60-s `3T == 1T` byte-identical (`b291fb45...` exact baseline match, **`0` warm compiles**); `001316 Eq@417.3s` Track 2 check: **`R_Arm min = -2.9776 deg`** (exact match to `c6c33f1`).
 
+## 2026-12-08 CET - Full Wrap-Up: `3a108e32` Portables, Dual-Machine `33/33` Viewer Mirror & Research Promotion (`d49927c` / `628b7fb2d`)
+
+- **Fresh `3a108e32` Server JAR & Portable Packages (`SlimeVR-Server origin/alpha/v1 @ 628b7fb2d`, JAR built cleanly at `3a108e326`):**
+  - `dist/slimevr.jar` (`29,361,423` B / `28.00 MiB`, SHA-256 `eb2cd2dee071725e7a3086b61b1dbb42bc520b2ad794c7c2eb1acd34e7467c5b`, identical across `SlimeVR-Server/dist`, `SHARK/dist`, and DGX Spark `dist`).
+  - Windows Portable ZIP: `SlimeVR_Custom_Portable_3a108e32.zip` (`49,925,089` B / `47.61 MiB`, SHA-256 `3b85f14a4b82eeab874b47083930be3da1af3e2a0c658c2a2d8fda7cbace1b9b`).
+  - Linux x64 Portable: `SlimeVR_Custom_Portable_Linux_x64_3a108e32.tar.gz` (`164,892,544` B / `157.25 MiB`, SHA-256 `7013ed0f54e8c9bd429b38cdc16e59a74c4c274bae8b3273fadac98089b80020`).
+  - Windows Desktop ZIP: `SlimeVR-win-x64.zip` (`172,006,031` B / `164.04 MiB`, SHA-256 `7fe1a7de539fb16bfee89b1e55c871625bb282f6db30a3c9cc65003b12ce473e`).
+  - Pushed `SlimeVR-Server/README.md` top SHARK Edition fork notice (`628b7fb2d`).
+- **Symmetrical Dual-Machine `33/33` Viewer Mirror (`Windows == DGX Spark`):**
+  - DGX Spark compiled `shark_py` at `e606b6b` in `178.37 s` (`152.03 MiB`, cores `1-9,11-19`, `:8002` HTTP 200 untouched).
+  - Verified identical **33/33 Ref (`ref_v4_1`, untouched)**, **33/33 Python (`e606b6b`, `0` NaN, `0.000000 mm` stretch)**, **33/33 Java (`3a108e32`, `0` NaN, `0.000276 mm` max stretch)**, and **3/3 Stock** across Windows and DGX Spark; Spark `to_delete/` emptied (`0` entries; Windows `to_delete/` left untouched).
+- **Promoted Research, Attribution & Story (`SHARK origin/main @ d49927c`):** Added `results/research/NUMBA_BUILD_AND_SEAMS_OPTIMIZATION_20261208.md` and `results/research/AUTOMOUNT_REUSE_AND_ARM_SCHUR_GUARD_20261208.md`, updated `references/REFERENCES.md` (`317` entries, all live-verified HTTP 200), added Dec 7-8 Section 18 to `DEVELOPMENT_STORY.md`, and linked both reports in `README.md`.
+
+
 
 
 
