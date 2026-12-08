@@ -265,7 +265,11 @@ def find_default_ref_npz(
     candidates.append(PROJ_ROOT / "ref_cache" / ref_name)
     try:
         import offline_pose_reconstructor as opr  # local dynamic lookup
+        import ref_cache_lookup as rcl  # local dynamic lookup
 
+        resolved = rcl.resolve_existing_reference_cache_path(sb, cache_dir=cache_dir)
+        if resolved is not None:
+            return resolved.resolve()
         candidates.append(Path(opr.DEFAULT_CACHE_DIR) / ref_name)
     except Exception:
         pass

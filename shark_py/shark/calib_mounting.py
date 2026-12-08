@@ -20,6 +20,12 @@ import numpy as np
 from numba import njit
 
 from shark_py.shark.calib_unified import UnifiedCalibrationSolver
+from shark_py.shark.calib_unified_map import (
+    build_empty_strap_fit_report,
+    run_stages_3_to_4_from_s012,
+    run_stages_3_to_4_from_s012_with_strap_fit,
+)
+from shark_py.shark.calib_unified_s012 import run_stages_0_to_2
 from shark_py.shark.calib_unified_types import (
     BONE_CHEST,
     BONE_HEAD,
@@ -35,10 +41,15 @@ from shark_py.shark.calib_unified_types import (
     BONE_UPPER_LEG,
     BONE_WAIST,
     DEFAULT_PROPORTIONS_HEIGHT_M,
+    DRIFT_BOUND_RAD,
     MAX_BODY_SLOTS,
     NUM_BONES,
+    SHORT_CAPTURE_ARM_DRIFT_MIN_SEC,
     SLOT_L_FOOT,
+    SLOT_L_UA,
     SLOT_R_FOOT,
+    SLOT_R_UA,
+    STRAP_GAMMA_OVERWRITE_THRESH,
     TOTAL_EDGE_SLOTS,
     AccelPolarityDiagnostic,
     CaptureInput,
@@ -46,8 +57,13 @@ from shark_py.shark.calib_unified_types import (
     SolveConfig,
     SolveResult,
     StandAnchorInput,
+    StrapFitCode,
+    StrapPriorFitReport,
+    build_fallback_result,
     is_physical_body_imu_base as _is_physical_body_imu_base,
+    max_physical_drift_rad,
 )
+from shark_py.shark.otpe import ALL_EDGES, EDGE_CHILD, EDGE_PARENT, _valid_geom
 from shark_py.shark.ik_capture_buffer import IkCaptureBuffer, IkSkeletonCaptureHelper
 from shark_py.shark.ik_math import is_finite_quat, is_finite_xyz, project_to_so3, svd_2x2_scatter
 from shark_py.slimevr.human_skeleton import HumanSkeleton, OFFSET_DEFAULTS, SkeletonConfigOffsets
@@ -285,6 +301,13 @@ class MountingResult:
     swapLrConfident: bool = False
     defaultApplySwaps: bool = False
     swapCandidates: List[Any] = field(default_factory=list)
+    strapLockedCount: int = 0
+    strapTotalCount: int = 0
+    strapShiftedEdges: List[str] = field(default_factory=list)
+    unverifiedEdges: List[str] = field(default_factory=list)
+    missingMotionHints: List[str] = field(default_factory=list)
+    armsSolved: bool = False
+    armRmsCm: float = 0.0
 
     @property
     def applied_count(self) -> int: return self.appliedCount
@@ -306,6 +329,20 @@ class MountingResult:
     def default_apply_swaps(self) -> bool: return self.defaultApplySwaps
     @property
     def swap_candidates(self) -> List[Any]: return self.swapCandidates
+    @property
+    def strap_locked_count(self) -> int: return self.strapLockedCount
+    @property
+    def strap_total_count(self) -> int: return self.strapTotalCount
+    @property
+    def strap_shifted_edges(self) -> List[str]: return self.strapShiftedEdges
+    @property
+    def unverified_edges(self) -> List[str]: return self.unverifiedEdges
+    @property
+    def missing_motion_hints(self) -> List[str]: return self.missingMotionHints
+    @property
+    def arms_solved(self) -> bool: return self.armsSolved
+    @property
+    def arm_rms_cm(self) -> float: return self.armRmsCm
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,6 +407,15 @@ class SolveOutcome:
     swapSnrLr: float = 0.0
     swapLrConfident: bool = False
     defaultApplySwaps: bool = False
+    captureDurationSec: float = 0.0
+    hasSpliceBreaks: bool = False
+    strapFitStatus: Optional[np.ndarray] = None
+    strapVerifiedMask: int = 0
+    strapShiftedMask: int = 0
+    strapFitReport: Optional[StrapPriorFitReport] = None
+    armsSolved: bool = False
+    armRmsCm: float = 0.0
+    squatBendFrames: int = 0
 
     @property
     def stand_locked(self) -> bool: return self.standLocked
@@ -411,6 +457,24 @@ class SolveOutcome:
     def raw_slot_for_canonical(self) -> np.ndarray: return self.rawSlotForCanonical
     @property
     def stance_dy_rad(self) -> Optional[np.ndarray]: return self.stanceDyRad
+    @property
+    def capture_duration_sec(self) -> float: return self.captureDurationSec
+    @property
+    def has_splice_breaks(self) -> bool: return self.hasSpliceBreaks
+    @property
+    def strap_fit_status(self) -> Optional[np.ndarray]: return self.strapFitStatus
+    @property
+    def strap_verified_mask(self) -> int: return self.strapVerifiedMask
+    @property
+    def strap_shifted_mask(self) -> int: return self.strapShiftedMask
+    @property
+    def strap_fit_report(self) -> Optional[StrapPriorFitReport]: return self.strapFitReport
+    @property
+    def arms_solved(self) -> bool: return self.armsSolved
+    @property
+    def arm_rms_cm(self) -> float: return self.armRmsCm
+    @property
+    def squat_bend_frames(self) -> int: return self.squatBendFrames
 
 
 class ContinuousMountingCalibrator:
@@ -736,6 +800,32 @@ class ContinuousMountingCalibrator:
     apply_canonical_role_permutation_to_skeleton = applyCanonicalRolePermutationToSkeleton
 
     @classmethod
+    def clampEndDriftRad(
+        cls,
+        driftRad: float,
+        slot: int,
+        captureDurationSec: float = 0.0,
+        hasSpliceBreaks: bool = False,
+    ) -> float:
+        """Sanitize and clamp end-of-capture gyro drift to a physically plausible duration-scaled bound."""
+        val = float(driftRad)
+        if not math.isfinite(val):
+            return 0.0
+        if hasSpliceBreaks:
+            return max(-DRIFT_BOUND_RAD, min(DRIFT_BOUND_RAD, val))
+        is_arm = int(slot) in (SLOT_L_UA, SLOT_R_UA)
+        dur = float(captureDurationSec)
+        if math.isfinite(dur) and dur > 0.0:
+            if is_arm and dur < SHORT_CAPTURE_ARM_DRIFT_MIN_SEC:
+                return 0.0
+            lim = max_physical_drift_rad(dur, is_arm)
+        else:
+            lim = DRIFT_BOUND_RAD
+        return max(-lim, min(lim, val))
+
+    clamp_end_drift_rad = clampEndDriftRad
+
+    @classmethod
     def _apply_foot_mounting_to_trackers11(
         cls,
         outcome: SolveOutcome,
@@ -747,6 +837,8 @@ class ContinuousMountingCalibrator:
         if not foot_map:
             return 0
         world_yaw_stand = float(outcome.hmdYawStandRad)
+        cap_dur = float(getattr(outcome, "captureDurationSec", 0.0))
+        has_splice = bool(getattr(outcome, "hasSpliceBreaks", False))
         applied = 0
         raw_map = outcome.rawSlotForCanonical
         for can_slot, pos in ((SLOT_L_FOOT, TrackerPosition.LEFT_FOOT), (SLOT_R_FOOT, TrackerPosition.RIGHT_FOOT)):
@@ -763,7 +855,8 @@ class ContinuousMountingCalibrator:
             if tr is None or (not tr.send_data) or (not tr.allow_mounting) or tr.is_external_6dof:
                 continue
             if fo.confident:
-                hmd_yaw_eff = world_yaw_stand - float(fo.endDriftRad)
+                drift_f = cls.clampEndDriftRad(float(fo.endDriftRad), can_slot, cap_dur, has_splice)
+                hmd_yaw_eff = world_yaw_stand - drift_f
                 tr.apply_continuous_mounting_from_stand(
                     np.asarray(fo.qRawStand, dtype=np.float64),
                     f32(hmd_yaw_eff),
@@ -805,6 +898,8 @@ class ContinuousMountingCalibrator:
         raw_map = outcome.rawSlotForCanonical
         end_dr = outcome.endDriftRad
         st_dy = outcome.stanceDyRad
+        cap_dur = float(getattr(outcome, "captureDurationSec", 0.0))
+        has_splice = bool(getattr(outcome, "hasSpliceBreaks", False))
 
         for c in range(cls.NUM_TRACKERS):
             if rolesSwappedToCanonical:
@@ -818,7 +913,8 @@ class ContinuousMountingCalibrator:
                 continue
             handled_mask |= 1 << target_slot
             if bool(outcome.confident[c]) and tr.allow_mounting:
-                drift_c = float(end_dr[c]) if (end_dr is not None and c < len(end_dr)) else 0.0
+                raw_drift_c = float(end_dr[c]) if (end_dr is not None and c < len(end_dr)) else 0.0
+                drift_c = cls.clampEndDriftRad(raw_drift_c, c, cap_dur, has_splice)
                 hmd_yaw_eff = world_yaw_stand - drift_c
                 # Preserve calibrated anatomical humeral resting yaw (stance_dy) across yaw resets for upper arms.
                 arm_stance_dy = 0.0
@@ -1003,7 +1099,8 @@ class ContinuousMountingCalibrator:
             and (slot_mountable_flags is None or k >= slot_mountable_flags.size or bool(slot_mountable_flags[k]))
         ]
         skipped = [cls.BODY_PARTS_11[k] if k < len(cls.BODY_PARTS_11) else f"SLOT_{k}" for k in mountable_idxs]
-        res = MountingResult(0, len(mountable_idxs), skipped, False, reason)
+        hints = ["Stand still for 2-3 seconds at the start"] if not stand_locked else []
+        res = MountingResult(0, len(mountable_idxs), skipped, False, reason, missingMotionHints=hints)
         return SolveOutcome(
             valid=False,
             standLocked=stand_locked,
@@ -1021,15 +1118,67 @@ class ContinuousMountingCalibrator:
         )
 
     @classmethod
+    def _solve_unified_with_splice_flag(
+        cls,
+        cap_in: CaptureInput,
+        cfg: SolveConfig,
+        *,
+        prior_u_in_bnew: Optional[np.ndarray] = None,
+        prior_valid_mask: int = 0,
+        prior_r_right_old: Optional[np.ndarray] = None,
+        prior_has_mnt: Optional[np.ndarray] = None,
+    ) -> tuple[SolveResult, bool, StrapPriorFitReport]:
+        if int(cap_in.n_frames) < 8 or int(cap_in.k_slots) <= 0:
+            return (
+                build_fallback_result(
+                    cfg,
+                    int(cap_in.k_slots),
+                    "Capture too short or no connected body trackers",
+                ),
+                False,
+                build_empty_strap_fit_report(),
+            )
+        s012 = run_stages_0_to_2(cap_in, cfg, release_proc=True)
+        if s012 is None:
+            return (
+                build_fallback_result(
+                    cfg,
+                    int(cap_in.k_slots),
+                    "Capture too short or no connected body trackers",
+                ),
+                False,
+                build_empty_strap_fit_report(),
+            )
+        has_splice = bool(s012.splice_break_times.size > 0)
+        res, fit_report = run_stages_3_to_4_from_s012_with_strap_fit(
+            cap_in,
+            cfg,
+            s012,
+            prior_u_in_bnew=prior_u_in_bnew,
+            prior_valid_mask=prior_valid_mask,
+            prior_r_right_old=prior_r_right_old,
+            prior_has_mnt=prior_has_mnt,
+        )
+        return res, has_splice, fit_report
+
+    @classmethod
     def _build_outcome_from_unified(
         cls,
         res: SolveResult,
         conn_hint: np.ndarray,
         stand_locked_override: bool,
         slot_mountable_flags: Optional[np.ndarray] = None,
+        capture_duration_sec: float = 0.0,
+        has_splice_breaks: bool = False,
+        strap_fit_report: Optional[StrapPriorFitReport] = None,
     ) -> SolveOutcome:
         if not res.solved:
-            return cls._invalid_outcome(conn_hint, res.message, slot_mountable_flags=slot_mountable_flags)
+            return cls._invalid_outcome(
+                conn_hint,
+                res.message,
+                stand_locked=bool(stand_locked_override and res.stand_locked),
+                slot_mountable_flags=slot_mountable_flags,
+            )
 
         applied_cnt = 0
         total_cnt = 0
@@ -1065,7 +1214,12 @@ class ContinuousMountingCalibrator:
                 foot_outcomes[pos_f] = FootMountOutcome(
                     qRawStand=Quaternion(float(qf[0]), float(qf[1]), float(qf[2]), float(qf[3])),
                     phiRad=float(-res.alpha_rad[slot_f]),
-                    endDriftRad=float(res.end_drift_rad[slot_f]),
+                    endDriftRad=cls.clampEndDriftRad(
+                        float(res.end_drift_rad[slot_f]),
+                        slot_f,
+                        capture_duration_sec,
+                        has_splice_breaks,
+                    ),
                     confident=bool(res.mount_confident[slot_f]),
                 )
 
@@ -1088,6 +1242,123 @@ class ContinuousMountingCalibrator:
         sw_snr = float(res.swap_snr_lr)
         sw_lrc = bool(res.swap_lr_confident)
         sw_def = defaultApplySwapsForCandidates(sw_cands, sw_snr, hasUnassigned=False)
+
+        fit_rep = strap_fit_report if strap_fit_report is not None else build_empty_strap_fit_report(res.strap_gamma)
+        st_arr = np.asarray(fit_rep.status_code, dtype=np.int32).copy()
+        sg_arr = np.asarray(fit_rep.strap_gamma, dtype=np.float64)
+        mcg_arr = np.asarray(fit_rep.min_comp_gamma, dtype=np.float64)
+        v_mask = int(fit_rep.verified_mask)
+        s_mask = int(fit_rep.shifted_mask)
+
+        stand_locked_eff = bool(stand_locked_override and res.stand_locked)
+        q_mask = int(res.accel_polarity_quarantined_mask)
+
+        def _slot_eligible(s: int) -> bool:
+            if not bool(res.connected[s]):
+                return False
+            if (q_mask & (1 << s)) != 0:
+                return False
+            raw_s = int(res.raw_slot_for_canonical[s]) if s < res.raw_slot_for_canonical.size else s
+            if slot_mountable_flags is not None and 0 <= raw_s < slot_mountable_flags.size:
+                if not bool(slot_mountable_flags[raw_s]):
+                    return False
+            return True
+
+        has_hip = _slot_eligible(0)
+        has_waist = _slot_eligible(1)
+        has_chest = _slot_eligible(2)
+        has_lth = _slot_eligible(3)
+        has_rth = _slot_eligible(4)
+        has_lsh = _slot_eligible(5)
+        has_rsh = _slot_eligible(6)
+        has_lua = _slot_eligible(SLOT_L_UA)
+        has_rua = _slot_eligible(SLOT_R_UA)
+
+        active_edges: List[int] = []
+        if has_hip and has_waist and has_chest:
+            active_edges.extend((0, 1))
+        elif has_waist and has_chest:
+            active_edges.append(1)
+        elif has_hip and has_chest:
+            active_edges.append(8)
+        elif has_hip and has_waist:
+            active_edges.append(0)
+        if has_hip and has_lth:
+            active_edges.append(2)
+        if has_hip and has_rth:
+            active_edges.append(3)
+        if has_lth and has_lsh:
+            active_edges.append(4)
+        if has_rth and has_rsh:
+            active_edges.append(5)
+        if has_chest and has_lua:
+            active_edges.append(6)
+        if has_chest and has_rua:
+            active_edges.append(7)
+
+        strap_total_cnt = len(active_edges)
+        strap_locked_cnt = sum(1 for e in active_edges if (v_mask & (1 << e)) != 0)
+        strap_shifted_edges = [
+            ALL_EDGES[e].name for e in active_edges if int(st_arr[e]) == int(StrapFitCode.PRIOR_MISMATCH_SHIFTED)
+        ]
+        unverified_edges = [
+            ALL_EDGES[e].name for e in active_edges if (v_mask & (1 << e)) == 0
+        ]
+
+        missing_hints: List[str] = []
+        if q_mask != 0:
+            fault_names = [
+                cls.BODY_PARTS_11[s]
+                for s in range(cls.NUM_TRACKERS)
+                if (q_mask & (1 << s)) != 0 and bool(res.connected[s])
+            ]
+            if not fault_names:
+                fault_names = [
+                    cls.BODY_PARTS_11[s]
+                    for s in range(len(cls.BODY_PARTS_11))
+                    if (q_mask & (1 << s)) != 0
+                ]
+            parts_str = ", ".join(fault_names) if fault_names else f"mask=0x{q_mask:x}"
+            missing_hints.append(
+                f"Accelerometer polarity/sensor fault detected on {parts_str} - update firmware or check tracker orientation"
+            )
+        if not stand_locked_eff:
+            missing_hints.append("Stand still for 2-3 seconds at the start")
+        if has_chest and (has_hip or has_waist):
+            torso_edges = [e for e in active_edges if e in (0, 1, 8)]
+            torso_weak = any(
+                ((v_mask & (1 << e)) == 0)
+                and (float(mcg_arr[e]) < 0.35 or float(sg_arr[e]) < STRAP_GAMMA_OVERWRITE_THRESH)
+                for e in torso_edges
+            )
+            torso_unconf = any(_slot_eligible(s) and (not bool(res.mount_confident[s])) for s in (0, 1, 2))
+            if int(res.squat_bend_frames) < 15 or torso_weak or torso_unconf:
+                missing_hints.append("Add a squat/forward bow with a gentle torso twist")
+        leg_edges = [e for e in active_edges if e in (2, 3, 4, 5)]
+        leg_weak = any(
+            ((v_mask & (1 << e)) == 0)
+            and (float(mcg_arr[e]) < 0.35 or float(sg_arr[e]) < STRAP_GAMMA_OVERWRITE_THRESH)
+            for e in leg_edges
+        )
+        leg_unconf = any(_slot_eligible(s) and (not bool(res.mount_confident[s])) for s in (3, 4, 5, 6))
+        if (leg_edges and leg_weak) or leg_unconf:
+            missing_hints.append("Take 2-4 steps with a turn or knee raise")
+        if has_lua or has_rua:
+            arm_edges = [e for e in active_edges if e in (6, 7)]
+            arm_weak = any(
+                ((v_mask & (1 << e)) == 0)
+                and (float(mcg_arr[e]) < 0.35 or float(sg_arr[e]) < STRAP_GAMMA_OVERWRITE_THRESH)
+                for e in arm_edges
+            )
+            arm_unconf = any(_slot_eligible(s) and (not bool(res.mount_confident[s])) for s in (SLOT_L_UA, SLOT_R_UA))
+            has_arm_hand_obs = int(getattr(res, "arm_frames", 0)) > 0
+            if (has_arm_hand_obs and (not bool(res.arms_solved))) or (arm_edges and arm_weak) or arm_unconf:
+                missing_hints.append("Sweep bent elbows (70-130 deg) with a raised arc and bicep curl")
+        if strap_shifted_edges:
+            missing_hints.append(
+                f"Shifted strap detected on {', '.join(strap_shifted_edges)} - re-run with full movement to lock"
+            )
+
         mnt_res = MountingResult(
             appliedCount=applied_cnt,
             totalCount=total_cnt,
@@ -1100,6 +1371,13 @@ class ContinuousMountingCalibrator:
             swapLrConfident=sw_lrc,
             defaultApplySwaps=sw_def,
             swapCandidates=sw_cands,
+            strapLockedCount=strap_locked_cnt,
+            strapTotalCount=strap_total_cnt,
+            strapShiftedEdges=strap_shifted_edges,
+            unverifiedEdges=unverified_edges,
+            missingMotionHints=missing_hints,
+            armsSolved=bool(res.arms_solved),
+            armRmsCm=float(res.arm_rms_cm),
         )
         raw_map = np.full(cls.MAX_SLOTS, -1, dtype=np.int32)
         n_copy = min(cls.MAX_SLOTS, res.raw_slot_for_canonical.size)
@@ -1107,7 +1385,7 @@ class ContinuousMountingCalibrator:
 
         return SolveOutcome(
             valid=valid,
-            standLocked=bool(stand_locked_override and res.stand_locked),
+            standLocked=stand_locked_eff,
             qRawStand=[
                 Quaternion(
                     float(res.q_raw_stand_eff[k, 0]),
@@ -1129,7 +1407,13 @@ class ContinuousMountingCalibrator:
             result=mnt_res,
             solvedStrapWarmStart=res.strap_warm_start,
             solvedStrapGamma=np.array(res.strap_gamma[:TOTAL_EDGE_SLOTS], dtype=np.float64, copy=True),
-            endDriftRad=np.array(res.end_drift_rad[: cls.NUM_TRACKERS], dtype=np.float64, copy=True),
+            endDriftRad=np.array(
+                [
+                    cls.clampEndDriftRad(float(res.end_drift_rad[k]), k, capture_duration_sec, has_splice_breaks)
+                    for k in range(cls.NUM_TRACKERS)
+                ],
+                dtype=np.float64,
+            ),
             footOutcomes=foot_outcomes if foot_outcomes else None,
             accelPolarityQuarantinedMask=int(res.accel_polarity_quarantined_mask),
             mountSigmaDeg=np.array(res.mount_sigma_deg[: cls.NUM_TRACKERS], dtype=np.float64, copy=True),
@@ -1142,7 +1426,40 @@ class ContinuousMountingCalibrator:
             swapSnrLr=sw_snr,
             swapLrConfident=sw_lrc,
             defaultApplySwaps=sw_def,
+            captureDurationSec=float(capture_duration_sec) if math.isfinite(float(capture_duration_sec)) else 0.0,
+            hasSpliceBreaks=bool(has_splice_breaks),
+            strapFitStatus=st_arr,
+            strapVerifiedMask=v_mask,
+            strapShiftedMask=s_mask,
+            strapFitReport=fit_rep,
+            armsSolved=bool(res.arms_solved),
+            armRmsCm=float(res.arm_rms_cm),
+            squatBendFrames=int(res.squat_bend_frames),
         )
+
+    @staticmethod
+    def _compute_prior_valid_mask(u_arr: Optional[np.ndarray]) -> int:
+        if u_arr is None:
+            return 0
+        arr = np.asarray(u_arr, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] < 6:
+            return 0
+        mask = 0
+        n_rows = min(TOTAL_EDGE_SLOTS, int(arr.shape[0]))
+        for e_idx in range(n_rows):
+            r = arr[e_idx, :6]
+            v0, v1, v2, v3, v4, v5 = (
+                float(r[0]),
+                float(r[1]),
+                float(r[2]),
+                float(r[3]),
+                float(r[4]),
+                float(r[5]),
+            )
+            norm_sq = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3 + v4 * v4 + v5 * v5
+            if math.isfinite(norm_sq) and norm_sq > 1e-8 and _valid_geom(e_idx, v0, v1, v2, v3, v4, v5):
+                mask |= 1 << e_idx
+        return mask
 
     @classmethod
     def solveBatchWithSmartStand(
@@ -1277,12 +1594,22 @@ class ContinuousMountingCalibrator:
             hand_offset_y=float(handOffsetY),
             hand_offset_z=float(handOffsetZ),
         )
-        res = UnifiedCalibrationSolver.solve(cap_in, cfg)
+        eff_prior_mask = cls._compute_prior_valid_mask(u_arr) if (bool(usingLearnedU) and u_arr is not None) else 0
+        res, has_splice, fit_report = cls._solve_unified_with_splice_flag(
+            cap_in,
+            cfg,
+            prior_u_in_bnew=u_arr if eff_prior_mask != 0 else None,
+            prior_valid_mask=eff_prior_mask,
+        )
+        cap_dur = float(cap_in.t_sec[-1] - cap_in.t_sec[0]) if cap_in.n_frames >= 2 else 0.0
         return cls._build_outcome_from_unified(
             res=res,
             conn_hint=conn_b,
             stand_locked_override=res.stand_locked,
             slot_mountable_flags=imu_b,
+            capture_duration_sec=cap_dur,
+            has_splice_breaks=has_splice,
+            strap_fit_report=fit_report,
         )
 
     solve_batch_with_smart_stand = solveBatchWithSmartStand
@@ -1898,6 +2225,9 @@ class ContinuousMountingCalibrator:
         lowerLegLen: float = DEFAULT_LOWER_LEG_LEN_M,
         hipsWidth: float = DEFAULT_HIPS_WIDTH_M,
         priorStatus: Any = None,
+        priorValidMask: int = 0,
+        priorRRightOld: Optional[np.ndarray] = None,
+        priorHasMnt: Optional[np.ndarray] = None,
     ) -> SolveOutcome:
         with self._lock:
             if self._state == State.IDLE:
@@ -1985,13 +2315,29 @@ class ContinuousMountingCalibrator:
                     hand_offset_y=float(hand_off_y),
                     hand_offset_z=float(hand_off_z),
                 )
-                res = UnifiedCalibrationSolver.solve(cap_in, cfg)
+                cap_dur = float(cap_in.t_sec[-1] - cap_in.t_sec[0]) if cap_in.n_frames >= 2 else 0.0
+                eff_prior_mask = (
+                    int(priorValidMask)
+                    if priorValidMask != 0
+                    else (self._compute_prior_valid_mask(u_arr) if (bool(usingLearnedU) and u_arr is not None) else 0)
+                )
+                res, has_splice, fit_report = self._solve_unified_with_splice_flag(
+                    cap_in,
+                    cfg,
+                    prior_u_in_bnew=u_arr if eff_prior_mask != 0 else None,
+                    prior_valid_mask=eff_prior_mask,
+                    prior_r_right_old=priorRRightOld,
+                    prior_has_mnt=priorHasMnt,
+                )
                 cap_in = None
                 out = self._build_outcome_from_unified(
                     res=res,
                     conn_hint=conn_copy,
                     stand_locked_override=was_locked,
                     slot_mountable_flags=mountable_copy,
+                    capture_duration_sec=cap_dur,
+                    has_splice_breaks=has_splice,
+                    strap_fit_report=fit_report,
                 )
                 self._last_res = out.result
                 self._last_out = out
@@ -2027,23 +2373,107 @@ class ContinuousMountingCalibrator:
         )
         fn_merge = ga("merge_warm_start_per_edge_guarded", "mergeWarmStartPerEdgeGuarded")
         fn_load = ga("load_warm_start_per_edge_guarded", "loadWarmStartDoubleArrays")
-        if fn_merge is not None and out.solvedStrapGamma is not None:
-            fn_merge(
-                warm_start,
-                strap_gamma=out.solvedStrapGamma,
-                skeleton=skeleton,
-                allow_keep_mask=keep_mask,
+        eff_warm: Optional[Dict[str, np.ndarray]] = dict(warm_start) if warm_start is not None else None
+        eff_gam: Optional[np.ndarray] = (
+            np.array(out.solvedStrapGamma, dtype=np.float64, copy=True)
+            if out.solvedStrapGamma is not None
+            else None
+        )
+        eff_vmask = 0
+        eff_smask = 0
+        fit_rep = out.strapFitReport
+        q_mask = int(out.accelPolarityQuarantinedMask)
+        raw_map = out.rawSlotForCanonical
+        for ed in ALL_EDGES:
+            e = ed.index
+            ps = int(EDGE_PARENT[e])
+            cs = int(EDGE_CHILD[e])
+            mnt_ok = bool(
+                ps < out.confident.size
+                and cs < out.confident.size
+                and bool(out.confident[ps])
+                and bool(out.confident[cs])
             )
-        elif warm_start is not None and fn_load is not None:
+            if not mnt_ok:
+                if eff_warm is not None:
+                    eff_warm.pop(ed.name, None)
+                if eff_gam is not None and e < eff_gam.size:
+                    eff_gam[e] = 0.0
+                continue
+            if fit_rep is None:
+                continue
+            if (q_mask & ((1 << ps) | (1 << cs))) != 0:
+                continue
+            unmoved = bool(
+                ps < raw_map.size and cs < raw_map.size
+                and int(raw_map[ps]) == ps and int(raw_map[cs]) == cs
+            )
+            st_e = int(fit_rep.status_code[e])
+            can_keep = bool(keep_mask[e]) if e < len(keep_mask) else True
+            if st_e == int(StrapFitCode.CONVERGED_SOLVE):
+                if (roles_swapped or unmoved) and ed.name in fit_rep.u_resolved:
+                    if eff_warm is None:
+                        eff_warm = {}
+                    eff_warm[ed.name] = fit_rep.u_resolved[ed.name]
+                    eff_vmask |= 1 << e
+            elif st_e == int(StrapFitCode.VERIFIED_PRIOR):
+                if can_keep and unmoved and ed.name in fit_rep.u_resolved:
+                    if eff_warm is None:
+                        eff_warm = {}
+                    eff_warm[ed.name] = fit_rep.u_resolved[ed.name]
+                    eff_vmask |= 1 << e
+            elif st_e == int(StrapFitCode.PRIOR_MISMATCH_SHIFTED):
+                if can_keep and unmoved:
+                    eff_smask |= 1 << e
+                    if eff_warm is not None:
+                        eff_warm.pop(ed.name, None)
+            elif st_e == int(StrapFitCode.REUSED_UNVERIFIED):
+                if eff_gam is not None and e < eff_gam.size:
+                    eff_gam[e] = 0.0
+                if can_keep and unmoved:
+                    if ed.name in fit_rep.u_resolved:
+                        if eff_warm is None:
+                            eff_warm = {}
+                        eff_warm[ed.name] = fit_rep.u_resolved[ed.name]
+                    elif eff_warm is not None:
+                        eff_warm.pop(ed.name, None)
+                elif eff_warm is not None:
+                    eff_warm.pop(ed.name, None)
+            elif st_e == int(StrapFitCode.COLD_UNOBSERVED):
+                if eff_warm is not None:
+                    eff_warm.pop(ed.name, None)
+                if eff_gam is not None and e < eff_gam.size:
+                    eff_gam[e] = 0.0
+
+        if fn_merge is not None and eff_gam is not None:
             try:
-                fn_load(
-                    warm_start,
-                    strap_gamma=out.solvedStrapGamma,
+                fn_merge(
+                    eff_warm,
+                    strap_gamma=eff_gam,
+                    skeleton=skeleton,
+                    allow_keep_mask=keep_mask,
+                    verified_mask=eff_vmask,
+                    shifted_mask=eff_smask,
+                )
+            except TypeError:
+                fn_merge(
+                    eff_warm,
+                    strap_gamma=eff_gam,
                     skeleton=skeleton,
                     allow_keep_mask=keep_mask,
                 )
+        elif eff_warm is not None and fn_load is not None:
+            try:
+                fn_load(
+                    eff_warm,
+                    strap_gamma=eff_gam,
+                    skeleton=skeleton,
+                    allow_keep_mask=keep_mask,
+                    verified_mask=eff_vmask,
+                    shifted_mask=eff_smask,
+                )
             except TypeError:
-                fn_load(warm_start)
+                fn_load(eff_warm)
                 if (fn_cap := ga("capture_current_mount_rot_fix", "captureCurrentMountRotFix")) is not None:
                     fn_cap(skeleton)
 
@@ -2084,14 +2514,23 @@ class ContinuousMountingCalibrator:
             cp = ga("copy_edge_prior", "copyEdgePrior")
             u_nom: Optional[List[np.ndarray]] = None
             lc = 0
+            prior_valid_mask = 0
+            prior_r_right_old: Optional[np.ndarray] = None
+            prior_has_mnt: Optional[np.ndarray] = None
             if est is not None and cu is not None and cp is not None:
                 u_nom = []
                 for e in range(TOTAL_EDGE_SLOTS):
                     dst = np.zeros(6, dtype=np.float64)
                     use_l = bool(ig(e)) or bool(iw(e))
                     (cu if use_l else cp)(e, dst)
-                    lc += int(use_l)
+                    if use_l:
+                        lc += 1
+                        prior_valid_mask |= 1 << e
                     u_nom.append(dst)
+                st_est = getattr(est, "state", None)
+                if st_est is not None and hasattr(st_est, "last_mnt_q4") and hasattr(st_est, "has_mnt"):
+                    prior_r_right_old = np.asarray(st_est.last_mnt_q4, dtype=np.float64).copy()
+                    prior_has_mnt = np.asarray(st_est.has_mnt, dtype=np.bool_).copy()
 
             bones13_cur = self._build_initial_bones13(
                 headShift=float(o[int(O.HEAD)]),
@@ -2126,6 +2565,9 @@ class ContinuousMountingCalibrator:
                 lowerLegLen=float(o[int(O.LOWER_LEG)]),
                 hipsWidth=float(o[int(O.HIPS_WIDTH)]),
                 priorStatus=prior_st,
+                priorValidMask=prior_valid_mask,
+                priorRRightOld=prior_r_right_old,
+                priorHasMnt=prior_has_mnt,
             )
             if not out.valid:
                 return out

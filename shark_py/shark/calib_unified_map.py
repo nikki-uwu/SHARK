@@ -52,6 +52,8 @@ from shark_py.shark.calib_unified_types import (
     BONE_UPPER_LEG,
     BONE_WAIST,
     DRIFT_BOUND_RAD,
+    SHORT_CAPTURE_ARM_DRIFT_MIN_SEC,
+    max_physical_drift_rad,
     EYE_TO_FULL_RATIO,
     FLOOR_BOUND_PAD_M,
     MAX_BODY_SLOTS,
@@ -72,6 +74,7 @@ from shark_py.shark.calib_unified_types import (
     STAGE_ALL,
     STAGE_ARM,
     STAGE_BODY,
+    STRAP_GAMMA_OVERWRITE_THRESH,
     TOTAL_EDGE_SLOTS,
     U_EDGE_BOUND_M,
     W6T_LB,
@@ -87,6 +90,8 @@ from shark_py.shark.calib_unified_types import (
     Stage1AzimuthResult,
     Stage1RoleResult,
     Stage2CoresetResult,
+    StrapFitCode,
+    StrapPriorFitReport,
     TridiagVarPro,
     active_tree_edges,
     compute_stance_episodes,
@@ -107,7 +112,16 @@ from shark_py.shark.ik_math import (
     solve_spd_cholesky,
     wrap_rad,
 )
-from shark_py.shark.otpe import ALL_EDGES, EDGE_HIP_CHEST_DIRECT, _valid_geom, build_anat_cold_priors
+from shark_py.shark.otpe import (
+    ALL_EDGES,
+    EDGE_CHILD,
+    EDGE_HIP_CHEST_DIRECT,
+    EDGE_PARENT,
+    MOUNT_ROT_INVALIDATE_DEG,
+    _valid_geom,
+    build_anat_cold_priors,
+)
+from shark_py.slimevr.math_quat import qto_mat3_s
 
 _EMPTY_F64 = np.empty(0, dtype=np.float64)
 _EMPTY_F64.setflags(write=False)
@@ -624,6 +638,13 @@ def build_state_layout(
 
     drift_slot_index = np.full(k, -1, dtype=np.int32)
     imu_active = np.asarray(slot_is_imu[active_arr], dtype=np.bool_)
+    if config.fixed_bone_lengths and splice_break_times.size == 0 and dur_sec < SHORT_CAPTURE_ARM_DRIFT_MIN_SEC:
+        # In Auto-Mount mode (fixed_bone_lengths=True), upper-arm drift splines are unobservable
+        # on short < 60 s captures and collinear with unmodeled scapula protraction between early
+        # arm swings and late Stop-click postures. In Proportions/SysID mode
+        # (fixed_bone_lengths=False), keep arm drift splines active under convex Pseudo-Huber.
+        arm_mask = (active_arr == SLOT_L_UA) | (active_arr == SLOT_R_UA)
+        imu_active = imu_active & (~arm_mask)
     n_drift_slots = int(np.count_nonzero(imu_active))
     drift_slot_index[imu_active] = np.arange(n_drift_slots, dtype=np.int32)
     enable_drift = bool(config.enable_drift_splines and n_drift_slots > 0)
@@ -1001,6 +1022,8 @@ def _build_box_bounds(
     fault_detected_mask: int,
     y_floor_hint: float,
     y_ref_kin: float,
+    has_splice_breaks: bool = False,
+    fixed_bone_lengths: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     p_dim = layout.n_params
     lb = np.full(p_dim, -1e9, dtype=np.float64)
@@ -1029,6 +1052,20 @@ def _build_box_bounds(
     ub[layout.u_edges_start : layout.drift_start] = +U_EDGE_BOUND_M
     lb[layout.drift_start : p_dim] = -DRIFT_BOUND_RAD
     ub[layout.drift_start : p_dim] = +DRIFT_BOUND_RAD
+    if (not has_splice_breaks) and layout.enable_drift and layout.n_free_knots > 0:
+        free_cols = [j for j in range(layout.n_knots) if j != layout.fixed_knot_idx][: layout.n_free_knots]
+        t_fixed = float(layout.knot_t[layout.fixed_knot_idx])
+        for i in range(layout.k):
+            dsi = int(layout.drift_slot_index[i])
+            if dsi < 0:
+                continue
+            use_tight_arm_bound = bool(fixed_bone_lengths) and (int(layout.active_slots[i]) in (SLOT_L_UA, SLOT_R_UA))
+            base = layout.drift_start + dsi * layout.n_free_knots
+            for c, fc in enumerate(free_cols):
+                dt_k = abs(float(layout.knot_t[fc]) - t_fixed)
+                lim_d = max_physical_drift_rad(dt_k, use_tight_arm_bound)
+                lb[base + c] = -lim_d
+                ub[base + c] = +lim_d
     return lb, ub
 
 
@@ -1241,7 +1278,15 @@ def build_map_problem(
     else:
         y_ref_kin = float(stand.y_stand_hmd) - PRIOR_EYE_HEIGHT_M
 
-    lb, ub = _build_box_bounds(layout, quarantined, fault_detected_mask, y_floor_hint, y_ref_kin)
+    lb, ub = _build_box_bounds(
+        layout,
+        quarantined,
+        fault_detected_mask,
+        y_floor_hint,
+        y_ref_kin,
+        has_splice_breaks=bool(config.fixed_bone_lengths and splice_break_times.size > 0),
+        fixed_bone_lengths=bool(config.fixed_bone_lengths),
+    )
     if (
         init_b.size > BONE_SHOULDERS_WIDTH
         and is_custom_calibrated_shoulders_width(config.prior_status, float(init_b[BONE_SHOULDERS_WIDTH]))
@@ -1495,6 +1540,7 @@ def build_map_problem(
         u_edge_prior=np.ascontiguousarray(u_edge_prior, dtype=np.float64),
         lb=lb,
         ub=ub,
+        r8_arm_use_pseudo_huber=bool(config.r8_arm_use_pseudo_huber),
     )
 
     fw = FrozenWeights(
@@ -1879,6 +1925,29 @@ def _finalize_block_inflate(acc: np.ndarray, len_b: int, dof_ratio: float) -> fl
     r2_pos = rho2 if rho2 > 0.0 else 0.0
     bartlett = max(1.0, min(4.0, 1.0 + 2.0 * ((2.0 / 3.0) * r1_pos + (1.0 / 3.0) * r2_pos)))
     return max(1.0, min(12.0, ms_b * dof_ratio * bartlett))
+
+
+def _finalize_edge_rao_dispersion(
+    acc: np.ndarray,
+    len_b: int,
+    dof_ratio: float,
+    sum_w_eff: float = 0.0,
+) -> float:
+    """Weighted empirical dispersion s2_hat * tau_autocorr for saved-strap Rao-score test."""
+    if len_b <= 0 or float(acc[3]) < 6.0:
+        return 1.0
+    denom = float(acc[0])
+    if denom <= 1e-12:
+        return 1.0
+    n_eff = float(sum_w_eff) if sum_w_eff >= 6.0 else float(acc[3])
+    ms_b = denom / n_eff
+    rho1 = float(acc[1]) / (denom + 1e-12)
+    rho2 = float(acc[2]) / (denom + 1e-12)
+    r1_pos = rho1 if rho1 > 0.0 else 0.0
+    r2_pos = rho2 if rho2 > 0.0 else 0.0
+    bartlett = max(1.0, min(4.0, 1.0 + 2.0 * ((2.0 / 3.0) * r1_pos + (1.0 / 3.0) * r2_pos)))
+    # Physical soft-tissue + IMU SVF4 floor: sigma_min = 0.70 * sqrt(0.50) ~= 0.495 m/s^2
+    return max(0.50, min(12.0, ms_b * dof_ratio * bartlett))
 
 
 def _compute_episode_dof_scale(ep: np.ndarray, n_ep: int, weights: np.ndarray, m_l: int) -> float:
@@ -2690,6 +2759,7 @@ def build_strap_warm_start(
     bones_out: np.ndarray,
     lap: LaplaceState,
     strap_gamma: np.ndarray,
+    min_comp_gamma: np.ndarray | None = None,
 ) -> dict[str, np.ndarray] | None:
     """Project solved R5 strap lever arms to OTPE ALL_EDGES map and populate per-edge strap_gamma."""
     layout = ctx.layout
@@ -2712,6 +2782,7 @@ def build_strap_warm_start(
             _, g_val = query_laplace_obs(lap, layout.solve_bones, q_slot, False)
             g_comp[c] = max(0.0, min(1.0, g_val))
         edge_gam = float(np.sum(g_comp)) / 6.0
+        min_gam = float(np.min(g_comp))
         u_ptr += 6
 
         if not (ctx.slot_is_imu[p_k] and ctx.slot_has_accel[p_k] and ctx.slot_is_imu[c_k] and ctx.slot_has_accel[c_k]):
@@ -2724,8 +2795,468 @@ def build_strap_warm_start(
         e_idx, swap_pc = spec
         raw6 = np.concatenate((uc, up)) if swap_pc else np.concatenate((up, uc))
         strap_gamma[e_idx] = edge_gam
+        if min_comp_gamma is not None:
+            min_comp_gamma[e_idx] = min_gam
         out_map[ALL_EDGES[e_idx].name] = _project_strap_edge_warm_start(e_idx, raw6, bones_out)
     return out_map if out_map else None
+
+
+_RAO_LAMBDA_PRIOR_DIAG = np.array(
+    (
+        1.0 / (0.07**2),
+        1.0 / (0.20**2),
+        1.0 / (0.09**2),
+        1.0 / (0.07**2),
+        1.0 / (0.20**2),
+        1.0 / (0.09**2),
+    ),
+    dtype=np.float64,
+)
+_RAO_LAMBDA_PRIOR_6 = np.diag(_RAO_LAMBDA_PRIOR_DIAG)
+_RAO_LAMBDA_PRIOR_DIAG.setflags(write=False)
+_RAO_LAMBDA_PRIOR_6.setflags(write=False)
+
+
+def build_empty_strap_fit_report(
+    strap_gamma: np.ndarray | None = None,
+    min_comp_gamma: np.ndarray | None = None,
+) -> StrapPriorFitReport:
+    """Build an all-COLD_UNOBSERVED StrapPriorFitReport."""
+    sg = np.zeros(TOTAL_EDGE_SLOTS, dtype=np.float64)
+    if strap_gamma is not None:
+        n_c = min(TOTAL_EDGE_SLOTS, strap_gamma.size)
+        sg[:n_c] = np.asarray(strap_gamma, dtype=np.float64).ravel()[:n_c]
+    mcg = np.zeros(TOTAL_EDGE_SLOTS, dtype=np.float64)
+    if min_comp_gamma is not None:
+        n_c = min(TOTAL_EDGE_SLOTS, min_comp_gamma.size)
+        mcg[:n_c] = np.asarray(min_comp_gamma, dtype=np.float64).ravel()[:n_c]
+    return StrapPriorFitReport(
+        status_code=np.full(TOTAL_EDGE_SLOTS, int(StrapFitCode.COLD_UNOBSERVED), dtype=np.int32),
+        strap_gamma=sg,
+        min_comp_gamma=mcg,
+        d_eff=np.zeros(TOTAL_EDGE_SLOTS, dtype=np.float64),
+        rel_rms_prior=np.zeros(TOTAL_EDGE_SLOTS, dtype=np.float64),
+        rel_rms_map=np.zeros(TOTAL_EDGE_SLOTS, dtype=np.float64),
+        du_max_m=np.zeros(TOTAL_EDGE_SLOTS, dtype=np.float64),
+        t2_score=np.zeros(TOTAL_EDGE_SLOTS, dtype=np.float64),
+        t2_crit=np.zeros(TOTAL_EDGE_SLOTS, dtype=np.float64),
+        verified_mask=0,
+        shifted_mask=0,
+        u_resolved={},
+    )
+
+
+def _unpack_prior_r_right_old_mat3(prior_r_right_old: np.ndarray, k: int) -> np.ndarray:
+    """Convert prior_r_right_old[k] from wxyz quat (4,), flat mat3 (9,), or (3,3) to (3,3)."""
+    if prior_r_right_old.ndim == 3 and prior_r_right_old.shape[1:] == (3, 3):
+        return np.asarray(prior_r_right_old[k], dtype=np.float64).copy()
+    row = np.asarray(prior_r_right_old[k], dtype=np.float64).ravel()
+    if row.size == 9:
+        return row.reshape(3, 3).copy()
+    if row.size == 4:
+        w, x, y, z = float(row[0]), float(row[1]), float(row[2]), float(row[3])
+        n2 = w * w + x * x + y * y + z * z
+        if (not math.isfinite(n2)) or n2 < 1e-12:
+            return np.eye(3, dtype=np.float64)
+        inv = 1.0 / math.sqrt(n2)
+        m9 = np.empty(9, dtype=np.float64)
+        qto_mat3_s(w * inv, x * inv, y * inv, z * inv, m9, 0)
+        return m9.reshape(3, 3)
+    return np.eye(3, dtype=np.float64)
+
+
+def evaluate_strap_prior_fit_report(
+    ctx: MapContext,
+    stage3: Stage3Result,
+    lap: LaplaceState,
+    bones_out: np.ndarray,
+    strap_gamma: np.ndarray,
+    min_comp_gamma: np.ndarray,
+    strap_warm_start: dict[str, np.ndarray] | None,
+    r_sensor_to_bone: np.ndarray,
+    raw_slot_for_canonical: np.ndarray,
+    *,
+    mount_confident: np.ndarray | None = None,
+    prior_u_in_bnew: np.ndarray | dict[str, np.ndarray] | None = None,
+    prior_valid_mask: int = 0,
+    prior_r_right_old: np.ndarray | None = None,
+    prior_has_mnt: np.ndarray | None = None,
+) -> StrapPriorFitReport:
+    """Evaluate dispersion-calibrated Rao-score saved-strap fit verification across edges 0..8."""
+    lay = ctx.problem.layout
+    dat = ctx.problem.data
+    layout = ctx.layout
+    x_opt = stage3.x_opt
+    w_irls = stage3.w_irls_opt
+    r0 = lap.r0_weighted
+    m_s = int(lay.m_s)
+
+    status_code = np.full(TOTAL_EDGE_SLOTS, int(StrapFitCode.COLD_UNOBSERVED), dtype=np.int32)
+    sg_out = np.asarray(strap_gamma, dtype=np.float64).copy()
+    mcg_out = np.asarray(min_comp_gamma, dtype=np.float64).copy()
+    d_eff_arr = np.zeros(TOTAL_EDGE_SLOTS, dtype=np.float64)
+    rel_rms_prior_arr = np.zeros(TOTAL_EDGE_SLOTS, dtype=np.float64)
+    rel_rms_map_arr = np.zeros(TOTAL_EDGE_SLOTS, dtype=np.float64)
+    du_max_arr = np.zeros(TOTAL_EDGE_SLOTS, dtype=np.float64)
+    t2_score_arr = np.zeros(TOTAL_EDGE_SLOTS, dtype=np.float64)
+    t2_crit_arr = np.zeros(TOTAL_EDGE_SLOTS, dtype=np.float64)
+    verified_mask = 0
+    shifted_mask = 0
+    u_resolved: dict[str, np.ndarray] = {}
+
+    # Normalize prior_u_in_bnew into a (9, 6) array if provided
+    prior_arr: np.ndarray | None = None
+    eff_prior_mask = int(prior_valid_mask)
+    if isinstance(prior_u_in_bnew, dict):
+        prior_arr = np.zeros((TOTAL_EDGE_SLOTS, 6), dtype=np.float64)
+        dict_mask = 0
+        for ed in ALL_EDGES:
+            v = prior_u_in_bnew.get(ed.name)
+            if v is not None:
+                arr_v = np.asarray(v, dtype=np.float64).ravel()
+                if arr_v.size == 6 and bool(np.all(np.isfinite(arr_v))) and float(np.dot(arr_v, arr_v)) > 1e-8:
+                    prior_arr[ed.index] = arr_v
+                    dict_mask |= 1 << ed.index
+        if eff_prior_mask == 0:
+            eff_prior_mask = dict_mask
+        else:
+            eff_prior_mask &= dict_mask
+    elif prior_u_in_bnew is not None:
+        arr_in = np.asarray(prior_u_in_bnew, dtype=np.float64)
+        if arr_in.ndim == 2 and arr_in.shape[1] == 6 and arr_in.shape[0] >= 1:
+            prior_arr = np.zeros((TOTAL_EDGE_SLOTS, 6), dtype=np.float64)
+            nc_e = min(TOTAL_EDGE_SLOTS, arr_in.shape[0])
+            prior_arr[:nc_e] = arr_in[:nc_e]
+
+    # Build per-slot transport dM_k = R_right_new^T @ R_right_old when prior_has_mnt is provided.
+    # Unconfident trackers stay on R_right_old during applyOutcomeToSkeleton, so keep dM_k = I, dm_deg = 0.0.
+    mnt_conf_arr: np.ndarray | None = (
+        None if mount_confident is None else np.asarray(mount_confident, dtype=np.bool_).ravel()
+    )
+    dm_slot = np.broadcast_to(np.eye(3, dtype=np.float64), (9, 3, 3)).copy()
+    dm_deg = np.zeros(9, dtype=np.float64)
+    use_transport = (prior_has_mnt is not None) and (prior_r_right_old is not None)
+    if use_transport:
+        has_mnt_arr = np.asarray(prior_has_mnt, dtype=np.bool_).ravel()
+        r_old_arr = np.asarray(prior_r_right_old, dtype=np.float64)
+        for k in range(min(9, has_mnt_arr.size, r_old_arr.shape[0])):
+            if mnt_conf_arr is not None and k < mnt_conf_arr.size and (not bool(mnt_conf_arr[k])):
+                continue
+            if bool(has_mnt_arr[k]):
+                r_old_k = _unpack_prior_r_right_old_mat3(r_old_arr, k)
+                r_new_k = np.asarray(r_sensor_to_bone[k], dtype=np.float64).reshape(3, 3)
+                dm_k = r_new_k.T @ r_old_k
+                tr_val = max(-1.0, min(1.0, 0.5 * (float(np.trace(dm_k)) - 1.0)))
+                dm_slot[k] = dm_k
+                dm_deg[k] = math.acos(tr_val) * RAD_TO_DEG
+
+    # Precompute cold anatomical priors for 1-step unbiased refit on CONVERGED_SOLVE with stale prior
+    u_anat_all = build_anat_cold_priors(
+        upper_chest_len=float(bones_out[BONE_UPPER_CHEST]),
+        chest_len=float(bones_out[BONE_CHEST]),
+        waist_len=float(bones_out[BONE_WAIST]),
+        hip_len=float(bones_out[BONE_HIP]),
+        upper_leg_len=float(bones_out[BONE_UPPER_LEG]),
+        lower_leg_len=float(bones_out[BONE_LOWER_LEG]),
+        upper_arm_len=float(bones_out[BONE_UPPER_ARM]),
+        hips_width=float(bones_out[BONE_HIPS_WIDTH]),
+        shoulders_width=float(bones_out[BONE_SHOULDERS_WIDTH]),
+    )
+
+    # Precompute Stage-3 R_right and per-frame yaw cosines for exact data-only R5 normal equations
+    r_right = _compute_slot_r_right_np(layout, x_opt)
+    ry_cos = np.empty((lay.k, m_s), dtype=np.float64)
+    ry_sin = np.empty((lay.k, m_s), dtype=np.float64)
+    if m_s > 0:
+        for i in range(lay.k):
+            ang = float(x_opt[lay.phi_start + i]) - _eval_drift_np(layout, i, dat.b_s, x_opt)
+            ry_cos[i] = np.cos(ang)
+            ry_sin[i] = np.sin(ang)
+
+    dof_ratio = float(lay.n_data) / float(max(1, lay.n_data - lay.p_dim))
+    perm_swap = np.array((3, 4, 5, 0, 1, 2), dtype=np.int32)
+    sw_s = dat.sw_s
+
+    edge_data: dict[int, tuple[np.ndarray, np.ndarray, float, float, np.ndarray]] = {}
+    u_ptr = int(lay.u_edges_start)
+    r_ptr = int(lay.r5_start)
+    for e_svf in range(lay.n_svf_edges):
+        p_k = int(lay.svf_edge_p[e_svf])
+        c_k = int(lay.svf_edge_c[e_svf])
+        if p_k == SLOT_HMD:
+            u_ptr += 3
+            r_ptr += m_s * 3
+            continue
+
+        u_opt_raw = x_opt[u_ptr : u_ptr + 6].copy()
+        spec_otpe = _SVF_EDGE_TO_OTPE.get((p_k, c_k))
+        if spec_otpe is None:
+            u_ptr += 6
+            r_ptr += m_s * 3
+            continue
+
+        e_idx, swap_pc = spec_otpe
+        ip = int(lay.slot_pos[p_k])
+        ic = int(lay.slot_pos[c_k])
+
+        has_data = bool(
+            m_s > 0
+            and lay.r5_len > 0
+            and dat.has_a_svf[p_k]
+            and dat.has_kt_svf[p_k]
+            and dat.has_a_svf[c_k]
+            and dat.has_kt_svf[c_k]
+            and ctx.slot_is_imu[p_k]
+            and ctx.slot_has_accel[p_k]
+            and ctx.slot_is_imu[c_k]
+            and ctx.slot_has_accel[c_k]
+            and ((ctx.fault_detected_mask & (1 << p_k)) == 0)
+            and ((ctx.fault_detected_mask & (1 << c_k)) == 0)
+        )
+
+        if has_data:
+            w_edge = w_irls[r_ptr : r_ptr + m_s * 3].reshape(m_s, 3)
+            w_tot = sw_s[:, None] * w_edge
+            acc_disp = np.zeros(4, dtype=np.float64)
+            _acc_series_disp(r0, r_ptr, m_s, 3, acc_disp)
+            svf_w_est = (sw_s * 0.70) ** 2
+            sum_w_eff = float(np.sum(svf_w_est[:, None] * (w_edge * w_edge)))
+            infl_rao = _finalize_edge_rao_dispersion(acc_disp, m_s * 3, dof_ratio, sum_w_eff=sum_w_eff)
+
+            ry_p = np.zeros((m_s, 3, 3), dtype=np.float64)
+            ry_p[:, 0, 0] = ry_cos[ip]
+            ry_p[:, 0, 2] = ry_sin[ip]
+            ry_p[:, 1, 1] = 1.0
+            ry_p[:, 2, 0] = -ry_sin[ip]
+            ry_p[:, 2, 2] = ry_cos[ip]
+
+            ry_c = np.zeros((m_s, 3, 3), dtype=np.float64)
+            ry_c[:, 0, 0] = ry_cos[ic]
+            ry_c[:, 0, 2] = ry_sin[ic]
+            ry_c[:, 1, 1] = 1.0
+            ry_c[:, 2, 0] = -ry_sin[ic]
+            ry_c[:, 2, 2] = ry_cos[ic]
+
+            a_p_mat = np.einsum("mij,mjk,kl->mil", ry_p, dat.kt_svf[p_k], r_right[ip])
+            a_c_mat = np.einsum("mij,mjk,kl->mil", ry_c, dat.kt_svf[c_k], r_right[ic])
+            a_full = np.concatenate((a_p_mat, -a_c_mat), axis=2)
+
+            ap_rot = np.einsum("mij,mj->mi", ry_p, dat.a_svf[p_k])
+            ac_rot = np.einsum("mij,mj->mi", ry_c, dat.a_svf[c_k])
+            y_full = ac_rot - ap_rot
+
+            aw_2d = (a_full * w_tot[:, :, None]).reshape(m_s * 3, 6)
+            yw_1d = (y_full * w_tot).reshape(m_s * 3)
+
+            g_raw = aw_2d.T @ aw_2d
+            b_raw = aw_2d.T @ yw_1d
+            y2_val = float(np.dot(yw_1d, yw_1d))
+
+            if swap_pc:
+                g_mat = g_raw[np.ix_(perm_swap, perm_swap)]
+                b_vec = b_raw[perm_swap]
+                u_opt_otpe = u_opt_raw[perm_swap].copy()
+            else:
+                g_mat = g_raw
+                b_vec = b_raw
+                u_opt_otpe = u_opt_raw.copy()
+            g_mat = 0.5 * (g_mat + g_mat.T)
+            edge_data[e_idx] = (g_mat, b_vec, y2_val, infl_rao, u_opt_otpe)
+
+        u_ptr += 6
+        r_ptr += m_s * 3
+
+    for ed in ALL_EDGES:
+        e_idx = ed.index
+        ps = int(EDGE_PARENT[e_idx])
+        cs = int(EDGE_CHILD[e_idx])
+        edge_name = ed.name
+
+        # Determine whether a valid saved prior exists for this canonical edge
+        has_valid_prior = bool(prior_arr is not None and ((eff_prior_mask & (1 << e_idx)) != 0))
+        if has_valid_prior:
+            if (ctx.fault_detected_mask & ((1 << ps) | (1 << cs))) != 0:
+                has_valid_prior = False
+            elif (
+                ps < raw_slot_for_canonical.size
+                and cs < raw_slot_for_canonical.size
+                and (int(raw_slot_for_canonical[ps]) != ps or int(raw_slot_for_canonical[cs]) != cs)
+            ):
+                has_valid_prior = False
+
+        u_prior_e: np.ndarray | None = None
+        if has_valid_prior and prior_arr is not None:
+            if use_transport and max(float(dm_deg[ps]), float(dm_deg[cs])) > MOUNT_ROT_INVALIDATE_DEG:
+                has_valid_prior = False
+            else:
+                up_raw = prior_arr[e_idx]
+                if use_transport:
+                    u_tr = np.empty(6, dtype=np.float64)
+                    u_tr[:3] = dm_slot[ps] @ up_raw[:3]
+                    u_tr[3:6] = dm_slot[cs] @ up_raw[3:6]
+                    u_prior_e = u_tr
+                else:
+                    u_prior_e = up_raw.copy()
+                if not (
+                    bool(np.all(np.isfinite(u_prior_e)))
+                    and float(np.dot(u_prior_e, u_prior_e)) > 1e-8
+                    and _valid_geom(
+                        e_idx,
+                        float(u_prior_e[0]),
+                        float(u_prior_e[1]),
+                        float(u_prior_e[2]),
+                        float(u_prior_e[3]),
+                        float(u_prior_e[4]),
+                        float(u_prior_e[5]),
+                    )
+                ):
+                    has_valid_prior = False
+                    u_prior_e = None
+
+        rec = edge_data.get(e_idx)
+        if rec is None:
+            if has_valid_prior and u_prior_e is not None:
+                status_code[e_idx] = int(StrapFitCode.REUSED_UNVERIFIED)
+                u_resolved[edge_name] = u_prior_e
+            continue
+
+        g_mat, b_vec, y2_e, infl_rao, u_opt_otpe = rec
+        h_eff = g_mat / infl_rao
+        a_sys = h_eff + _RAO_LAMBDA_PRIOR_6
+        try:
+            m_mat = np.linalg.solve(a_sys, h_eff)
+            d_eff_e = max(0.0, float(np.trace(m_mat)))
+        except np.linalg.LinAlgError:
+            d_eff_e = 0.0
+        d_eff_arr[e_idx] = d_eff_e
+
+        rss_map = max(0.0, float(u_opt_otpe @ (g_mat @ u_opt_otpe) - 2.0 * np.dot(b_vec, u_opt_otpe) + y2_e))
+        rel_rms_map_e = math.sqrt(rss_map / max(1e-12, y2_e)) if y2_e > 1e-12 else 0.0
+        rel_rms_map_arr[e_idx] = rel_rms_map_e
+
+        t2_crit_e = d_eff_e + 3.5 * math.sqrt(2.0 * max(d_eff_e, 1e-6))
+        t2_crit_arr[e_idx] = t2_crit_e
+
+        fit_ok = True
+        if has_valid_prior and u_prior_e is not None:
+            grad_raw = b_vec - g_mat @ u_prior_e
+            g_eff_e = grad_raw / infl_rao
+            try:
+                du_rao_e = np.linalg.solve(a_sys, g_eff_e)
+            except np.linalg.LinAlgError:
+                du_rao_e = np.zeros(6, dtype=np.float64)
+            try:
+                du_map_e = np.linalg.solve(g_mat + _RAO_LAMBDA_PRIOR_6, grad_raw)
+            except np.linalg.LinAlgError:
+                du_map_e = np.zeros(6, dtype=np.float64)
+            du_max_e = max(float(np.linalg.norm(du_map_e[:3])), float(np.linalg.norm(du_map_e[3:6])))
+            t2_score_e = max(0.0, float(np.dot(g_eff_e, du_rao_e)))
+            rss_prior = max(0.0, float(u_prior_e @ (g_mat @ u_prior_e) - 2.0 * np.dot(b_vec, u_prior_e) + y2_e))
+            rel_rms_prior_e = math.sqrt(rss_prior / max(1e-12, y2_e)) if y2_e > 1e-12 else 0.0
+
+            du_max_arr[e_idx] = du_max_e
+            t2_score_arr[e_idx] = t2_score_e
+            rel_rms_prior_arr[e_idx] = rel_rms_prior_e
+            stat_fail = bool(t2_score_e > t2_crit_e)
+            phys_fail = bool(
+                (du_max_e > 0.055)
+                or (rel_rms_prior_e > max(0.65, rel_rms_map_e + 0.12))
+            )
+            fit_ok = bool(not (stat_fail and phys_fail))
+
+        y2_ok = y2_e >= 3.0
+        all_axes_verified = bool(mcg_out[e_idx] >= 0.50 and d_eff_e >= 3.0 and y2_ok)
+        partial_axes_testable = bool(d_eff_e >= 1.5 and y2_ok)
+
+        u_map_proj = strap_warm_start.get(edge_name) if strap_warm_start is not None else None
+        if u_map_proj is None:
+            u_map_proj = _project_strap_edge_warm_start(e_idx, u_opt_otpe, bones_out)
+        valid_u_map = bool(
+            u_map_proj is not None
+            and u_map_proj.size == 6
+            and bool(np.all(np.isfinite(u_map_proj)))
+            and _valid_geom(
+                e_idx,
+                float(u_map_proj[0]),
+                float(u_map_proj[1]),
+                float(u_map_proj[2]),
+                float(u_map_proj[3]),
+                float(u_map_proj[4]),
+                float(u_map_proj[5]),
+            )
+        )
+
+        mount_ok = True
+        if mnt_conf_arr is not None:
+            if ps < mnt_conf_arr.size and (not bool(mnt_conf_arr[ps])):
+                mount_ok = False
+            if cs < mnt_conf_arr.size and (not bool(mnt_conf_arr[cs])):
+                mount_ok = False
+
+        # 5-way mutually exclusive classification
+        if (
+            mount_ok
+            and sg_out[e_idx] >= STRAP_GAMMA_OVERWRITE_THRESH
+            and mcg_out[e_idx] >= 0.35
+            and y2_ok
+            and valid_u_map
+        ):
+            status_code[e_idx] = int(StrapFitCode.CONVERGED_SOLVE)
+            verified_mask |= 1 << e_idx
+            need_cold_refit = bool(
+                (has_valid_prior and (not fit_ok))
+                or (
+                    (not has_valid_prior)
+                    and bool(ctx.config.using_learned_u)
+                    and (ctx.config.u_nom_priors is not None)
+                )
+            )
+            need_transport_refit = bool(
+                has_valid_prior
+                and fit_ok
+                and use_transport
+                and (u_prior_e is not None)
+                and max(float(dm_deg[ps]), float(dm_deg[cs])) > 1.0
+            )
+            if need_cold_refit or need_transport_refit:
+                u_ref_prior = u_anat_all[e_idx] if need_cold_refit else u_prior_e
+                a_refit = np.ascontiguousarray(g_mat + _RAO_LAMBDA_PRIOR_6, dtype=np.float64).ravel()
+                r_refit = np.ascontiguousarray(b_vec + _RAO_LAMBDA_PRIOR_DIAG * u_ref_prior, dtype=np.float64)
+                u_clean = np.empty(6, dtype=np.float64)
+                l_work = np.empty(36, dtype=np.float64)
+                if solve_spd_cholesky(6, a_refit, r_refit, u_clean, l_work, 1e-12) and bool(np.all(np.isfinite(u_clean))):
+                    u_resolved[edge_name] = _project_strap_edge_warm_start(e_idx, u_clean, bones_out)
+                else:
+                    u_resolved[edge_name] = u_map_proj.copy()
+            else:
+                u_resolved[edge_name] = u_map_proj.copy()
+        elif mount_ok and has_valid_prior and u_prior_e is not None and all_axes_verified and fit_ok:
+            status_code[e_idx] = int(StrapFitCode.VERIFIED_PRIOR)
+            verified_mask |= 1 << e_idx
+            u_resolved[edge_name] = u_prior_e.copy()
+        elif mount_ok and has_valid_prior and u_prior_e is not None and partial_axes_testable and (not fit_ok):
+            status_code[e_idx] = int(StrapFitCode.PRIOR_MISMATCH_SHIFTED)
+            shifted_mask |= 1 << e_idx
+        elif has_valid_prior and u_prior_e is not None and ((not mount_ok) or ((not all_axes_verified) and ((not partial_axes_testable) or fit_ok))):
+            status_code[e_idx] = int(StrapFitCode.REUSED_UNVERIFIED)
+            u_resolved[edge_name] = u_prior_e.copy()
+        else:
+            status_code[e_idx] = int(StrapFitCode.COLD_UNOBSERVED)
+
+    return StrapPriorFitReport(
+        status_code=status_code,
+        strap_gamma=sg_out,
+        min_comp_gamma=mcg_out,
+        d_eff=d_eff_arr,
+        rel_rms_prior=rel_rms_prior_arr,
+        rel_rms_map=rel_rms_map_arr,
+        du_max_m=du_max_arr,
+        t2_score=t2_score_arr,
+        t2_crit=t2_crit_arr,
+        verified_mask=int(verified_mask),
+        shifted_mask=int(shifted_mask),
+        u_resolved=u_resolved,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2960,6 +3491,7 @@ def assemble_map_solve_output(
     stage3: Stage3Result,
     g_ll: float,
     lap: LaplaceState,
+    min_comp_gamma_out: np.ndarray | None = None,
 ) -> MapSolveOutput:
     """Assemble floor tie-in, bones, mounts, Z_2 ambiguity check, and OTPE warm start."""
     prob = ctx.problem
@@ -3051,7 +3583,15 @@ def assemble_map_solve_output(
             full_drift_c.fill(0.0)
             base = layout.drift_start + dsi * layout.n_free_knots
             full_drift_c[pri.free_cols] = x_opt[base : base + layout.n_free_knots]
-            end_drift[slot] = float(full_drift_c[layout.n_knots - 1])
+            ed_val = float(full_drift_c[layout.n_knots - 1])
+            if not math.isfinite(ed_val):
+                ed_val = 0.0
+            elif not bool(np.any(pri.drift_is_break)):
+                dt_end = abs(float(layout.knot_t[layout.n_knots - 1]) - float(layout.knot_t[layout.fixed_knot_idx]))
+                use_tight_arm_bound = bool(pri.fixed_bone_lengths) and (slot in (SLOT_L_UA, SLOT_R_UA))
+                lim_end = max_physical_drift_rad(dt_end, use_tight_arm_bound)
+                ed_val = max(-lim_end, min(lim_end, ed_val))
+            end_drift[slot] = ed_val
         q_slot.fill(0.0)
         q_slot[layout.phi_start + i] = 1.0
         q_slot[layout.idx_psi0] = -1.0
@@ -3064,7 +3604,7 @@ def assemble_map_solve_output(
     apply_subtree_z2_ambiguity_check(ctx, x_opt, chi2_per_dof, mount_sigma_deg, mount_gamma)
 
     strap_gamma = np.zeros(TOTAL_EDGE_SLOTS, dtype=np.float64)
-    strap_warm_start = build_strap_warm_start(ctx, x_opt, bones_out, lap, strap_gamma)
+    strap_warm_start = build_strap_warm_start(ctx, x_opt, bones_out, lap, strap_gamma, min_comp_gamma=min_comp_gamma_out)
 
     return MapSolveOutput(
         bones13=bones_out,
@@ -3098,7 +3638,7 @@ def assemble_map_solve_output(
     )
 
 
-def solve_unified_map(
+def _solve_unified_map_internal(
     active_slots: np.ndarray,
     slot_is_imu: np.ndarray,
     slot_has_accel: np.ndarray,
@@ -3112,8 +3652,8 @@ def solve_unified_map(
     coresets: Stage2CoresetResult,
     s1_init: Stage1AzimuthResult,
     config: SolveConfig,
-) -> MapSolveOutput:
-    """Execute Stage 3A/3B MAP solve + Stage 4 Laplace + Z_2 check + floor tie-in."""
+) -> tuple[MapContext, Stage3Result, LaplaceState, MapSolveOutput, np.ndarray]:
+    """Execute Stage 3A/3B MAP solve + Stage 4 Laplace + Z_2 check + floor tie-in, returning internals."""
     ctx = build_map_problem(
         active_slots=active_slots,
         slot_is_imu=slot_is_imu,
@@ -3133,10 +3673,46 @@ def solve_unified_map(
     update_frozen_weights(ctx.problem, ctx.fw, stage3.x_opt, True, False)
     lap = compute_laplace_covariance(ctx, stage3.x_opt, stage3.w_irls_opt, factor_eye_cond=True)
     g_ll = compute_lower_leg_obs_from_laplace(ctx, lap)
-    return assemble_map_solve_output(ctx, stage3, g_ll, lap)
+    min_comp_gamma = np.zeros(TOTAL_EDGE_SLOTS, dtype=np.float64)
+    map_out = assemble_map_solve_output(ctx, stage3, g_ll, lap, min_comp_gamma_out=min_comp_gamma)
+    return ctx, stage3, lap, map_out, min_comp_gamma
 
 
-def _run_stages_3_to_4_core(
+def solve_unified_map(
+    active_slots: np.ndarray,
+    slot_is_imu: np.ndarray,
+    slot_has_accel: np.ndarray,
+    quarantined: np.ndarray,
+    fault_detected_mask: int,
+    dur_sec: float,
+    t_start_sec: float,
+    t_end_sec: float,
+    splice_break_times: np.ndarray,
+    stand: Stage1AnchorResult,
+    coresets: Stage2CoresetResult,
+    s1_init: Stage1AzimuthResult,
+    config: SolveConfig,
+) -> MapSolveOutput:
+    """Execute Stage 3A/3B MAP solve + Stage 4 Laplace + Z_2 check + floor tie-in."""
+    _, _, _, map_out, _ = _solve_unified_map_internal(
+        active_slots=active_slots,
+        slot_is_imu=slot_is_imu,
+        slot_has_accel=slot_has_accel,
+        quarantined=quarantined,
+        fault_detected_mask=fault_detected_mask,
+        dur_sec=dur_sec,
+        t_start_sec=t_start_sec,
+        t_end_sec=t_end_sec,
+        splice_break_times=splice_break_times,
+        stand=stand,
+        coresets=coresets,
+        s1_init=s1_init,
+        config=config,
+    )
+    return map_out
+
+
+def _run_stages_3_to_4_core_with_strap_fit(
     k_slots: int,
     cfg: SolveConfig,
     active_slots: np.ndarray,
@@ -3153,9 +3729,15 @@ def _run_stages_3_to_4_core(
     role: Stage1RoleResult,
     s2: Stage2CoresetResult,
     s1c: Stage1AzimuthResult,
-) -> SolveResult:
-    """Shared Stage 3-4 solver + SolveResult assembly (UCS:12147-12280)."""
-    map_out = solve_unified_map(
+    *,
+    compute_fit_report: bool = True,
+    prior_u_in_bnew: np.ndarray | dict[str, np.ndarray] | None = None,
+    prior_valid_mask: int = 0,
+    prior_r_right_old: np.ndarray | None = None,
+    prior_has_mnt: np.ndarray | None = None,
+) -> tuple[SolveResult, StrapPriorFitReport]:
+    """Shared Stage 3-4 solver + SolveResult + StrapPriorFitReport assembly (UCS:12147-12280)."""
+    ctx, stage3, lap, map_out, min_comp_gamma = _solve_unified_map_internal(
         active_slots=active_slots,
         slot_is_imu=slot_is_imu,
         slot_has_accel=slot_has_accel,
@@ -3238,7 +3820,7 @@ def _run_stages_3_to_4_core(
     else:
         arm_summary = f"Arm motion insufficient for confident length solve (RMS {map_out.arm_rms_cm:.2f} cm)"
 
-    return SolveResult(
+    solve_res = SolveResult(
         solved=True,
         message=f"Unified SysID converged ({map_out.lm_iterations} LM iters, branch={map_out.floor_branch})",
         bone_lengths_m=map_out.bones13,
@@ -3296,6 +3878,102 @@ def _run_stages_3_to_4_core(
         lm_iterations=map_out.lm_iterations,
         raw_floor_offset_m=map_out.raw_floor_offset_m,
         raw_slot_for_canonical=raw_slot_for_canonical,
+    )
+    if compute_fit_report:
+        fit_report = evaluate_strap_prior_fit_report(
+            ctx=ctx,
+            stage3=stage3,
+            lap=lap,
+            bones_out=map_out.bones13,
+            strap_gamma=map_out.strap_gamma,
+            min_comp_gamma=min_comp_gamma,
+            strap_warm_start=map_out.strap_warm_start,
+            r_sensor_to_bone=r_sensor_to_bone,
+            raw_slot_for_canonical=raw_slot_for_canonical,
+            mount_confident=mount_confident,
+            prior_u_in_bnew=prior_u_in_bnew,
+            prior_valid_mask=prior_valid_mask,
+            prior_r_right_old=prior_r_right_old,
+            prior_has_mnt=prior_has_mnt,
+        )
+    else:
+        fit_report = build_empty_strap_fit_report(map_out.strap_gamma, min_comp_gamma)
+    return solve_res, fit_report
+
+
+def _run_stages_3_to_4_core(
+    k_slots: int,
+    cfg: SolveConfig,
+    active_slots: np.ndarray,
+    slot_is_imu: np.ndarray,
+    slot_has_accel: np.ndarray,
+    raw_idx_for_slot: np.ndarray,
+    dur_sec: float,
+    t_start_sec: float,
+    t_end_sec: float,
+    splice_break_times: np.ndarray,
+    post_fault_mask: int,
+    pol: Stage0PolarityResult,
+    anchor: Stage1AnchorResult,
+    role: Stage1RoleResult,
+    s2: Stage2CoresetResult,
+    s1c: Stage1AzimuthResult,
+) -> SolveResult:
+    res, _ = _run_stages_3_to_4_core_with_strap_fit(
+        k_slots=k_slots,
+        cfg=cfg,
+        active_slots=active_slots,
+        slot_is_imu=slot_is_imu,
+        slot_has_accel=slot_has_accel,
+        raw_idx_for_slot=raw_idx_for_slot,
+        dur_sec=dur_sec,
+        t_start_sec=t_start_sec,
+        t_end_sec=t_end_sec,
+        splice_break_times=splice_break_times,
+        post_fault_mask=post_fault_mask,
+        pol=pol,
+        anchor=anchor,
+        role=role,
+        s2=s2,
+        s1c=s1c,
+        compute_fit_report=False,
+    )
+    return res
+
+
+def run_stages_3_to_4_from_s012_with_strap_fit(
+    cap: CaptureInput,
+    cfg: SolveConfig,
+    s012: object,
+    *,
+    prior_u_in_bnew: np.ndarray | dict[str, np.ndarray] | None = None,
+    prior_valid_mask: int = 0,
+    prior_r_right_old: np.ndarray | None = None,
+    prior_has_mnt: np.ndarray | None = None,
+) -> tuple[SolveResult, StrapPriorFitReport]:
+    """Execute Stage 3-4 from Stage0To2Output and return (SolveResult, StrapPriorFitReport)."""
+    return _run_stages_3_to_4_core_with_strap_fit(
+        k_slots=int(cap.k_slots),
+        cfg=cfg,
+        active_slots=np.ascontiguousarray(getattr(s012, "active_slots"), dtype=np.int32),
+        slot_is_imu=np.ascontiguousarray(getattr(s012, "slot_is_imu"), dtype=np.bool_),
+        slot_has_accel=np.ascontiguousarray(getattr(s012, "slot_has_accel"), dtype=np.bool_),
+        raw_idx_for_slot=np.ascontiguousarray(getattr(s012, "raw_idx_for_slot"), dtype=np.int32),
+        dur_sec=float(getattr(s012, "dur_sec")),
+        t_start_sec=float(getattr(s012, "t_start_sec")),
+        t_end_sec=float(getattr(s012, "t_end_sec")),
+        splice_break_times=np.ascontiguousarray(getattr(s012, "splice_break_times"), dtype=np.float64),
+        post_fault_mask=int(getattr(s012, "post_fault_mask")),
+        pol=getattr(s012, "pol"),
+        anchor=getattr(s012, "stand"),
+        role=getattr(s012, "role"),
+        s2=getattr(s012, "coresets"),
+        s1c=getattr(s012, "s1_init"),
+        compute_fit_report=True,
+        prior_u_in_bnew=prior_u_in_bnew,
+        prior_valid_mask=prior_valid_mask,
+        prior_r_right_old=prior_r_right_old,
+        prior_has_mnt=prior_has_mnt,
     )
 
 
@@ -3378,6 +4056,7 @@ __all__ = [
     "apply_subtree_z2_ambiguity_check",
     "assemble_map_solve_output",
     "build_connected_z2_cut_masks",
+    "build_empty_strap_fit_report",
     "build_map_problem",
     "build_residual_layout",
     "build_spline_basis",
@@ -3394,6 +4073,7 @@ __all__ = [
     "compute_stance_episodes",
     "compute_svf_edge_curvature_and_inflate",
     "eval_laplace_post_var",
+    "evaluate_strap_prior_fit_report",
     "make_map_x0",
     "populate_solved_bones",
     "query_laplace_obs",
@@ -3403,5 +4083,6 @@ __all__ = [
     "run_stage3_floor_free",
     "run_stages_3_to_4",
     "run_stages_3_to_4_from_s012",
+    "run_stages_3_to_4_from_s012_with_strap_fit",
     "solve_unified_map",
 ]

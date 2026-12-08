@@ -36,14 +36,21 @@ from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 if os.name == "nt":
     import msvcrt
 else:
     import fcntl
 
-for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS", "TORCH_NUM_THREADS"):
+for _k in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMBA_NUM_THREADS",
+    "TORCH_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+):
     os.environ.setdefault(_k, "1")
 
 import numpy as np
@@ -54,6 +61,8 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from compare_live_vs_reference import (  # noqa: E402
+    _DUMP_DTYPE_V1,
+    _DUMP_DTYPE_V2,
     AH_STATE_NAMES,
     JOINT_SPECS,
     SLOT_NAMES,
@@ -63,8 +72,13 @@ from compare_live_vs_reference import (  # noqa: E402
 from forensic_reconstruct import q_to_mat, rot_y_mat, wrap_deg  # noqa: E402
 from offline_attachment import trusted_attachment_events  # noqa: E402
 from offline_pose_reconstructor import (  # noqa: E402
-    BONE_NAMES, BONE_TO_IMU, _input_signature, compute_ref_algo_hash,
+    BONE_NAMES, BONE_TO_IMU, REF_ALGO_VERSION, _input_signature, compute_ref_algo_hash,
     reference_cache_path, solve_world_heading_fix_psi,
+)
+from ref_cache_lookup import (  # noqa: E402
+    find_guided_ref_cache_files,
+    ref_meta_matches_input,
+    resolve_existing_reference_cache_path,
 )
 from read_highrate_rec import HEADER_BYTES as SLIMEBIN_REC_HEADER_BYTES, REC_DTYPE as SLIMEBIN_REC_DTYPE  # noqa: E402
 from plot_ref_seeded_divergence import (  # noqa: E402
@@ -1223,33 +1237,27 @@ def _ref_matches_slimebin(ref_path: Path, slimebin_path: Path, stem: str) -> boo
 def _guided_ref_paths(src_id: str, slimebin_path: Path) -> dict[str, Path]:
     """Discover current caches built with handling labels for this exact input."""
     root = _ref_build_cache_dir(src_id)
-    blind = reference_cache_path(slimebin_path, root, attachment_events=[])
-    choices = {}
-    for path in sorted(blind.parent.parent.glob(f"*/{blind.name}")):
-        if path == blind:
-            continue
-        meta = _read_ref_meta_fast(path) or {}
-        events = meta.get("attachment_events")
-        if not events or meta.get("ref_algo_hash") != blind.parent.parent.name:
-            continue
-        if meta.get("input_sig") != _input_signature(slimebin_path):
-            continue
-        if path == reference_cache_path(slimebin_path, root, attachment_events=events):
-            choices[path.parent.name] = path
-    return choices
+    return find_guided_ref_cache_files(
+        slimebin_path,
+        root,
+        REF_ALGO_VERSION,
+        compute_ref_algo_hash(),
+    )
 
 
 def _find_ref_path(src_id: str, stem: str, slimebin_path: Path, variant: str = "") -> Path | None:
     """Prefer a current reference matching the recording and selected handling evidence.
 
     - Etalon:
-      1) processing_cache/ref_cache/<stem>.ref.npz
-      2) <source_dir>/<stem>.ref.npz
+      1) processing_cache/ref_cache/<REF_ALGO_VERSION>/<hash>/<tag>/<stem>.ref.npz (exact or cross-machine content match)
+      2) processing_cache/ref_cache/<stem>.ref.npz
+      3) <source_dir>/<stem>.ref.npz
     - Non-Etalon (user1, user2, nikki_2h_staged):
-      1) processing_cache/ref_cache/<source_id>/<stem>.ref.npz
-      2) processing_cache/ref_cache/<source_id>__<stem>.ref.npz
-      3) processing_cache/ref_cache/<stem>.ref.npz (verified by input_sig.bin_size)
-      4) <source_dir>/<stem>.ref.npz
+      1) processing_cache/ref_cache/<source_id>/<REF_ALGO_VERSION>/<hash>/<tag>/<stem>.ref.npz
+      2) processing_cache/ref_cache/<source_id>/<stem>.ref.npz
+      3) processing_cache/ref_cache/<source_id>__<stem>.ref.npz
+      4) processing_cache/ref_cache/<stem>.ref.npz (verified by input_sig.bin_size)
+      5) <source_dir>/<stem>.ref.npz
     """
     if variant and variant != "blind":
         guided = _guided_ref_paths(src_id, slimebin_path).get(variant)
@@ -1258,15 +1266,15 @@ def _find_ref_path(src_id: str, stem: str, slimebin_path: Path, variant: str = "
         return guided
 
     events = [] if variant == "blind" else trusted_attachment_events(slimebin_path)
-    current = reference_cache_path(slimebin_path, _ref_build_cache_dir(src_id), attachment_events=events)
-    if current.is_file():
-        meta = _read_ref_meta_fast(current) or {}
-        if (
-            meta.get("ref_algo_hash") == compute_ref_algo_hash()
-            and meta.get("input_sig") == _input_signature(slimebin_path)
-            and meta.get("attachment_events", []) == events
-        ):
-            return current
+    build_root = _ref_build_cache_dir(src_id)
+    current = resolve_existing_reference_cache_path(
+        slimebin_path,
+        build_root,
+        attachment_events=events,
+        allow_flat_fallback=not bool(events),
+    )
+    if current is not None:
+        return current
     if events or variant == "blind":
         # A requested evidence set needs its own build; an archive is not an equivalent substitute.
         return None
@@ -1310,7 +1318,16 @@ def _reference_origin(path: Path | None, src_id: str, slimebin_path: Path) -> di
         return {}
     meta = _read_ref_meta_fast(path) or {}
     events = meta.get("attachment_events") or []
-    current = path == reference_cache_path(slimebin_path, _ref_build_cache_dir(src_id), attachment_events=events)
+    cur_hash = compute_ref_algo_hash()
+    exact_cur = reference_cache_path(slimebin_path, _ref_build_cache_dir(src_id), attachment_events=events)
+    current = (
+        path == exact_cur
+        or (
+            meta.get("ref_algo_hash") == cur_hash
+            and path.parent.parent == exact_cur.parent.parent
+            and ref_meta_matches_input(path, meta, slimebin_path)
+        )
+    )
     origin = "archived"
     if current:
         origin = "handling labels" if events else "current blind"
@@ -1345,17 +1362,71 @@ def _min_etalon_mtime_ns() -> int:
     return max(mtimes) if mtimes else 0
 
 
-def _min_python_replay_mtime_ns() -> int:
-    if not SHARK_PY_DIR.is_dir():
-        return 0
-    best = 0
-    for p in SHARK_PY_DIR.rglob("*.py"):
+_NON_REPLAY_PY_FILENAMES: frozenset[str] = frozenset({
+    "__init__.py",
+    "__main__.py",
+    "cli.py",
+    "numba_build.py",
+    "numba_cache.py",
+    "calib_eval.py",
+    "ik_capture_buffer.py",
+})
+_NON_REPLAY_PY_PREFIXES: tuple[str, ...] = ("calib_",)
+
+# Modules that only run when shark_enabled=True and never affect Stock (shark_enabled=False) replays.
+_SHARK_ONLY_PY_FILENAMES: frozenset[str] = frozenset({
+    "analytical_smooth_spine.py",
+    "arm_acquisition.py",
+    "auto_heading_recovery.py",
+    "bg_reference_estimator.py",
+    "blind_tracker_auto_id.py",
+    "cooperative_pacer.py",
+    "front_end_signal_bus.py",
+    "high_disturbance_filter.py",
+    "live_swap_monitor.py",
+    "online_mounting.py",
+    "online_tracker_position.py",
+    "otpe.py",
+    "posture_and_standing.py",
+    "seated_lying_drift.py",
+    "session_shift_detector.py",
+    "tracker_accel_polarity.py",
+})
+_SHARK_ONLY_PY_PREFIXES: tuple[str, ...] = ("tiny_ori",)
+
+
+def _iter_python_replay_files(
+    shark_py_dir: Path | None = None,
+    *,
+    stock_only: bool = False,
+) -> list[Path]:
+    root = SHARK_PY_DIR if shark_py_dir is None else Path(shark_py_dir)
+    if not root.is_dir():
+        return []
+    out: list[Path] = []
+    for p in sorted(root.rglob("*.py")):
         try:
-            rel_parts = p.relative_to(SHARK_PY_DIR).parts
+            rel_parts = p.relative_to(root).parts
         except ValueError:
             rel_parts = p.parts
         if "__pycache__" in rel_parts or "tests" in rel_parts:
             continue
+        name = p.name
+        if name in _NON_REPLAY_PY_FILENAMES or name.startswith(_NON_REPLAY_PY_PREFIXES):
+            continue
+        if stock_only and (name in _SHARK_ONLY_PY_FILENAMES or name.startswith(_SHARK_ONLY_PY_PREFIXES)):
+            continue
+        out.append(p)
+    return out
+
+
+def _min_python_replay_mtime_ns(
+    shark_py_dir: Path | None = None,
+    *,
+    stock_only: bool = False,
+) -> int:
+    best = 0
+    for p in _iter_python_replay_files(shark_py_dir, stock_only=stock_only):
         try:
             mt = p.stat().st_mtime_ns
             if mt > best:
@@ -1363,6 +1434,11 @@ def _min_python_replay_mtime_ns() -> int:
         except OSError:
             continue
     return best
+
+
+def _min_python_stock_replay_mtime_ns(shark_py_dir: Path | None = None) -> int:
+    """Return max mtime_ns across shark_py files that can affect Stock (shark_enabled=False) replays."""
+    return _min_python_replay_mtime_ns(shark_py_dir, stock_only=True)
 
 
 _NUMBA_COLD_CACHE_LOCK = threading.Lock()
@@ -1477,7 +1553,7 @@ def _stock_full_dump_path(cache_key: str, no_leg_tweaks: bool = False) -> Path:
 def _find_stock_full_pose_path(cache_key: str, no_leg_tweaks: bool = False) -> Path | None:
     if not SHARK_PY_REPLAY_RUNNER.is_file():
         return None
-    min_mtime_ns = _min_python_replay_mtime_ns()
+    min_mtime_ns = _min_python_stock_replay_mtime_ns()
     cand = _stock_full_dump_path(cache_key, no_leg_tweaks=no_leg_tweaks)
     status_path = Path(str(cand) + ".status.json")
     if not cand.is_file() or not status_path.is_file():
@@ -2364,6 +2440,37 @@ def _build_python_etalon_cmd(slimebin_path: Path, dump_out_path: Path, layout: i
     ]
 
 
+_SEAM_LOAD_LOCK = threading.Lock()
+_SEAMS_LOADED_IN_PROC = False
+
+
+def _ensure_python_seams_loaded_in_proc() -> None:
+    """Serialize one-time in-process @cfunc deserialization so concurrent replays never race."""
+    global _SEAMS_LOADED_IN_PROC
+    if _SEAMS_LOADED_IN_PROC:
+        return
+    with _SEAM_LOAD_LOCK:
+        if _SEAMS_LOADED_IN_PROC:
+            return
+        if str(PROJ_ROOT) not in sys.path:
+            sys.path.insert(0, str(PROJ_ROOT))
+        from shark_py.shark import (
+            auto_heading_recovery as _ahr_mod,
+            bg_reference_estimator as _bg_mod,
+            high_disturbance_filter as _k9_mod,
+            online_mounting as _om_mod,
+            otpe as _otpe_mod,
+            seated_lying_drift as _sd_mod,
+        )
+        _otpe_mod.get_otpe_cfunc_addr()
+        _sd_mod.get_sd_cfunc_addr()
+        _ahr_mod.get_ahr_cfunc_addr()
+        _k9_mod.get_k9_cfunc_addr()
+        _om_mod.get_om_cfunc_addr()
+        _bg_mod.get_bg_ingest_cfunc_addr()
+        _SEAMS_LOADED_IN_PROC = True
+
+
 def _run_python_etalon_inprocess(
     slimebin_path: Path,
     dump_out_path: Path,
@@ -2374,6 +2481,7 @@ def _run_python_etalon_inprocess(
 ) -> dict[str, Any]:
     if str(PROJ_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJ_ROOT))
+    _ensure_python_seams_loaded_in_proc()
     from shark_py.io.replay_runner import EtalonReplayConfig, run_etalon_replay
 
     dump_out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2400,6 +2508,7 @@ def _run_python_equalize_inprocess(
 ) -> dict[str, Any]:
     if str(PROJ_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJ_ROOT))
+    _ensure_python_seams_loaded_in_proc()
     from shark_py.io.replay_runner import RefSeededReplayConfig, run_ref_seeded_replay
 
     dump_bin.parent.mkdir(parents=True, exist_ok=True)
@@ -2413,6 +2522,278 @@ def _run_python_equalize_inprocess(
         shark_enabled=bool(shark_enabled),
     )
     return run_ref_seeded_replay(cfg)
+
+
+# ---------------------------------------------------------------------------
+# Direct Subsampled Memmap Reader for SLIMELV2 / SLIMELV1 Viewer Loads
+# ---------------------------------------------------------------------------
+_STOCK_LIVE_FIELDS: tuple[str, ...] = ("applied_yaw_deg", "bones")
+_ONLINE_SUB_LIVE_FIELDS: tuple[str, ...] = (
+    "applied_yaw_deg",
+    "live_flags",
+    "ah_state_code",
+    "bones",
+    "svf_node_info",
+    "edge_min_eig",
+    "hd_weight",
+    "u_hat_live",
+)
+_ALL_LIVE_BIN_FIELDS: tuple[str, ...] = (
+    "t_s",
+    "frame_idx",
+    "rc",
+    "bones",
+    "applied_yaw_deg",
+    "target_yaw_deg",
+    "ah_state_code",
+    "live_flags",
+    "floor_gain",
+    "n_green",
+    "u_hat_live",
+    "edge_min_eig",
+    "online_mount_deg",
+    "seated_applied_deg",
+    "seated_est_dpm",
+    "hd_weight",
+    "svf_node_info",
+    "computed_leg_pos",
+    "leg_tweaks_blend",
+)
+_LIVE_BIN_INT_FIELDS: frozenset[str] = frozenset({"frame_idx", "rc", "ah_state_code", "live_flags", "n_green"})
+_LIVE_BIN_V2_ONLY_FIELDS: frozenset[str] = frozenset({
+    "u_hat_live",
+    "edge_min_eig",
+    "online_mount_deg",
+    "seated_applied_deg",
+    "seated_est_dpm",
+    "hd_weight",
+    "svf_node_info",
+    "computed_leg_pos",
+    "leg_tweaks_blend",
+})
+
+
+def _close_memmap_safely(mm: np.memmap | None) -> None:
+    if mm is None:
+        return
+    mmap_obj = getattr(mm, "_mmap", None)
+    if mmap_obj is not None:
+        try:
+            mmap_obj.close()
+        except Exception:
+            pass
+
+
+def _parse_live_pose_bin_header(dump_path: str | Path) -> tuple[Path, str, int, bool, int, int, int, np.dtype]:
+    p = Path(dump_path)
+    file_sz = p.stat().st_size
+    if file_sz < 32:
+        raise ValueError(f"Live pose dump too small: {p} ({file_sz} B)")
+    with p.open("rb") as f:
+        hdr = f.read(32)
+    magic = hdr[:8].decode("ascii", errors="replace")
+    ver, rec_bytes, n_bones, n_imus, layout, stride = [int(x) for x in np.frombuffer(hdr[8:32], dtype="<i4")]
+    if n_bones != 18 or n_imus != 9:
+        raise ValueError(f"Unsupported skeleton dims in {p}: bones={n_bones} imus={n_imus}")
+    if magic == "SLIMELV2":
+        if ver != 2 or rec_bytes != 1288:
+            raise ValueError(f"Unsupported SLIMELV2 header in {p}: ver={ver} rec={rec_bytes}")
+        dtype = _DUMP_DTYPE_V2
+        has_v2 = True
+    elif magic == "SLIMELV1":
+        if ver != 1 or rec_bytes != 824:
+            raise ValueError(f"Unsupported SLIMELV1 header in {p}: ver={ver} rec={rec_bytes}")
+        dtype = _DUMP_DTYPE_V1
+        has_v2 = False
+    else:
+        raise ValueError(f"Invalid magic {magic!r} in {p} (expected SLIMELV2 or SLIMELV1)")
+    payload_bytes = file_sz - 32
+    if payload_bytes % rec_bytes != 0:
+        raise ValueError(f"Truncated {magic} payload in {p}: {payload_bytes} B not divisible by {rec_bytes}")
+    n_frames = payload_bytes // rec_bytes
+    return p, magic, int(ver), bool(has_v2), int(n_frames), int(layout), int(stride), dtype
+
+
+def _read_live_pose_bin_timebase(dump_path: str | Path) -> dict[str, Any]:
+    """Read header, t_s, frame_idx, row-0 applied_yaw_deg, and status_json without loading full bones."""
+    p, magic, ver, has_v2, n_frames, layout, stride, dtype = _parse_live_pose_bin_header(dump_path)
+    mm: np.memmap | None = None
+    try:
+        if n_frames > 0:
+            mm = np.memmap(p, dtype=dtype, mode="r", offset=32, shape=(n_frames,))
+            t_s = mm["t_s"].astype(np.float64, copy=True)
+            frame_idx = mm["frame_idx"].astype(np.int32, copy=True)
+            rc = mm["rc"].astype(np.int32, copy=True)
+            applied_yaw_deg_0 = mm["applied_yaw_deg"][0].astype(np.float64, copy=True)
+        else:
+            t_s = np.empty(0, dtype=np.float64)
+            frame_idx = np.empty(0, dtype=np.int32)
+            rc = np.empty(0, dtype=np.int32)
+            applied_yaw_deg_0 = None
+    finally:
+        _close_memmap_safely(mm)
+        del mm
+
+    return {
+        "magic": magic,
+        "version": ver,
+        "has_v2": has_v2,
+        "n_frames": n_frames,
+        "layout": layout,
+        "stride": stride,
+        "t_s": t_s,
+        "frame_idx": frame_idx,
+        "rc": rc,
+        "applied_yaw_deg_0": applied_yaw_deg_0,
+        "status_json": _read_status_json(p),
+    }
+
+
+def _extract_fields_from_live_rows(
+    rows: np.ndarray,
+    *,
+    has_v2: bool,
+    fields: Sequence[str] | None,
+) -> dict[str, Any]:
+    wanted = set(_ALL_LIVE_BIN_FIELDS if fields is None else fields)
+    out: dict[str, Any] = {}
+    if "bones" in wanted:
+        bones = rows["bones"].astype(np.float64, copy=True)
+        out["head_pos"] = bones[:, :, 0:3]
+        out["tail_pos"] = bones[:, :, 3:6]
+        out["quat_xyzw"] = bones[:, :, 6:10]
+    for fk in _ALL_LIVE_BIN_FIELDS:
+        if fk == "bones" or fk not in wanted:
+            continue
+        if fk in _LIVE_BIN_V2_ONLY_FIELDS and not has_v2:
+            out[fk] = None
+            continue
+        target_dtype = np.int32 if fk in _LIVE_BIN_INT_FIELDS else np.float64
+        out[fk] = rows[fk].astype(target_dtype, copy=True)
+    return out
+
+
+def load_live_pose_bin_subsampled(
+    dump_path: str | Path,
+    indices: np.ndarray | Sequence[int],
+    *,
+    fields: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Read ONLY the requested frame indices directly via np.memmap (bit-exact to load_live_pose_bin[k][idx])."""
+    p, magic, ver, has_v2, n_frames, layout, stride, dtype = _parse_live_pose_bin_header(dump_path)
+    idx = np.asarray(indices, dtype=np.int64)
+    mm: np.memmap | None = None
+    try:
+        if n_frames > 0 and len(idx) > 0:
+            mm = np.memmap(p, dtype=dtype, mode="r", offset=32, shape=(n_frames,))
+            rows = np.array(mm[idx], copy=True)
+        else:
+            rows = np.empty(0, dtype=dtype)
+        extracted = _extract_fields_from_live_rows(rows, has_v2=has_v2, fields=fields)
+    finally:
+        _close_memmap_safely(mm)
+        del mm
+
+    out: dict[str, Any] = {
+        "magic": magic,
+        "version": ver,
+        "has_v2": has_v2,
+        "n_frames": n_frames,
+        "n_selected": int(len(idx)),
+        "layout": layout,
+        "stride": stride,
+        "status_json": _read_status_json(p),
+    }
+    out.update(extracted)
+    return out
+
+
+def _compute_learning_gate_grid_indices(n_live: int, t0: float, t1: float) -> np.ndarray:
+    if n_live <= 0:
+        return np.empty(0, dtype=np.int64)
+    dur_s = float(t1 - t0) if n_live > 1 else 0.0
+    hz_src = (n_live - 1) / dur_s if dur_s > 1e-3 else 160.0
+    grid_step = max(1, int(round(hz_src / 50.0)))
+    grid_live = np.arange(0, n_live, grid_step, dtype=np.int64)
+    if grid_live[-1] != n_live - 1:
+        grid_live = np.append(grid_live, n_live - 1)
+    return grid_live
+
+
+def _load_live_pose_bin_for_viewer_online(
+    dump_path: str | Path,
+    live_idx: np.ndarray,
+    *,
+    t_s_full: np.ndarray,
+    slimebin_path: Path | None = None,
+) -> tuple[dict[str, Any], np.ndarray, dict[str, Any]]:
+    """Single-open memmap loader for Viewer SHARK bundles: 30 Hz bones/u_hat + light 50 Hz gate columns."""
+    p, magic, ver, has_v2, n_frames, layout, stride, dtype = _parse_live_pose_bin_header(dump_path)
+    idx = np.asarray(live_idx, dtype=np.int64)
+    has_slimebin = bool(
+        slimebin_path is not None
+        and slimebin_path.is_file()
+        and (slimebin_path.stat().st_size - SLIMEBIN_REC_HEADER_BYTES) >= SLIMEBIN_REC_DTYPE.itemsize
+    )
+    grid_live = _compute_learning_gate_grid_indices(
+        n_frames,
+        float(t_s_full[0]) if n_frames > 0 else 0.0,
+        float(t_s_full[-1]) if n_frames > 0 else 0.0,
+    )
+    mm: np.memmap | None = None
+    try:
+        if n_frames > 0:
+            mm = np.memmap(p, dtype=dtype, mode="r", offset=32, shape=(n_frames,))
+            rows_sub = np.array(mm[idx], copy=True) if len(idx) > 0 else np.empty(0, dtype=dtype)
+            sub_extracted = _extract_fields_from_live_rows(
+                rows_sub,
+                has_v2=has_v2,
+                fields=_ONLINE_SUB_LIVE_FIELDS,
+            )
+            del rows_sub
+
+            # Extract light 50 Hz gate fields directly without copying unused bones/u_hat_live
+            # (only include bones on the rare fallback where .slimebin is absent).
+            grid_dict: dict[str, Any] = {
+                "t_s": mm["t_s"][grid_live].astype(np.float64, copy=True),
+                "frame_idx": mm["frame_idx"][grid_live].astype(np.int32, copy=True),
+                "rc": mm["rc"][grid_live].astype(np.int32, copy=True),
+                "live_flags": mm["live_flags"][grid_live].astype(np.int32, copy=True),
+                "ah_state_code": mm["ah_state_code"][grid_live].astype(np.int32, copy=True),
+                "applied_yaw_deg": mm["applied_yaw_deg"][grid_live].astype(np.float64, copy=True),
+                "hd_weight": mm["hd_weight"][grid_live].astype(np.float64, copy=True) if has_v2 else None,
+                "svf_node_info": mm["svf_node_info"][grid_live].astype(np.float64, copy=True) if has_v2 else None,
+                "edge_min_eig": mm["edge_min_eig"][grid_live].astype(np.float64, copy=True) if has_v2 else None,
+                "online_mount_deg": mm["online_mount_deg"][grid_live].astype(np.float64, copy=True) if has_v2 else None,
+            }
+            if not has_slimebin:
+                g_bones = mm["bones"][grid_live].astype(np.float64, copy=True)
+                grid_dict["head_pos"] = g_bones[:, :, 0:3]
+                grid_dict["quat_xyzw"] = g_bones[:, :, 6:10]
+        else:
+            empty_rows = np.empty(0, dtype=dtype)
+            sub_extracted = _extract_fields_from_live_rows(
+                empty_rows,
+                has_v2=has_v2,
+                fields=_ONLINE_SUB_LIVE_FIELDS,
+            )
+            grid_dict = {}
+    finally:
+        _close_memmap_safely(mm)
+        del mm
+
+    live_sub: dict[str, Any] = {
+        "magic": magic,
+        "version": ver,
+        "has_v2": has_v2,
+        "n_frames": n_frames,
+        "n_selected": int(len(idx)),
+        "layout": layout,
+        "stride": stride,
+        "status_json": _read_status_json(p),
+    }
+    live_sub.update(sub_extracted)
+    return live_sub, grid_live, grid_dict
 
 
 # ---------------------------------------------------------------------------
@@ -2553,6 +2934,9 @@ def _compute_online_learning_gates(
     slimebin_path: Path | None,
     stand_hmd_y: float = 1.60,
     mode_6t: bool = False,
+    *,
+    grid_live_data: tuple[np.ndarray, dict[str, Any]] | None = None,
+    orig_live_idx: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute the 3 live Online Learning-Gate strips (0..1, float32) at `live_idx`:
       - on_heading_learn: (N_sub, 9) gated heading learning quality
@@ -2583,36 +2967,55 @@ def _compute_online_learning_gates(
     on_heading_learn = np.where(head_allowed_sub[:, None], svf_raw_sub * hd_w_sub, 0.0).astype(np.float32)
 
     # Build ~50 Hz uniform-ish grid across the full `live` span for faithful causal gates
-    live_t = live["t_s"]
-    live_f = live["frame_idx"]
-    dur_s = float(live_t[-1] - live_t[0]) if n_live > 1 else 0.0
-    hz_src = (n_live - 1) / dur_s if dur_s > 1e-3 else 160.0
-    grid_step = max(1, int(round(hz_src / 50.0)))
-    grid_live = np.arange(0, n_live, grid_step, dtype=np.int64)
-    if grid_live[-1] != n_live - 1:
-        grid_live = np.append(grid_live, n_live - 1)
-    m = len(grid_live)
-    t_g = live_t[grid_live].astype(np.float64)
+    if grid_live_data is not None:
+        grid_live, grid_src = grid_live_data
+        m = len(grid_live)
+        t_g = grid_src["t_s"].astype(np.float64, copy=False)
+        live_f_g = grid_src["frame_idx"]
+        rc_g = grid_src["rc"]
+        flags_g = _unpack_live_flags(grid_src["live_flags"])
+        ah_code_g = grid_src["ah_state_code"]
+        app_yaw_g = grid_src["applied_yaw_deg"]
+        if has_v2 and grid_src.get("hd_weight") is not None:
+            hd_w_g = np.clip(grid_src["hd_weight"], 0.0, 1.0)
+        else:
+            hd_w_g = np.ones((m, 9), dtype=np.float64)
+        if has_v2 and grid_src.get("svf_node_info") is not None:
+            svf_info_g = grid_src["svf_node_info"]
+        else:
+            svf_info_g = np.zeros((m, 9), dtype=np.float64)
+    else:
+        grid_src = None
+        live_t = live["t_s"]
+        live_f = live["frame_idx"]
+        grid_live = _compute_learning_gate_grid_indices(
+            n_live,
+            float(live_t[0]),
+            float(live_t[-1]),
+        )
+        m = len(grid_live)
+        t_g = live_t[grid_live].astype(np.float64)
+        live_f_g = live_f[grid_live]
+        rc_g = live["rc"][grid_live]
+        flags_g = _unpack_live_flags(live["live_flags"][grid_live])
+        ah_code_g = live["ah_state_code"][grid_live]
+        app_yaw_g = live["applied_yaw_deg"][grid_live]
+        if has_v2 and live.get("hd_weight") is not None:
+            hd_w_g = np.clip(live["hd_weight"][grid_live], 0.0, 1.0)
+        else:
+            hd_w_g = np.ones((m, 9), dtype=np.float64)
+        if has_v2 and live.get("svf_node_info") is not None:
+            svf_info_g = live["svf_node_info"][grid_live]
+        else:
+            svf_info_g = np.zeros((m, 9), dtype=np.float64)
+
     dt_g = np.diff(t_g, prepend=t_g[0] - 0.02)
     dt_g = np.clip(dt_g, 1e-3, 0.25)
     dt_med = float(np.median(dt_g)) if m > 1 else 0.02
     fs_g = 1.0 / max(dt_med, 1e-3)
-    rc_g = live["rc"][grid_live]
     rc_jump = np.zeros(m, dtype=bool)
     if m > 1:
         rc_jump[1:] = rc_g[1:] != rc_g[:-1]
-
-    flags_g = _unpack_live_flags(live["live_flags"][grid_live])
-    ah_code_g = live["ah_state_code"][grid_live]
-    app_yaw_g = live["applied_yaw_deg"][grid_live]
-    if has_v2 and live.get("hd_weight") is not None:
-        hd_w_g = np.clip(live["hd_weight"][grid_live], 0.0, 1.0)
-    else:
-        hd_w_g = np.ones((m, 9), dtype=np.float64)
-    if has_v2 and live.get("svf_node_info") is not None:
-        svf_info_g = live["svf_node_info"][grid_live]
-    else:
-        svf_info_g = np.zeros((m, 9), dtype=np.float64)
 
     # Load pre-heading kinematics from .slimebin via memmap (fallback to live bone quats if unavailable)
     use_slimebin = False
@@ -2620,7 +3023,7 @@ def _compute_online_learning_gates(
         sz = slimebin_path.stat().st_size
         n_sb = max(0, (sz - SLIMEBIN_REC_HEADER_BYTES) // SLIMEBIN_REC_DTYPE.itemsize)
         if n_sb > 0:
-            sb_idx = np.clip(live_f[grid_live], 0, n_sb - 1)
+            sb_idx = np.clip(live_f_g, 0, n_sb - 1)
             mm = np.memmap(
                 slimebin_path,
                 dtype=SLIMEBIN_REC_DTYPE,
@@ -2628,22 +3031,30 @@ def _compute_online_learning_gates(
                 offset=SLIMEBIN_REC_HEADER_BYTES,
                 shape=(n_sb,),
             )
-            ph = np.array(mm["native"]["pos"][sb_idx, 0], dtype=np.float64)
-            hr = np.array(mm["native"]["rot"][sb_idx, 0], dtype=np.float64)
-            h_age = np.array(mm["native"]["age_ms"][sb_idx, 0], dtype=np.float64)
-            ir = np.array(mm["imu"]["adj_rot"][sb_idx], dtype=np.float64)
-            ia = np.array(mm["imu"]["lin_acc"][sb_idx], dtype=np.float64)
-            i_age = np.array(mm["imu"]["age_ms"][sb_idx], dtype=np.float64)
-            del mm
+            try:
+                ph = np.array(mm["native"]["pos"][sb_idx, 0], dtype=np.float64)
+                hr = np.array(mm["native"]["rot"][sb_idx, 0], dtype=np.float64)
+                h_age = np.array(mm["native"]["age_ms"][sb_idx, 0], dtype=np.float64)
+                ir = np.array(mm["imu"]["adj_rot"][sb_idx], dtype=np.float64)
+                ia = np.array(mm["imu"]["lin_acc"][sb_idx], dtype=np.float64)
+                i_age = np.array(mm["imu"]["age_ms"][sb_idx], dtype=np.float64)
+            finally:
+                _close_memmap_safely(mm)
+                del mm
             use_slimebin = True
 
     if not use_slimebin:
         # Fallback directly from SLIMELV2 skeleton bones
-        ph = live["head_pos"][grid_live, 0, :].astype(np.float64)
-        hr = live["quat_xyzw"][grid_live, 0, :].astype(np.float64)
-        h_age = np.zeros(m, dtype=np.float64)
         bone_slots = [5, 4, 3, 6, 7, 8, 9, 12, 13]
-        ir = live["quat_xyzw"][grid_live][:, bone_slots, :].astype(np.float64)
+        if grid_src is not None:
+            ph = grid_src["head_pos"][:, 0, :].astype(np.float64)
+            hr = grid_src["quat_xyzw"][:, 0, :].astype(np.float64)
+            ir = grid_src["quat_xyzw"][:, bone_slots, :].astype(np.float64)
+        else:
+            ph = live["head_pos"][grid_live, 0, :].astype(np.float64)
+            hr = live["quat_xyzw"][grid_live, 0, :].astype(np.float64)
+            ir = live["quat_xyzw"][grid_live][:, bone_slots, :].astype(np.float64)
+        h_age = np.zeros(m, dtype=np.float64)
         ia = np.zeros((m, 9, 3), dtype=np.float64)
         i_age = np.zeros((m, 9), dtype=np.float64)
 
@@ -2739,8 +3150,9 @@ def _compute_online_learning_gates(
     posture_ok_off = hmd_live & height_ok & (min_upper_up >= 0.65) & (max_shin_up >= 0.45)
 
     # Live d(edge_min_eig)/dt from SLIMELV2 (smoothed ~1.5 s)
-    if has_v2 and live.get("edge_min_eig") is not None:
-        eig_g = live["edge_min_eig"][grid_live].astype(np.float64)
+    eig_src = grid_src.get("edge_min_eig") if grid_src is not None else live.get("edge_min_eig")
+    if has_v2 and eig_src is not None:
+        eig_g = eig_src.astype(np.float64, copy=False) if grid_src is not None else eig_src[grid_live].astype(np.float64)
         deig = np.maximum(0.0, np.diff(eig_g, axis=0, prepend=eig_g[:1]))
         deig[rc_jump] = 0.0
         w_eig = max(1, int(round(1.5 * fs_g)))
@@ -2973,8 +3385,9 @@ def _compute_online_learning_gates(
             on_mount_g[:, k] = np.maximum(on_mount_g[:, k], np.where(leg_admit, 0.90, np.where(leg_clean, 0.50, 0.0)))
 
     # Overlay actual live online_mount_deg update pulses at 1.0 (bright red) so every real mHat change is unmistakable
-    if has_v2 and live.get("online_mount_deg") is not None:
-        om_g = live["online_mount_deg"][grid_live].astype(np.float64)
+    om_src = grid_src.get("online_mount_deg") if grid_src is not None else live.get("online_mount_deg")
+    if has_v2 and om_src is not None:
+        om_g = om_src.astype(np.float64, copy=False) if grid_src is not None else om_src[grid_live].astype(np.float64)
         dom = np.abs(np.diff(om_g, axis=0, prepend=om_g[:1]))
         dom[rc_jump] = 0.0
         w_pulse = max(1, int(round(1.0 * fs_g)))
@@ -2987,7 +3400,8 @@ def _compute_online_learning_gates(
     on_mount_g[:, 7:9] = 0.0
 
     # Map ~50 Hz grid onto requested `live_idx` using local bin max so brief triggers stay crisp at 10 Hz
-    g_pos = np.searchsorted(grid_live, live_idx, side="left")
+    search_idx = live_idx if orig_live_idx is None else orig_live_idx
+    g_pos = np.searchsorted(grid_live, search_idx, side="left")
     g_pos = np.clip(g_pos, 0, m - 1)
     if n_sub > 1:
         half_bin = max(1, int(round(0.5 * float(np.median(np.diff(g_pos))))))
@@ -3173,6 +3587,8 @@ def _extract_online_arrays_at_indices(
     *,
     pcb_quats: np.ndarray,
     seeded_straps: bool = False,
+    grid_live_data: tuple[np.ndarray, dict[str, Any]] | None = None,
+    orig_live_idx: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     n = len(live_idx)
     app_yaw = live["applied_yaw_deg"][live_idx]
@@ -3187,6 +3603,8 @@ def _extract_online_arrays_at_indices(
         slimebin_path=slimebin_path,
         stand_hmd_y=stand_hmd_y,
         mode_6t=mode_6t,
+        grid_live_data=grid_live_data,
+        orig_live_idx=orig_live_idx,
     )
 
     if has_v2 and live.get("svf_node_info") is not None:
@@ -3698,10 +4116,10 @@ def _build_or_load_original_bundle_locked(
             ref_nat_conn_all = np.asarray(ref_z["native_connected"], dtype=bool) if "native_connected" in ref_z.files else None
             ref_u_hat = np.asarray(ref_z["u_hat"], dtype=np.float32) if "u_hat" in ref_z.files else None
 
-        live = load_live_pose_bin(live_path)
-        n_live = int(live["n_frames"])
-        live_t = live["t_s"]
-        live_f = live["frame_idx"]
+        live_tb = _read_live_pose_bin_timebase(live_path)
+        n_live = int(live_tb["n_frames"])
+        live_t = live_tb["t_s"]
+        live_f = live_tb["frame_idx"]
         dur_s = float(live_t[-1] - live_t[0]) if n_live > 1 else 0.0
         hz_src = (n_live - 1) / dur_s if dur_s > 0.0 else float(ref_meta.get("fs_hz", 160.0))
 
@@ -3751,15 +4169,23 @@ def _build_or_load_original_bundle_locked(
         )
 
         mode_6t = bool(ref_meta.get("mode_6t", detected_mode_6t))
+        live_sub, grid_live, grid_dict = _load_live_pose_bin_for_viewer_online(
+            live_path,
+            idx_sub,
+            t_s_full=live_t,
+            slimebin_path=slimebin_path,
+        )
         on_dict = _extract_online_arrays_at_indices(
-            live,
+            live_sub,
             ref_yaw_sub,
             ref_bones,
-            idx_sub,
+            np.arange(len(idx_sub), dtype=np.int64),
             slimebin_path=slimebin_path,
             stand_hmd_y=float(ref_meta.get("stand_hmd_y", 1.70)),
             mode_6t=mode_6t,
             pcb_quats=pcb_quats,
+            grid_live_data=(grid_live, grid_dict),
+            orig_live_idx=idx_sub,
         )
 
         arrays: dict[str, np.ndarray] = {
@@ -3778,7 +4204,7 @@ def _build_or_load_original_bundle_locked(
 
         hz_view = (len(idx_sub) - 1) / dur_s if dur_s > 0.0 else hz_src
         resets = _extract_resets_from_ref(ref_rc, ref_t_s, slimebin_path)
-        status_json = live.get("status_json") or _read_status_json(live_path)
+        status_json = live_tb.get("status_json") or _read_status_json(live_path)
         server_ver, bg_ref_enabled, bg_ref_obj = _extract_status_fields(status_json)
         meta = _augment_bundle_meta(
             {
@@ -3895,12 +4321,12 @@ def _build_or_load_original_bundle_locked(
         except Exception:
             pass
 
-    live = load_live_pose_bin(live_path)
-    n_live = int(live["n_frames"])
+    live_tb = _read_live_pose_bin_timebase(live_path)
+    n_live = int(live_tb["n_frames"])
     if n_live <= 0:
         raise ValueError(f"Live pose dump contains 0 frames for {norm_rec}")
-    live_t = live["t_s"]
-    live_f = live["frame_idx"]
+    live_t = live_tb["t_s"]
+    live_f = live_tb["frame_idx"]
     dur_s = float(live_t[-1] - live_t[0]) if n_live > 1 else 0.0
     hz_src = (n_live - 1) / dur_s if dur_s > 0.0 else 160.0
 
@@ -3915,8 +4341,14 @@ def _build_or_load_original_bundle_locked(
     t_sub = live_t[idx_sub].astype(np.float32)
     ref_yaw_sub = np.zeros((n_sub, 9), dtype=np.float64)
 
+    live_sub, grid_live, grid_dict = _load_live_pose_bin_for_viewer_online(
+        live_path,
+        idx_sub,
+        t_s_full=live_t,
+        slimebin_path=slimebin_path,
+    )
     on_bones_tmp = np.concatenate(
-        [live["head_pos"][idx_sub], live["tail_pos"][idx_sub]],
+        [live_sub["head_pos"], live_sub["tail_pos"]],
         axis=2,
     ).astype(np.float32)
     head_y = on_bones_tmp[:, 0, 1].astype(np.float64)
@@ -3928,17 +4360,19 @@ def _build_or_load_original_bundle_locked(
 
     hands = _extract_hands_from_slimebin(slimebin_path, ref_f_idx)
     pcb_quats = _recorded_pcb_quats(slimebin_path, ref_f_idx)
-    mode_6t = bool(detected_mode_6t) or (int(live.get("layout", 9)) == 6)
+    mode_6t = bool(detected_mode_6t) or (int(live_tb.get("layout", 9)) == 6)
 
     on_dict = _extract_online_arrays_at_indices(
-        live,
+        live_sub,
         ref_yaw_sub,
         on_bones_tmp,
-        idx_sub,
+        np.arange(n_sub, dtype=np.int64),
         slimebin_path=slimebin_path,
         stand_hmd_y=stand_hmd_y,
         mode_6t=mode_6t,
         pcb_quats=pcb_quats,
+        grid_live_data=(grid_live, grid_dict),
+        orig_live_idx=idx_sub,
     )
     # Zero comparative knee errors (cols 0..1) while keeping real L_Thigh elevation (col 2)
     km = on_dict["knee_metrics"]
@@ -3961,8 +4395,8 @@ def _build_or_load_original_bundle_locked(
     arrays.update(on_dict)
 
     hz_view = (n_sub - 1) / dur_s if dur_s > 0.0 else hz_src
-    resets = _extract_resets_from_ref(live["rc"], live_t, slimebin_path)
-    status_json = live.get("status_json") or _read_status_json(live_path)
+    resets = _extract_resets_from_ref(live_tb["rc"], live_t, slimebin_path)
+    status_json = live_tb.get("status_json") or _read_status_json(live_path)
     server_ver, bg_ref_enabled, bg_ref_obj = _extract_status_fields(status_json)
     meta = _augment_bundle_meta(
         {
@@ -4194,6 +4628,135 @@ def _augment_seed_with_ref_mount_and_spine(
         seed["use_raw_mount_override"] = False
 
 
+_REF_SEED_REQUIRED_KEYS: tuple[str, ...] = (
+    "__meta_json__",
+    "t_s",
+    "rc",
+    "yaw_drift_deg",
+    "sigma_yaw_deg",
+    "u_hat",
+    "u_ch_vec",
+    "m_ref_deg",
+    "psi_seg_rad",
+    "is_upright_obs",
+    "native_pos",
+    "seg_id",
+    "drift_rate_dpm",
+    "b_pcb_dpm",
+    "yaw_rate_dpm",
+    "spine_w_sm",
+    "spine_floor_gain",
+    "L_mount_ref",
+    "imu_raw_rot",
+    "imu_adj_rot",
+    "slot_present",
+    "imu_connected",
+)
+_REF_SEED_CACHE_MAX = 4
+_REF_SEED_CACHE_LOCK = threading.Lock()
+_REF_SEED_CACHE: "OrderedDict[tuple[str, int, int, float, float], dict[str, Any]]" = OrderedDict()
+_REF_SEED_LOAD_LOCKS_GUARD = threading.Lock()
+_REF_SEED_LOAD_LOCKS: dict[tuple[str, int, int, float, float], threading.Lock] = {}
+
+
+def _get_ref_seed_load_lock(key: tuple[str, int, int, float, float]) -> threading.Lock:
+    with _REF_SEED_LOAD_LOCKS_GUARD:
+        lk = _REF_SEED_LOAD_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _REF_SEED_LOAD_LOCKS[key] = lk
+        return lk
+
+
+def _clear_ref_seed_cache() -> None:
+    with _REF_SEED_CACHE_LOCK:
+        _REF_SEED_CACHE.clear()
+
+
+def _load_or_extract_ref_seed(
+    ref_path: Path,
+    t_start: float,
+    duration_s: float,
+) -> dict[str, Any]:
+    """Thread-safe singleflight loader + small LRU cache for Equalize/Stock Ref seed extraction.
+
+    Loads only the required seed keys from `.ref.npz` (skipping ~1.8 GB of bone arrays)
+    and shares the extracted immutable seed JSON + read-only `ref_yaw_all` across concurrent
+    `/api/equalize` and `/api/stock_overlay` requests so `.ref.npz` is read once.
+    """
+    rf_resolved = ref_path.resolve()
+    rf_st = rf_resolved.stat()
+    cache_key = (
+        str(rf_resolved),
+        int(rf_st.st_size),
+        int(rf_st.st_mtime_ns),
+        round(float(t_start), 6),
+        round(float(duration_s), 6),
+    )
+    with _REF_SEED_CACHE_LOCK:
+        cached = _REF_SEED_CACHE.get(cache_key)
+        if cached is not None:
+            _REF_SEED_CACHE.move_to_end(cache_key)
+            return {
+                **cached,
+                "seed": json.loads(cached["seed_json_text"]),
+                "cache_hit": True,
+            }
+
+    with _get_ref_seed_load_lock(cache_key):
+        with _REF_SEED_CACHE_LOCK:
+            cached = _REF_SEED_CACHE.get(cache_key)
+            if cached is not None:
+                _REF_SEED_CACHE.move_to_end(cache_key)
+                return {
+                    **cached,
+                    "seed": json.loads(cached["seed_json_text"]),
+                    "cache_hit": True,
+                }
+
+        with np.load(rf_resolved, allow_pickle=False) as ref_z:
+            avail = set(ref_z.files)
+            ref_dict: dict[str, Any] = {
+                k: ref_z[k] for k in _REF_SEED_REQUIRED_KEYS if k in avail
+            }
+            if "__meta_json__" in ref_dict:
+                ref_dict["__meta_json__"] = str(ref_dict["__meta_json__"].item())
+            rec_end = float(ref_dict["t_s"][-1])
+            clamped_t_start = float(np.clip(t_start, 0.0, max(0.0, rec_end - 0.5)))
+            clamped_dur = float(np.clip(duration_s, 1.0, max(1.0, rec_end - clamped_t_start)))
+            f_start, start_label = resolve_start_frame(ref_dict, f"{clamped_t_start:.6f}")
+            seed = extract_ref_seed(ref_dict, f_start, clamped_dur)
+            _augment_seed_with_ref_mount_and_spine(seed, ref_dict, f_start)
+            ref_yaw_all = np.array(ref_dict["yaw_drift_deg"], dtype=np.float64, copy=True)
+            ref_yaw_all.setflags(write=False)
+
+        seed_json_text = json.dumps(seed, indent=2, sort_keys=True)
+        seed_hash = hashlib.sha256(seed_json_text.encode("utf-8")).hexdigest()[:12]
+        entry = {
+            "seed_json_text": seed_json_text,
+            "seed_hash": seed_hash,
+            "ref_yaw_all": ref_yaw_all,
+            "rec_end": rec_end,
+            "clamped_t_start": clamped_t_start,
+            "clamped_dur": clamped_dur,
+            "f_start": int(f_start),
+            "start_label": start_label,
+            "rf_size": int(rf_st.st_size),
+            "rf_mtime_ns": int(rf_st.st_mtime_ns),
+        }
+        with _REF_SEED_CACHE_LOCK:
+            _REF_SEED_CACHE[cache_key] = entry
+            _REF_SEED_CACHE.move_to_end(cache_key)
+            while len(_REF_SEED_CACHE) > _REF_SEED_CACHE_MAX:
+                _REF_SEED_CACHE.popitem(last=False)
+
+        return {
+            **entry,
+            "seed": json.loads(seed_json_text),
+            "cache_hit": False,
+        }
+
+
 def run_equalize_for_recording(
     rec: str,
     t_start: float,
@@ -4258,54 +4821,50 @@ def _run_equalize_for_recording_tracked(
     base_entry = _build_or_load_original_bundle(norm_rec, max_hz, engine=eng, ref_variant=ref_variant)
 
     _update_activity_op(op_id, "Extracting Ref seed...")
-    with np.load(ref_path, allow_pickle=False) as ref_z:
-        ref_dict = {k: ref_z[k] for k in ref_z.files}
-        # Decode scalar string arrays so extract_ref_seed works cleanly
-        if "__meta_json__" in ref_dict:
-            ref_dict["__meta_json__"] = str(ref_dict["__meta_json__"].item())
-        rec_end = float(ref_dict["t_s"][-1])
-        clamped_t_start = float(np.clip(t_start, 0.0, max(0.0, rec_end - 0.5)))
-        clamped_dur = float(np.clip(duration_s, 1.0, max(1.0, rec_end - clamped_t_start)))
-        eq_t_end_est = clamped_t_start + clamped_dur
-        full_clip = (rec_end > 0.0) and ((clamped_dur / rec_end) >= 0.95)
-        _update_activity_op(
-            op_id,
-            "Extracting Ref seed...",
-            t_start_s=round(clamped_t_start, 2),
-            t_end_s=round(eq_t_end_est, 2),
-            duration_s=round(clamped_dur, 2),
-            rec_duration_s=round(rec_end, 2),
-            full_clip=bool(full_clip),
-        )
-
-        f_start, start_label = resolve_start_frame(ref_dict, f"{clamped_t_start:.6f}")
-        seed = extract_ref_seed(ref_dict, f_start, clamped_dur)
-        _augment_seed_with_ref_mount_and_spine(seed, ref_dict, f_start)
-        ref_yaw_all = np.asarray(ref_dict["yaw_drift_deg"], dtype=np.float64)
+    seed_bundle = _load_or_extract_ref_seed(ref_path, t_start, duration_s)
+    rec_end = float(seed_bundle["rec_end"])
+    clamped_t_start = float(seed_bundle["clamped_t_start"])
+    clamped_dur = float(seed_bundle["clamped_dur"])
+    eq_t_end_est = clamped_t_start + clamped_dur
+    full_clip = (rec_end > 0.0) and ((clamped_dur / rec_end) >= 0.95)
+    _update_activity_op(
+        op_id,
+        "Extracting Ref seed...",
+        t_start_s=round(clamped_t_start, 2),
+        t_end_s=round(eq_t_end_est, 2),
+        duration_s=round(clamped_dur, 2),
+        rec_duration_s=round(rec_end, 2),
+        full_clip=bool(full_clip),
+    )
+    f_start = int(seed_bundle["f_start"])
+    start_label = str(seed_bundle["start_label"])
+    seed = seed_bundle["seed"]
+    ref_yaw_all = seed_bundle["ref_yaw_all"]
+    seed_json_text = str(seed_bundle["seed_json_text"])
+    seed_hash = str(seed_bundle["seed_hash"])
+    rf_size = int(seed_bundle["rf_size"])
+    rf_mtime_ns = int(seed_bundle["rf_mtime_ns"])
 
     EQUALIZE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    seed_json_text = json.dumps(seed, indent=2, sort_keys=True)
-    seed_hash = hashlib.sha256(seed_json_text.encode("utf-8")).hexdigest()[:12]
-    rf_st = ref_path.stat()
     if eng == "python":
         py_mt = _min_python_replay_mtime_ns()
-        min_eq_mtime_ns = max(py_mt, rf_st.st_mtime_ns)
+        min_eq_mtime_ns = max(py_mt, rf_mtime_ns)
         eq_sig = (
             f"v{BUNDLE_SCHEMA_VERSION}:eqv{EQUALIZE_SCHEMA_VERSION}:engine=python:{cache_key}:"
             f"{f_start}:{int(round(clamped_dur))}:py:{py_mt}:"
-            f"{rf_st.st_size}:{rf_st.st_mtime_ns}:{seed_hash}"
+            f"{rf_size}:{rf_mtime_ns}:{seed_hash}"
         )
         eq_hash = hashlib.sha256(eq_sig.encode("ascii")).hexdigest()[:10]
         tag = f"{cache_key}_py_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
     else:
         j_st = DEFAULT_JAR.stat()
         rs_st = REF_SEEDED_RUNNER_JAVA.stat()
-        min_eq_mtime_ns = max(j_st.st_mtime_ns, rs_st.st_mtime_ns, rf_st.st_mtime_ns)
+        min_eq_mtime_ns = max(j_st.st_mtime_ns, rs_st.st_mtime_ns, rf_mtime_ns)
         eq_sig = (
             f"v{BUNDLE_SCHEMA_VERSION}:eqv{EQUALIZE_SCHEMA_VERSION}:{cache_key}:{f_start}:{int(round(clamped_dur))}:"
             f"{j_st.st_size}:{j_st.st_mtime_ns}:"
             f"{rs_st.st_size}:{rs_st.st_mtime_ns}:"
-            f"{rf_st.st_size}:{rf_st.st_mtime_ns}:"
+            f"{rf_size}:{rf_mtime_ns}:"
             f"{seed_hash}"
         )
         eq_hash = hashlib.sha256(eq_sig.encode("ascii")).hexdigest()[:10]
@@ -4376,16 +4935,16 @@ def _run_equalize_for_recording_tracked(
         _update_activity_op(op_id, "Loading cached Equalize replay...")
 
     _update_activity_op(op_id, "Building display bundle...")
-    eq_live = load_live_pose_bin(dump_bin)
-    eq_f = eq_live["frame_idx"]
-    eq_t = eq_live["t_s"]
+    eq_tb = _read_live_pose_bin_timebase(dump_bin)
+    eq_f = eq_tb["frame_idx"]
+    eq_t = eq_tb["t_s"]
     if len(eq_f) == 0:
         raise RuntimeError("RefSeededReplayRunner produced 0 frames")
 
-    eq_status_json = eq_live.get("status_json") or _read_status_json(dump_bin)
+    eq_status_json = eq_tb.get("status_json") or _read_status_json(dump_bin)
     eq_server_ver, eq_bg_ref_enabled, eq_bg_ref_obj = _extract_status_fields(eq_status_json)
 
-    t0_err = wrap_deg(eq_live["applied_yaw_deg"][0] - ref_yaw_all[int(eq_f[0])])
+    t0_err = wrap_deg(eq_tb["applied_yaw_deg_0"] - ref_yaw_all[int(eq_f[0])])
     max_init_err_deg = float(np.max(np.abs(t0_err)))
 
     # Clone original arrays and patch ONLY online arrays over [eq_t_start .. eq_t_end]
@@ -4413,21 +4972,31 @@ def _run_equalize_for_recording_tracked(
         ref_yaw_patch = ref_yaw_all[np.clip(eq_f[eq_idx], 0, len(ref_yaw_all) - 1)]
         ref_yaw_eq[patch_indices] = ref_yaw_patch.astype(ref_yaw_eq.dtype, copy=False)
         ref_bones_patch = patched["ref_bones"][patch_indices]
+        eq_sub, eq_grid_live, eq_grid_dict = _load_live_pose_bin_for_viewer_online(
+            dump_bin,
+            eq_idx,
+            t_s_full=eq_t,
+            slimebin_path=slimebin_path,
+        )
         on_patch = _extract_online_arrays_at_indices(
-            eq_live,
+            eq_sub,
             ref_yaw_patch,
             ref_bones_patch,
-            eq_idx,
+            np.arange(len(eq_idx), dtype=np.int64),
             slimebin_path=slimebin_path,
             stand_hmd_y=float(base_entry["meta"].get("stand_hmd_y", 1.70)),
             mode_6t=bool(base_entry["meta"].get("mode_6t", False)),
             pcb_quats=patched["pcb_quats"][patch_indices],
             seeded_straps=True,
+            grid_live_data=(eq_grid_live, eq_grid_dict),
+            orig_live_idx=eq_idx,
         )
         for k, arr in on_patch.items():
             patched[k][patch_indices] = arr
 
     blob, manifest = _pack_binary_bundle(patched)
+    slot_present = list(base_entry["meta"].get("slot_present") or [True] * 9)
+    eq_shark_summary = _compute_drift_summary(patched["signed_err_deg"], slot_present, patch_indices)
     eq_info = {
         "f_start": int(f_start),
         "f_end": int(seed["f_end"]),
@@ -4473,6 +5042,7 @@ def _run_equalize_for_recording_tracked(
         "blob": blob,
         "manifest": manifest,
         "eq_info": eq_info,
+        "shark_summary": eq_shark_summary,
     }
     _put_session(session_key, entry)
     return entry
@@ -4609,7 +5179,7 @@ def run_stock_overlay_for_recording(
     )
     try:
         base_entry = _get_session(session_key) if session_key else None
-        if base_entry is None or base_entry.get("rec") != norm_rec:
+        if base_entry is None or base_entry.get("rec") != norm_rec or base_entry.get("mode") == "equalized":
             base_entry = _build_or_load_original_bundle(norm_rec, max_hz, engine=eng, ref_variant=ref_variant)
 
         base_arrays = base_entry["arrays"]
@@ -4634,29 +5204,24 @@ def run_stock_overlay_for_recording(
                 raise ValueError(f"Equalized Stock requires a cached Offline Reference for {norm_rec}.")
 
             _update_activity_op(op_id, "Extracting Ref seed for Stock...")
-            with np.load(ref_path, allow_pickle=False) as ref_z:
-                ref_dict = {k: ref_z[k] for k in ref_z.files}
-                if "__meta_json__" in ref_dict:
-                    ref_dict["__meta_json__"] = str(ref_dict["__meta_json__"].item())
-                rec_end = float(ref_dict["t_s"][-1])
-                clamped_t_start = float(np.clip(t_start, 0.0, max(0.0, rec_end - 0.5)))
-                clamped_dur = float(np.clip(duration_s, 1.0, max(1.0, rec_end - clamped_t_start)))
-                f_start, start_label = resolve_start_frame(ref_dict, f"{clamped_t_start:.6f}")
-                seed = extract_ref_seed(ref_dict, f_start, clamped_dur)
-                _augment_seed_with_ref_mount_and_spine(seed, ref_dict, f_start)
-                ref_yaw_all = np.asarray(ref_dict["yaw_drift_deg"], dtype=np.float64)
+            seed_bundle = _load_or_extract_ref_seed(ref_path, t_start, duration_s)
+            clamped_dur = float(seed_bundle["clamped_dur"])
+            f_start = int(seed_bundle["f_start"])
+            start_label = str(seed_bundle["start_label"])
+            seed = seed_bundle["seed"]
+            ref_yaw_all = seed_bundle["ref_yaw_all"]
+            seed_hash = str(seed_bundle["seed_hash"])
+            rf_size = int(seed_bundle["rf_size"])
+            rf_mtime_ns = int(seed_bundle["rf_mtime_ns"])
 
             EQUALIZE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            seed_json_text = json.dumps(seed, indent=2, sort_keys=True)
-            seed_hash = hashlib.sha256(seed_json_text.encode("utf-8")).hexdigest()[:12]
-            rf_st = ref_path.stat()
-            py_mt = _min_python_replay_mtime_ns()
-            min_eq_mtime_ns = max(py_mt, rf_st.st_mtime_ns)
+            py_mt = _min_python_stock_replay_mtime_ns()
+            min_eq_mtime_ns = max(py_mt, rf_mtime_ns)
             lt_tag = "_nolt" if no_leg_tweaks else ""
             eq_sig = (
                 f"v{BUNDLE_SCHEMA_VERSION}:eqv{EQUALIZE_SCHEMA_VERSION}:stock:nolt={int(bool(no_leg_tweaks))}:"
                 f"{cache_key}:{f_start}:{int(round(clamped_dur))}:py:{py_mt}:"
-                f"{rf_st.st_size}:{rf_st.st_mtime_ns}:{seed_hash}"
+                f"{rf_size}:{rf_mtime_ns}:{seed_hash}"
             )
             eq_hash = hashlib.sha256(eq_sig.encode("ascii")).hexdigest()[:10]
             tag = f"{cache_key}_py_stock{lt_tag}_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
@@ -4704,22 +5269,25 @@ def run_stock_overlay_for_recording(
                 cached_reuse = True
                 _update_activity_op(op_id, "Loading cached Stock (SHARK OFF)...")
 
-            eq_live = load_live_pose_bin(dump_bin)
-            eq_f = eq_live["frame_idx"]
-            eq_t = eq_live["t_s"]
+            eq_tb = _read_live_pose_bin_timebase(dump_bin)
+            eq_f = eq_tb["frame_idx"]
+            eq_t = eq_tb["t_s"]
             if len(eq_f) == 0:
                 raise RuntimeError("Stock Equalize replay produced 0 frames")
 
-            t0_err = wrap_deg(eq_live["applied_yaw_deg"][0] - ref_yaw_all[int(eq_f[0])])
+            t0_err = wrap_deg(eq_tb["applied_yaw_deg_0"] - ref_yaw_all[int(eq_f[0])])
             max_init_err_deg = float(np.max(np.abs(t0_err)))
 
             # Initialize baseline outside [eq_t0..eq_t1]: use cached full Stock if present, else exact raw drift + on_bones
             cached_full = _find_stock_full_pose_path(cache_key, no_leg_tweaks=bool(no_leg_tweaks))
             if cached_full is not None:
-                full_live = load_live_pose_bin(cached_full)
-                full_idx = _nearest_live_indices(full_live["t_s"], t_sub)
+                full_tb = _read_live_pose_bin_timebase(cached_full)
+                full_idx = _nearest_live_indices(full_tb["t_s"], t_sub)
+                full_sub = load_live_pose_bin_subsampled(
+                    cached_full, full_idx, fields=_STOCK_LIVE_FIELDS,
+                )
                 stock_arrays = _extract_stock_arrays_at_indices(
-                    full_live, ref_yaw_sub, ref_bones_sub, full_idx, pcb_quats,
+                    full_sub, ref_yaw_sub, ref_bones_sub, np.arange(len(full_idx), dtype=np.int64), pcb_quats,
                 )
             else:
                 raw_err = wrap_deg(-ref_yaw_sub).astype(np.float32) if ref_yaw_sub is not None else np.zeros((n_sub, 9), dtype=np.float32)
@@ -4743,8 +5311,11 @@ def run_stock_overlay_for_recording(
                     eq_idx[0] = 0
                 ref_yaw_patch = ref_yaw_all[np.clip(eq_f[eq_idx], 0, len(ref_yaw_all) - 1)]
                 ref_bones_patch = ref_bones_sub[patch_indices] if ref_bones_sub is not None else None
+                eq_sub = load_live_pose_bin_subsampled(
+                    dump_bin, eq_idx, fields=_STOCK_LIVE_FIELDS,
+                )
                 st_patch = _extract_stock_arrays_at_indices(
-                    eq_live, ref_yaw_patch, ref_bones_patch, eq_idx, pcb_quats[patch_indices],
+                    eq_sub, ref_yaw_patch, ref_bones_patch, np.arange(len(eq_idx), dtype=np.int64), pcb_quats[patch_indices],
                 )
                 for k, arr in st_patch.items():
                     stock_arrays[k][patch_indices] = arr
@@ -4789,12 +5360,15 @@ def run_stock_overlay_for_recording(
                 cached_reuse = True
                 _update_activity_op(op_id, "Loading cached Stock (SHARK OFF)...")
 
-            stock_live = load_live_pose_bin(stock_path)
-            if int(stock_live["n_frames"]) == 0:
+            stock_tb = _read_live_pose_bin_timebase(stock_path)
+            if int(stock_tb["n_frames"]) == 0:
                 raise RuntimeError("Stock full replay produced 0 frames")
-            st_idx = _nearest_live_indices(stock_live["t_s"], t_sub)
+            st_idx = _nearest_live_indices(stock_tb["t_s"], t_sub)
+            stock_sub = load_live_pose_bin_subsampled(
+                stock_path, st_idx, fields=_STOCK_LIVE_FIELDS,
+            )
             stock_arrays = _extract_stock_arrays_at_indices(
-                stock_live, ref_yaw_sub, ref_bones_sub, st_idx, pcb_quats,
+                stock_sub, ref_yaw_sub, ref_bones_sub, np.arange(len(st_idx), dtype=np.int64), pcb_quats,
             )
 
         blob, manifest = _pack_binary_bundle(stock_arrays, order=STOCK_BINARY_ARRAY_ORDER)
@@ -5703,6 +6277,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
                         "manifest": entry["manifest"],
                         "meta": entry["meta"],
                         "eq_info": entry["eq_info"],
+                        "shark_summary": entry.get("shark_summary"),
                         "max_init_err_deg": entry["eq_info"]["max_init_err_deg"],
                     },
                 )

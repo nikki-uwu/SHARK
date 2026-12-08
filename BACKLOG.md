@@ -43,3 +43,8 @@ Replace the stacked legacy stages (`ref_v4_1`) with one unified continuous forwa
 Non-blocking refactor backlog retained from the Wave 2 cleanup audit (note: the `ContinuousMountingCalibrator.kt` corridor item was already superseded and removed by Wave 3):
 - Simplify `TrackerAccelPolarityMonitor.kt` (`1,954` L 4-stage/`O_24`/peeling state machine) and remove `BlindTrackerAutoId.kt:isExplainedByInPlaceAccelPolarity` + `polBackupSlotA` mutation plumbing if firmware/4-op `R_z(k*90)` suffices (also trimming `IkDefaults.kt` `O24_PERM` tables).
 - Unify `OnlineTrackerPositionEstimator.kt` dual SVF4 path (`stepContiguousSteadySvf4` vs `stepSlotSvf4`), remove redundant `Tracker.kt:physCacheLock`, simplify `TrackerResetsHandler.kt` dual lock/composite caches (`fixWriteLock`), deduplicate `HighDisturbanceTrackerFilter.kt` display-residual math (`fastHypotNonNeg` -> `sqrt`), and split monolithic `Wave2DropInsAndProtocolP0Test.kt` (`2,705` L).
+
+## Open Dec 9 Visual Replay Observations
+
+- **`Contain` (`rec_2026-12-05_062454`) Equalized `L_Arm` `-10 deg` offset across resets:** Observed visually by nikki after Equalizing on the integrated 5-track build - `L_Arm` repeatedly pulls toward `-10 deg` across every reset (investigate root cause later; not touched in the Dec 8-9 integration wave).
+- **18.5 s Auto-Mount Choreography UI prompts/wizard copy:** Backend `missingMotionHints` and statistical saved-strap fit verification are already shipped; update GUI setup instructions and animations after live testing.

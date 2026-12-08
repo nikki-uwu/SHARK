@@ -39,6 +39,8 @@ from typing import Any
 import numpy as np
 from numpy.lib import format as npfmt
 
+from ref_cache_lookup import compute_input_content_sig
+
 MAGIC = b"SLIMEHR1"
 FORMAT_VERSION = 1
 HEADER_BYTES = 32
@@ -325,6 +327,7 @@ def scan_slimebin_index(bin_path: Path, chunk_frames: int = 65536) -> dict[str, 
     trailing_bytes = (st.st_size - HEADER_BYTES) % RECORD_BYTES
 
     nano_time = np.empty(n_frames, dtype=np.int64)
+    flags = np.empty(n_frames, dtype=np.uint32)
     reset_counter = np.empty(n_frames, dtype=np.int32)
 
     with bin_path.open("rb") as f:
@@ -339,6 +342,7 @@ def scan_slimebin_index(bin_path: Path, chunk_frames: int = 65536) -> dict[str, 
                 raise IOError(f"Unexpected EOF reading {bin_path} at frame {pos}")
             arr = np.frombuffer(raw, dtype=_SCAN_RECORD_DTYPE)
             nano_time[pos : pos + cnt] = arr["nano_time"]
+            flags[pos : pos + cnt] = arr["flags"]
             reset_counter[pos : pos + cnt] = arr["reset_counter"]
             pos += cnt
 
@@ -348,6 +352,7 @@ def scan_slimebin_index(bin_path: Path, chunk_frames: int = 65536) -> dict[str, 
         "trailing_bytes": int(trailing_bytes),
         "file_size": int(st.st_size),
         "nano_time": nano_time,
+        "flags": flags,
         "reset_counter": reset_counter,
     }
 
@@ -1052,6 +1057,7 @@ def write_sliced_ref_npz(
         "slip_events": new_slips,
         "bump_events": new_bumps,
         "input_sig": _input_signature(slice_bin_path),
+        "input_content_sig": compute_input_content_sig(slice_bin_path),
         "use_meta_bo_strict": bool(ref_view.meta.get("use_meta_bo_strict", False)),
         "source_slimebin": orig_bin_path.name,
         "source_ref_npz": ref_view.path.name,
@@ -1103,6 +1109,36 @@ def write_sliced_ref_npz(
 # High-Level Orchestrator (`slice_recording`)
 # ---------------------------------------------------------------------------
 
+def _reconcile_native_devices_from_flags(
+    slice_meta: dict[str, Any],
+    flags_slice: np.ndarray,
+) -> list[str]:
+    """Repair `nativeDevices[0..2]` `connected`/`hasPosition` when binary flags show live connection.
+
+    Handles recordings like `rec_2026-12-08_141406` where SteamVR disconnected shortly before
+    recording stop, causing `HighRateRecorder` to emit `connected: false` in `.meta.json` even
+    though binary frames carry live 6-DoF HMD/controller data (`flags` bits 12..14).
+    """
+    reconciled: list[str] = []
+    nat_list = slice_meta.get("nativeDevices")
+    if not isinstance(nat_list, list) or len(flags_slice) == 0:
+        return reconciled
+    role_by_slot = {0: "HEAD", 1: "LEFT_HAND", 2: "RIGHT_HAND"}
+    for entry in nat_list:
+        if not isinstance(entry, dict):
+            continue
+        slot = entry.get("slot")
+        if slot not in (0, 1, 2):
+            continue
+        bit = 12 + int(slot)
+        any_conn = bool(np.any((flags_slice >> bit) & 1))
+        if any_conn and (not bool(entry.get("connected", False)) or not bool(entry.get("hasPosition", False))):
+            entry["connected"] = True
+            entry["hasPosition"] = True
+            reconciled.append(str(entry.get("role") or role_by_slot[int(slot)]))
+    return reconciled
+
+
 def slice_recording(
     slimebin_path: str | Path,
     out_dir: str | Path,
@@ -1110,6 +1146,9 @@ def slice_recording(
     chunk_min: float = DEFAULT_CHUNK_MIN,
     max_tail_min: float = DEFAULT_MAX_TAIL_MIN,
     sep: str = DEFAULT_SEP,
+    start_s: float | None = None,
+    end_s: float | None = None,
+    out_stem: str | None = None,
     ref_npz_path: str | Path | None = None,
     ref_out_dir: str | Path | None = None,
     dry_run: bool = False,
@@ -1136,12 +1175,25 @@ def slice_recording(
     idx_data = scan_slimebin_index(src_bin)
     n_total = int(idx_data["n_frames"])
     nano_time = idx_data["nano_time"]
+    flags_all = idx_data["flags"]
     reset_counter = idx_data["reset_counter"]
     header = idx_data["header"]
 
     t_s_all = (nano_time - nano_time[0]).astype(np.float64) * 1e-9
     total_dur_s = float(t_s_all[-1]) if n_total > 1 else 0.0
-    frame_ranges = plan_frame_slices(nano_time, chunk_s=chunk_s, max_tail_s=max_tail_s)
+    window_mode = (start_s is not None) or (end_s is not None)
+    if window_mode:
+        w0 = 0.0 if start_s is None else float(start_s)
+        w1 = total_dur_s if end_s is None else float(end_s)
+        if w0 < 0.0 or w1 <= w0:
+            raise ValueError(f"Invalid window [--start-s={w0}, --end-s={w1}] for dur={total_dur_s:.3f}s")
+        f0 = int(np.searchsorted(t_s_all, w0, side="left"))
+        f1 = int(np.searchsorted(t_s_all, w1, side="right"))
+        f0 = max(0, min(n_total - 1, f0))
+        f1 = max(f0 + 1, min(n_total, f1))
+        frame_ranges = [(f0, f1)]
+    else:
+        frame_ranges = plan_frame_slices(nano_time, chunk_s=chunk_s, max_tail_s=max_tail_s)
     slice_count = len(frame_ranges)
 
     src_meta_path = src_bin.with_suffix(".meta.json")
@@ -1175,7 +1227,12 @@ def slice_recording(
 
         for i0, (f_start, f_end) in enumerate(frame_ranges):
             slice_idx = i0 + 1  # ALWAYS 1-based (-01, -02, ...)
-            slice_stem = format_slice_stem(src_bin.stem, slice_idx, slice_count, sep=sep)
+            if window_mode and out_stem:
+                slice_stem = str(out_stem).strip()
+            elif window_mode:
+                slice_stem = f"{src_bin.stem}_w{int(round(float(t_s_all[f_start])))}s_{int(round(float(t_s_all[f_end - 1])))}s"
+            else:
+                slice_stem = format_slice_stem(src_bin.stem, slice_idx, slice_count, sep=sep)
             slice_bin_path = dst_dir / f"{slice_stem}.slimebin"
             slice_meta_path = dst_dir / f"{slice_stem}.meta.json"
             slice_resets_path = dst_dir / f"{slice_stem}_resets.jsonl"
@@ -1239,6 +1296,9 @@ def slice_recording(
                 slice_meta["durationS"] = round(float(slice_dur_s), 6)
                 slice_meta["effectiveHz"] = round(float(eff_hz), 3)
 
+                reconciled_native = _reconcile_native_devices_from_flags(
+                    slice_meta, flags_all[f_start:f_end]
+                )
                 provenance = {
                     "source_recording": src_bin.name,
                     "slice_index": int(slice_idx),
@@ -1250,6 +1310,8 @@ def slice_recording(
                     "frame_count": int(n_slice),
                     "duration_s": round(slice_dur_s, 6),
                 }
+                if reconciled_native:
+                    provenance["native_devices_reconciled_from_flags"] = reconciled_native
                 slice_meta["slice_provenance"] = provenance
                 for pk, pv in provenance.items():
                     slice_meta[pk] = pv
@@ -1335,6 +1397,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--chunk-min", type=float, default=DEFAULT_CHUNK_MIN, help="Nominal chunk duration in minutes (default: 10.0)")
     ap.add_argument("--max-tail-min", type=float, default=DEFAULT_MAX_TAIL_MIN, help="Maximum final tail duration in minutes (default: 15.0)")
     ap.add_argument("--sep", type=str, default=DEFAULT_SEP, help="Separator before 1-based slice index (default: '_-' -> '<stem>_-01')")
+    ap.add_argument("--start-s", type=float, default=None, help="Optional single-window start time in seconds (bypasses chunking)")
+    ap.add_argument("--end-s", type=float, default=None, help="Optional single-window end time in seconds (bypasses chunking)")
+    ap.add_argument("--out-stem", type=str, default=None, help="Optional output stem override for single-window --start-s/--end-s mode")
     ap.add_argument("--ref-npz", type=Path, default=None, help="Optional unbroken .ref.npz to extract boundary seeds from")
     ap.add_argument("--ref-out-dir", type=Path, default=None, help="Optional output directory for cache-hit-ready sliced <slice_stem>.ref.npz files (requires --ref-npz)")
     ap.add_argument("--manifest-out", type=Path, default=None, help="Optional JSON manifest output path")
@@ -1352,6 +1417,9 @@ def main(argv: list[str] | None = None) -> int:
         chunk_min=args.chunk_min,
         max_tail_min=args.max_tail_min,
         sep=args.sep,
+        start_s=args.start_s,
+        end_s=args.end_s,
+        out_stem=args.out_stem,
         ref_npz_path=args.ref_npz,
         ref_out_dir=args.ref_out_dir,
         dry_run=args.dry_run,

@@ -8,7 +8,13 @@
 """
 from __future__ import annotations
 
-from shark_py.shark.calib_unified_map import run_stages_3_to_4_from_s012
+import numpy as np
+
+from shark_py.shark.calib_unified_map import (
+    build_empty_strap_fit_report,
+    run_stages_3_to_4_from_s012,
+    run_stages_3_to_4_from_s012_with_strap_fit,
+)
 from shark_py.shark.calib_unified_s012 import run_stages_0_to_2
 from shark_py.shark.calib_unified_types import (
     BONE_CHEST,
@@ -52,9 +58,59 @@ from shark_py.shark.calib_unified_types import (
     SolveConfig,
     SolveResult,
     StandAnchorInput,
+    StrapFitCode,
+    StrapPriorFitReport,
     build_fallback_result,
     compute_stand_canonical_mount,
 )
+
+
+def solve_unified_calibration_with_strap_fit(
+    cap: CaptureInput,
+    cfg: SolveConfig | None = None,
+    *,
+    prior_u_in_bnew: np.ndarray | dict[str, np.ndarray] | None = None,
+    prior_valid_mask: int = 0,
+    prior_r_right_old: np.ndarray | None = None,
+    prior_has_mnt: np.ndarray | None = None,
+) -> tuple[SolveResult, StrapPriorFitReport]:
+    """Run Stages 0A-4 and evaluate dispersion-calibrated Rao-score saved-strap fit verification."""
+    eff_cfg = (
+        SolveConfig(
+            fixed_bone_lengths=False,
+            initial_bone_lengths_m=DEFAULT_BONES13_M.copy(),
+        )
+        if cfg is None
+        else cfg
+    )
+    if int(cap.n_frames) < 8 or int(cap.k_slots) <= 0:
+        return (
+            build_fallback_result(
+                eff_cfg,
+                int(cap.k_slots),
+                "Capture too short or no connected body trackers",
+            ),
+            build_empty_strap_fit_report(),
+        )
+    s012 = run_stages_0_to_2(cap, eff_cfg, release_proc=True)
+    if s012 is None:
+        return (
+            build_fallback_result(
+                eff_cfg,
+                int(cap.k_slots),
+                "Capture too short or no connected body trackers",
+            ),
+            build_empty_strap_fit_report(),
+        )
+    return run_stages_3_to_4_from_s012_with_strap_fit(
+        cap,
+        eff_cfg,
+        s012,
+        prior_u_in_bnew=prior_u_in_bnew,
+        prior_valid_mask=prior_valid_mask,
+        prior_r_right_old=prior_r_right_old,
+        prior_has_mnt=prior_has_mnt,
+    )
 
 
 def solve_unified_calibration(
@@ -66,28 +122,7 @@ def solve_unified_calibration(
     Releases full-length Stage 0/1/2 preprocessed arrays immediately after Stage 1C to keep
     peak heap bounded on 5-minute (60k-frame) captures.
     """
-    eff_cfg = (
-        SolveConfig(
-            fixed_bone_lengths=False,
-            initial_bone_lengths_m=DEFAULT_BONES13_M.copy(),
-        )
-        if cfg is None
-        else cfg
-    )
-    if int(cap.n_frames) < 8 or int(cap.k_slots) <= 0:
-        return build_fallback_result(
-            eff_cfg,
-            int(cap.k_slots),
-            "Capture too short or no connected body trackers",
-        )
-    s012 = run_stages_0_to_2(cap, eff_cfg, release_proc=True)
-    if s012 is None:
-        return build_fallback_result(
-            eff_cfg,
-            int(cap.k_slots),
-            "Capture too short or no connected body trackers",
-        )
-    return run_stages_3_to_4_from_s012(cap, eff_cfg, s012)
+    return solve_unified_calibration_with_strap_fit(cap, cfg)[0]
 
 
 class UnifiedCalibrationSolver:
@@ -136,14 +171,36 @@ class UnifiedCalibrationSolver:
     CaptureInput = CaptureInput
     SolveConfig = SolveConfig
     SolveResult = SolveResult
+    StrapFitCode = StrapFitCode
+    StrapPriorFitReport = StrapPriorFitReport
 
     compute_stand_canonical_mount = staticmethod(compute_stand_canonical_mount)
     computeStandCanonicalMount = staticmethod(compute_stand_canonical_mount)
 
     @staticmethod
+    def solve_with_strap_fit(
+        cap: CaptureInput,
+        cfg: SolveConfig | None = None,
+        *,
+        prior_u_in_bnew: np.ndarray | dict[str, np.ndarray] | None = None,
+        prior_valid_mask: int = 0,
+        prior_r_right_old: np.ndarray | None = None,
+        prior_has_mnt: np.ndarray | None = None,
+    ) -> tuple[SolveResult, StrapPriorFitReport]:
+        """Solve unified calibration and evaluate dispersion-calibrated Rao-score strap fit report."""
+        return solve_unified_calibration_with_strap_fit(
+            cap,
+            cfg,
+            prior_u_in_bnew=prior_u_in_bnew,
+            prior_valid_mask=prior_valid_mask,
+            prior_r_right_old=prior_r_right_old,
+            prior_has_mnt=prior_has_mnt,
+        )
+
+    @staticmethod
     def solve(cap: CaptureInput, cfg: SolveConfig | None = None) -> SolveResult:
         """Solve unified proportions, SO(3) mounting, floor offset, drift, roles, and strap warm-start."""
-        return solve_unified_calibration(cap, cfg)
+        return UnifiedCalibrationSolver.solve_with_strap_fit(cap, cfg)[0]
 
 
 __all__ = [
@@ -186,8 +243,11 @@ __all__ = [
     "SolveConfig",
     "SolveResult",
     "StandAnchorInput",
+    "StrapFitCode",
+    "StrapPriorFitReport",
     "TOTAL_EDGE_SLOTS",
     "UnifiedCalibrationSolver",
     "compute_stand_canonical_mount",
     "solve_unified_calibration",
+    "solve_unified_calibration_with_strap_fit",
 ]

@@ -29,7 +29,10 @@ ARM_CH2_M_CLAMP_RAD, ARM_CH2_MIN_STD_M, ARM_CH2_SIG_CAL_MAX_DEG, ARM_CH2_NEAR_C1
 ARM_CH2_M_TAU_S = -30.0 / math.log(0.75)
 STAND_Y_TAU_S = -30.0 / math.log(0.7)
 MAX_AGE_MS, HMD_FROZEN_MIN_S, GAP_RESET_S, PUSH_INTERVAL_NS, DISCONT_PAD_FRAMES, WINDOW_S, STRIDE_S, LAG_NOMINAL_S, DEFAULT_REPLAY_LATENCY_S, SVF4_FC_HZ, GRID_STEP_S, WIN_HALF_S, OVERLAP_DIV = 50.0, 0.060, 0.15, 19_800_000, 18, 300.0, 15.0, 15.0, 0.5, 4.2, 0.5, 2.0, 8.0
-MIN_EDGE_INFO_BG, STRAP_LAM, STRAP_N_IRLS, GREEN_MIN_EIG_BG, TORSO_K_FROB_MIN, TORSO_K_FROB_FULL, DEFAULT_HEAD_SHIFT, DEFAULT_NECK_LENGTH = 35.0, 20.0, 4, 12.0, 1.2, 2.8, 0.08, 0.145
+MIN_EDGE_INFO_BG, STRAP_LAM, STRAP_WARM_LAM, STRAP_N_IRLS, GREEN_MIN_EIG_BG, TORSO_K_FROB_MIN, TORSO_K_FROB_FULL, DEFAULT_HEAD_SHIFT, DEFAULT_NECK_LENGTH = 35.0, 20.0, 150.0, 4, 12.0, 1.2, 2.8, 0.08, 0.145
+CH_LEV_ERR_HMD_M, CH_LEV_ERR_CHEST_M, CH_VNECK_FLOOR_MS, CH_OBS_MIN_EQUIV = 0.030, 0.030, 0.030, 5.0
+CH_COM_RHO_HALF, CH_COM_SOLO_MAX_RHO = 0.15, 0.18
+CH_SIG_ROT_REF_DEG, CH_RHO_REF, CH_TRANS_ETA_V_MS, CH_GAZE_COUPLE_GAIN, CH_SIG_TRANS_REF_DEG = 5.0, 0.20, 0.100, 2.0, 4.0
 CAL_WINDOW_MAX_S = 60.0
 STRAP_PRIOR_TAU_S = 1800.0
 M4A_EDGE_COUNT, M4A_EDGE_MASK = 6, 0x3F
@@ -66,9 +69,12 @@ LOCW_ARM_DEFF_META = LOCW_ARM_ACC_CAND_ACT + 2
 LOCW_ARM_SEG_ACC = LOCW_ARM_DEFF_META + 2 * ARM_DEFF_META_STRIDE
 LOCW_ARM_SUB_CURVE = LOCW_ARM_SEG_ACC + ARM_DEFF_GRID_MAX
 LOCW_ARM_PACKED_SIDE = LOCW_ARM_SUB_CURVE + ARM_DEFF_GRID_MAX
+LOCW_ARM_SNAP_LOGP_CH1 = LOCW_ARM_PACKED_SIDE + 1
+LOCW_ARM_CAND_LOGP_CH1 = LOCW_ARM_SNAP_LOGP_CH1 + 2 * ARM_HMM_K
+LOCW_ARM_SNAP_META_CH1 = LOCW_ARM_CAND_LOGP_CH1 + 2 * ARM_HMM_K
 GRID_LOCW_STRIDE, GRID_LF_STRIDE, GRID_VEC64_STRIDE, GV_THLOC, GV_MUF, GV_THSM, GV_QDIAG, GRID_BYTE_STRIDE, GB_WIN_ACT, GB_OBSLOC, GB_OBSST, GB_HIP_OK = 10, 45, 36, 0, 9, 18, 27, 20, 0, 1, 10, 19
 GRID_DIAG32_STRIDE, GD_MUFP, GD_MUBP, GD_PFD, GD_PBD, GD_SIGSM, GD_LFPD, GD_LBPD, GD_UP_F, GD_SIT_F, GD_KNEEL_F, GD_LIE_F = 58, 0, 9, 18, 27, 27, 36, 45, 54, 55, 56, 57
-COM_ACH_OFF, COM_WHMD_OFF, COM_SPARE_OFF, ARM_CH_COL1_OFF, ARM_PHF_OFF, ARM_UARM_OFF, MNT_HY_OFF, MNT_SPD_OFF, MNT_WDIR_OFF, MNT_HRAT_OFF, MNT_BOUTC_OFF, MNT_BOUTZ0_OFF, MNT_BOUTZ1_OFF, MNT_DISTUP_OFF = 22_500, 45_000, 52_500, 22_500, 45_000, 67_500, 45_000, 60_000, 75_000, 15_000, 30_000, 45_000, 60_000, 75_000
+COM_ACH_OFF, COM_WHMD_OFF, COM_SPARE_OFF, COM_VNECK_OFF, COM_WCH_OFF, COM_GAZE_OFF, ARM_CH_COL1_OFF, ARM_PHF_OFF, ARM_UARM_OFF, MNT_HY_OFF, MNT_SPD_OFF, MNT_WDIR_OFF, MNT_HRAT_OFF, MNT_BOUTC_OFF, MNT_BOUTZ0_OFF, MNT_BOUTZ1_OFF, MNT_DISTUP_OFF = 22_500, 45_000, 52_500, 67_500, 75_000, 82_500, 22_500, 45_000, 67_500, 45_000, 60_000, 75_000, 15_000, 30_000, 45_000, 60_000, 75_000
 _TWO_PI = 2.0 * math.pi; _ARM_HMM_DPHI = _TWO_PI / ARM_HMM_K; ARM_HMM_PHI = -math.pi + np.arange(ARM_HMM_K, dtype=np.float64) * _ARM_HMM_DPHI; ARM_HMM_COS, ARM_HMM_SIN = np.cos(ARM_HMM_PHI), np.sin(ARM_HMM_PHI)
 _lp_r = -0.5 * (ARM_HMM_PHI / (ARM_HMM_RST_PRIOR_SIG_DEG * DEG_TO_RAD)) ** 2; ARM_HMM_LP_RST = _lp_r - (float(np.max(_lp_r)) + math.log(max(float(np.sum(np.exp(_lp_r - float(np.max(_lp_r))))), 1e-300)))
 _k7_r = np.exp(-((np.arange(-3, 4, dtype=np.float64) * _ARM_HMM_DPHI) ** 2) * (0.5 / max(ARM_HMM_Q_DEG_RT_S * DEG_TO_RAD * math.sqrt(ARM_HMM_DT_BIN_S), 0.25 * _ARM_HMM_DPHI) ** 2))
@@ -169,7 +175,7 @@ CHN_DHW, CHN_LDIFF, CHN_QROB, CHN_MU_PRE, CHN_L_PRE, CHN_MU_POST, CHN_L_POST = 0
 CHN_SORT_BUF, CHN_U_PASS0, CHN_U_PASS1, CHN_U_CH0, CHN_U_CH1, CHN_SEG_MINEIG, CHN_CAL_EDGE_YAW = 1656, 1912, 1966, 2020, 2023, 2026, 2035
 BG_CHAIN_F64_LEN = 2044
 
-# Group B arena_work_f64 offsets (total 1097)
+# Group B arena_work_f64 offsets (total 1465)
 WK_SNAP_YAW_MU, WK_SNAP_YAW_L, WK_SNAP_MNT_C, WK_SNAP_MNT_S, WK_SNAP_MNT_F, WK_SNAP_CAL_YAW = 0, 9, 90, 97, 104, 111
 WK_LOG_P_EXIT_ARM, WK_ARM_PRIOR_T, WK_ARM_DEFF_PREV, WK_ARM_CAND_T, WK_ARM_CAND_DEFF = 183, 543, 545, 547, 549
 WK_MAT9_F, WK_MAT9_H, WK_VEC9_B, WK_VEC9_C, WK_VEC9_E, WK_VEC9_F, WK_VEC9_G, WK_VEC9_I, WK_VEC9_J, WK_MAT6_B, WK_VEC6_C = 551, 632, 713, 722, 731, 740, 749, 758, 767, 776, 812
@@ -182,13 +188,15 @@ WK_WIN_TRK_BP_SQ, WK_WIN_TRK_LO_SQ, WK_WIN_TRK_KFROB, WK_WIN_TRK_UP_CNT, WK_WIN_
 WK_WIN_EDGE_REL_NUM, WK_WIN_EDGE_REL_DEN, WK_WIN_EDGE_REL_CNT, WK_WIN_EDGE_UWIN = 998, 1007, 1016, 1025
 WK_VEC9_A, WK_VEC9_D = 1079, 1088
 WK_ARM_CH2_M_T, WK_ARM_CH2_CAND_M_T = 1097, 1099
-BG_WORK_F64_LEN = 1101
+WK_LOG_P_EXIT_ARM_CH1, WK_ARM_PRIOR_T_CH1, WK_ARM_CAND_T_CH1 = 1101, 1461, 1463
+BG_WORK_F64_LEN = 1465
 
-# Group B arena_work_i32 offsets (total 12) & arena_work_bool offsets (total 112)
-WKI_SNAP_CAL_RC, WKI_ARM_PRIOR_RC, WKI_ARM_CAND_RC = 0, 8, 10
+# Group B arena_work_i32 offsets (total 16) & arena_work_bool offsets (total 116)
+WKI_SNAP_CAL_RC, WKI_ARM_PRIOR_RC, WKI_ARM_CAND_RC, WKI_ARM_PRIOR_RC_CH1, WKI_ARM_CAND_RC_CH1 = 0, 8, 10, 12, 14
+BG_WORK_I32_LEN = 16
 WKB_SNAP_CAL_LOCK, WKB_SEG_SLIP, WKB_CAL_EDGE_LOCK, WKB_ARM_PRIOR_V, WKB_ARM_CAND_V = 0, 72, 81, 90, 92
-WKB_WIN_EDGE_EXIT_OK, WKB_WIN_EDGE_STRAP_CLEAN = 94, 103
-BG_WORK_BOOL_LEN = 112
+WKB_WIN_EDGE_EXIT_OK, WKB_WIN_EDGE_STRAP_CLEAN, WKB_ARM_PRIOR_V_CH1, WKB_ARM_CAND_V_CH1 = 94, 103, 112, 114
+BG_WORK_BOOL_LEN = 116
 
 # Group B priors_f64 offsets (total 347)
 PR_U_NOM_SNAP, PR_U_CH_NOM_SNAP, PR_BONES_SNAP = 0, 54, 57
@@ -407,18 +415,23 @@ class _Arena:
         self.mat6B, self.vec6C = self._work_f64[WK_MAT6_B:WK_VEC6_C], self._work_f64[WK_VEC6_C:WK_ARM_CH2_M_RAD]
         self.armDeffAccLoss = self._work_f64[WK_ARM_DEFF_ACC_LOSS : WK_ARM_DEFF_ACC_LOSS + 2 * ARM_DEFF_GRID_MAX]
         self.armDeffAccW = self._work_f64[WK_ARM_DEFF_ACC_W : WK_ARM_DEFF_ACC_W + 2]
+        self.logPExitArmCh1 = self._work_f64[WK_LOG_P_EXIT_ARM_CH1 : WK_ARM_PRIOR_T_CH1]
+        self.armPriorTSecCh1 = self._work_f64[WK_ARM_PRIOR_T_CH1 : WK_ARM_CAND_T_CH1]
+        self.armCandTSecCh1 = self._work_f64[WK_ARM_CAND_T_CH1 : BG_WORK_F64_LEN]
         self._work_f64[WK_ARM_CH2_M_T : WK_ARM_CH2_M_T + 2] = -1e9
         self._work_f64[WK_ARM_CH2_CAND_M_T : WK_ARM_CH2_CAND_M_T + 2] = -1e9
         _load_arm_ch2_cfg(self._work_f64)
-        self._work_i32 = np.full(12, -1, np.int32)
-        self.snapCalPriorRc, self.armPriorRc, self.armCandRc = self._work_i32[WKI_SNAP_CAL_RC:WKI_ARM_PRIOR_RC], self._work_i32[WKI_ARM_PRIOR_RC:WKI_ARM_CAND_RC], self._work_i32[WKI_ARM_CAND_RC:12]
+        self._work_i32 = np.full(BG_WORK_I32_LEN, -1, np.int32)
+        self.snapCalPriorRc, self.armPriorRc, self.armCandRc = self._work_i32[WKI_SNAP_CAL_RC:WKI_ARM_PRIOR_RC], self._work_i32[WKI_ARM_PRIOR_RC:WKI_ARM_CAND_RC], self._work_i32[WKI_ARM_CAND_RC:WKI_ARM_PRIOR_RC_CH1]
+        self.armPriorRcCh1, self.armCandRcCh1 = self._work_i32[WKI_ARM_PRIOR_RC_CH1:WKI_ARM_CAND_RC_CH1], self._work_i32[WKI_ARM_CAND_RC_CH1:BG_WORK_I32_LEN]
         self._work_bool = z(BG_WORK_BOOL_LEN, np.bool_)
         self.snapCalPriorEdgeLocked = self._work_bool[WKB_SNAP_CAL_LOCK:WKB_SEG_SLIP]
         self.segSlipFound, self.calEdgeLocked = self._work_bool[WKB_SEG_SLIP:WKB_CAL_EDGE_LOCK], self._work_bool[WKB_CAL_EDGE_LOCK:WKB_ARM_PRIOR_V]
         self.armPriorValid, self.armCandValid = self._work_bool[WKB_ARM_PRIOR_V:WKB_ARM_CAND_V], self._work_bool[WKB_ARM_CAND_V:WKB_WIN_EDGE_EXIT_OK]
+        self.armPriorValidCh1, self.armCandValidCh1 = self._work_bool[WKB_ARM_PRIOR_V_CH1:WKB_ARM_CAND_V_CH1], self._work_bool[WKB_ARM_CAND_V_CH1:BG_WORK_BOOL_LEN]
         self._arm_out_f32 = z(4, np.float32)
         self.armOutDeff, self.armOutSigmaDeg = self._arm_out_f32[:2], self._arm_out_f32[2:]
-        self._unused_pad = z(17392, np.uint8)
+        self._unused_pad = z(14460, np.uint8)
         self.armOutActiveMask = self.snapMountEpoch = self.snapCausalStandCount = self.snapCalPriorWriteIdx = 0
         self.snapUseWarmStart, self.snapLastExitedTSec, self.snapCausalStandHmdY, self.snapYawPriorValid, self.snapYawPriorRc, self.snapYawPriorTSec, self.snapCalPriorLastSlot = True, -1e9, 1.62, False, -1, 0.0, -1
     exactBytes = lambda self: int(sum(v.nbytes for v in self.__dict__.values() if isinstance(v, np.ndarray) and v.base is None) + 29)
@@ -706,6 +719,22 @@ def _zp_svf4_1ch(ring_t, seg_seq0, n_seg, dt_med, fc_hz, gap_s, filt_fwd, filt_t
             for _ in range(2): _reflect_pad_1d(filt_x, pad, m); _crit2_precomp_fb(filt_x, filt_t, ex_a, n_ext, wn, wn2)
             filt_fwd[st:i] = filt_x[pad : pad + m]
 @njit(nogil=True, cache=True)
+def _central_d1_1ch(ring_t, seg_seq0, n_seg, gap_s, filt_fwd, filt_x):
+    if n_seg < 2: filt_x[:n_seg] = 0.0; return
+    i, dm = 0, np.empty(1, np.int16)
+    while i < n_seg:
+        st = i; i = _next_subseg(ring_t, seg_seq0, n_seg, gap_s, st, dm, 0, False); m = i - st
+        if m < 2: filt_x[st:i] = 0.0
+        elif m == 2:
+            v = (filt_fwd[st + 1] - filt_fwd[st]) / max(ring_t[(seg_seq0 + st + 1) & RING_MASK] - ring_t[(seg_seq0 + st) & RING_MASK], 1e-4)
+            filt_x[st] = v; filt_x[st + 1] = v
+        else:
+            for k in range(st + 1, i - 1):
+                h = max(ring_t[(seg_seq0 + k + 1) & RING_MASK] - ring_t[(seg_seq0 + k - 1) & RING_MASK], 1e-4)
+                filt_x[k] = (filt_fwd[k + 1] - filt_fwd[k - 1]) / h
+            filt_x[st] = (filt_fwd[st + 1] - filt_fwd[st]) / max(ring_t[(seg_seq0 + st + 1) & RING_MASK] - ring_t[(seg_seq0 + st) & RING_MASK], 1e-4)
+            filt_x[i - 1] = (filt_fwd[i - 1] - filt_fwd[i - 2]) / max(ring_t[(seg_seq0 + i - 1) & RING_MASK] - ring_t[(seg_seq0 + i - 2) & RING_MASK], 1e-4)
+@njit(nogil=True, cache=True)
 def _central_d2_1ch(ring_t, seg_seq0, n_seg, gap_s, filt_fwd, filt_x):
     if n_seg < 3: filt_x[:n_seg] = 0.0; return
     i, dm = 0, np.empty(1, np.int16)
@@ -761,7 +790,14 @@ def _stream_com_whmd_njit(ring_t, ring_acc, ring_q3, ring_hp, ring_hq, seg_seq0,
     if n_seg <= 0: return
     for ax in range(3):
         for i in range(n_seg): ri = (seg_seq0 + i) & RING_MASK; filt_fwd[i] = np.float64(ring_hp[ri * 3 + ax]) + hs * _q3_mat_elem(ring_hq, ri * 3, ax * 3 + 2) - nl * _q3_mat_elem(ring_hq, ri * 3, ax * 3 + 1)
-        _zp_svf4_1ch(ring_t, seg_seq0, n_seg, dt_med, SVF4_FC_HZ, GAP_RESET_S, filt_fwd, filt_t, filt_x); _bandpass_09_025(ring_t, seg_seq0, n_seg, dt_med, filt_fwd, filt_t, filt_x, trk_b); _central_d2_1ch(ring_t, seg_seq0, n_seg, GAP_RESET_S, filt_fwd, filt_x)
+        _zp_svf4_1ch(ring_t, seg_seq0, n_seg, dt_med, SVF4_FC_HZ, GAP_RESET_S, filt_fwd, filt_t, filt_x)
+        if ax == 0:
+            _central_d1_1ch(ring_t, seg_seq0, n_seg, GAP_RESET_S, filt_fwd, filt_x)
+            for j in range(n_c): trk_b[COM_VNECK_OFF + j] = np.float32(filt_x[j << 1])
+        elif ax == 2:
+            _central_d1_1ch(ring_t, seg_seq0, n_seg, GAP_RESET_S, filt_fwd, filt_x)
+            for j in range(n_c): trk_b[COM_VNECK_OFF + j] = np.float32(math.hypot(np.float64(trk_b[COM_VNECK_OFF + j]), filt_x[j << 1]))
+        _bandpass_09_025(ring_t, seg_seq0, n_seg, dt_med, filt_fwd, filt_t, filt_x, trk_b); _central_d2_1ch(ring_t, seg_seq0, n_seg, GAP_RESET_S, filt_fwd, filt_x)
         for j in range(n_c): trk_b[j * 3 + ax] = np.float32(filt_x[j << 1])
         for i in range(n_seg): filt_fwd[i] = np.float64(ring_acc[((seg_seq0 + i) & RING_MASK) * 27 + 6 + ax])
         _bandpass_09_025(ring_t, seg_seq0, n_seg, dt_med, filt_fwd, filt_t, filt_x, trk_b)
@@ -771,10 +807,21 @@ def _stream_com_whmd_njit(ring_t, ring_acc, ring_q3, ring_hp, ring_hq, seg_seq0,
             for i in range(n_seg): filt_fwd[i] = _q3_mat_elem(ring_q3, ((seg_seq0 + i) & RING_MASK) * 27 + 6, ax * 3 + c)
             _bandpass_09_025(ring_t, seg_seq0, n_seg, dt_med, filt_fwd, filt_t, filt_x, trk_b); _central_d2_1ch(ring_t, seg_seq0, n_seg, GAP_RESET_S, filt_fwd, filt_x)
             for j in range(n_c): trk_b[COM_ACH_OFF + j * 3 + ax] = np.float32(np.float64(trk_b[COM_ACH_OFF + j * 3 + ax]) + np.float64(np.float32(filt_x[j << 1] * u_ch3[c])))
+    dm = np.empty(1, np.int16)
     filt_fwd[0] = 0.0
     for i in range(1, n_seg): ra, rb = (seg_seq0 + i) & RING_MASK, (seg_seq0 + i - 1) & RING_MASK; filt_fwd[i] = _q3_ang_deg(ring_hq, ra * 3, rb * 3) / min(0.25, max(1e-4, ring_t[ra] - ring_t[rb]))
-    _zp_filtfilt_1ch(ring_t, seg_seq0, n_seg, dt_med, 1.0 / (_TWO_PI * 3.0), Z_BUTTER, GAP_RESET_S, filt_fwd, filt_t, filt_x, np.empty(1, np.int16), 0, False, 8)
+    _zp_filtfilt_1ch(ring_t, seg_seq0, n_seg, dt_med, 1.0 / (_TWO_PI * 3.0), Z_BUTTER, GAP_RESET_S, filt_fwd, filt_t, filt_x, dm, 0, False, 8)
     for j in range(n_c): trk_b[COM_WHMD_OFF + j] = np.float32(filt_fwd[j << 1])
+    filt_fwd[0] = 0.0
+    for i in range(1, n_seg): ra, rb = (seg_seq0 + i) & RING_MASK, (seg_seq0 + i - 1) & RING_MASK; filt_fwd[i] = _q3_ang_deg(ring_q3, ra * 27 + 6, rb * 27 + 6) / min(0.25, max(1e-4, ring_t[ra] - ring_t[rb]))
+    _zp_filtfilt_1ch(ring_t, seg_seq0, n_seg, dt_med, 1.0 / (_TWO_PI * 3.0), Z_BUTTER, GAP_RESET_S, filt_fwd, filt_t, filt_x, dm, 0, False, 8)
+    for j in range(n_c): trk_b[COM_WCH_OFF + j] = np.float32(filt_fwd[j << 1])
+    r_hmd, r_ch = np.empty(9), np.empty(9)
+    for j in range(n_c):
+        ri = (seg_seq0 + (j << 1)) & RING_MASK
+        _q3_to_mat3(ring_hq, ri * 3, r_hmd, 0)
+        _q3_to_mat3(ring_q3, ri * 27 + 6, r_ch, 0)
+        trk_b[COM_GAZE_OFF + j] = np.float32(wrap_rad(hmd_yaw_rad_from_mat3(r_hmd, 0) - hmd_yaw_rad_from_mat3(r_ch, 0)))
 @njit(nogil=True, cache=True)
 def _aa_step_njit(aa_y, aa_v, aa_px, aa_pq, x_now, reset_f, dt, c_state):
     if not reset_f:
@@ -884,23 +931,28 @@ def _cauchy_irls_solve(a_mat, y_mat, bw, inv_d2, mc, dim, u_nom, uo, lam, use_pr
             for i in range(dim): rhs_prior[uo + i] += r[i]
         if not solve_spd_cholesky(dim, mc_m, rd, out_u, l_b, 1e-12): out_u[:dim] = u_nom[uo : uo + dim]; break
 @njit(nogil=True, cache=True)
-def _solve_edge_strap_njit(ring_t, seg_flags, trk_a, trk_b, grid_tg, grid_v64, u_nom, g_run, rhs_run, e, seg_off, seg_seq0, n_seg, n_c, use_align, m_off, m_len, use_prior, b_hip, b_lch, b_ul, b_ll, b_ua, out_u, out_u_off, write_g, out_g, out_rhs):
+def _solve_edge_strap_njit(ring_t, seg_flags, trk_a, trk_b, grid_tg, grid_v64, u_nom, g_run, rhs_run, e, seg_off, seg_seq0, n_seg, n_c, use_align, m_off, m_len, use_prior, b_hip, b_lch, b_ul, b_ll, b_ua, out_u, out_u_off, write_g, out_g, out_rhs, use_frz_cand, u_frz):
     uo, go, n_act = e * 6, e * 36, 0
     for j in range(n_c): n_act += 1 if (seg_flags[seg_off + (j << 1)] & SFLAG_UPRIGHT_ACT) != 0 else 0
     u6, eigs, w36 = np.empty(6), np.empty(6), np.empty(36)
+    u_anc = u_nom
+    lam_e = STRAP_LAM
+    if use_frz_cand and (_jacobi6_eigs(g_run, go, eigs, w36) < GREEN_MIN_EIG_BG):
+        u_anc = u_frz
+        lam_e = STRAP_WARM_LAM
     if n_act < 12:
-        if not use_prior: out_u[out_u_off : out_u_off + 6] = u_nom[uo : uo + 6]; return 0.0
-        m6, r6 = g_run[go : go + 36].copy(), rhs_run[uo : uo + 6] + STRAP_LAM * u_nom[uo : uo + 6]
-        for i in range(6): m6[i * 7] += STRAP_LAM
+        if not use_prior: out_u[out_u_off : out_u_off + 6] = u_anc[uo : uo + 6]; return 0.0
+        m6, r6 = g_run[go : go + 36].copy(), rhs_run[uo : uo + 6] + lam_e * u_anc[uo : uo + 6]
+        for i in range(6): m6[i * 7] += lam_e
         if solve_spd_cholesky(6, m6, r6, u6, w36, 1e-12): _clamp_edge_anat(e, u6, b_hip, b_lch, b_ul, b_ll, b_ua); out_u[out_u_off : out_u_off + 6] = u6
-        else: out_u[out_u_off : out_u_off + 6] = u_nom[uo : uo + 6]
+        else: out_u[out_u_off : out_u_off + 6] = u_anc[uo : uo + 6]
         return _jacobi6_eigs(g_run, go, eigs, w36)
     t0, a_mat, y_mat, bw, inv_d2, mc = ring_t[seg_seq0 & RING_MASK], np.empty((n_act, 3, 6)), np.empty((n_act, 3)), np.empty(n_act), np.empty(n_act), 0
     for j in range(n_c):
         if (seg_flags[seg_off + (j << 1)] & SFLAG_UPRIGHT_ACT) == 0: continue
         w = _edge_frame_row(ring_t, trk_a, trk_b, grid_tg, grid_v64, e, seg_seq0, n_seg, j, t0, use_align, m_off, m_len, y_mat[mc], a_mat[mc])
         if w >= 0.0: bw[mc] = w; dsc = 0.25 + 0.25 * math.sqrt(y_mat[mc, 0] ** 2 + y_mat[mc, 1] ** 2 + y_mat[mc, 2] ** 2); inv_d2[mc] = 1.0 / (dsc * dsc); mc += 1
-    md6 = np.empty(36); _cauchy_irls_solve(a_mat, y_mat, bw, inv_d2, mc, 6, u_nom, uo, STRAP_LAM, use_prior, g_run, go, rhs_run, write_g, out_g, out_rhs, u6, md6)
+    md6 = np.empty(36); _cauchy_irls_solve(a_mat, y_mat, bw, inv_d2, mc, 6, u_anc, uo, lam_e, use_prior, g_run, go, rhs_run, write_g, out_g, out_rhs, u6, md6)
     _clamp_edge_anat(e, u6, b_hip, b_lch, b_ul, b_ll, b_ua); out_u[out_u_off : out_u_off + 6] = u6; return _jacobi6_eigs(md6, 0, eigs, w36)
 @njit(nogil=True, cache=True)
 def _accum_exit_gram_njit(ring_t, seg_flags, trk_a, trk_b, grid_tg, grid_v64, u_p1, e, seg_off, seg_seq0, n_seg, n_c, m_off, m_len, g_ex, rhs_ex):
@@ -1145,7 +1197,7 @@ def _solve_chest_head_u_njit(ring_t, seg_flags, trk_a, hmd_ahf, grid_tg, grid_v6
     u, dm9, dm3 = np.empty(3), np.empty(9), np.empty(3); _cauchy_irls_solve(a_m, y_m, dts, inv_d2, mc, 3, u_ch_nom, 0, max(STRAP_LAM, 120.0), False, dm9, 0, dm3, False, dm9, dm3, u, dm9)
     nrm = math.sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]); out_u3[:3] = (u * (0.45 / nrm)) if nrm > 0.45 else u
 @njit(nogil=True, cache=True)
-def _cal_edge_yaw_njit(ring_t, seg_flags, trk_a, trk_b, u_p1, e, seg_off, seg_seq0, n_c, dur_s, cal_yaw, cal_lock):
+def _cal_edge_yaw_njit(ring_t, seg_flags, trk_a, trk_b, u_p1, e, seg_off, seg_seq0, n_c, dur_s, cal_yaw, cal_lock, dyc_e: float = 0.0):
     if n_c <= 0: return
     t0, cal_end, j_end, n_cal = ring_t[seg_seq0 & RING_MASK], min(CAL_WINDOW_MAX_S, max(20.0, 0.45 * dur_s)), n_c, 0
     for j in range(n_c):
@@ -1159,7 +1211,7 @@ def _cal_edge_yaw_njit(ring_t, seg_flags, trk_a, trk_b, u_p1, e, seg_off, seg_se
         if seen % stride == 0 and cnt < HUBER_CAP: tx[cnt], tz[cnt] = _proj_xz(trk_a, j * 12, u_p1[uo], u_p1[uo + 1], u_p1[uo + 2]); sx[cnt], sz[cnt] = _proj_xz(trk_b, j * 12, u_p1[uo + 3], u_p1[uo + 4], u_p1[uo + 5]); cnt += 1
         seen += 1
     _huber2d_align_core(tx, tz, sx, sz, cnt, 0.5, 6, 0.25, 1.0 / np.float64(stride), act, wk, out3)
-    if out3[1] >= min(max(12.0 * (n_cal / 25.0), 120.0), 180.0) and out3[2] >= 0.80: cal_yaw[e], cal_lock[e] = out3[0], True
+    if out3[1] >= min(max(12.0 * (n_cal / 25.0), 120.0), 180.0) and out3[2] >= 0.80: cal_yaw[e], cal_lock[e] = wrap_rad(out3[0] - dyc_e), True
 @njit(nogil=True, cache=True)
 def _mark_hip_rms_gate_njit(ring_t, seg_flags, trk_a, grid_tg, grid_d32, grid_b, seg_off, seg_seq0, n_c, m_off, m_len):
     if m_len <= 0: return
@@ -1213,13 +1265,55 @@ def _extract_chest_obs_njit(ring_t, seg_flags, trk_a, trk_b, hmd_ahf, grid_tg, g
             if t_cnt >= 2 and t_minr < 0.70: grid_b[bo + GB_WIN_ACT] = 0; continue
         grid_b[bo + GB_WIN_ACT] = 1; j0, j1 = _win_bounds(ring_t, seg_seq0, t0, n_c, grid_tg[gm], j0, j1)
         _huber_win_eval(atx, atz, asx, asz, is_v, j0, j1, 0.5, 0.25, htx, htz, hsx, hsz, act, wk, o_ch); _huber_win_eval(ctx, ctz, csx, csz, is_v, j0, j1, 0.15, 0.10, htx, htz, hsx, hsz, act, wk, o_cm)
+        nv = 0
+        sv2 = swh2 = swc2 = 0.0
+        for j in range(j0, j1):
+            if is_v[j] != 0:
+                nv += 1
+                vn = np.float64(trk_b[COM_VNECK_OFF + j])
+                wh = np.float64(trk_b[COM_WHMD_OFF + j]) * DEG_TO_RAD
+                wc = np.float64(trk_b[COM_WCH_OFF + j]) * DEG_TO_RAD
+                sv2 += vn * vn
+                swh2 += wh * wh
+                swc2 += wc * wc
+        if nv > 0:
+            inv_nv = 1.0 / float(nv)
+            v_den = max(math.sqrt(sv2 * inv_nv), CH_VNECK_FLOOR_MS)
+            wh_rms = math.sqrt(swh2 * inv_nv)
+            wc_rms = math.sqrt(swc2 * inv_nv)
+            rho = (CH_LEV_ERR_HMD_M * wh_rms + CH_LEV_ERR_CHEST_M * wc_rms) / v_den
+        else:
+            inv_nv = 0.0
+            v_den = CH_VNECK_FLOOR_MS
+            rho = 1e9
         ed, ei, er = o_ch[0], o_ch[1], o_ch[2]
         if o_cm[1] >= 15.0 and o_cm[2] >= 0.90:
-            wl, df = 2.0 * o_cm[1], wrap_rad(o_cm[0] - o_ch[0])
+            rho_com_r = rho / CH_COM_RHO_HALF
+            wl = (2.0 * o_cm[1]) / (1.0 + rho_com_r * rho_com_r)
+            df = wrap_rad(o_cm[0] - o_ch[0])
             if o_ch[1] >= 0.5 * MIN_EDGE_INFO_BG:
                 if abs(wrap_deg(df * RAD_TO_DEG)) <= 12.0: ed, ei = wrap_rad(o_ch[0] + (wl / max(o_ch[1] + wl, 1e-12)) * df), o_ch[1] + wl
-            elif o_cm[2] >= 0.94 and o_cm[1] >= 25.0: ed, ei, er = o_cm[0], wl, o_cm[2]
-        grid_obs[oo + GOBS_DCH], grid_obs[oo + GOBS_INFCH], grid_obs[oo + GOBS_RCH] = ed, ei, er
+            elif o_cm[2] >= 0.94 and o_cm[1] >= 25.0 and rho < CH_COM_SOLO_MAX_RHO: ed, ei, er = o_cm[0], wl, o_cm[2]
+        if ei < 0.5 * MIN_EDGE_INFO_BG or er < 0.72:
+            grid_obs[oo + GOBS_DCH], grid_obs[oo + GOBS_INFCH], grid_obs[oo + GOBS_RCH] = ed, 0.0, er
+        else:
+            if nv <= 0:
+                ich_equiv = 0.0
+            else:
+                ssin2 = 0.0
+                for j in range(j0, j1):
+                    if is_v[j] != 0:
+                        sg = math.sin(wrap_rad(np.float64(trk_b[COM_GAZE_OFF + j]) - ed))
+                        ssin2 += sg * sg
+                sin2_gaze = ssin2 * inv_nv
+                r_ratio = rho / CH_RHO_REF
+                sig_rot_deg = CH_SIG_ROT_REF_DEG * (r_ratio * r_ratio * r_ratio)
+                eta = (CH_TRANS_ETA_V_MS * (1.0 + CH_GAZE_COUPLE_GAIN * sin2_gaze)) / v_den
+                sig_trans_deg = CH_SIG_TRANS_REF_DEG * (eta * eta)
+                sig_sys_sq = sig_rot_deg * sig_rot_deg + sig_trans_deg * sig_trans_deg
+                rf = max(0.15, (min(0.999, er) - 0.50) / 0.50)
+                ich_equiv = 1.0 / (1.0 / max(ei, 1e-6) + (rf * rf * sig_sys_sq) / 871.2)
+            grid_obs[oo + GOBS_DCH], grid_obs[oo + GOBS_INFCH], grid_obs[oo + GOBS_RCH] = ed, ich_equiv, er
 @njit(nogil=True, cache=True)
 def _is_edge_active(e, m6, hl, hr): return (not m6) if (e == 0 or e == 1) else (hl if e == 6 else (hr if e == 7 else True))
 @njit(nogil=True, cache=True)
@@ -1229,8 +1323,8 @@ def _solve_spatial_fg_seg(grid_obs, grid_locw, grid_v64, grid_b, m_off, m_len, c
         gm = m_off + lm; oo, wo, vo, bo = gm * GRID_OBS_STRIDE, gm * GRID_LOCW_STRIDE, gm * GRID_VEC64_STRIDE, gm * GRID_BYTE_STRIDE
         grid_locw[wo : wo + 10] = 0.0; grid_v64[vo + GV_THLOC : vo + GV_THLOC + 9] = 0.0; grid_b[bo + GB_OBSLOC : bo + GB_OBSLOC + 9] = 0
         ich, rch, dch = grid_obs[oo + GOBS_INFCH], grid_obs[oo + GOBS_RCH], grid_obs[oo + GOBS_DCH]
-        if grid_b[bo + GB_WIN_ACT] == 0 or ich < 0.5 * MIN_EDGE_INFO_BG or rch < 0.72: continue
-        wch = 1.0 / ((((1.5 * DEG_TO_RAD) ** 2 + (180.0 / max(ich, 1.0)) * (2.2 * DEG_TO_RAD) ** 2) / (max(0.15, (min(0.999, rch) - 0.50) / 0.50) ** 2)) * OVERLAP_DIV)
+        if grid_b[bo + GB_WIN_ACT] == 0 or ich <= 0.0 or rch < 0.72: continue
+        wch = 1.0 / ((((1.5 * DEG_TO_RAD) ** 2 + (180.0 / max(ich, 1e-4)) * (2.2 * DEG_TO_RAD) ** 2) / (max(0.15, (min(0.999, rch) - 0.50) / 0.50) ** 2)) * OVERLAP_DIV)
         for e in range(9):
             ie, re = grid_obs[oo + GOBS_INFE + e], grid_obs[oo + GOBS_RE + e]
             we[e] = (1.0 / ((((1.2 * DEG_TO_RAD) ** 2 + (300.0 / max(ie, 1.0)) * (2.0 * DEG_TO_RAD) ** 2) / (max(0.10, (min(0.999, re) - 0.50) / 0.50) ** 2)) * OVERLAP_DIV)) if (_is_edge_active(e, m6, hl, hr) and not (e == 6 and not cal_l) and not (e == 7 and not cal_r) and ie >= MIN_EDGE_INFO_BG and re >= 0.70) else 0.0
@@ -1260,7 +1354,7 @@ def _solve_spatial_fg_seg(grid_obs, grid_locw, grid_v64, grid_b, m_off, m_len, c
             for k in range(9):
                 if (okm & (1 << k)) != 0: dx = min(0.35, max(-0.35, sol[k])); th[k] = wrap_rad(th[k] + dx); mxd = max(mxd, abs(dx))
             if mxd < 1e-6: break
-        for k in range(9): grid_v64[vo + GV_THLOC + k], grid_b[bo + GB_OBSLOC + k] = th[k], 1 if (okm & (1 << k)) != 0 else 0
+        for k in range(9): grid_v64[vo + GV_THLOC + k], grid_b[bo + GB_OBSLOC + k] = th[k], 1 if ((okm & (1 << k)) != 0 and ich >= CH_OBS_MIN_EQUIV) else 0
         grid_locw[wo] = wch / (1.0 + (wrap_rad(th[2] - dch) * inv_ch) ** 2)
         for e in range(9):
             w0, p, c = we[e], EDGE_PARENT[e], EDGE_CHILD[e]
@@ -1608,10 +1702,10 @@ def _arm_hmm_1d_core(ll, k7_m, has_rm, rm_m, fk_m, bk_m, has_init, p_init, phi, 
             else: w2[:] = lb + ll[m]
             _arm_norm_log(w2, 0, kb); _arm_conv_common(w2, 0, lbn, 0, kb, not is_r, k7_m[m - 1], bk_m[m - 1] if is_r else dk, 0); lb[:] = lbn
 @njit(nogil=True, cache=True)
-def _arm_circular_hmm_1d_njit(gobs, glw, cdhw, cld, st0, src, acv, acrc, act, side, aslot, nb, is_ra, use_ep, spt, t_next, use_ws):
+def _arm_circular_hmm_1d_njit(gobs, glw, cdhw, cld, st0, src, acv, acrc, act, side, aslot, nb, is_ra, use_ep, spt, t_next, use_ws, snap_off=LOCW_ARM_PRIOR_SNAP, cand_off=LOCW_ARM_PRIOR_CAND):
     q_rad, slip_s, wa, wb, k7t, dk, p_init, has_init = ARM_HMM_Q_DEG_RT_S * DEG_TO_RAD, ARM_HMM_RST_SLIP_SIG_DEG * DEG_TO_RAD, HMM_WORK_A_OFF, HMM_WORK_B_OFF, np.empty(7), np.empty(1), np.empty(ARM_HMM_K), False
     if use_ep:
-        dtg = max(0.0, gobs[HMM_BIN_META_OFF + BM_TSESS] - spt); sg = q_rad * math.sqrt(min(300.0, max(dtg, 0.1))); gobs[wb : wb + ARM_HMM_K] = glw[LOCW_ARM_PRIOR_SNAP + side * ARM_HMM_K : LOCW_ARM_PRIOR_SNAP + (side + 1) * ARM_HMM_K]; has_init = True
+        dtg = max(0.0, gobs[HMM_BIN_META_OFF + BM_TSESS] - spt); sg = q_rad * math.sqrt(min(300.0, max(dtg, 0.1))); gobs[wb : wb + ARM_HMM_K] = glw[snap_off + side * ARM_HMM_K : snap_off + (side + 1) * ARM_HMM_K]; has_init = True
         if dtg <= 0.1: p_init[:] = gobs[wb : wb + ARM_HMM_K]
         elif sg <= 2.5 * DEG_TO_RAD: _arm_build_k7(sg, k7t); _arm_conv_common(gobs, wb, p_init, 0, ARM_HMM_K, True, k7t, dk, 0)
         else: _arm_build_wg(0.0, sg, 0.0, slip_s, glw, LOCW_KERN_WORK); _arm_conv_common(gobs, wb, p_init, 0, ARM_HMM_K, False, k7t, glw, LOCW_KERN_WORK)
@@ -1639,7 +1733,7 @@ def _arm_circular_hmm_1d_njit(gobs, glw, cdhw, cld, st0, src, acv, acrc, act, si
                     dhw, ld = cdhw[ns * 9 + aslot], cld[ns * 9 + aslot]
                     _arm_build_wg(-dhw, slip_s if ld >= 5.0 else math.hypot(ARM_HMM_RST_CONT_SIG_DEG * DEG_TO_RAD, q_rad * math.sqrt(min(300.0, max(0.0, st0[ns] - et)))), 0.0 if ld >= 5.0 else ARM_HMM_RST_P_SLIP, slip_s, glw, LOCW_KERN_WORK)
                     _arm_conv_common(gobs, wa, gobs, wb, ARM_HMM_K, False, k7t, glw, LOCW_KERN_WORK); gobs[wa : wa + ARM_HMM_K] = gobs[wb : wb + ARM_HMM_K] + ARM_HMM_LP_RST; _arm_norm_log(gobs, wa, ARM_HMM_K); es, et = ns, st0[ns]
-            glw[LOCW_ARM_PRIOR_CAND + side * ARM_HMM_K : LOCW_ARM_PRIOR_CAND + (side + 1) * ARM_HMM_K] = gobs[wa : wa + ARM_HMM_K]; acv[side], acrc[side], act[side] = True, src[es], et
+            glw[cand_off + side * ARM_HMM_K : cand_off + (side + 1) * ARM_HMM_K] = gobs[wa : wa + ARM_HMM_K]; acv[side], acrc[side], act[side] = True, src[es], et
 @njit(nogil=True, cache=True)
 def _arm_estimate_deff_njit(ta, q0, q1, l_ua, l_la, d_prev, use_cont):
     d_ref, d_lo, d_hi = l_la + ARM_HMM_GRIP_CTRL_M, max(0.05, l_la - 0.06), l_la + 0.145
@@ -2641,6 +2735,10 @@ def _bgref_clear_arm_priors_njit(bg: BgRefState) -> None:
     bg.arena_work_bool[WKB_ARM_PRIOR_V : WKB_ARM_PRIOR_V + 2] = False
     bg.arena_work_i32[WKI_ARM_PRIOR_RC : WKI_ARM_PRIOR_RC + 2] = -1
     bg.arena_work_f64[WK_ARM_PRIOR_T : WK_ARM_PRIOR_T + 2] = 0.0
+    bg.arena_work_f64[WK_LOG_P_EXIT_ARM_CH1 : WK_LOG_P_EXIT_ARM_CH1 + 2 * ARM_HMM_K] = 0.0
+    bg.arena_work_bool[WKB_ARM_PRIOR_V_CH1 : WKB_ARM_PRIOR_V_CH1 + 2] = False
+    bg.arena_work_i32[WKI_ARM_PRIOR_RC_CH1 : WKI_ARM_PRIOR_RC_CH1 + 2] = -1
+    bg.arena_work_f64[WK_ARM_PRIOR_T_CH1 : WK_ARM_PRIOR_T_CH1 + 2] = 0.0
     bg.arena_work_f64[WK_ARM_DEFF_PREV : WK_ARM_DEFF_PREV + 2] = 0.0
     bg.arena_work_f64[WK_ARM_DEFF_ACC_LOSS : WK_ARM_DEFF_ACC_LOSS + 2 * ARM_DEFF_GRID_MAX] = 0.0
     bg.arena_work_f64[WK_ARM_DEFF_ACC_W : WK_ARM_DEFF_ACC_W + 2] = 0.0
@@ -3492,6 +3590,7 @@ def _bgref_do_edge_njit(
     bg: BgRefState, e: int, so: int, sq0: int, ns: int, nc: int, ua: bool,
     mo: int, ml: int, use_p: bool, dur: float, ap_c: bool, dc: bool, skip_unlk_body: bool,
     acc_ex: bool, ud: np.ndarray, u_nom: np.ndarray, bones: np.ndarray,
+    in_cur_ep: bool, has_seg_yc: bool, seg_yc7: np.ndarray,
 ) -> int:
     g_run = bg.arena_strap_f64[1, :324]
     rhs_run = bg.arena_strap_f64[1, 324:378]
@@ -3502,12 +3601,19 @@ def _bgref_do_edge_njit(
     u_pass1 = bg.arena_chain_f64[CHN_U_PASS1 : CHN_U_PASS1 + 54]
     cal_yaw = bg.arena_chain_f64[CHN_CAL_EDGE_YAW : CHN_CAL_EDGE_YAW + 9]
     cal_lck = bg.arena_work_bool[WKB_CAL_EDGE_LOCK : WKB_CAL_EDGE_LOCK + 9]
+    u_frz = bg.arena_work_f64[WK_SNAP_FROZEN_ONLINE_U : WK_SNAP_FROZEN_ONLINE_U + 54]
+    use_frz_cand = (
+        in_cur_ep
+        and (bg.solve_u8[BG_SU_SNAP_HAS_FROZEN_ONLINE_U] != 0)
+        and ((int(bg.solve_i64[BG_SI_SNAP_FROZEN_LOCKED_MASK]) & (1 << e)) != 0)
+    )
     eig = _solve_edge_strap_njit(
         bg.snap_t, bg.arena_seg_flags, bg.arena_trk_a, bg.arena_trk_b,
         bg.arena_grid_tg, bg.arena_grid_vec64, u_nom, g_run, rhs_run,
         e, so, sq0, ns, nc, ua, mo, ml, use_p,
         bones[BONE_HIP_LEN], bones[BONE_L_CH], bones[BONE_ULEG_LEN],
         bones[BONE_LLEG_LEN], bones[BONE_UARM_LEN], ud, e * 6, ua, g_data, rhs_data,
+        use_frz_cand, u_frz,
     )
     ef = 0
     if ua:
@@ -3515,9 +3621,16 @@ def _bgref_do_edge_njit(
         if e < M4A_EDGE_COUNT:
             _accum_edge_rel_rms_njit(bg, e, so, sq0, ns, nc, mo, ml, u_nom, bones)
         if dc:
+            dyc_e = 0.0
+            if has_seg_yc:
+                p_e = int(EDGE_PARENT[e])
+                c_e = int(EDGE_CHILD[e])
+                yp = seg_yc7[p_e] if (p_e < 7 and math.isfinite(seg_yc7[p_e])) else 0.0
+                yc_ = seg_yc7[c_e] if (c_e < 7 and math.isfinite(seg_yc7[c_e])) else 0.0
+                dyc_e = yc_ - yp
             _cal_edge_yaw_njit(
                 bg.snap_t, bg.arena_seg_flags, bg.arena_trk_a, bg.arena_trk_b,
-                u_pass1, e, so, sq0, nc, dur, cal_yaw, cal_lck,
+                u_pass1, e, so, sq0, nc, dur, cal_yaw, cal_lck, dyc_e,
             )
         if acc_ex:
             ef = int(_accum_exit_gram_njit(
@@ -3536,6 +3649,7 @@ def _bgref_do_edge_njit(
 def _bgref_run_edge_groups_njit(
     bg: BgRefState, s: int, pass_i: int, use_p: bool, acc_ex: bool,
     app_cal: bool, rec_cal: bool, m6: bool, hl: bool, hr: bool, s_seq: int,
+    in_cur_ep: bool, has_seg_yc: bool, seg_yc7: np.ndarray,
 ) -> int:
     so = int(bg.arena_seg_i32[0, s])
     se = int(bg.arena_seg_i32[1, s])
@@ -3576,7 +3690,7 @@ def _bgref_run_edge_groups_njit(
         if ua and c_slot < MOUNT_SLOTS and (seg_trk_mask & (1 << c_slot)) == 0:
             _accum_trk_quality_stats_njit(bg, so, sq0, ns, nc, dtm, c_slot, bg.arena_trk_b)
             seg_trk_mask |= 1 << c_slot
-        ef_tot += _bgref_do_edge_njit(bg, e, so, sq0, ns, nc, ua, mo, ml, use_p, dur, ap_c, dc, skip_unlk_body, acc_ex, ud, u_nom, bones)
+        ef_tot += _bgref_do_edge_njit(bg, e, so, sq0, ns, nc, ua, mo, ml, use_p, dur, ap_c, dc, skip_unlk_body, acc_ex, ud, u_nom, bones, in_cur_ep, has_seg_yc, seg_yc7)
     if not m6:
         _stream_svf4_cache_njit(False, bg.snap_t, bg.snap_acc, bg.snap_q3, bg.snap_hp, bg.snap_hq, sq0, ns, dtm, 1, 0.0, 0.0, filt_t, filt_f, filt_x, bg.arena_trk_a)
         if ua and (seg_trk_mask & 2) == 0:
@@ -3586,7 +3700,7 @@ def _bgref_run_edge_groups_njit(
         if ua and (seg_trk_mask & 4) == 0:
             _accum_trk_quality_stats_njit(bg, so, sq0, ns, nc, dtm, 2, bg.arena_trk_b)
             seg_trk_mask |= 4
-        ef_tot += _bgref_do_edge_njit(bg, 1, so, sq0, ns, nc, ua, mo, ml, use_p, dur, ap_c, dc, skip_unlk_body, acc_ex, ud, u_nom, bones)
+        ef_tot += _bgref_do_edge_njit(bg, 1, so, sq0, ns, nc, ua, mo, ml, use_p, dur, ap_c, dc, skip_unlk_body, acc_ex, ud, u_nom, bones, in_cur_ep, has_seg_yc, seg_yc7)
         n12 = nc * 12
         for j in range(n12):
             bg.arena_trk_a[j] = bg.arena_trk_b[j]
@@ -3602,7 +3716,7 @@ def _bgref_run_edge_groups_njit(
             _bgref_clear_edge_obs_njit(bg, ud, u_nom, e, mo, ml, ua)
             continue
         _stream_svf4_cache_njit(False, bg.snap_t, bg.snap_acc, bg.snap_q3, bg.snap_hp, bg.snap_hq, sq0, ns, dtm, int(EDGE_CHILD[e]), 0.0, 0.0, filt_t, filt_f, filt_x, bg.arena_trk_b)
-        ef_tot += _bgref_do_edge_njit(bg, e, so, sq0, ns, nc, ua, mo, ml, use_p, dur, ap_c, dc, skip_unlk_body, acc_ex, ud, u_nom, bones)
+        ef_tot += _bgref_do_edge_njit(bg, e, so, sq0, ns, nc, ua, mo, ml, use_p, dur, ap_c, dc, skip_unlk_body, acc_ex, ud, u_nom, bones, in_cur_ep, has_seg_yc, seg_yc7)
     hs_m = bones[BONE_HEAD_SHIFT]
     nk_m = bones[BONE_NECK_LEN]
     if pass_i == 0:
@@ -3625,7 +3739,7 @@ def _bgref_run_edge_groups_njit(
         if ua and c_slot < MOUNT_SLOTS and (seg_trk_mask & (1 << c_slot)) == 0:
             _accum_trk_quality_stats_njit(bg, so, sq0, ns, nc, dtm, c_slot, bg.arena_trk_b)
             seg_trk_mask |= 1 << c_slot
-        ef_tot += _bgref_do_edge_njit(bg, e, so, sq0, ns, nc, ua, mo, ml, use_p, dur, ap_c, dc, skip_unlk_body, acc_ex, ud, u_nom, bones)
+        ef_tot += _bgref_do_edge_njit(bg, e, so, sq0, ns, nc, ua, mo, ml, use_p, dur, ap_c, dc, skip_unlk_body, acc_ex, ud, u_nom, bones, in_cur_ep, has_seg_yc, seg_yc7)
     return ef_tot
 
 
@@ -3859,6 +3973,9 @@ def _bgref_run_arm_hmm_njit(
     bg.arena_work_bool[WKB_ARM_CAND_V : WKB_ARM_CAND_V + 2] = False
     bg.arena_work_i32[WKI_ARM_CAND_RC : WKI_ARM_CAND_RC + 2] = -1
     bg.arena_work_f64[WK_ARM_CAND_T : WK_ARM_CAND_T + 2] = 0.0
+    bg.arena_work_bool[WKB_ARM_CAND_V_CH1 : WKB_ARM_CAND_V_CH1 + 2] = False
+    bg.arena_work_i32[WKI_ARM_CAND_RC_CH1 : WKI_ARM_CAND_RC_CH1 + 2] = -1
+    bg.arena_work_f64[WK_ARM_CAND_T_CH1 : WK_ARM_CAND_T_CH1 + 2] = 0.0
     bg.arena_work_f64[WK_ARM_CAND_DEFF : WK_ARM_CAND_DEFF + 2] = 0.0
     bg.arena_work_f64[WK_ARM_CH2_CAND_M_RAD : WK_ARM_CH2_CAND_M_N + 2] = 0.0
     bg.arena_work_f64[WK_ARM_CH2_CAND_M_T : WK_ARM_CH2_CAND_M_T + 2] = -1e9
@@ -3876,6 +3993,7 @@ def _bgref_run_arm_hmm_njit(
     gobs = bg.arena_grid_obs
     for j in range(2 * ARM_HMM_K):
         glw[LOCW_ARM_PRIOR_SNAP + j] = bg.arena_work_f64[WK_LOG_P_EXIT_ARM + j]
+        glw[LOCW_ARM_SNAP_LOGP_CH1 + j] = bg.arena_work_f64[WK_LOG_P_EXIT_ARM_CH1 + j]
     glw[LOCW_ARM_SNAP_META + 0] = 1.0 if bg.arena_work_bool[WKB_ARM_PRIOR_V + 0] else 0.0
     glw[LOCW_ARM_SNAP_META + 1] = 1.0 if bg.arena_work_bool[WKB_ARM_PRIOR_V + 1] else 0.0
     glw[LOCW_ARM_SNAP_META + 2] = float(bg.arena_work_i32[WKI_ARM_PRIOR_RC + 0])
@@ -3884,6 +4002,12 @@ def _bgref_run_arm_hmm_njit(
     glw[LOCW_ARM_SNAP_META + 5] = bg.arena_work_f64[WK_ARM_PRIOR_T + 1]
     glw[LOCW_ARM_SNAP_META + 6] = bg.arena_work_f64[WK_ARM_DEFF_PREV + 0]
     glw[LOCW_ARM_SNAP_META + 7] = bg.arena_work_f64[WK_ARM_DEFF_PREV + 1]
+    glw[LOCW_ARM_SNAP_META_CH1 + 0] = 1.0 if bg.arena_work_bool[WKB_ARM_PRIOR_V_CH1 + 0] else 0.0
+    glw[LOCW_ARM_SNAP_META_CH1 + 1] = 1.0 if bg.arena_work_bool[WKB_ARM_PRIOR_V_CH1 + 1] else 0.0
+    glw[LOCW_ARM_SNAP_META_CH1 + 2] = float(bg.arena_work_i32[WKI_ARM_PRIOR_RC_CH1 + 0])
+    glw[LOCW_ARM_SNAP_META_CH1 + 3] = float(bg.arena_work_i32[WKI_ARM_PRIOR_RC_CH1 + 1])
+    glw[LOCW_ARM_SNAP_META_CH1 + 4] = bg.arena_work_f64[WK_ARM_PRIOR_T_CH1 + 0]
+    glw[LOCW_ARM_SNAP_META_CH1 + 5] = bg.arena_work_f64[WK_ARM_PRIOR_T_CH1 + 1]
     for j in range(2 * ARM_DEFF_GRID_MAX):
         glw[LOCW_ARM_ACC_SNAP_LOSS + j] = bg.arena_work_f64[WK_ARM_DEFF_ACC_LOSS + j]
     glw[LOCW_ARM_ACC_SNAP_W + 0] = bg.arena_work_f64[WK_ARM_DEFF_ACC_W + 0]
@@ -3955,6 +4079,9 @@ def _bgref_run_arm_hmm_njit(
     arm_cand_v = bg.arena_work_bool[WKB_ARM_CAND_V : WKB_ARM_CAND_V + 2]
     arm_cand_rc = bg.arena_work_i32[WKI_ARM_CAND_RC : WKI_ARM_CAND_RC + 2]
     arm_cand_t = bg.arena_work_f64[WK_ARM_CAND_T : WK_ARM_CAND_T + 2]
+    arm_cand_v_ch1 = bg.arena_work_bool[WKB_ARM_CAND_V_CH1 : WKB_ARM_CAND_V_CH1 + 2]
+    arm_cand_rc_ch1 = bg.arena_work_i32[WKI_ARM_CAND_RC_CH1 : WKI_ARM_CAND_RC_CH1 + 2]
+    arm_cand_t_ch1 = bg.arena_work_f64[WK_ARM_CAND_T_CH1 : WK_ARM_CAND_T_CH1 + 2]
     d_lo = max(0.05, lla - 0.06)
     d_hi = lla + 0.145
     n_grid = min(ARM_DEFF_GRID_MAX - 1, int(((d_hi - d_lo) / 0.01) + 1e-6) + 1)
@@ -4011,12 +4138,16 @@ def _bgref_run_arm_hmm_njit(
         sprc = int(round(glw[LOCW_ARM_SNAP_META + 2 + side]))
         spt = glw[LOCW_ARM_SNAP_META + 4 + side]
         sdp = glw[LOCW_ARM_SNAP_META + 6 + side]
+        spv_ch1 = glw[LOCW_ARM_SNAP_META_CH1 + side] > 0.5
+        sprc_ch1 = int(round(glw[LOCW_ARM_SNAP_META_CH1 + 2 + side]))
+        spt_ch1 = glw[LOCW_ARM_SNAP_META_CH1 + 4 + side]
         mo = LOCW_ARM_DEFF_META + side * ARM_DEFF_META_STRIDE
         n_ok = int(round(glw[mo + ADM_NOK]))
         n_bins = int(round(glw[mo + ADM_NBINS]))
         hp_in = glw[mo + ADM_HOTPLUG] > 0.5
         use_ep = use_ws and (ch_h == 0) and spv and (sprc == int(seg_rc[0])) and (not is_fa) and (not hp_in)
-        if (n_ok < 10 and (not use_ep)) or n_bins == 0:
+        use_ep_ch1 = use_ws and (ch_h == 0) and spv_ch1 and (sprc_ch1 == int(seg_rc[0])) and (not is_fa) and (not hp_in)
+        if (n_ok < 10 and (not use_ep) and (not use_ep_ch1)) or n_bins == 0:
             continue
         if side != packed_side:
             _arm_pack_and_bins_njit(bg, side, ch_h, n_segs, s_seq, we, t_w0, ws, sd, lua, max_nk, max_sh)
@@ -4111,42 +4242,41 @@ def _bgref_run_arm_hmm_njit(
                 m_t = bg.arena_work_f64[WK_ARM_CH2_M_T + side]
                 if hp_in:
                     m_cur = 0.0; m_val = 0.0; m_n = 0.0; m_t = -1e9
-                if ab_ch1 >= 2:
+                if ab_ch1 >= (0 if use_ep_ch1 else 2):
                     gobs_tmp = gobs.copy()
-                    glw_tmp = glw.copy()
-                    dv_v = np.zeros(2, np.bool_); dv_rc = np.full(2, -1, np.int32); dv_t = np.zeros(2, np.float64)
-                    _arm_circular_hmm_1d_njit(gobs_tmp, glw_tmp, chain_dhw, chain_ldiff, seg_t0, seg_rc, dv_v, dv_rc, dv_t, side, asl, n_bins, is_fa, False, spt, t_next, False)
-                    psi_c = np.zeros(n_bins, np.float64); msk_c = np.zeros(n_bins, np.bool_)
-                    for mm in range(n_bins):
-                        if glw[LOCW_BIN_SWAP + mm] > 0.5: continue
-                        bmo = HMM_BIN_META_OFF + mm * HMM_BIN_META_STRIDE
-                        if gobs_tmp[bmo + BM_SIGLOC] <= ARM_CH2_SIG_CAL_MAX_DEG and gobs_tmp[bmo + BM_SLOC] >= ARM_HMM_G8_SLOC_MIN and gobs_tmp[bmo + BM_MFAR] >= ARM_HMM_G8_MFAR_MIN_NATS:
-                            t_mm = gobs[bmo + BM_TSESS]; near_c1 = False
-                            for j1 in range(n_bins):
-                                if ch1_weff[j1] > 0.0 and abs(gobs[HMM_BIN_META_OFF + j1 * HMM_BIN_META_STRIDE + BM_TSESS] - t_mm) <= ARM_CH2_NEAR_C1_S:
-                                    near_c1 = True; break
-                            if near_c1:
-                                psi_c[mm] = gobs_tmp[bmo + BM_THSM]; msk_c[mm] = True
-                    ok_cal, m_win = _arm_cal_m_ua_eff_njit(bg.arena_trk_a, ch2_pack, gobs, n_bins, psi_c, msk_c, deff_bins, lua, sgn)
-                    if ok_cal:
-                        if m_val < 0.5:
-                            m_cur = m_win; m_val = 1.0; m_n = 1.0; m_t = t_end
-                        else:
-                            stride_s_m = max(1.0, bg.solve_f64[BG_SF_SOLVE_STRIDE_S])
-                            if m_t > -1e8:
-                                dt_m = max(0.0, t_end - m_t)
+                    _arm_circular_hmm_1d_njit(gobs_tmp, glw, chain_dhw, chain_ldiff, seg_t0, seg_rc, arm_cand_v_ch1, arm_cand_rc_ch1, arm_cand_t_ch1, side, asl, n_bins, is_fa, use_ep_ch1, spt_ch1, t_next, use_ws, LOCW_ARM_SNAP_LOGP_CH1, LOCW_ARM_CAND_LOGP_CH1)
+                    if ab_ch1 >= 1:
+                        psi_c = np.zeros(n_bins, np.float64); msk_c = np.zeros(n_bins, np.bool_)
+                        for mm in range(n_bins):
+                            if glw[LOCW_BIN_SWAP + mm] > 0.5: continue
+                            bmo = HMM_BIN_META_OFF + mm * HMM_BIN_META_STRIDE
+                            if gobs_tmp[bmo + BM_SIGLOC] <= ARM_CH2_SIG_CAL_MAX_DEG and gobs_tmp[bmo + BM_SLOC] >= ARM_HMM_G8_SLOC_MIN and gobs_tmp[bmo + BM_MFAR] >= ARM_HMM_G8_MFAR_MIN_NATS:
+                                t_mm = gobs[bmo + BM_TSESS]; near_c1 = False
+                                for j1 in range(n_bins):
+                                    if ch1_weff[j1] > 0.0 and abs(gobs[HMM_BIN_META_OFF + j1 * HMM_BIN_META_STRIDE + BM_TSESS] - t_mm) <= ARM_CH2_NEAR_C1_S:
+                                        near_c1 = True; break
+                                if near_c1:
+                                    psi_c[mm] = gobs_tmp[bmo + BM_THSM]; msk_c[mm] = True
+                        ok_cal, m_win = _arm_cal_m_ua_eff_njit(bg.arena_trk_a, ch2_pack, gobs, n_bins, psi_c, msk_c, deff_bins, lua, sgn)
+                        if ok_cal:
+                            if m_val < 0.5:
+                                m_cur = m_win; m_val = 1.0; m_n = 1.0; m_t = t_end
                             else:
-                                dt_m = stride_s_m
-                            if dt_m > 1e-6:
-                                dt_eff = min(dt_m, 30.0)
-                                dn = dt_eff / 30.0
-                                alp_ss = 1.0 - math.exp(-dt_eff / ARM_CH2_M_TAU_S)
-                                alp = max(alp_ss, dn / (m_n + dn)) if m_n < 3.0 else alp_ss
-                                m_cur = wrap_rad(m_cur + alp * wrap_rad(m_win - m_cur))
-                                if m_cur > ARM_CH2_M_CLAMP_RAD: m_cur = ARM_CH2_M_CLAMP_RAD
-                                elif m_cur < -ARM_CH2_M_CLAMP_RAD: m_cur = -ARM_CH2_M_CLAMP_RAD
-                                m_n += dn
-                                m_t = t_end
+                                stride_s_m = max(1.0, bg.solve_f64[BG_SF_SOLVE_STRIDE_S])
+                                if m_t > -1e8:
+                                    dt_m = max(0.0, t_end - m_t)
+                                else:
+                                    dt_m = stride_s_m
+                                if dt_m > 1e-6:
+                                    dt_eff = min(dt_m, 30.0)
+                                    dn = dt_eff / 30.0
+                                    alp_ss = 1.0 - math.exp(-dt_eff / ARM_CH2_M_TAU_S)
+                                    alp = max(alp_ss, dn / (m_n + dn)) if m_n < 3.0 else alp_ss
+                                    m_cur = wrap_rad(m_cur + alp * wrap_rad(m_win - m_cur))
+                                    if m_cur > ARM_CH2_M_CLAMP_RAD: m_cur = ARM_CH2_M_CLAMP_RAD
+                                    elif m_cur < -ARM_CH2_M_CLAMP_RAD: m_cur = -ARM_CH2_M_CLAMP_RAD
+                                    m_n += dn
+                                    m_t = t_end
                 bg.arena_work_f64[WK_ARM_CH2_CAND_M_RAD + side] = m_cur
                 bg.arena_work_f64[WK_ARM_CH2_CAND_M_VALID + side] = m_val
                 bg.arena_work_f64[WK_ARM_CH2_CAND_M_N + side] = m_n
@@ -4166,7 +4296,12 @@ def _bgref_run_arm_hmm_njit(
                 ab += 1
             if glw[LOCW_BIN_SWAP + mm] > 0.5:
                 sb += 1
-        if (sb >= 1 and sb >= ab) or (ab == 0 and (not use_ep)):
+        if sb >= 1 and sb >= ab:
+            arm_cand_v_ch1[side] = False
+            arm_cand_rc_ch1[side] = -1
+            arm_cand_t_ch1[side] = 0.0
+            continue
+        if ab == 0 and (not use_ep):
             continue
         _arm_circular_hmm_1d_njit(gobs, glw, chain_dhw, chain_ldiff, seg_t0, seg_rc, arm_cand_v, arm_cand_rc, arm_cand_t, side, asl, n_bins, is_fa, use_ep, spt, t_next, use_ws)
         lb0 = -1; lb1 = -1
@@ -4394,12 +4529,17 @@ def _bgref_populate_pend_njit(
     rhs_run = bg.arena_strap_f64[1, 324:378]
     wk = bg.arena_work_f64
     wb = bg.arena_work_bool
+    snap_has_frz = bg.solve_u8[BG_SU_SNAP_HAS_FROZEN_ONLINE_U] != 0
+    snap_frz_mask = int(bg.solve_i64[BG_SI_SNAP_FROZEN_LOCKED_MASK])
     clean_mask = 0
     for e in range(9):
         if not _is_edge_active(e, m6, hl, hr):
             _bgref_clr_pend_edge_njit(bg, e, u_nom)
             continue
         me = bg.arena_chain_f64[CHN_SEG_MINEIG + e]
+        no_slip = (not wb[WKB_SEG_SLIP + int(EDGE_PARENT[e])]) and (not wb[WKB_SEG_SLIP + int(EDGE_CHILD[e])])
+        if snap_has_frz and ((snap_frz_mask & (1 << e)) != 0) and no_slip and (me < GREEN_MIN_EIG_BG):
+            me = GREEN_MIN_EIG_BG
         for j in range(6):
             bg.pend_u_bg[e, j] = u_pass1[e * 6 + j]
             bg.pend_rhs_bg[e, j] = rhs_run[e * 6 + j]
@@ -4409,7 +4549,7 @@ def _bgref_populate_pend_njit(
         bg.pend_me[e] = me
         hrhs = me >= GREEN_MIN_EIG_BG
         bg.pend_edge_b[0, e] = hrhs
-        bg.pend_edge_b[1, e] = (not wb[WKB_SEG_SLIP + int(EDGE_PARENT[e])]) and (not wb[WKB_SEG_SLIP + int(EDGE_CHILD[e])]) and hrhs
+        bg.pend_edge_b[1, e] = no_slip and hrhs
         w_cln = (e < M4A_EDGE_COUNT) and bool(wb[WKB_WIN_EDGE_STRAP_CLEAN + e])
         bg.pend_edge_b[2, e] = w_cln
         if w_cln:
@@ -4441,7 +4581,12 @@ def _fill_q_seg_njit(grid_tg: np.ndarray, grid_byte: np.ndarray, grid_vec64: np.
 
 
 @njit(nogil=True, cache=True)
-def bgref_solve_window_njit(bg: BgRefState) -> bool:
+def _bgref_solve_window_core_njit(
+    bg: BgRefState,
+    has_yc: bool,
+    yc_rc: np.ndarray,
+    yc_rad: np.ndarray,
+) -> bool:
     if bg.solve_u8[BG_SU_SNAP_READY] == 0:
         bg.solve_u8[BG_SU_LAST_SOLVE_OK] = 0
         return False
@@ -4599,7 +4744,13 @@ def bgref_solve_window_njit(bg: BgRefState) -> bool:
             s1 = n_win
         else:
             s1 = s0 + 1
-            while s1 < n_win and int(bg.snap_rc[(s_seq + s1) & RING_MASK]) == rcv:
+            while s1 < n_win:
+                ri_cur = (s_seq + s1) & RING_MASK
+                if int(bg.snap_rc[ri_cur]) != rcv:
+                    break
+                ri_prv = (s_seq + s1 - 1) & RING_MASK
+                if (int(bg.snap_flags[ri_cur]) & RFLAG_PAUSE) != 0 and (bg.snap_t[ri_cur] - bg.snap_t[ri_prv]) > 30.0:
+                    break
                 s1 += 1
         seg_start[n_segs] = np.int32(s0)
         seg_end[n_segs] = np.int32(s1)
@@ -4769,6 +4920,12 @@ def bgref_solve_window_njit(bg: BgRefState) -> bool:
     cal_yaw = bg.arena_chain_f64[CHN_CAL_EDGE_YAW : CHN_CAL_EDGE_YAW + 9]
     cal_lck = bg.arena_work_bool[WKB_CAL_EDGE_LOCK : WKB_CAL_EDGE_LOCK + 9]
     seg_slip = bg.arena_work_bool[WKB_SEG_SLIP : WKB_SEG_SLIP + 9]
+    ep_s = n_segs - 1
+    while ep_s > 0:
+        rt_e = int(seg_rst[ep_s])
+        if seg_at_rc[ep_s] and (rt_e == 2 or rt_e == 3 or rt_e == 6):
+            break
+        ep_s -= 1
     for s in range(n_segs):
         rt = int(seg_rst[s])
         ats = bool(seg_at_rc[s])
@@ -4776,10 +4933,22 @@ def bgref_solve_window_njit(bg: BgRefState) -> bool:
             bg.arena_strap_f64[1, :] = 0.0
             bg.arena_strap_f64[0, :] = 0.0
             _reset_win_strap_quality_njit(bg)
+            bg.arena_work_bool[WKB_SEG_SLIP : WKB_SEG_SLIP + 9] = False
             win_ep_start_t = seg_t0[s]
             if seg_t0[s] < t_next:
                 str_clr = True
                 bg.arena_strap_f64[2, :] = 0.0
+        elif s > 0 and (int(bg.snap_flags[(s_seq + int(seg_start[s])) & RING_MASK]) & RFLAG_PAUSE) != 0 and (seg_t0[s] - seg_t1[s - 1]) > 30.0:
+            bg.arena_strap_f64[0, :] = 0.0
+            _p_decay = math.exp(-(seg_t0[s] - seg_t1[s - 1]) / STRAP_PRIOR_TAU_S)
+            _decay_strap_gram_body_legs_njit(bg.arena_strap_f64[1], _p_decay)
+            if seg_t0[s] < t_next:
+                _decay_strap_gram_body_legs_njit(bg.arena_strap_f64[2], _p_decay)
+                _reset_win_strap_quality_njit(bg)
+            else:
+                wk[WK_WIN_TRK_BP_SQ : WK_WIN_TRK_EX_KFROB] = 0.0
+                wk[WK_WIN_EDGE_REL_NUM : WK_WIN_EDGE_UWIN] = 0.0
+            win_ep_start_t = seg_t0[s]
         if not seg_valid[s]:
             continue
         mo = int(seg_go[s]); ml = int(seg_gl[s])
@@ -4813,12 +4982,16 @@ def bgref_solve_window_njit(bg: BgRefState) -> bool:
                 cal_lck[e] = False
         ap_c = eff_cal_deb and (is_ra or hcp)
         rc_c = ap_c and (not hcp)
-        _bgref_run_edge_groups_njit(bg, s, 0, use_sp, False, False, False, m6, hl, hr, s_seq)
+        in_cur_ep = s >= ep_s
+        yc_slot = _find_cal_prior_slot_njit(yc_rc, int(seg_rc[s])) if (has_yc and rc_c) else -1
+        has_seg_yc = yc_slot >= 0
+        seg_yc7 = yc_rad[yc_slot] if has_seg_yc else yc_rad[0]
+        _bgref_run_edge_groups_njit(bg, s, 0, use_sp, False, False, False, m6, hl, hr, s_seq, in_cur_ep, False, seg_yc7)
         _solve_spatial_fg_seg(bg.arena_grid_obs, bg.arena_grid_locw, bg.arena_grid_vec64, bg.arena_grid_byte, mo, ml, False, False, m6, hl, hr)
         _fill_q_seg_njit(bg.arena_grid_tg, bg.arena_grid_byte, bg.arena_grid_vec64, mo, ml)
         _chain_fb_njit(bg.arena_grid_tg, bg.arena_grid_locw, bg.arena_grid_lf, bg.arena_grid_vec64, bg.arena_grid_diag32, bg.arena_grid_byte, seg_valid, seg_go, seg_gl, seg_t0, seg_rc, seg_rst, seg_at_rc, chain_dhw, chain_qrob, chain_mupre, chain_lpre, chain_mupost, chain_lpost, s, s + 1, True, True, False, False, False, t_next, use_ws, snap_yv, snap_yrc, snap_ymu, snap_yl, snap_yt, yc_st, yc_mu, yc_l, m6)
         acc_ex_flag = use_ws and (t_next > t_w0 + 1e-6)
-        ef = _bgref_run_edge_groups_njit(bg, s, 1, use_sp, acc_ex_flag, ap_c, rc_c, m6, hl, hr, s_seq)
+        ef = _bgref_run_edge_groups_njit(bg, s, 1, use_sp, acc_ex_flag, ap_c, rc_c, m6, hl, hr, s_seq, in_cur_ep, has_seg_yc, seg_yc7)
         tot_ef += ef
         if ap_c and use_ws and rc_c:
             any_lck = False
@@ -4860,12 +5033,6 @@ def bgref_solve_window_njit(bg: BgRefState) -> bool:
                 _smooth_yaw_chain_njit(bg.arena_grid_tg, bg.arena_grid_locw, bg.arena_grid_lf, bg.arena_grid_vec64, bg.arena_grid_diag32, bg.arena_grid_byte, seg_valid, seg_go, seg_gl, seg_t0, seg_rc, seg_rst, seg_at_rc, chain_dhw, chain_ldiff, chain_qrob, chain_mupre, chain_lpre, chain_mupost, chain_lpost, sh, st_, last_v_seg, t_next, use_ws, snap_yv, snap_yrc, snap_ymu, snap_yl, snap_yt, yc_st, yc_mu, yc_l)
                 ych += 1
             sh = st_
-    ep_s = n_segs - 1
-    while ep_s > 0:
-        rt_e = int(seg_rst[ep_s])
-        if seg_at_rc[ep_s] and (rt_e == 2 or rt_e == 3 or rt_e == 6):
-            break
-        ep_s -= 1
     m_deg = wk[WK_VEC9_I : WK_VEC9_I + 9]
     m_f = wk[WK_VEC9_J : WK_VEC9_J + 9]
     vec9_e = wk[WK_VEC9_E : WK_VEC9_E + 9]
@@ -4960,6 +5127,20 @@ def bgref_solve_window_njit(bg: BgRefState) -> bool:
                 bg.arena_work_bool[WKB_ARM_PRIOR_V + side] = True
                 bg.arena_work_i32[WKI_ARM_PRIOR_RC + side] = bg.arena_work_i32[WKI_ARM_CAND_RC + side]
                 wk[WK_ARM_PRIOR_T + side] = wk[WK_ARM_CAND_T + side]
+            if bg.arena_work_bool[WKB_ARM_CAND_V_CH1 + side]:
+                s0_k = side * ARM_HMM_K
+                for kk in range(ARM_HMM_K):
+                    wk[WK_LOG_P_EXIT_ARM_CH1 + s0_k + kk] = glw_c[LOCW_ARM_CAND_LOGP_CH1 + s0_k + kk]
+                bg.arena_work_bool[WKB_ARM_PRIOR_V_CH1 + side] = True
+                bg.arena_work_i32[WKI_ARM_PRIOR_RC_CH1 + side] = bg.arena_work_i32[WKI_ARM_CAND_RC_CH1 + side]
+                wk[WK_ARM_PRIOR_T_CH1 + side] = wk[WK_ARM_CAND_T_CH1 + side]
+            elif glw_c[LOCW_ARM_DEFF_META + side * ARM_DEFF_META_STRIDE + ADM_HOTPLUG] > 0.5:
+                s0_k = side * ARM_HMM_K
+                for kk in range(ARM_HMM_K):
+                    wk[WK_LOG_P_EXIT_ARM_CH1 + s0_k + kk] = 0.0
+                bg.arena_work_bool[WKB_ARM_PRIOR_V_CH1 + side] = False
+                bg.arena_work_i32[WKI_ARM_PRIOR_RC_CH1 + side] = -1
+                wk[WK_ARM_PRIOR_T_CH1 + side] = 0.0
             if wk[WK_ARM_CAND_DEFF + side] > 0.0:
                 wk[WK_ARM_DEFF_PREV + side] = wk[WK_ARM_CAND_DEFF + side]
             acc_act = glw_c[LOCW_ARM_ACC_CAND_ACT + side]
@@ -4993,6 +5174,16 @@ def bgref_solve_window_njit(bg: BgRefState) -> bool:
     bg.solve_u8[BG_SU_DIAG_ABORT_EP] = 0
     bg.solve_u8[BG_SU_LAST_SOLVE_OK] = 1
     return True
+
+
+@njit(nogil=True, cache=True)
+def bgref_solve_window_njit(bg: BgRefState) -> bool:
+    return _bgref_solve_window_core_njit(bg, False, np.full(1, -1, np.int32), np.zeros((1, 7), np.float64))
+
+
+@njit(nogil=True, cache=True)
+def bgref_solve_window_yc_njit(bg: BgRefState, yc_rc: np.ndarray, yc_rad: np.ndarray) -> bool:
+    return _bgref_solve_window_core_njit(bg, True, yc_rc, yc_rad)
 
 
 @njit(nogil=True, cache=True)
@@ -5088,6 +5279,10 @@ class BackgroundReferenceEstimator:
         self._pub_edge_b, self._pub_mount, self._pub_arm_f32 = z((3, NUM_EDGES_TOTAL), np.bool_), z((2, MOUNT_SLOTS)), z((2, 2), np.float32)
         self._pub_arm_f32[1, :] = np.float32(90.0)
         self._pub_i64, self._pub_f64, self._pub_u8 = z(9, np.int64), z(4), z(8, np.uint8)
+        self._yc_rc = np.full(CAL_PRIOR_HIST_CAP, -1, np.int32)
+        self._yc_rad = np.zeros((CAL_PRIOR_HIST_CAP, 7), np.float64)
+        self._yc_wr = 0
+        self._has_om_yc = False
         self._pend_psi, self._pend_obs, self._pend_sig, self._pend_me, self._pend_lsp = z(NUM_IMUS), z(NUM_IMUS, np.int32), np.full(NUM_IMUS, 90.0), z(NUM_IMUS), z(81)
         self._pend_u_bg, self._pend_g_bg, self._pend_rhs_bg, self._pend_u_win_bg = z((NUM_EDGES_TOTAL, 6)), z((NUM_EDGES_TOTAL, 36)), z((NUM_EDGES_TOTAL, 6)), z((NUM_EDGES_TOTAL, 6))
         self._pend_edge_b, self._pend_mount, self._pend_arm_f32 = z((3, NUM_EDGES_TOTAL), np.bool_), z((2, MOUNT_SLOTS)), z((2, 2), np.float32)
@@ -5223,6 +5418,7 @@ class BackgroundReferenceEstimator:
             self._ingest_i64[BG_I_FROZEN_ONLINE_LOCKED_MASK] = 0
             self._ingest_u8[BG_U_HAS_FROZEN_ONLINE_U] = 0
             self._ing_f64[ING_FROZEN_ONLINE_U : ING_FROZEN_ONLINE_U + 54] = 0.0
+            self._yc_rc.fill(np.int32(-1)); self._yc_rad.fill(0.0); self._yc_wr = 0; self._has_om_yc = False
             self.clearHmdFreezeState(); self.clearHandFreezeState(); self.clearPersistentPriorsLocked()
         with self.publishLock:
             for r in (self.publishSlots[0], self.publishSlots[1], self.pendingReplayResult): r.clear()
@@ -5263,15 +5459,61 @@ class BackgroundReferenceEstimator:
     def onUnpauseTracking(self) -> None:
         self._ingest_u8[BG_U_PAUSED_TRACKING] = 0; self._ingest_u8[BG_U_AA_NEED_RESET] = 1; self._ingest_i64[BG_I_PREV_TICK_NS] = 0
         self.clearHmdFreezeState(); self.clearHandFreezeState()
+    def set_om_yaw_comp_rad7(self, rc: int, yc7: Optional[Sequence[float]]) -> None:
+        rci = int(rc)
+        with self.arenaLock:
+            if rci < 0:
+                if yc7 is None:
+                    self._yc_rc.fill(np.int32(-1))
+                    self._yc_rad.fill(0.0)
+                    self._yc_wr = 0
+                    self._has_om_yc = False
+                return
+            slot = -1
+            for i in range(CAL_PRIOR_HIST_CAP):
+                if int(self._yc_rc[i]) == rci:
+                    slot = i
+                    break
+            if yc7 is None:
+                if slot >= 0:
+                    self._yc_rc[slot] = np.int32(-1)
+                    self._yc_rad[slot, :] = 0.0
+                    self._has_om_yc = bool(np.any(self._yc_rc >= 0))
+                return
+            any_nz = False
+            tmp = np.zeros(7, dtype=np.float64)
+            for k in range(7):
+                v = float(yc7[k]) if k < len(yc7) else 0.0
+                if math.isfinite(v) and abs(v) > 1e-9:
+                    tmp[k] = v
+                    any_nz = True
+            if not any_nz:
+                if slot >= 0:
+                    self._yc_rc[slot] = np.int32(-1)
+                    self._yc_rad[slot, :] = 0.0
+                    self._has_om_yc = bool(np.any(self._yc_rc >= 0))
+                return
+            if slot < 0:
+                slot = self._yc_wr % CAL_PRIOR_HIST_CAP
+                self._yc_wr += 1
+            self._yc_rc[slot] = np.int32(rci)
+            self._yc_rad[slot, :] = tmp
+            self._has_om_yc = True
+    setOmYawCompRad7 = set_om_yaw_comp_rad7
+
     def _do_hard_reset(self, rtype: ResetType) -> None:
         if self.state is not None:
-            with self.arenaLock: bgref_reset_njit(self.state, rtype.code)
+            with self.arenaLock:
+                self._yc_rc.fill(np.int32(-1)); self._yc_rad.fill(0.0); self._yc_wr = 0; self._has_om_yc = False
+                bgref_reset_njit(self.state, rtype.code)
             self._sync_live_invalidated()
         else:
             old = self.currentRc; self.currentRc = old + 1; self.currentMountEpoch = self.currentMountEpoch + 1
             self._ingest_u8[BG_U_PEND_RC_JUMP] = 1; self._ingest_u8[BG_U_AA_NEED_RESET] = 1; self._ingest_u8[BG_U_PEND_YAW_DHW_CAP] = 0
             self.clearHmdFreezeState(); self.clearHandFreezeState(); self.solveEpoch.incrementAndGet(); self.invalidateLiveResults()
-            with self.arenaLock: self.clearPersistentPriorsLocked()
+            with self.arenaLock:
+                self._yc_rc.fill(np.int32(-1)); self._yc_rad.fill(0.0); self._yc_wr = 0; self._has_om_yc = False
+                self.clearPersistentPriorsLocked()
         self._unparkWorker()
     onFullReset, onMountingReset = (lambda self: self._do_hard_reset(ResetType.FULL)), (lambda self, yawResetIncluded=True: self._do_hard_reset(ResetType.MOUNTING if yawResetIncluded else ResetType.MOUNTING_ONLY))
     def onYawReset(self) -> None:
@@ -5345,7 +5587,11 @@ class BackgroundReferenceEstimator:
         self._ingest_u8[BG_U_HAS_PREV_ARM_FRZ_OFF : BG_U_HAS_PREV_ARM_FRZ_OFF + 2] = 0
         self._ingest_u8[BG_U_HAS_PREV_HMD_FRZ] = 0; self._ingest_i64[BG_I_PREV_HAND_PUSH_NS] = 0
     def _clear_arm_priors(a):
-        for arr, v in ((a.logPExitArm, 0.0), (a.armPriorValid, False), (a.armPriorRc, -1), (a.armPriorTSec, 0.0), (a.armDeffPrev, 0.0), (a.armDeffAccLoss, 0.0), (a.armDeffAccW, 0.0)):
+        for arr, v in (
+            (a.logPExitArm, 0.0), (a.armPriorValid, False), (a.armPriorRc, -1), (a.armPriorTSec, 0.0),
+            (a.logPExitArmCh1, 0.0), (a.armPriorValidCh1, False), (a.armPriorRcCh1, -1), (a.armPriorTSecCh1, 0.0),
+            (a.armDeffPrev, 0.0), (a.armDeffAccLoss, 0.0), (a.armDeffAccW, 0.0),
+        ):
             arr.fill(v)
         a._work_f64[WK_ARM_CH2_M_RAD : WK_ARM_CH2_M_N + 2] = 0.0
         a._work_f64[WK_ARM_CH2_M_T : WK_ARM_CH2_M_T + 2] = -1e9
@@ -5529,7 +5775,7 @@ class BackgroundReferenceEstimator:
         n_win = int(bgref_snapshot_for_solve_njit(self.state, int(nowNs), ds, -1, -1))
         if n_win <= 0:
             self._pub_u8[BG_PU_HAS_PENDING] = 0; return False
-        ok = bool(bgref_solve_window_njit(self.state))
+        ok = bool(bgref_solve_window_yc_njit(self.state, self._yc_rc, self._yc_rad))
         wm = (time.perf_counter_ns() - ws_ns) * 1e-6
         self.lastSolveWallMs = self.lastSolveCpuMs = wm; self.lastDutyCycle = 1.0
         if not ok:
@@ -5559,7 +5805,9 @@ class BackgroundReferenceEstimator:
             n_win = int(bgref_snapshot_for_solve_njit(st, trig_ns, lat_s, -1, -1))
             self._ingest_f64[BG_F_NOMINAL_LAG_S] = prev_lag
             if n_win <= 0: self._pub_u8[BG_PU_HAS_PENDING] = 0; return False
-        ok = bool(bgref_solve_window_njit(st))
+            yc_rc_snap = self._yc_rc.copy()
+            yc_rad_snap = self._yc_rad.copy()
+        ok = bool(bgref_solve_window_yc_njit(st, yc_rc_snap, yc_rad_snap))
         wm = (time.perf_counter_ns() - ws_ns) * 1e-6
         self.lastSolveWallMs = self.lastSolveCpuMs = wm; self.lastDutyCycle = 1.0
         if not ok:
@@ -5639,7 +5887,7 @@ __all__ = [
     "BackgroundReferenceEstimator", "run_arm_circular_hmm_1d_batch",
     "BgRefState", "make_bgref_state",
     "bgref_set_bone_offsets_njit", "bgref_ingest_njit", "bgref_ingest_wxyz_njit",
-    "bgref_snapshot_for_solve_njit", "bgref_solve_window_njit", "bgref_advance_publish_njit",
+    "bgref_snapshot_for_solve_njit", "bgref_solve_window_njit", "bgref_solve_window_yc_njit", "bgref_advance_publish_njit",
     "bgref_invalidate_pending_njit", "bgref_invalidate_live_njit", "bgref_reset_njit",
     "bgref_on_recenter_shift_njit",
     "bgref_set_hmd_stabilizing_njit",
@@ -5724,9 +5972,9 @@ def _bg_ingest_cfunc_entry(ptrs, iargs, fargs):
         _seam_carray(_seam_i2p(ptrs[47]), (3, 8), np.float64),
         _seam_carray(_seam_i2p(ptrs[48]), (2044,), np.float64),
         _seam_carray(_seam_i2p(ptrs[49]), (4, 378), np.float64),
-        _seam_carray(_seam_i2p(ptrs[50]), (1101,), np.float64),
-        _seam_carray(_seam_i2p(ptrs[51]), (12,), np.int32),
-        _seam_carray(_seam_i2p(ptrs[52]), (112,), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[50]), (1465,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[51]), (16,), np.int32),
+        _seam_carray(_seam_i2p(ptrs[52]), (116,), np.bool_),
         _seam_carray(_seam_i2p(ptrs[53]), (4,), np.float32),
         _seam_carray(_seam_i2p(ptrs[54]), (347,), np.float64),
         _seam_carray(_seam_i2p(ptrs[55]), (8,), np.int32),

@@ -22,6 +22,7 @@ from shark_py.shark.calib_unified_types import (
     BIT_R236,
     BIT_R4,
     BIT_R5,
+    DEFAULT_R8_ARM_USE_PSEUDO_HUBER,
     MAX_BODY_SLOTS,
     PRIOR_ANKLE_RATIO,
     PRIOR_ANKLE_SIGMA,
@@ -227,6 +228,7 @@ class MapPriors(NamedTuple):
     u_edge_prior: np.ndarray  # (3 * n_u_vecs,) float64
     lb: np.ndarray  # (p_dim,)
     ub: np.ndarray  # (p_dim,)
+    r8_arm_use_pseudo_huber: bool = DEFAULT_R8_ARM_USE_PSEUDO_HUBER
 
 
 class MapProblem(NamedTuple):
@@ -1545,7 +1547,7 @@ def _eval_priors(
                     if seg_dur < 1.0:
                         seg_dur = 1.0
                     z_rate = ((full_drift_c[seg_end] - full_drift_c[seg_start]) / seg_dur) * inv_sig_bias
-                    if pri.r8_use_pseudo_huber:
+                    if pri.r8_use_pseudo_huber or (is_arm_drift and pri.r8_arm_use_pseudo_huber):
                         out_res[ptr] = pseudo_huber_residual(z_rate, pri.r8_pseudo_huber_d)
                     else:
                         out_res[ptr] = student_t1_residual(z_rate, 1.0)

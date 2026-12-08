@@ -35,6 +35,14 @@ BG_GAZE_THRESH_DEG, BG_GAZE_HOLD_S = 18.0, 0.40
 BG_Q_PROP_VAR_PER_S = (0.70 * DEG_TO_RAD) ** 2
 BG_L_CAP = 1.0 / ((6.0 * DEG_TO_RAD) ** 2)
 BG_L_FLOOR = 1.0 / ((15.0 * DEG_TO_RAD) ** 2)
+# Continuous arm target persistence & confidence-scaled slew (Subsystem 1)
+ARM_PERSIST_Q_DEG_SQRT_S = 0.70  # Matches _step_bg_solve_njit Woodbury arm diffusion
+ARM_PERSIST_SIG_HALF_DEG = 12.0  # Continuous diffusion deceleration scale
+ARM_SLEW_BOOST_MAX = 2.5         # Smooth continuous boost up to 1.75 deg/s on tight high-z errors
+ARM_SLEW_SIG_LO_DEG = 4.5        # Full slew-boost confidence floor
+ARM_SLEW_SIG_HI_DEG = 10.0       # Zero slew-boost confidence ceiling (matches G8 ceiling)
+ARM_SLEW_Z_LO = 2.0              # Innovation z-score ramp start
+ARM_SLEW_Z_HI = 5.0              # Innovation z-score ramp saturation
 
 # -- AhrState typed 1D scalar & row index constants -------------------------
 AHR_F_BG_FUSE_ACCUM_DT = 0
@@ -58,7 +66,11 @@ AHR_F_PREP_T_UP = 17
 AHR_F_PREP_NOW_S = 18
 AHR_F_SVF_CH_INFO = 19
 AHR_F_INGEST_DT_S = 20
-AHR_F64_LEN = 21
+AHR_F_ARM_TGT_TPUB_L = 21
+AHR_F_ARM_TGT_TPUB_R = 22
+AHR_F_ARM_TGT_VAR0_L = 23
+AHR_F_ARM_TGT_VAR0_R = 24
+AHR_F64_LEN = 25
 
 AHR_I_CURRENT_RC = 0
 AHR_I_OPTICAL_6DOF_MASK = 1
@@ -210,7 +222,7 @@ class AhrState(NamedTuple):
     raw_q9: np.ndarray             # (9, 4) float64 [wxyz]
     acc9: np.ndarray               # (9, 3) float64
     nat_pq: np.ndarray             # (3, 7) float64 [px,py,pz,qw,qx,qy,qz]
-    f64: np.ndarray                # (21,) float64
+    f64: np.ndarray                # (25,) float64
     i64: np.ndarray                # (25,) int64
     u8: np.ndarray                 # (32,) uint8
 
@@ -227,6 +239,10 @@ def make_ahr_state(has_net: bool = False) -> AhrState:
     f64[AHR_F_LAST_HMD_YAW] = math.nan
     f64[AHR_F_LAST_CH_RAW_YAW] = math.nan
     f64[AHR_F_STAND_SEEN_CLK] = math.nan
+    f64[AHR_F_ARM_TGT_TPUB_L] = math.nan
+    f64[AHR_F_ARM_TGT_TPUB_R] = math.nan
+    f64[AHR_F_ARM_TGT_VAR0_L] = math.nan
+    f64[AHR_F_ARM_TGT_VAR0_R] = math.nan
     i64 = np.zeros(AHR_I64_LEN, dtype=np.int64)
     i64[AHR_I_LAST_BG_SEQ] = -1
     i64[AHR_I_RING5_FIRST_F] = -1
@@ -702,10 +718,19 @@ def _compute_ori_fallback_safe(
     node_edge_info_k: float,
     svf_yaw_k: float,
 ) -> float:
+    if k >= 7:
+        return hold_yaw
+    # Leg slots (3..6) lack an external world anchor and carry large natural
+    # stance/crouch/leg-crossing yaw DOF; hold when acceleration observability
+    # (!sev[k]) is absent rather than letting uncorroborated TinyOri drag legs.
+    if 3 <= k <= 6:
+        return hold_yaw
     if room_uncorr:
         if quiet_standing or vetoed_k or direct_svf_oppose or (k == 2 and sideways_gaze_active):
             return hold_yaw
         base_room = svf_room_med if svf_strong_corroborated else 0.0
+        if k == 2 and abs(base_room) < 1e-9:
+            return hold_yaw
         rel_only = _wd(ori_zero_firm_k - ori_median_zero_firm_deg)
         raw_cand = _wd(base_room + rel_only) if abs(rel_only) > 0.25 else base_room
         if base_room == 0.0:
@@ -882,7 +907,9 @@ def fuse_unified_factor_graph_njit(
                     ort[k] = oy[k]
                     nors += 1
             elif (not qs) and (not rec_veto[k]) and (not eopp[k]):
-                if (not runc) and ozm[k]:
+                if k >= 7:
+                    zpw[k] = 1.0
+                elif (not runc) and ozm[k]:
                     se = max(osig[k], 2.5)
                     orw[k], ort[k] = _cl(4.5 / (se * se), 0.15, 0.70), ozf[k]
                 elif ssc:
@@ -928,6 +955,8 @@ def fuse_unified_factor_graph_njit(
         if not qs:
             for j in range(1, 9):
                 if (not sact[j]) or rec_veto[j] or rec_veto[0] or eopp[j] or psr[j] or psr[0] or (not ofin[j]) or (not ofin[0]):
+                    continue
+                if j >= 7 and (not sev[j]):
                     continue
                 ro, sr = _wd(oy[j] - oy[0]), max(osig[j], 2.5)
                 if band:
@@ -1059,6 +1088,60 @@ def _count_ring_bool_tail(arr: np.ndarray, w: int, n: int, cap: int) -> int:
         if arr[idx]:
             cnt += 1
     return cnt
+
+
+@njit(nogil=True, cache=True)
+def _smoothstep_njit(e0: float, e1: float, x: float) -> float:
+    if not math.isfinite(x):
+        return 0.0
+    if e1 == e0:
+        return 1.0 if x >= e1 else 0.0
+    t = (x - e0) / (e1 - e0)
+    if t <= 0.0:
+        return 0.0
+    if t >= 1.0:
+        return 1.0
+    return t * t * (3.0 - 2.0 * t)
+
+
+@njit(nogil=True, cache=True)
+def _upright_ema_ring25_njit(ring_up: np.ndarray, head25: int, n25: int) -> float:
+    m = n25 if n25 < 150 else 150
+    if m <= 0:
+        return 0.0
+    decay = math.exp(-0.04 / 1.5)
+    w = 1.0
+    num = 0.0
+    den = 0.0
+    for k in range(m):
+        idx = (head25 - 1 - k) % RING_25HZ_CAP
+        if ring_up[idx]:
+            num += w
+        den += w
+        w *= decay
+    return (num / den) if den > 0.0 else 0.0
+
+
+@njit(nogil=True, cache=True)
+def _live_motion_ok_ring25_njit(ring_af: np.ndarray, ring_up: np.ndarray, head25: int, n25: int) -> bool:
+    m = n25 if n25 < 50 else 50
+    if m < 12:
+        return False
+    nu = 0
+    s_sq = 0.0
+    for k in range(m):
+        idx = (head25 - 1 - k) % RING_25HZ_CAP
+        if ring_up[idx]:
+            ax = ring_af[idx, 6]
+            az = ring_af[idx, 8]
+            v = ax * ax + az * az
+            if math.isfinite(v):
+                s_sq += v
+                nu += 1
+    if nu < 12:
+        return False
+    rms_acc = math.sqrt(s_sq / float(nu))
+    return (0.20 <= rms_acc) and (rms_acc <= 1.50)
 
 
 @njit(nogil=True, cache=True)
@@ -1461,7 +1544,7 @@ def _comb_tgt_slot(
     i: int, ti: float, oi: float, bi: float, bti: float, app_i: float,
     bg_g: bool, has_bg_tgt: bool, bg_a: bool, bst: bool, arm_a,
 ) -> float:
-    bgs = bg_g and bg_a and (i >= 7 or not bst) and math.isfinite(bti)
+    bgs = bg_g and bg_a and math.isfinite(bti)
     if bgs:
         comb = _wd(oi + bti)
     elif i >= 7 and arm_a[i - 7]:
@@ -1588,6 +1671,16 @@ def _clear_gaze_njit(ahr: AhrState, rings: bool, rec: bool, bg: bool, stand: boo
 
 
 @njit(nogil=True, cache=True)
+def _clear_arm_persist_njit(ahr: AhrState, clear_l: bool, clear_r: bool) -> None:
+    if clear_l:
+        ahr.f64[AHR_F_ARM_TGT_TPUB_L] = math.nan
+        ahr.f64[AHR_F_ARM_TGT_VAR0_L] = math.nan
+    if clear_r:
+        ahr.f64[AHR_F_ARM_TGT_TPUB_R] = math.nan
+        ahr.f64[AHR_F_ARM_TGT_VAR0_R] = math.nan
+
+
+@njit(nogil=True, cache=True)
 def _clear_bg_njit(ahr: AhrState) -> None:
     ahr.bg_delta[:] = 0.0
     ahr.bg_delta_tgt[:] = 0.0
@@ -1600,6 +1693,7 @@ def _clear_bg_njit(ahr: AhrState) -> None:
     ahr.i64[AHR_I_LAST_BG_ARM_MASK] = 0
     ahr.i64[AHR_I_LAST_BG_SEQ] = -1
     ahr.f64[AHR_F_BG_FUSE_ACCUM_DT] = 0.0
+    _clear_arm_persist_njit(ahr, True, True)
 
 
 @njit(nogil=True, cache=True)
@@ -1753,6 +1847,7 @@ def ahr_reset_mounting_njit(ahr: AhrState, yaw_reset_included: bool) -> None:
 def ahr_on_recenter_shift_njit(ahr: AhrState) -> None:
     ahr.i64[AHR_I_RECENTER_EPOCH] += 1
     _hold_rings_and_ctrl_njit(ahr)
+    _clear_arm_persist_njit(ahr, True, True)
     ahr.i64[AHR_I_LAST_5HZ_NS] = 0
     ahr.i64[AHR_I_LAST_25HZ_NS] = 0
     ahr.i64[AHR_I_LAST_SEATED_NS] = 0
@@ -1768,6 +1863,7 @@ def ahr_on_hmd_stabilizing_njit(ahr: AhrState, is_stabilizing: bool) -> None:
             ahr.i64[AHR_I_LAST_5HZ_NS] = 0
             ahr.i64[AHR_I_LAST_25HZ_NS] = 0
             _clear_gaze_njit(ahr, False, False, True, False)
+            _clear_arm_persist_njit(ahr, True, True)
             ahr.last_step[:] = 0.0
 
 
@@ -1807,6 +1903,7 @@ def ahr_set_paused_for_tracking_njit(ahr: AhrState, paused: bool) -> bool:
         ahr.i64[AHR_I_RING5_GEN] += 1
         ahr.i64[AHR_I_RECENTER_EPOCH] += 1
         _clear_gaze_njit(ahr, False, True, True, False)
+        _clear_arm_persist_njit(ahr, True, True)
         ahr.u8[AHR_U_MOTION_SINCE_INFER] = 0
         ahr.last_step[:] = 0.0
         ahr.target_deg[:] = ahr.online_deg
@@ -1818,9 +1915,12 @@ def ahr_set_paused_for_tracking_njit(ahr: AhrState, paused: bool) -> bool:
 
 @njit(nogil=True, cache=True)
 def ahr_on_unpause_tracking_njit(ahr: AhrState) -> None:
+    prev_off = ahr.u8[AHR_U_LAST_HMD_OFF_HEAD]
     ahr.u8[AHR_U_PAUSED_TRACK] = 0
     ahr.i64[AHR_I_RECENTER_EPOCH] += 1
+    _clear_arm_persist_njit(ahr, True, True)
     _hold_rings_and_ctrl_njit(ahr)
+    ahr.u8[AHR_U_LAST_HMD_OFF_HEAD] = prev_off
     _clear_clocks_njit(ahr, True, False)
 
 
@@ -1865,6 +1965,7 @@ def ahr_update_topology_njit(ahr: AhrState, hw: bool, hl: bool, hr: bool, opt_ch
             ahr.bg_delta_tgt[s] = 0.0
             ahr.arm_ctrl_anchored[s - 7] = False
             ahr.b9[AHR_B_BG_ANCHORED, s] = False
+            _clear_arm_persist_njit(ahr, s == 7, s == 8)
     if clr:
         _pub_ctrl_njit(ahr, True)
     _recomp_state_njit(ahr)
@@ -1873,6 +1974,7 @@ def ahr_update_topology_njit(ahr: AhrState, hw: bool, hl: bool, hr: bool, opt_ch
 @njit(nogil=True, cache=True)
 def _step_mhe_dt_njit(
     dt_s: float, tgt, bst, on, stp, bg, bgt, bga, arma, adeg, arad, ctgt,
+    svf_ni, svf_tni, svf_ch_info: float, hw: bool,
     gaze: bool, opt: int, hl: bool, hr: bool, bg_g: bool, has_bg_tgt: bool,
 ) -> None:
     mhe_dt = 0.12 * dt_s
@@ -1891,7 +1993,16 @@ def _step_mhe_dt_njit(
             on[i], stp[i] = cs, 0.0
             continue
         diff = _wd(ti - cs)
-        ms = (1.5 if (bst[i] and (not gaze) and abs(diff) >= 6.0 and abs(ti) >= 12.0) else MAX_SLEW_DEG_PER_S) * dt_s
+        if (not gaze) and bst[i]:
+            ks = 0 if (i == 1 and not hw) else i
+            ni_i = max(_f0(svf_ni[ks]), svf_ch_info) if ks == 2 else _f0(svf_ni[ks])
+            tni_i = max(_f0(svf_tni[ks]), svf_ch_info) if ks == 2 else _f0(svf_tni[ks])
+            conf_i = _smoothstep_njit(300.0, 440.0, ni_i) * _smoothstep_njit(280.0, 420.0, tni_i)
+            mag_i = _smoothstep_njit(8.0, 15.0, abs(diff)) * _smoothstep_njit(10.0, 15.0, abs(ti))
+            rate_i = MAX_SLEW_DEG_PER_S + 1.00 * conf_i * mag_i
+        else:
+            rate_i = MAX_SLEW_DEG_PER_S
+        ms = rate_i * dt_s
         step = _cl(mhe_dt * diff, -ms, ms)
         nxt = _wd(cs + step)
         if not math.isfinite(nxt):
@@ -1929,6 +2040,8 @@ def ahr_step_mhe_dt_njit(ahr: AhrState, dt_s: float) -> None:
         ahr.online_deg, ahr.last_step, ahr.bg_delta, ahr.bg_delta_tgt,
         ahr.b9[AHR_B_BG_ANCHORED], ahr.arm_ctrl_anchored,
         ahr.applied_deg, ahr.applied_rad, ahr.comb_tgt_deg,
+        ahr.svf_ni, ahr.svf_tni, _f0(ahr.f64[AHR_F_SVF_CH_INFO]),
+        ahr.u8[AHR_U_HAS_WAIST] != 0,
         ahr.u8[AHR_U_LIVE_GAZE_ACT] != 0,
         int(ahr.i64[AHR_I_OPTICAL_6DOF_MASK]),
         ahr.u8[AHR_U_HAS_LEFT_ARM] != 0,
@@ -1994,6 +2107,15 @@ def _push_5hz_commit_njit(ahr: AhrState, frame_idx: int) -> None:
     ahr.i64[AHR_I_RING5_LAST_F] = frame_idx
     first_slot = (w_next - n_next) % RING_5HZ_CAP
     ahr.i64[AHR_I_RING5_FIRST_F] = ahr.ring5_fidx[first_slot]
+    if n_next >= 25 and (w_next % 5) == 0:
+        n25 = int(ahr.i64[AHR_I_RING25_N])
+        w25 = int(ahr.i64[AHR_I_RING25_W])
+        s25 = (w25 - n25) % RING_25HZ_CAP
+        off_h = _is_hmd_off_head_ring_njit(
+            ahr.ring_q5, ahr.ring_v5, first_slot, n_next,
+            ahr.ring_af, ahr.ring_ahf, s25, n25,
+        )
+        ahr.u8[AHR_U_LAST_HMD_OFF_HEAD] = 1 if off_h else 0
 
 
 @njit(nogil=True, cache=True)
@@ -2051,17 +2173,27 @@ def _push_25hz_frame_njit(
         return 0
     entered = 0
     if n_next >= 50:
-        r2s = _count_ring_bool_tail(ahr.ring_up, w_next, 50, RING_25HZ_CAP) / 50.0
-        if r2s < 0.30 and (ahr.u8[AHR_U_RECENT_POSTURE_HOLD] == 0) and (ahr.u8[AHR_U_PAUSED_CALIB] == 0):
+        u_ema = _upright_ema_ring25_njit(ahr.ring_up, w_next, n_next)
+        ahr.f64[AHR_F_LAST_UP_FRAC] = u_ema
+        if u_ema < UPRIGHT_FRAC_MIN:
+            if (ahr.u8[AHR_U_RECENT_POSTURE_HOLD] == 0) and (ahr.u8[AHR_U_PAUSED_CALIB] == 0):
+                ahr.f64[AHR_F_LAST_INFER_MS] = 0.0
+                entered = 1
             ahr.u8[AHR_U_RECENT_POSTURE_HOLD] = 1
-            ahr.f64[AHR_F_LAST_UP_FRAC] = min(ahr.f64[AHR_F_LAST_UP_FRAC], r2s)
             ahr.u8[AHR_U_LAST_SVF_BAND_OK] = 0
-            ahr.f64[AHR_F_LAST_INFER_MS] = 0.0
-            entered = 1
-            ahr.target_deg[:] = ahr.online_deg
-            _pub_ctrl_njit(ahr, True)
-        elif r2s >= 0.30:
+            if ahr.u8[AHR_U_PAUSED_CALIB] == 0:
+                ahr.target_deg[:] = ahr.online_deg
+                _pub_ctrl_njit(ahr, True)
+        else:
             ahr.u8[AHR_U_RECENT_POSTURE_HOLD] = 0
+        _pub_coup_flags_njit(
+            ahr,
+            ahr.u8[AHR_U_LAST_SVF_BAND_OK] != 0,
+            ahr.u8[AHR_U_CAL_LOCKED] != 0,
+            (ahr.u8[AHR_U_PAUSED_CALIB] != 0) or (ahr.u8[AHR_U_RECENT_POSTURE_HOLD] != 0) or (u_ema < UPRIGHT_FRAC_MIN),
+            ahr.u8[AHR_U_COUP_SIDEWAYS_GAZE] != 0,
+            u_ema >= UPRIGHT_FRAC_MIN,
+        )
     if n_next >= 75:
         f3 = _count_ring_bool_tail(ahr.ring_up, w_next, 75, RING_25HZ_CAP) / 75.0
         if f3 < 0.20:
@@ -2182,8 +2314,26 @@ def ahr_ingest_pre_seated_njit(
     opt_chg = int(ahr.i64[AHR_I_OPTICAL_6DOF_MASK]) != opt_mask
     if opt_chg:
         ahr.i64[AHR_I_OPTICAL_6DOF_MASK] = opt_mask
-    if opt_chg or ((ahr.u8[AHR_U_HAS_WAIST] != 0) != hw) or ((ahr.u8[AHR_U_HAS_LEFT_ARM] != 0) != hl) or ((ahr.u8[AHR_U_HAS_RIGHT_ARM] != 0) != hr):
-        ahr_update_topology_njit(ahr, hw, hl, hr, opt_chg)
+    hmd_ok = head_valid and _finv3(ahr.nat_pq[0, 0], ahr.nat_pq[0, 1], ahr.nat_pq[0, 2]) and _finq4(ahr.nat_pq[0, 3], ahr.nat_pq[0, 4], ahr.nat_pq[0, 5], ahr.nat_pq[0, 6])
+    hmd_live = hmd_ok and (ahr.u8[AHR_U_HMD_STABILIZING] == 0)
+    use_r = hmd_live and math.isfinite(otpe_r_adj81[2] + otpe_r_adj81[5] + otpe_r_adj81[8]) and (otpe_r_adj81[2] != 0.0 or otpe_r_adj81[5] != 0.0 or otpe_r_adj81[8] != 0.0)
+    _pack_seated_slots_njit(
+        ahr.raw_q9, ahr.phys_q9, ahr.acc9,
+        ahr.b9[AHR_B_FRESH_IN9], ahr.b9[AHR_B_PRES9],
+        otpe_r_adj81, use_r,
+        ahr.scratch_sd[AHR_SD_QX], ahr.scratch_sd[AHR_SD_QY], ahr.scratch_sd[AHR_SD_QZ], ahr.scratch_sd[AHR_SD_QW],
+        ahr.scratch_sd[AHR_SD_ACC], ahr.b9[AHR_B_SD_FRESH], ahr.scratch_sd[AHR_SD_YAW], ahr.scratch_sd[AHR_SD_UPY],
+    )
+    uy = ahr.scratch_sd[AHR_SD_UPY]
+    bup = _is_upright(0.0, 0.0, 0.0, uy[2], uy[0], uy[3], uy[4], uy[5], uy[6], False)
+    hold_pp = (not bup) and (
+        (ahr.u8[AHR_U_COUP_PAUSED_POSTURE] != 0)
+        or (ahr.u8[AHR_U_RECENT_POSTURE_HOLD] != 0)
+        or (ahr.u8[AHR_U_WAS_SEATED] != 0)
+    )
+    eff_hw = True if ((not hw) and (ahr.u8[AHR_U_HAS_WAIST] != 0) and hold_pp and (abs(_wd(ahr.applied_deg[1] - ahr.applied_deg[0])) > 1e-6)) else hw
+    if opt_chg or ((ahr.u8[AHR_U_HAS_WAIST] != 0) != eff_hw) or ((ahr.u8[AHR_U_HAS_LEFT_ARM] != 0) != hl) or ((ahr.u8[AHR_U_HAS_RIGHT_ARM] != 0) != hr):
+        ahr_update_topology_njit(ahr, eff_hw, hl, hr, opt_chg)
     if (not otpe_has_clean_reset) or any_body_needs_reset:
         ahr.u8[AHR_U_LIVE_UPRIGHT_NOW] = 0
         ahr.u8[AHR_U_BG_FUSION_ACTIVE] = 0
@@ -2195,18 +2345,8 @@ def ahr_ingest_pre_seated_njit(
     dt_s = 0.0 if prev_sd_ns == 0 else _cl((now_ns - prev_sd_ns) * 1e-9, 0.0, 0.25)
     ahr.i64[AHR_I_LAST_SEATED_NS] = now_ns
     ahr.f64[AHR_F_INGEST_DT_S] = dt_s
-    hmd_ok = head_valid and _finv3(ahr.nat_pq[0, 0], ahr.nat_pq[0, 1], ahr.nat_pq[0, 2]) and _finq4(ahr.nat_pq[0, 3], ahr.nat_pq[0, 4], ahr.nat_pq[0, 5], ahr.nat_pq[0, 6])
-    hmd_live = hmd_ok and (ahr.u8[AHR_U_HMD_STABILIZING] == 0)
-    use_r = hmd_live and math.isfinite(otpe_r_adj81[2] + otpe_r_adj81[5] + otpe_r_adj81[8]) and (otpe_r_adj81[2] != 0.0 or otpe_r_adj81[5] != 0.0 or otpe_r_adj81[8] != 0.0)
     last_5hz = int(ahr.i64[AHR_I_LAST_5HZ_NS])
     do5 = hmd_live and (last_5hz == 0 or (now_ns - last_5hz) >= 195_000_000)
-    _pack_seated_slots_njit(
-        ahr.raw_q9, ahr.phys_q9, ahr.acc9,
-        ahr.b9[AHR_B_FRESH_IN9], ahr.b9[AHR_B_PRES9],
-        otpe_r_adj81, use_r,
-        ahr.scratch_sd[AHR_SD_QX], ahr.scratch_sd[AHR_SD_QY], ahr.scratch_sd[AHR_SD_QZ], ahr.scratch_sd[AHR_SD_QW],
-        ahr.scratch_sd[AHR_SD_ACC], ahr.b9[AHR_B_SD_FRESH], ahr.scratch_sd[AHR_SD_YAW], ahr.scratch_sd[AHR_SD_UPY],
-    )
     if hmd_live and ahr.b9[AHR_B_SD_FRESH, 2]:
         if use_r and math.isfinite(otpe_r_adj81[20] + otpe_r_adj81[23] + otpe_r_adj81[26]) and (otpe_r_adj81[20] != 0.0 or otpe_r_adj81[23] != 0.0 or otpe_r_adj81[26] != 0.0):
             cfx, cfz = -otpe_r_adj81[20], -otpe_r_adj81[26]
@@ -2217,10 +2357,8 @@ def ahr_ingest_pre_seated_njit(
     elif not hmd_live:
         _update_gaze_live_njit(ahr, False, False, 0.0, 0.0, dt_s)
     sf = ahr.b9[AHR_B_SD_FRESH]
-    uy = ahr.scratch_sd[AHR_SD_UPY]
-    any_f = bool(sf[0] or (hw and sf[1]) or sf[2] or sf[3] or sf[4] or sf[5] or sf[6] or (hl and sf[7]) or (hr and sf[8]))
-    all_f = bool(sf[0] and ((not hw) or sf[1]) and sf[2] and sf[3] and sf[4] and sf[5] and sf[6])
-    bup = _is_upright(0.0, 0.0, 0.0, uy[2], uy[0], uy[3], uy[4], uy[5], uy[6], False)
+    any_f = bool(sf[0] or (eff_hw and sf[1]) or sf[2] or sf[3] or sf[4] or sf[5] or sf[6] or (hl and sf[7]) or (hr and sf[8]))
+    all_f = bool(sf[0] and ((not eff_hw) or sf[1]) and sf[2] and sf[3] and sf[4] and sf[5] and sf[6])
     if any_f and dt_s > 0.0:
         ahr.f64[AHR_F_BODY_NON_UP_S] = 0.0 if bup else min(10.0, ahr.f64[AHR_F_BODY_NON_UP_S] + dt_s)
     sr25 = ((ahr.u8[AHR_U_RING25_READY] != 0) and (ahr.u8[AHR_U_RECENT_POSTURE_HOLD] != 0)) or ((ahr.u8[AHR_U_HAS_EVAL] != 0) and (ahr.f64[AHR_F_LAST_UP_FRAC] < UPRIGHT_FRAC_MIN))
@@ -2270,7 +2408,8 @@ def _ahr_ingest_post_seated_core_njit(
     Returns 1 if entered_posture_hold (caller may refresh_snapshot), else 0.
     """
     if (flags & AHR_INGEST_RUN_SEATED) != 0:
-        _apply_seated_delta_njit(ahr, (flags & AHR_INGEST_IN_SEATED) != 0, hw, hl, hr)
+        eff_hw = ahr.u8[AHR_U_HAS_WAIST] != 0
+        _apply_seated_delta_njit(ahr, (flags & AHR_INGEST_IN_SEATED) != 0, eff_hw, hl, hr)
     if (flags & AHR_INGEST_HMD_OK_ALL_F) == 0:
         ahr.u8[AHR_U_LIVE_UPRIGHT_NOW] = 0
         ahr.u8[AHR_U_BG_FUSION_ACTIVE] = 0
@@ -2380,7 +2519,7 @@ def ahr_prepare_infer_njit(
     stand_clk = ahr.f64[AHR_F_STAND_SEEN_CLK]
     t_up = max(0.0, now_s - stand_clk) if (not math.isnan(stand_clk)) else 999.0
     if n25 >= 25:
-        up_f = _count_ring_bool_tail(ahr.ring_up, w25, n25, RING_25HZ_CAP) / float(n25)
+        up_f = _upright_ema_ring25_njit(ahr.ring_up, w25, n25)
     else:
         up_f = _estimate_upright_5hz_njit(ahr.ring_q5, ahr.ring_v5, s5, t_len, ahr.stand_st[0], expected_eye_height_m)
     en25 = n25
@@ -2392,13 +2531,11 @@ def ahr_prepare_infer_njit(
             tu = _count_ring_bool_tail(ahr.ring_up, w25, p25, RING_25HZ_CAP) / float(p25)
             if tu >= 0.70:
                 en25 = p25
-                up_f = tu
     s25 = (w25 - en25) % RING_25HZ_CAP
-    rec2s = (_count_ring_bool_tail(ahr.ring_up, w25, 50, RING_25HZ_CAP) / 50.0) if en25 >= 50 else up_f
     off_h = _is_hmd_off_head_ring_njit(ahr.ring_q5, ahr.ring_v5, s5, t_len, ahr.ring_af, ahr.ring_ahf, s25, en25)
-    if up_f < UPRIGHT_FRAC_MIN or rec2s < 0.30 or off_h:
+    if up_f < UPRIGHT_FRAC_MIN or off_h:
         ahr.u8[AHR_U_LAST_HMD_OFF_HEAD] = 1 if off_h else 0
-        ahr.f64[AHR_F_LAST_UP_FRAC] = 0.0 if off_h else min(up_f, rec2s)
+        ahr.f64[AHR_F_LAST_UP_FRAC] = 0.0 if off_h else up_f
         ahr.u8[AHR_U_LAST_SVF_BAND_OK] = 0
         ahr.f64[AHR_F_LAST_INFER_MS] = 0.0
         ahr.target_deg[:] = ahr.online_deg
@@ -2462,7 +2599,7 @@ def ahr_prepare_infer_njit(
 
 
 @njit(nogil=True, cache=True)
-def ahr_finish_infer_njit(
+def _ahr_finish_infer_core_njit(
     ahr: AhrState,
     otpe_eu6: np.ndarray,
     otpe_uch3: np.ndarray,
@@ -2481,8 +2618,14 @@ def ahr_finish_infer_njit(
     t_up: float,
     now_s: float,
     infer_ms: float,
+    has_yc: bool,
+    om_yc_rad7: np.ndarray,
 ) -> bool:
     """Finish TinyOri + SVF4 factor graph fusion cycle and publish control/coupling state.
+
+    When ``has_yc`` is True, shifts raw SVF4/CoM observations into the post-``om_yaw_comp``
+    residual frame (``d_ch - yc[2]``, ``d_e - (yc[c] - yc[p])``) so downstream
+    ``eff_yaw = ahr.applied + yc`` never double-counts ``om_yaw_comp``.
 
     Returns True if caller should invoke seated_drift_feed_svf using
     (ahr.svf_obs, ahr.b9[AHR_B_SVF_MASK], ahr.svf_ni, ahr.f64[AHR_F_SVF_CH_INFO]).
@@ -2509,6 +2652,19 @@ def ahr_finish_infer_njit(
             ahr.ring_acom, ahr.ring_kcom, ahr.ring_ahcom, otpe_uch3,
         )
         has_raw = True
+        if has_yc:
+            yc2 = om_yc_rad7[2]
+            if math.isfinite(yc2) and yc2 != 0.0:
+                dch = _wr(dch - yc2)
+                if cok:
+                    cth = _wr(cth - yc2)
+            for e in range(9):
+                p, c = _E_PAR[e], _E_CHI[e]
+                yp = om_yc_rad7[p] if (p < 7 and math.isfinite(om_yc_rad7[p])) else 0.0
+                yc_ = om_yc_rad7[c] if (c < 7 and math.isfinite(om_yc_rad7[c])) else 0.0
+                dyc = yc_ - yp
+                if dyc != 0.0:
+                    de[e] = _wr(de[e] - dyc)
     else:
         de, ie, re_ = np.zeros(9), np.zeros(9), np.zeros(9)
         tst_ac = cth = cinf = cr = dch = ich = 0.0
@@ -2614,11 +2770,12 @@ def ahr_finish_infer_njit(
                 fus_safe[k] = 0.0
     burst = ahr.b9[AHR_B_BURST]
     burst[:] = False
-    if cal_locked and svf_band_ok and t_up <= 45.0:
+    if cal_locked and svf_band_ok:
         for k in range(9):
             ni_k = max(svf_ni[k], svf_ch_info) if k == 2 else svf_ni[k]
             tni_k = max(svf_tni[k], svf_ch_info) if k == 2 else svf_tni[k]
-            burst[k] = ((opt & (1 << k)) == 0) and svf_mask[k] and (ni_k >= 360.0) and (tni_k >= 340.0) and (abs(svf_cor[k]) >= 15.0)
+            conf_svf = _smoothstep_njit(300.0, 440.0, ni_k) * _smoothstep_njit(280.0, 420.0, tni_k)
+            burst[k] = ((opt & (1 << k)) == 0) and svf_mask[k] and (conf_svf > 0.0)
         if dw:
             burst[1] = burst[0]
         if dl:
@@ -2658,16 +2815,78 @@ def ahr_finish_infer_njit(
     )
 
 
+@njit(nogil=True, cache=True)
+def ahr_finish_infer_njit(
+    ahr: AhrState,
+    otpe_eu6: np.ndarray,
+    otpe_uch3: np.ndarray,
+    otpe_all_green: bool,
+    ori_obs9: np.ndarray,
+    ori_zf9: np.ndarray,
+    ori_mzf9: np.ndarray,
+    ori_rsig8: np.ndarray,
+    ori_rooms: float,
+    ori_act9: np.ndarray,
+    ws_q: np.ndarray,
+    ws_v: np.ndarray,
+    eff_t: int,
+    en25: int,
+    up_f: float,
+    t_up: float,
+    now_s: float,
+    infer_ms: float,
+) -> bool:
+    return _ahr_finish_infer_core_njit(
+        ahr, otpe_eu6, otpe_uch3, otpe_all_green,
+        ori_obs9, ori_zf9, ori_mzf9, ori_rsig8, ori_rooms, ori_act9,
+        ws_q, ws_v, eff_t, en25, up_f, t_up, now_s, infer_ms,
+        False, ahr.down_y7,
+    )
+
+
+@njit(nogil=True, cache=True)
+def ahr_finish_infer_yc_njit(
+    ahr: AhrState,
+    otpe_eu6: np.ndarray,
+    otpe_uch3: np.ndarray,
+    otpe_all_green: bool,
+    ori_obs9: np.ndarray,
+    ori_zf9: np.ndarray,
+    ori_mzf9: np.ndarray,
+    ori_rsig8: np.ndarray,
+    ori_rooms: float,
+    ori_act9: np.ndarray,
+    ws_q: np.ndarray,
+    ws_v: np.ndarray,
+    eff_t: int,
+    en25: int,
+    up_f: float,
+    t_up: float,
+    now_s: float,
+    infer_ms: float,
+    om_yc_rad7: np.ndarray,
+) -> bool:
+    return _ahr_finish_infer_core_njit(
+        ahr, otpe_eu6, otpe_uch3, otpe_all_green,
+        ori_obs9, ori_zf9, ori_mzf9, ori_rsig8, ori_rooms, ori_act9,
+        ws_q, ws_v, eff_t, en25, up_f, t_up, now_s, infer_ms,
+        True, om_yc_rad7,
+    )
+
+
 # -- BgRef Fusion & Downstream Apply @njit(nogil=True, cache=True) kernels --
 @njit(nogil=True, cache=True)
-def _step_bg_solve_njit(psi, obs, sig, me, lsp, sni, tpub: float, now: float, bok: bool, al: bool, ar: bool, hw: bool, opt: int, on, stp, bg, bgt, bga, arma, adeg, vectors, matrices) -> int:
+def _step_bg_solve_njit(psi, obs, sig, me, ot_me, lsp, sni, tpub: float, now: float, bok: bool, al: bool, ar: bool, hw: bool, opt: int, on, stp, bg, bgt, bga, arma, adeg, vectors, matrices, has_yc: bool, om_yc_rad7) -> int:
+    eff_me = np.empty(9, dtype=np.float64)
     aeig = False
-    if bok:
-        for k in range(9):
-            if math.isfinite(me[k]) and me[k] > 1e-6:
-                aeig = True
-                break
-    tem = max(_f0(me[0]), max(_f0(me[1]), _f0(me[8])))
+    for k in range(9):
+        bm = me[k] if math.isfinite(me[k]) else 0.0
+        om = ot_me[k] if math.isfinite(ot_me[k]) else 0.0
+        ev = bm if bm >= om else om
+        eff_me[k] = ev
+        if bok and ev > 1e-6:
+            aeig = True
+    tem = max(eff_me[0], max(eff_me[1], eff_me[8]))
     any_a = False
     for k in range(9):
         if (opt & (1 << k)) != 0:
@@ -2677,9 +2896,9 @@ def _step_bg_solve_njit(psi, obs, sig, me, lsp, sni, tpub: float, now: float, bo
                 tem >= GREEN_MIN_EIG_BG
                 if k <= 2
                 else (
-                    (math.isfinite(me[k - 1]) and me[k - 1] >= GREEN_MIN_EIG_BG)
+                    (eff_me[k - 1] >= GREEN_MIN_EIG_BG)
                     if k <= 4
-                    else (math.isfinite(me[k - 3] + me[k - 1]) and me[k - 3] >= GREEN_MIN_EIG_BG and me[k - 1] >= GREEN_MIN_EIG_BG)
+                    else (eff_me[k - 3] >= GREEN_MIN_EIG_BG and eff_me[k - 1] >= GREEN_MIN_EIG_BG)
                 )
             )
             ok = bok and (k != 1 or hw) and sr and math.isfinite(psi[k]) and (obs[k] == OBS_OBSERVED or (obs[k] == OBS_BRIDGED and math.isfinite(sig[k]) and sig[k] <= 12.0))
@@ -2724,7 +2943,13 @@ def _step_bg_solve_njit(psi, obs, sig, me, lsp, sni, tpub: float, now: float, bo
     # The Woodbury scratch is free once lpr2 holds the prediction.
     lsym, lm = matrices[2], matrices[4]
     for i in range(9):
-        res[i] = _wr((psi[i] - _f0(on[i])) * DEG_TO_RAD) if bga[i] else 0.0
+        if bga[i]:
+            psi_i = psi[i]
+            if has_yc and i < 7 and math.isfinite(om_yc_rad7[i]) and om_yc_rad7[i] != 0.0:
+                psi_i = _wd(psi_i - om_yc_rad7[i] * RAD_TO_DEG)
+            res[i] = _wr((psi_i - _f0(on[i])) * DEG_TO_RAD)
+        else:
+            res[i] = 0.0
         for j in range(9):
             lsym[i, j] = 0.5 * (lpr2[i, j] + lpr2[j, i])
     np.dot(lsym, res, rhs)
@@ -2744,12 +2969,51 @@ def _step_bg_solve_njit(psi, obs, sig, me, lsp, sni, tpub: float, now: float, bo
 
 
 @njit(nogil=True, cache=True)
-def _step_bg_slew_njit(dt_c: float, on, stp, bg, bgt, bga, arma, adeg, arad, ctgt, tgt, bst, opt: int, hw: bool, hl: bool, hr: bool) -> None:
-    alpha, lim, nlim = 1.0 - math.exp(-dt_c / 2.0), 0.5 * dt_c, MAX_SLEW_DEG_PER_S * dt_c
+def _step_bg_slew_njit(
+    dt_c: float, on, stp, bg, bgt, bga, arma, adeg, arad, ctgt, tgt, bst,
+    bg_obs, bg_sig, gaze_act: bool, opt: int, hw: bool, hl: bool, hr: bool,
+    sig_arm_l: float, sig_arm_r: float,
+    w_pers_l: float, w_pers_r: float,
+) -> None:
+    alpha = 1.0 - math.exp(-dt_c / 2.0)
+    inv_sig_span = 1.0 / (ARM_SLEW_SIG_HI_DEG - ARM_SLEW_SIG_LO_DEG)
+    inv_z_span = 1.0 / (ARM_SLEW_Z_HI - ARM_SLEW_Z_LO)
     for k in range(9):
         so, stp[k] = _f0(stp[k]), 0.0
-        if bga[k] and (k >= 7 or not bst[k]) and math.isfinite(bgt[k]):
+        if bga[k] and math.isfinite(bgt[k]):
             cur = _f0(bg[k])
+            if k >= 7:
+                sig_now = sig_arm_l if k == 7 else sig_arm_r
+                w_pers = w_pers_l if k == 7 else w_pers_r
+                if math.isfinite(sig_now + w_pers):
+                    err = _wd(bgt[k] - cur)
+                    aerr = abs(err)
+                    ts = _cl((ARM_SLEW_SIG_HI_DEG - sig_now) * inv_sig_span, 0.0, 1.0)
+                    c_sig = ts * ts * (3.0 - 2.0 * ts)
+                    z = aerr / max(sig_now, 3.5)
+                    tz = _cl((z - ARM_SLEW_Z_LO) * inv_z_span, 0.0, 1.0)
+                    c_z = tz * tz * (3.0 - 2.0 * tz)
+                    gain = w_pers + ARM_SLEW_BOOST_MAX * c_sig * c_z
+                    slew_rate = 0.5 * gain
+                    tau_slew = 2.0 / max(1.0, gain)
+                    alpha_arm = 1.0 - math.exp(-dt_c / tau_slew)
+                    arm_lim = slew_rate * dt_c
+                    step_arm = _cl(alpha_arm * err, -arm_lim, arm_lim)
+                    step_arm = _cl(step_arm, min(0.0, -arm_lim - so), max(0.0, arm_lim - so))
+                    nxt = _wd(cur + step_arm)
+                    if math.isfinite(nxt):
+                        bg[k] = nxt
+                    continue
+            err_k = abs(_wd(bgt[k] - cur))
+            if (not gaze_act) and (int(bg_obs[k]) == OBS_OBSERVED) and math.isfinite(bg_sig[k]):
+                conf_k = _smoothstep_njit(5.0, 2.5, bg_sig[k])
+                mag_k = _smoothstep_njit(4.0, 10.0, err_k)
+                z_k = _smoothstep_njit(2.0, 4.0, err_k / max(bg_sig[k], 1.0))
+                rate_k = MAX_SLEW_DEG_PER_S + 1.25 * conf_k * mag_k * z_k
+            else:
+                rate_k = MAX_SLEW_DEG_PER_S
+            lim = rate_k * dt_c
+            nlim = rate_k * dt_c
             nxt = _wd(cur + _cl(_cl(_wd(bgt[k] - cur) * alpha, -lim, lim), min(0.0, -nlim - so), max(0.0, nlim - so)))
             if math.isfinite(nxt):
                 bg[k] = nxt
@@ -2765,7 +3029,7 @@ def _step_bg_slew_njit(dt_c: float, on, stp, bg, bgt, bga, arma, adeg, arad, ctg
 
 
 @njit(nogil=True, cache=True)
-def ahr_step_bg_fusion_njit(
+def _ahr_step_bg_fusion_core_njit(
     ahr: AhrState,
     bg_valid: bool,
     bg_rc: int,
@@ -2776,21 +3040,30 @@ def ahr_step_bg_fusion_njit(
     bg_obs9: np.ndarray,
     bg_sig9: np.ndarray,
     bg_me9: np.ndarray,
+    ot_me9: np.ndarray,
     bg_lsp81: np.ndarray,
     now_sec: float,
     dt_s: float,
     expected_rc: int,
+    has_yc: bool,
+    om_yc_rad7: np.ndarray,
 ) -> bool:
     cur_rc = int(ahr.i64[AHR_I_CURRENT_RC])
-    if (not bg_valid) or (not math.isfinite(now_sec + dt_s)) or dt_s <= 0.0 or bg_rc != cur_rc or bg_rc != expected_rc:
+    if (not bg_valid) or bg_rc != cur_rc or bg_rc != expected_rc:
+        _clear_arm_persist_njit(ahr, True, True)
+        _deact_bg_njit(ahr)
+        return False
+    if (not math.isfinite(now_sec + dt_s)) or dt_s <= 0.0:
         _deact_bg_njit(ahr)
         return False
     dt_c = _cl(dt_s, 0.0, 0.25)
     psi_ch = bg_psi9[2]
+    yc2_deg = (om_yc_rad7[2] * RAD_TO_DEG) if (has_yc and math.isfinite(om_yc_rad7[2])) else 0.0
+    psi_ch_eff = _wd(psi_ch - yc2_deg) if yc2_deg != 0.0 else psi_ch
     lhy = ahr.f64[AHR_F_LAST_HMD_YAW]
     lcy = ahr.f64[AHR_F_LAST_CH_RAW_YAW]
-    if bg_obs9[2] > OBS_UNOBSERVABLE and math.isfinite(psi_ch + lhy + lcy):
-        bg_gaze = abs(_wd(lhy - (lcy + psi_ch))) > BG_GAZE_THRESH_DEG
+    if bg_obs9[2] > OBS_UNOBSERVABLE and math.isfinite(psi_ch_eff + lhy + lcy):
+        bg_gaze = abs(_wd(lhy - (lcy + psi_ch_eff))) > BG_GAZE_THRESH_DEG
     else:
         bg_gaze = ahr.u8[AHR_U_LIVE_GAZE_ACT] != 0
     bg_hold = BG_GAZE_HOLD_S if bg_gaze else max(0.0, ahr.f64[AHR_F_BG_GAZE_HOLD] - dt_c)
@@ -2809,69 +3082,227 @@ def ahr_step_bg_fusion_njit(
         and (ahr.u8[AHR_U_RECENT_POSTURE_HOLD] == 0)
         and (ahr.u8[AHR_U_COUP_PAUSED_POSTURE] == 0)
     )
+    svf_or_prewarm_mot = (ahr.u8[AHR_U_LAST_SVF_BAND_OK] != 0) or (
+        (int(ahr.i64[AHR_I_RING5_N]) < MIN_5HZ_FRAMES)
+        and _live_motion_ok_ring25_njit(
+            ahr.ring_af, ahr.ring_up,
+            int(ahr.i64[AHR_I_RING25_W]), int(ahr.i64[AHR_I_RING25_N]),
+        )
+    )
     bok = (
         base_ok
         and (not bg_gaze_act)
-        and (ahr.u8[AHR_U_COUP_SVF_BAND_OK] != 0)
-        and (ahr.u8[AHR_U_LAST_SVF_BAND_OK] != 0)
         and (ahr.f64[AHR_F_LAST_UP_FRAC] >= UPRIGHT_FRAC_MIN)
+        and svf_or_prewarm_mot
     )
     aok = (
         base_ok
         and (bg_obs9[2] != OBS_UNOBSERVABLE)
         and math.isfinite(psi_ch + bg_sig9[2])
         and (bg_sig9[2] <= 15.0)
-        and (abs(_wd(psi_ch - ahr.applied_deg[2])) <= 35.0)
+        and (abs(_wd(psi_ch_eff - ahr.applied_deg[2])) <= 35.0)
     )
+    chest_lost = (
+        (not math.isfinite(bg_sig9[2]))
+        or (bg_sig9[2] > 15.0)
+        or (
+            (bg_obs9[2] != OBS_UNOBSERVABLE)
+            and math.isfinite(psi_ch_eff)
+            and (abs(_wd(psi_ch_eff - ahr.applied_deg[2])) > 35.0)
+        )
+    )
+    persist_ok = base_ok and (not chest_lost)
     hl = ahr.u8[AHR_U_HAS_LEFT_ARM] != 0
     hr = ahr.u8[AHR_U_HAS_RIGHT_ARM] != 0
     hw = ahr.u8[AHR_U_HAS_WAIST] != 0
-    al = aok and hl and ((bg_arm_mask & 1) != 0) and math.isfinite(bg_psi9[7] + bg_lsp81[70]) and (bg_lsp81[70] > 1e-6)
-    ar = aok and hr and ((bg_arm_mask & 2) != 0) and math.isfinite(bg_psi9[8] + bg_lsp81[80]) and (bg_lsp81[80] > 1e-6)
-    amask = (1 if al else 0) | (2 if ar else 0)
-    if (not bok) and amask == 0:
-        _deact_bg_njit(ahr)
-        return False
-    ahr.f64[AHR_F_BG_FUSE_ACCUM_DT] += dt_c
-    need_solve = (
-        (ahr.u8[AHR_U_HAS_BG_TARGET] == 0)
-        or (bg_seq != int(ahr.i64[AHR_I_LAST_BG_SEQ]))
-        or (ahr.f64[AHR_F_BG_FUSE_ACCUM_DT] >= 0.019)
-        or (bok != (ahr.u8[AHR_U_LAST_BG_BODY_OK] != 0))
-        or (amask != int(ahr.i64[AHR_I_LAST_BG_ARM_MASK]))
-    )
     opt = int(ahr.i64[AHR_I_OPTICAL_6DOF_MASK])
-    if need_solve:
-        ahr.f64[AHR_F_BG_FUSE_ACCUM_DT] = 0.0
-        rc_s = _step_bg_solve_njit(
-            bg_psi9, bg_obs9, bg_sig9, bg_me9, bg_lsp81, ahr.svf_ni,
-            bg_tpub_sec, now_sec, bok, al, ar, hw, opt,
-            ahr.online_deg, ahr.last_step, ahr.bg_delta, ahr.bg_delta_tgt,
-            ahr.b9[AHR_B_BG_ANCHORED], ahr.arm_ctrl_anchored, ahr.applied_deg,
-            ahr.bg_vectors, ahr.bg_matrices,
-        )
-        if rc_s <= 0:
-            if rc_s == 0:
-                ahr.u8[AHR_U_HAS_BG_TARGET] = 0
-                ahr.i64[AHR_I_LAST_BG_SEQ] = bg_seq
-            _deact_bg_njit(ahr)
-            return False
-        ahr.u8[AHR_U_HAS_BG_TARGET] = 1
-        ahr.i64[AHR_I_LAST_BG_SEQ] = bg_seq
-        ahr.u8[AHR_U_LAST_BG_BODY_OK] = 1 if bok else 0
-        ahr.i64[AHR_I_LAST_BG_ARM_MASK] = amask
-    if ahr.u8[AHR_U_HAS_BG_TARGET] == 0:
+
+    l_elig = aok and hl and ((opt & (1 << 7)) == 0)
+    r_elig = aok and hr and ((opt & (1 << 8)) == 0)
+    l_pers_elig = persist_ok and hl and ((opt & (1 << 7)) == 0)
+    r_pers_elig = persist_ok and hr and ((opt & (1 << 8)) == 0)
+    if (not l_pers_elig) or (not r_pers_elig):
+        _clear_arm_persist_njit(ahr, not l_pers_elig, not r_pers_elig)
+
+    al = l_elig and ((bg_arm_mask & 1) != 0) and math.isfinite(bg_psi9[7] + bg_lsp81[70]) and (bg_lsp81[70] > 1e-6)
+    ar = r_elig and ((bg_arm_mask & 2) != 0) and math.isfinite(bg_psi9[8] + bg_lsp81[80]) and (bg_lsp81[80] > 1e-6)
+
+    tp_l = ahr.f64[AHR_F_ARM_TGT_TPUB_L]
+    v0_l = ahr.f64[AHR_F_ARM_TGT_VAR0_L]
+    pl = (
+        (not al)
+        and l_pers_elig
+        and ahr.arm_ctrl_anchored[0]
+        and math.isfinite(ahr.bg_delta_tgt[7] + tp_l + v0_l)
+        and ((tp_l - now_sec) <= 5.0)
+    )
+    tp_r = ahr.f64[AHR_F_ARM_TGT_TPUB_R]
+    v0_r = ahr.f64[AHR_F_ARM_TGT_VAR0_R]
+    pr = (
+        (not ar)
+        and r_pers_elig
+        and ahr.arm_ctrl_anchored[1]
+        and math.isfinite(ahr.bg_delta_tgt[8] + tp_r + v0_r)
+        and ((tp_r - now_sec) <= 5.0)
+    )
+    amask = (1 if al else 0) | (2 if ar else 0)
+    pmask = (1 if pl else 0) | (2 if pr else 0)
+    if (not bok) and amask == 0 and pmask == 0:
         _deact_bg_njit(ahr)
         return False
+
+    if bok or amask != 0:
+        ahr.f64[AHR_F_BG_FUSE_ACCUM_DT] += dt_c
+        need_solve = (
+            (ahr.u8[AHR_U_HAS_BG_TARGET] == 0)
+            or (bg_seq != int(ahr.i64[AHR_I_LAST_BG_SEQ]))
+            or (ahr.f64[AHR_F_BG_FUSE_ACCUM_DT] >= 0.019)
+            or (bok != (ahr.u8[AHR_U_LAST_BG_BODY_OK] != 0))
+            or (amask != int(ahr.i64[AHR_I_LAST_BG_ARM_MASK]))
+        )
+        if need_solve:
+            ahr.f64[AHR_F_BG_FUSE_ACCUM_DT] = 0.0
+            rc_s = _step_bg_solve_njit(
+                bg_psi9, bg_obs9, bg_sig9, bg_me9, ot_me9, bg_lsp81, ahr.svf_ni,
+                bg_tpub_sec, now_sec, bok, al, ar, hw, opt,
+                ahr.online_deg, ahr.last_step, ahr.bg_delta, ahr.bg_delta_tgt,
+                ahr.b9[AHR_B_BG_ANCHORED], ahr.arm_ctrl_anchored, ahr.applied_deg,
+                ahr.bg_vectors, ahr.bg_matrices, has_yc, om_yc_rad7,
+            )
+            if rc_s <= 0:
+                if pmask == 0:
+                    if rc_s == 0:
+                        ahr.u8[AHR_U_HAS_BG_TARGET] = 0
+                        ahr.i64[AHR_I_LAST_BG_SEQ] = bg_seq
+                    _clear_arm_persist_njit(ahr, True, True)
+                    _deact_bg_njit(ahr)
+                    return False
+                ahr.b9[AHR_B_BG_ANCHORED, :] = False
+                ahr.u8[AHR_U_LAST_BG_BODY_OK] = 0
+                ahr.i64[AHR_I_LAST_BG_ARM_MASK] = 0
+            else:
+                ahr.u8[AHR_U_HAS_BG_TARGET] = 1
+                ahr.i64[AHR_I_LAST_BG_SEQ] = bg_seq
+                ahr.u8[AHR_U_LAST_BG_BODY_OK] = 1 if bok else 0
+                ahr.i64[AHR_I_LAST_BG_ARM_MASK] = amask
+                if al and ahr.b9[AHR_B_BG_ANCHORED, 7] and ahr.arm_ctrl_anchored[0] and math.isfinite(ahr.bg_delta_tgt[7]):
+                    s0_l = bg_sig9[7] if (math.isfinite(bg_sig9[7]) and bg_sig9[7] > 3.5) else 3.5
+                    ahr.f64[AHR_F_ARM_TGT_TPUB_L] = now_sec
+                    ahr.f64[AHR_F_ARM_TGT_VAR0_L] = s0_l * s0_l
+                if ar and ahr.b9[AHR_B_BG_ANCHORED, 8] and ahr.arm_ctrl_anchored[1] and math.isfinite(ahr.bg_delta_tgt[8]):
+                    s0_r = bg_sig9[8] if (math.isfinite(bg_sig9[8]) and bg_sig9[8] > 3.5) else 3.5
+                    ahr.f64[AHR_F_ARM_TGT_TPUB_R] = now_sec
+                    ahr.f64[AHR_F_ARM_TGT_VAR0_R] = s0_r * s0_r
+        else:
+            if al and ahr.b9[AHR_B_BG_ANCHORED, 7] and ahr.arm_ctrl_anchored[0] and math.isfinite(ahr.bg_delta_tgt[7]):
+                ahr.f64[AHR_F_ARM_TGT_TPUB_L] = now_sec
+            if ar and ahr.b9[AHR_B_BG_ANCHORED, 8] and ahr.arm_ctrl_anchored[1] and math.isfinite(ahr.bg_delta_tgt[8]):
+                ahr.f64[AHR_F_ARM_TGT_TPUB_R] = now_sec
+    else:
+        ahr.b9[AHR_B_BG_ANCHORED, 0:7] = False
+        ahr.u8[AHR_U_LAST_BG_BODY_OK] = 0
+        ahr.i64[AHR_I_LAST_BG_ARM_MASK] = 0
+        ahr.f64[AHR_F_BG_FUSE_ACCUM_DT] = 0.0
+
+    if pl:
+        ahr.b9[AHR_B_BG_ANCHORED, 7] = True
+    elif not al:
+        ahr.b9[AHR_B_BG_ANCHORED, 7] = False
+    if pr:
+        ahr.b9[AHR_B_BG_ANCHORED, 8] = True
+    elif not ar:
+        ahr.b9[AHR_B_BG_ANCHORED, 8] = False
+
+    if ahr.u8[AHR_U_HAS_BG_TARGET] == 0 and pmask == 0:
+        _deact_bg_njit(ahr)
+        return False
+
+    sh2 = ARM_PERSIST_SIG_HALF_DEG * ARM_PERSIST_SIG_HALF_DEG
+    q2_pers = ARM_PERSIST_Q_DEG_SQRT_S * ARM_PERSIST_Q_DEG_SQRT_S
+    sig_arm_l = math.nan
+    w_pers_l = 1.0
+    if al or pl:
+        tp_cur = ahr.f64[AHR_F_ARM_TGT_TPUB_L]
+        v0_cur = ahr.f64[AHR_F_ARM_TGT_VAR0_L]
+        if math.isfinite(tp_cur + v0_cur):
+            dt_coast = 0.0 if al else max(0.0, now_sec - tp_cur)
+            var_diff = q2_pers * dt_coast
+            sig_arm_l = math.sqrt(max(0.0, v0_cur + var_diff))
+            w_pers_l = sh2 / (sh2 + var_diff)
+    sig_arm_r = math.nan
+    w_pers_r = 1.0
+    if ar or pr:
+        tp_cur = ahr.f64[AHR_F_ARM_TGT_TPUB_R]
+        v0_cur = ahr.f64[AHR_F_ARM_TGT_VAR0_R]
+        if math.isfinite(tp_cur + v0_cur):
+            dt_coast = 0.0 if ar else max(0.0, now_sec - tp_cur)
+            var_diff = q2_pers * dt_coast
+            sig_arm_r = math.sqrt(max(0.0, v0_cur + var_diff))
+            w_pers_r = sh2 / (sh2 + var_diff)
+
+    gaze_act = bg_gaze_act or (ahr.u8[AHR_U_LIVE_GAZE_ACT] != 0)
     _step_bg_slew_njit(
         dt_c, ahr.online_deg, ahr.last_step, ahr.bg_delta, ahr.bg_delta_tgt,
         ahr.b9[AHR_B_BG_ANCHORED], ahr.arm_ctrl_anchored,
         ahr.applied_deg, ahr.applied_rad, ahr.comb_tgt_deg,
         ahr.ctrl_target_deg, ahr.b9[AHR_B_CTRL_BURST],
+        bg_obs9, bg_sig9, gaze_act,
         opt, hw, hl, hr,
+        sig_arm_l, sig_arm_r, w_pers_l, w_pers_r,
     )
     ahr.u8[AHR_U_BG_FUSION_ACTIVE] = 1
     return True
+
+
+@njit(nogil=True, cache=True)
+def ahr_step_bg_fusion_njit(
+    ahr: AhrState,
+    bg_valid: bool,
+    bg_rc: int,
+    bg_seq: int,
+    bg_arm_mask: int,
+    bg_tpub_sec: float,
+    bg_psi9: np.ndarray,
+    bg_obs9: np.ndarray,
+    bg_sig9: np.ndarray,
+    bg_me9: np.ndarray,
+    ot_me9: np.ndarray,
+    bg_lsp81: np.ndarray,
+    now_sec: float,
+    dt_s: float,
+    expected_rc: int,
+) -> bool:
+    return _ahr_step_bg_fusion_core_njit(
+        ahr, bg_valid, bg_rc, bg_seq, bg_arm_mask, bg_tpub_sec,
+        bg_psi9, bg_obs9, bg_sig9, bg_me9, ot_me9, bg_lsp81, now_sec, dt_s, expected_rc,
+        False, ahr.down_y7,
+    )
+
+
+@njit(nogil=True, cache=True)
+def ahr_step_bg_fusion_yc_njit(
+    ahr: AhrState,
+    bg_valid: bool,
+    bg_rc: int,
+    bg_seq: int,
+    bg_arm_mask: int,
+    bg_tpub_sec: float,
+    bg_psi9: np.ndarray,
+    bg_obs9: np.ndarray,
+    bg_sig9: np.ndarray,
+    bg_me9: np.ndarray,
+    ot_me9: np.ndarray,
+    bg_lsp81: np.ndarray,
+    now_sec: float,
+    dt_s: float,
+    expected_rc: int,
+    om_yc_rad7: np.ndarray,
+) -> bool:
+    return _ahr_step_bg_fusion_core_njit(
+        ahr, bg_valid, bg_rc, bg_seq, bg_arm_mask, bg_tpub_sec,
+        bg_psi9, bg_obs9, bg_sig9, bg_me9, ot_me9, bg_lsp81, now_sec, dt_s, expected_rc,
+        True, om_yc_rad7,
+    )
 
 
 @njit(nogil=True, cache=True)
@@ -3126,6 +3557,9 @@ class AutoHeadingRecovery:
         self._ws_uch3 = [0.0, 0.0, 0.0]
         self._ws_eu6_arr = np.zeros((9, 6), dtype=np.float64)
         self._ws_uch3_arr = np.zeros(3, dtype=np.float64)
+        self._ws_ot_me9 = np.zeros(9, dtype=np.float64)
+        self._om_yc_rad7 = np.zeros(7, dtype=np.float64)
+        self._has_om_yc = False
         self.last_snapshot: HeadingSnapshot = self._build_snapshot()
 
     # -- Properties backed directly by self.state (single source of truth) --
@@ -3349,18 +3783,39 @@ class AutoHeadingRecovery:
         if ahr_set_calibrated_mounting_mode_njit(self.state, bool(calibrated)):
             self.refresh_snapshot()
 
+    def set_om_yaw_comp_rad7(self, yc7: Optional[Sequence[float]]) -> None:
+        if yc7 is None:
+            self._om_yc_rad7.fill(0.0)
+            self._has_om_yc = False
+            return
+        any_nz = False
+        for k in range(7):
+            v = float(yc7[k]) if k < len(yc7) else 0.0
+            if not math.isfinite(v) or abs(v) <= 1e-9:
+                v = 0.0
+            else:
+                any_nz = True
+            self._om_yc_rad7[k] = v
+        self._has_om_yc = any_nz
+
     # -- Unified Reset & Control Hooks (delegate to @njit) ------------------
     def on_full_reset(self) -> None:
+        self._om_yc_rad7.fill(0.0)
+        self._has_om_yc = False
         ahr_reset_full_njit(self.state)
         self.seated_lying_drift.on_full_reset()
         self.refresh_snapshot()
 
     def on_yaw_reset(self) -> None:
+        self._om_yc_rad7.fill(0.0)
+        self._has_om_yc = False
         ahr_reset_yaw_njit(self.state)
         self.seated_lying_drift.on_yaw_reset()
         self.refresh_snapshot()
 
     def on_mounting_reset(self, yaw_reset_included: bool = False) -> None:
+        self._om_yc_rad7.fill(0.0)
+        self._has_om_yc = False
         ahr_reset_mounting_njit(self.state, bool(yaw_reset_included))
         if yaw_reset_included:
             self.seated_lying_drift.on_mounting_reset()
@@ -3490,7 +3945,7 @@ class AutoHeadingRecovery:
         if (flags & AHR_INGEST_RUN_SEATED) != 0:
             self.seated_lying_drift.step_tick(
                 float(st.f64[AHR_F_INGEST_DT_S]), (flags & AHR_INGEST_IN_SEATED) != 0,
-                hw, hl, hr,
+                bool(st.u8[AHR_U_HAS_WAIST]), hl, hr,
                 st.scratch_sd[AHR_SD_QX], st.scratch_sd[AHR_SD_QY], st.scratch_sd[AHR_SD_QZ], st.scratch_sd[AHR_SD_QW],
                 st.scratch_sd[AHR_SD_ACC], st.b9[AHR_B_SD_FRESH], st.scratch_sd[AHR_SD_YAW], st.scratch_sd[AHR_SD_UPY],
                 st.scratch_sd[AHR_SD_CUR], st.scratch_sd[AHR_SD_DELTA], opt,
@@ -3676,10 +4131,19 @@ class AutoHeadingRecovery:
         obs9, zf9, mzf9, rsig8, rooms, act9 = _unpack_ori(ori)
         all_green = bool(_call(self._tpe, "is_torso_leg_all_green", "isTorsoLegAllGreen"))
         prev_hold = bool(st.u8[AHR_U_RECENT_POSTURE_HOLD])
-        should_feed_svf = ahr_finish_infer_njit(
-            st, self._ws_eu6_arr, self._ws_uch3_arr, all_green,
-            obs9, zf9, mzf9, rsig8, rooms, act9,
-            self._ws_q, self._ws_v, eff_t, en25, up_f, t_up, now_s, infer_ms,
+        should_feed_svf = (
+            ahr_finish_infer_yc_njit(
+                st, self._ws_eu6_arr, self._ws_uch3_arr, all_green,
+                obs9, zf9, mzf9, rsig8, rooms, act9,
+                self._ws_q, self._ws_v, eff_t, en25, up_f, t_up, now_s, infer_ms,
+                self._om_yc_rad7,
+            )
+            if self._has_om_yc
+            else ahr_finish_infer_njit(
+                st, self._ws_eu6_arr, self._ws_uch3_arr, all_green,
+                obs9, zf9, mzf9, rsig8, rooms, act9,
+                self._ws_q, self._ws_v, eff_t, en25, up_f, t_up, now_s, infer_ms,
+            )
         )
         if prev_hold:
             return self.last_snapshot
@@ -3694,9 +4158,13 @@ class AutoHeadingRecovery:
     def step_mhe_dt(self, dt_s: float) -> None:
         ahr_step_mhe_dt_njit(self.state, float(dt_s))
 
-    def step_background_heading_fusion(self, bg_res: Any, now_sec: float, dt_s: float, expected_rc: Optional[int] = None) -> bool:
+    def step_background_heading_fusion(
+        self, bg_res: Any, now_sec: float, dt_s: float, expected_rc: Optional[int] = None,
+        om_yc_rad7: Optional[Sequence[float]] = None,
+    ) -> bool:
         exp_rc = self.current_rc if expected_rc is None else int(expected_rc)
         if bg_res is None or (not bg_res.valid):
+            _clear_arm_persist_njit(self.state, True, True)
             _deact_bg_njit(self.state)
             return False
         psi = _as_f64_c(_ga(bg_res, "psi_bg_deg", "psiBgDeg"), 9, _ZERO9)
@@ -3707,9 +4175,28 @@ class AutoHeadingRecovery:
         seq = int(_ga(bg_res, "solve_seq", "solveSeq", -1))
         arm_in = int(_ga(bg_res, "arm_ctrl_active_mask", "armCtrlActiveMask", 0))
         tpub = float(_ga(bg_res, "t_pub_sec", "tPubSec", math.nan))
+        tpe_st = getattr(self._tpe, "state", None) if self._tpe is not None else None
+        if tpe_st is not None and getattr(tpe_st, "edge_f", None) is not None and getattr(tpe_st, "edge_b", None) is not None:
+            ef, eb = tpe_st.edge_f, tpe_st.edge_b
+            ot_me = self._ws_ot_me9
+            for e in range(9):
+                ot_me[e] = float(ef[_OT_EF_SNAP_MEIG, e]) if (bool(eb[_OT_EB_GREEN, e]) and (not bool(eb[_OT_EB_SLIP, e]))) else 0.0
+        else:
+            ot_me = _ZERO9
+        if om_yc_rad7 is not None:
+            yc_arr = _as_f64_c(om_yc_rad7, 7, self._om_yc_rad7)
+            return bool(ahr_step_bg_fusion_yc_njit(
+                self.state, bool(bg_res.valid), int(bg_res.rc), seq, arm_in, tpub,
+                psi, obs, sig, me, ot_me, lsp, float(now_sec), float(dt_s), exp_rc, yc_arr,
+            ))
+        if self._has_om_yc:
+            return bool(ahr_step_bg_fusion_yc_njit(
+                self.state, bool(bg_res.valid), int(bg_res.rc), seq, arm_in, tpub,
+                psi, obs, sig, me, ot_me, lsp, float(now_sec), float(dt_s), exp_rc, self._om_yc_rad7,
+            ))
         return bool(ahr_step_bg_fusion_njit(
             self.state, bool(bg_res.valid), int(bg_res.rc), seq, arm_in, tpub,
-            psi, obs, sig, me, lsp, float(now_sec), float(dt_s), exp_rc,
+            psi, obs, sig, me, ot_me, lsp, float(now_sec), float(dt_s), exp_rc,
         ))
 
     def copy_yaw_sin_cos7(self, hw: bool, ow: np.ndarray, oy: np.ndarray) -> None:
@@ -3906,6 +4393,17 @@ __all__ = [
     "AHR_B_SD_FRESH",
     "AHR_B_SVF_MASK",
     "AHR_F64_LEN",
+    "AHR_F_ARM_TGT_TPUB_L",
+    "AHR_F_ARM_TGT_TPUB_R",
+    "AHR_F_ARM_TGT_VAR0_L",
+    "AHR_F_ARM_TGT_VAR0_R",
+    "ARM_PERSIST_Q_DEG_SQRT_S",
+    "ARM_PERSIST_SIG_HALF_DEG",
+    "ARM_SLEW_BOOST_MAX",
+    "ARM_SLEW_SIG_HI_DEG",
+    "ARM_SLEW_SIG_LO_DEG",
+    "ARM_SLEW_Z_HI",
+    "ARM_SLEW_Z_LO",
     "AHR_F_BG_FUSE_ACCUM_DT",
     "AHR_F_BG_GAZE_HOLD",
     "AHR_F_BODY_NON_UP_S",
@@ -4029,6 +4527,7 @@ __all__ = [
     "ahr_comb_tgt_slot_njit",
     "ahr_copy_yaw_sincos7_njit",
     "ahr_finish_infer_njit",
+    "ahr_finish_infer_yc_njit",
     "ahr_ingest_post_seated_njit",
     "ahr_ingest_pre_seated_njit",
     "ahr_on_hmd_stabilizing_njit",
@@ -4042,6 +4541,7 @@ __all__ = [
     "ahr_set_paused_for_calibration_njit",
     "ahr_set_paused_for_tracking_njit",
     "ahr_step_bg_fusion_njit",
+    "ahr_step_bg_fusion_yc_njit",
     "ahr_step_mhe_dt_njit",
     "ahr_update_topology_njit",
     "fnv1a64_ws_njit",
@@ -4061,6 +4561,9 @@ __all__ = [
 import threading as _seam_threading
 from numba import carray as _seam_carray
 from shark_py.shark.seam_abi import (
+    ABI_OT_EB_GREEN as _OT_EB_GREEN,
+    ABI_OT_EB_SLIP as _OT_EB_SLIP,
+    ABI_OT_EF_SNAP_MEIG as _OT_EF_SNAP_MEIG,
     AHR_OP_APPLY_DOWNSTREAM as _AHR_OP_APPLY_DOWN,
     AHR_OP_COMB_TGT_9 as _AHR_OP_COMB_TGT_9,
     AHR_OP_INGEST_POST as _AHR_OP_INGEST_POST,
@@ -4138,7 +4641,7 @@ def _ahr_cfunc_entry(ptrs, iargs, fargs):
         _seam_carray(_seam_i2p(ptrs[44]), (9, 4), np.float64),
         _seam_carray(_seam_i2p(ptrs[45]), (9, 3), np.float64),
         _seam_carray(_seam_i2p(ptrs[46]), (3, 7), np.float64),
-        _seam_carray(_seam_i2p(ptrs[47]), (21,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[47]), (25,), np.float64),
         _seam_carray(_seam_i2p(ptrs[48]), (25,), np.int64),
         _seam_carray(_seam_i2p(ptrs[49]), (32,), np.uint8),
     )
@@ -4210,11 +4713,20 @@ def _ahr_cfunc_entry(ptrs, iargs, fargs):
         pub_sig = _seam_carray(_seam_i2p(ptrs[_AHR_P_BG_SIG]), (9,), np.float64)
         pub_me = _seam_carray(_seam_i2p(ptrs[_AHR_P_BG_ME]), (9,), np.float64)
         pub_lsp = _seam_carray(_seam_i2p(ptrs[_AHR_P_BG_LSP]), (81,), np.float64)
-        ahr_step_bg_fusion_njit(
-            ahr, iargs[1] != 0, iargs[2], iargs[3], iargs[4], fargs[0],
-            yaw_hdg, pub_obs, pub_sig, pub_me, pub_lsp,
-            fargs[1], fargs[2], iargs[5],
-        )
+        fa19 = _seam_carray(fargs, (19,), np.float64)
+        ot_me = fa19[3:12]
+        if iargs[6] != 0:
+            _ahr_step_bg_fusion_core_njit(
+                ahr, iargs[1] != 0, iargs[2], iargs[3], iargs[4], fargs[0],
+                yaw_hdg, pub_obs, pub_sig, pub_me, ot_me, pub_lsp,
+                fargs[1], fargs[2], iargs[5], True, fa19[12:19],
+            )
+        else:
+            _ahr_step_bg_fusion_core_njit(
+                ahr, iargs[1] != 0, iargs[2], iargs[3], iargs[4], fargs[0],
+                yaw_hdg, pub_obs, pub_sig, pub_me, ot_me, pub_lsp,
+                fargs[1], fargs[2], iargs[5], False, ahr.down_y7,
+            )
         return 0
     if op == _AHR_OP_APPLY_DOWN:
         bm = iargs[1]

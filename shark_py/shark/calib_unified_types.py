@@ -61,7 +61,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, IntEnum
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -84,6 +84,34 @@ class ProportionsStatus(Enum):
     RAW_DEFAULT = "RAW_DEFAULT"
     HEIGHT_SCALED_ONLY = "HEIGHT_SCALED_ONLY"
     CALIBRATED = "CALIBRATED"
+
+
+class StrapFitCode(IntEnum):
+    """Mutually exclusive 5-way per-edge saved-strap fit verification code."""
+
+    COLD_UNOBSERVED = 0
+    REUSED_UNVERIFIED = 1
+    VERIFIED_PRIOR = 2
+    CONVERGED_SOLVE = 3
+    PRIOR_MISMATCH_SHIFTED = 4
+
+
+@dataclass(frozen=True, slots=True)
+class StrapPriorFitReport:
+    """Dispersion-calibrated Rao-score saved-strap fit verification report (sidecar to SolveResult)."""
+
+    status_code: np.ndarray      # int32[9]
+    strap_gamma: np.ndarray      # float64[9]
+    min_comp_gamma: np.ndarray   # float64[9]
+    d_eff: np.ndarray            # float64[9]
+    rel_rms_prior: np.ndarray    # float64[9]
+    rel_rms_map: np.ndarray      # float64[9]
+    du_max_m: np.ndarray         # float64[9]
+    t2_score: np.ndarray         # float64[9]
+    t2_crit: np.ndarray          # float64[9]
+    verified_mask: int
+    shifted_mask: int
+    u_resolved: dict[str, np.ndarray]
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,6 +263,19 @@ STRAP_GAMMA_OVERWRITE_THRESH: float = 0.65
 DRIFT_BOUND_RAD: float = 1.2
 FLOOR_BOUND_PAD_M: float = 2.0
 
+# Physical duration-scaled MEMS yaw-drift guards (non-spliced continuous captures):
+# - Upper-arm drift splines are unobservable on < 60 s captures and collinear with 3-6 cm scapula
+#   protraction between early arm swings and late resting/Stop-click poses (Dec 8 140054 runaway).
+# - Body/leg closed-chain slots allow up to 45 deg/min + 5 deg floor (covers 33.3 deg/min UCST:830
+#   with +60% headroom while capping absurd > 100 deg/min short-capture runaway).
+# - Arm slots (when enabled on >= 60 s captures) allow up to 15 deg/min + 3 deg floor (covers
+#   multi-minute 10 deg/min BNO085/BMI270 drift with +60% headroom).
+SHORT_CAPTURE_ARM_DRIFT_MIN_SEC: float = 60.0
+DRIFT_BODY_FLOOR_DEG: float = 5.0
+DRIFT_BODY_MAX_RATE_DPM: float = 45.0
+DRIFT_ARM_FLOOR_DEG: float = 3.0
+DRIFT_ARM_MAX_RATE_DPM: float = 15.0
+
 # Anthropometric default priors (UCS:9183-9206)
 PRIOR_EYE_HEIGHT_M: float = 1.62
 PRIOR_EYE_HEIGHT_SIGMA_M: float = 0.45
@@ -264,16 +305,32 @@ PRIOR_LA_RATIO: float = 0.180
 PRIOR_LA_SIGMA: float = 0.024
 
 # Card-6 defaults (runtime-parameterized via SolveConfig)
-# Unified consumer-MEMS R8 (Student-t(1) redescending, 4.2 deg/min scale, 0.06 deg/s/sqrt(s) BI),
-# unified sagittal-squat coplanarity sigma (0.065 rad = 3.72 deg, matching chest sag-roll) with
-# squat-gated correlated-episode N_eff normalization, and 2.5 cm rigid-shoulder arm compliance.
+# Stage 3A closed-chain body/leg slots retain heavy-tailed Student-t(1) (4.2 deg/min scale,
+# 0.06 deg/s/sqrt(s) BI) paired with duration-scaled box bounds so both Card-6 real 020547
+# (small-rate stiffness) and extreme 33.3 deg/min UCST:830 body drift remain simultaneously
+# satisfiable. Stage 3B open-chain floating upper-arm slots default to strictly convex
+# Pseudo-Huber (r8_arm_use_pseudo_huber=True, d = 3.0) to eliminate redescending Cauchy cliff
+# runaway under unmodeled scapula protraction / Stop-click posture shifts; < 60 s arm-drift
+# suppression and tight 15 deg/min arm ceilings are gated on Auto-Mount (fixed_bone_lengths=True),
+# while SysID (fixed_bone_lengths=False) keeps arm drift active under the 45 deg/min ceiling.
 DEFAULT_R8_SIGMA_BIAS_DEG: float = 0.07
 DEFAULT_R8_Q_BI_DEG: float = 0.06
 DEFAULT_R8_USE_PSEUDO_HUBER: bool = False
-DEFAULT_R8_PSEUDO_HUBER_D: float = 1.0
+DEFAULT_R8_ARM_USE_PSEUDO_HUBER: bool = True
+DEFAULT_R8_PSEUDO_HUBER_D: float = 3.0
 DEFAULT_SPINE_COPL_SIGMA_RAD: float = 0.065
 DEFAULT_SPINE_PRIOR_NEFF_NORM: bool = True
 DEFAULT_ARM_SIG_DIST_M: float = 0.025
+
+
+def max_physical_drift_rad(dt_sec: float, is_arm: bool) -> float:
+    """Return duration-scaled physical yaw-drift ceiling (rad) for a continuous capture span."""
+    dt_pos = max(0.0, float(dt_sec)) if math.isfinite(float(dt_sec)) else 0.0
+    if is_arm:
+        lim_deg = DRIFT_ARM_FLOOR_DEG + DRIFT_ARM_MAX_RATE_DPM * (dt_pos / 60.0)
+    else:
+        lim_deg = DRIFT_BODY_FLOOR_DEG + DRIFT_BODY_MAX_RATE_DPM * (dt_pos / 60.0)
+    return min(DRIFT_BOUND_RAD, lim_deg * (math.pi / 180.0))
 
 
 def _default_prior_status() -> ProportionsStatus:
@@ -797,6 +854,7 @@ class SolveConfig:
     r8_sigma_bias_deg: float = DEFAULT_R8_SIGMA_BIAS_DEG
     r8_q_bi_deg: float = DEFAULT_R8_Q_BI_DEG
     r8_use_pseudo_huber: bool = DEFAULT_R8_USE_PSEUDO_HUBER
+    r8_arm_use_pseudo_huber: bool = DEFAULT_R8_ARM_USE_PSEUDO_HUBER
     r8_pseudo_huber_d: float = DEFAULT_R8_PSEUDO_HUBER_D
     spine_copl_sigma_rad: float = DEFAULT_SPINE_COPL_SIGMA_RAD
     spine_prior_neff_norm: bool = DEFAULT_SPINE_PRIOR_NEFF_NORM

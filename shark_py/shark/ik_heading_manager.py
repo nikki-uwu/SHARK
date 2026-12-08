@@ -358,6 +358,13 @@ class IkHeadingManager:
             self.bg_ref.set_frozen_online_strap_estimates(self._otpe_online_u_buf, lmask)
             self._last_synced_online_strap_ver = cur_v
 
+    def _sync_online_mounting_enable_state(self) -> None:
+        if not self.online_mounting.enabled:
+            if self.auto_heading._has_om_yc:
+                self.auto_heading.set_om_yaw_comp_rad7(None)
+            if self.bg_ref._has_om_yc:
+                self.bg_ref.set_om_yaw_comp_rad7(-1, None)
+
     def apply_config_to_modules(self, cfg: IkHeadingConfig) -> None:
         IkThreadSchedulerHook.set_low_impact_enabled(cfg.lowImpactScheduling)
         m = bool(cfg.sharkEnabled)
@@ -378,6 +385,9 @@ class IkHeadingManager:
         self.analytical_spine.enabled = m and cfg.rigidSpineIkEnabled
         self.high_disturbance.enabled = m and cfg.poseDisagreementGuardEnabled
         self.online_mounting.enabled = om_en
+        if not om_en:
+            self.auto_heading.set_om_yaw_comp_rad7(None)
+            self.bg_ref.set_om_yaw_comp_rad7(-1, None)
         self.accel_polarity.enabled = m
         bg_en = m and cfg.backgroundReferenceEstimatorEnabled and (ah_en or st_en or om_en)
         self.bg_ref.setEnabledState(bg_en)
@@ -484,6 +494,7 @@ class IkHeadingManager:
                 if self._tick_samples < 2:
                     self._tick_samples += 1
         self._prev_pre_ns = now
+        self._sync_online_mounting_enable_state()
         if self.skeleton.pause_tracking:
             self.set_paused_for_tracking(True)
             return
@@ -716,6 +727,9 @@ class IkHeadingManager:
         self.session_shift.on_yaw_reset()
         self.high_disturbance.on_yaw_reset()
         self.online_mounting.on_yaw_reset(not self.shark_mounting_calibrated)
+        yc7 = [self.online_mounting.get_yaw_comp_rad(k) for k in range(7)]
+        self.auto_heading.set_om_yaw_comp_rad7(yc7)
+        self.bg_ref.set_om_yaw_comp_rad7(self.bg_ref.currentRc, yc7)
         self.latest_snapshot = self._build_snapshot()
 
     def on_tap_impulse(self, slot: int, hold_s: float = 1.5) -> None:
@@ -778,6 +792,7 @@ class IkHeadingManager:
             self.high_disturbance.reset()
             self.accel_polarity.on_pause_tracking()
             self.mounting.on_tracking_paused_or_hmd_outage()
+        self.live_swap.set_paused_for_tracking(bool(paused))
         self.auto_heading.set_paused_for_tracking(bool(paused))
         self.bg_ref.set_paused_for_tracking(bool(paused))
 
@@ -791,6 +806,7 @@ class IkHeadingManager:
         self.auto_heading.on_unpause_tracking()
         self.bg_ref.on_unpause_tracking()
         self.session_shift.on_unpause_tracking()
+        self.live_swap.on_unpause_tracking()
         self.online_mounting.on_recenter_shift()
         self.mounting.on_tracking_paused_or_hmd_outage()
 
@@ -1443,9 +1459,9 @@ from shark_py.shark.otpe import OtpeState
 from shark_py.shark.replay_loop_kernel import (
     CFG_F_BG_STRIDE_S, CFG_F_LEN, CFG_F_TR_STEP, CFG_F_TR_T0, CFG_F_TR_T1, CFG_F_YAW_D_BASE,
     CFG_I_ASYNC_SWAP, CFG_I_BG_EN, CFG_I_DUMP_LV2, CFG_I_ENFORCE_C, CFG_I_IS_6T, CFG_I_LEN,
-    CFG_I_LT_EN, CFG_I_REF_SEEDED, CFG_I_RUN_SA, CFG_I_SKEL_HAS_LH, CFG_I_SKEL_HAS_RH, CFG_I_TRACE_EN,
+    CFG_I_LT_EN, CFG_I_REF_SEEDED, CFG_I_RUN_SA, CFG_I_SHARK_EN, CFG_I_SKEL_HAS_LH, CFG_I_SKEL_HAS_RH, CFG_I_TRACE_EN,
     EVT_AH_TINYORI, EVT_BGREF_APPLY, EVT_BGREF_TRIGGER, EVT_DONE,
-    EVT_POLARITY_CHANGED, EVT_RECENTER_SYNC, EVT_RESET, EVT_SWAP_EVAL,
+    EVT_PAUSE_CHANGE, EVT_POLARITY_CHANGED, EVT_RECENTER_SYNC, EVT_RESET, EVT_SWAP_EVAL,
     PHASE_POST_AH_INFER, PHASE_POST_BGREF_APPLY, PHASE_POST_BGREF_TRIGGER,
     PHASE_POST_POLARITY_CHANGED, PHASE_POST_RECENTER_SYNC,
     PHASE_POST_SWAP_EVAL, PHASE_START,
@@ -1713,9 +1729,9 @@ def step_chunk_njit(
 __all__ = [
     "CFG_F_BG_STRIDE_S", "CFG_F_LEN", "CFG_F_TR_STEP", "CFG_F_TR_T0", "CFG_F_TR_T1", "CFG_F_YAW_D_BASE",
     "CFG_I_ASYNC_SWAP", "CFG_I_BG_EN", "CFG_I_DUMP_LV2", "CFG_I_ENFORCE_C", "CFG_I_IS_6T", "CFG_I_LEN",
-    "CFG_I_LT_EN", "CFG_I_REF_SEEDED", "CFG_I_RUN_SA", "CFG_I_SKEL_HAS_LH", "CFG_I_SKEL_HAS_RH", "CFG_I_TRACE_EN",
+    "CFG_I_LT_EN", "CFG_I_REF_SEEDED", "CFG_I_RUN_SA", "CFG_I_SHARK_EN", "CFG_I_SKEL_HAS_LH", "CFG_I_SKEL_HAS_RH", "CFG_I_TRACE_EN",
     "ConfigView", "EVT_AH_TINYORI", "EVT_BGREF_APPLY", "EVT_BGREF_TRIGGER", "EVT_DONE",
-    "EVT_POLARITY_CHANGED", "EVT_RECENTER_SYNC", "EVT_RESET", "EVT_SWAP_EVAL",
+    "EVT_PAUSE_CHANGE", "EVT_POLARITY_CHANGED", "EVT_RECENTER_SYNC", "EVT_RESET", "EVT_SWAP_EVAL",
     "FirstTimeSetupView", "HighDisturbanceTrackerFilterView", "IkDefaults", "IkHeadingConfig", "IkHeadingConfigManager",
     "IkHeadingManager", "IkStatusSnapshot", "IkThreadSchedulerHook", "LiveSwapView", "OnlineMountingView",
     "PHASE_POST_AH_INFER", "PHASE_POST_BGREF_APPLY", "PHASE_POST_BGREF_TRIGGER",

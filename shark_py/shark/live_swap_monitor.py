@@ -158,6 +158,22 @@ def live_swap_reset_njit(sw: LiveSwapState) -> None:
 
 
 @njit(nogil=True, cache=True)
+def live_swap_flush_ring_njit(sw: LiveSwapState) -> None:
+    """Flush ring history across pause/gap boundaries without clearing dismiss/alert state."""
+    i64, f64, u8 = sw.i64, sw.f64, sw.u8
+    i64[SW_I64_STATE_GEN] += 1
+    i64[SW_I64_RING_SEQ] += 1
+    i64[SW_I64_HEAD] = 0
+    i64[SW_I64_COUNT] = 0
+    i64[SW_I64_MOT_COUNT] = 0
+    i64[SW_I64_Q_MASK] = 0
+    i64[SW_I64_LAST_SKEL_NS] = 0
+    i64[SW_I64_SNAP_N] = 0
+    f64[SW_F64_LAST_INGEST_S] = -1e9
+    u8[SW_U8_HAS_PREV] = np.uint8(0)
+
+
+@njit(nogil=True, cache=True)
 def live_swap_dismiss_njit(sw: LiveSwapState) -> None:
     sw.i64[SW_I64_STATE_GEN] += 1
     sw.u8[SW_U8_IS_DISMISSED] = np.uint8(1)
@@ -186,6 +202,8 @@ def live_swap_ingest_sample_njit(
             if not allow_backstep_reset:
                 return False
             live_swap_reset_njit(sw)
+        elif (t_s - last_s) > 5.0:
+            live_swap_flush_ring_njit(sw)
         elif (t_s - last_s) < f64[SW_F64_MIN_DT_S]:
             return False
     slot = int(i64[SW_I64_HEAD])
@@ -263,7 +281,6 @@ def live_swap_ingest_njit(
         return False
     if i64[SW_I64_START_NS] == 0:
         i64[SW_I64_START_NS] = now_ns
-    i64[SW_I64_LAST_SKEL_NS] = now_ns
     t_s = float(now_ns - i64[SW_I64_START_NS]) * 1e-9
     conn = 0; fresh = 0; q_mask = 0
     sq, sa = sw.sq, sw.sa
@@ -296,7 +313,7 @@ def live_swap_ingest_njit(
     rhx = np.float64(rh_pos3[0]) if has_r else 0.0
     rhy = np.float64(rh_pos3[1]) if has_r else 0.0
     rhz = np.float64(rh_pos3[2]) if has_r else 0.0
-    return live_swap_ingest_sample_njit(
+    ok = live_swap_ingest_sample_njit(
         sw, t_s,
         np.float64(hmd_pos3[0]), np.float64(hmd_pos3[1]), np.float64(hmd_pos3[2]),
         np.float64(hmd_rot_wxyz[0]), np.float64(hmd_rot_wxyz[1]), np.float64(hmd_rot_wxyz[2]), np.float64(hmd_rot_wxyz[3]),
@@ -305,6 +322,9 @@ def live_swap_ingest_njit(
         has_r, rhx, rhy, rhz,
         allow_backstep_reset,
     )
+    if ok:
+        i64[SW_I64_LAST_SKEL_NS] = now_ns
+    return ok
 
 
 @njit(nogil=True, cache=True)
@@ -533,6 +553,19 @@ class LiveSwapMonitor:
         self._try_release_ws_nb()
 
     def on_mounting_reset(self, yaw_reset_included: bool = False) -> None: self.reset()
+
+    def on_pause_tracking(self) -> None:
+        with self._ring_lock:
+            live_swap_flush_ring_njit(self.state)
+            self._state_gen.set(int(self.state.i64[SW_I64_STATE_GEN]))
+            self._hand_cache.clear()
+
+    def set_paused_for_tracking(self, paused: bool) -> None:
+        self.on_pause_tracking()
+
+    def on_unpause_tracking(self) -> None:
+        self.on_pause_tracking()
+
     def _noop(self, *_: Any, **__: Any) -> None: pass
 
     def ingestSample(self, *args: Any, **kwargs: Any) -> bool:
@@ -800,7 +833,8 @@ class LiveSwapMonitor:
     ingest_sample, evaluate_if_due, evaluate_now, apply_swap, release_workspace, has_allocated_workspace = ingestSample, evaluateIfDue, evaluateNow, applySwap, releaseWorkspace, hasAllocatedWorkspace
     evaluateSnapshotArrays = evaluate_snapshot_arrays
     on_full_reset = onFullReset = reset; onMountingReset = on_mounting_reset
-    on_yaw_reset = onYawReset = on_recenter_shift = onRecenterShift = set_paused_for_tracking = setPausedForTracking = on_unpause_tracking = onUnpauseTracking = _noop
+    onPauseTracking = on_pause_tracking; setPausedForTracking = set_paused_for_tracking; onUnpauseTracking = on_unpause_tracking
+    on_yaw_reset = onYawReset = on_recenter_shift = onRecenterShift = _noop
 
 
 apply_swap_to_skeleton, fill_skeleton_trackers, get_skeleton_trackers = applySwapToSkeleton, fillSkeletonTrackers, getSkeletonTrackers
@@ -817,7 +851,7 @@ __all__ = [
     "SwapAlert", "SwapCandidate", "Topology",
     "applySwapToSkeleton", "apply_swap_to_skeleton", "fillSkeletonTrackers", "fill_skeleton_trackers",
     "getSkeletonTrackers", "get_skeleton_trackers",
-    "live_swap_dismiss_njit", "live_swap_ingest_njit", "live_swap_ingest_sample_njit",
+    "live_swap_dismiss_njit", "live_swap_flush_ring_njit", "live_swap_ingest_njit", "live_swap_ingest_sample_njit",
     "live_swap_reset_njit", "live_swap_snapshot_njit", "make_live_swap_state",
     "resolveControllerTracker", "resolveFallbackController",
 ]

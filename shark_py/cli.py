@@ -79,6 +79,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
         layout=int(args.layout), max_frames=args.max_frames, end_time_s=args.end_time_s,
         bg_ref_enabled=not bool(args.no_bg_ref), bg_ref_lag_s=float(args.bg_ref_lag_s),
         bg_ref_latency_s=float(args.bg_ref_latency_s), profile_stages=bool(args.profile),
+        pose_disagreement_guard=bool(args.pose_disagreement_guard),
     )
     res = run_etalon_replay(cfg, profile=prof)
     sm, bg = res["summary"], res["background_reference"]
@@ -292,6 +293,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
         ("--trace-out", {"default": None}), ("--warm-start", {"action": "store_true"}),
         ("--stride", {"type": int, "default": 1}), ("--layout", {"type": int, "choices": (6, 9), "default": 9}),
         ("--end-time-s", {"type": float, "default": None}),
+        ("--pose-disagreement-guard", {"action": "store_true", "help": "Enable K9 HighDisturbanceTrackerFilter."}),
     ))
     _add_specs(sub.add_parser("equalize", help="Run reference-seeded Equalize window replay."), common_rep + (
         ("--seed-json", {"required": True}), ("--dump-live-pose", {"required": True}),

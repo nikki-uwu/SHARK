@@ -515,3 +515,399 @@ def test_zone1b_torso_observation_keeps_m_hat_after_yaw_reset() -> None:
     assert np.any(st.wtw_v[:, 0]) and np.any(st.wtw_v[:, 2])
     assert abs(om.get_applied_mount_offset_deg(0) - 12.0) < 0.5
     assert abs(om.get_applied_mount_offset_deg(2) - 14.0) < 0.5
+
+
+def test_post_reset_bgref_fusion_yc_zero_double_count(tmp_path: Path) -> None:
+    """Invariant: After resetYaw latches om_yaw_comp (yc != 0), BgRef publication
+    pub_psi[k] = yc_deg[k] + dpsi_true[k] (world frame) fused through
+    ahr_step_bg_fusion_yc_njit AND the _AHR_OP_STEP_BG_FUSION @cfunc seam must
+    drive AHR bg_delta[k] to dpsi_true[k] (NOT yc + dpsi_true), so downstream
+    wrap_deg(ahr.applied_deg[k] + yc_deg[k]) == pub_psi[k] with zero 2x double-count,
+    while arm slots (7, 8) remain unshifted and bg_gaze uses psi_ch_eff.
+
+    Tier: Tier 1 (pure logic, parallel-safe, 1 core, < 100 MB RAM).
+    """
+    import ctypes
+    from numba.core import config as _nb_config
+    from shark_py.shark.auto_heading_recovery import (
+        AHR_F_LAST_CH_RAW_YAW,
+        AHR_F_LAST_HMD_YAW,
+        AHR_F_LAST_UP_FRAC,
+        AHR_I_CURRENT_RC,
+        AHR_U_BG_FUSION_ACTIVE,
+        AHR_U_COUP_SVF_BAND_OK,
+        AHR_U_ENABLED,
+        AHR_U_HAS_LEFT_ARM,
+        AHR_U_HAS_RIGHT_ARM,
+        AHR_U_LAST_SVF_BAND_OK,
+        AHR_U_LIVE_UPRIGHT_NOW,
+        AHR_U_HAS_NET,
+        ahr_step_bg_fusion_yc_njit,
+    )
+    from shark_py.shark.ik_heading_manager import build_pipeline_bundle, build_seam_runtime
+    from shark_py.shark.seam_abi import (
+        AHR_OP_STEP_BG_FUSION,
+        AHR_PTR_DYN_YAW_FOR_HDG,
+        SEAM_AHR,
+    )
+
+    skel, mgr, head, slot_map = _build_rig(tmp_path, is_6t=False)
+    try:
+        # Match real-clip magnitudes: 095834 HIP/WAIST + 102938 CHEST/R_TH + 023041 R_SH
+        yc_deg = [7.25, 3.79, 2.60, -10.50, 9.40, -8.20, -17.85]
+        dpsi_true = [1.50, -1.20, 2.00, 3.00, -2.50, 1.80, -3.50, 8.0, -7.5]
+        yc_rad7 = np.array([v * DEG_TO_RAD for v in yc_deg], dtype=np.float64)
+
+        mgr._sync_calibrated_mounting_mode(False)
+        zero7 = [0.0] * 7
+        now_ns = 1_000_000_000
+        _set_physical_pose(head, slot_map, 0.0, yc_deg, zero7, zero7, now_ns)
+        skel.reset_trackers_full()
+        mgr.online_mounting.set_offsets_deg_for_test(yc_deg)
+        skel.reset_trackers_yaw()
+
+        # Verify IkHeadingManager.on_yaw_reset wired yc into AHR and BgRef
+        for k in range(7):
+            assert abs(float(mgr.auto_heading._om_yc_rad7[k]) - yc_rad7[k]) < 1e-6
+        assert int(mgr.bg_ref._yc_rc[0]) == int(mgr.bg_ref.currentRc)
+        assert np.allclose(mgr.bg_ref._yc_rad[0], yc_rad7, atol=1e-6)
+
+        # Build synthetic BgRef publication in world frame: pub_psi = yc + dpsi_true
+        pub_psi = np.array(
+            [yc_deg[k] + dpsi_true[k] for k in range(7)] + [dpsi_true[7], dpsi_true[8]],
+            dtype=np.float64,
+        )
+        pub_obs = np.full(9, 2, dtype=np.int32)
+        pub_sig = np.full(9, 1.5, dtype=np.float64)
+        pub_me = np.full(9, 50.0, dtype=np.float64)
+        # High-precision BgRef publication (lsp in rad^-2) so prior ridge shrinkage < 0.05 deg
+        pub_lsp = np.eye(9, dtype=np.float64).ravel() * 5000.0
+
+        ahr = mgr.auto_heading.state
+        rc_now = int(ahr.i64[AHR_I_CURRENT_RC])
+        ahr.u8[AHR_U_ENABLED] = np.uint8(1)
+        ahr.u8[AHR_U_HAS_NET] = np.uint8(1)
+        ahr.u8[AHR_U_LIVE_UPRIGHT_NOW] = np.uint8(1)
+        ahr.u8[AHR_U_COUP_SVF_BAND_OK] = np.uint8(1)
+        ahr.u8[AHR_U_LAST_SVF_BAND_OK] = np.uint8(1)
+        ahr.u8[AHR_U_HAS_LEFT_ARM] = np.uint8(1)
+        ahr.u8[AHR_U_HAS_RIGHT_ARM] = np.uint8(1)
+        ahr.f64[AHR_F_LAST_UP_FRAC] = 1.0
+        ahr.f64[AHR_F_LAST_HMD_YAW] = 0.0
+        ahr.f64[AHR_F_LAST_CH_RAW_YAW] = 0.0
+        ahr.u8[AHR_U_BG_FUSION_ACTIVE] = np.uint8(1)
+        # Step enough ticks (20 s at 50 Hz) with steady 5 s publication lag so BgRef delta slews cleanly
+        ot_zero9 = np.zeros(9, dtype=np.float64)
+        for step_i in range(1000):
+            t_now = 25.0 + step_i * 0.02
+            ahr_step_bg_fusion_yc_njit(
+                ahr, True, rc_now, 1, 3, t_now - 5.0,
+                pub_psi, pub_obs, pub_sig, pub_me, ot_zero9, pub_lsp,
+                t_now, 0.02, rc_now, yc_rad7,
+            )
+        for k in range(7):
+            # AHR bg_delta must equal dpsi_true[k] (not yc_deg[k] + dpsi_true[k])
+            assert abs(float(ahr.bg_delta[k]) - dpsi_true[k]) < 0.15, (
+                f"slot {k} bg_delta={ahr.bg_delta[k]:.3f} expected dpsi_true={dpsi_true[k]:.3f}"
+            )
+            eff = wrap_deg(float(ahr.bg_delta[k]) + yc_deg[k])
+            assert abs(wrap_deg(eff - float(pub_psi[k]))) < 0.15, (
+                f"slot {k} downstream eff={eff:.3f} != pub_psi={pub_psi[k]:.3f}"
+            )
+        # Arms (7, 8) must stay unshifted in raw world frame
+        for k in (7, 8):
+            assert abs(float(ahr.bg_delta[k]) - dpsi_true[k]) < 0.15, (
+                f"arm slot {k} bg_delta={ahr.bg_delta[k]:.3f} expected {dpsi_true[k]:.3f}"
+            )
+
+        # Now verify identical behavior through the compiled @cfunc seam (fa[3..11]=ot_me, fa[12..18]=om_yc, ia[6]=1)
+        if not _nb_config.DISABLE_JIT:
+            mgr.auto_heading.clear_background_delta()
+            bundle = build_pipeline_bundle(skel, mgr)
+            rt = build_seam_runtime(bundle)
+            bundle.bg.pub_psi[:] = pub_psi
+            bundle.bg.pub_obs[:] = pub_obs
+            bundle.bg.pub_sig[:] = pub_sig
+            bundle.bg.pub_me[:] = pub_me
+            bundle.bg.pub_lsp[:] = pub_lsp
+            rt.ptrs.ahr[AHR_PTR_DYN_YAW_FOR_HDG] = bundle.bg.pub_psi.ctypes.data
+            ia = rt.ptrs.iargs
+            fa = rt.ptrs.fargs
+            seam_fn = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
+                int(rt.addrs[SEAM_AHR])
+            )
+            for step_i in range(1000):
+                t_now = 25.0 + step_i * 0.02
+                ia[0] = AHR_OP_STEP_BG_FUSION
+                ia[1] = 1
+                ia[2] = rc_now
+                ia[3] = 2
+                ia[4] = 3
+                ia[5] = rc_now
+                ia[6] = 1
+                fa[0] = t_now - 5.0
+                fa[1] = t_now
+                fa[2] = 0.02
+                for e_me in range(9):
+                    fa[3 + e_me] = 0.0
+                for k in range(7):
+                    fa[12 + k] = yc_rad7[k]
+                seam_fn(rt.ptrs.ahr.ctypes.data, ia.ctypes.data, fa.ctypes.data)
+            for k in range(7):
+                assert abs(float(ahr.bg_delta[k]) - dpsi_true[k]) < 0.15, (
+                    f"seam slot {k} bg_delta={ahr.bg_delta[k]:.3f} expected {dpsi_true[k]:.3f}"
+                )
+    finally:
+        mgr.shutdown()
+
+
+def test_bgref_cal_edge_yaw_subtracts_dyc_and_equalize_sets_calibrated_mode(tmp_path: Path) -> None:
+    """Invariant:
+    1. _cal_edge_yaw_njit subtracts dyc_e = yc[child] - yc[parent] before storing
+       cal_yaw[e] so latched om_yaw_comp is never absorbed into cal_debias, while
+       dyc_e == 0.0 stays bit-identical for cold unmounted clips (105837 rc2->3).
+    2. BackgroundReferenceEstimator.set_om_yaw_comp_rad7 stores/updates per-rc
+       entries and clears cleanly on full/mounting reset.
+    3. seed_online_from_reference(..., bg=mgr.bg_ref) sets calibrated_mounting_mode=True
+       on both AHR and BgRef so Equalize does not bake reset stance into cal_debias.
+
+    Tier: Tier 1 (pure logic, parallel-safe, 1 core, < 100 MB RAM).
+    """
+    from shark_py.io.replay_runner import seed_online_from_reference
+    from shark_py.shark.bg_reference_estimator import (
+        RING_CAP,
+        SFLAG_UPRIGHT_ACT,
+        BackgroundReferenceEstimator,
+        _cal_edge_yaw_njit,
+    )
+
+    # 1. Direct _cal_edge_yaw_njit test with known 15 deg edge offset and dyc_e = 10 deg
+    n_c = 150  # 150 samples at 25 Hz (6 s)
+    ring_t = np.arange(RING_CAP, dtype=np.float64) * 0.02
+    seg_flags = np.full(n_c * 2 + 4, SFLAG_UPRIGHT_ACT, dtype=np.uint8)
+    t = np.arange(n_c, dtype=np.float64) * 0.04
+    ax = 1.5 * np.sin(2.0 * math.pi * 1.1 * t)
+    az = 1.2 * np.cos(2.0 * math.pi * 0.8 * t)
+    true_edge_rad = 15.0 * DEG_TO_RAD
+    c_e, s_e = math.cos(true_edge_rad), math.sin(true_edge_rad)
+    # Rotate source accel by -true_edge_rad so aligning src->tgt yields +true_edge_rad
+    sx = c_e * ax - s_e * az
+    sz = s_e * ax + c_e * az
+    trk_a = np.zeros(n_c * 12, dtype=np.float64)
+    trk_b = np.zeros(n_c * 12, dtype=np.float64)
+    trk_a[0::12] = ax
+    trk_a[2::12] = az
+    trk_b[0::12] = sx
+    trk_b[2::12] = sz
+    u_p1 = np.zeros(54, dtype=np.float64)
+    cal_y0 = np.zeros(9, dtype=np.float64)
+    cal_l0 = np.zeros(9, dtype=np.bool_)
+    _cal_edge_yaw_njit(ring_t, seg_flags, trk_a, trk_b, u_p1, 0, 0, 0, n_c, 30.0, cal_y0, cal_l0, 0.0)
+    assert bool(cal_l0[0]) is True
+    assert abs(float(cal_y0[0]) * RAD_TO_DEG - 15.0) < 0.05
+
+    dyc_rad = 10.0 * DEG_TO_RAD
+    cal_y1 = np.zeros(9, dtype=np.float64)
+    cal_l1 = np.zeros(9, dtype=np.bool_)
+    _cal_edge_yaw_njit(ring_t, seg_flags, trk_a, trk_b, u_p1, 0, 0, 0, n_c, 30.0, cal_y1, cal_l1, dyc_rad)
+    assert bool(cal_l1[0]) is True
+    # Only the residual 15 - 10 = 5 deg (unmodeled stance/mount) is absorbed
+    assert abs(float(cal_y1[0]) * RAD_TO_DEG - 5.0) < 0.05
+
+    # 2. BgRef per-rc ring storage & hard-reset clearing
+    bg = BackgroundReferenceEstimator(startBackgroundWorker=False)
+    yc_a = [0.1, -0.05, 0.04, 0.0, 0.15, 0.0, -0.3]
+    bg.set_om_yaw_comp_rad7(3, yc_a)
+    assert int(bg._yc_rc[0]) == 3
+    assert np.allclose(bg._yc_rad[0], yc_a, atol=1e-12)
+    bg.on_full_reset()
+    assert bool(np.all(bg._yc_rc == -1))
+    assert float(np.max(np.abs(bg._yc_rad))) == 0.0
+
+    # 3. Equalize seed_online_from_reference enables calibrated_mounting_mode on both AHR and BgRef
+    skel, mgr, head, slot_map = _build_rig(tmp_path, is_6t=False)
+    try:
+        assert mgr.auto_heading.is_calibrated_mounting_mode() is False
+        assert mgr.bg_ref.is_calibrated_mounting_mode() is False
+        seed_online_from_reference(
+            skel=skel,
+            strap=mgr.otpe,
+            online_mounting=mgr.online_mounting,
+            ah=mgr.auto_heading,
+            spine=mgr.analytical_spine,
+            is_six_tracker=False,
+            yaw_drift_deg=[0.0] * 9,
+            u_hat_ref_9x6=[[0.0] * 6 for _ in range(9)],
+            u_min_eig_9=[60.0] * 9,
+            u_ch_vec_3=[0.0, 0.25, 0.0],
+            m_ref_deg_9=[0.0] * 9,
+            stand_hmd_y=1.65,
+            is_upright_start=True,
+            spine_w_sm=0.0,
+            spine_floor_gain=1.0,
+            posture_state=mgr.posture_state,
+            bg=mgr.bg_ref,
+        )
+        assert mgr.auto_heading.is_calibrated_mounting_mode() is True
+        assert mgr.bg_ref.is_calibrated_mounting_mode() is True
+    finally:
+        mgr.shutdown()
+
+
+def test_post_reset_bgref_gaze_uses_psi_ch_eff_zero_yc2_bias(tmp_path: Path) -> None:
+    """Invariant: After reset_trackers_yaw() with yc_deg[2] = 28.0 (> BG_GAZE_THRESH_DEG=18.0)
+    and hmd_yaw == chest_bone_yaw, ingesting real trk.phys_rot into AHR populates
+    AHR_F_LAST_CH_RAW_YAW in post-reset tracker frame, so _ahr_step_bg_fusion_core_njit
+    must evaluate bg_gaze using psi_ch_eff (not raw pub_psi[2]): bg_gaze stays False
+    and bg_delta[2] converges cleanly to dpsi_true with zero -yc2_deg gaze bias,
+    while genuine sideways gaze (|hmd - chest_bone| > 18 deg) still trips bg_gaze.
+
+    Tier: Tier 1 (pure logic, parallel-safe, 1 core, < 100 MB RAM).
+    """
+    from shark_py.shark.auto_heading_recovery import (
+        AHR_F_BG_GAZE_HOLD,
+        AHR_F_LAST_CH_RAW_YAW,
+        AHR_F_LAST_HMD_YAW,
+        AHR_F_LAST_UP_FRAC,
+        AHR_I_CURRENT_RC,
+        AHR_U_BG_FUSION_ACTIVE,
+        AHR_U_BG_GAZE_ACT,
+        AHR_U_COUP_SVF_BAND_OK,
+        AHR_U_ENABLED,
+        AHR_U_HAS_NET,
+        AHR_U_LAST_SVF_BAND_OK,
+        AHR_U_LIVE_UPRIGHT_NOW,
+        ahr_step_bg_fusion_yc_njit,
+    )
+
+    skel, mgr, head, slot_map = _build_rig(tmp_path, is_6t=False)
+    try:
+        yc_deg = [0.0, 0.0, 28.0, 0.0, 0.0, 0.0, 0.0]
+        yc_rad7 = np.array([v * DEG_TO_RAD for v in yc_deg], dtype=np.float64)
+        zero7 = [0.0] * 7
+        now_ns = 1_000_000_000
+
+        mgr._sync_calibrated_mounting_mode(False)
+        _set_physical_pose(head, slot_map, 0.0, yc_deg, zero7, zero7, now_ns)
+        skel.reset_trackers_full()
+        mgr.online_mounting.set_offsets_deg_for_test(yc_deg)
+        skel.reset_trackers_yaw()
+
+        # Straight gaze: hmd_yaw == chest_bone_yaw == 15.0 deg, post-reset chest drift = +2.0 deg
+        hmd_yaw = 15.0
+        dpsi_ch = 2.0
+        drift_post = [0.0, 0.0, dpsi_ch, 0.0, 0.0, 0.0, 0.0]
+        ahr = mgr.auto_heading.state
+        ahr.u8[AHR_U_ENABLED] = np.uint8(1)
+        ahr.u8[AHR_U_HAS_NET] = np.uint8(1)
+
+        # Ingest real trk.phys_rot ticks so AHR_F_LAST_HMD_YAW and AHR_F_LAST_CH_RAW_YAW come from trk.phys_rot
+        for i in range(5):
+            now_ns += 20_000_000
+            _set_physical_pose(head, slot_map, hmd_yaw, yc_deg, drift_post, zero7, now_ns)
+            mgr.auto_heading.ingest_pre_heading(skel, now_ns)
+
+        assert abs(wrap_deg(float(ahr.f64[AHR_F_LAST_HMD_YAW]) - hmd_yaw)) < 1e-3
+        assert abs(wrap_deg(float(ahr.f64[AHR_F_LAST_CH_RAW_YAW]) - (hmd_yaw - dpsi_ch))) < 1e-3
+
+        rc_now = int(ahr.i64[AHR_I_CURRENT_RC])
+        ahr.u8[AHR_U_LIVE_UPRIGHT_NOW] = np.uint8(1)
+        ahr.u8[AHR_U_COUP_SVF_BAND_OK] = np.uint8(1)
+        ahr.u8[AHR_U_LAST_SVF_BAND_OK] = np.uint8(1)
+        ahr.f64[AHR_F_LAST_UP_FRAC] = 1.0
+        ahr.u8[AHR_U_BG_FUSION_ACTIVE] = np.uint8(1)
+
+        pub_psi = np.zeros(9, dtype=np.float64)
+        pub_psi[2] = yc_deg[2] + dpsi_ch  # 30.0 deg world-frame BgRef pub (> 18 deg if uncompensated!)
+        pub_obs = np.full(9, 2, dtype=np.int32)
+        pub_sig = np.full(9, 1.5, dtype=np.float64)
+        pub_me = np.full(9, 50.0, dtype=np.float64)
+        pub_lsp = np.eye(9, dtype=np.float64).ravel() * 5000.0
+
+        ot_zero9 = np.zeros(9, dtype=np.float64)
+        for step_i in range(1000):
+            t_now = 25.0 + step_i * 0.02
+            ahr_step_bg_fusion_yc_njit(
+                ahr, True, rc_now, 1, 0, t_now - 5.0,
+                pub_psi, pub_obs, pub_sig, pub_me, ot_zero9, pub_lsp,
+                t_now, 0.02, rc_now, yc_rad7,
+            )
+
+        assert int(ahr.u8[AHR_U_BG_GAZE_ACT]) == 0, "straight gaze must not trigger bg_gaze due to yc2_deg=28"
+        assert float(ahr.f64[AHR_F_BG_GAZE_HOLD]) == 0.0
+        assert abs(float(ahr.bg_delta[2]) - dpsi_ch) < 0.15, (
+            f"slot 2 bg_delta={ahr.bg_delta[2]:.3f} expected dpsi_ch={dpsi_ch:.3f}"
+        )
+
+        # Genuine sideways gaze (HMD turned +25 deg away from chest bone) must still trip bg_gaze
+        now_ns += 20_000_000
+        _set_physical_pose(head, slot_map, hmd_yaw, yc_deg, drift_post, zero7, now_ns)
+        qh_side = qrot_y_s((hmd_yaw + 25.0) * DEG_TO_RAD)
+        head.set_raw_rot(*qh_side)
+        head.data_tick(now_ns)
+        mgr.auto_heading.ingest_pre_heading(skel, now_ns)
+        ahr_step_bg_fusion_yc_njit(
+            ahr, True, rc_now, 1, 0, 45.0,
+            pub_psi, pub_obs, pub_sig, pub_me, ot_zero9, pub_lsp,
+            50.0, 0.02, rc_now, yc_rad7,
+        )
+        assert int(ahr.u8[AHR_U_BG_GAZE_ACT]) == 1, "genuine 25 deg sideways gaze must trigger bg_gaze"
+    finally:
+        mgr.shutdown()
+
+
+def test_disable_online_mounting_clears_ahr_and_bgref_yc_even_when_bgref_disabled(tmp_path: Path) -> None:
+    """Invariant: Disabling OnlineMountingEstimator (via direct toggle + pre_update_pose
+    OR via apply_config_to_modules) clears BOTH auto_heading._has_om_yc and bg_ref
+    yaw-comp (_has_om_yc / _yc_rc / _yc_rad) even when bg_ref.enabled is False.
+
+    Tier: Tier 1 (pure logic, parallel-safe, 1 core, < 100 MB RAM).
+    """
+    from shark_py.shark.ik_heading_manager import IkHeadingConfig
+
+    skel, mgr, head, slot_map = _build_rig(tmp_path, is_6t=False)
+    try:
+        mount_err = [7.0, -5.0, 14.0, -9.0, 11.0, -8.0, 16.0]
+        zero7 = [0.0] * 7
+        now_ns = 1_000_000_000
+
+        # 1. Direct toggle online_mounting.enabled = False with bg_ref.enabled = False
+        mgr._sync_calibrated_mounting_mode(False)
+        _set_physical_pose(head, slot_map, 0.0, mount_err, zero7, zero7, now_ns)
+        skel.reset_trackers_full()
+        mgr.online_mounting.set_offsets_deg_for_test(mount_err)
+        skel.reset_trackers_yaw()
+        assert mgr.auto_heading._has_om_yc is True
+        assert mgr.bg_ref._has_om_yc is True
+        assert bool(np.any(mgr.bg_ref._yc_rc >= 0))
+
+        mgr.bg_ref.setEnabledState(False)
+        assert mgr.bg_ref.enabled is False
+        mgr.online_mounting.enabled = False
+        mgr.pre_update_pose(now_ns + 20_000_000)
+
+        assert mgr.auto_heading._has_om_yc is False
+        assert float(np.max(np.abs(mgr.auto_heading._om_yc_rad7))) == 0.0
+        assert mgr.bg_ref._has_om_yc is False
+        assert bool(np.all(mgr.bg_ref._yc_rc == -1))
+        assert float(np.max(np.abs(mgr.bg_ref._yc_rad))) == 0.0
+
+        # 2. apply_config_to_modules(onlineMountingEnabled=False, backgroundReferenceEstimatorEnabled=False)
+        mgr.online_mounting.enabled = True
+        mgr.online_mounting.set_offsets_deg_for_test(mount_err)
+        skel.reset_trackers_yaw()
+        assert mgr.auto_heading._has_om_yc is True
+        assert mgr.bg_ref._has_om_yc is True
+
+        cfg = IkHeadingConfig()
+        cfg.onlineMountingEnabled = False
+        cfg.backgroundReferenceEstimatorEnabled = False
+        mgr.apply_config_to_modules(cfg)
+
+        assert mgr.auto_heading._has_om_yc is False
+        assert float(np.max(np.abs(mgr.auto_heading._om_yc_rad7))) == 0.0
+        assert mgr.bg_ref._has_om_yc is False
+        assert bool(np.all(mgr.bg_ref._yc_rc == -1))
+        assert float(np.max(np.abs(mgr.bg_ref._yc_rad))) == 0.0
+    finally:
+        mgr.shutdown()

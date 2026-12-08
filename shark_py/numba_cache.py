@@ -182,6 +182,18 @@ def _mod_name_from_rel(rel: Path) -> tuple[str, bool]:
     return ("shark_py." + ".".join(parts)) if parts else "shark_py", is_pkg
 
 
+def _normalize_source_bytes(raw: bytes) -> bytes:
+    """Normalize CRLF and stray CR line endings to LF for cross-platform hash parity."""
+    if b"\r" not in raw:
+        return raw
+    return raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
+def _source_file_sha256(raw: bytes) -> str:
+    """Return SHA-256 hex digest of LF-normalized Python source bytes."""
+    return hashlib.sha256(_normalize_source_bytes(raw)).hexdigest()
+
+
 def _build_transitive_graph(pkg_root: Path) -> tuple[dict[str, str], dict[str, tuple[Path, str, str]]]:
     pkg_resolved = pkg_root.resolve()
     known_files: dict[str, Path] = {}
@@ -199,7 +211,7 @@ def _build_transitive_graph(pkg_root: Path) -> tuple[dict[str, str], dict[str, t
         if "__pycache__" in rel.parts:
             continue
         mod_name, is_pkg = _mod_name_from_rel(rel)
-        raw = p.read_bytes()
+        raw = _normalize_source_bytes(p.read_bytes())
         known_files[mod_name] = p.resolve()
         is_pkg_map[mod_name] = is_pkg
         rel_posix_map[mod_name] = rel.as_posix()

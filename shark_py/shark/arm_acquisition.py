@@ -71,12 +71,18 @@ def _arm_workspace_for_side(bg, target_side, last, n_segments, start, end_time, 
     size = 2 * bgref.ARM_HMM_K
     work[bgref.WK_LOG_P_EXIT_ARM:bgref.WK_LOG_P_EXIT_ARM + size] = snap[
         bgref.LOCW_ARM_PRIOR_SNAP:bgref.LOCW_ARM_PRIOR_SNAP + size]
+    work[bgref.WK_LOG_P_EXIT_ARM_CH1:bgref.WK_LOG_P_EXIT_ARM_CH1 + size] = snap[
+        bgref.LOCW_ARM_SNAP_LOGP_CH1:bgref.LOCW_ARM_SNAP_LOGP_CH1 + size]
     for side in range(2):
         pos = bgref.LOCW_ARM_SNAP_META + side
         clone.arena_work_bool[bgref.WKB_ARM_PRIOR_V + side] = snap[pos] > 0.5
         clone.arena_work_i32[bgref.WKI_ARM_PRIOR_RC + side] = round(snap[pos + 2])
         work[bgref.WK_ARM_PRIOR_T + side] = snap[pos + 4]
         work[bgref.WK_ARM_DEFF_PREV + side] = snap[pos + 6]
+        pos_c1 = bgref.LOCW_ARM_SNAP_META_CH1 + side
+        clone.arena_work_bool[bgref.WKB_ARM_PRIOR_V_CH1 + side] = snap[pos_c1] > 0.5
+        clone.arena_work_i32[bgref.WKI_ARM_PRIOR_RC_CH1 + side] = round(snap[pos_c1 + 2])
+        work[bgref.WK_ARM_PRIOR_T_CH1 + side] = snap[pos_c1 + 4]
     acc_sz = 2 * bgref.ARM_DEFF_GRID_MAX
     work[bgref.WK_ARM_DEFF_ACC_LOSS:bgref.WK_ARM_DEFF_ACC_LOSS + acc_sz] = snap[
         bgref.LOCW_ARM_ACC_SNAP_LOSS:bgref.LOCW_ARM_ACC_SNAP_LOSS + acc_sz]

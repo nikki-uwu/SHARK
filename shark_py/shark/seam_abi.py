@@ -301,7 +301,7 @@ StateFieldSpec = tuple[str, tuple[int, ...], str]
 
 OTPE_STATE_SPEC: tuple[StateFieldSpec, ...] = (
     ("f64", (21,), "float64"),
-    ("i64", (26,), "int64"),
+    ("i64", (27,), "int64"),
     ("u8", (9,), "uint8"),
     ("a_f", (27,), "float64"),
     ("k_f", (81,), "float64"),
@@ -459,7 +459,7 @@ AHR_STATE_SPEC: tuple[StateFieldSpec, ...] = (
     ("raw_q9", (9, 4), "float64"),
     ("acc9", (9, 3), "float64"),
     ("nat_pq", (3, 7), "float64"),
-    ("f64", (21,), "float64"),
+    ("f64", (25,), "float64"),
     ("i64", (25,), "int64"),
     ("u8", (32,), "uint8"),
 )
@@ -651,9 +651,9 @@ BG_STATE_SPEC: tuple[StateFieldSpec, ...] = (
     ("arena_seg_f64", (3, 8), "float64"),
     ("arena_chain_f64", (2044,), "float64"),
     ("arena_strap_f64", (4, 378), "float64"),
-    ("arena_work_f64", (1101,), "float64"),
-    ("arena_work_i32", (12,), "int32"),
-    ("arena_work_bool", (112,), "bool"),
+    ("arena_work_f64", (1465,), "float64"),
+    ("arena_work_i32", (16,), "int32"),
+    ("arena_work_bool", (116,), "bool"),
     ("arena_arm_out_f32", (4,), "float32"),
     ("priors_f64", (347,), "float64"),
     ("priors_i32", (8,), "int32"),

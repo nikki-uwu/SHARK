@@ -160,9 +160,18 @@ class SlimebinRecording:
     rigid_pip_active = property(lambda s: ((s.records["flags"] >> np.uint32(24)) & np.uint32(1)).astype(bool))
     pause_tracking = property(lambda s: ((s.records["flags"] >> np.uint32(25)) & np.uint32(1)).astype(bool))
 
-def _meta_hand_conn(meta: dict[str, Any] | None, role: str, slot: int) -> bool:
-    devs = meta.get("nativeDevices") if isinstance(meta, dict) else None
-    return isinstance(devs, list) and any(isinstance(d, dict) and (d.get("role") == role or d.get("slot", -1) == slot) and bool(d.get("connected", False)) for d in devs)
+def _meta_hand_conn(meta: Mapping[str, Any] | None, role: str, slot: int) -> bool:
+    devs = meta.get("nativeDevices") if isinstance(meta, Mapping) else None
+    return isinstance(devs, list) and any(isinstance(d, Mapping) and (d.get("role") == role or d.get("slot", -1) == slot) and bool(d.get("connected", False)) for d in devs)
+def resolve_meta_hand_conn(meta: Mapping[str, Any] | None, any_l: bool, any_r: bool) -> tuple[bool, bool]:
+    """Resolve L/R hand skeleton membership, falling back to live flags when SteamVR disconnected in meta."""
+    has_nat = isinstance(meta, Mapping) and isinstance(meta.get("nativeDevices"), list)
+    if not has_nat:
+        return bool(any_l), bool(any_r)
+    meta_l = _meta_hand_conn(meta, "LEFT_HAND", 1)
+    meta_r = _meta_hand_conn(meta, "RIGHT_HAND", 2)
+    head_disc_in_meta = not _meta_hand_conn(meta, "HEAD", 0)
+    return (meta_l or (head_disc_in_meta and bool(any_l))), (meta_r or (head_disc_in_meta and bool(any_r)))
 def _has_hand_pose(records: np.ndarray, bit: int, slot: int) -> bool:
     mask = (records["flags"] & np.uint32(bit)) != 0
     if not bool(np.any(mask)): return False
@@ -387,8 +396,9 @@ class SlimebinFeeder:
         lh = f(10, "LEFT_HAND", "LEFT_HAND", has_position=True, allow_reset=False, is_hmd=False) if pre.any_l_hand_conn else None
         rh = f(11, "RIGHT_HAND", "RIGHT_HAND", has_position=True, allow_reset=False, is_hmd=False) if pre.any_r_hand_conn else None
         imu_s, imu_r, skel_l, unass, raw_b = [], [], [head], [], []
-        if lh is not None: (skel_l if pre.meta_l_hand_conn else unass).append(lh)
-        if rh is not None: (skel_l if pre.meta_r_hand_conn else unass).append(rh)
+        lh_skel, rh_skel = resolve_meta_hand_conn(self.recording.meta, pre.any_l_hand_conn, pre.any_r_hand_conn)
+        if lh is not None: (skel_l if lh_skel else unass).append(lh)
+        if rh is not None: (skel_l if rh_skel else unass).append(rh)
         for j in range(N_IMU):
             ts = f(1 + j, f"SKEL_{IMU_NAMES[j]}", IMU_NAMES[j], has_position=False, allow_reset=False, is_hmd=False)
             tr = f(101 + j, f"RAW_{IMU_NAMES[j]}", IMU_NAMES[j], has_position=False, allow_reset=True, is_hmd=False)
@@ -938,5 +948,5 @@ __all__ = [
     "OUT_U8_ENABLED", "OUT_U8_EVER_SHIFT", "OUT_U8_EVER_SWAP", "OUT_U8_LEN", "OUT_U8_PREV_SLIP_BASE",
     "RST_TYPE_FULL", "RST_TYPE_MOUNTING", "RST_TYPE_YAW",
     "SB_I64_F_END", "SB_I64_F_START", "SB_I64_LAYOUT", "SB_I64_LEN", "SB_I64_N_FRAMES", "SB_I64_N_RESETS", "SB_I64_SEG_RC_BASE", "SB_I64_SEG_RC_LEN", "SB_I64_T0_NS",
-    "SlimebinArrays", "allocate_live_pose_out", "build_slimebin_arrays", "encode_reset_type", "extract_computed_leg_pos_row_njit", "extract_dump_bones_row_njit", "lookup_seg_psi_njit", "mul_quat_wxyz3_s", "norm_wxyz_f32_s", "tick_ns_s", "write_live_pose_bulk",
+    "SlimebinArrays", "allocate_live_pose_out", "build_slimebin_arrays", "encode_reset_type", "extract_computed_leg_pos_row_njit", "extract_dump_bones_row_njit", "lookup_seg_psi_njit", "mul_quat_wxyz3_s", "norm_wxyz_f32_s", "resolve_meta_hand_conn", "tick_ns_s", "write_live_pose_bulk",
 ]

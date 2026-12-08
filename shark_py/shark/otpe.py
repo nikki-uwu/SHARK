@@ -149,7 +149,7 @@ M4A_COS_THRESH = 0.70
 ) = range(21)
 OTPE_F64_LEN = 21
 
-# Scalar array indices for OtpeState.i64 (length 26)
+# Scalar array indices for OtpeState.i64 (length 27)
 (
     I_N_UPDATES,
     I_USABLE_MASK,
@@ -177,8 +177,9 @@ OTPE_F64_LEN = 21
     I_LAST_M4A_SEQ,
     I_PENDING_BG_REANCHOR_MASK,
     I_M4A_REANCHOR_COUNT,
-) = range(26)
-OTPE_I64_LEN = 26
+    I_AUTOCAL_VERIFIED_MASK,
+) = range(27)
+OTPE_I64_LEN = 27
 
 # Scalar array indices for OtpeState.u8 (length 9)
 (
@@ -274,7 +275,7 @@ EDGE_CHILD = np.array([ed.child for ed in ALL_EDGES], dtype=np.int32)
 class OtpeState(NamedTuple):
     """Compiled C-contiguous state container for OTPE (zero Python objects)."""
     f64: np.ndarray           # (21,) float64 - F_* scalar fields
-    i64: np.ndarray           # (26,) int64   - I_* scalar fields
+    i64: np.ndarray           # (27,) int64   - I_* scalar fields
     u8: np.ndarray            # (9,)  uint8   - U_* boolean/flag fields
     a_f: np.ndarray           # (27,) float64 - 9x3 filtered world accel
     k_f: np.ndarray           # (81,) float64 - 9x9 filtered d2R/dt2
@@ -302,7 +303,7 @@ class OtpeState(NamedTuple):
     u_arm_online: np.ndarray  # (2, 6)  float64 - cold heading arm online
     u_arm: np.ndarray         # (2, 6)  float64 - cold heading arm estimate
     arm_gr: np.ndarray        # (2, 43) float64 - cold arm Gram(36)+RHS(6)+wdt(1)
-    edge_f: np.ndarray        # (14, 9) float64 - EF_* per-edge floats
+    edge_f: np.ndarray        # (15, 9) float64 - EF_* per-edge floats
     edge_min_eig: np.ndarray  # (9,)    float64 - fused per-edge min eigenvalue
     edge_b: np.ndarray        # (6, 9)  bool_   - EB_* per-edge flags
     slip_bad: np.ndarray      # (9,)    int32   - consecutive bad slip bouts
@@ -1725,6 +1726,10 @@ def _otpe_step_packed_core_njit(
             if kmn < TORSO_CO_MOVE_K_MIN or kmx < TORSO_K_FROB_MIN:
                 continue
             snr_w = _clamp_s((kmx - TORSO_K_FROB_MIN) / (TORSO_K_FROB_FULL - TORSO_K_FROB_MIN), 0.0, 1.0) ** 2
+        elif (not lck_e) and eb[EB_VER, e] and (e == 0 or e == 1 or e == 8):
+            if kmn < TORSO_CO_MOVE_K_MIN or kmx < _BATCH_MIN_K_FROB:
+                continue
+            snr_w = 1.0
         else:
             if kmx < MIN_EDGE_K_FROB or (2 <= e <= 5 and kc < MIN_EDGE_K_FROB):
                 continue
@@ -2777,6 +2782,8 @@ def otpe_reset_mounting_or_full_njit(
     had_c = otpe.u8[U_HAS_CLEAN_RESET] != 0
     otpe.u8[U_HAS_CLEAN_RESET] = 1
     sci = otpe.i64
+    vmask = int(sci[I_AUTOCAL_VERIFIED_MASK])
+    sci[I_AUTOCAL_VERIFIED_MASK] = 0
     sci[I_MOUNT_EPOCH] += 1
     sci[I_LAST_BG_SEQ] = -1
     sci[I_BG_HAS_CACHE] = 0
@@ -2866,7 +2873,6 @@ def otpe_reset_mounting_or_full_njit(
             otpe.gram[e, :] = 0.0
             otpe.rhs[e, :] = 0.0
             ef[EF_WDT, e] = 0.0
-            eb[EB_VLOCK, e] = False
             _clear_bout_yaw_njit(otpe, e)
             if e == 6 or e == 7:
                 otpe.arm_gr[e - 6, :] = 0.0
@@ -2876,13 +2882,34 @@ def otpe_reset_mounting_or_full_njit(
                 otpe.u_online_hat[e, i] = v
             ef[EF_LAM, e] = WARM_LAMBDA
             eb[EB_GREEN, e] = True
-            eb[EB_VER, e] = True
+            ver_edge = ((vmask & (1 << e)) != 0) and (max(dp, dc) <= MOUNT_ROT_APPLY_MIN_DEG)
+            if ver_edge:
+                eb[EB_VER, e] = False
+                eb[EB_VLOCK, e] = True
+                eb[EB_SLIP, e] = False
+                otpe.slip_bad[e] = 0
+                ef[EF_SCLK, e] = -SLIP_BOUT_SEP_S
+            else:
+                eb[EB_VLOCK, e] = False
+                eb[EB_VER, e] = True
             me_val = max(ef[EF_ONEIG, e], _g_eig(e))
             ef[EF_ONEIG, e] = me_val
             otpe.edge_min_eig[e] = me_val
             ef[EF_STAB, e] = 0.0
         else:
             _reset_edge_njit(otpe, e)
+
+    if vmask != 0:
+        all_ver_lck = True
+        any_act = False
+        for e in range(9):
+            if otpe_is_edge_active_njit(otpe, e):
+                any_act = True
+                if not (eb[EB_GREEN, e] and (not eb[EB_VER, e]) and eb[EB_VLOCK, e]):
+                    all_ver_lck = False
+                    break
+        if any_act and all_ver_lck:
+            sci[I_LOCKED_GREEN] = 1
 
     ch_d = otpe.mnt_ddeg[2] if otpe.mnt_dok[2] else 0.0
     if any_tr:
@@ -2947,6 +2974,7 @@ def otpe_reset_cold_njit(
     sci[I_HIST_COUNT] = 0
     sci[I_HIST_WRITE] = 0
     sci[I_LOCKED_GREEN] = 0
+    sci[I_AUTOCAL_VERIFIED_MASK] = 0
     sci[I_PERSISTED] = 0
     sci[I_LOGGED_REJ] = 0
     sci[I_BG_HAS_CACHE] = 0
@@ -3817,6 +3845,8 @@ class OnlineTrackerPositionEstimator:
             _clear_bout_yaw_njit(s, e)
         self.warm_started = cnt > 0
         self._lambda_prior = WARM_LAMBDA if cnt > 0 else COLD_LAMBDA
+        s.i64[I_LOCKED_GREEN] = 0
+        s.i64[I_AUTOCAL_VERIFIED_MASK] = 0
         _clear_m4a_state_njit(s)
         s.i64[I_ONLINE_STRAP_VER] += 1
         _pub_snap(s)
@@ -3838,16 +3868,24 @@ class OnlineTrackerPositionEstimator:
         strap_gamma: Optional[Sequence[float]] = None,
         skeleton: Optional[HumanSkeleton] = None,
         allow_keep_mask: Optional[Sequence[bool]] = None,
+        verified_mask: int = 0,
+        shifted_mask: int = 0,
     ) -> int:
-        """Load per-edge guarded warm-start offsets, optionally gated by Wave 3 strap_gamma.
+        """Load per-edge guarded warm-start offsets, optionally gated by Wave 3 strap_gamma & Rao fit masks.
 
-        When strap_gamma is provided, any edge that is already GREEN or warm-trusted in OTPE
-        with strap_gamma[e] < STRAP_GAMMA_OVERWRITE_THRESH (0.65) keeps its existing learned
-        strap (transported by R_new^-1 * R_old when skeleton is supplied) and arms edgeVerifying
-        instead of being overwritten by a weak Auto-Mount solve.
+        When strap_gamma is provided:
+        - Edges in shifted_mask (and not in verified_mask) reject stale priors and reset cold.
+        - Edges in verified_mask load u_resolved (or transported trusted prior), lock GREEN with
+          EB_VER=False / EB_VLOCK=True, and latch into I_AUTOCAL_VERIFIED_MASK for one-shot preservation
+          across the immediately following on_mounting_reset().
+        - Other trusted edges with strap_gamma[e] < STRAP_GAMMA_OVERWRITE_THRESH (0.65) keep their
+          existing learned strap (transported by R_new^-1 * R_old when skeleton has mounted R_right)
+          and arm edgeVerifying instead of being overwritten by a weak Auto-Mount solve.
         """
         saved_map = saved if saved is not None else {}
-        if strap_gamma is None:
+        v_mask_in = int(verified_mask)
+        s_mask_in = int(shifted_mask)
+        if strap_gamma is None and v_mask_in == 0 and s_mask_in == 0:
             ok = [
                 bool(
                     (v := saved_map.get(ed.name)) is not None
@@ -3874,6 +3912,7 @@ class OnlineTrackerPositionEstimator:
         a6 = np.empty(6, dtype=np.float64)
         cnt = 0
         any_kept = False
+        latched_vmask = 0
 
         for ed in ALL_EDGES:
             e = ed.index
@@ -3881,7 +3920,64 @@ class OnlineTrackerPositionEstimator:
             cs = int(EDGE_CHILD[e])
             was_trusted = bool(eb[EB_GREEN, e] or eb[EB_WARM, e])
             can_keep = bool(allow_keep_mask[e]) if (allow_keep_mask is not None and e < len(allow_keep_mask)) else True
-            gam_e = float(strap_gamma[e]) if (e < len(strap_gamma) and math.isfinite(float(strap_gamma[e]))) else 0.0
+            gam_e = (
+                float(strap_gamma[e])
+                if (strap_gamma is not None and e < len(strap_gamma) and math.isfinite(float(strap_gamma[e])))
+                else 0.0
+            )
+            is_ver = bool(v_mask_in & (1 << e))
+            is_shf = bool(s_mask_in & (1 << e)) and (not is_ver)
+
+            if is_shf:
+                _reset_edge_njit(s, e)
+                continue
+
+            if is_ver:
+                v_cand = saved_map.get(ed.name)
+                ok_ver = False
+                if v_cand is not None and len(v_cand) == 6:
+                    fv_v = [float(v_cand[i]) for i in range(6)]
+                    if _valid_geom(e, *fv_v) and self._within_nom(e, fv_v):
+                        t6[:] = fv_v
+                        ok_ver = True
+                if (not ok_ver) and was_trusted and can_keep:
+                    dp = float(s.mnt_ddeg[ps]) if (skeleton is not None and s.mnt_dok[ps]) else 0.0
+                    dc = float(s.mnt_ddeg[cs]) if (skeleton is not None and s.mnt_dok[cs]) else 0.0
+                    if max(dp, dc) <= MOUNT_ROT_APPLY_MIN_DEG:
+                        t6[:] = s.u_hat[e, :]
+                        ok_ver = bool(_valid_geom(e, float(t6[0]), float(t6[1]), float(t6[2]), float(t6[3]), float(t6[4]), float(t6[5])))
+                    elif max(dp, dc) <= MOUNT_ROT_INVALIDATE_DEG:
+                        _rot6_njit(s.mnt_dm9, s.u_hat[e], dp, dc, ps, cs, t6)
+                        ok_ver = bool(
+                            _valid_geom(e, float(t6[0]), float(t6[1]), float(t6[2]), float(t6[3]), float(t6[4]), float(t6[5]))
+                            and self._within_nom(e, t6)
+                        )
+                if ok_ver:
+                    any_kept = True
+                    cnt += 1
+                    latched_vmask |= 1 << e
+                    s.u_prior[e, :] = s.u_online_hat[e, :] = s.u_hat[e, :] = t6[:]
+                    if e in (6, 7):
+                        ai = e - 6
+                        s.u_arm_online[ai, :] = s.u_arm[ai, :] = t6[:]
+                        s.arm_gr[ai, :] = 0.0
+                    s.gram[e, :] = 0.0
+                    s.rhs[e, :] = 0.0
+                    ef[EF_WDT, e] = 0.0
+                    ef[EF_LAM, e] = WARM_LAMBDA
+                    ef[EF_STAB, e] = 0.0
+                    me_val = max(float(ef[EF_ONEIG, e]), _g_eig(e))
+                    ef[EF_ONEIG, e] = me_val
+                    s.edge_min_eig[e] = me_val
+                    eb[EB_WARM, e] = True
+                    eb[EB_GREEN, e] = True
+                    eb[EB_VER, e] = False
+                    eb[EB_VLOCK, e] = True
+                    eb[EB_SLIP, e] = False
+                    s.slip_bad[e] = 0
+                    ef[EF_SCLK, e] = -SLIP_BOUT_SEP_S
+                    _clear_bout_yaw_njit(s, e)
+                    continue
 
             kept = False
             if was_trusted and can_keep and gam_e < STRAP_GAMMA_OVERWRITE_THRESH:
@@ -3958,6 +4054,20 @@ class OnlineTrackerPositionEstimator:
             eb[EB_VER, e] = False
             eb[EB_VLOCK, e] = False
             _clear_bout_yaw_njit(s, e)
+
+        s.i64[I_AUTOCAL_VERIFIED_MASK] = latched_vmask
+        if latched_vmask != 0:
+            all_ver_lck = True
+            any_act = False
+            for e in range(9):
+                if otpe_is_edge_active_njit(s, e):
+                    any_act = True
+                    if not (eb[EB_GREEN, e] and (not eb[EB_VER, e]) and eb[EB_VLOCK, e]):
+                        all_ver_lck = False
+                        break
+            s.i64[I_LOCKED_GREEN] = 1 if (any_act and all_ver_lck) else 0
+        else:
+            s.i64[I_LOCKED_GREEN] = 0
 
         if skeleton is not None:
             ch_d = float(s.mnt_ddeg[2]) if s.mnt_dok[2] else 0.0
@@ -4096,12 +4206,22 @@ class OnlineTrackerPositionEstimator:
                 self._upd_emnt[k, :] = (1.0, 0.0, 0.0, 0.0)
         return has_core, sep_w, has_la, has_ra
 
+    def _mask_unmounted_slots(self, skeleton: HumanSkeleton) -> None:
+        has_clean = bool(self.state.u8[U_HAS_CLEAN_RESET] != 0)
+        for k in range(9):
+            if self._upd_present[k] != 0:
+                tr = self._rslot(skeleton, k)
+                if tr is None or ((not has_clean) and (not bool(getattr(tr, "has_reset_applied", False)))):
+                    self._upd_present[k] = 0
+                    self._upd_emnt[k, :] = (1.0, 0.0, 0.0, 0.0)
+
     def capture_slot_mount_rot_fix(self, slot: int, tr: Tracker) -> None:
         self._tmp_q4[:] = self._eff_mq(tr)
         _capture_slot_mnt_njit(self.state, slot, self._tmp_q4)
 
     def capture_current_mount_rot_fix(self, skeleton: HumanSkeleton) -> None:
         self._extract_skel_mount_info(skeleton)
+        self._mask_unmounted_slots(skeleton)
         otpe_capture_mount_rot_fix_njit(self.state, self._upd_present, self._upd_emnt)
 
     def compute_mount_rot_fix_deltas(self, skeleton: HumanSkeleton) -> None:
@@ -4125,6 +4245,7 @@ class OnlineTrackerPositionEstimator:
     def reset_cold(self, skeleton: Optional[HumanSkeleton] = None) -> None:
         if skeleton is not None:
             has_core, sep_w, has_la, has_ra = self._extract_skel_mount_info(skeleton)
+            self._mask_unmounted_slots(skeleton)
             otpe_reset_cold_njit(
                 self.state, True, self._upd_off21, has_core, sep_w, has_la, has_ra, self._upd_present, self._upd_emnt
             )
@@ -4572,6 +4693,7 @@ __all__ = [
     "I_COM_VALID",
     "I_HAS_ANC",
     "I_HAS_PREV_OMG",
+    "I_AUTOCAL_VERIFIED_MASK",
     "I_HIST_COUNT",
     "I_HIST_WRITE",
     "I_HMD_INIT",
@@ -4730,7 +4852,7 @@ from shark_py.shark.seam_abi import (
 def _otpe_cfunc_entry(ptrs, iargs, fargs):
     otpe = OtpeState(
         _seam_carray(_seam_i2p(ptrs[0]), (21,), np.float64),
-        _seam_carray(_seam_i2p(ptrs[1]), (26,), np.int64),
+        _seam_carray(_seam_i2p(ptrs[1]), (27,), np.int64),
         _seam_carray(_seam_i2p(ptrs[2]), (9,), np.uint8),
         _seam_carray(_seam_i2p(ptrs[3]), (27,), np.float64),
         _seam_carray(_seam_i2p(ptrs[4]), (81,), np.float64),

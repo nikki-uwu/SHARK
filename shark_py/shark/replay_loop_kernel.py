@@ -18,6 +18,7 @@ from shark_py.io.slimebin_feeder import (
     HR_FLAG_HMD_CONN as _HR_HMD_CONN,
     HR_FLAG_IMU_CONN_BASE as _HR_IMU_BASE,
     HR_FLAG_L_HAND_CONN as _HR_LH_CONN,
+    HR_FLAG_PAUSE_TRACKING as _HR_PAUSE,
     HR_FLAG_R_HAND_CONN as _HR_RH_CONN,
     LIVE_FLAG_EDGE_GREEN_BASE as _LF_EGREEN_BASE,
     LIVE_FLAG_EDGE_SLIP_BASE as _LF_ESLIP_BASE,
@@ -84,6 +85,7 @@ from shark_py.shark.front_end_signal_bus import (
 from shark_py.shark.posture_and_standing import (
     PS_F_Y_STAND as _PS_F_Y_STAND,
     PS_I_STEP_SEQ as _PS_I_SEQ,
+    PS_U_UPRIGHT_AHR as _PS_U_UPRIGHT_AHR,
     PS_U_Y_STAND_VALID as _PS_U_Y_VALID,
     PostureState,
     posture_on_pause_or_recenter_njit as _ps_pause_rec_njit,
@@ -304,6 +306,7 @@ EVT_BGREF_APPLY: int = 4
 EVT_SWAP_EVAL: int = 5
 EVT_RECENTER_SYNC: int = 7
 EVT_POLARITY_CHANGED: int = 8
+EVT_PAUSE_CHANGE: int = 9
 
 PHASE_START: int = 0
 PHASE_POST_RECENTER_SYNC: int = 1
@@ -324,6 +327,7 @@ CFG_I_ASYNC_SWAP: int = 7
 CFG_I_RUN_SA: int = 8
 CFG_I_SKEL_HAS_LH: int = 10
 CFG_I_SKEL_HAS_RH: int = 11
+CFG_I_SHARK_EN: int = 12
 CFG_I_LEN: int = 16
 
 CFG_F_BG_STRIDE_S: int = 0
@@ -678,9 +682,12 @@ def _step_hrg_njit(
     return rec_ev
 
 
+_AHR_U_HAS_WAIST: int = 2  # AHR_U_HAS_WAIST index (local constant to keep seam_abi.py untouched)
+
+
 @_njit(nogil=True, cache=True)
 def _step_ahr_ingest_njit(
-    ahr, otpe, trk: TrackerSoA, sd, pause_trk: bool,
+    ahr, otpe, trk: TrackerSoA, sd, ps: PostureState, pause_trk: bool,
     now_ns: int, f: int, is_6t: bool, skel_has_lh: bool, skel_has_rh: bool,
     tick_fm: int, run_i64: np.ndarray, seam_addrs: np.ndarray, seam_ptrs: SeamPtrs,
     use_ps: bool,
@@ -694,7 +701,10 @@ def _step_ahr_ingest_njit(
     hip_l = (trk.flags[0] & np.uint8(_TF_SEND)) != 0
     waist_l = (not is_6t) and ((trk.flags[1] & np.uint8(_TF_SEND)) != 0)
     hw = hip_l and waist_l
-    pel_src = 0 if hip_l else (1 if waist_l else 0)
+    ps_non_up = (ps.u8[_PS_U_UPRIGHT_AHR] == 0) if use_ps else False
+    if (not hw) and (not is_6t) and waist_l and (trk.last_ns[0] > 0) and (ahr.u8[_AHR_U_COUP_PP] != 0) and ps_non_up:
+        hw = True
+    pel_src = 0 if (hip_l or hw) else (1 if waist_l else 0)
     hl = (not is_6t) and ((trk.flags[7] & np.uint8(_TF_SEND)) != 0) and ((trk.flags[7] & np.uint8(_TF_NEED_RST)) == 0)
     hr = (not is_6t) and ((trk.flags[8] & np.uint8(_TF_SEND)) != 0) and ((trk.flags[8] & np.uint8(_TF_NEED_RST)) == 0)
     head_valid = (tick_fm & (1 << 10)) != 0
@@ -751,7 +761,7 @@ def _step_ahr_ingest_njit(
     if (fl & _AHR_FL_RUN_SD) != 0:
         ia[0] = _SD_OP_STEP
         ia[1] = 1 if ((fl & _AHR_FL_IN_SD) != 0) else 0
-        ia[2] = 1 if hw else 0
+        ia[2] = 1 if (ahr.u8[_AHR_U_HAS_WAIST] != 0) else 0
         ia[3] = 1 if hl else 0
         ia[4] = 1 if hr else 0
         ia[5] = opt_mask
@@ -1485,6 +1495,7 @@ def _write_pose_njit(
     skel: SkeletonState, otpe, ahr, om_yc7: np.ndarray, out: LivePoseOutArrays, oi: int, f: int,
     rc: int, t_s: float, n_green: int, leg_blend: float, run_i64: np.ndarray,
     seam_addrs: np.ndarray, seam_ptrs: SeamPtrs,
+    shark_en: bool = True,
 ) -> None:
     out.t_s[oi] = t_s
     out.frame_idx[oi] = np.int32(f)
@@ -1493,18 +1504,22 @@ def _write_pose_njit(
     _extract_legs_row_njit(skel.comp_pos, skel.bone_tail, _LEG_FB_IDX, out.computed_leg_pos, oi)
     ia = seam_ptrs.iargs
     fa = seam_ptrs.fargs
-    ia[0] = _AHR_OP_COMB_TGT_9
-    _call_seam(seam_addrs[_SEAM_AHR], seam_ptrs.ahr.ctypes.data, ia.ctypes.data, fa.ctypes.data)
+    if shark_en:
+        ia[0] = _AHR_OP_COMB_TGT_9
+        _call_seam(seam_addrs[_SEAM_AHR], seam_ptrs.ahr.ctypes.data, ia.ctypes.data, fa.ctypes.data)
     for k in range(9):
         app_deg = ahr.applied_deg[k]
-        if k < 7:
+        tgt_deg = fa[k] if shark_en else 0.0
+        if shark_en and k < 7:
             yc = om_yc7[k]
             if yc != 0.0:
-                app_deg = _wrap_deg_s(app_deg + yc * RAD_TO_DEG)
+                yc_deg = yc * RAD_TO_DEG
+                app_deg = _wrap_deg_s(app_deg + yc_deg)
+                tgt_deg = _wrap_deg_s(tgt_deg + yc_deg)
         out.applied_yaw_deg[oi, k] = np.float32(app_deg)
-        out.target_yaw_deg[oi, k] = np.float32(fa[k])
-        out.edge_min_eig[oi, k] = np.float32(otpe.edge_f[_OT_EF_SNAP_MEIG, k] if _edge_active_s(otpe, k) else 0.0)
-        out.svf_node_info[oi, k] = np.float32(ahr.svf_ni[k])
+        out.target_yaw_deg[oi, k] = np.float32(tgt_deg)
+        out.edge_min_eig[oi, k] = np.float32(otpe.edge_f[_OT_EF_SNAP_MEIG, k] if (shark_en and _edge_active_s(otpe, k)) else 0.0)
+        out.svf_node_info[oi, k] = np.float32(ahr.svf_ni[k] if shark_en else 0.0)
     for e in range(8):
         for c in range(6):
             out.u_hat_live[oi, e, c] = np.float32(otpe.u_hat[e, c])
@@ -1629,6 +1644,7 @@ def step_chunk_njit(
     run_sa = cfg_i64[CFG_I_RUN_SA] != 0
     skel_has_lh = cfg_i64[CFG_I_SKEL_HAS_LH] != 0
     skel_has_rh = cfg_i64[CFG_I_SKEL_HAS_RH] != 0
+    shark_en = cfg_i64[CFG_I_SHARK_EN] != 0
     bg_stride_s = cfg_f64[CFG_F_BG_STRIDE_S]
     t0_ns = sb.meta_i64[_SB_T0_NS]
     cos_psi = run_f64[RUN_F_COS_PSI_BASE : RUN_F_COS_PSI_BASE + 9]
@@ -1669,6 +1685,15 @@ def step_chunk_njit(
                 dt_s = t_s - out.out_f64[_OF_LAST_T]
                 if dt_s < 0.0:
                     dt_s = 0.0
+            rec_pause = 1 if (int(flags) & _HR_PAUSE) != 0 else 0
+            cur_skel_pause = 1 if (skel.u8[_SK_U_PAUSE] != 0) else 0
+            if rec_pause != cur_skel_pause:
+                run_i64[RUN_I_CUR_F] = f
+                run_i64[RUN_I_CUR_RC] = rc
+                run_i64[RUN_I_CUR_NOW_NS] = now_ns
+                run_i64[RUN_I_CUR_FLAGS] = int(flags)
+                run_f64[RUN_F_CUR_T_S] = t_s
+                return EVT_PAUSE_CHANGE, f
             out.out_i64[_OI_REPLAYED] = replayed + 1
             out.out_f64[_OF_LAST_T] = t_s
             out.out_i64[_OI_LAST_NS] = now_ns
@@ -1685,49 +1710,53 @@ def step_chunk_njit(
             run_i64[RUN_I_TICK_FRESH_MASK] = tick_fm
             run_f64[RUN_F_CUR_HMD_AGE] = hmd_age
             run_i64[RUN_I_FEED_CALLS] += 1
-            if run_sa:
-                _sa_step_njit(sa, trk, skel, 0, dt_s)
-            was_stab = hrg.u8[_HRG_U_STAB] != 0
-            rec_ev = _step_hrg_njit(hrg, trk, out, f, now_ns, t_s, is_6t, tick_fm, run_i64, run_f64)
-            if rec_ev == 1:
-                if bg_en and run_i64[RUN_I_BG_IN_FLIGHT] != 0:
-                    run_i64[RUN_I_RESUME_PHASE] = PHASE_POST_RECENTER_SYNC
-                    return EVT_RECENTER_SYNC, f
-                _feb_reset_cont_njit(feb)
-                _ps_pause_rec_njit(ps)
-                _ap_full_reset_njit(ap)
-                ia[0] = _OTPE_OP_RESET_YAW; fa[0] = _HRG_RET_DEB
-                _call_seam(seam_addrs[_SEAM_OTPE], seam_ptrs.otpe.ctypes.data, ia.ctypes.data, fa.ctypes.data)
-                ia[0] = _AHR_OP_ON_RECENTER
-                _call_seam(seam_addrs[_SEAM_AHR], seam_ptrs.ahr.ctypes.data, ia.ctypes.data, fa.ctypes.data)
-                _sh_reset_recenter_njit(sh)
-                if bg_en:
-                    ia[0] = _BG_OP_ON_RECENTER
-                    _call_seam(seam_addrs[_SEAM_BG], seam_ptrs.bg.ctypes.data, ia.ctypes.data, fa.ctypes.data)
-                ia[0] = _K9_OP_ON_RECENTER
-                _call_seam(seam_addrs[_SEAM_K9], seam_ptrs.k9.ctypes.data, ia.ctypes.data, fa.ctypes.data)
-                ia[0] = _OM_OP_PAUSE
-                _call_seam(seam_addrs[_SEAM_OM], seam_ptrs.om.ctypes.data, ia.ctypes.data, fa.ctypes.data)
-            elif rec_ev != 0 and not was_stab:
-                _feb_reset_cont_njit(feb)
-                _ps_pause_rec_njit(ps)
-                _ap_pause_njit(ap)
-                ia[0] = _OTPE_OP_RESET_YAW; fa[0] = _HRG_RET_DEB
-                _call_seam(seam_addrs[_SEAM_OTPE], seam_ptrs.otpe.ctypes.data, ia.ctypes.data, fa.ctypes.data)
-                ia[0] = _K9_OP_ON_RECENTER
-                _call_seam(seam_addrs[_SEAM_K9], seam_ptrs.k9.ctypes.data, ia.ctypes.data, fa.ctypes.data)
-                ia[0] = _OM_OP_PAUSE
-                _call_seam(seam_addrs[_SEAM_OM], seam_ptrs.om.ctypes.data, ia.ctypes.data, fa.ctypes.data)
-            elif (hrg.u8[_HRG_U_STAB] != 0) and not was_stab:
-                _feb_reset_cont_njit(feb)
-                _ps_pause_rec_njit(ps)
-                _ap_pause_njit(ap)
-                ia[0] = _K9_OP_ON_RECENTER
-                _call_seam(seam_addrs[_SEAM_K9], seam_ptrs.k9.ctypes.data, ia.ctypes.data, fa.ctypes.data)
-                ia[0] = _OM_OP_PAUSE
-                _call_seam(seam_addrs[_SEAM_OM], seam_ptrs.om.ctypes.data, ia.ctypes.data, fa.ctypes.data)
-            stab = hrg.u8[_HRG_U_STAB] != 0
-            if bg_en:
+            if skel.u8[_SK_U_PAUSE] == 0:
+                if run_sa:
+                    _sa_step_njit(sa, trk, skel, 0, dt_s)
+                was_stab = hrg.u8[_HRG_U_STAB] != 0
+                rec_ev = _step_hrg_njit(hrg, trk, out, f, now_ns, t_s, is_6t, tick_fm, run_i64, run_f64)
+                if shark_en:
+                    if rec_ev == 1:
+                        if bg_en and run_i64[RUN_I_BG_IN_FLIGHT] != 0:
+                            run_i64[RUN_I_RESUME_PHASE] = PHASE_POST_RECENTER_SYNC
+                            return EVT_RECENTER_SYNC, f
+                        _feb_reset_cont_njit(feb)
+                        _ps_pause_rec_njit(ps)
+                        _ap_full_reset_njit(ap)
+                        ia[0] = _OTPE_OP_RESET_YAW; fa[0] = _HRG_RET_DEB
+                        _call_seam(seam_addrs[_SEAM_OTPE], seam_ptrs.otpe.ctypes.data, ia.ctypes.data, fa.ctypes.data)
+                        ia[0] = _AHR_OP_ON_RECENTER
+                        _call_seam(seam_addrs[_SEAM_AHR], seam_ptrs.ahr.ctypes.data, ia.ctypes.data, fa.ctypes.data)
+                        _sh_reset_recenter_njit(sh)
+                        if bg_en:
+                            ia[0] = _BG_OP_ON_RECENTER
+                            _call_seam(seam_addrs[_SEAM_BG], seam_ptrs.bg.ctypes.data, ia.ctypes.data, fa.ctypes.data)
+                        ia[0] = _K9_OP_ON_RECENTER
+                        _call_seam(seam_addrs[_SEAM_K9], seam_ptrs.k9.ctypes.data, ia.ctypes.data, fa.ctypes.data)
+                        ia[0] = _OM_OP_PAUSE
+                        _call_seam(seam_addrs[_SEAM_OM], seam_ptrs.om.ctypes.data, ia.ctypes.data, fa.ctypes.data)
+                    elif rec_ev != 0 and not was_stab:
+                        _feb_reset_cont_njit(feb)
+                        _ps_pause_rec_njit(ps)
+                        _ap_pause_njit(ap)
+                        ia[0] = _OTPE_OP_RESET_YAW; fa[0] = _HRG_RET_DEB
+                        _call_seam(seam_addrs[_SEAM_OTPE], seam_ptrs.otpe.ctypes.data, ia.ctypes.data, fa.ctypes.data)
+                        ia[0] = _K9_OP_ON_RECENTER
+                        _call_seam(seam_addrs[_SEAM_K9], seam_ptrs.k9.ctypes.data, ia.ctypes.data, fa.ctypes.data)
+                        ia[0] = _OM_OP_PAUSE
+                        _call_seam(seam_addrs[_SEAM_OM], seam_ptrs.om.ctypes.data, ia.ctypes.data, fa.ctypes.data)
+                    elif (hrg.u8[_HRG_U_STAB] != 0) and not was_stab:
+                        _feb_reset_cont_njit(feb)
+                        _ps_pause_rec_njit(ps)
+                        _ap_pause_njit(ap)
+                        ia[0] = _K9_OP_ON_RECENTER
+                        _call_seam(seam_addrs[_SEAM_K9], seam_ptrs.k9.ctypes.data, ia.ctypes.data, fa.ctypes.data)
+                        ia[0] = _OM_OP_PAUSE
+                        _call_seam(seam_addrs[_SEAM_OM], seam_ptrs.om.ctypes.data, ia.ctypes.data, fa.ctypes.data)
+                stab = hrg.u8[_HRG_U_STAB] != 0
+            else:
+                stab = False
+            if shark_en and bg_en:
                 ia[0] = _BG_OP_SET_STAB_PAUSE
                 ia[1] = 1 if stab else 0
                 ia[2] = 1 if (skel.u8[_SK_U_PAUSE] != 0) else 0
@@ -1768,7 +1797,7 @@ def step_chunk_njit(
 
         stab = run_i64[RUN_I_CUR_STAB] != 0
 
-        if phase <= PHASE_START:
+        if shark_en and phase <= PHASE_START:
             cur_pause = 1 if (skel.u8[_SK_U_PAUSE] != 0) else 0
             if cur_pause != int(run_i64[RUN_I_PREV_PAUSE]):
                 _feb_reset_cont_njit(feb)
@@ -1908,8 +1937,8 @@ def step_chunk_njit(
                                 run_i64[RUN_I_RESUME_PHASE] = PHASE_POST_POLARITY_CHANGED
                                 return EVT_POLARITY_CHANGED, f
 
-        if phase <= PHASE_POST_POLARITY_CHANGED:
-            if not stab:
+        if shark_en and phase <= PHASE_POST_POLARITY_CHANGED:
+            if (not stab) and (skel.u8[_SK_U_PAUSE] == 0):
                 sdt = run_f64[RUN_F_CUR_SDT_S]
                 ph = trk.pos[_SL_HEAD]
                 qh = trk.rot[_SL_HEAD]
@@ -1934,7 +1963,7 @@ def step_chunk_njit(
                 _call_seam(seam_addrs[_SEAM_OTPE], seam_ptrs.otpe.ctypes.data, ia.ctypes.data, fa.ctypes.data)
                 run_i64[RUN_I_OTPE_CALLS] += 1
                 _step_ahr_ingest_njit(
-                    ahr, otpe, trk, sd, skel.u8[_SK_U_PAUSE] != 0, now_ns, f, is_6t, skel_has_lh,
+                    ahr, otpe, trk, sd, ps, skel.u8[_SK_U_PAUSE] != 0, now_ns, f, is_6t, skel_has_lh,
                     skel_has_rh, tick_fm, run_i64, seam_addrs, seam_ptrs, use_ps,
                 )
                 run_i64[RUN_I_AH_INGEST_CALLS] += 1
@@ -1955,14 +1984,14 @@ def step_chunk_njit(
                         run_i64[RUN_I_RESUME_PHASE] = PHASE_POST_BGREF_TRIGGER
                         return EVT_BGREF_TRIGGER, f
 
-        if phase <= PHASE_POST_BGREF_TRIGGER:
-            if (not stab) and bg_en:
+        if shark_en and phase <= PHASE_POST_BGREF_TRIGGER:
+            if (not stab) and (skel.u8[_SK_U_PAUSE] == 0) and bg_en:
                 if run_i64[RUN_I_BG_HAS_PENDING] != 0 and now_ns >= int(run_i64[RUN_I_BG_PUBLISH_AT_NS]):
                     run_i64[RUN_I_RESUME_PHASE] = PHASE_POST_BGREF_APPLY
                     return EVT_BGREF_APPLY, f
 
-        if phase <= PHASE_POST_BGREF_APPLY:
-            if (not stab) and bg_en and bg.pub_u8[_BG_PU_VALID] != 0:
+        if shark_en and phase <= PHASE_POST_BGREF_APPLY:
+            if (not stab) and (skel.u8[_SK_U_PAUSE] == 0) and bg_en and bg.pub_u8[_BG_PU_VALID] != 0:
                 ia[0] = _OTPE_OP_APPLY_BGREF
                 ia[1] = 1
                 ia[2] = int(bg.pub_i64[_BG_PI_MEP])
@@ -1992,6 +2021,22 @@ def step_chunk_njit(
                     fa[0] = bg.pub_f64[_BG_PF_TPUB]
                     fa[1] = bg_sim_t
                     fa[2] = dt_s
+                    for e_me in range(9):
+                        fa[3 + e_me] = (
+                            otpe.edge_f[_OT_EF_SNAP_MEIG, e_me]
+                            if (otpe.edge_b[_OT_EB_GREEN, e_me] and (not otpe.edge_b[_OT_EB_SLIP, e_me]))
+                            else 0.0
+                        )
+                    has_om_yc = 0
+                    om_en_bg = om.u8[_OM_U_EN] != 0
+                    for _k in range(7):
+                        _yck = om.sf[_k, _OM_SF_YAW_COMP] if (om_en_bg and om.si[_k, _OM_SI_OPT] == 0) else 0.0
+                        if abs(_yck) > 1e-9:
+                            fa[12 + _k] = _yck
+                            has_om_yc = 1
+                        else:
+                            fa[12 + _k] = 0.0
+                    ia[6] = has_om_yc
                     _call_seam(seam_addrs[_SEAM_AHR], seam_ptrs.ahr.ctypes.data, ia.ctypes.data, fa.ctypes.data)
                     ia[0] = _OM_OP_APPLY_BGREF
                     ia[1] = 3
@@ -1999,7 +2044,7 @@ def step_chunk_njit(
                     fa[0] = dt_s
                     _call_seam(seam_addrs[_SEAM_OM], seam_ptrs.om.ctypes.data, ia.ctypes.data, fa.ctypes.data)
             _step_shift_njit(sh, trk, skel.u8[_SK_U_PAUSE] != 0, stab or hrg.u8[_HRG_U_LOST] != 0, now_ns, is_6t, tick_age12, tick_fm)
-            if not stab:
+            if (not stab) and (skel.u8[_SK_U_PAUSE] == 0):
                 _step_swap_ingest_njit(sw, trk, sb, f, now_ns, is_6t, async_swap, tick_fm)
                 if t_s >= run_f64[RUN_F_NEXT_SWAP_S]:
                     nsw = run_f64[RUN_F_NEXT_SWAP_S]
@@ -2009,8 +2054,8 @@ def step_chunk_njit(
                     run_i64[RUN_I_RESUME_PHASE] = PHASE_POST_SWAP_EVAL
                     return EVT_SWAP_EVAL, f
 
-        if phase <= PHASE_POST_SWAP_EVAL:
-            if t_s >= run_f64[RUN_F_NEXT_INFER_S]:
+        if shark_en and phase <= PHASE_POST_SWAP_EVAL:
+            if (skel.u8[_SK_U_PAUSE] == 0) and t_s >= run_f64[RUN_F_NEXT_INFER_S]:
                 ni = run_f64[RUN_F_NEXT_INFER_S]
                 while ni <= t_s:
                     ni += 3.5
@@ -2019,64 +2064,77 @@ def step_chunk_njit(
                 return EVT_AH_TINYORI, f
 
         pause_trk = skel.u8[_SK_U_PAUSE] != 0
-        _skel_update_transforms_njit(skel, trk)
-        ah_live = ahr.u8[_AHR_U_EN] != 0 and ahr.u8[_AHR_U_PCAL] == 0 and ahr.u8[_AHR_U_PTRK] == 0
-        om_en = om.u8[_OM_U_EN] != 0
-        om_yc_nz = False
-        for s in range(9):
-            v = ahr.applied_rad[s] if ah_live else 0.0
-            if s < 7:
-                yc = 0.0
-                if om_en and om.si[s, _OM_SI_OPT] == 0:
-                    raw_yc = om.sf[s, _OM_SF_YAW_COMP]
-                    if abs(raw_yc) > 1e-5:
-                        yc = raw_yc
-                        v += yc
-                        om_yc_nz = True
-                om_yc7[s] = yc
-            eff_yaw9[s] = v
         if not pause_trk:
-            ah_ok, om_ok, pres_m, ext_k, l_ctrl, r_ctrl = _apply_heading_mount_njit(skel, trk, seam_addrs, seam_ptrs)
-            damped = False
-            if k9.u8[_K9_U_EN] != 0:
-                damped = _step_k9_pose_njit(
-                    skel, trk, k9, now_ns, stab, pres_m, ext_k, l_ctrl, r_ctrl,
-                    ah_live or om_yc_nz, eff_yaw9, bool(otpe.edge_b[_OT_EB_GREEN, 8]),
-                    tick_fm, seam_addrs, seam_ptrs,
+            _skel_update_transforms_njit(skel, trk)
+        if shark_en:
+            ah_live = ahr.u8[_AHR_U_EN] != 0 and ahr.u8[_AHR_U_PCAL] == 0 and ahr.u8[_AHR_U_PTRK] == 0
+            om_en = om.u8[_OM_U_EN] != 0
+            om_yc_nz = False
+            for s in range(9):
+                v = ahr.applied_rad[s] if ah_live else 0.0
+                if s < 7:
+                    yc = 0.0
+                    if om_en and om.si[s, _OM_SI_OPT] == 0:
+                        raw_yc = om.sf[s, _OM_SF_YAW_COMP]
+                        if abs(raw_yc) > 1e-5:
+                            yc = raw_yc
+                            v += yc
+                            om_yc_nz = True
+                    om_yc7[s] = yc
+                eff_yaw9[s] = v
+            if not pause_trk:
+                ah_ok, om_ok, pres_m, ext_k, l_ctrl, r_ctrl = _apply_heading_mount_njit(skel, trk, seam_addrs, seam_ptrs)
+                damped = False
+                if k9.u8[_K9_U_EN] != 0:
+                    damped = _step_k9_pose_njit(
+                        skel, trk, k9, now_ns, stab, pres_m, ext_k, l_ctrl, r_ctrl,
+                        ah_live or om_yc_nz, eff_yaw9, bool(otpe.edge_b[_OT_EB_GREEN, 8]),
+                        tick_fm, seam_addrs, seam_ptrs,
+                    )
+                use_ah = ah_ok and ah_live
+                _recompute_pose_njit(
+                    skel, trk, ahr, k9, use_ah, ah_live, ah_ok, om_ok, damped,
+                    eff_yaw9, om_yc7, om_yc_nz, seam_addrs, seam_ptrs,
                 )
-            use_ah = ah_ok and ah_live
-            _recompute_pose_njit(
-                skel, trk, ahr, k9, use_ah, ah_live, ah_ok, om_ok, damped,
-                eff_yaw9, om_yc7, om_yc_nz, seam_addrs, seam_ptrs,
-            )
 
-        _skel_update_bones_njit(skel)
+        if not pause_trk:
+            _skel_update_bones_njit(skel)
         if enforce_c and not pause_trk:
             _skel_apply_constraints_njit(skel, False)
         run_i64[RUN_I_SKEL_CALLS] += 1
-        if not pause_trk:
+        if shark_en and not pause_trk:
             _step_spine_pose_njit(
                 skel, trk, sp, k9, now_ns, enforce_c, stab or (hrg.u8[_HRG_U_LOST] != 0),
                 ahr.u8[_AHR_U_OFF_H] != 0, ahr.stand_st[0], eff_yaw9, eff_rad7, tick_fm,
                 ps.i64[_PS_I_SEQ] > 0, ps.f64[_PS_F_Y_STAND], ps.u8[_PS_U_Y_VALID] != 0,
             )
-        run_i64[RUN_I_SPINE_CALLS] += 1
-        _skel_update_computed_njit(skel, now_ns)
+            run_i64[RUN_I_SPINE_CALLS] += 1
+        if not pause_trk:
+            _skel_update_computed_njit(skel, now_ns)
         if lt_en and not pause_trk:
-            lt.u8[_LT_U_OFF_H] = ahr.u8[_AHR_U_OFF_H]
+            lt.u8[_LT_U_OFF_H] = ahr.u8[_AHR_U_OFF_H] if shark_en else np.uint8(0)
             _lt_step_njit(lt, skel, trk, 0.0)
         run_i64[RUN_I_COMP_LT_CALLS] += 1
-        sh_now = sh.si[_SH_SI_DET] != 0
-        om_max_now, sd_act = _summarize_motion_njit(om, k9, sd, out, sh_now)
-        _summarize_bones_njit(skel, sp, out, is_6t)
-        n_green, all_green = _summarize_edges_njit(otpe, out, t_s, run_i64, run_f64)
-        _summarize_yaw_njit(ahr, out, is_6t, ref_seeded, cfg_f64)
+        if shark_en:
+            sh_now = sh.si[_SH_SI_DET] != 0
+            om_max_now, sd_act = _summarize_motion_njit(om, k9, sd, out, sh_now)
+            _summarize_bones_njit(skel, sp, out, is_6t)
+            n_green, all_green = _summarize_edges_njit(otpe, out, t_s, run_i64, run_f64)
+            _summarize_yaw_njit(ahr, out, is_6t, ref_seeded, cfg_f64)
+        else:
+            sh_now = False
+            om_max_now = 0.0
+            sd_act = False
+            _summarize_bones_njit(skel, sp, out, is_6t)
+            n_green = 0
+            all_green = False
+            _summarize_yaw_njit(ahr, out, is_6t, ref_seeded, cfg_f64)
         if dump_lv2 and out.out_u8[_OU_EN] != 0:
             oi = int(run_i64[RUN_I_OUT_IDX])
             _write_pose_njit(
                 skel, otpe, ahr, om_yc7, out, oi, f, rc, t_s, n_green,
                 lt.f64[_LT_F_BLEND] if lt_en else 0.0, run_i64,
-                seam_addrs, seam_ptrs,
+                seam_addrs, seam_ptrs, shark_en,
             )
             _write_motion_njit(om, k9, sd, sp, out, oi)
             out.live_flags[oi] = _live_flags_njit(
@@ -2099,9 +2157,9 @@ def step_chunk_njit(
 __all__ = [
     "CFG_F_BG_STRIDE_S", "CFG_F_LEN", "CFG_F_TR_STEP", "CFG_F_TR_T0", "CFG_F_TR_T1", "CFG_F_YAW_D_BASE",
     "CFG_I_ASYNC_SWAP", "CFG_I_BG_EN", "CFG_I_DUMP_LV2", "CFG_I_ENFORCE_C", "CFG_I_IS_6T", "CFG_I_LEN",
-    "CFG_I_LT_EN", "CFG_I_REF_SEEDED", "CFG_I_RUN_SA", "CFG_I_SKEL_HAS_LH", "CFG_I_SKEL_HAS_RH", "CFG_I_TRACE_EN",
+    "CFG_I_LT_EN", "CFG_I_REF_SEEDED", "CFG_I_RUN_SA", "CFG_I_SHARK_EN", "CFG_I_SKEL_HAS_LH", "CFG_I_SKEL_HAS_RH", "CFG_I_TRACE_EN",
     "EVT_AH_TINYORI", "EVT_BGREF_APPLY", "EVT_BGREF_TRIGGER", "EVT_DONE",
-    "EVT_POLARITY_CHANGED", "EVT_RECENTER_SYNC", "EVT_RESET", "EVT_SWAP_EVAL",
+    "EVT_PAUSE_CHANGE", "EVT_POLARITY_CHANGED", "EVT_RECENTER_SYNC", "EVT_RESET", "EVT_SWAP_EVAL",
     "PHASE_POST_AH_INFER", "PHASE_POST_BGREF_APPLY", "PHASE_POST_BGREF_TRIGGER",
     "PHASE_POST_POLARITY_CHANGED", "PHASE_POST_RECENTER_SYNC",
     "PHASE_POST_SWAP_EVAL", "PHASE_START",

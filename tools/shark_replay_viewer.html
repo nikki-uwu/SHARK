@@ -3482,7 +3482,8 @@ async function loadRecording(rec, opts = {}) {
   }
 }
 
-function applyLoadedSession(sessionKey, meta, views, isOriginal, resetWindow, manifest) {
+function applyLoadedSession(sessionKey, meta, views, isOriginal, resetWindow, manifest, opts = null) {
+  const skipAutoStock = !!(opts && opts.skipAutoStock);
   const prevKey = state.sessionKey;
   state.sessionKey = sessionKey;
   state.meta = meta;
@@ -3492,8 +3493,10 @@ function applyLoadedSession(sessionKey, meta, views, isOriginal, resetWindow, ma
     state.inspectorSummary = manifest.ref_inspector_summary || null;
   }
   if (prevKey !== sessionKey) {
-    cancelStockOverlayRequest();
-    clearStockError();
+    if (!skipAutoStock) {
+      cancelStockOverlayRequest();
+      clearStockError();
+    }
     state.inspectorData = null;
     state.inspectorSessionKey = null;
     state.inspectorHoverT = null;
@@ -3541,7 +3544,7 @@ function applyLoadedSession(sessionKey, meta, views, isOriginal, resetWindow, ma
   if (state.activePlotTab === "inspector") {
     ensureInspectorLoaded();
   }
-  if (state.showStock) {
+  if (state.showStock && !skipAutoStock) {
     ensureStockOverlayLoaded(false);
   }
   if (state.tauS > 0) {
@@ -3773,23 +3776,134 @@ async function runEqualize(tStart, durationS) {
   state.playing = false;
   updatePlayButton();
   setBusy(true, "EQUALIZING @ " + tStart.toFixed(1) + "s...");
+  const reqRec = state.activeRec;
+  const reqEngine = state.engine || "python";
+  const reqRefVariant = state.refVariant;
+  const reqMaxHz = state.maxHz;
+  const wantStock = !!state.showStock;
+
+  let stockSeq = 0;
+  let stockAc = null;
+  let stockPromise = null;
+  if (wantStock) {
+    cancelStockOverlayRequest();
+    stockSeq = (state.stockSeq = (state.stockSeq || 0) + 1);
+    stockAc = (typeof AbortController !== "undefined") ? new AbortController() : null;
+    state.stockAbortCtrl = stockAc;
+    clearStockError();
+    state.stockLoading = true;
+    state.stockStartMs = performance.now();
+    updateStockUiState();
+    if (typeof startActivityPolling === "function") startActivityPolling();
+
+    // Launch Stock Equalize concurrently with SHARK Equalize so both share the
+    // cached .ref.npz seed in RAM and overlap across free CPU cores.
+    stockPromise = (async () => {
+      try {
+        const stResp = await apiJson("/api/stock_overlay", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: stockAc ? stockAc.signal : undefined,
+          body: JSON.stringify({
+            rec: reqRec,
+            mode: "equalized",
+            t_start: tStart,
+            duration_s: durationS,
+            max_hz: reqMaxHz,
+            ref_variant: reqRefVariant,
+            no_leg_tweaks: false,
+            engine: reqEngine,
+            session_key: (state.meta && state.meta.mode === "original" && state.sessionKey) ? state.sessionKey : undefined,
+          }),
+        });
+        if (stockSeq !== state.stockSeq || !state.showStock) {
+          return { aborted: true };
+        }
+        const stViews = await fetchBinaryBundle(
+          stResp.data_url,
+          stResp.manifest,
+          stResp.total_bytes,
+          stockAc ? stockAc.signal : undefined
+        );
+        if (stockSeq !== state.stockSeq || !state.showStock) {
+          return { aborted: true };
+        }
+        return { aborted: false, resp: stResp, views: stViews };
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          return { aborted: true };
+        }
+        return { aborted: false, error: err };
+      }
+    })();
+  }
+
   try {
     const resp = await apiJson("/api/equalize", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        rec: state.activeRec,
-        engine: state.engine || "python",
-        ref_variant: state.refVariant,
+        rec: reqRec,
+        engine: reqEngine,
+        ref_variant: reqRefVariant,
         t_start: tStart,
         duration_s: durationS,
-        max_hz: state.maxHz,
+        max_hz: reqMaxHz,
       }),
     });
     const views = await fetchBinaryBundle(resp.data_url, resp.manifest, resp.total_bytes);
-    applyLoadedSession(resp.session_key, resp.meta, views, false, false, resp.manifest);
+    const keepPrefetch = !!(stockPromise && stockSeq === state.stockSeq && state.showStock);
+    applyLoadedSession(
+      resp.session_key,
+      resp.meta,
+      views,
+      false,
+      false,
+      resp.manifest,
+      { skipAutoStock: keepPrefetch }
+    );
     setBusy(false);
+
+    if (keepPrefetch && stockPromise) {
+      const targetSessionKey = resp.session_key;
+      const eqSharkSummary = resp.shark_summary || null;
+      stockPromise.then((res) => {
+        if (state.stockAbortCtrl === stockAc) state.stockAbortCtrl = null;
+        if (stockSeq !== state.stockSeq) return;
+        const stillMatches = (state.sessionKey === targetSessionKey && state.showStock);
+        if (res && !res.aborted && stillMatches) {
+          if (res.error) {
+            const errMsg = (res.error && res.error.message) ? res.error.message : String(res.error || "Unknown error");
+            console.error("[Stock Overlay] parallel equalize load failed:", res.error);
+            setStockError("Stock overlay failed: " + errMsg);
+          } else if (res.resp && res.views) {
+            const mergedMeta = eqSharkSummary
+              ? { ...res.resp, shark_summary: eqSharkSummary }
+              : res.resp;
+            state.stockData = res.views;
+            state.stockMeta = mergedMeta;
+            state.stockSessionKey = targetSessionKey;
+            clearStockError();
+          }
+        }
+        state.stockLoading = false;
+        state.stockStartMs = 0;
+        if (!(res && res.aborted) && state.lastActivity && Array.isArray(state.lastActivity.operations)) {
+          state.lastActivity = {
+            ...state.lastActivity,
+            operations: state.lastActivity.operations.filter((o) => o && o.kind !== "stock_overlay"),
+          };
+        }
+        updateStockUiState();
+        renderAll();
+        if (typeof pollActivityOnce === "function") pollActivityOnce();
+      });
+    }
   } catch (err) {
+    if (wantStock) {
+      cancelStockOverlayRequest();
+      updateStockUiState();
+    }
     setBusy(false);
     alert("Equalize failed: " + err.message);
   }

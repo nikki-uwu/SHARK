@@ -72,6 +72,7 @@ from compare_live_vs_reference import (  # noqa: E402
 )
 from forensic_reconstruct import RAD2DEG, geodesic_deg, q_to_mat  # noqa: E402
 import offline_pose_reconstructor as _opr  # noqa: E402
+import ref_cache_lookup as _rcl  # noqa: E402
 from offline_pose_reconstructor import (  # noqa: E402
     BONE_NAMES,
     BONE_TO_IMU,
@@ -968,10 +969,10 @@ def _inspect_reference_header(
     cache_dir: Path,
     expected_hash: str,
 ) -> dict[str, Any] | None:
-    """Fast header-only `.ref.npz` check verifying hash, input_sig, stretch, and archive keys."""
+    """Fast header-only `.ref.npz` check verifying hash, input_sig/content, stretch, and archive keys."""
     bin_p = Path(bin_path).resolve()
-    cache_file = _opr.reference_cache_path(bin_p, cache_dir)
-    if not cache_file.is_file():
+    cache_file = _rcl.resolve_existing_reference_cache_path(bin_p, cache_dir)
+    if cache_file is None or not cache_file.is_file():
         return None
     try:
         expected_sig = _opr._input_signature(bin_p)
@@ -991,7 +992,7 @@ def _inspect_reference_header(
                 meta_blob = json.loads(str(npfmt.read_array(mf, allow_pickle=False).item()))
             if bool(meta_blob.get("use_meta_bo_strict", False)) is not False:
                 return None
-            if meta_blob.get("input_sig") != expected_sig:
+            if not _rcl.ref_meta_matches_input(cache_file, meta_blob, bin_p, expected_sig=expected_sig):
                 return None
             max_stretch = float(meta_blob["max_bone_stretch_mm"])
             if max_stretch >= 1e-4:
@@ -1025,8 +1026,8 @@ def _load_reference_selective(
 ) -> dict[str, Any] | None:
     """Load ONLY selected array keys + verified metadata from cached `.ref.npz` via ZIP_STORED mmap."""
     bin_p = Path(bin_path).resolve()
-    cache_file = _opr.reference_cache_path(bin_p, cache_dir)
-    if not cache_file.is_file():
+    cache_file = _rcl.resolve_existing_reference_cache_path(bin_p, cache_dir)
+    if cache_file is None or not cache_file.is_file():
         return None
     ref: dict[str, Any] | None = None
     try:
@@ -1045,7 +1046,7 @@ def _load_reference_selective(
                 meta_blob = json.loads(str(npfmt.read_array(mf, allow_pickle=False).item()))
             if bool(meta_blob.get("use_meta_bo_strict", False)) is not False:
                 return None
-            if meta_blob.get("input_sig") != expected_sig:
+            if not _rcl.ref_meta_matches_input(cache_file, meta_blob, bin_p, expected_sig=expected_sig):
                 return None
             ref = {k: meta_blob[k] for k in _opr._JSON_META_KEYS}
             if use_mmap:
@@ -1097,7 +1098,7 @@ def _cache_verify_worker_impl(task: tuple[str, str]) -> dict[str, Any]:
     bin_str, cache_str = task
     bin_path = Path(bin_str).resolve()
     cache_dir = Path(cache_str)
-    cache_file = _opr.reference_cache_path(bin_path, cache_dir)
+    cache_file = _rcl.resolve_existing_reference_cache_path(bin_path, cache_dir) or _opr.reference_cache_path(bin_path, cache_dir)
     t0 = time.perf_counter()
     ref = _load_reference_selective(bin_path, cache_dir, _REF_FLOAT_CHECK_KEYS, use_mmap=True)
     if ref is None:
@@ -1144,7 +1145,8 @@ def _cache_worker_impl(task: tuple[str, str, bool]) -> dict[str, Any]:
     bin_str, cache_str, force_rebuild = task
     bin_path = Path(bin_str).resolve()
     cache_dir = Path(cache_str)
-    cache_file = _opr.reference_cache_path(bin_path, cache_dir)
+    existing_file = None if force_rebuild else _rcl.resolve_existing_reference_cache_path(bin_path, cache_dir)
+    cache_file = existing_file if existing_file is not None else _opr.reference_cache_path(bin_path, cache_dir)
     prev_mtime = cache_file.stat().st_mtime_ns if cache_file.is_file() else -1
     t0 = time.perf_counter()
     ref = load_or_build_reference(
