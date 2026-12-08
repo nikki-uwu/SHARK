@@ -96,7 +96,10 @@ def capture_044516_sub4() -> dict[str, Any]:
 def test_calib_eval_top_level_and_repeatability_parity(calib_eval_report: dict[str, Any]) -> None:
     p = calib_eval_report
     assert p["schema_version"] == 1
-    assert (p["n_real_slices_total"], p["n_real_slices_ok"], p["real_false_accepts"], p["real_false_rejects"]) == (20, 20, 0, 0)
+    assert p["n_real_slices_total"] in (20, 21)
+    assert (p["n_real_slices_ok"], p["real_false_accepts"], p["real_false_rejects"]) == (p["n_real_slices_total"], 0, 0)
+    assert p["n_continuous_mount_arms_total"] >= 3
+    assert p["n_continuous_mount_arms_pass"] == p["n_continuous_mount_arms_total"]
     assert (p["n_synth_statures"], p["n_synth_pass"]) == (15, 15)
     assert p["cv_prop_mean_pct"] is not None and p["cv_prop_mean_pct"] <= 6.0
     rep = p["clean_repeatability"]
@@ -113,7 +116,7 @@ def test_calib_eval_top_level_and_repeatability_parity(calib_eval_report: dict[s
 
 def test_calib_eval_real_slices_parity(calib_eval_report: dict[str, Any]) -> None:
     p_slices = calib_eval_report["real_slices"]
-    assert len(p_slices) == 20
+    assert len(p_slices) in (20, 21)
     for p in p_slices:
         lbl = p["label"]
         assert p["ok"] is True, f"{lbl} Wave 3 zero-reject expected ok=True, msg={p['message']}"
@@ -126,6 +129,13 @@ def test_calib_eval_real_slices_parity(calib_eval_report: dict[str, Any]) -> Non
             assert p["mounting_applied"] == p["mounting_total"] == 9, f"{lbl} mnt={p['mounting_applied']}/{p['mounting_total']}"
             assert 156.0 <= p["eye_height_cm"] <= 163.0, f"{lbl} eye={p['eye_height_cm']}"
             assert abs(p["floor_closure_err_cm"]) <= 2.0, f"{lbl} closure={p['floor_closure_err_cm']}"
+            _assert_not_railed(p["bones_cm"], lbl)
+        elif lbl == "225542_setup":
+            assert p["floor_mismatch_detected"] is False, f"{lbl} false floor mismatch off={p['estimated_floor_offset_cm']}"
+            assert p["arms_solved"] is True
+            assert p["mounting_applied"] == p["mounting_total"] == 9, f"{lbl} mnt={p['mounting_applied']}/{p['mounting_total']}"
+            assert 153.0 <= p["eye_height_cm"] <= 160.0, f"{lbl} eye={p['eye_height_cm']}"
+            assert abs(p["floor_closure_err_cm"]) <= 2.5, f"{lbl} closure={p['floor_closure_err_cm']}"
             _assert_not_railed(p["bones_cm"], lbl)
         elif p["expect_ok"]:
             assert p["floor_mismatch_detected"] is True, f"{lbl} should detect Guardian floor offset"
@@ -185,6 +195,18 @@ def test_calib_eval_continuous_mount_120851_parity(calib_eval_report: dict[str, 
     assert p_m["chest_err_55s_deg"] is not None and p_m["chest_err_55s_deg"] <= 2.0
     assert p_m["mae_deg"] is not None and p_m["mae_deg"] <= 15.0
     assert p_m["max_deg"] is not None and p_m["max_deg"] <= 20.0
+
+
+def test_calib_eval_continuous_mount_arms_with_hands(calib_eval_report: dict[str, Any]) -> None:
+    """Invariant: include_hands=True Auto-Mount holds arm/body end-drift inside physical bounds (Tier 2 session fixture)."""
+    arms = calib_eval_report["continuous_mount_arms"]
+    assert len(arms) == calib_eval_report["n_continuous_mount_arms_total"] >= 3
+    for row in arms:
+        lbl = row["label"]
+        assert row["include_hands"] is True and row["hands_have_rot"] is True
+        assert row["valid"] is True and row["stand_locked"] is True, f"{lbl} valid/stand_locked failed"
+        assert row["applied_count"] == 9, f"{lbl} applied={row['applied_count']}"
+        assert row["pass"] is True, f"{lbl} failed arm mount gate: {row}"
 
 
 def test_calib_eval_first_time_setup_044516_parity(calib_eval_report: dict[str, Any]) -> None:

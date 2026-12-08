@@ -1,0 +1,332 @@
+{
+  "schema_version": 1,
+  "created_date": "2026-12-08",
+  "sessions_root": "sessions_highrate",
+  "summary": {
+    "n_fast_regression_slices": 11,
+    "n_fast_slices_with_ref_npz": 0,
+    "total_fast_slice_duration_min": 41.7,
+    "n_calibration_captures": 3,
+    "artifacts_covered": [
+      "(a)",
+      "(b)",
+      "(c)",
+      "(d)",
+      "(e)",
+      "(f)",
+      "023041_Q2",
+      "pause_unpause"
+    ]
+  },
+  "fast_regression_slices": [
+    {
+      "id": "reg_141406_cold_tinyori_arms",
+      "file": "sessions_highrate/reg_141406_cold_tinyori_arms.slimebin",
+      "source_recording": null,
+      "source_window_s": [
+        0.0,
+        299.999003
+      ],
+      "frames": 48755,
+      "duration_s": 299.999,
+      "effective_hz": 162.51,
+      "size_bytes": 37833912,
+      "sha256_prefix": "b8bde880dc4e",
+      "native_devices_reconciled": false,
+      "ref_npz": null,
+      "ref_algo_hash_prefix": null,
+      "artifact_ids": [
+        "(b)"
+      ],
+      "recommended_replay_mode": "calibrated_mounting_mode=True",
+      "expected_behavior": "Cold-start TinyOri ozf[7,8] arm runaway in calibrated mode (L_UA +44..+56 deg / 15 cm, R_UA -17.9 deg)",
+      "pass_gate": "Unanchored TinyOri arm pull |L_UA| <= 3.0 deg and |R_UA| <= 3.0 deg while svf_node_info[7,8]==0"
+    },
+    {
+      "id": "reg_141406_arm_slew_freeze",
+      "file": "sessions_highrate/reg_141406_arm_slew_freeze.slimebin",
+      "source_recording": null,
+      "source_window_s": [
+        400.003645,
+        699.999996
+      ],
+      "frames": 48845,
+      "duration_s": 299.996,
+      "effective_hz": 162.81,
+      "size_bytes": 37903752,
+      "sha256_prefix": "cab987a517d3",
+      "native_devices_reconciled": true,
+      "ref_npz": null,
+      "ref_algo_hash_prefix": null,
+      "artifact_ids": [
+        "(c)"
+      ],
+      "recommended_replay_mode": "calibrated_mounting_mode=True",
+      "expected_behavior": "AHR BgRef arm mid-slew freeze (o7==0 stranding L_UA at +21.9 deg) + P0-2 dancing acquisition starvation",
+      "pass_gate": "L_UA acquires cleanly without P0-2 starvation and finishes slewing without > 15 s upright mid-slew freeze"
+    },
+    {
+      "id": "reg_141406_dancing_closechest",
+      "file": "sessions_highrate/reg_141406_dancing_closechest.slimebin",
+      "source_recording": null,
+      "source_window_s": [
+        1440.005517,
+        1679.998263
+      ],
+      "frames": 38981,
+      "duration_s": 239.993,
+      "effective_hz": 162.42,
+      "size_bytes": 30249288,
+      "sha256_prefix": "e7198f38e451",
+      "native_devices_reconciled": true,
+      "ref_npz": null,
+      "ref_algo_hash_prefix": null,
+      "artifact_ids": [
+        "(a)"
+      ],
+      "recommended_replay_mode": "calibrated_mounting_mode=True",
+      "expected_behavior": "Steady-state dancing close-to-chest arm contraction (1440..1680 s)",
+      "pass_gate": "Contraction guard cuts L_UA bias <= 4.0 deg and L_EL 3D p95 <= 1.5 cm without starving solves"
+    },
+    {
+      "id": "reg_134932_asym_sit_standup",
+      "file": "sessions_highrate/reg_134932_asym_sit_standup.slimebin",
+      "source_recording": null,
+      "source_window_s": [
+        90.005308,
+        309.994302
+      ],
+      "frames": 35734,
+      "duration_s": 219.989,
+      "effective_hz": 162.43,
+      "size_bytes": 27729616,
+      "sha256_prefix": "1f0013827ce2",
+      "native_devices_reconciled": false,
+      "ref_npz": null,
+      "ref_algo_hash_prefix": null,
+      "artifact_ids": [
+        "(e)"
+      ],
+      "recommended_replay_mode": "calibrated_mounting_mode=True, warm_start=True",
+      "expected_behavior": "Asymmetric PC-chair Sit #1 (86% old-BgRef UPRIGHT leak) + slow 22 s stand-up release (118..288 s)",
+      "pass_gate": "BgRef SFLAG_SIT >= 90% on Sit #1, 0% standing FPR, and stand-up PAUSED_POSTURE release <= 5.0 s"
+    },
+    {
+      "id": "reg_134932_closechest_sidegaze",
+      "file": "sessions_highrate/reg_134932_closechest_sidegaze.slimebin",
+      "source_recording": null,
+      "source_window_s": [
+        370.001629,
+        619.995552
+      ],
+      "frames": 40589,
+      "duration_s": 249.994,
+      "effective_hz": 162.36,
+      "size_bytes": 31497096,
+      "sha256_prefix": "6aece5890c47",
+      "native_devices_reconciled": false,
+      "ref_npz": null,
+      "ref_algo_hash_prefix": null,
+      "artifact_ids": [
+        "(a)",
+        "(d)",
+        "(e)"
+      ],
+      "recommended_replay_mode": "calibrated_mounting_mode=True, warm_start=True",
+      "expected_behavior": "RC=1 close-to-chest R_UA flare (-14.7/-22.4 deg) + stationary sideways-glance CHEST pull (480..605 s) + Sit #2",
+      "pass_gate": "|R_UA_pull| <= 3.0 deg, CHEST wrong-way pull <= 1.0 deg (no 60 s latch), Sit #2 SFLAG_SIT >= 85%"
+    },
+    {
+      "id": "reg_134932_unpause_groundtruth",
+      "file": "sessions_highrate/reg_134932_unpause_groundtruth.slimebin",
+      "source_recording": null,
+      "source_window_s": [
+        1250.001136,
+        1401.996512
+      ],
+      "frames": 24626,
+      "duration_s": 151.995,
+      "effective_hz": 162.01,
+      "size_bytes": 19109808,
+      "sha256_prefix": "0e4fe567e531",
+      "native_devices_reconciled": false,
+      "ref_npz": null,
+      "ref_algo_hash_prefix": null,
+      "artifact_ids": [
+        "pause_unpause",
+        "(f)_gt"
+      ],
+      "recommended_replay_mode": "calibrated_mounting_mode=True, warm_start=True, honor_pause_bit25=True",
+      "expected_behavior": "Post-unpause recovery stall (1281..1356 s, 49-60 s) + controlled ski1/ski2/ski_tuck/walk/curls/lifts ground truth (1357..1399 s)",
+      "pass_gate": "Post-unpause CHEST < 2 deg <= 20 s, WAIST < 3 deg <= 25 s, 0.000 mm stretch on end moves"
+    },
+    {
+      "id": "reg_023041_sidegaze_chest",
+      "file": "sessions_highrate/reg_023041_sidegaze_chest.slimebin",
+      "source_recording": null,
+      "source_window_s": [
+        510.001549,
+        629.995433
+      ],
+      "frames": 19247,
+      "duration_s": 119.994,
+      "effective_hz": 160.39,
+      "size_bytes": 14935704,
+      "sha256_prefix": "8dac2dcf5c83",
+      "native_devices_reconciled": true,
+      "ref_npz": null,
+      "ref_algo_hash_prefix": "3e94800648a6",
+      "artifact_ids": [
+        "(d)"
+      ],
+      "recommended_replay_mode": "default_or_calibrated",
+      "expected_behavior": "Earlier-corpus exact 134932 twin: stationary sideways-glance CHEST wrong-way pull (536.4..567.5 s, hipObs=0%, wors=+4.4 deg)",
+      "pass_gate": "CHEST wrong-way pull <= 1.0 deg vs ref_v4_1 during stationary sideways gaze"
+    },
+    {
+      "id": "reg_023041_legcross_shin",
+      "file": "sessions_highrate/reg_023041_legcross_shin.slimebin",
+      "source_recording": null,
+      "source_window_s": [
+        2230.002354,
+        2529.995799
+      ],
+      "frames": 48251,
+      "duration_s": 299.993,
+      "effective_hz": 160.84,
+      "size_bytes": 37442808,
+      "sha256_prefix": "c15b087b1ccf",
+      "native_devices_reconciled": true,
+      "ref_npz": null,
+      "ref_algo_hash_prefix": "3e94800648a6",
+      "artifact_ids": [
+        "023041_Q2",
+        "leg_cross",
+        "safety_kneel"
+      ],
+      "recommended_replay_mode": "default_or_calibrated",
+      "expected_behavior": "023041 Q2 TinyOri L_SH standing leg-cross pull (+7.78 deg @ svf=0) -> Kneel #2 freeze -> stand-up unwind",
+      "pass_gate": "|L_SH_pull| <= 1.5 deg during standing leg-cross while svf==0; Kneel #2 holds <= 0.10 deg"
+    },
+    {
+      "id": "reg_031059_arm_slew_stall",
+      "file": "sessions_highrate/reg_031059_arm_slew_stall.slimebin",
+      "source_recording": null,
+      "source_window_s": [
+        340.002643,
+        459.998897
+      ],
+      "frames": 19361,
+      "duration_s": 119.996,
+      "effective_hz": 161.34,
+      "size_bytes": 15024168,
+      "sha256_prefix": "5e1eee201391",
+      "native_devices_reconciled": true,
+      "ref_npz": null,
+      "ref_algo_hash_prefix": "3e94800648a6",
+      "artifact_ids": [
+        "(c)"
+      ],
+      "recommended_replay_mode": "default_or_calibrated",
+      "expected_behavior": "Earlier-corpus worst mid-slew L_UA stall (374.8..423.3 s, +25.9 deg stuck 48.6 s)",
+      "pass_gate": "L_UA finishes slewing without > 15 s upright mid-slew stall when |err| >= 6 deg"
+    },
+    {
+      "id": "reg_232252_closechest_sit",
+      "file": "sessions_highrate/reg_232252_closechest_sit.slimebin",
+      "source_recording": null,
+      "source_window_s": [
+        640.006116,
+        899.995518
+      ],
+      "frames": 41955,
+      "duration_s": 259.989,
+      "effective_hz": 161.37,
+      "size_bytes": 32557112,
+      "sha256_prefix": "00746af10bea",
+      "native_devices_reconciled": true,
+      "ref_npz": null,
+      "ref_algo_hash_prefix": "3e94800648a6",
+      "artifact_ids": [
+        "(a)",
+        "(e)"
+      ],
+      "recommended_replay_mode": "default_or_calibrated",
+      "expected_behavior": "Earlier-corpus close-to-chest L_UA overshoot (-8.6/-8.7 deg) + asymmetric chair sit",
+      "pass_gate": "L_UA overshoot <= 3.0 deg beyond ref_v4_1 and clean asymmetric sit classification"
+    },
+    {
+      "id": "reg_230708_asym_sit",
+      "file": "sessions_highrate/reg_230708_asym_sit.slimebin",
+      "source_recording": null,
+      "source_window_s": [
+        5780.002449,
+        6019.995608
+      ],
+      "frames": 38640,
+      "duration_s": 239.993,
+      "effective_hz": 161.0,
+      "size_bytes": 29984672,
+      "sha256_prefix": "859d644512ab",
+      "native_devices_reconciled": true,
+      "ref_npz": null,
+      "ref_algo_hash_prefix": "3e94800648a6",
+      "artifact_ids": [
+        "(e)"
+      ],
+      "recommended_replay_mode": "default_or_calibrated",
+      "expected_behavior": "Earlier-corpus worst asymmetric sitting BgRef UPRIGHT leak (5783..6020 s, 98% old-BgRef UPRIGHT)",
+      "pass_gate": "BgRef SFLAG_SIT >= 90% and max_target_delta_deg <= 0.05 deg (0.00% standing FPR)"
+    }
+  ],
+  "calibration_captures": [
+    {
+      "id": "autocalib_mounting_2026-12-08_133451",
+      "file": "sessions_highrate/autocalib_mounting_2026-12-08_133451.slimebin",
+      "calibrator": "ContinuousMountingCalibrator",
+      "include_hands": true,
+      "hands_have_rot": true,
+      "frames": 5840,
+      "duration_s": 36.32,
+      "size_bytes": 4531872,
+      "sha256_prefix": "4618b521ca74",
+      "artifact_ids": [
+        "(f)_clean_control"
+      ],
+      "expected_behavior": "Clean short 36.3 s Auto-Mount control (arm sweep at end 29.2..32.6 s); 9/9 applied, StandLock=true, 8/8 straps >= 0.65, |arm endDrift| < 1 deg.",
+      "pass_gate": "valid==True, stand_locked==True, applied_count==9, max_body_end_drift_deg <= 2.0, max_arm_end_drift_deg <= 3.0, weak_active_straps == 0"
+    },
+    {
+      "id": "autocalib_mounting_2026-12-08_140054",
+      "file": "sessions_highrate/autocalib_mounting_2026-12-08_140054.slimebin",
+      "calibrator": "ContinuousMountingCalibrator",
+      "include_hands": true,
+      "hands_have_rot": true,
+      "frames": 8614,
+      "duration_s": 52.88,
+      "size_bytes": 6684496,
+      "sha256_prefix": "6bc43908a00d",
+      "artifact_ids": [
+        "(f)"
+      ],
+      "expected_behavior": "Primary R8 Student-t(1) arm drift runaway catcher (early arm sweep + 6 s quiet Stop-click tail). Baseline L_UA=+15.353 deg, R_UA=-30.004 deg.",
+      "pass_gate": "valid==True, stand_locked==True, applied_count==9, max_body_end_drift_deg <= 2.5, max_arm_end_drift_deg <= 5.0, weak_active_straps == 0"
+    },
+    {
+      "id": "autocalib_setup_2026-12-06_225542",
+      "file": "sessions_highrate/autocalib_setup_2026-12-06_225542.slimebin",
+      "calibrator": "FirstTimeSetupCalibrator + ContinuousMountingCalibrator",
+      "include_hands": true,
+      "hands_have_rot": true,
+      "frames": 14881,
+      "duration_s": 91.6,
+      "size_bytes": 11547688,
+      "sha256_prefix": "184e6e139cda",
+      "artifact_ids": [
+        "(f)_cold_setup"
+      ],
+      "expected_behavior": "Cold unmounted First-Time Setup (91.6 s). FTS solves 9/9 mount + 8/8 green straps; ContinuousMount baseline shows mild R_UA=-5.464 deg.",
+      "pass_gate": "FTS ok==True, mounting_applied==9, post_est_n_green==8, floor_mismatch_detected==False; ContinuousMount max_arm_end_drift_deg <= 5.0"
+    }
+  ]
+}

@@ -108,17 +108,18 @@ def _cmd_equalize(args: argparse.Namespace) -> int:
 
 
 def _cmd_calib_eval(args: argparse.Namespace) -> int:
-    from .io.calib_eval import run_calib_eval
+    from .io.calib_eval import _resolve_sessions_dir, run_calib_eval
 
-    sdir = args.sessions_dir or args.sessions_dir_pos or os.environ.get("SHARK_SESSIONS_DIR", "")
-    if not sdir:
+    sdir_raw = args.sessions_dir or args.sessions_dir_pos or os.environ.get("SHARK_SESSIONS_DIR", "")
+    sdir = _resolve_sessions_dir(sdir_raw)
+    if sdir is None:
         raise ValueError("calib-eval requires sessions dir via positional arg, --sessions-dir, or SHARK_SESSIONS_DIR.")
     rep = run_calib_eval(sdir, workers=args.workers, parallel=not bool(args.no_parallel), rss_check=bool(args.rss_check))
     payload = json.dumps(rep, indent=args.indent, separators=(",", ":") if args.indent is None else (",", ": "), allow_nan=False)
     if args.out:
         out_p = Path(args.out); out_p.parent.mkdir(parents=True, exist_ok=True); out_p.write_text(payload, encoding="ascii")
         ti = rep["timing_s"]
-        print(f"CALIB_EVAL_OK real={rep['n_real_slices_ok']}/{rep['n_real_slices_total']} (FA={rep['real_false_accepts']} FR={rep['real_false_rejects']}) synth={rep['n_synth_pass']}/{rep['n_synth_statures']} cv_max={rep['cv_prop_max_pct']}% total={ti['total_s']}s workers={ti['workers']} zombies={ti['zombie_children']} -> {out_p}", flush=True)
+        print(f"CALIB_EVAL_OK real={rep['n_real_slices_ok']}/{rep['n_real_slices_total']} (FA={rep['real_false_accepts']} FR={rep['real_false_rejects']}) synth={rep['n_synth_pass']}/{rep['n_synth_statures']} mount_arms={rep['n_continuous_mount_arms_pass']}/{rep['n_continuous_mount_arms_total']} cv_max={rep['cv_prop_max_pct']}% total={ti['total_s']}s workers={ti['workers']} zombies={ti['zombie_children']} -> {out_p}", flush=True)
     else:
         print(payload, flush=True)
     return 0

@@ -1,0 +1,477 @@
+{
+  "schema_version": 1,
+  "description": "Promoted etalon/eval_windows_dec8_and_backfill.json entries (schema_version=1, matching rec_2026-12-02_001619_eval_windows.json) for Dec 8 captures (rec_2026-12-08_134932, rec_2026-12-08_141406_-01.._-07) and unlabeled earlier-corpus backfill clips (023041, 001316, 231822).",
+  "recordings": {
+    "rec_2026-12-08_134932.slimebin": {
+      "recording_summary": {
+        "frames": 228072,
+        "t_start_s": 0.0,
+        "t_end_s": 1402.73,
+        "meta_duration_s": 1402.73,
+        "effective_hz": 162.59,
+        "reset_boundaries": [
+          {
+            "rc_old": 0,
+            "rc_new": 1,
+            "t_s": 375.707,
+            "type": "yaw",
+            "source": "TapDetection"
+          },
+          {
+            "rc_old": 1,
+            "rc_new": 2,
+            "t_s": 664.083,
+            "type": "yaw",
+            "source": "TapDetection"
+          },
+          {
+            "rc_old": 2,
+            "rc_new": 3,
+            "t_s": 736.196,
+            "type": "mounting",
+            "source": "ContinuousAutoMount"
+          }
+        ],
+        "ref_v4_1_caveat": "Existing Spark ref_v4_1 (3e948006) is CORRUPTED in rc=3 (stand_hmd_y=2.6605 m, bone0_y up to 3.0813 m) due to CubicSpline overshoot across the 501.15 s pause_tracking gap, which also zeroes Stage 3 m_ref_deg across rc=0..2. Do not score pose/mount KPIs against the unfixed Spark 134932.ref.npz until interpolate_stale_vec (PchipInterpolator) + classify_posture (~bad_global) + _stitch_stage2 fix lands."
+      },
+      "exclude_pose_kpi_windows": [
+        {
+          "id": "rc2_automount_apply_gap",
+          "t0_s": 734.5,
+          "t1_s": 736.5,
+          "slots": "all",
+          "reason": "continuous_automount_solve_apply_frame_gap_1184ms",
+          "exclude_from": [
+            "pose_kpi",
+            "yaw_kpi",
+            "c0_spike",
+            "kpi8_false_alarm"
+          ],
+          "physical_and_ref_rationale": "Single 1,184.4 ms pose-thread frame gap (735.012..736.196 s) during ContinuousAutoMount apply/save."
+        },
+        {
+          "id": "rc3_pause_hmd_off_walkaway",
+          "t0_s": 780.11,
+          "t1_s": 1281.261,
+          "slots": "all",
+          "reason": "pause_tracking_bit25_active_and_hmd_on_desk_walkaway",
+          "exclude_from": [
+            "pose_kpi",
+            "yaw_kpi",
+            "cusum",
+            "f_pull",
+            "c0_spike",
+            "floor_kpi",
+            "kpi8_false_alarm"
+          ],
+          "physical_and_ref_rationale": "501.15 s (81,872 frames, 35.9% of capture) with HR_FLAG_PAUSE_TRACKING (bit 25) = 1 while HMD sits on desk at y=0.802 m and user walks to another room before returning and re-donning HMD at 1260..1264 s."
+        }
+      ],
+      "granular_segments": [
+        {
+          "id": "S0a_standing",
+          "t0_s": 0.0,
+          "t1_s": 118.0,
+          "role": "active_standing_with_initial_drift",
+          "notes": "15 min after 133451 mount; pre-existing WA -20, R_TH +30, CH +8.5 deg."
+        },
+        {
+          "id": "S0b_asym_pc_sit1",
+          "t0_s": 118.0,
+          "t1_s": 266.5,
+          "role": "asymmetric_chair_sit_regression",
+          "notes": "Splayed legs tlY=0.41..0.55, trY=0.10..0.14; old BgRef leaked 86.0% UPRIGHT."
+        },
+        {
+          "id": "S0c_standup1_and_walk",
+          "t0_s": 266.5,
+          "t1_s": 375.707,
+          "role": "post_sit_release_and_walk",
+          "notes": "Stand-up at 266.5 s with 10 s PAUSED_POSTURE hold + 8 s slew lag (-12.7 deg CH-HI twist)."
+        },
+        {
+          "id": "S1a_closechest_sidegaze",
+          "t0_s": 375.707,
+          "t1_s": 570.0,
+          "role": "artifact_a_and_d_regression",
+          "notes": "RC=1 close-to-chest R_UA Ch1 pull (-14.7/-22.4 deg) + stationary sideways-glance CHEST wrong-way pull (-2.92 deg, 60 s latch)."
+        },
+        {
+          "id": "S1b_asym_pc_sit2",
+          "t0_s": 570.0,
+          "t1_s": 592.0,
+          "role": "asymmetric_chair_sit_regression",
+          "notes": "Splayed legs tlY=0.43..0.48, trY=0.03..0.05; old BgRef leaked 92.8% UPRIGHT."
+        },
+        {
+          "id": "S1c_standup2_and_walk",
+          "t0_s": 592.0,
+          "t1_s": 664.083,
+          "role": "post_sit_release_and_walk",
+          "notes": "Stand-up at 592.0 s; 10 s PAUSED_POSTURE hold."
+        },
+        {
+          "id": "S2_automount_140054",
+          "t0_s": 664.083,
+          "t1_s": 736.196,
+          "role": "calibration_fixture_automount",
+          "notes": "Live ContinuousAutoMount concurrent with autocalib_mounting_2026-12-08_140054; R8 Student-t(1) baked -30.0/+15.4 deg fake arm drift."
+        },
+        {
+          "id": "S3a_post_automount",
+          "t0_s": 736.196,
+          "t1_s": 780.11,
+          "role": "post_mount_wear_before_pause",
+          "notes": "Torso clean (~1 deg); elbows permanently flared from 140054 mount."
+        },
+        {
+          "id": "S3b_pause_walkaway",
+          "t0_s": 780.11,
+          "t1_s": 1281.261,
+          "role": "excluded_pause_and_hmd_off",
+          "notes": "Bit 25 pause active 501.15 s; HMD on desk y=0.802 m; re-donned 17 s before unpause."
+        },
+        {
+          "id": "S3c_unpause_and_gt",
+          "t0_s": 1281.261,
+          "t1_s": 1402.73,
+          "role": "post_unpause_recovery_and_groundtruth",
+          "notes": "49.2 s CHEST / 59.6 s WAIST post-unpause stall (1281..1356 s) + controlled stand/ski/tuck/walk/curls/lifts ground truth (1357..1399 s)."
+        }
+      ],
+      "expected_recognition_windows": [
+        {
+          "id": "recog_pause_bit25_freeze",
+          "detector": "pause_tracking",
+          "detector_class": "HumanSkeleton.setPauseTracking",
+          "slots": "all",
+          "t0_s": 780.11,
+          "t1_s": 1281.261,
+          "expected_behavior": "Replay runner honors bit 25 pause_tracking with 0 false LiveSwap alerts and 0 K9 spikes."
+        }
+      ],
+      "calibration_fixture_windows": [
+        {
+          "id": "calib_fixture_cam_134932_140054",
+          "calibrator": "ContinuousAutoMount",
+          "t0_s": 683.0,
+          "t1_s": 736.196,
+          "apply_t_s": 736.196,
+          "reset_counter_after": 3,
+          "companion_autocalib": "autocalib_mounting_2026-12-08_140054.slimebin",
+          "regression_targets": [
+            "R8 Student-t(1) arm drift runaway (L_UA=+15.35 deg, R_UA=-30.00 deg -> fixed <= 5.0 deg with convex Pseudo-Huber)",
+            "1,184.4 ms ContinuousAutoMount apply/save pose-thread gap"
+          ]
+        }
+      ]
+    },
+    "rec_2026-12-08_141406_-01.slimebin": {
+      "recording_summary": {
+        "frames": 97596,
+        "t_start_s": 0.0,
+        "t_end_s": 599.999,
+        "effective_hz": 162.66,
+        "source_recording": "rec_2026-12-08_141406.slimebin",
+        "source_window_s": [
+          0.0,
+          599.999
+        ],
+        "native_devices_reconciled": true
+      },
+      "exclude_pose_kpi_windows": [],
+      "granular_segments": [
+        {
+          "id": "S1_cold_tinyori_arms",
+          "t0_s": 0.0,
+          "t1_s": 420.0,
+          "role": "artifact_b_cold_tinyori_arms",
+          "notes": "Uncorroborated TinyOri ozf[7,8] drove L_UA +44.4/+56.1 deg (15 cm) and R_UA -17.9 deg in calibrated mode (svf=0)."
+        },
+        {
+          "id": "S2_hand_pass_cross",
+          "t0_s": 230.2,
+          "t1_s": 272.2,
+          "role": "controller_pass_negative_control",
+          "notes": "R-to-L controller pass + crossed arms; 0 swap/BgRef poisoning."
+        },
+        {
+          "id": "S3_arm_acquire_midslew",
+          "t0_s": 420.0,
+          "t1_s": 599.999,
+          "role": "artifact_c_midslew_freeze_and_p02_starvation",
+          "notes": "BgRef L_UA acquisition; NEW BUG B freezes bg[7] at +21.9 deg when o7==0; overly strict P0-2 starves solves."
+        }
+      ],
+      "expected_recognition_windows": [],
+      "calibration_fixture_windows": []
+    },
+    "rec_2026-12-08_141406_-03.slimebin": {
+      "recording_summary": {
+        "frames": 97545,
+        "t_start_s": 0.0,
+        "t_end_s": 599.99,
+        "effective_hz": 162.58,
+        "source_recording": "rec_2026-12-08_141406.slimebin",
+        "source_window_s": [
+          1200.005,
+          1799.995
+        ],
+        "native_devices_reconciled": true
+      },
+      "exclude_pose_kpi_windows": [],
+      "granular_segments": [
+        {
+          "id": "S1_dancing_close_chest",
+          "t0_s": 240.0,
+          "t1_s": 480.0,
+          "role": "artifact_a_dancing_close_chest",
+          "notes": "Source 1440..1680 s steady-state dancing close-to-chest arm contraction; contraction guard cuts L_UA bias +6.6->+3.3/+0.5 deg."
+        },
+        {
+          "id": "S2_rpass_both_out",
+          "t0_s": 497.8,
+          "t1_s": 535.6,
+          "role": "controller_pass_negative_control",
+          "notes": "Source 1697.8..1735.6 s R-pass + both extended tightly together (d_hh=0.112 m); 0 poisoning."
+        }
+      ],
+      "expected_recognition_windows": [],
+      "calibration_fixture_windows": []
+    },
+    "rec_2026-12-08_141406_-07.slimebin": {
+      "recording_summary": {
+        "frames": 142330,
+        "t_start_s": 0.0,
+        "t_end_s": 877.4,
+        "effective_hz": 162.22,
+        "source_recording": "rec_2026-12-08_141406.slimebin",
+        "source_window_s": [
+          3600.001,
+          4477.401
+        ],
+        "reset_boundary": {
+          "rc_old": 0,
+          "rc_new": 1,
+          "t_s": 112.102,
+          "source_t_s": 3712.103,
+          "type": "yaw",
+          "source": "TapDetection"
+        },
+        "native_devices_reconciled": true
+      },
+      "exclude_pose_kpi_windows": [
+        {
+          "id": "tail_controller_setdown_and_steamvr_disconnect",
+          "t0_s": 816.8,
+          "t1_s": 877.4,
+          "slots": "all",
+          "reason": "r_controller_setdown_hmd_off_and_final_24_9s_steamvr_disconnect",
+          "exclude_from": [
+            "pose_kpi",
+            "yaw_kpi",
+            "cusum",
+            "f_pull",
+            "c0_spike",
+            "floor_kpi"
+          ],
+          "physical_and_ref_rationale": "R-controller set down 3.59 m away at local 816.8..835.8 s; HMD bit-frozen 32.7 s; SteamVR disconnected completely at local 852.536..877.401 s (raw native_HMD_y=0)."
+        }
+      ],
+      "granular_segments": [
+        {
+          "id": "S1_pre_rc1_dance",
+          "t0_s": 0.0,
+          "t1_s": 112.102,
+          "role": "clean_dancing_kpi",
+          "notes": "Source 3600..3712.1 s clean dancing."
+        },
+        {
+          "id": "S2_rc1_tap_unwind",
+          "t0_s": 112.102,
+          "t1_s": 210.0,
+          "role": "post_tap_arm_unwind",
+          "notes": "Chest-tap yaw reset baked -32.8 deg into R_UA; BgRef unwinds cleanly in ~90 s."
+        },
+        {
+          "id": "S3_rc1_crossed_dance",
+          "t0_s": 246.0,
+          "t1_s": 305.0,
+          "role": "controller_cross_negative_control",
+          "notes": "Source 3846..3905 s crossed-hand dance sequences; 0 swap/arm poisoning."
+        },
+        {
+          "id": "S4_end_disconnect",
+          "t0_s": 816.8,
+          "t1_s": 877.4,
+          "role": "excluded_setdown_and_disconnect",
+          "notes": "Set-down and final 24.9 s SteamVR exit."
+        }
+      ],
+      "expected_recognition_windows": [],
+      "calibration_fixture_windows": []
+    },
+    "rec_2026-11-30_023041.slimebin": {
+      "recording_summary": {
+        "frames": 430327,
+        "t_start_s": 0.0,
+        "t_end_s": 2679.0,
+        "effective_hz": 160.63,
+        "reset_boundaries": [
+          {
+            "rc_old": 0,
+            "rc_new": 1,
+            "t_s": 1150.03,
+            "type": "yaw",
+            "source": "TapDetection"
+          }
+        ],
+        "notes": "Previously absent from etalon/events.csv. Houses exact 134932 stationary-gaze CHEST twin (536.4..567.5 s), Q1 post-R1 L_TH stance bake (1150 s), and Q2 TinyOri standing leg-cross L_SH pull (2241..2576 s)."
+      },
+      "exclude_pose_kpi_windows": [],
+      "granular_segments": [
+        {
+          "id": "S1_sidegaze_chest_twin",
+          "t0_s": 510.0,
+          "t1_s": 630.0,
+          "role": "artifact_d_sidegaze_chest",
+          "notes": "Exact 134932 twin at 536.4..567.5 s (hipObs=0%, gazeMax=44.3 deg, CHEST wors=+4.4 deg)."
+        },
+        {
+          "id": "S2_close_chest_l_ua",
+          "t0_s": 1039.5,
+          "t1_s": 1141.2,
+          "role": "artifact_a_close_chest",
+          "notes": "L_UA overshoot -28.4 vs -22.0 deg (6.4 deg overshoot)."
+        },
+        {
+          "id": "S3_q1_post_r1_stance_bake",
+          "t0_s": 1150.03,
+          "t1_s": 1450.0,
+          "role": "q1_post_reset_stance_bake_diagnostic",
+          "notes": "Post-R1 L_TH +5.12 deg stance residual + 4.60 deg m_ref baked into calEdgeYaw[2]."
+        },
+        {
+          "id": "S4_kneel1",
+          "t0_s": 1993.0,
+          "t1_s": 2111.0,
+          "role": "safety_kneel_hold",
+          "notes": "Kneel #1 hold + ZARU negative control."
+        },
+        {
+          "id": "S5_q2_legcross_kneel2_unwind",
+          "t0_s": 2230.0,
+          "t1_s": 2576.0,
+          "role": "q2_tinyori_legcross_shin_regression",
+          "notes": "Standing leg-cross #1/#2 (2241..2283.5 s, svf=0) -> TinyOri L_SH +7.78 deg pull -> Kneel #2 freeze (2286.9..2407.1 s) -> stand-up unwind (2506..2576 s)."
+        }
+      ],
+      "expected_recognition_windows": [],
+      "calibration_fixture_windows": []
+    },
+    "rec_2026-12-07_001316.slimebin": {
+      "recording_summary": {
+        "frames": 124152,
+        "t_start_s": 0.0,
+        "t_end_s": 767.7,
+        "effective_hz": 161.7,
+        "reset_boundaries": [
+          {
+            "rc_old": 0,
+            "rc_new": 1,
+            "t_s": 234.3,
+            "type": "yaw",
+            "source": "TapDetection"
+          },
+          {
+            "rc_old": 1,
+            "rc_new": 2,
+            "t_s": 409.5,
+            "type": "mounting",
+            "source": "PhysicsProportionsV2"
+          }
+        ],
+        "notes": "Previously absent from etalon/events.csv. Houses 001316_mount R8 arm-drift runaway fixture (319.5..409.4 s) and Event B collinear bicep-curl Schur guard benchmark (572..645 s)."
+      },
+      "exclude_pose_kpi_windows": [
+        {
+          "id": "idle_hmd_controller_freeze",
+          "t0_s": 165.0,
+          "t1_s": 218.6,
+          "slots": "all",
+          "reason": "hmd_36s_and_controller_53_6s_idle_freeze",
+          "exclude_from": [
+            "pose_kpi",
+            "yaw_kpi"
+          ],
+          "physical_and_ref_rationale": "36.0 s HMD / 53.6 s controller idle freeze documented in audit_downloads_inventory.md."
+        }
+      ],
+      "granular_segments": [
+        {
+          "id": "S1_cold_arm_baseline",
+          "t0_s": 0.0,
+          "t1_s": 420.0,
+          "role": "artifact_b_calibrated_mode_control",
+          "notes": "Calibrated mode svf==0 100%, TinyOri onMax=+1.74 deg."
+        },
+        {
+          "id": "S2_automount_arm_drift",
+          "t0_s": 319.5,
+          "t1_s": 409.4,
+          "role": "calibration_fixture_automount",
+          "notes": "001316_mount include_hands=True R8 Student-t(1) runaway (R_UA=-14.28 deg, body_max=1.34 deg)."
+        },
+        {
+          "id": "S3_event_b_bicep_curls",
+          "t0_s": 572.0,
+          "t1_s": 645.0,
+          "role": "artifact_a_event_b_schur_guard",
+          "notes": "Collinear -1.5 cm bicep-curl R_UA pull guarded by V_SCH25_SCL (-9.50 -> -2.98 deg)."
+        }
+      ],
+      "expected_recognition_windows": [],
+      "calibration_fixture_windows": [
+        {
+          "id": "calib_fixture_cam_001316_mount",
+          "calibrator": "ContinuousAutoMount",
+          "t0_s": 319.5,
+          "t1_s": 409.4,
+          "apply_t_s": 409.5,
+          "reset_counter_after": 2,
+          "regression_targets": [
+            "include_hands=True R8 Student-t(1) arm drift runaway (R_UA=-14.28 deg vs body_max=1.34 deg)"
+          ]
+        }
+      ]
+    },
+    "rec_2026-12-06_231822.slimebin": {
+      "recording_summary": {
+        "frames": 215379,
+        "t_start_s": 0.0,
+        "t_end_s": 1320.8,
+        "effective_hz": 163.1,
+        "notes": "Previously absent from etalon/events.csv; 5 TapDetection yaw resets, Q1 post-reset R_TH stance bake (337.4..566.4 s), and stationary wide-gaze CHEST pull (1217.8..1232.6 s)."
+      },
+      "exclude_pose_kpi_windows": [],
+      "granular_segments": [
+        {
+          "id": "S1_q1_post_r2_r_th",
+          "t0_s": 337.4,
+          "t1_s": 566.4,
+          "role": "q1_post_reset_stance_bake_diagnostic",
+          "notes": "Post-R2 R_TH +8.4 deg residual stuck 229 s."
+        },
+        {
+          "id": "S2_wide_sidegaze_chest",
+          "t0_s": 1217.8,
+          "t1_s": 1232.6,
+          "role": "artifact_d_sidegaze_chest",
+          "notes": "Wide 70 deg sideways gaze pulling CHEST +3.2 deg wrong-way."
+        }
+      ],
+      "expected_recognition_windows": [],
+      "calibration_fixture_windows": []
+    }
+  }
+}

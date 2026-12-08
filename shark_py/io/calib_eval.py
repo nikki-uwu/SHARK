@@ -18,7 +18,7 @@ from shark_py.slimevr.bone import BoneType
 from shark_py.slimevr.human_skeleton import HumanSkeleton, SkeletonConfigOffsets
 from shark_py.slimevr.math_quat import qmul_s, qrot_s, qto_mat3_s, wrap_deg
 from shark_py.slimevr.tracker import Tracker, TrackerDataType, TrackerPosition, TrackerStatus
-__all__ = ["CALIB_SLICE_SPECS", "CLEAN_REPEATABILITY_KEYS", "DEFAULT_HEIGHT_M", "SYNTH_BONE_ERR_KEYS", "SYNTH_FLOOR_SHIFTS_M", "SYNTH_STATURES_M", "CalibRig", "CalibSliceSpec", "create_calib_rig", "default_worker_count", "eval_continuous_mount_120851", "eval_first_time_setup_044516", "eval_mount_yaw_err_deg", "evaluate_post_apply_on_real_skeleton", "extract_ground_truth_r_mount", "main", "make_calib_tracker", "measure_slice_standing_hmd_cm", "raw_default_offsets", "run_calib_eval", "run_real_calib_slice", "run_rss_leak_check", "run_synth_stature_and_floor_case", "scale_offsets_map", "stream_calib_slice", "summarize_double_list", "verify_no_zombie_children"]
+__all__ = ["CALIB_SLICE_SPECS", "CLEAN_REPEATABILITY_KEYS", "CONTINUOUS_MOUNT_ARM_SPECS", "DEFAULT_HEIGHT_M", "SYNTH_BONE_ERR_KEYS", "SYNTH_FLOOR_SHIFTS_M", "SYNTH_STATURES_M", "CalibRig", "CalibSliceSpec", "ContinuousMountArmSpec", "create_calib_rig", "default_worker_count", "eval_continuous_mount_120851", "eval_continuous_mount_with_hands", "eval_first_time_setup_044516", "eval_mount_yaw_err_deg", "evaluate_post_apply_on_real_skeleton", "extract_ground_truth_r_mount", "main", "make_calib_tracker", "measure_slice_standing_hmd_cm", "raw_default_offsets", "run_calib_eval", "run_real_calib_slice", "run_rss_leak_check", "run_synth_stature_and_floor_case", "scale_offsets_map", "stream_calib_slice", "summarize_double_list", "verify_no_zombie_children"]
 N_IMUS, DEFAULT_HEIGHT_M, _HR_HMD, _HR_LH, _HR_RH, _HR_IMU0 = 9, 1.58, 1 << 12, 1 << 13, 1 << 14, 15
 _ID_Q4 = np.array((1.0, 0.0, 0.0, 0.0), dtype=np.float64)
 _IMU_NAMES = ("HIP", "WAIST", "CHEST", "LEFT_UPPER_LEG", "RIGHT_UPPER_LEG", "LEFT_LOWER_LEG", "RIGHT_LOWER_LEG", "LEFT_UPPER_ARM", "RIGHT_UPPER_ARM")
@@ -30,13 +30,24 @@ SYNTH_STATURES_M, SYNTH_FLOOR_SHIFTS_M = (1.50, 1.635, 1.76, 1.90, 2.00), (-0.15
 class CalibSliceSpec:
     label: str; file_name: str; t_start_s: float; t_end_s: float; stride: int; expect_ok: bool; clean_repeatability_group: bool
 _RAW_SLICES = (
-    ("034031_calib", "26_034031", 18.6, 183.2, 1, True, True), ("074153_calib", "26_074153", 0.0, 211.2, 1, True, True), ("231106_calib", "26_231106", 10.459, 71.1, 1, True, True), ("044516_calib", "29_044516", 10.9, 87.8, 1, True, True),
-    ("095834_ski", "23_095834", 105.0, 210.0, -1, True, False), ("102938_ski", "23_102938", 10.0, 115.0, -1, True, False), ("105837_ski", "23_105837", 125.0, 210.0, -1, True, False), ("214714_bends", "23_214714", 265.0, 345.0, -1, True, False),
-    ("230708_ski", "23_230708", 595.0, 740.0, -1, True, False), ("020547_squat", "25_020547", 8.7, 67.8, -1, True, False), ("025130_mount1", "25_025130", 190.0, 260.0, -1, True, False), ("043013_mount", "25_043013", 140.6, 197.5, -1, True, False),
-    ("095645_walk", "23_095645", 0.0, 61.7, -1, True, False), ("095645_static_15s", "23_095645", 0.0, 15.0, -1, False, False), ("102938_bends_no_th", "23_102938", 175.0, 205.0, -1, False, False), ("230708_rises", "23_230708", 345.0, 420.0, -1, False, False), ("032604_walk", "24_032604", 0.0, 240.0, -1, False, False),
-    ("031027_standup_kn", "25_031027", 120.0, 300.0, -1, False, False), ("043013_sit", "25_043013", 0.0, 75.0, -1, False, False), ("072652_crouch_walk", "25_072652", 1430.0, 1650.0, -1, False, False),
+    ("034031_calib", "rec_2026-11-26_034031.slimebin", 18.6, 183.2, 1, True, True), ("074153_calib", "rec_2026-11-26_074153.slimebin", 0.0, 211.2, 1, True, True), ("231106_calib", "rec_2026-11-26_231106.slimebin", 10.459, 71.1, 1, True, True), ("044516_calib", "rec_2026-11-29_044516.slimebin", 10.9, 87.8, 1, True, True),
+    ("095834_ski", "rec_2026-11-23_095834.slimebin", 105.0, 210.0, -1, True, False), ("102938_ski", "rec_2026-11-23_102938.slimebin", 10.0, 115.0, -1, True, False), ("105837_ski", "rec_2026-11-23_105837.slimebin", 125.0, 210.0, -1, True, False), ("214714_bends", "rec_2026-11-23_214714.slimebin", 265.0, 345.0, -1, True, False),
+    ("230708_ski", "rec_2026-11-23_230708.slimebin", 595.0, 740.0, -1, True, False), ("020547_squat", "rec_2026-11-25_020547.slimebin", 8.7, 67.8, -1, True, False), ("025130_mount1", "rec_2026-11-25_025130.slimebin", 190.0, 260.0, -1, True, False), ("043013_mount", "rec_2026-11-25_043013.slimebin", 140.6, 197.5, -1, True, False),
+    ("095645_walk", "rec_2026-11-23_095645.slimebin", 0.0, 61.7, -1, True, False), ("095645_static_15s", "rec_2026-11-23_095645.slimebin", 0.0, 15.0, -1, False, False), ("102938_bends_no_th", "rec_2026-11-23_102938.slimebin", 175.0, 205.0, -1, False, False), ("230708_rises", "rec_2026-11-23_230708.slimebin", 345.0, 420.0, -1, False, False), ("032604_walk", "rec_2026-11-24_032604.slimebin", 0.0, 240.0, -1, False, False),
+    ("031027_standup_kn", "rec_2026-11-25_031027.slimebin", 120.0, 300.0, -1, False, False), ("043013_sit", "rec_2026-11-25_043013.slimebin", 0.0, 75.0, -1, False, False), ("072652_crouch_walk", "rec_2026-11-25_072652.slimebin", 1430.0, 1650.0, -1, False, False),
+    ("225542_setup", "autocalib_setup_2026-12-06_225542.slimebin", 0.0, 91.6, 1, True, False),
 )
-CALIB_SLICE_SPECS = tuple(CalibSliceSpec(l, f"rec_2026-11-{tg}.slimebin", a, b, s, ok, cg) for l, tg, a, b, s, ok, cg in _RAW_SLICES)
+CALIB_SLICE_SPECS = tuple(CalibSliceSpec(l, fname, a, b, s, ok, cg) for l, fname, a, b, s, ok, cg in _RAW_SLICES)
+@dataclass(frozen=True)
+class ContinuousMountArmSpec:
+    label: str; file_name: str; t_start_s: float; t_end_s: Optional[float]; max_body_end_drift_deg: float; max_arm_end_drift_deg: float; max_weak_active_straps: Optional[int] = None
+CONTINUOUS_MOUNT_ARM_SPECS = (
+    ContinuousMountArmSpec("140054_mount", "autocalib_mounting_2026-12-08_140054.slimebin", 0.0, None, 2.5, 5.0, 0),
+    ContinuousMountArmSpec("133451_mount", "autocalib_mounting_2026-12-08_133451.slimebin", 0.0, None, 2.0, 3.0, 0),
+    ContinuousMountArmSpec("001316_mount", "rec_2026-12-07_001316.slimebin", 319.5, 409.4, 2.5, 7.5, 0),
+    ContinuousMountArmSpec("231106_calib2", "rec_2026-11-26_231106.slimebin", 87.8, 175.0, 2.5, 5.0, None),
+    ContinuousMountArmSpec("120851_automount_with_hands", "rec_2026-11-28_120851.slimebin", 24.5, 48.9, 2.0, 3.0, None),
+)
 def _rn(v: float, sc: float) -> float: out = 0.0 if not math.isfinite(v) else math.floor(v * sc + 0.5) / sc; return 0.0 if out == 0.0 else out
 _r2, _r3 = (lambda v: _rn(v, 100.0)), (lambda v: _rn(v, 1000.0))
 def _ga(obj: Any, *names: str, default: Any = None) -> Any:
@@ -358,6 +369,27 @@ def eval_continuous_mount_120851(slimebin_path: str | Path) -> dict[str, Any]:
         return {"label": "120851_mount", "fed_frames": fed, "valid": bool(_ga(out, "valid", default=False)), "stand_locked": bool(_ga(out, "stand_locked", "standLocked", default=False)), "applied_count": int(_ga(_ga(out, "result"), "applied_count", "appliedCount", default=0)), "chest_err_55s_deg": None if ch_err is None else _r3(ch_err), "mae_deg": None if mae is None else _r3(mae), "max_deg": None if mx is None else _r3(mx)}
     finally: rig.mgr.shutdown()
 
+def eval_continuous_mount_with_hands(slimebin_path: str | Path, spec: ContinuousMountArmSpec) -> dict[str, Any]:
+    from shark_py.shark.calib_mounting import ContinuousMountingCalibrator
+    rig = create_calib_rig(raw_default_offsets(), True, True, True)
+    try:
+        cal, st = ContinuousMountingCalibrator(), [False]
+        t_end = 1e9 if spec.t_end_s is None else float(spec.t_end_s)
+        fed = stream_calib_slice(slimebin_path, rig, spec.t_start_s, t_end, 1, lambda ns, *_a: ((cal.start(ns), st.__setitem__(0, True)) if not st[0] else None, _call(cal, ("tick_from_skeleton", "tickFromSkeleton"), rig.skel, ns)))
+        out = _call(cal, ("stop_and_apply", "stopAndApply"), rig.skel)
+        valid, sl = bool(_ga(out, "valid", default=False)), bool(_ga(out, "stand_locked", "standLocked", default=False))
+        res_obj = _ga(out, "result")
+        applied, total = int(_ga(res_obj, "applied_count", "appliedCount", default=0)), int(_ga(res_obj, "total_count", "totalCount", default=0))
+        ed = _ga(out, "end_drift_rad", "endDriftRad")
+        ed_deg = [float(ed[k]) * RAD_TO_DEG for k in range(N_IMUS)] if ed is not None else [0.0] * N_IMUS
+        body_max = max(abs(x) for x in ed_deg[:7])
+        arm_max = max(abs(x) for x in ed_deg[7:9])
+        sg = _ga(out, "solved_strap_gamma", "solvedStrapGamma")
+        weak = sum(1 for k in range(8) if sg is not None and float(sg[k]) < 0.65)
+        passed = valid and sl and applied == N_IMUS and body_max <= spec.max_body_end_drift_deg and arm_max <= spec.max_arm_end_drift_deg and (spec.max_weak_active_straps is None or weak <= spec.max_weak_active_straps)
+        return {"label": spec.label, "file": spec.file_name, "t_start_s": spec.t_start_s, "t_end_s": spec.t_end_s, "include_hands": True, "hands_have_rot": True, "fed_frames": fed, "valid": valid, "stand_locked": sl, "applied_count": applied, "total_count": total, "body_max_abs_end_drift_deg": _r3(body_max), "arm_max_abs_end_drift_deg": _r3(arm_max), "l_ua_end_drift_deg": _r3(ed_deg[7]), "r_ua_end_drift_deg": _r3(ed_deg[8]), "weak_active_straps_lt_0_65": int(weak), "max_body_end_drift_deg": spec.max_body_end_drift_deg, "max_arm_end_drift_deg": spec.max_arm_end_drift_deg, "max_weak_active_straps": spec.max_weak_active_straps, "pass": bool(passed)}
+    finally: rig.mgr.shutdown()
+
 def eval_first_time_setup_044516(slimebin_path: str | Path) -> dict[str, Any]:
     from shark_py.shark.calib_first_time_setup import FirstTimeSetupCalibrator
     rig = create_calib_rig(raw_default_offsets(), True, True, True, with_otpe=True)
@@ -425,6 +457,7 @@ def _exec_calib_task(task: tuple[Any, ...]) -> tuple[str, int, str, Any, float]:
         if kind == "real": res = run_real_calib_slice(payload[0], payload[1])
         elif kind in ("synth", "arm"): l, items, yf, oz, hr, nr, me, te = payload; res = run_synth_stature_and_floor_case(l, {SkeletonConfigOffsets(k): float(v) for k, v in items}, yf, oz, hr, nr, me, te)
         elif kind == "mount": res = eval_continuous_mount_120851(payload)
+        elif kind == "mount_arm": res = eval_continuous_mount_with_hands(payload[0], payload[1])
         elif kind == "ftsetup": res = eval_first_time_setup_044516(payload)
         else: raise ValueError(f"Unknown calib_eval task kind: {kind!r}")
     finally: gc.collect()
@@ -503,6 +536,7 @@ def run_rss_leak_check(timeout_s: float = 180.0) -> dict[str, Any]:
 def run_calib_eval(sessions_dir: str | Path, *, workers: Optional[int] = None, parallel: bool = True, rss_check: bool = False) -> dict[str, Any]:
     t0_total, sdir = time.perf_counter(), Path(sessions_dir); n_workers = 1 if not parallel else max(1, int(workers) if workers is not None else default_worker_count())
     real_present = [(i, sp, sdir / sp.file_name) for i, sp in enumerate(CALIB_SLICE_SPECS) if (sdir / sp.file_name).is_file()]
+    arm_mount_present = [(i, sp, sdir / sp.file_name) for i, sp in enumerate(CONTINUOUS_MOUNT_ARM_SPECS) if (sdir / sp.file_name).is_file()]
     o, base_def, synth_specs, s_idx = SkeletonConfigOffsets, raw_default_offsets(), [], 0
     for em in SYNTH_STATURES_M:
         tr = scale_offsets_map(base_def, em); tr[o.UPPER_ARM], tr[o.LOWER_ARM] = 0.31 * (em / 1.60), 0.28 * (em / 1.60)
@@ -513,8 +547,9 @@ def run_calib_eval(sessions_dir: str | Path, *, workers: Optional[int] = None, p
     tasks: list[tuple[float, tuple[Any, ...]]] = [((sp.t_end_s - sp.t_start_s) * (4.0 if sp.stride == 1 else 1.0), ("real", i, f"real:{sp.label}", (str(p), sp))) for i, sp, p in real_present]
     if (p044 := sdir / "rec_2026-11-29_044516.slimebin").is_file(): tasks.append((320.0, ("ftsetup", 0, "ftsetup:044516_ftsetup", str(p044))))
     if (p120 := sdir / "rec_2026-11-28_120851.slimebin").is_file(): tasks.append((120.0, ("mount", 0, "mount:120851_mount", str(p120))))
+    tasks += [(max(30.0, (90.0 if sp.t_end_s is None else (sp.t_end_s - sp.t_start_s)) * 2.0), ("mount_arm", i, f"mount_arm:{sp.label}", (str(p), sp))) for i, sp, p in arm_mount_present]
     tasks += [(30.0, ("synth", i, f"synth:{lbl}", (lbl, enc(tr), yf, False, True, False, 115.0, em))) for i, lbl, tr, yf, em in synth_specs] + [(30.0, ("arm", i, f"arm:{lbl}", (lbl, a_enc, 0.0, oz, hr, nr, me, DEFAULT_HEIGHT_M))) for i, lbl, oz, hr, nr, me in arm_specs]
-    res_map: dict[str, dict[int, Any]] = {"real": {}, "synth": {}, "arm": {}, "mount": {}, "ftsetup": {}}; per_task_s: dict[str, float] = {}; phase_sum = {k: 0.0 for k in res_map}; t_pool0 = t_pool_end = time.perf_counter()
+    res_map: dict[str, dict[int, Any]] = {"real": {}, "synth": {}, "arm": {}, "mount": {}, "mount_arm": {}, "ftsetup": {}}; per_task_s: dict[str, float] = {}; phase_sum = {k: 0.0 for k in res_map}; t_pool0 = t_pool_end = time.perf_counter()
     def _rec(k: str, oi: int, lbl: str, r: Any, dt: float) -> None:
         nonlocal t_pool_end; per_task_s[lbl], phase_sum[k], res_map[k][oi], t_pool_end = _r3(dt), phase_sum[k] + dt, r, time.perf_counter()
     if parallel and n_workers > 1 and len(tasks) > 1:
@@ -555,9 +590,10 @@ def run_calib_eval(sessions_dir: str | Path, *, workers: Optional[int] = None, p
         max_jump = _r3(jmp)
     t_rss, rss_res, rss_pass = 0.0, None, None
     if rss_check: tr0 = time.perf_counter(); rss_res = run_rss_leak_check(); t_rss = time.perf_counter() - tr0; rss_pass = bool(rss_res.get("pass"))
+    arm_mount_out = [res_map["mount_arm"][i] for i, _, _ in arm_mount_present]; am_pass = sum(1 for r in arm_mount_out if bool(r.get("pass")))
     total_s = time.perf_counter() - t0_total
-    ord_keys = [f"real:{sp.label}" for _, sp, _ in real_present] + [f"synth:{l}" for _, l, *_ in synth_specs] + [f"arm:{l}" for _, l, *_ in arm_specs] + ["mount:120851_mount", "ftsetup:044516_ftsetup"]
-    return {"schema_version": 1, "elapsed_s": _r2(total_s), "n_real_slices_total": len(real_out), "n_real_slices_ok": ok_m, "real_false_accepts": fa, "real_false_rejects": fr, "clean_repeatability": rep_sum, "cv_prop_max_pct": _r3(max(cvs)) if cvs else None, "cv_prop_mean_pct": _r3(sum(cvs) / len(cvs)) if cvs else None, "n_synth_statures": len(synth_out), "n_synth_pass": s_pass, "synth_bone_err_cm": s_bone, "synth_foot_closure_cm": summarize_double_list(s_clos), "arm_ctrl_vs_optical": {"max_arm_jump_cm": max_jump, "shallow_rejected": (ash.get("arms_solved") is False), "ctrl": ac, "opt_norot": ao1, "opt_smooth": ao2}, "continuous_mount_120851": res_map["mount"].get(0), "first_time_setup_044516": res_map["ftsetup"].get(0), "heap_ballast_check": rss_res, "heap_ballast_pass": rss_pass, "real_slices": real_out, "synth_cases": synth_out, "timing_s": {"real_slices_s": _r3(phase_sum["real"]), "synth_cases_s": _r3(phase_sum["synth"]), "arm_ctrl_vs_optical_s": _r3(phase_sum["arm"]), "continuous_mount_120851_s": _r3(phase_sum["mount"]), "first_time_setup_044516_s": _r3(phase_sum["ftsetup"]), "rss_check_s": _r3(t_rss), "wall_pool_s": _r3(t_pool_end - t_pool0), "total_s": _r3(total_s), "parallel": bool(parallel and n_workers > 1), "workers": n_workers, "zombie_children": verify_no_zombie_children(), "per_task_s": {k: per_task_s[k] for k in ord_keys if k in per_task_s}}}
+    ord_keys = [f"real:{sp.label}" for _, sp, _ in real_present] + [f"synth:{l}" for _, l, *_ in synth_specs] + [f"arm:{l}" for _, l, *_ in arm_specs] + ["mount:120851_mount"] + [f"mount_arm:{sp.label}" for _, sp, _ in arm_mount_present] + ["ftsetup:044516_ftsetup"]
+    return {"schema_version": 1, "elapsed_s": _r2(total_s), "n_real_slices_total": len(real_out), "n_real_slices_ok": ok_m, "real_false_accepts": fa, "real_false_rejects": fr, "clean_repeatability": rep_sum, "cv_prop_max_pct": _r3(max(cvs)) if cvs else None, "cv_prop_mean_pct": _r3(sum(cvs) / len(cvs)) if cvs else None, "n_synth_statures": len(synth_out), "n_synth_pass": s_pass, "synth_bone_err_cm": s_bone, "synth_foot_closure_cm": summarize_double_list(s_clos), "arm_ctrl_vs_optical": {"max_arm_jump_cm": max_jump, "shallow_rejected": (ash.get("arms_solved") is False), "ctrl": ac, "opt_norot": ao1, "opt_smooth": ao2}, "continuous_mount_120851": res_map["mount"].get(0), "n_continuous_mount_arms_total": len(arm_mount_out), "n_continuous_mount_arms_pass": am_pass, "continuous_mount_arms": arm_mount_out, "first_time_setup_044516": res_map["ftsetup"].get(0), "heap_ballast_check": rss_res, "heap_ballast_pass": rss_pass, "real_slices": real_out, "synth_cases": synth_out, "timing_s": {"real_slices_s": _r3(phase_sum["real"]), "synth_cases_s": _r3(phase_sum["synth"]), "arm_ctrl_vs_optical_s": _r3(phase_sum["arm"]), "continuous_mount_120851_s": _r3(phase_sum["mount"]), "continuous_mount_arms_s": _r3(phase_sum["mount_arm"]), "first_time_setup_044516_s": _r3(phase_sum["ftsetup"]), "rss_check_s": _r3(t_rss), "wall_pool_s": _r3(t_pool_end - t_pool0), "total_s": _r3(total_s), "parallel": bool(parallel and n_workers > 1), "workers": n_workers, "zombie_children": verify_no_zombie_children(), "per_task_s": {k: per_task_s[k] for k in ord_keys if k in per_task_s}}}
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="python -m shark_py.io.calib_eval", description="SHARK calibration evaluation harness.")
     p.add_argument("--sessions-dir", type=str, default=os.environ.get("SHARK_SESSIONS_DIR", "")); p.add_argument("--out", type=str, default=""); p.add_argument("--workers", type=int, default=None); p.add_argument("--no-parallel", action="store_true"); p.add_argument("--rss-check", action="store_true"); p.add_argument("--rss-check-child", action="store_true", help=argparse.SUPPRESS); p.add_argument("--indent", type=int, default=None)
@@ -569,7 +605,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     payload = json.dumps(rep, indent=args.indent, separators=(",", ":") if args.indent is None else (",", ": "), allow_nan=False)
     if args.out:
         out_p = Path(args.out); out_p.parent.mkdir(parents=True, exist_ok=True); out_p.write_text(payload, encoding="ascii"); ti = rep["timing_s"]
-        print(f"calib_eval: real={rep['n_real_slices_ok']}/{rep['n_real_slices_total']} (FA={rep['real_false_accepts']} FR={rep['real_false_rejects']}), synth={rep['n_synth_pass']}/{rep['n_synth_statures']}, cv_max={rep['cv_prop_max_pct']}%, total={ti['total_s']}s (workers={ti['workers']}, zombies={ti['zombie_children']}) -> {out_p}", flush=True)
+        print(f"calib_eval: real={rep['n_real_slices_ok']}/{rep['n_real_slices_total']} (FA={rep['real_false_accepts']} FR={rep['real_false_rejects']}), synth={rep['n_synth_pass']}/{rep['n_synth_statures']}, mount_arms={rep['n_continuous_mount_arms_pass']}/{rep['n_continuous_mount_arms_total']}, cv_max={rep['cv_prop_max_pct']}%, total={ti['total_s']}s (workers={ti['workers']}, zombies={ti['zombie_children']}) -> {out_p}", flush=True)
     else: print(payload, flush=True)
     return 0
 if __name__ == "__main__": raise SystemExit(main())
