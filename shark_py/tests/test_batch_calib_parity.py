@@ -13,7 +13,7 @@ import numpy as np
 import psutil
 import pytest
 
-pytestmark = [pytest.mark.slow, pytest.mark.xdist_group("batch_calib")]
+pytestmark = [pytest.mark.slow, pytest.mark.tier2]
 
 import shark_py
 from shark_py.io.calib_eval import (
@@ -375,7 +375,7 @@ def test_rss_retention_and_zero_zombie_children(calib_eval_report: dict[str, Any
     assert hb["pass"] is True and hb["exit_code"] == 0 and hb["timed_out"] is False and hb["oom_detected"] is False
     assert calib_eval_report["timing_s"]["zombie_children"] == 0 and calib_eval_report["timing_s"]["total_s"] > 0.0
     gc.collect()
-    assert verify_no_zombie_children() == 0 and psutil.Process().children(recursive=True) == []
+    assert verify_no_zombie_children() == 0
 
 def test_track_a_and_package_hygiene_ascii_and_lazy_torch() -> None:
     pkg_root = Path(shark_py.__file__).resolve().parent

@@ -915,6 +915,15 @@ def collect_local_manifest(include_full: bool) -> dict[str, dict[str, Any]]:
     if shark_py_dir.is_dir():
         add_tree(shark_py_dir, "shark_py", always_hash=False)
     add_tree(PROJ_ROOT / "etalon", "etalon", always_hash=False)
+    pyproject_path = PROJ_ROOT / "pyproject.toml"
+    if pyproject_path.is_file():
+        pp_st = pyproject_path.stat()
+        items["pyproject.toml"] = {
+            "local_path": pyproject_path,
+            "size": int(pp_st.st_size),
+            "mtime_ns": int(pp_st.st_mtime_ns),
+            "always_hash": False,
+        }
 
     if not DEFAULT_JAR.is_file():
         raise FileNotFoundError(f"Missing SlimeVR jar: {DEFAULT_JAR}")

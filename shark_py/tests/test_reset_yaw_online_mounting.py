@@ -376,6 +376,7 @@ def test_pause_recenter_preserves_yaw_comp_and_resets_or_disable_clear_it(tmp_pa
         mgr.shutdown()
 
 
+@pytest.mark.slow
 def test_compiled_njit_pipeline_composes_ahr_and_yaw_comp_once(tmp_path: Path) -> None:
     """Verify _apply_heading_mount_njit, _recompute_pose_njit, _step_k9_pose_njit,
     _step_spine_pose_njit, and _write_pose_njit never double-apply yaw_comp."""

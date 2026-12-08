@@ -230,8 +230,8 @@ _SHORT_MAP_CAUSE: dict[str, int] = {
 }
 _BONE_NAME_TO_IDX: dict[str, int] = {b: i for i, b in enumerate(BONE_NAMES)}
 
-# Cross-platform resource guardrail defaults (active whenever --max-speed is not set).
-# Strictly keep >= 10.0 GB physical RAM/VRAM free on Windows safe-mode.
+# Cross-platform resource guardrail defaults (enforced in both default and --max-speed modes).
+# Strictly keep >= 10.0 GB RAM free on default (>= 8.0 GB on --max-speed) and >= 6.0 GB VRAM free.
 RESERVE_RAM_GB = 10.0
 RESERVE_VRAM_GB = 10.0
 DEFAULT_PER_WORKER_RAM_GB = {
@@ -359,7 +359,7 @@ def get_system_resources() -> dict[str, Any]:
 def _estimate_worker_peak_ram_gb(phase: str, bin_mb: float) -> float:
     """Estimate single-worker peak RSS (GB) from `.slimebin` size and gate phase."""
     if phase == "cache":
-        return max(1.5, min(8.0, 1.0 + 0.008 * max(0.0, bin_mb)))
+        return max(2.0, min(16.0, 1.5 + 0.016 * max(0.0, bin_mb)))
     # Post-P4 selective mmap + load-after-Java + deduplicated invariants cuts peak commit ~52%.
     return max(1.0, min(6.5, 0.7 + 0.0062 * max(0.0, bin_mb)))
 
@@ -379,15 +379,16 @@ def compute_safe_worker_cap(
     """Compute safe parallel worker count respecting CPU, RAM, and GPU VRAM headroom.
 
     When `max_speed` is False (default):
-      - CPU: leaves >= 2 physical cores free (`max(1, cpus - 4)` on Windows SMT,
-        strictly `>= 2` physical cores free on Linux/Spark).
-      - RAM: reserves >= 10.0 GB free on Windows (`usable_ram_gb = max(0.0, avail_ram_gb - reserve_ram_gb)`)
-        and caps workers from per-worker peak RAM estimates.
-      - VRAM: if `nvidia-smi` reports numeric free VRAM, reserves >= reserve_vram_gb free.
+      - CPU: leaves >= 2 physical cores free (`max(1, effective_cpus - 4)` on Windows SMT,
+        strictly `>= 2` physical cores free on Linux/Spark without double-subtracting taskset).
+      - RAM: reserves >= max(10.0, reserve_ram_gb) GB free and caps workers from peak RAM estimates.
+      - VRAM: if `nvidia-smi` reports numeric free VRAM, reserves >= max(6.0, reserve_vram_gb) GB free.
 
     When `max_speed` is True:
-      - Uses full logical cores on Windows, and strictly keeps >= 2 cores free on Linux/Spark,
-        bypassing the RAM/VRAM headroom throttle.
+      - CPU: still leaves >= 1 physical core free (`max(1, effective_cpus - 2)` on Windows SMT,
+        strictly `>= 2` cores free on Linux/Spark without double-subtracting taskset).
+      - RAM: ALWAYS enforces >= max(8.0, reserve_ram_gb) GB free (never bypassed).
+      - VRAM: ALWAYS enforces >= 6.0 GB free VRAM (never bypassed).
     """
     res = resources if resources is not None else get_system_resources()
     os_name = str(res.get("os_name", os.name))
@@ -396,14 +397,19 @@ def compute_safe_worker_cap(
     n_tasks_eff = max(1, int(n_tasks))
 
     if os_name == "nt":
-        cpu_cap = logical_cpus if max_speed else max(1, effective_cpus - 4)
-        eff_reserve_ram = max(10.0, float(reserve_ram_gb))
+        cpu_cap = max(1, effective_cpus - 2) if max_speed else max(1, effective_cpus - 4)
     else:
         # Strictly keep >= 2 physical cores free on Linux/Spark without double-subtracting taskset.
         already_reserved = max(0, logical_cpus - effective_cpus)
         need_reserve = max(0, 2 - already_reserved)
         cpu_cap = max(1, effective_cpus - need_reserve)
-        eff_reserve_ram = float(reserve_ram_gb)
+
+    eff_reserve_ram = max(8.0, float(reserve_ram_gb)) if max_speed else max(10.0, float(reserve_ram_gb))
+    eff_reserve_vram = (
+        6.0
+        if (max_speed and float(reserve_vram_gb) == RESERVE_VRAM_GB)
+        else max(6.0, float(reserve_vram_gb))
+    )
 
     target = cpu_cap if requested is None else max(1, int(requested))
     workers = min(target, cpu_cap, n_tasks_eff)
@@ -421,38 +427,37 @@ def compute_safe_worker_cap(
     default_est_gb = DEFAULT_PER_WORKER_RAM_GB.get(phase, 4.0)
     est_ram_per_worker = float(per_worker_ram_gb) if per_worker_ram_gb is not None else default_est_gb
 
-    if not max_speed:
-        if avail_ram_gb is not None:
-            usable_ram_gb = max(0.0, float(avail_ram_gb) - eff_reserve_ram)
-            if per_worker_ram_gb is None and bin_sizes_mb:
-                top_sizes = sorted((float(x) for x in bin_sizes_mb), reverse=True)
-                best_w = 1
-                for cand_w in range(workers, 0, -1):
-                    active_sizes = top_sizes[: min(cand_w, len(top_sizes))]
-                    peak_sum = sum(_estimate_worker_peak_ram_gb(phase, mb) for mb in active_sizes)
-                    if peak_sum <= usable_ram_gb:
-                        best_w = cand_w
-                        break
-                ram_cap = best_w
-                est_ram_per_worker = round(
-                    sum(_estimate_worker_peak_ram_gb(phase, mb) for mb in top_sizes[:best_w])
-                    / max(1, min(best_w, len(top_sizes))),
-                    2,
-                )
-            else:
-                ram_cap = max(1, int(usable_ram_gb // max(0.25, est_ram_per_worker)))
-            workers = min(workers, ram_cap)
+    if avail_ram_gb is not None:
+        usable_ram_gb = max(0.0, float(avail_ram_gb) - eff_reserve_ram)
+        if per_worker_ram_gb is None and bin_sizes_mb:
+            top_sizes = sorted((float(x) for x in bin_sizes_mb), reverse=True)
+            best_w = 1
+            for cand_w in range(workers, 0, -1):
+                active_sizes = top_sizes[: min(cand_w, len(top_sizes))]
+                peak_sum = sum(_estimate_worker_peak_ram_gb(phase, mb) for mb in active_sizes)
+                if peak_sum <= usable_ram_gb:
+                    best_w = cand_w
+                    break
+            ram_cap = best_w
+            est_ram_per_worker = round(
+                sum(_estimate_worker_peak_ram_gb(phase, mb) for mb in top_sizes[:best_w])
+                / max(1, min(best_w, len(top_sizes))),
+                2,
+            )
+        else:
+            ram_cap = max(1, int(usable_ram_gb // max(0.25, est_ram_per_worker)))
+        workers = min(workers, ram_cap)
 
-        if avail_vram_gb is not None:
-            usable_vram_gb = max(0.0, float(avail_vram_gb) - float(reserve_vram_gb))
-            if per_worker_vram_gb > 0.0:
-                vram_cap = max(1, int(usable_vram_gb // float(per_worker_vram_gb)))
-            elif float(avail_vram_gb) < float(reserve_vram_gb):
-                # Protect interactive GPU workloads/games when < reserve_vram_gb remains free.
-                vram_cap = 1
-            else:
-                vram_cap = cpu_cap
-            workers = min(workers, vram_cap)
+    if avail_vram_gb is not None:
+        usable_vram_gb = max(0.0, float(avail_vram_gb) - eff_reserve_vram)
+        if per_worker_vram_gb > 0.0:
+            vram_cap = max(1, int(usable_vram_gb // float(per_worker_vram_gb)))
+        elif float(avail_vram_gb) < eff_reserve_vram:
+            # Protect interactive GPU workloads/games when < eff_reserve_vram remains free.
+            vram_cap = 1
+        else:
+            vram_cap = cpu_cap
+        workers = min(workers, vram_cap)
 
     workers = max(1, min(workers, n_tasks_eff))
     info = {
@@ -658,7 +663,7 @@ def _compute_python_engine_worker_plan(
     total_ram_gb = res.get("total_ram_gb")
     avail_vram_gb = res.get("avail_vram_gb")
     total_vram_gb = res.get("total_vram_gb")
-    reserve_ram_gb = 6.0
+    reserve_ram_gb = 8.0 if max_speed else 10.0
     reserve_vram_gb = 6.0
 
     phys_cores = logical_cpus
@@ -728,7 +733,7 @@ def _compute_python_engine_worker_plan(
 
     vram_cap: int | None = None
     usable_vram_gb: float | None = None
-    if not max_speed and os.name == "nt" and avail_vram_gb is not None:
+    if os.name == "nt" and avail_vram_gb is not None:
         usable_vram_gb = max(0.0, float(avail_vram_gb) - reserve_vram_gb)
         if float(avail_vram_gb) < reserve_vram_gb:
             # Protect interactive GPU workloads/games when < 6.0 GB VRAM remains free.
@@ -965,7 +970,7 @@ def _inspect_reference_header(
 ) -> dict[str, Any] | None:
     """Fast header-only `.ref.npz` check verifying hash, input_sig, stretch, and archive keys."""
     bin_p = Path(bin_path).resolve()
-    cache_file = Path(cache_dir) / f"{bin_p.stem}.ref.npz"
+    cache_file = _opr.reference_cache_path(bin_p, cache_dir)
     if not cache_file.is_file():
         return None
     try:
@@ -1020,7 +1025,7 @@ def _load_reference_selective(
 ) -> dict[str, Any] | None:
     """Load ONLY selected array keys + verified metadata from cached `.ref.npz` via ZIP_STORED mmap."""
     bin_p = Path(bin_path).resolve()
-    cache_file = Path(cache_dir) / f"{bin_p.stem}.ref.npz"
+    cache_file = _opr.reference_cache_path(bin_p, cache_dir)
     if not cache_file.is_file():
         return None
     ref: dict[str, Any] | None = None
@@ -1090,9 +1095,9 @@ def _load_reference_selective(
 def _cache_verify_worker_impl(task: tuple[str, str]) -> dict[str, Any]:
     """Fast selective Phase 1 verifier checking only the 16 `_REF_FLOAT_CHECK_KEYS` via mmap."""
     bin_str, cache_str = task
-    bin_path = Path(bin_str)
+    bin_path = Path(bin_str).resolve()
     cache_dir = Path(cache_str)
-    cache_file = cache_dir / f"{bin_path.stem}.ref.npz"
+    cache_file = _opr.reference_cache_path(bin_path, cache_dir)
     t0 = time.perf_counter()
     ref = _load_reference_selective(bin_path, cache_dir, _REF_FLOAT_CHECK_KEYS, use_mmap=True)
     if ref is None:
@@ -1137,9 +1142,9 @@ def _cache_verify_worker(task: tuple[str, str]) -> dict[str, Any]:
 def _cache_worker_impl(task: tuple[str, str, bool]) -> dict[str, Any]:
     """Worker to build/verify one `.ref.npz` cache file (cold rebuild path)."""
     bin_str, cache_str, force_rebuild = task
-    bin_path = Path(bin_str)
+    bin_path = Path(bin_str).resolve()
     cache_dir = Path(cache_str)
-    cache_file = cache_dir / f"{bin_path.stem}.ref.npz"
+    cache_file = _opr.reference_cache_path(bin_path, cache_dir)
     prev_mtime = cache_file.stat().st_mtime_ns if cache_file.is_file() else -1
     t0 = time.perf_counter()
     ref = load_or_build_reference(
@@ -3366,12 +3371,12 @@ def main(argv: list[str] | None = None) -> int:
         "--workers",
         type=int,
         default=None,
-        help="Max parallel workers (default: auto cross-platform CPU/RAM/VRAM guardrail).",
+        help="Max parallel workers (capped by CPU/RAM/VRAM headroom guardrails).",
     )
     ap.add_argument(
         "--max-speed",
         action="store_true",
-        help="Bypass RAM/VRAM headroom throttle and use full Windows logical cores (keeps >= 2 cores free on Linux/Spark).",
+        help="Use higher CPU cap while still keeping >= 1 physical core free (>= 2 on Linux/Spark), >= 8.0 GB RAM free, and >= 6.0 GB VRAM free.",
     )
     ap.add_argument("--top-k", type=int, default=12, help="Top-K anomaly windows retained per recording.")
     ap.add_argument("--cache-only", action="store_true", help="Pre-cache and verify .ref.npz files only.")
@@ -3520,6 +3525,7 @@ def main(argv: list[str] | None = None) -> int:
         n_ver_w = max(1, min(n_cache_workers, len(verify_tasks)))
         ex = ProcessPoolExecutor(
             max_workers=n_ver_w,
+            max_tasks_per_child=1,
             initializer=_pin_worker_cpus,
             initargs=(usable_pin_cpus,),
         )

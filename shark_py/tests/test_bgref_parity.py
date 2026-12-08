@@ -41,10 +41,14 @@ def _synth_frame(now_ns: int, hmd_y: float = 1.65, mode_6t: bool = False, has_l:
 def _ingest_n(bg: Any, t0: int, stop: int, start: int = 0, **kw: Any) -> None:
     for i in range(start, stop): bg.ingestDirect(*_synth_frame(t0 + i * 20_000_000, **kw))
 
+_PROJ_ROOT = Path(__file__).resolve().parents[2]
+
+
 def _require_golden(gold_name: str, need_rec: bool = True) -> tuple[dict[str, Any], Path | None]:
     g_env, r_env = os.environ.get("SHARK_PY_GOLDEN_DIR", "").strip(), os.environ.get("SHARK_PY_RECORDINGS_DIR", "").strip()
-    if not g_env or not r_env: pytest.skip("Set SHARK_PY_GOLDEN_DIR and SHARK_PY_RECORDINGS_DIR to run Kotlin parity tests")
-    g_path, r_dir = Path(g_env) / "bgref_probe" / gold_name, Path(r_env)
+    g_dir = Path(g_env) if g_env else (_PROJ_ROOT / "processing_cache" / "parity_goldens")
+    r_dir = Path(r_env) if r_env else (_PROJ_ROOT / "sessions_highrate")
+    g_path = g_dir / "bgref_probe" / gold_name
     if not g_path.is_file() or not r_dir.is_dir(): pytest.skip(f"Missing golden or recordings dir: {g_path}, {r_dir}")
     g = json.loads(g_path.read_text(encoding="utf-8"))
     if not need_rec: return g, None
@@ -286,6 +290,7 @@ def test_kotlin_parity_static_math() -> None:
             assert bg.runZpSvf4AndD2ForTest(t_sec, x, c["fcHz"], c["gapResetS"], oy, od2) is bool(c["ok"]) and _merr(oy, c["outY"]) < 1e-13 and _merr(od2, c["outD2"]) < 1e-10
     assert "torch" not in sys.modules
 
+@pytest.mark.slow
 @pytest.mark.parametrize("gold_name", ["bgref_5s_023041.json", "bgref_5s_065729.json"])
 def test_kotlin_parity_5s_ingest_ring_aa(gold_name: str) -> None:
     g, rec_path = _require_golden(gold_name); assert rec_path is not None
@@ -311,6 +316,7 @@ def test_kotlin_parity_5s_ingest_ring_aa(gold_name: str) -> None:
         assert all(_merr(getattr(r, f), gr[f]) < tol for f, tol in (("psiBgDeg", 1e-9), ("sigmaBgDeg", 1e-9), ("lsPub9x9", 1e-8)))
     assert "torch" not in sys.modules
 
+@pytest.mark.slow
 @pytest.mark.parametrize("gold_name", ["bgref_5min_023041_9t.json", "bgref_5min_023041_6t.json", "bgref_5min_065729_9t.json"])
 def test_kotlin_parity_5min_replay(gold_name: str) -> None:
     g, rec_path = _require_golden(gold_name); assert rec_path is not None

@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from shark_py.numba_cache import (
     compute_module_transitive_hashes,
     current_opt_profile,
@@ -93,6 +95,7 @@ def _run_probe(repo_root: Path, *, extra_env: dict[str, str] | None = None) -> d
     return json.loads(p.stdout.strip().splitlines()[-1])
 
 
+@pytest.mark.slow
 def test_transitive_callee_edit_invalidates_caller(tmp_path: Path) -> None:
     """Invariant: Editing a cross-file callee invalidates its caller and executes the new return value.
     Tier: Tier 1 (parallel-safe, isolated tmp_path cache, zero shared mutable state).
@@ -133,6 +136,7 @@ def test_transitive_callee_edit_invalidates_caller(tmp_path: Path) -> None:
     assert r3["misses"] == 0
 
 
+@pytest.mark.slow
 def test_opt_profile_isolation(tmp_path: Path) -> None:
     """Invariant: NUMBA_OPT=0 and NUMBA_OPT=3 write to disjoint opt_profile subdirectories without poisoning.
     Tier: Tier 1 (parallel-safe, isolated tmp_path cache).
@@ -161,6 +165,7 @@ def test_opt_profile_isolation(tmp_path: Path) -> None:
     assert r_o3_warm["hits"] >= 1 and r_o3_warm["misses"] == 0
 
 
+@pytest.mark.slow
 def test_relocatable_cross_copy_cache_sharing(tmp_path: Path) -> None:
     """Invariant: Identical modules in two separate repo paths share 100% of compiled .nbc binaries.
     Tier: Tier 1 (parallel-safe, isolated tmp_path cache).
@@ -182,6 +187,7 @@ def test_relocatable_cross_copy_cache_sharing(tmp_path: Path) -> None:
     assert r2["misses"] == 0, f"Unexpected cache miss in copy2: {r2}"
 
 
+@pytest.mark.slow
 def test_numba_cache_dir_override_and_pure_stdlib_helpers(tmp_path: Path) -> None:
     """Invariant: NUMBA_CACHE_DIR overrides SHARK_NUMBA_CACHE_DIR; host-root, lazy import, and prune work cleanly.
     Tier: Tier 1 (parallel-safe, isolated tmp_path).

@@ -226,6 +226,7 @@ def test_p0_1_projection_bounds_no_double_shrinkage_and_no_15cm_midpoint_clamp()
     assert float(proj_e8[4]) < 0.0
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("case_id,fname,t0,t1", _REAL_SKI_CASES)
 def test_p0_1_cold_start_ski_pose_stays_near_anat_cold_no_midpoint_valley(
     case_id: str,
@@ -273,6 +274,7 @@ def test_p0_1_cold_start_ski_pose_stays_near_anat_cold_no_midpoint_valley(
         assert float(res.strap_gamma[e_idx]) < STRAP_GAMMA_OVERWRITE_THRESH
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("case_id,fname,t0,t1", _REAL_SKI_CASES)
 def test_p0_2_ski_pose_preseeded_otpe_zero_collapse_keeps_314_357(
     case_id: str,
@@ -337,6 +339,7 @@ def test_p0_2_ski_pose_preseeded_otpe_zero_collapse_keeps_314_357(
         assert otpe.is_edge_verifying(e)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("case_id,fname,t0,t1", _REAL_FULL_CASES)
 def test_p0_2_full_capture_with_walking_updates_straps_above_gamma_threshold(
     case_id: str,
@@ -503,6 +506,7 @@ def test_p1_3_tracker_r_right_exact_identity_and_room_turn_gt_45deg_zero_wipe() 
     assert abs(float(otpe.u_hat[4, 4]) - 0.357) < 1e-12
 
 
+@pytest.mark.slow
 def test_end_to_end_continuous_automount_stop_and_apply_preserves_otpe_straps() -> None:
     """End-to-end ContinuousMountingCalibrator.stopAndApply preserves learned 31.4/35.7 cm straps on 044516 ski."""
     path = fx.resolve_recording("rec_2026-11-29_044516.slimebin", optional=True)

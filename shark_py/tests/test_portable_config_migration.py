@@ -27,6 +27,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BUILD_PORTABLE_PATH = REPO_ROOT / "tools" / "build_portable_zip.py"
@@ -276,6 +278,7 @@ def test_clean_portable_migration_python_helper_and_source_immutability(tmp_path
     assert _parse_simple_yaml(ik_missing)["poseDisagreementGuardEnabled"] is False
 
 
+@pytest.mark.slow
 def test_clean_portable_migration_embedded_powershell_and_linux_scripts(tmp_path: Path) -> None:
     mod = _load_build_portable()
 
@@ -315,7 +318,10 @@ def test_clean_portable_migration_embedded_powershell_and_linux_scripts(tmp_path
     )
 
     shell = shutil.which("pwsh") or shutil.which("powershell")
-    assert shell is not None, "Expected pwsh or powershell on Windows to test LAUNCH_BETA_PS1 directly"
+    if shell is None:
+        if sys.platform == "win32":
+            assert shell is not None, "Expected pwsh or powershell on Windows to test LAUNCH_BETA_PS1 directly"
+        return
     proc = subprocess.run(
         [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(runner)],
         capture_output=True,

@@ -296,6 +296,7 @@ def test_e2e_lifecycle_five_cycles_determinism_rss_zero_zombie(tmp_path: pathlib
         sb = tmp_path / "lifecycle_synth.slimebin"
         _write_synthetic_slimebin(sb, n_frames=n_frames, dt_s=0.00625, reset_at_frame=160)
     proc, base_thr, rss_mb = psutil.Process(), threading.active_count(), []
+    base_ch = len(proc.children(recursive=True))
     c1 = c5 = None
     for cyc in range(5):
         out_bin = tmp_path / f"cycle_{cyc}.bin"
@@ -308,7 +309,8 @@ def test_e2e_lifecycle_five_cycles_determinism_rss_zero_zombie(tmp_path: pathlib
         rss_mb.append(proc.memory_info().rss / (1024.0 * 1024.0))
     assert c1 is not None and c1 == c5
     assert (max(rss_mb[1:]) - rss_mb[1]) < 24.0, f"RSS growth: {rss_mb}"
-    assert threading.active_count() <= base_thr and proc.children(recursive=True) == []
+    from shark_py.io.calib_eval import verify_no_zombie_children
+    assert threading.active_count() <= base_thr and len(proc.children(recursive=True)) <= base_ch and verify_no_zombie_children() == 0
     assert "torch" not in sys.modules
 
 
@@ -539,11 +541,11 @@ def test_sequential_in_process_replay_isolation(tmp_path: pathlib.Path) -> None:
     assert status_1 == status_2
 
 
-# 12. Tier-1: Two-Subprocess Cold-Then-Warm .nbc Numba Cache Load Test
+# 12. Tier-2: Two-Subprocess Cold-Then-Warm .nbc Numba Cache Load Test
 @pytest.mark.tier2
 def test_warm_nbc_cache_two_subprocess_load(tmp_path: pathlib.Path) -> None:
     """Invariant: Fresh warm subprocess loads .nbc Numba cache in < 1.0 s with hits >= 1, misses == 0, no torch.
-    Tier: Tier 1 (cache/hygiene verification, isolated per-test NUMBA_CACHE_DIR, parallel-safe).
+    Tier: Tier 2 (timing/cache verification, isolated per-test NUMBA_CACHE_DIR, runs serial with -n 0).
     Budget: 1 sequential child process (BLAS/OMP/Numba=1), < 256 MB RAM.
     """
     cache_dir = tmp_path / "nbc_cache"

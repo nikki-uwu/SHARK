@@ -38,6 +38,8 @@ import ctypes
 import gc
 import importlib.util
 import json
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -1075,7 +1077,9 @@ def _rss_mb() -> float:
         return -1.0
 
 
-RESERVE_RAM_GB = 6.0
+RESERVE_RAM_GB = 10.0
+RESERVE_RAM_MAX_SPEED_GB = 8.0
+RESERVE_VRAM_GB = 6.0
 ESTIMATED_RAM_PER_WORKER_GB = 1.0
 
 
@@ -1129,19 +1133,49 @@ def get_memory_gb() -> tuple[float | None, float | None]:
     return None, None
 
 
+def _probe_free_vram_gb() -> float | None:
+    """Return free GPU VRAM (GB) via nvidia-smi if available and numeric."""
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        return None
+    try:
+        proc = subprocess.run(
+            [nvidia_smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        best_mib: float | None = None
+        for line in proc.stdout.splitlines():
+            try:
+                val = float(line.strip().split(",")[0])
+            except ValueError:
+                continue
+            if best_mib is None or val > best_mib:
+                best_mib = val
+        return None if best_mib is None else best_mib / 1024.0
+    except Exception:
+        return None
+
+
 def compute_safe_worker_cap(
     requested: int | None = None,
     n_tasks: int = 1,
     max_speed: bool = False,
 ) -> tuple[int, str]:
-    """Resolve worker count via CPU + RAM scaling; explicit requested always overrides.
+    """Resolve worker count via CPU + RAM + VRAM scaling; RAM/VRAM caps apply in all modes.
 
     Safe default (max_speed=False):
-      - CPU: max(1, cpus - 4) on Windows, max(1, cpus - 2) on Linux/Spark.
-      - RAM: capped to keep >= 6.0 GB physical RAM free.
+      - CPU: max(1, cpus - 4) on Windows SMT, >= 2 cores free on Linux/Spark (no taskset double-subtract).
+      - RAM: capped to keep >= 10.0 GB physical RAM free.
+      - VRAM: capped when < 6.0 GB GPU VRAM remains free on Windows.
     Max-speed (max_speed=True):
-      - CPU: all logical cores on Windows, max(1, cpus - 1) on Linux/Spark.
-      - RAM: no 6.0 GB throttle.
+      - CPU: leaves >= 1 physical core free (max(1, cpus - 2) on Windows SMT, >= 2 on Linux/Spark).
+      - RAM: still capped to keep >= 8.0 GB physical RAM free.
+      - VRAM: still capped when < 6.0 GB GPU VRAM remains free on Windows.
     """
     n_tasks_eff = max(1, int(n_tasks))
     logical_cpus = os.cpu_count() or 1
@@ -1154,27 +1188,40 @@ def compute_safe_worker_cap(
         except Exception:
             pass
 
+    if os.name == "nt":
+        cpu_cap = max(1, effective_cpus - 2) if max_speed else max(1, effective_cpus - 4)
+    else:
+        already_reserved = max(0, logical_cpus - effective_cpus)
+        need_reserve = max(0, 2 - already_reserved)
+        cpu_cap = max(1, effective_cpus - need_reserve)
+
     free_gb, total_gb = get_memory_gb()
     ram_text = f"free_ram={free_gb:.1f}/{total_gb:.1f} GB" if free_gb is not None else "free_ram=unknown"
+    free_vram_gb = _probe_free_vram_gb() if os.name == "nt" else None
+    vram_text = f", free_vram={free_vram_gb:.1f} GB" if free_vram_gb is not None else ""
+    eff_reserve_ram = max(8.0, RESERVE_RAM_MAX_SPEED_GB) if max_speed else max(10.0, RESERVE_RAM_GB)
 
     if requested is not None:
-        workers = max(1, min(int(requested), n_tasks_eff))
-        return workers, f"mode=override(requested={int(requested)}), {ram_text}"
+        workers = max(1, min(int(requested), cpu_cap, n_tasks_eff))
+        mode_tag = f"override(requested={int(requested)})"
+    else:
+        workers = min(cpu_cap, n_tasks_eff)
+        mode_tag = "max-speed" if max_speed else "safe"
 
-    if max_speed:
-        cpu_cap = logical_cpus if os.name == "nt" else max(1, effective_cpus - 1)
-        workers = max(1, min(cpu_cap, n_tasks_eff))
-        return workers, f"mode=max-speed, cpu_cap={cpu_cap}/{effective_cpus}, {ram_text}"
-
-    cpu_cap = max(1, effective_cpus - 4) if os.name == "nt" else max(1, effective_cpus - 2)
-    workers = min(cpu_cap, n_tasks_eff)
+    ram_note = ""
     if free_gb is not None:
-        usable_ram_gb = max(0.0, float(free_gb) - RESERVE_RAM_GB)
+        usable_ram_gb = max(0.0, float(free_gb) - eff_reserve_ram)
         ram_cap = max(1, int(usable_ram_gb // ESTIMATED_RAM_PER_WORKER_GB))
         workers = max(1, min(workers, ram_cap))
-        note = f"mode=safe, cpu_cap={cpu_cap}/{effective_cpus}, {ram_text}, ram_cap={ram_cap}"
-    else:
-        note = f"mode=safe, cpu_cap={cpu_cap}/{effective_cpus}, {ram_text}"
+        ram_note = f", reserve={eff_reserve_ram:.1f}GB, ram_cap={ram_cap}"
+
+    vram_note = ""
+    if free_vram_gb is not None and free_vram_gb < RESERVE_VRAM_GB:
+        workers = 1
+        vram_note = f", vram_cap=1(<{RESERVE_VRAM_GB:.1f}GB)"
+
+    workers = max(1, min(workers, n_tasks_eff))
+    note = f"mode={mode_tag}, cpu_cap={cpu_cap}/{effective_cpus}, {ram_text}{ram_note}{vram_text}{vram_note}"
     return workers, note
 
 
@@ -1646,16 +1693,16 @@ def main() -> None:
         type=int,
         default=None,
         help=(
-            "Explicit worker override (default: dynamic CPU/RAM guardrail: "
-            "max(1, cpus-4) on Windows or max(1, cpus-2) on Linux, capped to keep >= 6.0 GB RAM free)."
+            "Explicit worker ceiling (still bounded by CPU/RAM/VRAM guardrails: "
+            ">= 1 physical core free on Windows / >= 2 on Linux/Spark, >= 10.0 GB RAM free default / >= 8.0 GB --max-speed, >= 6.0 GB VRAM free)."
         ),
     )
     parser.add_argument(
         "--max-speed",
         action="store_true",
         help=(
-            "Bypass the 6.0 GB RAM reserve and use all logical cores on Windows "
-            "or max(1, cpus-1) on Linux/Spark."
+            "Use higher Windows CPU cap (effective_cpus-2, >= 1 physical core free; >= 2 cores free on Linux/Spark) "
+            "while still enforcing >= 8.0 GB RAM free and >= 6.0 GB VRAM free."
         ),
     )
     parser.add_argument(

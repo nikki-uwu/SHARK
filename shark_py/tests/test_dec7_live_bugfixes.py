@@ -354,6 +354,7 @@ def _run_synthetic_bgref_arm_swap(swap_start_s: float, swap_end_s: float) -> tup
         return res, diag, sb_last, int(res.armCtrlActiveMask)
 
 
+@pytest.mark.slow
 def test_bug1_bgref_transient_swap_bins_unlock_arm_solve_and_majority_swap_blocks() -> None:
     """Bug 1: 36 s transient swap episode must NOT abort arm HMM; full-window swap still blocks."""
     # Case A: 36 s swap episode (3-4 swap bins) followed by clean curls -> arms MUST unlock and recover yaw!
@@ -385,6 +386,7 @@ def test_bug1_bgref_transient_swap_bins_unlock_arm_solve_and_majority_swap_block
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_bug2_wave3_recalibration_unpins_stock_035_and_preserves_custom() -> None:
     """Bug 2: Stock 0.35 m / 0.36 m shouldersWidth under CALIBRATED must solve freely; 0.41 m stays pinned."""
     assert is_custom_calibrated_shoulders_width(ProportionsStatus.CALIBRATED, 0.35) is False
@@ -439,6 +441,7 @@ def test_bug2_wave3_recalibration_unpins_stock_035_and_preserves_custom() -> Non
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_bug3_quest_pro_angled_grip_recovers_wrist_and_shoulders_distance() -> None:
     """Bug 3: Mirror-symmetric Quest Pro grip (~28 deg off Vive wand) must not bias shouldersDistance."""
     bundle = fx.generate_ppct_proportional_9t_capture(
@@ -535,6 +538,7 @@ def test_bug3_quest_pro_angled_grip_recovers_wrist_and_shoulders_distance() -> N
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_bug4_single_continuous_deep_squat_block_unlocks_ll_gamma() -> None:
     """Bug 4: Single planted ~80 cm deep squat block must yield llGamma > 0; stand-only stays 0.0."""
     # generate_ppct_proportional_9t_capture keeps both feet planted in one continuous stance spot
@@ -570,6 +574,7 @@ def test_bug4_single_continuous_deep_squat_block_unlocks_ll_gamma() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_bug5_bug6_wave3_mounting_chest_tap_hdtf_and_yaw_reset_seam() -> None:
     """Bugs 5 & 6: Chest tap with HDTF ON causes zero torso latch; yaw reset preserves arm stance_dy."""
     skel, head, body = _make_live_9t_skeleton()

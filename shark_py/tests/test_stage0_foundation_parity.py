@@ -298,8 +298,8 @@ def test_slimebin_feeder_and_slimelv2_roundtrip(tmp_path: pathlib.Path) -> None:
         s20 = live_bin.read_bytes()[: 32 + 20 * 1288]; p_in, p_out = tmp_path / "g20.bin", tmp_path / "g20_rt.bin"
         p_in.write_bytes(s20); SF.write_slimelv2(p_out, SF.read_slimelv2(p_in)); assert p_out.read_bytes() == s20
 
+@pytest.mark.slow
 @pytest.mark.parametrize("tag,stem,n_frames", [("023041", "rec_2026-11-30_023041", 803), ("065729", "rec_2026-11-27_065729", 797)])
-
 def test_fk_5s_real_capture_parity(tag: str, stem: str, n_frames: int) -> None:
     sb_p, probe_p = _SESS_DIR / f"{stem}.slimebin", _PROBE_DIR / f"fk_5s_{tag}.bin"
     if not sb_p.is_file() or not probe_p.is_file(): pytest.skip(f"Missing {sb_p.name} or {probe_p.name}")

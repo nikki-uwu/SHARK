@@ -180,6 +180,7 @@ def test_high_disturbance_filter_parity() -> None:
 
 
 # 4. OnlineMountingEstimator
+@pytest.mark.slow
 def test_online_mounting_parity() -> None:
     om = OnlineMountingEstimator(); om.enabled = True; om.bgMountFusionEnabled = True
     dt, n = 0.02, 300
@@ -395,6 +396,7 @@ print(json.dumps({"rss_mb": rss, "steady_delta_mb": max(rss[1:]) - rss[1], "torc
 
 @pytest.mark.tier2
 def test_online_core_isolated_rss_and_track_b_hygiene() -> None:
+    base_ch = len(psutil.Process().children(recursive=True))
     env = os.environ.copy()
     for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS", "TORCH_NUM_THREADS"):
         env[k] = "1"
@@ -404,7 +406,8 @@ def test_online_core_isolated_rss_and_track_b_hygiene() -> None:
     data = json.loads([ln for ln in cp.stdout.splitlines() if ln.strip()][-1])
     assert len(data["rss_mb"]) == 5 and float(data["steady_delta_mb"]) <= 2.0, f"RSS leak: {data}"
     assert data["torch"] is False and int(data["children"]) == 0
-    assert "torch" not in sys.modules and psutil.Process().children(recursive=True) == []
+    from shark_py.io.calib_eval import verify_no_zombie_children
+    assert "torch" not in sys.modules and len(psutil.Process().children(recursive=True)) <= base_ch and verify_no_zombie_children() == 0
 
     shark_dir = pathlib.Path(shark_py.__file__).resolve().parent / "shark"
     forbidden = ("to_" + "delete", "mar" + "cus", "ni" + "kki", "man" + "ok")

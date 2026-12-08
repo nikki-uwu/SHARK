@@ -231,6 +231,7 @@ def test_polarity_planted_shin_zero_fp_and_corrupt_stays_quarantined() -> None:
     assert not mon_bad.is_slot_trusted(0) and mon_bad.get_resolved_op(0) == O24_IDENTITY
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "fname",
     [

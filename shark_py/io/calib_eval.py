@@ -381,10 +381,21 @@ def summarize_double_list(vals: Sequence[float]) -> dict[str, Any]:
     arr = np.asarray(vals, dtype=np.float64); mu = float(np.mean(arr)); sd = float(np.sqrt(np.mean((arr - mu) ** 2))); abs_s = np.sort(np.abs(arr))
     return {"n": n, "mu": _r3(mu), "sigma": _r3(sd), "p95": _r3(float(abs_s[min(n - 1, max(0, int(math.ceil(0.95 * n)) - 1))])), "max": _r3(float(abs_s[-1])), "cv_pct": _r3(100.0 * sd / abs(mu)) if abs(mu) > 1e-6 else 0.0}
 def default_worker_count() -> int:
-    phys = (psutil.cpu_count(logical=False) if psutil is not None else None) or (max(1, (os.cpu_count() or 4) // 2) if sys.platform == "win32" else max(1, os.cpu_count() or 4))
-    w = min(15, max(1, phys - 1)) if sys.platform == "win32" else min(18, max(1, phys - 2))
+    logical = max(1, os.cpu_count() or 4)
+    if sys.platform == "win32":
+        phys = (psutil.cpu_count(logical=False) if psutil is not None else None) or max(1, logical // 2)
+        w = min(15, max(1, phys - 1))
+    else:
+        eff = logical
+        if hasattr(os, "sched_getaffinity"):
+            try:
+                aff = os.sched_getaffinity(0)
+                if aff: eff = len(aff)
+            except OSError: pass
+        need = max(0, 2 - max(0, logical - eff))
+        w = min(18, max(1, eff - need))
     if psutil is not None:
-        try: hd = psutil.virtual_memory().available / (1024.0 ** 3) - 6.0; w = 1 if hd <= 0.4 else min(w, max(1, int(hd / 0.40)))
+        try: hd = psutil.virtual_memory().available / (1024.0 ** 3) - 8.0; w = 1 if hd <= 0.5 else min(w, max(1, int(hd / 0.50)))
         except Exception: pass
     return max(1, int(w))
 def _worker_init() -> None:
@@ -392,9 +403,22 @@ def _worker_init() -> None:
     if sys.platform.startswith("linux") and platform.machine().lower() in ("aarch64", "arm64") and (os.cpu_count() or 0) == 20 and hasattr(os, "sched_setaffinity"):
         try: os.sched_setaffinity(0, set(range(20)) - {0, 10})
         except Exception: pass
+def _is_mp_resource_tracker(ch: Any) -> bool:
+    try:
+        if psutil is not None and ch.status() == psutil.STATUS_ZOMBIE:
+            return False
+        return "multiprocessing.resource_tracker" in " ".join(ch.cmdline())
+    except Exception:
+        return False
+
+
 def verify_no_zombie_children() -> int:
-    try: return 0 if psutil is None else len(psutil.Process(os.getpid()).children(recursive=True))
-    except Exception: return 0
+    if psutil is None:
+        return 0
+    try:
+        return sum(1 for ch in psutil.Process(os.getpid()).children(recursive=True) if not _is_mp_resource_tracker(ch))
+    except Exception:
+        return 0
 def _exec_calib_task(task: tuple[Any, ...]) -> tuple[str, int, str, Any, float]:
     kind, oi, lbl, payload = task[0], int(task[1]), str(task[2]), task[3]; t0 = time.perf_counter()
     try:

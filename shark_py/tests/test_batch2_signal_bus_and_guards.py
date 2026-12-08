@@ -279,6 +279,7 @@ def test_b22_b24_front_end_bus_parity_and_turn_gate() -> None:
     assert max_ahf_err < 1e-12
 
 
+@pytest.mark.slow
 def test_b22_b24_hmd_stale_isolation_and_polarity_rz180_detection() -> None:
     """Invariant: Stalling L_SHIN for 1.0 s keeps bus.hmd_svf_usable=True and PolarityMonitor
     still detects an Rz(180)-flipped HIP tracker via shared_bus.
@@ -358,6 +359,7 @@ def test_b22_b24_hmd_stale_isolation_and_polarity_rz180_detection() -> None:
     assert snap.slots[0].stage == STAGE_CONFIRMED
 
 
+@pytest.mark.slow
 def test_b22_one_way_firewall_and_k9_decoupling() -> None:
     """Invariant: FrontEndSignalBus outputs are bitwise invariant to downstream AHR/OME/K9
     state, and K9 maintains 0.000 deg clean passthrough.
@@ -400,6 +402,7 @@ def test_b22_one_way_firewall_and_k9_decoupling() -> None:
 # 2. B2.3: PostureAndStandingState step-reanchor, yaw-invariance & LegTweaks
 # ---------------------------------------------------------------------------
 
+@pytest.mark.slow
 def test_b23_posture_guardian_step_reanchor_table_reject_and_consumers() -> None:
     """Invariant: +0.50 m Guardian floor jump snaps y_stand_m from 1.65 -> 2.15 m within 2.6 s
     across OTPE, AHR, OME, and AnalyticalSmoothSpine, while static HMD-on-table at 0.75 m
@@ -461,6 +464,7 @@ def test_b23_posture_guardian_step_reanchor_table_reject_and_consumers() -> None
     assert abs(spine.standing_hmd_y - 2.15) < 1e-3
 
 
+@pytest.mark.slow
 def test_b23_posture_yaw_invariance_and_leg_tweaks_chair_sit() -> None:
     """Invariant: Rotating all body trackers by +73 deg yaw changes PostureAndStandingState
     outputs by < 1e-12; LegTweaks seated knee guard works both SHARK OFF and SHARK ON.
@@ -586,6 +590,7 @@ def test_b26_hmd_yaw_rad_merge_and_oop_otpe_before_ahr() -> None:
 # 4. B2.7: Mid-session WAIST disconnect & clean 6T -> 9T recovery
 # ---------------------------------------------------------------------------
 
+@pytest.mark.slow
 def test_b27_waist_disconnect_fallback_and_reconnect_recovery() -> None:
     """Invariant: Setting waist.status=DISCONNECTED mid-session cleanly switches OTPE, AHR,
     and OME to 6T (HIP->WAIST fallback, E8 active, E0/E1 inactive), and reconnecting WAIST
@@ -698,6 +703,7 @@ def test_b27_waist_disconnect_fallback_and_reconnect_recovery() -> None:
 # 5. B2.9: Rate-adapted K9 VelHPF_Fast & OTPE step_direct MAX_AGE_MS
 # ---------------------------------------------------------------------------
 
+@pytest.mark.slow
 def test_b29_rate_adapted_k9_and_otpe_50hz() -> None:
     """Invariant:
       1. Exact 14.0 Hz for K9 VelHPF_Fast on >= 64 Hz; exact 50.0 ms MAX_AGE_MS on >= 100 Hz.
@@ -828,6 +834,7 @@ def test_pr_fix1_posture_on_pause_or_recenter_clears_motion_latches_preserves_y_
     assert abs(ps.y_stand_m - y_before) < 1e-12
 
 
+@pytest.mark.slow
 def test_pr_fix2_front_end_bus_reset_slot_and_otpe_warmup_suppresses_preflip_svf4() -> None:
     """Invariant: front_end_bus.reset_slot(j) resets ONLY slot j without disturbing healthy slots,
     and OTPE enforces slot_f[SF_WARM, j] > 0.0 during the 0.25 s warmup in use_bus mode (zeroing
@@ -906,6 +913,7 @@ def test_pr_fix2_front_end_bus_reset_slot_and_otpe_warmup_suppresses_preflip_svf
     assert (otpe.svf_usable_slot_mask & (1 << 2)) != 0
 
 
+@pytest.mark.slow
 def test_pr_fix3_posture_dt_gap_gt_0_5s_reseeds_and_manager_pause_resets() -> None:
     """Invariant: PostureAndStandingState.update_from_skeleton treats dt > 0.5 s as a gap
     (clearing motion latches and re-seeding without pulsing movement), and IkHeadingManager
