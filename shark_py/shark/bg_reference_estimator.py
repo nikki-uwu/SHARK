@@ -21,6 +21,7 @@ HAND_FREEZE_STREAK_STATIC, HAND_FREEZE_STREAK_MOVING, ARM_MIN_CLEAN_SUBSEG, ARM_
 ARM_HMM_CAUCHY_DELTA_M, ARM_HMM_SIGMA_GEOM_M, ARM_HMM_TAU_CORR_S, ARM_HMM_Q_DEG_RT_S, ARM_HMM_RST_CONT_SIG_DEG, ARM_HMM_RST_P_SLIP, ARM_HMM_RST_SLIP_SIG_DEG, ARM_HMM_RST_PRIOR_SIG_DEG = 0.055, 0.040, 8.0, 0.30, 0.50, 0.005, 45.0, 35.0
 ARM_HMM_GRIP_CTRL_M, ARM_HMM_GRIP_CTRL_SIG_M, ARM_HMM_GRIP_HAND_M, ARM_HMM_GRIP_HAND_SIG_M, ARM_HMM_MAX_HAND_SPD_MS, ARM_HMM_SIG_MIN_DEG, ARM_HMM_SIG_MAX_DEG, ARM_HMM_PUB_SIG_FLOOR_DEG, ARM_HMM_UNIF_SLIP = 0.095, 0.025, 0.015, 0.025, 4.5, 2.5, 45.0, 3.5, 1e-4
 ARM_HMM_LOC_HALF_CELLS, ARM_HMM_FAR_CELLS, ARM_HMM_G8_SLOC_MIN, ARM_HMM_G8_SIG_MAX_DEG, ARM_HMM_G8_MFAR_MIN_NATS = 15, 22, 0.85, 10.0, 3.0
+ARM_CH1_SCHUR_GUARD_MAX, ARM_CH1_SCHUR_GUARD_DPSI_DEG = 0.25, 10.0
 ARM_CH2_SIGMA_PLANE_M, ARM_CH2_BETA_EXT_RAD, ARM_CH2_PHI0_RAD = 0.08, 15.0 * DEG_TO_RAD, 115.0 * DEG_TO_RAD
 ARM_CH2_PHI_MIN_RAD, ARM_CH2_PHI_FULL_RAD, ARM_CH2_TILT_FULL_DEG, ARM_CH2_TILT_MAX_DEG = 45.0 * DEG_TO_RAD, 90.0 * DEG_TO_RAD, 22.0, 45.0
 ARM_CH2_M_CLAMP_RAD, ARM_CH2_MIN_STD_M, ARM_CH2_SIG_CAL_MAX_DEG, ARM_CH2_NEAR_C1_S, ARM_CH2_PHI_CAL_MIN_RAD, ARM_CH2_TILT_CAL_MAX_DEG = 35.0 * DEG_TO_RAD, 0.015, 8.0, 60.0, 55.0 * DEG_TO_RAD, 45.0
@@ -246,12 +247,14 @@ BG_SOLVE_I64_LEN = 36
 BG_SF_T_NOW_SEC, BG_SF_LAG_S, BG_SF_SOLVE_STRIDE_S, BG_SF_LAST_EXITED_T_SEC = 0, 1, 2, 3
 BG_SF_CAUSAL_STAND_Y, BG_SF_YAW_PRIOR_T_SEC, BG_SF_SNAP_LAST_EXITED_T_SEC, BG_SF_SNAP_CAUSAL_Y = 4, 5, 6, 7
 BG_SF_SNAP_YAW_T_SEC, BG_SF_LAST_PUB_LAG_S, BG_SF_WIN_EPOCH_DUR_S, BG_SF_LAST_SOLVE_T_SEC = 8, 9, 10, 11
+BG_SF_SNAP_ARM_PSI_L, BG_SF_SNAP_ARM_PSI_R = 12, 13
 BG_SOLVE_F64_LEN = 16
 
 BG_SU_WARM_START, BG_SU_USE_CAL_DEBIAS, BG_SU_RUN_MOUNTING, BG_SU_RUN_ARM_FIX_B = 0, 1, 2, 3
 BG_SU_YAW_PRIOR_VALID, BG_SU_SNAP_YAW_VALID, BG_SU_STRAP_PRIOR_HAS_DATA = 4, 5, 6
 BG_SU_SNAP_READY, BG_SU_LAST_SOLVE_OK, BG_SU_DIAG_ABORT_OW, BG_SU_DIAG_ABORT_EP = 7, 8, 9, 10
 BG_SU_CALIBRATED_MOUNTING_MODE, BG_SU_SNAP_HAS_FROZEN_ONLINE_U = 11, 12
+BG_SU_SNAP_ARM_STATE_VALID, BG_SU_SNAP_ARM_ANCHORED_L, BG_SU_SNAP_ARM_ANCHORED_R = 13, 14, 15
 BG_SOLVE_U8_LEN = 16
 
 # Group C published (Thread-1) & pending (Thread-2) scalar indices
@@ -1807,6 +1810,56 @@ def _arm_min_combined_deff_with_prior(glw, num_off, w_use, other_off, other_w, l
         glw[LOCW_DEFF_SCORES + di] = nd * inv_w + pp
     return _arm_min_deff_grid_parabolic(glw, LOCW_DEFF_SCORES, n_grid, d_lo, d_hi, 1.0)
 @njit(nogil=True, cache=True)
+def _arm_ch1_fisher_schur_njit(ta, gobs, glw, ch1_weff, deff_bins, n_bins, l_ua):
+    d2 = ARM_HMM_CAUCHY_DELTA_M * ARM_HMM_CAUCHY_DELTA_M
+    id2 = 1.0 / d2
+    t2u = 2.0 * l_ua
+    ipp = 0.0
+    ipd = 0.0
+    idd = 0.0
+    for m in range(n_bins):
+        wm = ch1_weff[m]
+        if wm <= 0.0 or glw[LOCW_BIN_SWAP + m] > 0.5:
+            continue
+        bmo = HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE
+        q0 = int(math.floor(gobs[bmo + BM_Q0] + 0.5))
+        q1 = int(math.floor(gobs[bmo + BM_Q1] + 0.5))
+        nr = q1 - q0
+        if nr < 5:
+            continue
+        d_m = deff_bins[m]
+        ok_q = np.empty(nr, np.int32)
+        use_q = np.empty(HUBER_CAP, np.int32)
+        np_cnt, nu = _arm_sub_ok(
+            ta, q0, q1,
+            max(0.10, abs(l_ua - d_m) + 0.04),
+            min(math.sqrt(l_ua * l_ua + d_m * d_m + 2.0 * l_ua * d_m * COS_40_DEG), l_ua + d_m + 0.15),
+            True, d_m, 60, ok_q, use_q,
+        )
+        if np_cnt < 5 or nu < 5:
+            continue
+        psi_m = gobs[bmo + BM_THSM]
+        ca = math.cos(psi_m)
+        sa = math.sin(psi_m)
+        sc = wm / np.float64(nu)
+        for i in range(nu):
+            bo = use_q[i] * ARM_PACK_STRIDE
+            av = np.float64(ta[bo + 1])
+            bv = np.float64(ta[bo + 2])
+            cv = np.float64(ta[bo + 3])
+            r = math.sqrt(max(1e-12, cv - t2u * (av * ca + bv * sa)))
+            g = l_ua * (av * sa - bv * ca) / r
+            res = r - d_m
+            wc = 1.0 / (1.0 + res * res * id2)
+            w = sc * wc
+            ipp += w * g * g
+            ipd -= w * g
+            idd += w
+    if ipp > 1e-18 and idd > 1e-18:
+        val = 1.0 - (ipd * ipd) / (ipp * idd)
+        return val if val > 0.0 else 0.0
+    return 1.0
+@njit(nogil=True, cache=True)
 def _arm_eval_bin_ll_njit(rt, rq3, rhp, rhnd, rfl, ta, tb, hahf, gobs, glw, m, sseq, aslot, sgn, ws, sd, l_ua, l_la, deff, oh_fl, oh_fr, oh_off):
     llo, bmo = HMM_LL_OFF + m * ARM_HMM_K, HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE
     gobs[llo : llo + ARM_HMM_K] = 0.0; gobs[bmo + BM_WEFF] = gobs[bmo + BM_MED_RES] = gobs[bmo + BM_MAD_RES] = glw[LOCW_BIN_SWAP + m] = glw[LOCW_BIN_HAS_RES + m] = glw[LOCW_BIN_MED_ABS + m] = 0.0
@@ -3360,6 +3413,7 @@ def bgref_snapshot_for_solve_njit(
     pr_mask = bg.ingest_i64[BG_I_PENDING_STRAP_REANCHOR_MASK]
     bg.ingest_i64[BG_I_PENDING_STRAP_REANCHOR_MASK] = 0
     bg.solve_i64[BG_SI_SNAP_PENDING_REANCHOR_MASK] = pr_mask
+    bg.solve_u8[BG_SU_SNAP_ARM_STATE_VALID] = 0
     bg.solve_u8[BG_SU_SNAP_READY] = 1
     bg.pub_i64[BG_PI_TRIGGER_NS] = trigger_ns
     bg.pub_i64[BG_PI_PUBLISH_AT_NS] = pub_at
@@ -4055,14 +4109,14 @@ def _bgref_run_arm_hmm_njit(
                 else:
                     for mm in range(swb_eff, n_bins):
                         _arm_eval_bin_ll_njit(bg.snap_t, bg.snap_q3, bg.snap_hp, bg.snap_hand, bg.snap_flags, bg.arena_trk_a, bg.arena_trk_b, bg.arena_hmd_ahf, gobs, glw, mm, s_seq, asl, sgn, ws, sd, lua, lla, d0, oh_fl, oh_fr, oh_off)
+        ab_ch1 = 0; sb_ch1 = 0; ch2_bins_used = 0
+        ch1_weff = np.zeros(n_bins, np.float64)
+        for mm in range(n_bins):
+            w1 = gobs[HMM_BIN_META_OFF + mm * HMM_BIN_META_STRIDE + BM_WEFF]
+            ch1_weff[mm] = w1
+            if w1 > 0.0: ab_ch1 += 1
+            if glw[LOCW_BIN_SWAP + mm] > 0.5: sb_ch1 += 1
         if ch2_en:
-            ab_ch1 = 0; sb_ch1 = 0
-            ch1_weff = np.zeros(n_bins, np.float64)
-            for mm in range(n_bins):
-                w1 = gobs[HMM_BIN_META_OFF + mm * HMM_BIN_META_STRIDE + BM_WEFF]
-                ch1_weff[mm] = w1
-                if w1 > 0.0: ab_ch1 += 1
-                if glw[LOCW_BIN_SWAP + mm] > 0.5: sb_ch1 += 1
             bg.arena_work_f64[WK_ARM_CH2_STATS + 5 + side] += float(ab_ch1)
             if not (sb_ch1 >= 1 and sb_ch1 >= ab_ch1):
                 ch2_pack = _arm_pack_ch2_njit(bg.snap_t, bg.snap_q3, seg_valid, seg_start, seg_end, seg_dt, ch_h, n_segs, s_seq, asl, sgn * ws, sd, n_ok, filt_f, filt_t, filt_x, bg.arena_hmd_ahf, bg.arena_trk_b, bg.arena_trk_a)
@@ -4141,6 +4195,35 @@ def _bgref_run_arm_hmm_njit(
         lfd = int(_sym9_idx(asl, asl))
         b0o = HMM_BIN_META_OFF + lb0 * HMM_BIN_META_STRIDE
         n_ls_bins = lb1 - lb0
+        if ch2_bins_used == 0 and ab_ch1 >= 1:
+            if bg.solve_u8[BG_SU_SNAP_ARM_STATE_VALID] != 0:
+                psi_prev_deg = bg.solve_f64[BG_SF_SNAP_ARM_PSI_L if side == 0 else BG_SF_SNAP_ARM_PSI_R]
+                is_anch = bg.solve_u8[BG_SU_SNAP_ARM_ANCHORED_L if side == 0 else BG_SU_SNAP_ARM_ANCHORED_R] != 0
+            else:
+                pub_has = (bg.pub_u8[BG_PU_VALID] != 0) and (int(bg.pub_i64[BG_PI_RC]) == int(seg_rc[ls])) and ((int(bg.pub_i64[BG_PI_ARM_MASK]) & (1 << side)) != 0)
+                psi_prev_deg = bg.pub_psi[asl] if pub_has else 0.0
+                is_anch = pub_has
+            if not is_anch:
+                nm_p = lb0
+                best_dt_p = abs(gobs[HMM_BIN_META_OFF + lb0 * HMM_BIN_META_STRIDE + BM_TREL] - t_rel_p)
+                for mm in range(lb0 + 1, lb1):
+                    dd = abs(gobs[HMM_BIN_META_OFF + mm * HMM_BIN_META_STRIDE + BM_TREL] - t_rel_p)
+                    if dd < best_dt_p:
+                        best_dt_p = dd
+                        nm_p = mm
+                nmo_p = HMM_BIN_META_OFF + nm_p * HMM_BIN_META_STRIDE
+                sg_p = gobs[nmo_p + BM_SIGLOC]
+                if (ab >= 2 or use_ep) and gobs[nmo_p + BM_SLOC] >= ARM_HMM_G8_SLOC_MIN and sg_p <= ARM_HMM_G8_SIG_MAX_DEG and gobs[nmo_p + BM_MFAR] >= ARM_HMM_G8_MFAR_MIN_NATS:
+                    psi_cand_deg = wrap_deg(_interp_strided_yaw(gobs, b0o + BM_TREL, HMM_BIN_META_STRIDE, gobs, b0o + BM_THSM, HMM_BIN_META_STRIDE, n_ls_bins, t_rel_p) * RAD_TO_DEG)
+                    if abs(wrap_deg(psi_cand_deg - psi_prev_deg)) < ARM_CH1_SCHUR_GUARD_DPSI_DEG:
+                        sch_g = _arm_ch1_fisher_schur_njit(bg.arena_trk_a, gobs, glw, ch1_weff, deff_bins, n_bins, lua)
+                        if sch_g < ARM_CH1_SCHUR_GUARD_MAX:
+                            for mm in range(n_bins):
+                                if ch1_weff[mm] > 0.0 and glw[LOCW_BIN_SWAP + mm] < 0.5:
+                                    llo_m = HMM_LL_OFF + mm * ARM_HMM_K
+                                    for kk in range(ARM_HMM_K):
+                                        gobs[llo_m + kk] *= sch_g
+                            _arm_circular_hmm_1d_njit(gobs, glw, chain_dhw, chain_ldiff, seg_t0, seg_rc, arm_cand_v, arm_cand_rc, arm_cand_t, side, asl, n_bins, is_fa, use_ep, spt, t_next, use_ws)
         for pass_pub in range(2):
             n_iter = ml_p if pass_pub == 0 else 1
             for lm in range(n_iter):

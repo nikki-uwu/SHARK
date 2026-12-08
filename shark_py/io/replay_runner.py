@@ -41,6 +41,8 @@ from shark_py.shark.auto_heading_recovery import (
 )
 from shark_py.shark.bg_reference_estimator import (
     BG_PI_PUBLISH_AT_NS, BG_PU_VALID,
+    BG_SF_SNAP_ARM_PSI_L, BG_SF_SNAP_ARM_PSI_R,
+    BG_SU_SNAP_ARM_ANCHORED_L, BG_SU_SNAP_ARM_ANCHORED_R, BG_SU_SNAP_ARM_STATE_VALID,
     bgref_advance_publish_njit, bgref_invalidate_pending_njit,
     bgref_set_frozen_online_strap_njit,
     bgref_snapshot_for_solve_njit, bgref_solve_window_njit,
@@ -923,6 +925,11 @@ def _run_compiled_loop(
                 # The publisher validates against BgRef's own reset and recenter generations.
                 n_win = int(bgref_snapshot_for_solve_njit(b.bg, now_ns, bg_lat, -1, -1))
                 if n_win > 0:
+                    b.bg.solve_f64[BG_SF_SNAP_ARM_PSI_L] = float(b.ahr.applied_deg[7])
+                    b.bg.solve_f64[BG_SF_SNAP_ARM_PSI_R] = float(b.ahr.applied_deg[8])
+                    b.bg.solve_u8[BG_SU_SNAP_ARM_STATE_VALID] = 1
+                    b.bg.solve_u8[BG_SU_SNAP_ARM_ANCHORED_L] = 1 if b.ahr.arm_ctrl_anchored[0] else 0
+                    b.bg.solve_u8[BG_SU_SNAP_ARM_ANCHORED_R] = 1 if b.ahr.arm_ctrl_anchored[1] else 0
                     arm_acquisition.snapshot(b.bg, b.ahr.applied_deg)
                     run_i64[RUN_I_BG_HAS_PENDING] = 1
                     run_i64[RUN_I_BG_PUBLISH_AT_NS] = int(b.bg.pub_i64[BG_PI_PUBLISH_AT_NS])
