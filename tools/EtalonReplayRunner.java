@@ -2133,7 +2133,7 @@ public final class EtalonReplayRunner {
                                     bgRef.onYawReset();
                                 }
                                 poseGuard.onYawOrRecenterReset();
-                                onlineMounting.onYawOrRecenterPause();
+                                onlineMounting.onYawReset(!ah.isCalibratedMountingMode());
                                 shiftDet.onYawReset();
                                 skel.getLegTweaks().resetBuffer();
                             }
@@ -4376,7 +4376,14 @@ public final class EtalonReplayRunner {
             off += 40;
         }
         for (int j = 0; j < N_IMUS; j++) {
-            bb.putFloat(736 + j * 4, (float) curApp[j]);
+            double appDeg = curApp[j];
+            if (j < N_MOUNT_SLOTS) {
+                float yc = onlineMounting.getYawCompRad(j);
+                if (Math.abs(yc) > 1e-5f) {
+                    appDeg = IkMath.INSTANCE.wrapDeg(appDeg + yc * RAD_TO_DEG);
+                }
+            }
+            bb.putFloat(736 + j * 4, (float) appDeg);
             bb.putFloat(772 + j * 4, (float) curTgt[j]);
         }
         bb.putInt(808, encodeAhState(curState));

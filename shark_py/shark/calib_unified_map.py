@@ -106,10 +106,99 @@ from shark_py.shark.ik_math import (
     solve_spd_cholesky,
     wrap_rad,
 )
-from shark_py.shark.otpe import ALL_EDGES, EDGE_HIP_CHEST_DIRECT, build_anat_cold_priors
+from shark_py.shark.otpe import ALL_EDGES, EDGE_HIP_CHEST_DIRECT, _valid_geom, build_anat_cold_priors
 
 _EMPTY_F64 = np.empty(0, dtype=np.float64)
 _EMPTY_F64.setflags(write=False)
+
+_SVF_EDGE_TO_OTPE: dict[tuple[int, int], tuple[int, bool]] = {
+    (SLOT_WAIST, SLOT_HIP): (0, True),
+    (SLOT_CHEST, SLOT_WAIST): (1, True),
+    (SLOT_CHEST, SLOT_HIP): (EDGE_HIP_CHEST_DIRECT, True),
+    (SLOT_HIP, SLOT_L_TH): (2, False),
+    (SLOT_HIP, SLOT_R_TH): (3, False),
+    (SLOT_L_TH, SLOT_L_SH): (4, False),
+    (SLOT_R_TH, SLOT_R_SH): (5, False),
+    (SLOT_CHEST, SLOT_L_UA): (6, False),
+    (SLOT_CHEST, SLOT_R_UA): (7, False),
+}
+
+
+def _build_u_edge_prior_vec(
+    layout: StateLayout,
+    init_b: np.ndarray,
+    u_nom_priors: np.ndarray | None,
+) -> np.ndarray:
+    """Build MAP prior mean vector aligned with x[u_edges_start:drift_start].
+
+    Uses config.u_nom_priors across all active OTPE edges 0..8 when finite, non-zero,
+    and geometrically valid; falls back per-edge to build_anat_cold_priors (never (0,0,0)).
+    """
+    n_u_params = 3 * layout.n_u_vecs
+    if n_u_params <= 0:
+        return np.empty(0, dtype=np.float64)
+    uc = _finite_bone(init_b, BONE_UPPER_CHEST, 0.180)
+    ch = _finite_bone(init_b, BONE_CHEST, 0.180)
+    wa = _finite_bone(init_b, BONE_WAIST, 0.215)
+    hp = _finite_bone(init_b, BONE_HIP, 0.040)
+    ul = _finite_bone(init_b, BONE_UPPER_LEG, 0.410)
+    ll = _finite_bone(init_b, BONE_LOWER_LEG, 0.495)
+    ua = _finite_bone(init_b, BONE_UPPER_ARM, 0.310)
+    hw = _finite_bone(init_b, BONE_HIPS_WIDTH, 0.260)
+    sw = _finite_bone(init_b, BONE_SHOULDERS_WIDTH, 0.360)
+
+    eff_priors = build_anat_cold_priors(
+        upper_chest_len=uc,
+        chest_len=ch,
+        waist_len=wa,
+        hip_len=hp,
+        upper_leg_len=ul,
+        lower_leg_len=ll,
+        upper_arm_len=ua,
+        hips_width=hw,
+        shoulders_width=sw,
+    )
+    if u_nom_priors is not None:
+        u_arr = np.asarray(u_nom_priors, dtype=np.float64)
+        if u_arr.ndim == 2 and u_arr.shape[1] >= 6:
+            n_rows = min(TOTAL_EDGE_SLOTS, int(u_arr.shape[0]))
+            for e_idx in range(n_rows):
+                r = u_arr[e_idx, :6]
+                v0, v1, v2, v3, v4, v5 = (
+                    float(r[0]), float(r[1]), float(r[2]),
+                    float(r[3]), float(r[4]), float(r[5]),
+                )
+                norm_sq = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3 + v4 * v4 + v5 * v5
+                if math.isfinite(norm_sq) and norm_sq > 1e-8 and _valid_geom(e_idx, v0, v1, v2, v3, v4, v5):
+                    eff_priors[e_idx, :] = (v0, v1, v2, v3, v4, v5)
+
+    out = np.zeros(n_u_params, dtype=np.float64)
+    u_ptr = 0
+    for p_k, c_k in layout.svf_edges:
+        if p_k == SLOT_HMD:
+            out[u_ptr + 0] = 0.0
+            out[u_ptr + 1] = max(0.14, 0.45 * (uc + ch))
+            out[u_ptr + 2] = 0.0
+            u_ptr += 3
+            continue
+        spec = _SVF_EDGE_TO_OTPE.get((p_k, c_k))
+        if spec is not None:
+            e_idx, swap_pc = spec
+            u6 = eff_priors[e_idx]
+            if swap_pc:
+                out[u_ptr : u_ptr + 3] = u6[3:6]
+                out[u_ptr + 3 : u_ptr + 6] = u6[0:3]
+            else:
+                out[u_ptr : u_ptr + 3] = u6[0:3]
+                out[u_ptr + 3 : u_ptr + 6] = u6[3:6]
+        else:
+            # Foot SVF edges (SLOT_L_SH->SLOT_L_FOOT, SLOT_R_SH->SLOT_R_FOOT): anatomical shin-to-ankle prior
+            out[u_ptr : u_ptr + 3] = (0.0, -0.30 * ll, 0.0)
+            out[u_ptr + 3 : u_ptr + 6] = (0.0, 0.05, 0.0)
+        u_ptr += 6
+    lim = U_EDGE_BOUND_M - 1e-4
+    np.clip(out, -lim, +lim, out=out)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1374,6 +1463,8 @@ def build_map_problem(
         sw_s=np.ascontiguousarray(sw_s, dtype=np.float64),
     )
 
+    u_edge_prior = _build_u_edge_prior_vec(layout, init_b, config.u_nom_priors)
+
     map_priors = MapPriors(
         fixed_bone_lengths=bool(config.fixed_bone_lengths),
         use_calibrated_fixed_ratios=use_calibrated_fixed_ratios,
@@ -1409,6 +1500,7 @@ def build_map_problem(
         sag_roll_norm_inv=sag_roll_norm_inv,
         copl_norm_inv=copl_norm_inv,
         first_splice_break_map=first_splice_break_map,
+        u_edge_prior=np.ascontiguousarray(u_edge_prior, dtype=np.float64),
         lb=lb,
         ub=ub,
     )
@@ -1493,6 +1585,13 @@ def make_map_x0(ctx: MapContext, y_floor_init: float) -> np.ndarray:
     x0[layout.idx_w6t] = 0.68
     x0[layout.phi_start : layout.phi_start + layout.k] = ctx.s1_init.phi_init[ctx.active_slots]
     x0[layout.dy_start : layout.dy_start + layout.k] = ctx.s1_init.dy_init[ctx.active_slots]
+    if layout.n_u_vecs > 0:
+        u_end = layout.drift_start
+        x0[layout.u_edges_start : u_end] = np.clip(
+            pri.u_edge_prior,
+            lb[layout.u_edges_start : u_end],
+            ub[layout.u_edges_start : u_end],
+        )
     return x0
 
 
@@ -2519,74 +2618,77 @@ def _clamp_vec3_norm(v: np.ndarray, off: int, max_norm: float) -> None:
         v[off : off + 3] *= sc
 
 
-def _clamp_strap_rad_and_dev(v: np.ndarray, off: int, nom: np.ndarray, max_rad: float, max_dev: float) -> None:
+def _clamp_strap_radial(v: np.ndarray, off: int, max_rad: float) -> None:
     rad = math.hypot(float(v[off]), float(v[off + 2]))
     if rad > max_rad and rad > 1e-12:
         sr = max_rad / rad
         v[off] *= sr
         v[off + 2] *= sr
-    dx, dy, dz = float(v[off] - nom[off]), float(v[off + 1] - nom[off + 1]), float(v[off + 2] - nom[off + 2])
-    dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-    if dist > max_dev and dist > 1e-12:
-        sd = max_dev / dist
-        v[off] = float(nom[off]) + dx * sd
-        v[off + 1] = float(nom[off + 1]) + dy * sd
-        v[off + 2] = float(nom[off + 2]) + dz * sd
-    _clamp_vec3_norm(v, off, 0.44)
 
 
 def _project_strap_edge_warm_start(
     e_idx: int,
     raw6: np.ndarray,
-    g6: np.ndarray,
-    prior6: np.ndarray,
-    nom50: np.ndarray,
     bones_out: np.ndarray,
 ) -> np.ndarray:
+    """Project MAP-solved strap lever arms into clean anatomical bone-length and radial bounds.
+
+    MAP already applies Bayesian shrinkage toward u_edge_prior (u_nom_priors or anat_cold),
+    so no second g6 blend or 15 cm midpoint deviation clamp is applied here.
+    """
     l_hp_b = max(0.02, float(bones_out[BONE_HIP]))
+    l_wa_b = max(0.05, float(bones_out[BONE_WAIST]))
     l_ch_b = max(0.10, float(bones_out[BONE_UPPER_CHEST] + bones_out[BONE_CHEST]))
     l_th_b = max(0.10, float(bones_out[BONE_UPPER_LEG]))
     l_sn_b = max(0.10, float(bones_out[BONE_LOWER_LEG]))
     l_ua_b = max(0.10, float(bones_out[BONE_UPPER_ARM]))
-    gc = np.clip(g6, 0.0, 1.0)
-    arr6 = (gc * raw6 + (1.0 - gc) * prior6).astype(np.float64, copy=True)
+    arr6 = np.asarray(raw6, dtype=np.float64).copy()
 
     is_chest_edge = (e_idx == 1) or (e_idx == EDGE_HIP_CHEST_DIRECT)
     max_rad_p = 0.14 if is_chest_edge else (0.295 if e_idx in (2, 3, 6, 7) else 0.13)
     max_rad_c = 0.22 if is_chest_edge else (0.11 if e_idx in (4, 5) else 0.13)
-    max_dev_p = 0.285 if e_idx in (6, 7) else 0.150
-    max_dev_c = 0.230 if is_chest_edge else 0.150
 
-    for _ in range(3):
-        if e_idx == 0:
-            arr6[1] = max(-0.02, min(l_hp_b, float(arr6[1])))
-            arr6[4] = min(float(arr6[4]), 0.02)
-        elif is_chest_edge:
-            arr6[1] = max(float(arr6[1]), -0.02)
-            arr6[4] = min(float(arr6[4]), -0.15 * l_ch_b)
-        elif e_idx in (2, 3):
-            arr6[4] = max(float(arr6[4]), 0.15 * l_th_b)
-        elif e_idx in (4, 5):
-            arr6[1] = min(float(arr6[1]), -0.15 * l_th_b)
-            arr6[4] = max(float(arr6[4]), 0.15 * l_sn_b)
-        elif e_idx in (6, 7):
-            arr6[4] = max(float(arr6[4]), 0.15 * l_ua_b)
-        _clamp_strap_rad_and_dev(arr6, 0, prior6, max_rad_p, max_dev_p)
-        _clamp_strap_rad_and_dev(arr6, 3, prior6, max_rad_c, max_dev_c)
-        _clamp_strap_rad_and_dev(arr6, 0, nom50, max_rad_p, max_dev_p)
-        _clamp_strap_rad_and_dev(arr6, 3, nom50, max_rad_c, max_dev_c)
+    _clamp_strap_radial(arr6, 0, max_rad_p)
+    _clamp_strap_radial(arr6, 3, max_rad_c)
+
+    if e_idx == 0:
+        arr6[1] = max(-0.02, min(l_hp_b, float(arr6[1])))
+        arr6[4] = max(-0.95 * l_wa_b, min(0.02, float(arr6[4])))
+    elif e_idx == 1:
+        arr6[1] = max(-0.02, min(0.95 * l_wa_b, float(arr6[1])))
+        arr6[4] = max(-0.95 * l_ch_b, min(-0.10 * l_ch_b, float(arr6[4])))
+    elif e_idx == EDGE_HIP_CHEST_DIRECT:
+        l_hp_wa = max(0.05, l_hp_b + l_wa_b)
+        l_wa_ch = max(0.10, l_wa_b + l_ch_b)
+        arr6[1] = max(-0.02, min(min(0.42, 0.95 * l_hp_wa), float(arr6[1])))
+        arr6[4] = max(-min(0.42, 0.95 * l_wa_ch), min(-0.10 * l_ch_b, float(arr6[4])))
+    elif e_idx in (2, 3):
+        arr6[1] = max(-0.18, min(0.10, float(arr6[1])))
+        arr6[4] = max(0.10 * l_th_b, min(0.95 * l_th_b, float(arr6[4])))
+    elif e_idx in (4, 5):
+        arr6[1] = max(-0.95 * l_th_b, min(-0.10 * l_th_b, float(arr6[1])))
+        arr6[4] = max(0.10 * l_sn_b, min(0.95 * l_sn_b, float(arr6[4])))
+    elif e_idx in (6, 7):
+        arr6[1] = max(-0.05, min(0.95 * l_ch_b, float(arr6[1])))
+        arr6[4] = max(0.10 * l_ua_b, min(0.95 * l_ua_b, float(arr6[4])))
+
+    _clamp_vec3_norm(arr6, 0, 0.44)
+    _clamp_vec3_norm(arr6, 3, 0.44)
 
     if is_chest_edge:
         if arr6[4] >= -1e-3:
-            arr6[4] = min(float(nom50[4]), -1e-2)
-    elif e_idx in (2, 3, 6, 7):
+            arr6[4] = -max(1e-2, 0.10 * l_ch_b)
+    elif e_idx in (2, 3):
         if arr6[4] <= 1e-3:
-            arr6[4] = max(float(nom50[4]), 1e-2)
+            arr6[4] = max(1e-2, 0.10 * l_th_b)
     elif e_idx in (4, 5):
         if arr6[1] >= -1e-3:
-            arr6[1] = min(float(nom50[1]), -1e-2)
+            arr6[1] = -max(1e-2, 0.10 * l_th_b)
         if arr6[4] <= 1e-3:
-            arr6[4] = max(float(nom50[4]), 1e-2)
+            arr6[4] = max(1e-2, 0.10 * l_sn_b)
+    elif e_idx in (6, 7):
+        if arr6[4] <= 1e-3:
+            arr6[4] = max(1e-2, 0.10 * l_ua_b)
     return arr6
 
 
@@ -2597,50 +2699,10 @@ def build_strap_warm_start(
     lap: LaplaceState,
     strap_gamma: np.ndarray,
 ) -> dict[str, np.ndarray] | None:
-    """Project solved R5 strap lever arms to OTPE ALL_EDGES map."""
+    """Project solved R5 strap lever arms to OTPE ALL_EDGES map and populate per-edge strap_gamma."""
     layout = ctx.layout
     if (not ctx.config.compute_strap_warm_start) or (not layout.svf_edges):
         return None
-    anat_priors = build_anat_cold_priors(
-        upper_chest_len=float(bones_out[BONE_UPPER_CHEST]),
-        chest_len=float(bones_out[BONE_CHEST]),
-        waist_len=float(bones_out[BONE_WAIST]),
-        hip_len=float(bones_out[BONE_HIP]),
-        upper_leg_len=float(bones_out[BONE_UPPER_LEG]),
-        lower_leg_len=float(bones_out[BONE_LOWER_LEG]),
-        upper_arm_len=float(bones_out[BONE_UPPER_ARM]),
-        hips_width=float(bones_out[BONE_HIPS_WIDTH]),
-        shoulders_width=float(bones_out[BONE_SHOULDERS_WIDTH]),
-    )
-    wh_b = 0.5 * float(bones_out[BONE_HIPS_WIDTH])
-    ws_b = 0.5 * float(bones_out[BONE_SHOULDERS_WIDTH])
-    ch_sum = float(bones_out[BONE_UPPER_CHEST] + bones_out[BONE_CHEST])
-    nom50_priors = (
-        np.array((0.0, +0.5 * bones_out[BONE_HIP], 0.0, 0.0, -0.5 * bones_out[BONE_WAIST], 0.0), dtype=np.float64),
-        np.array((0.0, +0.5 * bones_out[BONE_WAIST], 0.0, 0.0, -0.5 * ch_sum, 0.0), dtype=np.float64),
-        np.array((-wh_b, -0.5 * bones_out[BONE_HIP], 0.0, 0.0, +0.5 * bones_out[BONE_UPPER_LEG], 0.0), dtype=np.float64),
-        np.array((+wh_b, -0.5 * bones_out[BONE_HIP], 0.0, 0.0, +0.5 * bones_out[BONE_UPPER_LEG], 0.0), dtype=np.float64),
-        np.array((0.0, -0.5 * bones_out[BONE_UPPER_LEG], 0.0, 0.0, +0.5 * bones_out[BONE_LOWER_LEG], 0.0), dtype=np.float64),
-        np.array((0.0, -0.5 * bones_out[BONE_UPPER_LEG], 0.0, 0.0, +0.5 * bones_out[BONE_LOWER_LEG], 0.0), dtype=np.float64),
-        np.array((-ws_b, +0.25 * ch_sum, 0.0, 0.0, +0.5 * bones_out[BONE_UPPER_ARM], 0.0), dtype=np.float64),
-        np.array((+ws_b, +0.25 * ch_sum, 0.0, 0.0, +0.5 * bones_out[BONE_UPPER_ARM], 0.0), dtype=np.float64),
-        np.array(
-            (0.0, min(0.40, 0.5 * float(bones_out[BONE_HIP] + bones_out[BONE_WAIST])), 0.0, 0.0, -min(0.40, 0.5 * float(bones_out[BONE_WAIST] + ch_sum)), 0.0),
-            dtype=np.float64,
-        ),
-    )
-
-    edge_map = {
-        (SLOT_WAIST, SLOT_HIP): (0, True),
-        (SLOT_CHEST, SLOT_WAIST): (1, True),
-        (SLOT_CHEST, SLOT_HIP): (EDGE_HIP_CHEST_DIRECT, True),
-        (SLOT_HIP, SLOT_L_TH): (2, False),
-        (SLOT_HIP, SLOT_R_TH): (3, False),
-        (SLOT_L_TH, SLOT_L_SH): (4, False),
-        (SLOT_R_TH, SLOT_R_SH): (5, False),
-        (SLOT_CHEST, SLOT_L_UA): (6, False),
-        (SLOT_CHEST, SLOT_R_UA): (7, False),
-    }
 
     out_map: dict[str, np.ndarray] = {}
     q_slot = np.zeros(layout.n_params, dtype=np.float64)
@@ -2664,16 +2726,13 @@ def build_strap_warm_start(
             continue
         if ((ctx.fault_detected_mask & (1 << p_k)) != 0) or ((ctx.fault_detected_mask & (1 << c_k)) != 0):
             continue
-        spec = edge_map.get((p_k, c_k))
+        spec = _SVF_EDGE_TO_OTPE.get((p_k, c_k))
         if spec is None:
             continue
         e_idx, swap_pc = spec
         raw6 = np.concatenate((uc, up)) if swap_pc else np.concatenate((up, uc))
-        g6 = np.concatenate((g_comp[3:6], g_comp[0:3])) if swap_pc else g_comp.copy()
         strap_gamma[e_idx] = edge_gam
-        out_map[ALL_EDGES[e_idx].name] = _project_strap_edge_warm_start(
-            e_idx, raw6, g6, anat_priors[e_idx], nom50_priors[e_idx], bones_out
-        )
+        out_map[ALL_EDGES[e_idx].name] = _project_strap_edge_warm_start(e_idx, raw6, bones_out)
     return out_map if out_map else None
 
 

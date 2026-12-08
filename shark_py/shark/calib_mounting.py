@@ -38,6 +38,7 @@ from shark_py.shark.calib_unified_types import (
     NUM_BONES,
     SLOT_L_FOOT,
     SLOT_R_FOOT,
+    TOTAL_EDGE_SLOTS,
     CaptureInput,
     SolveConfig,
     SolveResult,
@@ -345,6 +346,7 @@ class SolveOutcome:
     walkFwdSamples: int
     result: MountingResult
     solvedStrapWarmStart: Optional[Dict[str, np.ndarray]] = None
+    solvedStrapGamma: Optional[np.ndarray] = None
     endDriftRad: Optional[np.ndarray] = None
     footOutcomes: Optional[Dict[TrackerPosition, FootMountOutcome]] = None
     accelPolarityQuarantinedMask: int = 0
@@ -374,6 +376,8 @@ class SolveOutcome:
     def walk_fwd_samples(self) -> int: return self.walkFwdSamples
     @property
     def solved_strap_warm_start(self) -> Optional[Dict[str, np.ndarray]]: return self.solvedStrapWarmStart
+    @property
+    def solved_strap_gamma(self) -> Optional[np.ndarray]: return self.solvedStrapGamma
     @property
     def end_drift_rad(self) -> Optional[np.ndarray]: return self.endDriftRad
     @property
@@ -988,6 +992,7 @@ class ContinuousMountingCalibrator:
             walkFwdSamples=int(res.walk_fwd_samples),
             result=mnt_res,
             solvedStrapWarmStart=res.strap_warm_start,
+            solvedStrapGamma=np.array(res.strap_gamma[:TOTAL_EDGE_SLOTS], dtype=np.float64, copy=True),
             endDriftRad=np.array(res.end_drift_rad[: cls.NUM_TRACKERS], dtype=np.float64, copy=True),
             footOutcomes=foot_outcomes if foot_outcomes else None,
             accelPolarityQuarantinedMask=int(res.accel_polarity_quarantined_mask),
@@ -1886,24 +1891,24 @@ class ContinuousMountingCalibrator:
             ga = lambda a, b, d=None: (getattr(est, a, None) or getattr(est, b, d)) if est is not None else d
             ig = ga("is_edge_green", "isEdgeGreen", lambda _: False)
             ws = bool(ga("warm_started", "warmStarted", False))
+            iw = ga("is_edge_warm_trusted", "isEdgeWarmTrusted", lambda _: ws)
             cu = ga("copy_edge_u", "copyEdgeU")
             cp = ga("copy_edge_prior", "copyEdgePrior")
-            u_nom: List[np.ndarray] = []
+            u_nom: Optional[List[np.ndarray]] = None
             lc = 0
-            for e in range(8):
-                dst = np.zeros(6, dtype=np.float64)
-                if est is not None and cu is not None and cp is not None:
-                    use_l = (2 <= e <= 5) and (bool(ig(e)) or ws)
+            if est is not None and cu is not None and cp is not None:
+                u_nom = []
+                for e in range(TOTAL_EDGE_SLOTS):
+                    dst = np.zeros(6, dtype=np.float64)
+                    use_l = bool(ig(e)) or bool(iw(e))
                     (cu if use_l else cp)(e, dst)
                     lc += int(use_l)
-                else:
-                    self.defaultLegPrior(e, dst)
-                u_nom.append(dst)
+                    u_nom.append(dst)
 
             prior_st = PhysicsProportionsCalibrator.detectStatus(skeleton).status
             out = self.stopAndSolve(
                 uNomPriors=u_nom,
-                usingLearnedU=(lc == 4),
+                usingLearnedU=(lc > 0),
                 headShift=float(o[int(O.HEAD)]),
                 neckLength=float(o[int(O.NECK)]),
                 shouldersWidth=float(o[int(O.SHOULDERS_WIDTH)]),
@@ -1924,14 +1929,39 @@ class ContinuousMountingCalibrator:
 
             self.applyOutcomeToSkeleton(out, skeleton, "ContinuousAutoMount", rolesSwappedToCanonical=False)
             warm_start = self.filterStrapWarmStartForUnswapped(out.solvedStrapWarmStart, out.rawSlotForCanonical)
-            if warm_start is not None and est is not None:
-                for a, b, arg in (
-                    ("set_nominal_priors_from_skeleton", "setNominalPriorsFromSkeleton", skeleton),
-                    ("load_warm_start_per_edge_guarded", "loadWarmStartDoubleArrays", warm_start),
-                    ("capture_current_mount_rot_fix", "captureCurrentMountRotFix", skeleton),
-                ):
-                    if (fn := ga(a, b)) is not None:
-                        fn(arg)
+            if est is not None and (warm_start is not None or out.solvedStrapGamma is not None):
+                if (fn_nom := ga("set_nominal_priors_from_skeleton", "setNominalPriorsFromSkeleton")) is not None:
+                    fn_nom(skeleton)
+                raw_arr = np.asarray(out.rawSlotForCanonical, dtype=np.int32).ravel()
+                from shark_py.shark.otpe import ALL_EDGES as _OTPE_EDGES
+                keep_mask = [
+                    bool(
+                        (0 <= int(ed.child) < raw_arr.size and int(raw_arr[int(ed.child)]) == int(ed.child))
+                        and (int(ed.parent) < 0 or (0 <= int(ed.parent) < raw_arr.size and int(raw_arr[int(ed.parent)]) == int(ed.parent)))
+                    )
+                    for ed in _OTPE_EDGES
+                ]
+                fn_merge = ga("merge_warm_start_per_edge_guarded", "mergeWarmStartPerEdgeGuarded")
+                fn_load = ga("load_warm_start_per_edge_guarded", "loadWarmStartDoubleArrays")
+                if fn_merge is not None and out.solvedStrapGamma is not None:
+                    fn_merge(
+                        warm_start,
+                        strap_gamma=out.solvedStrapGamma,
+                        skeleton=skeleton,
+                        allow_keep_mask=keep_mask,
+                    )
+                elif warm_start is not None and fn_load is not None:
+                    try:
+                        fn_load(
+                            warm_start,
+                            strap_gamma=out.solvedStrapGamma,
+                            skeleton=skeleton,
+                            allow_keep_mask=keep_mask,
+                        )
+                    except TypeError:
+                        fn_load(warm_start)
+                        if (fn_cap := ga("capture_current_mount_rot_fix", "captureCurrentMountRotFix")) is not None:
+                            fn_cap(skeleton)
             if warm_start is not out.solvedStrapWarmStart:
                 out = replace(out, solvedStrapWarmStart=warm_start)
                 self._last_out = out

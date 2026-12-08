@@ -19,7 +19,7 @@ from typing import Any, Callable, List, Optional, Sequence
 import numpy as np
 from numba import njit
 
-from shark_py.shark.calib_unified_types import MAX_BODY_SLOTS
+from shark_py.shark.calib_unified_types import MAX_BODY_SLOTS, TOTAL_EDGE_SLOTS
 from shark_py.shark.ik_capture_buffer import IkCaptureBuffer, IkSkeletonCaptureHelper
 from shark_py.shark.ik_math import RAD_TO_DEG, is_finite_quat, is_finite_xyz
 from shark_py.slimevr.human_skeleton import HumanSkeleton, SkeletonConfigOffsets
@@ -231,10 +231,13 @@ def _ocall(obj: Any, sn: str, cm: str, *a: Any) -> Any:
 
 
 def _build_u_nom(est: Any, use_l: bool) -> np.ndarray:
-    out = np.zeros((int(getattr(type(est), "NUM_EDGES", 8)), 6), dtype=np.float64)
+    n_edges = int(getattr(type(est), "TOTAL_EDGE_SLOTS", TOTAL_EDGE_SLOTS))
+    out = np.zeros((n_edges, 6), dtype=np.float64)
     ws = bool(getattr(est, "warm_started", getattr(est, "warmStarted", False)))
-    for e in range(out.shape[0]):
-        if use_l and 2 <= e <= 5 and (_ocall(est, "is_edge_green", "isEdgeGreen", e) or ws):
+    iw = getattr(est, "is_edge_warm_trusted", getattr(est, "isEdgeWarmTrusted", None))
+    for e in range(n_edges):
+        is_trusted = bool(_ocall(est, "is_edge_green", "isEdgeGreen", e)) or (bool(iw(e)) if iw is not None else ws)
+        if use_l and is_trusted:
             _ocall(est, "copy_edge_u", "copyEdgeU", e, out[e])
         else:
             _ocall(est, "copy_edge_prior", "copyEdgePrior", e, out[e])
@@ -604,7 +607,11 @@ class FirstTimeSetupCalibrator:
                     else np.where(self._initial_slots == SLOT_WAIST, SLOT_HIP, self._initial_slots).astype(np.int32)
                 )
                 ws = bool(getattr(trackerPositionEstimator, "warm_started", getattr(trackerPositionEstimator, "warmStarted", False)))
-                use_learned = sum(1 for i in range(4) if (_ocall(trackerPositionEstimator, "is_edge_green", "isEdgeGreen", 2 + i) or ws)) == 4
+                iw = getattr(trackerPositionEstimator, "is_edge_warm_trusted", getattr(trackerPositionEstimator, "isEdgeWarmTrusted", None))
+                use_learned = any(
+                    bool(_ocall(trackerPositionEstimator, "is_edge_green", "isEdgeGreen", e)) or (bool(iw(e)) if iw is not None else ws)
+                    for e in range(TOTAL_EDGE_SLOTS)
+                )
                 pcal = PhysicsProportionsCalibrator()
                 prop = self._solve_with_slot_mapping(
                     pcal=pcal,
@@ -755,9 +762,30 @@ class FirstTimeSetupCalibrator:
                 ):
                     _ocall(trackerPositionEstimator, "set_nominal_priors_from_skeleton", "setNominalPriorsFromSkeleton", skeleton)
                     if applyMounting and eff_prop.mountingAvailable:
-                        if eff_warm is not None and len(eff_warm) > 0:
-                            _ocall(trackerPositionEstimator, "load_warm_start_per_edge_guarded", "loadWarmStartDoubleArrays", eff_warm)
-                            _ocall(trackerPositionEstimator, "capture_current_mount_rot_fix", "captureCurrentMountRotFix", skeleton)
+                        eff_gam = getattr(eff_prop, "solvedStrapGamma", None)
+                        if (eff_warm is not None and len(eff_warm) > 0) or eff_gam is not None:
+                            keep_mask = None
+                            if (not need_re_solve) and keep_assigned_unswapped:
+                                raw_arr = np.asarray(self._pending_raw_slot_for_canonical, dtype=np.int32).ravel()
+                                from shark_py.shark.otpe import ALL_EDGES as _OTPE_EDGES
+                                keep_mask = [
+                                    bool(
+                                        (0 <= int(ed.child) < raw_arr.size and int(raw_arr[int(ed.child)]) == int(ed.child))
+                                        and (int(ed.parent) < 0 or (0 <= int(ed.parent) < raw_arr.size and int(raw_arr[int(ed.parent)]) == int(ed.parent)))
+                                    )
+                                    for ed in _OTPE_EDGES
+                                ]
+                            fn_merge = getattr(trackerPositionEstimator, "merge_warm_start_per_edge_guarded", getattr(trackerPositionEstimator, "mergeWarmStartPerEdgeGuarded", None))
+                            if fn_merge is not None and eff_gam is not None:
+                                fn_merge(
+                                    eff_warm,
+                                    strap_gamma=eff_gam,
+                                    skeleton=skeleton,
+                                    allow_keep_mask=keep_mask,
+                                )
+                            elif eff_warm is not None and len(eff_warm) > 0:
+                                _ocall(trackerPositionEstimator, "load_warm_start_per_edge_guarded", "loadWarmStartDoubleArrays", eff_warm)
+                                _ocall(trackerPositionEstimator, "capture_current_mount_rot_fix", "captureCurrentMountRotFix", skeleton)
                         if onMountingApplied is not None:
                             onMountingApplied()
                     elif onNoMountingApplied is not None:

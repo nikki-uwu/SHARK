@@ -467,6 +467,43 @@ def tracker_get_phys_rot_njit(trk: TrackerSoA, slot: int, out4: np.ndarray) -> N
 
 
 @njit(nogil=True, cache=True)
+def tracker_get_right_mount_rot_s_njit(trk: TrackerSoA, slot: int):
+    """Full right-side sensor-to-bone frame R_right matching _adjust_rot_core_s:
+    R_right = mountingOrientation * attachmentFix * mountRotFix * tposeDownFix (omits mount_ori for HMD).
+    Eliminates gyroFix room-turn leak because q_phys = L_world * q_raw * R_right.
+    """
+    f2 = int(trk.flags2[slot])
+    allow_rst = (f2 & F2_ALLOW_RST) != 0
+    is_comp_int = ((f2 & F2_COMPUTED) != 0) and ((f2 & F2_INTERNAL) != 0)
+    if (not allow_rst) or is_comp_int or trk.data_type[slot] != 0:
+        return 1.0, 0.0, 0.0, 0.0
+    if not (((f2 & F2_HMD) != 0) and trk.tpos[slot] == 1):
+        w, x, y, z = qmul_s(
+            trk.mount_ori[slot, 0], trk.mount_ori[slot, 1], trk.mount_ori[slot, 2], trk.mount_ori[slot, 3],
+            trk.attach_fix[slot, 0], trk.attach_fix[slot, 1], trk.attach_fix[slot, 2], trk.attach_fix[slot, 3],
+        )
+    else:
+        w, x, y, z = (
+            trk.attach_fix[slot, 0], trk.attach_fix[slot, 1], trk.attach_fix[slot, 2], trk.attach_fix[slot, 3],
+        )
+    w, x, y, z = qmul_s(
+        w, x, y, z,
+        trk.mount_fix[slot, 0], trk.mount_fix[slot, 1], trk.mount_fix[slot, 2], trk.mount_fix[slot, 3],
+    )
+    w, x, y, z = qmul_s(
+        w, x, y, z,
+        trk.tpose_fix[slot, 0], trk.tpose_fix[slot, 1], trk.tpose_fix[slot, 2], trk.tpose_fix[slot, 3],
+    )
+    return qnorm_s(w, x, y, z)
+
+
+@njit(nogil=True, cache=True)
+def tracker_get_right_mount_rot_njit(trk: TrackerSoA, slot: int, out4: np.ndarray) -> None:
+    w, x, y, z = tracker_get_right_mount_rot_s_njit(trk, slot)
+    out4[0], out4[1], out4[2], out4[3] = w, x, y, z
+
+
+@njit(nogil=True, cache=True)
 def tracker_get_ref_accel_njit(trk: TrackerSoA, slot: int, out3: np.ndarray, apply_pol: bool = True) -> None:
     ax, ay, az = trk.acc[slot, 0], trk.acc[slot, 1], trk.acc[slot, 2]
     if (int(trk.flags2[slot]) & F2_ALLOW_RST) == 0:
@@ -1325,6 +1362,14 @@ class Tracker:
         dst = self._v_phys_rot if out4 is None else out4
         tracker_get_phys_rot_njit(self._soa, self._slot, dst)
         return dst
+
+    def get_right_mount_rot(self, out4: Optional[np.ndarray] = None) -> np.ndarray:
+        """Full right-side mounting frame R_right = mount_ori * attach_fix * mount_fix * tpose_fix."""
+        dst = np.empty(4, dtype=np.float64) if out4 is None else out4
+        tracker_get_right_mount_rot_njit(self._soa, self._slot, dst)
+        return dst
+
+    getRightMountRot = get_right_mount_rot
 
     def get_reference_adjusted_accel(self, out3: np.ndarray, apply_polarity: bool = True) -> np.ndarray:
         tracker_get_ref_accel_njit(self._soa, self._slot, out3, bool(apply_polarity))

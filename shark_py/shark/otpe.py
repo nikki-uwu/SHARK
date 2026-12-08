@@ -81,7 +81,8 @@ BCLS_MIN_QUIET_DT_S = 2.0
 BCLS_DEFAULT_SIGMA_K = 0.045
 BCLS_RAW_FLOOR_FRAC = 0.35
 MOUNT_ROT_APPLY_MIN_DEG = 0.5
-MOUNT_ROT_INVALIDATE_DEG = 25.0
+MOUNT_ROT_INVALIDATE_DEG = 75.0
+STRAP_GAMMA_OVERWRITE_THRESH = 0.65
 
 _BATCH_MIN_K_FROB = 2.0
 _BATCH_WEAK_EIG_REF = 25.0
@@ -491,14 +492,47 @@ def _valid_geom(e: int, v0: float, v1: float, v2: float, v3: float, v4: float, v
 
 
 @njit(nogil=True, cache=True)
-def _within_nom_njit(u_nom: np.ndarray, e: int, v0: float, v1: float, v2: float, v3: float, v4: float, v5: float) -> bool:
+def _within_nom_njit(
+    u_nom: np.ndarray,
+    bones: np.ndarray,
+    e: int,
+    v0: float,
+    v1: float,
+    v2: float,
+    v3: float,
+    v4: float,
+    v5: float,
+) -> bool:
     n0, n1, n2 = u_nom[e, 0], u_nom[e, 1], u_nom[e, 2]
     n3, n4, n5 = u_nom[e, 3], u_nom[e, 4], u_nom[e, 5]
-    mp = MAX_SAVED_RADIAL_M if (e == 6 or e == 7) else 0.16
-    mc = 0.24 if (e == 1 or e == 8) else 0.16
+    # Check radial (XZ) and axial (Y) deviations separately so realistic straps anywhere along
+    # [0.10*L, 0.95*L] are accepted while radial YAML outliers are still rejected.
+    drad_p = math.hypot(v0 - n0, v2 - n2)
+    drad_c = math.hypot(v3 - n3, v5 - n5)
+    dax_p = abs(v1 - n1)
+    dax_c = abs(v4 - n4)
+    max_rad_p = MAX_SAVED_RADIAL_M if (e == 6 or e == 7) else 0.16
+    max_rad_c = 0.24 if (e == 1 or e == 8) else 0.16
+    if e == 4 or e == 5:
+        max_ax_p = max(0.24, 0.65 * bones[3])
+        max_ax_c = max(0.24, 0.65 * bones[4])
+    elif e == 2 or e == 3:
+        max_ax_p = 0.24
+        max_ax_c = max(0.24, 0.65 * bones[3])
+    elif e == 6 or e == 7:
+        max_ax_p = max(0.24, 0.65 * bones[1])
+        max_ax_c = max(0.24, 0.65 * bones[5])
+    elif e == 1 or e == 8:
+        max_ax_p = 0.24
+        max_ax_c = max(0.26, 0.65 * bones[1])
+    else:
+        max_ax_p = 0.24
+        max_ax_c = 0.24
     return (
-        math.sqrt((v0 - n0) ** 2 + (v1 - n1) ** 2 + (v2 - n2) ** 2) <= mp
-        and math.sqrt((v3 - n3) ** 2 + (v4 - n4) ** 2 + (v5 - n5) ** 2) <= mc
+        drad_p <= max_rad_p
+        and drad_c <= max_rad_c
+        and dax_p <= max_ax_p
+        and dax_c <= max_ax_c
     )
 
 
@@ -2617,7 +2651,7 @@ def otpe_reset_mounting_or_full_njit(
             if max(dp, dc) <= MOUNT_ROT_INVALIDATE_DEG:
                 _rot6_njit(otpe.mnt_dm9, otpe.u_hat[e], dp, dc, ps, cs, t6)
                 ok_t6 = _valid_geom(e, t6[0], t6[1], t6[2], t6[3], t6[4], t6[5]) and _within_nom_njit(
-                    otpe.u_nominal, e, t6[0], t6[1], t6[2], t6[3], t6[4], t6[5]
+                    otpe.u_nominal, otpe.bones, e, t6[0], t6[1], t6[2], t6[3], t6[4], t6[5]
                 )
             else:
                 ok_t6 = False
@@ -2631,7 +2665,7 @@ def otpe_reset_mounting_or_full_njit(
                     else:
                         _rot6_njit(otpe.mnt_dm9, otpe.u_arm[ai], dp, dc, ps, cs, a6)
                         if _valid_geom(e, a6[0], a6[1], a6[2], a6[3], a6[4], a6[5]) and _within_nom_njit(
-                            otpe.u_nominal, e, a6[0], a6[1], a6[2], a6[3], a6[4], a6[5]
+                            otpe.u_nominal, otpe.bones, e, a6[0], a6[1], a6[2], a6[3], a6[4], a6[5]
                         ):
                             otpe.u_arm_online[ai, :] = a6[:]
                             otpe.u_arm[ai, :] = a6[:]
@@ -3568,7 +3602,7 @@ class OnlineTrackerPositionEstimator:
             self.last_snapshot = self._build_snapshot()
 
     def _within_nom(self, e: int, v: Sequence[float]) -> bool:
-        return bool(_within_nom_njit(self.state.u_nominal, e, float(v[0]), float(v[1]), float(v[2]), float(v[3]), float(v[4]), float(v[5])))
+        return bool(_within_nom_njit(self.state.u_nominal, self.state.bones, e, float(v[0]), float(v[1]), float(v[2]), float(v[3]), float(v[4]), float(v[5])))
 
     def _apply_warm(self, saved: Mapping[str, Sequence[float]], ok: list[bool], cnt: int) -> None:
         s = self.state
@@ -3610,19 +3644,162 @@ class OnlineTrackerPositionEstimator:
             self._apply_warm(saved, ok, cnt)
         return cnt > 0
 
-    def load_warm_start_per_edge_guarded(self, saved: Mapping[str, Sequence[float]]) -> int:
-        ok = [
-            bool(
-                (v := saved.get(ed.name)) is not None
-                and len(v) == 6
-                and _valid_geom(ed.index, *(fv := [float(v[i]) for i in range(6)]))
-                and self._within_nom(ed.index, fv)
-            )
-            for ed in ALL_EDGES
-        ]
-        cnt = sum(ok)
-        self._apply_warm(saved, ok, cnt)
+    def load_warm_start_per_edge_guarded(
+        self,
+        saved: Optional[Mapping[str, Sequence[float]]],
+        *,
+        strap_gamma: Optional[Sequence[float]] = None,
+        skeleton: Optional[HumanSkeleton] = None,
+        allow_keep_mask: Optional[Sequence[bool]] = None,
+    ) -> int:
+        """Load per-edge guarded warm-start offsets, optionally gated by Wave 3 strap_gamma.
+
+        When strap_gamma is provided, any edge that is already GREEN or warm-trusted in OTPE
+        with strap_gamma[e] < STRAP_GAMMA_OVERWRITE_THRESH (0.65) keeps its existing learned
+        strap (transported by R_new^-1 * R_old when skeleton is supplied) and arms edgeVerifying
+        instead of being overwritten by a weak Auto-Mount solve.
+        """
+        saved_map = saved if saved is not None else {}
+        if strap_gamma is None:
+            ok = [
+                bool(
+                    (v := saved_map.get(ed.name)) is not None
+                    and len(v) == 6
+                    and _valid_geom(ed.index, *(fv := [float(v[i]) for i in range(6)]))
+                    and self._within_nom(ed.index, fv)
+                )
+                for ed in ALL_EDGES
+            ]
+            cnt = sum(ok)
+            self._apply_warm(saved_map, ok, cnt)
+            return cnt
+
+        s = self.state
+        eb = s.edge_b
+        ef = s.edge_f
+        if skeleton is not None:
+            self.compute_mount_rot_fix_deltas(skeleton)
+        else:
+            s.mnt_ddeg[:] = 0.0
+            s.mnt_dok[:] = False
+
+        t6 = np.empty(6, dtype=np.float64)
+        a6 = np.empty(6, dtype=np.float64)
+        cnt = 0
+        any_kept = False
+
+        for ed in ALL_EDGES:
+            e = ed.index
+            ps = int(EDGE_PARENT[e])
+            cs = int(EDGE_CHILD[e])
+            was_trusted = bool(eb[EB_GREEN, e] or eb[EB_WARM, e])
+            can_keep = bool(allow_keep_mask[e]) if (allow_keep_mask is not None and e < len(allow_keep_mask)) else True
+            gam_e = float(strap_gamma[e]) if (e < len(strap_gamma) and math.isfinite(float(strap_gamma[e]))) else 0.0
+
+            kept = False
+            if was_trusted and can_keep and gam_e < STRAP_GAMMA_OVERWRITE_THRESH:
+                dp = float(s.mnt_ddeg[ps]) if (skeleton is not None and s.mnt_dok[ps]) else 0.0
+                dc = float(s.mnt_ddeg[cs]) if (skeleton is not None and s.mnt_dok[cs]) else 0.0
+                if max(dp, dc) <= MOUNT_ROT_APPLY_MIN_DEG:
+                    t6[:] = s.u_hat[e, :]
+                    ok_keep = bool(_valid_geom(e, float(t6[0]), float(t6[1]), float(t6[2]), float(t6[3]), float(t6[4]), float(t6[5])))
+                elif max(dp, dc) <= MOUNT_ROT_INVALIDATE_DEG:
+                    _rot6_njit(s.mnt_dm9, s.u_hat[e], dp, dc, ps, cs, t6)
+                    ok_keep = bool(
+                        _valid_geom(e, float(t6[0]), float(t6[1]), float(t6[2]), float(t6[3]), float(t6[4]), float(t6[5]))
+                        and self._within_nom(e, t6)
+                    )
+                else:
+                    ok_keep = False
+
+                if ok_keep:
+                    kept = True
+                    any_kept = True
+                    cnt += 1
+                    s.u_prior[e, :] = s.u_online_hat[e, :] = s.u_hat[e, :] = t6[:]
+                    if e in (6, 7):
+                        ai = e - 6
+                        if eb[EB_WARM, e] or max(dp, dc) <= MOUNT_ROT_APPLY_MIN_DEG:
+                            s.u_arm_online[ai, :] = s.u_arm[ai, :] = t6[:]
+                        else:
+                            _rot6_njit(s.mnt_dm9, s.u_arm[ai], dp, dc, ps, cs, a6)
+                            if _valid_geom(e, float(a6[0]), float(a6[1]), float(a6[2]), float(a6[3]), float(a6[4]), float(a6[5])) and self._within_nom(e, a6):
+                                s.u_arm_online[ai, :] = s.u_arm[ai, :] = a6[:]
+                            else:
+                                s.u_arm_online[ai, :] = s.u_arm[ai, :] = s.u_minimax[e, :]
+                        s.arm_gr[ai, :] = 0.0
+                    s.gram[e, :] = 0.0
+                    s.rhs[e, :] = 0.0
+                    ef[EF_WDT, e] = 0.0
+                    ef[EF_LAM, e] = WARM_LAMBDA
+                    ef[EF_STAB, e] = 0.0
+                    me_val = max(float(ef[EF_ONEIG, e]), _g_eig(e))
+                    ef[EF_ONEIG, e] = me_val
+                    s.edge_min_eig[e] = me_val
+                    eb[EB_WARM, e] = True
+                    eb[EB_GREEN, e] = True
+                    eb[EB_VER, e] = True
+                    eb[EB_VLOCK, e] = False
+                    _clear_bout_yaw_njit(s, e)
+
+            if kept:
+                continue
+
+            v = saved_map.get(ed.name)
+            use_v = False
+            if v is not None and len(v) == 6:
+                fv = [float(v[i]) for i in range(6)]
+                use_v = bool(_valid_geom(e, *fv) and self._within_nom(e, fv))
+            if use_v:
+                v6 = np.array(fv, dtype=np.float64)
+                s.u_prior[e, :] = s.u_online_hat[e, :] = s.u_hat[e, :] = v6
+                ef[EF_LAM, e] = WARM_LAMBDA
+                eb[EB_WARM, e] = True
+                cnt += 1
+            else:
+                s.u_prior[e, :] = s.u_online_hat[e, :] = s.u_hat[e, :] = s.u_nominal[e, :]
+                ef[EF_LAM, e] = COLD_LAMBDA
+                eb[EB_WARM, e] = False
+            if e in (6, 7):
+                ai = e - 6
+                s.u_arm_online[ai, :] = s.u_arm[ai, :] = s.u_hat[e, :] if use_v else s.u_minimax[e, :]
+                s.arm_gr[ai, :] = 0.0
+            s.gram[e, :] = 0.0
+            s.rhs[e, :] = 0.0
+            ef[EF_WDT, e] = 0.0
+            eb[EB_GREEN, e] = False
+            eb[EB_VER, e] = False
+            eb[EB_VLOCK, e] = False
+            _clear_bout_yaw_njit(s, e)
+
+        if skeleton is not None:
+            ch_d = float(s.mnt_ddeg[2]) if s.mnt_dok[2] else 0.0
+            if any_kept and ch_d > MOUNT_ROT_APPLY_MIN_DEG:
+                s.gram_ch[:] = 0.0
+                s.rhs_ch[:] = 0.0
+                m2 = s.mnt_dm9[2]
+                c0, c1, c2 = float(s.u_ch_hat[0]), float(s.u_ch_hat[1]), float(s.u_ch_hat[2])
+                t3_0 = m2[0] * c0 + m2[1] * c1 + m2[2] * c2
+                t3_1 = m2[3] * c0 + m2[4] * c1 + m2[5] * c2
+                t3_2 = m2[6] * c0 + m2[7] * c1 + m2[8] * c2
+                cn = math.sqrt(t3_0 * t3_0 + t3_1 * t3_1 + t3_2 * t3_2)
+                if ch_d <= MOUNT_ROT_INVALIDATE_DEG and math.isfinite(cn) and cn <= MAX_LEVER_M and t3_1 >= 0.05:
+                    s.u_ch_hat[0], s.u_ch_hat[1], s.u_ch_hat[2] = t3_0, t3_1, t3_2
+                else:
+                    s.u_ch_hat[:] = s.u_ch_prior[:]
+            self.capture_current_mount_rot_fix(skeleton)
+
+        self.warm_started = cnt > 0
+        self._lambda_prior = WARM_LAMBDA if cnt > 0 else COLD_LAMBDA
+        _clear_m4a_state_njit(s)
+        s.i64[I_ONLINE_STRAP_VER] += 1
+        _pub_snap(s)
+        _sync_snap_meig(s)
+        self.last_snapshot = self._build_snapshot()
         return cnt
+
+    merge_warm_start_per_edge_guarded = load_warm_start_per_edge_guarded
+    mergeWarmStartPerEdgeGuarded = load_warm_start_per_edge_guarded
 
     def export_offsets_map(self) -> dict[str, list[float]]:
         return {ed.name: self.state.u_hat[ed.index].tolist() for ed in ALL_EDGES if self.is_edge_active(ed.index)}
@@ -3695,7 +3872,14 @@ class OnlineTrackerPositionEstimator:
 
     @staticmethod
     def _eff_mq(tr: Tracker) -> tuple[float, float, float, float]:
-        w, x, y, z = qmul_s(*tr.mount_rot_fix, *tr.tpose_down_fix)
+        """Full right-side sensor-to-bone frame R_right = mount_ori * attach_fix * mount_fix * tpose_fix."""
+        if hasattr(tr, "get_right_mount_rot"):
+            q = tr.get_right_mount_rot()
+            w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+        else:
+            w, x, y, z = qmul_s(*tr.mounting_orientation, *tr.attachment_fix)
+            w, x, y, z = qmul_s(w, x, y, z, *tr.mount_rot_fix)
+            w, x, y, z = qmul_s(w, x, y, z, *tr.tpose_down_fix)
         n2 = w * w + x * x + y * y + z * z
         if (not math.isfinite(n2)) or n2 < 1e-12:
             return (1.0, 0.0, 0.0, 0.0)
@@ -4199,6 +4383,7 @@ __all__ = [
     "STAB_THRESH_M",
     "STAB_WINDOW_S",
     "STALE_RECOVERY_WARMUP_S",
+    "STRAP_GAMMA_OVERWRITE_THRESH",
     "StrapSnapshot",
     "TORSO_CO_MOVE_K_MIN",
     "TORSO_EIG1_MIN_THRESH",

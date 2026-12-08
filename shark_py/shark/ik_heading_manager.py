@@ -532,25 +532,60 @@ class IkHeadingManager:
         self._stop_calib_rec()
         try: {"proportions": self.handle_proportions_action, "mounting": self.handle_mounting_action, "setup": self.handle_first_time_setup_action}[kind]("stop")
         except Exception as exc: _LOG.error("[IkHeadingManager] Auto-stop (%s): %s", kind, exc); self._paused_autobone = self._paused_mount = False; self._sync_calib_pause()
+    def _build_otpe_u_nom_priors(self) -> tuple[Optional[np.ndarray], bool]:
+        est = self.otpe
+        cu = getattr(est, "copy_edge_u", getattr(est, "copyEdgeU", None))
+        cp = getattr(est, "copy_edge_prior", getattr(est, "copyEdgePrior", None))
+        if est is None or cu is None or cp is None:
+            return None, False
+        ig = getattr(est, "is_edge_green", getattr(est, "isEdgeGreen", lambda _: False))
+        ws = bool(getattr(est, "warm_started", getattr(est, "warmStarted", False)))
+        iw = getattr(est, "is_edge_warm_trusted", getattr(est, "isEdgeWarmTrusted", lambda _: ws))
+        out = np.zeros((9, 6), dtype=np.float64)
+        lc = 0
+        for e in range(9):
+            use_l = bool(ig(e)) or bool(iw(e))
+            (cu if use_l else cp)(e, out[e])
+            lc += int(use_l)
+        return out, lc > 0
+
     def handle_proportions_action(self, action: str, apply_mounting: bool = True) -> IkStatusSnapshot:
         act = action.lower()
         if act == "start": self._cancel_other_calibs("proportions"); self.set_paused_for_auto_bone(True); _cm(self.proportions, ("start_capture", "startCapture")); self._start_calib_rec("proportions")
         elif act == "stop":
             self._stop_calib_rec()
-            try: _cm(self.proportions, ("stop_and_solve", "stopAndSolve"), self.skeleton, yFloorM=0.0)
+            u_nom, use_l = self._build_otpe_u_nom_priors()
+            try: _cm(self.proportions, ("stop_and_solve", "stopAndSolve"), self.skeleton, yFloorM=0.0, uNomPriors=u_nom, usingLearnedU=use_l)
             finally: self.set_paused_for_auto_bone(False)
         elif act == "cancel": self._stop_calib_rec(); _cm(self.proportions, ("cancel_capture", "cancelCapture")); self.set_paused_for_auto_bone(False); _cm(self.session_shift, ("on_unpause_tracking", "onUnpauseTracking"))
         elif act == "apply":
             prop = _ga(self.proportions, "lastProposal", "last_proposal")
             warm_start = _cm(self.proportions, ("get_last_solved_strap_warm_start", "getLastSolvedStrapWarmStart"), False)
+            strap_gamma = _cm(self.proportions, ("get_last_solved_strap_gamma", "getLastSolvedStrapGamma"))
+            raw_slot_map = _cm(self.proportions, ("get_last_raw_slot_for_canonical", "getLastRawSlotForCanonical"))
             had_mount = bool(_ga(prop, "mountingAvailable", "mounting_available", default=False)) if prop is not None else False
             if _cm(self.proportions, ("apply_last_proposal", "applyLastProposal"), self.skeleton, applyMounting=apply_mounting):
                 _cm(self.otpe, ("set_nominal_priors_from_skeleton", "setNominalPriorsFromSkeleton"), self.skeleton)
                 _cm(self.bg_ref, ("set_bone_offsets_from_skeleton", "setBoneOffsetsFromSkeleton"), self.skeleton)
                 if apply_mounting and had_mount:
-                    if warm_start is not None and len(warm_start) > 0:
-                        _cm(self.otpe, ("load_warm_start_per_edge_guarded", "load_warm_start", "loadWarmStartDoubleArrays"), warm_start)
-                        _cm(self.otpe, ("capture_current_mount_rot_fix", "captureCurrentMountRotFix"), self.skeleton)
+                    if (warm_start is not None and len(warm_start) > 0) or strap_gamma is not None:
+                        fn_merge = getattr(self.otpe, "merge_warm_start_per_edge_guarded", getattr(self.otpe, "mergeWarmStartPerEdgeGuarded", None))
+                        if fn_merge is not None and strap_gamma is not None:
+                            keep_mask = None
+                            if raw_slot_map is not None:
+                                raw_arr = np.asarray(raw_slot_map, dtype=np.int32).ravel()
+                                from shark_py.shark.otpe import ALL_EDGES as _OTPE_EDGES
+                                keep_mask = [
+                                    bool(
+                                        (0 <= int(ed.child) < raw_arr.size and int(raw_arr[int(ed.child)]) == int(ed.child))
+                                        and (int(ed.parent) < 0 or (0 <= int(ed.parent) < raw_arr.size and int(raw_arr[int(ed.parent)]) == int(ed.parent)))
+                                    )
+                                    for ed in _OTPE_EDGES
+                                ]
+                            fn_merge(warm_start, strap_gamma=strap_gamma, skeleton=self.skeleton, allow_keep_mask=keep_mask)
+                        elif warm_start is not None and len(warm_start) > 0:
+                            _cm(self.otpe, ("load_warm_start_per_edge_guarded", "load_warm_start", "loadWarmStartDoubleArrays"), warm_start)
+                            _cm(self.otpe, ("capture_current_mount_rot_fix", "captureCurrentMountRotFix"), self.skeleton)
                     self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=True, shark_calibrated=True)
                     _cm(self.session_shift, ("mark_calibrated_this_session", "markCalibratedThisSession"))
                 else:
@@ -646,22 +681,25 @@ class IkHeadingManager:
     def _build_tracker_visuals(self, ah_s: Any) -> list[TrackerVisualView]:
         sk, u6, o, pt, gr, hp = self.skeleton, self._u6_scratch, self.skeleton.offsets, self.skeleton.pos_trackers, self.skeleton.bone_global_rot, self.skeleton.bone_head_pos
         warm, yaw9 = bool(_ga(self.otpe, "warm_started", "warmStarted", default=False)), _ga(ah_s, "applied_yaw_deg", "appliedYawDeg", default=np.zeros(9))
+        ig = getattr(self.otpe, "is_edge_green", getattr(self.otpe, "isEdgeGreen", lambda _: False))
+        iw = getattr(self.otpe, "is_edge_warm_trusted", getattr(self.otpe, "isEdgeWarmTrusted", lambda _: warm))
+        edge_ok = lambda idx: bool(ig(idx)) or bool(iw(idx))
         ch_tr = pt[4] if (pt[4] is not None and pt[4].send_data) else pt[3]
         specs = (("HIP", BoneType.HIP, 7, pt[6], -1, (0.0, -0.5 * o[6], 0.055), 0.035, 0.055, 0.090, 0.055, 0), ("WAIST", BoneType.WAIST, 6, pt[5], -2, (0.0, -0.5 * o[5], 0.060), 0.040, 0.060, 0.110, 0.060, 1), ("CHEST", BoneType.CHEST, 5, ch_tr, -3, (0.0, -0.5 * o[3], -0.100), 0.060, 0.100, 0.150, -0.100, 2), ("LEFT_UPPER_LEG", BoneType.LEFT_UPPER_LEG, 11, pt[7], 2, (0.0, -0.5 * o[9], -0.055), 0.035, 0.055, 0.095, -0.055, 3), ("RIGHT_UPPER_LEG", BoneType.RIGHT_UPPER_LEG, 12, pt[8], 3, (0.0, -0.5 * o[9], -0.055), 0.035, 0.055, 0.095, -0.055, 4), ("LEFT_LOWER_LEG", BoneType.LEFT_LOWER_LEG, 15, pt[9], 4, (0.0, -0.5 * o[10], -0.035), 0.025, 0.035, 0.065, -0.035, 5), ("RIGHT_LOWER_LEG", BoneType.RIGHT_LOWER_LEG, 16, pt[10], 5, (0.0, -0.5 * o[10], -0.035), 0.025, 0.035, 0.065, -0.035, 6), ("LEFT_UPPER_ARM", BoneType.LEFT_UPPER_ARM, 25, pt[15], 6, (-0.065, -0.45 * o[16], 0.0), 0.035, 0.065, 0.095, 0.065, 7), ("RIGHT_UPPER_ARM", BoneType.RIGHT_UPPER_ARM, 26, pt[16], 7, (0.065, -0.45 * o[16], 0.0), 0.035, 0.065, 0.095, 0.065, 8))
         out: list[TrackerVisualView] = []
         for bp, bt, bi, tr, e_i, nom, rmin, rdef, rmax, nz_nom, slot in specs:
             learned, raw = False, np.array(nom, dtype=np.float64)
-            if e_i >= 0 and (learned := (bool(_cm(self.otpe, ("is_edge_green", "isEdgeGreen"), e_i)) or warm)):
+            if e_i >= 0 and (learned := edge_ok(e_i)):
                 _cm(self.otpe, ("copy_edge_u", "copyEdgeU"), e_i, u6); raw = np.array((-u6[3], -u6[4], -u6[5]))
-            elif e_i in (-2, -3) and (learned := (bool(_cm(self.otpe, ("is_edge_green", "isEdgeGreen"), 1)) or warm)):
+            elif e_i in (-2, -3) and (learned := edge_ok(1)):
                 _cm(self.otpe, ("copy_edge_u", "copyEdgeU"), 1, u6); raw = np.array((-u6[0], -u6[1], -u6[2])) if e_i == -2 else np.array((-u6[3], -o[3] - u6[4], -u6[5]))
             elif e_i == -1:
-                gl, gr_e, gw = bool(_cm(self.otpe, ("is_edge_green", "isEdgeGreen"), 2)), bool(_cm(self.otpe, ("is_edge_green", "isEdgeGreen"), 3)), bool(_cm(self.otpe, ("is_edge_green", "isEdgeGreen"), 0))
-                learned = gl or gr_e or gw or warm
-                if gl or gr_e or warm:
+                use_l, use_r, gw = edge_ok(2), edge_ok(3), edge_ok(0)
+                learned = use_l or use_r or gw
+                if use_l or use_r:
                     acc, c = np.zeros(3), 0
                     for ee, sx in ((2, -0.5 * o[8]), (3, 0.5 * o[8])):
-                        if (gl if ee == 2 else gr_e) or warm: _cm(self.otpe, ("copy_edge_u", "copyEdgeU"), ee, u6); acc += (sx - u6[0], -o[6] - u6[1], -u6[2]); c += 1
+                        if (use_l if ee == 2 else use_r): _cm(self.otpe, ("copy_edge_u", "copyEdgeU"), ee, u6); acc += (sx - u6[0], -o[6] - u6[1], -u6[2]); c += 1
                     raw = acc / max(1, c)
                 elif gw: _cm(self.otpe, ("copy_edge_u", "copyEdgeU"), 0, u6); raw = np.array((-u6[0], -u6[1], -u6[2]))
             bq = gr[bi]; bw, bx, by, bz = float(bq[0]), float(bq[1]), float(bq[2]), float(bq[3])

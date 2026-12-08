@@ -141,6 +141,7 @@ class CalibrationProposal:
     diffs: List[OffsetDiff]
     proposedMeters: Dict[SkeletonConfigOffsets, float]
     solvedStrapWarmStart: Optional[Dict[str, np.ndarray]] = None
+    solvedStrapGamma: Optional[np.ndarray] = None
     swapCandidates: List[Any] = field(default_factory=list)
     swapSnrLr: float = 0.0
     swapLrConfident: bool = False
@@ -196,6 +197,8 @@ class CalibrationProposal:
     def proposed_meters(self) -> Dict[SkeletonConfigOffsets, float]: return self.proposedMeters
     @property
     def solved_strap_warm_start(self) -> Optional[Dict[str, np.ndarray]]: return self.solvedStrapWarmStart
+    @property
+    def solved_strap_gamma(self) -> Optional[np.ndarray]: return self.solvedStrapGamma
     @property
     def swap_candidates(self) -> List[Any]: return self.swapCandidates
     @property
@@ -468,6 +471,7 @@ class PhysicsProportionsCalibrator:
         self.lastError: Optional[str] = None
         self._pendingMountingOutcome: Any = None
         self._lastCanonicalStrapWarmStart: Optional[Dict[str, np.ndarray]] = None
+        self._lastCanonicalStrapGamma: Optional[np.ndarray] = None
         self._lastRawSlotForCanonical: np.ndarray = np.arange(self.MAX_SLOTS, dtype=np.int32)
 
         self.startNs: int = 0
@@ -507,6 +511,7 @@ class PhysicsProportionsCalibrator:
         self.slotAllowMountingFlags.fill(True)
         self._pendingMountingOutcome = None
         self._lastCanonicalStrapWarmStart = None
+        self._lastCanonicalStrapGamma = None
         self._lastRawSlotForCanonical = np.arange(self.MAX_SLOTS, dtype=np.int32)
         self.lastProposal = None
         self.lastError = None
@@ -528,6 +533,7 @@ class PhysicsProportionsCalibrator:
             self.armsResetModes = [ArmsResetModes.BACK] * self.MAX_SLOTS
             self._pendingMountingOutcome = None
             self._lastCanonicalStrapWarmStart = None
+            self._lastCanonicalStrapGamma = None
             self._lastRawSlotForCanonical = np.arange(self.MAX_SLOTS, dtype=np.int32)
             self.lastProposal = None
             self.lastError = None
@@ -1150,6 +1156,7 @@ class PhysicsProportionsCalibrator:
                 walkFwdSamples=int(res.walk_fwd_samples),
                 result=mount_res,
                 solvedStrapWarmStart=res.strap_warm_start,
+                solvedStrapGamma=np.array(res.strap_gamma, dtype=np.float64, copy=True),
                 endDriftRad=np.array(res.end_drift_rad[: self.NUM_TRACKERS], dtype=np.float64, copy=True),
                 footOutcomes=foot_outcomes if foot_outcomes else None,
                 accelPolarityQuarantinedMask=int(res.accel_polarity_quarantined_mask),
@@ -1213,6 +1220,7 @@ class PhysicsProportionsCalibrator:
                 diffs=diffs,
                 proposedMeters=proposed_map,
                 solvedStrapWarmStart=res.strap_warm_start,
+                solvedStrapGamma=np.array(res.strap_gamma, dtype=np.float64, copy=True),
                 swapCandidates=list(res.swap_candidates),
                 swapSnrLr=float(res.swap_snr_lr),
                 swapLrConfident=bool(res.swap_lr_confident),
@@ -1228,6 +1236,7 @@ class PhysicsProportionsCalibrator:
             )
             self._pendingMountingOutcome = mount_outcome
             self._lastCanonicalStrapWarmStart = res.strap_warm_start
+            self._lastCanonicalStrapGamma = np.array(res.strap_gamma, dtype=np.float64, copy=True)
             self._lastRawSlotForCanonical = raw_slot_map
             self.lastProposal = prop
             self.captureState = CaptureState.SOLVED
@@ -1242,6 +1251,7 @@ class PhysicsProportionsCalibrator:
                 self.lastProposal = None
                 self._pendingMountingOutcome = None
                 self._lastCanonicalStrapWarmStart = None
+                self._lastCanonicalStrapGamma = None
                 self._lastRawSlotForCanonical = np.arange(self.MAX_SLOTS, dtype=np.int32)
             self._release_capture_frames()
             self.slotIsImuFlags.fill(True)
@@ -1276,6 +1286,30 @@ class PhysicsProportionsCalibrator:
             return ContinuousMountingCalibrator.filterStrapWarmStartForUnswapped(raw_ws, raw_map)
 
     get_last_solved_strap_warm_start = getLastSolvedStrapWarmStart
+
+    def getLastSolvedStrapGamma(self) -> Optional[np.ndarray]:
+        with self._lock:
+            gam = getattr(self._pendingMountingOutcome, "solvedStrapGamma", None)
+            if gam is None:
+                gam = self._lastCanonicalStrapGamma
+            if gam is None and self.lastProposal is not None:
+                gam = self.lastProposal.solvedStrapGamma
+            return None if gam is None else np.array(gam, dtype=np.float64, copy=True)
+
+    get_last_solved_strap_gamma = getLastSolvedStrapGamma
+
+    def getLastRawSlotForCanonical(self) -> np.ndarray:
+        with self._lock:
+            raw_map = (
+                getattr(self._pendingMountingOutcome, "rawSlotForCanonical", None)
+                if self._pendingMountingOutcome is not None
+                else None
+            )
+            if raw_map is None:
+                raw_map = self._lastRawSlotForCanonical
+            return np.array(raw_map, dtype=np.int32, copy=True)
+
+    get_last_raw_slot_for_canonical = getLastRawSlotForCanonical
 
     def applyLastProposal(
         self,
@@ -1383,6 +1417,7 @@ class PhysicsProportionsCalibrator:
             self.lastProposal = None
             self._pendingMountingOutcome = None
             self._lastCanonicalStrapWarmStart = None
+            self._lastCanonicalStrapGamma = None
             self._lastRawSlotForCanonical = np.arange(self.MAX_SLOTS, dtype=np.int32)
             self._release_capture_frames()
         return CalibrationProposal(

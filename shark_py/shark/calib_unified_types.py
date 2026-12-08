@@ -190,6 +190,7 @@ DEFAULT_BONES13_M.setflags(write=False)
 W6T_LB: float = 0.54
 W6T_UB: float = 0.82
 U_EDGE_BOUND_M: float = 0.45
+STRAP_GAMMA_OVERWRITE_THRESH: float = 0.65
 DRIFT_BOUND_RAD: float = 1.2
 FLOOR_BOUND_PAD_M: float = 2.0
 
@@ -740,7 +741,7 @@ class SolveConfig:
     prior_status: Any = field(default_factory=_default_prior_status)
     y_floor_hint_m: float = 0.0
     stand_anchor: StandAnchorInput | None = None
-    u_nom_priors: np.ndarray | None = None
+    u_nom_priors: np.ndarray | None = None  # (TOTAL_EDGE_SLOTS, 6) or (8, 6) float64 OTPE edge priors
     using_learned_u: bool = False
     enable_o24_polarity_check: bool = True
     enable_role_verification: bool = True

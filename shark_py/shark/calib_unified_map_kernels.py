@@ -224,6 +224,7 @@ class MapPriors(NamedTuple):
     sag_roll_norm_inv: float
     copl_norm_inv: np.ndarray  # (2,)
     first_splice_break_map: float
+    u_edge_prior: np.ndarray  # (3 * n_u_vecs,) float64
     lb: np.ndarray  # (p_dim,)
     ub: np.ndarray  # (p_dim,)
 
@@ -1487,55 +1488,34 @@ def _eval_priors(
     inv_ux = 1.0 / 0.07
     inv_uy = 1.0 / 0.20
     inv_uz = 1.0 / 0.09
-    hip_half_ratio = (
-        (pri.fixed_bones_ref[5] / pri.fixed_height_ref)
-        if (pri.use_calibrated_fixed_ratios and pri.has_fixed_bones_ref)
-        else PRIOR_W_HIP_RATIO
-    )
-    if lay.solve_bones:
-        h_sum = l_neck + l_sp + l_hip + l_th + l_ti + h_ank
-        if h_sum < 0.80:
-            h_sum = 0.80
-        hip_half_prior = 0.5 * hip_half_ratio * h_sum
-    else:
-        hip_half_prior = 0.5 * w_hip
-    sh_half_prior = 0.0 if lay.solve_bones else (0.5 * w_sh)
 
     u_idx = lay.u_edges_start
+    u_off = 0
     for e in range(lay.n_svf_edges):
         p_k = lay.svf_edge_p[e]
-        c_k = lay.svf_edge_c[e]
         active = (stage_mode == STAGE_ALL) or ((stage_mode == STAGE_ARM) == lay.svf_edge_is_arm[e])
         if p_k != SLOT_HMD:
             if active:
-                if p_k == SLOT_HIP and c_k == SLOT_L_TH:
-                    ux_prior = -hip_half_prior
-                elif p_k == SLOT_HIP and c_k == SLOT_R_TH:
-                    ux_prior = +hip_half_prior
-                elif p_k == SLOT_CHEST and c_k == SLOT_L_UA:
-                    ux_prior = -sh_half_prior
-                elif p_k == SLOT_CHEST and c_k == SLOT_R_UA:
-                    ux_prior = +sh_half_prior
-                else:
-                    ux_prior = 0.0
-                out_res[ptr + 0] = (x[u_idx + 0] - ux_prior) * inv_ux
-                out_res[ptr + 1] = x[u_idx + 1] * inv_uy
-                out_res[ptr + 2] = x[u_idx + 2] * inv_uz
+                out_res[ptr + 0] = (x[u_idx + 0] - pri.u_edge_prior[u_off + 0]) * inv_ux
+                out_res[ptr + 1] = (x[u_idx + 1] - pri.u_edge_prior[u_off + 1]) * inv_uy
+                out_res[ptr + 2] = (x[u_idx + 2] - pri.u_edge_prior[u_off + 2]) * inv_uz
             else:
                 out_res[ptr + 0] = 0.0
                 out_res[ptr + 1] = 0.0
                 out_res[ptr + 2] = 0.0
             u_idx += 3
+            u_off += 3
             ptr += 3
         if active:
-            out_res[ptr + 0] = x[u_idx + 0] * inv_ux
-            out_res[ptr + 1] = x[u_idx + 1] * inv_uy
-            out_res[ptr + 2] = x[u_idx + 2] * inv_uz
+            out_res[ptr + 0] = (x[u_idx + 0] - pri.u_edge_prior[u_off + 0]) * inv_ux
+            out_res[ptr + 1] = (x[u_idx + 1] - pri.u_edge_prior[u_off + 1]) * inv_uy
+            out_res[ptr + 2] = (x[u_idx + 2] - pri.u_edge_prior[u_off + 2]) * inv_uz
         else:
             out_res[ptr + 0] = 0.0
             out_res[ptr + 1] = 0.0
             out_res[ptr + 2] = 0.0
         u_idx += 3
+        u_off += 3
         ptr += 3
 
     # R8: Physical MEMS yaw-drift prior (Card-6: Pseudo-Huber or Student-t(1))

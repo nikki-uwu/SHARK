@@ -974,7 +974,7 @@ public final class RefSeededReplayRunner {
                                 bgRef.onYawReset();
                             }
                             poseGuard.onYawOrRecenterReset();
-                            onlineMounting.onYawOrRecenterPause();
+                            onlineMounting.onYawReset(!ah.isCalibratedMountingMode());
                             shiftDet.onYawReset();
                             skel.getLegTweaks().resetBuffer();
                         }
@@ -1210,7 +1210,14 @@ public final class RefSeededReplayRunner {
                         off += 40;
                     }
                     for (int j = 0; j < N_IMUS; j++) {
-                        dumpBb.putFloat(736 + j * 4, (float) curApp[j]);
+                        double appDeg = curApp[j];
+                        if (j < N_MOUNT_SLOTS) {
+                            float yc = onlineMounting.getYawCompRad(j);
+                            if (Math.abs(yc) > 1e-5f) {
+                                appDeg = IkMath.INSTANCE.wrapDeg(appDeg + yc * (180.0 / Math.PI));
+                            }
+                        }
+                        dumpBb.putFloat(736 + j * 4, (float) appDeg);
                         dumpBb.putFloat(772 + j * 4, (float) curTgt[j]);
                     }
                     dumpBb.putInt(808, encodeAhState(curState));
