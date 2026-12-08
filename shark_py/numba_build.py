@@ -273,12 +273,14 @@ def _make_raw_pipeline_bundle() -> Any:
     from shark_py.shark.analytical_smooth_spine import make_spine_state
     from shark_py.shark.auto_heading_recovery import make_ahr_state
     from shark_py.shark.bg_reference_estimator import make_bgref_state
+    from shark_py.shark.front_end_signal_bus import make_front_end_bus_state
     from shark_py.shark.high_disturbance_filter import make_k9_state
     from shark_py.shark.hmd_recenter_guard import make_hmd_recenter_state
     from shark_py.shark.ik_heading_manager import PipelineBundle
     from shark_py.shark.live_swap_monitor import make_live_swap_state
     from shark_py.shark.online_mounting import make_om_state
     from shark_py.shark.otpe import make_otpe_state
+    from shark_py.shark.posture_and_standing import make_posture_state
     from shark_py.shark.seated_lying_drift import make_seated_drift_state
     from shark_py.shark.session_shift_detector import make_shift_detector_state
     from shark_py.shark.tracker_accel_polarity import make_accel_polarity_state
@@ -303,6 +305,8 @@ def _make_raw_pipeline_bundle() -> Any:
         make_shift_detector_state(),
         make_live_swap_state(),
         make_bgref_state(),
+        make_front_end_bus_state(),
+        make_posture_state(),
     )
 
 
@@ -314,9 +318,11 @@ def _warm_phase1_leaves() -> dict[str, Any]:
         analytical_smooth_spine as sp_mod,
         arm_acquisition as aa_mod,
         bg_reference_estimator as bg_mod,
+        front_end_signal_bus as feb_mod,
         hmd_recenter_guard as hrg_mod,
         ik_math as im,
         live_swap_monitor as sw_mod,
+        posture_and_standing as ps_mod,
         session_shift_detector as sh_mod,
         tiny_ori as to_mod,
     )
@@ -386,10 +392,27 @@ def _warm_phase1_leaves() -> dict[str, Any]:
     bone_mod.set_bone_rot_njit(skel.state.bone_local_rot, skel.state.bone_rot_offset, 0, 1.0, 0.0, 0.0, 0.0)
     skel.update_pose(1_000_000_000)
 
-    # 4. analytical_smooth_spine shared scalar helper (shared between replay_loop and calib_map)
+    # 4. analytical_smooth_spine + front_end_signal_bus + posture_and_standing leaf helpers
     r9 = np.eye(3, dtype=np.float64).ravel().copy()
     r27 = np.tile(r9, 3)
     sp_mod.compute_raw_deltas_rad_njit(r9, r27, np.zeros(4, dtype=np.float64))
+    feb_st = feb_mod.make_front_end_bus_state()
+    feb_mod.front_end_bus_set_head_neck_njit(feb_st, 0.10, 0.10)
+    feb_mod.front_end_bus_step_direct_njit(
+        feb_st, 0.005, np.zeros(27, dtype=np.float64), np.tile(r9, 9),
+        True, 0.0, 1.6, 0.0, True, 1.0, 0.0, 0.0, 0.0, True,
+        True, np.zeros(9, dtype=np.float64), 0.0,
+        True, 50.0, np.full(9, 50.0, dtype=np.float64),
+        True, True, True,
+    )
+    feb_mod.front_end_bus_reset_continuity_njit(feb_st)
+    ps_st = ps_mod.make_posture_state()
+    ps_mod.posture_set_expected_eye_h_njit(ps_st, 1.60)
+    ps_mod.posture_step_from_r_adj_njit(
+        ps_st, 0.005, 0.0, 1.6, 0.0, True, 1.0, 0.0, 0.0, 0.0, True,
+        np.tile(r9, 9), True, False,
+    )
+    ps_mod.posture_on_pause_or_recenter_njit(ps_st)
 
     # 5. hmd_recenter_guard, session_shift_detector, live_swap_monitor
     hrg_st = hrg_mod.make_hmd_recenter_state()
@@ -647,6 +670,7 @@ def _warm_replay_loop() -> dict[str, Any]:
     dec_yaw = np.zeros(9, dtype=np.float64)
     evt, f_evt = step_chunk_njit(
         b.trk, b.skel, b.sa, b.lt, b.otpe, b.sd, b.ahr, b.k9, b.om, b.sp, b.hrg, b.sh, b.sw, b.bg,
+        b.feb, b.ps,
         sb, out, 0, 0, 1, cfg_i64, cfg_f64, run_i64, run_f64, trace_f64, trace_i64,
         dec_id, dec_yaw, rt.addrs, rt.ptrs,
     )

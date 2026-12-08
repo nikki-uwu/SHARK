@@ -35,8 +35,12 @@ from shark_py.shark.calib_unified_types import (
     NUM_BONES,
     SLOT_L_FOOT,
     SLOT_R_FOOT,
+    AccelPolarityDiagnostic,
     CaptureInput,
+    DEFAULT_PROPORTIONS_HEIGHT_M,
+    ProportionsStatus,
     SolveConfig,
+    is_physical_body_imu_base as _is_physical_body_imu_base,
 )
 from shark_py.shark.ik_capture_buffer import IkCaptureBuffer, IkSkeletonCaptureHelper
 from shark_py.shark.ik_math import solve_spd_cholesky
@@ -46,12 +50,6 @@ from shark_py.slimevr.tracker import ArmsResetModes, NUM_IMUS, TrackerPosition
 
 RAD_TO_DEG: float = 180.0 / math.pi
 DEG_TO_RAD: float = math.pi / 180.0
-
-
-class ProportionsStatus(Enum):
-    RAW_DEFAULT = "RAW_DEFAULT"
-    HEIGHT_SCALED_ONLY = "HEIGHT_SCALED_ONLY"
-    CALIBRATED = "CALIBRATED"
 
 
 class CaptureState(Enum):
@@ -89,30 +87,6 @@ class OffsetDiff:
     def proposed_cm(self) -> float: return self.proposedCm
     @property
     def delta_cm(self) -> float: return self.deltaCm
-
-
-@dataclass(frozen=True, slots=True)
-class AccelPolarityDiagnostic:
-    """Detected accelerometer polarity fault on a body slot.
-
-    o24Index uses shark_py.shark.ik_math O_24 ordering (0=I, 1=Rx180, 2=Ry180, 3=Rz180);
-    never pass directly into Tracker.accel_polarity_op (which uses tracker.py O24_PERM).
-    """
-
-    slot: int
-    bodyPart: str
-    o24Index: int
-    label: str
-    votes: int
-    r2: float
-    vertCorr: float
-
-    @property
-    def body_part(self) -> str: return self.bodyPart
-    @property
-    def o24_index(self) -> int: return self.o24Index
-    @property
-    def vert_corr(self) -> float: return self.vertCorr
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,17 +246,6 @@ def _get_off(hpm: Any, k: SkeletonConfigOffsets) -> float:
     return float(OFFSET_DEFAULTS[int(k)])
 
 
-def _is_physical_body_imu_base(tr: Any) -> bool:
-    if tr is None:
-        return False
-    return bool(getattr(tr, "has_rot", False)) and not (
-        bool(getattr(tr, "is_internal", False))
-        or bool(getattr(tr, "is_hmd", False))
-        or bool(getattr(tr, "is_computed", False))
-        or bool(getattr(tr, "is_external_6dof", False))
-    )
-
-
 def _is_physical_imu_with_accel(tr: Any) -> bool:
     return _is_physical_body_imu_base(tr) and bool(getattr(tr, "is_imu", False)) and bool(getattr(tr, "has_acc", False))
 
@@ -333,7 +296,7 @@ class PhysicsProportionsCalibrator:
     CalibrationProposal = CalibrationProposal
     CalibratorSnapshot = CalibratorSnapshot
 
-    DEFAULT_HEIGHT_M: float = 1.58
+    DEFAULT_HEIGHT_M: float = DEFAULT_PROPORTIONS_HEIGHT_M
     EYE_HEIGHT_TO_FULL_RATIO: float = 0.936
     INITIAL_CAP: int = 2048
     MAX_FRAMES: int = 24_000

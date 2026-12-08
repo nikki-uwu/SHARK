@@ -90,7 +90,6 @@ SA_F64_FLAT_FT_DEG: int = 8
 SA_F64_LEN: int = 9
 
 SA_I64_NEXT_IDX: int = 0
-SA_I64_LAST_NOW_NS: int = 1
 SA_I64_LEN: int = 2
 
 SA_U8_ENABLED: int = 0
@@ -633,61 +632,6 @@ def _build_moving_params_njit(
 
 
 @njit(nogil=True, cache=True)
-def stay_aligned_rest_update_njit(
-    sa: StayAlignedState, trk: TrackerSoA, tpos: int, slot: int, now_ns: int
-) -> None:
-    """Update StayAligned rest detector and pose kind for TrackerPosition `tpos` at `slot`."""
-    if tpos <= 0 or tpos >= N_SA_SLOTS or slot < 0:
-        return
-    if sa.start_time_ns[tpos] == 0 and sa.last_rot_time_ns[tpos] == 0:
-        sa.start_time_ns[tpos] = now_ns
-        sa.last_rot_time_ns[tpos] = now_ns
-    _tracker_rot4_njit(sa, trk, tpos, slot, True, sa.work_q4)
-    rs, s_ns, l_ns, lkd, r_s = _rest_detector_step(
-        trk.raw_rot[slot],
-        sa.work_q4,
-        now_ns,
-        int(sa.rest_state[tpos]),
-        int(sa.start_time_ns[tpos]),
-        int(sa.last_rot_time_ns[tpos]),
-        sa.last_rot[tpos],
-        sa.locked_rot[tpos],
-        sa.locked[tpos] != 0,
-    )
-    sa.rest_state[tpos] = np.int32(rs)
-    sa.start_time_ns[tpos] = s_ns
-    sa.last_rot_time_ns[tpos] = l_ns
-    sa.locked[tpos] = np.uint8(1 if lkd else 0)
-    sa.rest_s[tpos] = r_s
-    sa.state_vec[tpos, 4] = r_s
-    q = sa.work_q4
-    sa.pose_kind[tpos] = np.int32(_tracker_pose_i(q[0], q[1], q[2], q[3]))
-
-
-@njit(nogil=True, cache=True)
-def stay_aligned_reset_tracker_njit(
-    sa: StayAlignedState, trk: TrackerSoA, tpos: int, slot: int, now_ns: int
-) -> None:
-    """Reset StayAligned per-tracker state for TrackerPosition `tpos`."""
-    if tpos <= 0 or tpos >= N_SA_SLOTS:
-        return
-    sa.yaw_corr[tpos] = 0.0
-    sa.rest_s[tpos] = 0.0
-    sa.locked[tpos] = np.uint8(0)
-    sa.pose_kind[tpos] = np.int32(TP_NONE)
-    sa.rest_state[tpos] = np.int32(RS_MOVING)
-    sa.start_time_ns[tpos] = now_ns
-    sa.last_rot_time_ns[tpos] = now_ns
-    sa.last_rot[tpos, 0], sa.last_rot[tpos, 1], sa.last_rot[tpos, 2], sa.last_rot[tpos, 3] = 1.0, 0.0, 0.0, 0.0
-    sa.locked_rot[tpos, 0], sa.locked_rot[tpos, 1], sa.locked_rot[tpos, 2], sa.locked_rot[tpos, 3] = 1.0, 0.0, 0.0, 0.0
-    sa.yaw_err[tpos, 0], sa.yaw_err[tpos, 1], sa.yaw_err[tpos, 2] = 0.0, 0.0, 0.0
-    for k in range(5):
-        sa.state_vec[tpos, k] = 0.0
-    if slot >= 0:
-        trk.sa_yaw_rad[slot] = 0.0
-
-
-@njit(nogil=True, cache=True)
 def stay_aligned_reset_njit(sa: StayAlignedState) -> None:
     """Reset round-robin StayAligned cursor."""
     sa.i64[SA_I64_NEXT_IDX] = 0
@@ -1099,14 +1043,14 @@ __all__ = [
     "SA_F64_STAND_UL_DEG", "SA_F64_STAND_LL_DEG", "SA_F64_STAND_FT_DEG",
     "SA_F64_SIT_UL_DEG", "SA_F64_SIT_LL_DEG", "SA_F64_SIT_FT_DEG",
     "SA_F64_FLAT_UL_DEG", "SA_F64_FLAT_LL_DEG", "SA_F64_FLAT_FT_DEG", "SA_F64_LEN",
-    "SA_I64_NEXT_IDX", "SA_I64_LAST_NOW_NS", "SA_I64_LEN",
+    "SA_I64_NEXT_IDX", "SA_I64_LEN",
     "SA_U8_ENABLED", "SA_U8_EXTRA_YAW", "SA_U8_HIDE_YAW", "SA_U8_SETUP_COMPLETE",
     "SA_U8_STAND_EN", "SA_U8_SIT_EN", "SA_U8_FLAT_EN", "SA_U8_PAUSE_STOCK", "SA_U8_LEN",
     "RelaxedPoseConfig", "StayAligned", "StayAlignedConfig", "StayAlignedRelaxedPoseConfig",
     "StayAlignedState", "StayAlignedTrackerState",
     "get_downstream_yaw_rad_for_tracker", "is_tracker_controlled_by_shark",
     "is_tracker_controlled_by_shark_operational", "make_stay_aligned_state",
-    "stay_aligned_adjust_tick", "stay_aligned_reset_njit", "stay_aligned_reset_tracker_njit",
-    "stay_aligned_rest_update_njit", "stay_aligned_step_njit",
+    "stay_aligned_adjust_tick", "stay_aligned_reset_njit",
+    "stay_aligned_step_njit",
     "step_stay_aligned_for_skeleton", "stepStayAlignedForSkeleton",
 ]

@@ -22,6 +22,7 @@ from numba import njit
 from shark_py.shark.blind_tracker_auto_id import defaultApplySwapsForCandidates
 from shark_py.shark.calib_unified_types import MAX_BODY_SLOTS, TOTAL_EDGE_SLOTS
 from shark_py.shark.ik_capture_buffer import IkCaptureBuffer, IkSkeletonCaptureHelper
+from shark_py.shark.calib_unified_types import is_physical_body_imu_base as _is_physical_body_imu_base
 from shark_py.shark.ik_math import RAD_TO_DEG, is_finite_quat, is_finite_xyz
 from shark_py.slimevr.human_skeleton import HumanSkeleton, SkeletonConfigOffsets
 from shark_py.slimevr.math_quat import qto_mat3_s
@@ -243,17 +244,6 @@ def _build_u_nom(est: Any, use_l: bool) -> np.ndarray:
         else:
             _ocall(est, "copy_edge_prior", "copyEdgePrior", e, out[e])
     return out
-
-
-def _is_physical_body_imu_base(tr: Any) -> bool:
-    if tr is None:
-        return False
-    return bool(getattr(tr, "has_rot", False)) and not (
-        bool(getattr(tr, "is_internal", False))
-        or bool(getattr(tr, "is_hmd", False))
-        or bool(getattr(tr, "is_computed", False))
-        or bool(getattr(tr, "is_external_6dof", False))
-    )
 
 
 class FirstTimeSetupCalibrator:

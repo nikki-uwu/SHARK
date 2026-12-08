@@ -142,6 +142,13 @@ def qproject_s(w: float, x: float, y: float, z: float, vx: float, vy: float, vz:
     return w, vx * s, vy * s, vz * s
 
 @njit(nogil=True, cache=True)
+def _proj_y_unit_s(w: float, x: float, y: float, z: float):
+    m = math.sqrt(w * w + y * y)
+    return (0.0, 0.0, 0.0, 0.0) if m == 0.0 else (w / m, 0.0, y / m, 0.0)
+
+proj_y_unit_s = _proj_y_unit_s
+
+@njit(nogil=True, cache=True)
 def qfrom_to_s(ux: float, uy: float, uz: float, vx: float, vy: float, vz: float):
     iuw, iux, iuy, iuz = qinv_s(0.0, ux, uy, uz)
     dw, dx, dy, dz = qmul_s(0.0, vx, vy, vz, iuw, iux, iuy, iuz)
@@ -246,9 +253,9 @@ def mat3_to_q(m9: np.ndarray, out4: np.ndarray): out4[0], out4[1], out4[2], out4
 
 @njit(nogil=True, cache=True)
 def hmd_yaw_rad(qw: float, qx: float, qy: float, qz: float) -> float:
-    n = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+    n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
     inv = (1.0 / n) if n > 1e-8 else 1.0
-    nw, nx, ny, nz = qw * inv, qx * inv, qy * inv, qz * inv
+    nx, ny, nz, nw = qx * inv, qy * inv, qz * inv, qw * inv
     return math.atan2(2.0 * (nx * nz + nw * ny), 1.0 - 2.0 * (nx * nx + ny * ny))
 
 @njit(nogil=True, cache=True)
@@ -316,6 +323,7 @@ __all__ = [
     "FTZ", "HALF_PI", "IDENTITY", "RAD_TO_DEG", "TWO_PI",
     "EulerOrder", "Quaternion", "Vector3",
     "clamp", "f32", "hmd_yaw_rad", "mat3_to_euler_s", "mat3_to_q", "mat3_to_q_s",
+    "proj_y_unit_s", "_proj_y_unit_s",
     "q_from_euler_s", "qangle_r_s", "qconj", "qconj_s", "qfrom_rotvec_s", "qfrom_to_s",
     "qinterp_r", "qinterp_r_s", "qinv", "qinv_s", "qlerp_r_s", "qmul", "qmul_s",
     "qnorm", "qnorm_s", "qpow_s", "qproject_s", "qrot", "qrot_s", "qrot_y_s",

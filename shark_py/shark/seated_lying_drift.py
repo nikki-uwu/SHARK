@@ -857,8 +857,19 @@ def seated_drift_step_njit(
         fr_k = bool(fresh[k]) and q_ok
         si[k, SD_SI_FRESH_TICK] = 1 if fr_k else 0
         if (fr_k or si[k, SD_SI_HAS_GPCB] == 0) and q_ok:
-            qto_mat3_s(w0, x0, y0, z0, rc, 0)
-            r3, r4, r5 = rc[3], rc[4], rc[5]
+            if run_bin and fr_k:
+                qto_mat3_s(w0, x0, y0, z0, rc, 0)
+                r3, r4, r5 = rc[3], rc[4], rc[5]
+            else:
+                d = w0 * w0 + x0 * x0 + y0 * y0 + z0 * z0
+                if d == 0.0:
+                    r3, r4, r5 = 0.0, 0.0, 0.0
+                else:
+                    inv = 1.0 / d
+                    ww, xx, yy, zz = w0 * w0, x0 * x0, y0 * y0, z0 * z0
+                    r3 = 2.0 * (x0 * y0 + w0 * z0) * inv
+                    r4 = (ww - xx + yy - zz) * inv
+                    r5 = 2.0 * (y0 * z0 - w0 * x0) * inv
             ig = 1.0 / max(1e-12, math.sqrt(r3 * r3 + r4 * r4 + r5 * r5))
             sv[k, 3] = r3 * ig
             sv[k, 4] = r4 * ig

@@ -10,7 +10,8 @@ from numba import njit
 from numba.extending import register_jitable
 
 from shark_py.shark.ik_math import safe_so3_log_vec
-from shark_py.slimevr.bone import set_bone_rot_njit
+from shark_py.shark.posture_and_standing import compute_p_lying_orient_s
+from shark_py.slimevr.bone import set_bone_rot_njit, sync_upper_chest_arms_njit
 from shark_py.slimevr.human_skeleton import HumanSkeleton
 from shark_py.slimevr.math_quat import (
     FTZ,
@@ -61,7 +62,8 @@ DEF_PROPS_12 = np.array(
 )
 _C2_OFF = np.array((0, 27, 108, 111, 138, 219, 222), dtype=np.int32)
 _C2_N = np.array((27, 81, 3, 27, 81, 3, 27), dtype=np.int32)
-_C2_WN = 2.0 * math.pi * np.array((14.0, 14.0, 14.0, 8.0, 8.0, 8.0, 2.2), dtype=np.float64)
+_C2_FC = np.array((14.0, 14.0, 14.0, 8.0, 8.0, 8.0, 2.2), dtype=np.float64)
+_C2_WN = 2.0 * math.pi * _C2_FC
 _C2_BOOT = np.array((0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.06), dtype=np.float64)
 _C2_ZERO = np.array((1, 0, 0, 1, 0, 0, 0), dtype=np.int8)
 _S4_OFF = np.array((0, 27, 108), dtype=np.int32)
@@ -78,6 +80,33 @@ _LI_N = np.array((27, 27), dtype=np.int32)
 _LI_TAU = np.array((0.060, 0.300), dtype=np.float64)
 _LI_BOOT = np.array((0.14, 0.14), dtype=np.float64)
 _SM_CAP, _SM_MASK = 512, 511
+
+# Named props12 & filter-bank channel offsets (exact mirror of _C2_OFF / _S4_OFF / _LP_OFF)
+_P12_HEAD_SHIFT = 0
+_P12_NECK_LEN = 1
+_P12_UPPER_CHEST = 2
+_P12_CHEST = 3
+_P12_WAIST = 4
+_P12_HIP = 5
+_P12_HIPS_WIDTH = 6
+_P12_SHOULDERS_WIDTH = 7
+_P12_UPPER_LEG = 9
+_P12_LOWER_LEG = 10
+_P12_UPPER_ARM = 11
+
+_C2_FAST_R_OFF = 27
+_C2_OMLF_OFF = 222
+_S4_R_OFF = 27
+_S4_CHEST_R_OFF = 45
+_S4_PC7_OFF = 108
+_LP_OM14_OFF = 168
+_LP_ARC14_OFF = 195
+_LP_NET14_OFF = 204
+_LP_PLIE_OFF = 231
+_LP_ACC_OFF = 232
+_LP_VYT_OFF = 241
+_SM_SVF_ACC_BASE = 40
+_SM_SVF_HMD_CH = 49
 _SM_HOLD = np.array(([0.140] * 20) + ([0.300] * 20) + ([0.140] * 10), dtype=np.float64)
 _PK_TAU = np.array((0.35, 1.20), dtype=np.float64)
 _EYE9 = np.tile(np.array((1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0), dtype=np.float64), 9)
@@ -89,9 +118,9 @@ D_OM, D_PH, D_PO, D_VO, D_PLP, D_P11, D_P12, D_P22, D_RO, D_RH, D_WST, D_UA = ra
 N_BAD, N_SF, N_SM, N_SA, N_CM, N_DF, N_DM, N_DA, N_PJ, N_OSC, N_TAP_SUPPRESS = range(11)
 B_FRESH, B_OPT, B_UNTR, B_DISP, B_MUTE, B_DZ, B_QACT, B_DAMP = range(8)
 
-# Scalar bank indices for K9State.f64 (6,), K9State.i64 (4,), K9State.u8 (14,)
-K9_F_CLK, K9_F_LRST, K9_F_PPHY, K9_F_PLIE, K9_F_TLIE, K9_F_MINW = range(6)
-K9_F_COUNT = 6
+# Scalar bank indices for K9State.f64 (8,), K9State.i64 (4,), K9State.u8 (14,)
+K9_F_CLK, K9_F_LRST, K9_F_PPHY, K9_F_PLIE, K9_F_TLIE, K9_F_MINW, K9_F_DT_NOM, K9_F_IMU_DT = range(8)
+K9_F_COUNT = 8
 
 K9_I_LAST_NS, K9_I_LAST_RC, K9_I_DAMPED_COUNT, K9_I_DAMPED_SLOT = range(4)
 K9_I_COUNT = 4
@@ -306,12 +335,35 @@ def _cs_reset(is_s4: bool, bi: int, x: np.ndarray, xo: int, t_s: float, f: np.nd
 
 
 @njit(nogil=True, cache=True)
-def _cs_step(is_s4: bool, bi: int, x: np.ndarray, xo: int, t_s: float, dt_s: float, f: np.ndarray, m: np.ndarray) -> None:
+def k9_effective_crit2_fc_hz(fc_hz: float, dt_eff_s: float) -> float:
+    if dt_eff_s > 0.0 and fc_hz * dt_eff_s > 0.22:
+        v = 0.22 / dt_eff_s
+        return 4.0 if v < 4.0 else v
+    return fc_hz
+
+
+@njit(nogil=True, cache=True)
+def _cs_step(
+    is_s4: bool,
+    bi: int,
+    x: np.ndarray,
+    xo: int,
+    t_s: float,
+    dt_s: float,
+    f: np.ndarray,
+    m: np.ndarray,
+    dt_eff_s: float = 0.0,
+) -> None:
     o, n, wn, boot, zm = (
         (_S4_OFF[bi], _S4_N[bi], _S4_WN[bi], _S4_BOOT[bi], _S4_ZERO[bi])
         if is_s4
         else (_C2_OFF[bi], _C2_N[bi], _C2_WN[bi], _C2_BOOT[bi], _C2_ZERO[bi])
     )
+    if (not is_s4) and bi < 6 and dt_eff_s > 0.0 and _C2_FC[bi] * dt_eff_s > 0.22:
+        fc_eff = 0.22 / dt_eff_s
+        if fc_eff < 4.0:
+            fc_eff = 4.0
+        wn = 2.0 * math.pi * fc_eff
     ds = t_s - m[bi, 0]
     if m[bi, 3] > 0.5:
         if m[bi, 2] < 0.5 and ds >= 0.5 * boot:
@@ -466,7 +518,14 @@ def _rebuild_inc_njit(sep_w: bool, ue: np.ndarray, uct: np.ndarray, icnt: np.nda
 @njit(nogil=True, cache=True)
 def _load_levers_njit(k9: K9State, sep_w: bool, has_est: bool, est_u9x6: np.ndarray, est_e8_green: bool) -> None:
     p, ue = k9.props12, k9.ue
-    l_ch, wh, ws = p[2] + p[3], 0.5 * p[6], 0.5 * p[7]
+    l_ch = p[_P12_UPPER_CHEST] + p[_P12_CHEST]
+    wh = 0.5 * p[_P12_HIPS_WIDTH]
+    ws = 0.5 * p[_P12_SHOULDERS_WIDTH]
+    l_wa = p[_P12_WAIST]
+    l_hp = p[_P12_HIP]
+    l_ul = p[_P12_UPPER_LEG]
+    l_ll = p[_P12_LOWER_LEG]
+    l_ua = p[_P12_UPPER_ARM]
     chg = (k9.u8[K9_U_INC_INIT] == 0) or ((k9.u8[K9_U_INC_SW] != 0) != sep_w)
     if has_est:
         for e in range(8):
@@ -483,8 +542,8 @@ def _load_levers_njit(k9: K9State, sep_w: bool, has_est: bool, est_u9x6: np.ndar
                     ue[8, j] = est_u9x6[8, j]
                     chg = True
         else:
-            v80, v81, v82 = ue[0, 0], ue[0, 1] + 0.5 * p[4], ue[0, 2]
-            v83, v84, v85 = ue[1, 3], ue[1, 4] - 0.5 * p[4], ue[1, 5]
+            v80, v81, v82 = ue[0, 0], ue[0, 1] + 0.5 * l_wa, ue[0, 2]
+            v83, v84, v85 = ue[1, 3], ue[1, 4] - 0.5 * l_wa, ue[1, 5]
             if (
                 ue[8, 0] != v80
                 or ue[8, 1] != v81
@@ -497,22 +556,22 @@ def _load_levers_njit(k9: K9State, sep_w: bool, has_est: bool, est_u9x6: np.ndar
                 ue[8, 3], ue[8, 4], ue[8, 5] = v83, v84, v85
                 chg = True
     else:
-        ue[0, 0], ue[0, 1], ue[0, 2], ue[0, 3], ue[0, 4], ue[0, 5] = 0.0, 0.5 * p[5], 0.0, 0.0, -0.5 * p[4], 0.0
-        ue[1, 0], ue[1, 1], ue[1, 2], ue[1, 3], ue[1, 4], ue[1, 5] = 0.0, 0.5 * p[4], 0.0, 0.0, -0.5 * l_ch, 0.0
-        ue[2, 0], ue[2, 1], ue[2, 2], ue[2, 3], ue[2, 4], ue[2, 5] = -wh, -0.5 * p[5], 0.0, 0.0, 0.5 * p[9], 0.0
-        ue[3, 0], ue[3, 1], ue[3, 2], ue[3, 3], ue[3, 4], ue[3, 5] = wh, -0.5 * p[5], 0.0, 0.0, 0.5 * p[9], 0.0
-        ue[4, 0], ue[4, 1], ue[4, 2], ue[4, 3], ue[4, 4], ue[4, 5] = 0.0, -0.5 * p[9], 0.0, 0.0, 0.5 * p[10], 0.0
-        ue[5, 0], ue[5, 1], ue[5, 2], ue[5, 3], ue[5, 4], ue[5, 5] = 0.0, -0.5 * p[9], 0.0, 0.0, 0.5 * p[10], 0.0
-        ue[6, 0], ue[6, 1], ue[6, 2], ue[6, 3], ue[6, 4], ue[6, 5] = -ws, 0.25 * l_ch, 0.0, 0.0, 0.5 * p[11], 0.0
-        ue[7, 0], ue[7, 1], ue[7, 2], ue[7, 3], ue[7, 4], ue[7, 5] = ws, 0.25 * l_ch, 0.0, 0.0, 0.5 * p[11], 0.0
-        ue[8, 0], ue[8, 1], ue[8, 2] = 0.0, min(0.40, 0.5 * (p[5] + p[4])), 0.0
-        ue[8, 3], ue[8, 4], ue[8, 5] = 0.0, -min(0.40, 0.5 * (p[4] + l_ch)), 0.0
+        ue[0, 0], ue[0, 1], ue[0, 2], ue[0, 3], ue[0, 4], ue[0, 5] = 0.0, 0.5 * l_hp, 0.0, 0.0, -0.5 * l_wa, 0.0
+        ue[1, 0], ue[1, 1], ue[1, 2], ue[1, 3], ue[1, 4], ue[1, 5] = 0.0, 0.5 * l_wa, 0.0, 0.0, -0.5 * l_ch, 0.0
+        ue[2, 0], ue[2, 1], ue[2, 2], ue[2, 3], ue[2, 4], ue[2, 5] = -wh, -0.5 * l_hp, 0.0, 0.0, 0.5 * l_ul, 0.0
+        ue[3, 0], ue[3, 1], ue[3, 2], ue[3, 3], ue[3, 4], ue[3, 5] = wh, -0.5 * l_hp, 0.0, 0.0, 0.5 * l_ul, 0.0
+        ue[4, 0], ue[4, 1], ue[4, 2], ue[4, 3], ue[4, 4], ue[4, 5] = 0.0, -0.5 * l_ul, 0.0, 0.0, 0.5 * l_ll, 0.0
+        ue[5, 0], ue[5, 1], ue[5, 2], ue[5, 3], ue[5, 4], ue[5, 5] = 0.0, -0.5 * l_ul, 0.0, 0.0, 0.5 * l_ll, 0.0
+        ue[6, 0], ue[6, 1], ue[6, 2], ue[6, 3], ue[6, 4], ue[6, 5] = -ws, 0.25 * l_ch, 0.0, 0.0, 0.5 * l_ua, 0.0
+        ue[7, 0], ue[7, 1], ue[7, 2], ue[7, 3], ue[7, 4], ue[7, 5] = ws, 0.25 * l_ch, 0.0, 0.0, 0.5 * l_ua, 0.0
+        ue[8, 0], ue[8, 1], ue[8, 2] = 0.0, min(0.40, 0.5 * (l_hp + l_wa)), 0.0
+        ue[8, 3], ue[8, 4], ue[8, 5] = 0.0, -min(0.40, 0.5 * (l_wa + l_ch)), 0.0
         chg = True
     if sep_w:
         t0, t1, t2 = ue[1, 3], l_ch + ue[1, 4], ue[1, 5]
     else:
         t0 = ue[8, 3]
-        t1 = l_ch + ue[8, 4] + max(0.0, min(0.40, 0.5 * (p[4] + l_ch)) - 0.5 * l_ch)
+        t1 = l_ch + ue[8, 4] + max(0.0, min(0.40, 0.5 * (l_wa + l_ch)) - 0.5 * l_ch)
         t2 = ue[8, 5]
     if k9.hmd_v[0, 6] != t0 or k9.hmd_v[0, 7] != t1 or k9.hmd_v[0, 8] != t2:
         k9.hmd_v[0, 6], k9.hmd_v[0, 7], k9.hmd_v[0, 8] = t0, t1, t2
@@ -543,14 +602,8 @@ def _update_mute_njit(t_s: float, lrst: float, sep_w: bool, hmd_fr: bool, age2: 
 
 @njit(nogil=True, cache=True)
 def _raw_lying(rm: np.ndarray, svf_y2: np.ndarray, zero_a: bool) -> float:
-    hp, ch, th = abs(rm[4]), abs(rm[22]), 0.5 * (abs(rm[31]) + abs(rm[40]))
     r = (0.0 if zero_a else 0.5 * (_n3(svf_y2, 0) + _n3(svf_y2, 6))) / 4.5
-    return (
-        _ss((0.55 - hp) / 0.25)
-        * max(_ss((0.80 - ch) / 0.35), 0.85 * _ss((0.68 - th) / 0.28))
-        * (1.0 - _ss((hp - 0.65) / 0.15) * _ss((th - 0.65) / 0.15))
-        * math.exp(-(r * r))
-    )
+    return compute_p_lying_orient_s(rm[4], rm[22], rm[31], rm[40]) * math.exp(-(r * r))
 
 
 @njit(nogil=True, cache=True)
@@ -581,15 +634,16 @@ def _step_vel_band(
     sh: np.ndarray,
     dr: np.ndarray,
     vc7: np.ndarray,
+    dt_eff_s: float,
 ) -> None:
     b0, lp0, sm0, vi0 = b * 3, b * 2, b * 20, b * 27
     aw_o, r_o, c7_o, dr_o, vc_o = _C2_OFF[b0], _C2_OFF[b0 + 1], _C2_OFF[b0 + 2], _LP_OFF[lp0], _LP_OFF[lp0 + 1]
-    _cs_step(False, b0, caw, 0, t_s, dt_s, c2_f, c2_m)
+    _cs_step(False, b0, caw, 0, t_s, dt_s, c2_f, c2_m, dt_eff_s)
     _lpli_step(True, b, c2_f[3], aw_o, t_s, dt_s, li_f, li_t0)
-    _cs_step(False, b0 + 1, crm, 0, t_s, dt_s, c2_f, c2_m)
+    _cs_step(False, b0 + 1, crm, 0, t_s, dt_s, c2_f, c2_m, dt_eff_s)
     _lpli_step(False, lp0, c2_f[4], r_o, t_s, dt_s, lp_f, lp_t0)
     np.subtract(c2_f[4, r_o : r_o + 81], lp_f[1, dr_o : dr_o + 81], dr)
-    _cs_step(False, b0 + 2, pc7, 0, t_s, dt_s, c2_f, c2_m)
+    _cs_step(False, b0 + 2, pc7, 0, t_s, dt_s, c2_f, c2_m, dt_eff_s)
     _lpli_step(False, lp0 + 1, c2_f[4], c7_o, t_s, dt_s, lp_f, lp_t0)
     np.subtract(c2_f[4, c7_o : c7_o + 3], lp_f[1, vc_o : vc_o + 3], vc7)
     for k in range(9):
@@ -909,7 +963,7 @@ def _step_core_njit(dt_s: float, is_gap: bool, is_rc: bool, k9: K9State) -> None
     f64, i64, u8 = k9.f64, k9.i64, k9.u8
 
     ph, pc7, uct, rh, rnk = hv[0, 0:3], hv[0, 3:6], hv[0, 6:9], hv[1], hv[2]
-    hs, nl, t_s, crm = p12[0], p12[1], f64[K9_F_CLK], rmat[R_CUR]
+    hs, nl, t_s, crm = p12[_P12_HEAD_SHIFT], p12[_P12_NECK_LEN], f64[K9_F_CLK], rmat[R_CUR]
     pc7[0] = ph[0] + rh[2] * hs - rnk[1] * nl
     pc7[1] = ph[1] + rh[5] * hs - rnk[4] * nl
     pc7[2] = ph[2] + rh[8] * hs - rnk[7] * nl
@@ -946,7 +1000,7 @@ def _step_core_njit(dt_s: float, is_gap: bool, is_rc: bool, k9: K9State) -> None
             _lpli_reset(False, bi, z27, 0, t_s, lp_f, lp_t0)
         sb9[0] = _raw_lying(crm, s4_f[5], True)
         _lpli_reset(False, 7, sb9, 0, t_s, lp_f, lp_t0)
-        pl = clamp(lp_f[1, 231], 0.0, 1.0)
+        pl = clamp(lp_f[1, _LP_PLIE_OFF], 0.0, 1.0)
         f64[K9_F_PLIE], f64[K9_F_TLIE] = pl, 1.0 / (1.0 + 14.0 * _ss((pl - 0.35) / 0.30))
         for k in range(9):
             sb9[k] = _n3(caw, k * 3)
@@ -954,11 +1008,11 @@ def _step_core_njit(dt_s: float, is_gap: bool, is_rc: bool, k9: K9State) -> None
         if (not is_gap) and 0.0 < dt_s <= 0.14:
             vb1[0] = abs(ph[1] - f64[K9_F_PPHY]) / clamp(dt_s, 1e-4, 0.15)
         _lpli_reset(False, 9, vb1, 0, t_s, lp_f, lp_t0)
-        vyt = (lp_f[1, 241] - 0.35) / 0.50
+        vyt = (lp_f[1, _LP_VYT_OFF] - 0.35) / 0.50
         ns[N_SF:N_TAP_SUPPRESS, :] = 0.0
         dv[D_UA, :] = 0.0
         for k in range(9):
-            pk[0, k], pk[1, k] = clamp(max((lp_f[1, 232 + k] - 1.5) / 2.5, vyt), 0.0, 1.0), 0.0
+            pk[0, k], pk[1, k] = clamp(max((lp_f[1, _LP_ACC_OFF + k] - 1.5) / 2.5, vyt), 0.0, 1.0), 0.0
         if is_gap:
             dv[D_OM:D_UA, :] = 0.0
             dv[D_P11, :] = P1_MIN
@@ -1004,12 +1058,21 @@ def _step_core_njit(dt_s: float, is_gap: bool, is_rc: bool, k9: K9State) -> None
 
     _update_mute_njit(t_s, f64[K9_F_LRST], sw, hfr, age2, nb, ns, oke)
     dtc = clamp(dt_s, 1e-4, GAP_RESET_S)
+    dt_nom_s = f64[K9_F_DT_NOM]
+    if 0.0005 <= dt_s <= 0.10:
+        if dt_nom_s <= 0.0:
+            dt_nom_s = dt_s
+        else:
+            al_nom = 1.0 - math.exp(-dtc / 0.50)
+            dt_nom_s = clamp(dt_nom_s + al_nom * (dt_s - dt_nom_s), 0.001, 0.05)
+        f64[K9_F_DT_NOM] = dt_nom_s
+    dt_eff_s = max(dt_nom_s, f64[K9_F_IMU_DT])
     rm_f, dm_f, et_f, sh_f = k9.work30[0], k9.work10[0], k9.work10[1], k9.work10[2]
     rm_m, dm_m, et_m, sh_m = k9.work30[1], k9.work10[3], k9.work10[4], k9.work10[5]
-    _step_vel_band(0, t_s, dt_s, caw, crm, pc7, ue, uct, oke, c2_f, c2_m, lp_f, lp_t0, li_f, li_t0, sm_t, sm_v, sm_idx, sm_out, pvc7, rm_f, dm_f, et_f, sh_f, k9.work81[4], k9.work3[2])
+    _step_vel_band(0, t_s, dt_s, caw, crm, pc7, ue, uct, oke, c2_f, c2_m, lp_f, lp_t0, li_f, li_t0, sm_t, sm_v, sm_idx, sm_out, pvc7, rm_f, dm_f, et_f, sh_f, k9.work81[4], k9.work3[2], dt_eff_s)
     om14, arc14 = k9.work27[0], k9.work9[3]
     for k in range(9):
-        mo, o, fo = k * 9, k * 3, 27 + k * 9
+        mo, o, fo = k * 9, k * 3, _C2_FAST_R_OFF + k * 9
         om14[o] = c2_f[4, fo + 6] * crm[mo + 3] + c2_f[4, fo + 7] * crm[mo + 4] + c2_f[4, fo + 8] * crm[mo + 5]
         om14[o + 1] = c2_f[4, fo] * crm[mo + 6] + c2_f[4, fo + 1] * crm[mo + 7] + c2_f[4, fo + 2] * crm[mo + 8]
         om14[o + 2] = c2_f[4, fo + 3] * crm[mo] + c2_f[4, fo + 4] * crm[mo + 1] + c2_f[4, fo + 5] * crm[mo + 2]
@@ -1019,22 +1082,22 @@ def _step_core_njit(dt_s: float, is_gap: bool, is_rc: bool, k9: K9State) -> None
     _lpli_step(False, 5, arc14, 0, t_s, dt_s, lp_f, lp_t0)
     _lpli_step(False, 6, om14, 0, t_s, dt_s, lp_f, lp_t0)
     for k in range(9):
-        arc, net = lp_f[1, 195 + k], _n3(lp_f[1], 204 + k * 3)
+        arc, net = lp_f[1, _LP_ARC14_OFF + k], _n3(lp_f[1], _LP_NET14_OFF + k * 3)
         ns[N_OSC, k] = clamp(clamp((arc - 1.15 * net) / (net + 0.50), 0.0, 1.0) * _ss((arc - 1.20) / 1.00), 0.0, 1.0)
-    _step_vel_band(1, t_s, dt_s, caw, crm, pc7, ue, uct, oke, c2_f, c2_m, lp_f, lp_t0, li_f, li_t0, sm_t, sm_v, sm_idx, sm_out, pvc7, rm_m, dm_m, et_m, sh_m, k9.work81[4], k9.work3[2])
+    _step_vel_band(1, t_s, dt_s, caw, crm, pc7, ue, uct, oke, c2_f, c2_m, lp_f, lp_t0, li_f, li_t0, sm_t, sm_v, sm_idx, sm_out, pvc7, rm_m, dm_m, et_m, sh_m, k9.work81[4], k9.work3[2], dt_eff_s)
     _cs_step(True, 0, caw, 0, t_s, dt_s, s4_f, s4_m)
     _cs_step(True, 1, crm, 0, t_s, dt_s, s4_f, s4_m)
     _cs_step(True, 2, pc7, 0, t_s, dt_s, s4_f, s4_m)
     for k in range(9):
-        _sm_push(40 + k, t_s, _n3(s4_f[5], k * 3), sm_t, sm_v, sm_idx, sm_out)
-    _sm_push(49, t_s, min(40.0, _n3(s4_f[7], 108)), sm_t, sm_v, sm_idx, sm_out)
+        _sm_push(_SM_SVF_ACC_BASE + k, t_s, _n3(s4_f[5], k * 3), sm_t, sm_v, sm_idx, sm_out)
+    _sm_push(_SM_SVF_HMD_CH, t_s, min(40.0, _n3(s4_f[7], _S4_PC7_OFF)), sm_t, sm_v, sm_idx, sm_out)
     et_a = k9.work10[6]
     et_a.fill(0.0)
     for ei in range(9):
         if not oke[ei]:
             continue
         p, c = EDGE_P[ei], EDGE_C[ei]
-        apo, aco, kpo, kco, es2 = p * 3, c * 3, 27 + p * 9, 27 + c * 9, 0.0
+        apo, aco, kpo, kco, es2 = p * 3, c * 3, _S4_R_OFF + p * 9, _S4_R_OFF + c * 9, 0.0
         for row in range(3):
             krp, krc = kpo + row * 3, kco + row * 3
             d = (
@@ -1043,14 +1106,14 @@ def _step_core_njit(dt_s: float, is_gap: bool, is_rc: bool, k9: K9State) -> None
                 s4_f[5, apo + row] + s4_f[7, krp] * ue[ei, 0] + s4_f[7, krp + 1] * ue[ei, 1] + s4_f[7, krp + 2] * ue[ei, 2]
             )
             es2 += d * d
-        et_a[ei] = (math.sqrt(es2) / EDGE_SCALE[ei]) / (1.0 + 0.15 * min(sm_out[40 + p], sm_out[40 + c]))
+        et_a[ei] = (math.sqrt(es2) / EDGE_SCALE[ei]) / (1.0 + 0.15 * min(sm_out[_SM_SVF_ACC_BASE + p], sm_out[_SM_SVF_ACC_BASE + c]))
     if oke[9]:
         es2 = 0.0
         for row in range(3):
-            kr = 45 + row * 3
-            d = (s4_f[5, 6 + row] + s4_f[7, kr] * uct[0] + s4_f[7, kr + 1] * uct[1] + s4_f[7, kr + 2] * uct[2]) - s4_f[7, 108 + row]
+            kr = _S4_CHEST_R_OFF + row * 3
+            d = (s4_f[5, 6 + row] + s4_f[7, kr] * uct[0] + s4_f[7, kr + 1] * uct[1] + s4_f[7, kr + 2] * uct[2]) - s4_f[7, _S4_PC7_OFF + row]
             es2 += d * d
-        et_a[9] = math.sqrt(es2) / (1.0 + 0.15 * min(sm_out[42], sm_out[49]))
+        et_a[9] = math.sqrt(es2) / (1.0 + 0.15 * min(sm_out[_SM_SVF_ACC_BASE + 2], sm_out[_SM_SVF_HMD_CH]))
 
     wv, ww, pb = k9.work5[0], k9.work5[1], k9.work1[0]
     _star_cd(et_f, sh_f, 0.05, sw, oke, ns[N_SF], wv, ww)
@@ -1058,7 +1121,7 @@ def _step_core_njit(dt_s: float, is_gap: bool, is_rc: bool, k9: K9State) -> None
     _star_cd(et_a, sh_f, 0.25, sw, oke, ns[N_SA], wv, ww)
     pb[0] = _raw_lying(crm, s4_f[5], False)
     _lpli_step(False, 7, pb, 0, t_s, dt_s, lp_f, lp_t0)
-    pl = clamp(lp_f[1, 231], 0.0, 1.0)
+    pl = clamp(lp_f[1, _LP_PLIE_OFF], 0.0, 1.0)
     f64[K9_F_PLIE], f64[K9_F_TLIE] = pl, 1.0 / (1.0 + 14.0 * _ss((pl - 0.35) / 0.30))
     glt, llm, u_ws = 1.0 - _ss((pl - 0.50) / 0.22), 1.0 + 1.8 * _ss((pl - 0.45) / 0.30), 0.0
     if (
@@ -1141,9 +1204,9 @@ def _step_core_njit(dt_s: float, is_gap: bool, is_rc: bool, k9: K9State) -> None
     _lpli_step(False, 8, abuf, 0, t_s, dt_s, lp_f, lp_t0)
     pb[0] = (abs(ph[1] - f64[K9_F_PPHY]) / dtc) if dt_s <= 0.14 else 0.0
     _lpli_step(False, 9, pb, 0, t_s, dt_s, lp_f, lp_t0)
-    vyt = (lp_f[1, 241] - 0.35) / 0.50
+    vyt = (lp_f[1, _LP_VYT_OFF] - 0.35) / 0.50
     for k in range(9):
-        pjr[k] = clamp(max((lp_f[1, 232 + k] - 1.5) / 2.5, vyt), 0.0, 1.0)
+        pjr[k] = clamp(max((lp_f[1, _LP_ACC_OFF + k] - 1.5) / 2.5, vyt), 0.0, 1.0)
         svfr[k] = clamp(((ns[N_SA, k] / DEADZONE[2, k]) - 1.30) / 0.45, 0.0, 1.0)
     _pk_step(0, pjr, dt_s, pk)
     _pk_step(1, svfr, dt_s, pk)
@@ -1179,7 +1242,7 @@ def _step_core_njit(dt_s: float, is_gap: bool, is_rc: bool, k9: K9State) -> None
                 all_c = False
             continue
         if k >= 3:
-            s_arc = 1.0 + 7.0 * _ss((lp_f[1, 195 + k] - 3.8) / 2.2)
+            s_arc = 1.0 + 7.0 * _ss((lp_f[1, _LP_ARC14_OFF + k] - 3.8) / 2.2)
             drok = math.exp(-dt_s / max(0.012, trob / s_arc))
             drhk = math.exp(-dt_s / max(0.018, trhb / s_arc))
         else:
@@ -1251,29 +1314,29 @@ def _step_core_njit(dt_s: float, is_gap: bool, is_rc: bool, k9: K9State) -> None
         if k < 3:
             bv = btr
             if nb[B_DZ, k]:
-                ox, oy, oz = lp_f[1, 168 + o], lp_f[1, 169 + o], lp_f[1, 170 + o]
+                ox, oy, oz = lp_f[1, _LP_OM14_OFF + o], lp_f[1, _LP_OM14_OFF + o + 1], lp_f[1, _LP_OM14_OFF + o + 2]
             else:
                 ox, oy, oz = dv[D_OM, o], dv[D_OM, o + 1], dv[D_OM, o + 2]
         else:
             bv, sk = blb, sn[k]
             if nb[B_DZ, k]:
-                ox, oy, oz = sk * lp_f[1, 168 + o], sk * lp_f[1, 169 + o], sk * lp_f[1, 170 + o]
+                ox, oy, oz = sk * lp_f[1, _LP_OM14_OFF + o], sk * lp_f[1, _LP_OM14_OFF + o + 1], sk * lp_f[1, _LP_OM14_OFF + o + 2]
             else:
                 oms = 1.0 - sk
-                ox = oms * dv[D_OM, o] + sk * lp_f[1, 168 + o]
-                oy = oms * dv[D_OM, o + 1] + sk * lp_f[1, 169 + o]
-                oz = oms * dv[D_OM, o + 2] + sk * lp_f[1, 170 + o]
+                ox = oms * dv[D_OM, o] + sk * lp_f[1, _LP_OM14_OFF + o]
+                oy = oms * dv[D_OM, o + 1] + sk * lp_f[1, _LP_OM14_OFF + o + 1]
+                oz = oms * dv[D_OM, o + 2] + sk * lp_f[1, _LP_OM14_OFF + o + 2]
             bl = (
                 ns[N_PJ, k]
                 * ns[N_OSC, k]
                 * _ss((max(dv[D_RO, o], max(dv[D_RO, o + 1], dv[D_RO, o + 2])) - 0.90) / 0.80)
-                * (1.0 - _ss((max(ospd, lp_f[1, 195 + k]) - 5.5) / 2.2))
+                * (1.0 - _ss((max(ospd, lp_f[1, _LP_ARC14_OFF + k]) - 5.5) / 2.2))
             )
             if bl > 0.01:
                 oml = 1.0 - bl
-                ox = oml * ox + bl * c2_f[3, 222 + o]
-                oy = oml * oy + bl * c2_f[3, 223 + o]
-                oz = oml * oz + bl * c2_f[3, 224 + o]
+                ox = oml * ox + bl * c2_f[3, _C2_OMLF_OFF + o]
+                oy = oml * oy + bl * c2_f[3, _C2_OMLF_OFF + o + 1]
+                oz = oml * oz + bl * c2_f[3, _C2_OMLF_OFF + o + 2]
         dpx, dpy, dpz = bv * ox * dt_s, bv * oy * dt_s, bv * oz * dt_s
         _exp_m3(dpx, dpy, dpz, m3a)
         _mm3(m3a, 0, rmat[R_TRUE], mo, rtp, mo, 0)
@@ -1309,7 +1372,7 @@ def _step_core_njit(dt_s: float, is_gap: bool, is_rc: bool, k9: K9State) -> None
         safe_so3_log_vec(m3b, 0, v3a)
         aeff = 0.6 * ah + 0.4 * edo
         aeff2 = aeff * aeff
-        qtr = (Q_TRUE + 10.0 * ns[N_PJ, k] + 0.80 * (max(0.0, max(ospd, lp_f[1, 195 + k]) - 4.2) ** 2)) if k >= 3 else Q_TRUE
+        qtr = (Q_TRUE + 10.0 * ns[N_PJ, k] + 0.80 * (max(0.0, max(ospd, lp_f[1, _LP_ARC14_OFF + k]) - 4.2) ** 2)) if k >= 3 else Q_TRUE
         lpk = 1.0e4 if (nb[B_DZ, k] and not hq) else LAM_PRIOR[k]
         ltot = lpk + wsum[k]
         for a in range(3):
@@ -1318,7 +1381,7 @@ def _step_core_njit(dt_s: float, is_gap: bool, is_rc: bool, k9: K9State) -> None
             p11a = clamp(dv[D_P11, ia] + qtr * dt_s, P1_MIN, P1_MAX)
             p22a = clamp(
                 (dv[D_P22, ia] * lbcd)
-                if (k >= 3 and dv[D_UA, ia] <= 1e-6 and lp_f[1, 195 + k] > 3.8 and dv[D_RH, ia] < 0.8)
+                if (k >= 3 and dv[D_UA, ia] <= 1e-6 and lp_f[1, _LP_ARC14_OFF + k] > 3.8 and dv[D_RH, ia] < 0.8)
                 else (aeff2 * dv[D_P22, ia] + qda * dt_s),
                 0.0,
                 P2_MAX,
@@ -1486,6 +1549,8 @@ def k9_reset_njit(k9: K9State) -> None:
     k9.f64[K9_F_PLIE] = 0.0
     k9.f64[K9_F_TLIE] = 1.0
     k9.f64[K9_F_MINW] = 1.0
+    k9.f64[K9_F_DT_NOM] = 0.0
+    k9.f64[K9_F_IMU_DT] = 0.0
     k9.ns[:, :] = 0.0
     k9.ns[N_BAD, :] = -1e9
     k9.ns[N_TAP_SUPPRESS, :] = -1e9
@@ -1678,46 +1743,6 @@ def _write_bone_njit(
 
 
 @njit(nogil=True, cache=True)
-def _sync_upper_chest_arms_njit(
-    bone_local_rot: np.ndarray,
-    bone_rot_offset: np.ndarray,
-    skel_pos_mask: int,
-    from_ctrl_l: bool,
-    from_ctrl_r: bool,
-) -> None:
-    ul0, ul1, ul2, ul3 = bone_local_rot[3, 0], bone_local_rot[3, 1], bone_local_rot[3, 2], bone_local_rot[3, 3]
-    uo0, uo1, uo2, uo3 = bone_rot_offset[3, 0], bone_rot_offset[3, 1], bone_rot_offset[3, 2], bone_rot_offset[3, 3]
-    if uo0 == 1.0 and uo1 == 0.0 and uo2 == 0.0 and uo3 == 0.0:
-        uqw, uqx, uqy, uqz = ul0, ul1, ul2, ul3
-    else:
-        iw, ix, iy, iz = qinv_s(uo0, uo1, uo2, uo3)
-        mw, mx, my, mz = qmul_s(ul0, ul1, ul2, ul3, iw, ix, iy, iz)
-        uqw, uqx, uqy, uqz = qnorm_s(mw, mx, my, mz)
-    if not from_ctrl_l:
-        set_bone_rot_njit(bone_local_rot, bone_rot_offset, 29, uqw, uqx, uqy, uqz)
-        if (skel_pos_mask & (1 << 19)) == 0:
-            set_bone_rot_njit(bone_local_rot, bone_rot_offset, 27, uqw, uqx, uqy, uqz)
-        if (skel_pos_mask & (1 << 15)) == 0 and (skel_pos_mask & (1 << 13)) == 0:
-            set_bone_rot_njit(bone_local_rot, bone_rot_offset, 25, uqw, uqx, uqy, uqz)
-            set_bone_rot_njit(bone_local_rot, bone_rot_offset, 23, uqw, uqx, uqy, uqz)
-            set_bone_rot_njit(bone_local_rot, bone_rot_offset, 21, uqw, uqx, uqy, uqz)
-            if (skel_pos_mask & (1 << 17)) == 0:
-                set_bone_rot_njit(bone_local_rot, bone_rot_offset, 31, uqw, uqx, uqy, uqz)
-                set_bone_rot_njit(bone_local_rot, bone_rot_offset, 33, uqw, uqx, uqy, uqz)
-    if not from_ctrl_r:
-        set_bone_rot_njit(bone_local_rot, bone_rot_offset, 30, uqw, uqx, uqy, uqz)
-        if (skel_pos_mask & (1 << 20)) == 0:
-            set_bone_rot_njit(bone_local_rot, bone_rot_offset, 28, uqw, uqx, uqy, uqz)
-        if (skel_pos_mask & (1 << 16)) == 0 and (skel_pos_mask & (1 << 14)) == 0:
-            set_bone_rot_njit(bone_local_rot, bone_rot_offset, 26, uqw, uqx, uqy, uqz)
-            set_bone_rot_njit(bone_local_rot, bone_rot_offset, 24, uqw, uqx, uqy, uqz)
-            set_bone_rot_njit(bone_local_rot, bone_rot_offset, 22, uqw, uqx, uqy, uqz)
-            if (skel_pos_mask & (1 << 18)) == 0:
-                set_bone_rot_njit(bone_local_rot, bone_rot_offset, 32, uqw, uqx, uqy, uqz)
-                set_bone_rot_njit(bone_local_rot, bone_rot_offset, 34, uqw, uqx, uqy, uqz)
-
-
-@njit(nogil=True, cache=True)
 def k9_apply_to_skeleton_njit(
     k9: K9State,
     bone_local_rot: np.ndarray,
@@ -1752,7 +1777,7 @@ def k9_apply_to_skeleton_njit(
         if (not has_uch) or (not has_ch):
             _write_bone_njit(eq, bone_local_rot, bone_rot_offset, 3, 2, om_mask, om_w7, om_y7)
             _write_bone_njit(eq, bone_local_rot, bone_rot_offset, 4, 2, om_mask, om_w7, om_y7)
-            _sync_upper_chest_arms_njit(bone_local_rot, bone_rot_offset, skel_pos_mask, from_ctrl_l, from_ctrl_r)
+            sync_upper_chest_arms_njit(bone_local_rot, bone_rot_offset, skel_pos_mask, from_ctrl_l, from_ctrl_r)
     # Left leg (slot 3 upper, 5 lower)
     has_lu = (skel_pos_mask & (1 << 7)) != 0
     has_ll = (skel_pos_mask & (1 << 9)) != 0
@@ -1859,6 +1884,7 @@ def k9_step_direct_njit(
     k9.hmd_v[2, :] = k9.hmd_v[1, :]
     k9.u8[K9_U_HMD_FRESH] = np.uint8(1 if hmd_fresh else 0)
     _pack_direct_njit(qin, awin, fin, agin, sep_waist, has_left_arm, has_right_arm, finit, k9.qbuf, k9.rmat, k9.caw, k9.age2, k9.nb)
+    k9.f64[K9_F_IMU_DT] = 0.0
     _step_core_njit(0.0 if is_gap else dt_s, is_gap, is_rc, k9)
     k9.u8[K9_U_ACTIVE] = np.uint8(1)
 
@@ -2370,6 +2396,7 @@ class HighDisturbanceTrackerFilter:
         s_phys, s_adj, s_acc = k9.in_q[0], k9.in_q[1], k9.in_acc
         s_flags[:, :] = False
         slots = (pelvis, l_wa if sw else None, chest, l_th, r_th, l_sh, r_sh, l_ua, r_ua)
+        imu_max_nom_dt = 0.0
         for sl in range(9):
             tr = slots[sl]
             if tr is None:
@@ -2385,6 +2412,16 @@ class HighDisturbanceTrackerFilter:
             s_lns[sl] = int(tr.last_data_tick_ns)
             s_f9[0, sl] = float(tr.soft_packet_age_ms())
             s_f9[1, sl] = float(tr.hard_packet_age_ms())
+            if sl < 7 and (sl != 1 or sw) and tr.send_data and (not is_opt):
+                ndt_ms = float(getattr(tr, "nominal_data_interval_ms", 0.0))
+                if ndt_ms <= 0.0:
+                    tps_v = float(getattr(tr, "tps", 0.0))
+                    if tps_v > 1.0:
+                        ndt_ms = 1000.0 / tps_v
+                if ndt_ms > 0.0:
+                    ndt_s = ndt_ms * 1e-3
+                    if ndt_s > imu_max_nom_dt:
+                        imu_max_nom_dt = ndt_s
             tr.get_physics_rot(s_phys[sl])
             sa = tr.stay_aligned
             has_disp = (not is_opt) and sa is not None and (not getattr(sa, "hide_correction", True)) and getattr(sa, "yaw_correction_rad", 0.0) != 0.0
@@ -2425,6 +2462,7 @@ class HighDisturbanceTrackerFilter:
             if pt[tp] is not None:
                 pos_mask |= 1 << tp
 
+        k9.f64[K9_F_IMU_DT] = imu_max_nom_dt
         k9_step_njit(
             k9,
             t_ns,
@@ -2507,6 +2545,8 @@ __all__ = [
     "K9_F_PLIE",
     "K9_F_TLIE",
     "K9_F_MINW",
+    "K9_F_DT_NOM",
+    "K9_F_IMU_DT",
     "K9_F_COUNT",
     "K9_I_LAST_NS",
     "K9_I_LAST_RC",
@@ -2539,6 +2579,7 @@ __all__ = [
     "K9State",
     "make_k9_state",
     "flush_denormal",
+    "k9_effective_crit2_fc_hz",
     "k9_step_njit",
     "k9_step_direct_njit",
     "k9_apply_to_skeleton_njit",
@@ -2620,7 +2661,7 @@ def _k9_cfunc_entry(ptrs, iargs, fargs):
         _seam_carray(_seam_i2p(ptrs[27]), (8, 9), np.bool_),
         _seam_carray(_seam_i2p(ptrs[28]), (10,), np.bool_),
         _seam_carray(_seam_i2p(ptrs[29]), (2, 3), np.float64),
-        _seam_carray(_seam_i2p(ptrs[30]), (6,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[30]), (8,), np.float64),
         _seam_carray(_seam_i2p(ptrs[31]), (4,), np.int64),
         _seam_carray(_seam_i2p(ptrs[32]), (14,), np.uint8),
         _seam_carray(_seam_i2p(ptrs[33]), (2, 9, 4), np.float64),

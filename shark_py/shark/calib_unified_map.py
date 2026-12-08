@@ -83,6 +83,7 @@ from shark_py.shark.calib_unified_types import (
     SolveResult,
     Stage0PolarityResult,
     Stage1AnchorResult,
+    maybe_yield as _maybe_yield,
     Stage1AzimuthResult,
     Stage1RoleResult,
     Stage2CoresetResult,
@@ -204,14 +205,6 @@ def _build_u_edge_prior_vec(
 # ---------------------------------------------------------------------------
 # Private Helpers & Frozen Spline Basis Kernel
 # ---------------------------------------------------------------------------
-
-
-def _maybe_yield(pacer: Any) -> None:
-    if pacer is None:
-        return
-    fn = getattr(pacer, "maybe_yield", None) or getattr(pacer, "maybeYield", None)
-    if fn is not None:
-        fn(0)
 
 
 def _finite_bone(b: np.ndarray, idx: int, default: float) -> float:
@@ -697,7 +690,6 @@ def build_state_layout(
             is_arm_param[dy_start + i] = True
             is_arm_param[dxz_start + 2 * i : dxz_start + 2 * i + 2] = True
 
-    n_edges = len(svf_edges)
     svf_edge_p = np.array([p_k for p_k, _ in svf_edges], dtype=np.int32)
     svf_edge_c = np.array([c_k for _, c_k in svf_edges], dtype=np.int32)
     svf_edge_is_arm = (svf_edge_c == SLOT_L_UA) | (svf_edge_c == SLOT_R_UA)

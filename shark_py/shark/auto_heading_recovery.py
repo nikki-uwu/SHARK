@@ -11,6 +11,12 @@ import numpy as np
 from numba import njit
 
 from shark_py.shark.ik_math import huber_2d_yaw_align, solve_spd_cholesky
+from shark_py.shark.posture_and_standing import (
+    PS_F_Y_STAND as _PS_F_Y_STAND,
+    PS_I_STEP_SEQ as _PS_I_STEP_SEQ,
+    PS_I_Y_STAND_N as _PS_I_Y_STAND_N,
+    PS_U_UPRIGHT_AHR as _PS_U_UPRIGHT_AHR,
+)
 from shark_py.shark.seated_lying_drift import SeatedDriftTelemetry, SeatedLyingDriftEstimator
 from shark_py.shark.tiny_ori import AutoHeadingOriKotlinNet, InferenceResult
 from shark_py.slimevr.math_quat import DEG_TO_RAD, RAD_TO_DEG, Quaternion
@@ -1057,6 +1063,18 @@ def _count_ring_bool_tail(arr: np.ndarray, w: int, n: int, cap: int) -> int:
 
 @njit(nogil=True, cache=True)
 def _burst_trimmed_mask_ring_njit(n25: int, s25: int, af: np.ndarray, up: np.ndarray, out_mb: np.ndarray):
+    if n25 < 25:
+        nu = 0
+        raw_s = 0.0
+        for i in range(n25):
+            r = s25 + i
+            if r >= RING_25HZ_CAP:
+                r -= RING_25HZ_CAP
+            if up[r]:
+                v = af[r, 6] * af[r, 6] + af[r, 8] * af[r, 8]
+                nu += 1
+                raw_s += math.sqrt(v)
+        return ((raw_s / float(nu)) if nu > 0 else 0.0), False
     ac2 = np.empty(n25, dtype=np.float64)
     nu = 0
     raw_s = 0.0
@@ -1070,7 +1088,7 @@ def _burst_trimmed_mask_ring_njit(n25: int, s25: int, af: np.ndarray, up: np.nda
             nu += 1
             raw_s += math.sqrt(v)
     raw = (raw_s / float(nu)) if nu > 0 else 0.0
-    if raw <= 0.95 or n25 < 25:
+    if raw <= 0.95:
         return raw, False
     mc, ms = 0, 0.0
     for i in range(n25):
@@ -1227,23 +1245,27 @@ def _has_sideways_gaze_njit(q5: np.ndarray, v5: np.ndarray, t_len: int, ch_app: 
 
 
 @njit(nogil=True, cache=True)
-def _is_hmd_off_head_ring_njit(q5: np.ndarray, v5: np.ndarray, t_len: int, af: np.ndarray, ahf: np.ndarray, s25: int, en25: int) -> bool:
+def _is_hmd_off_head_ring_njit(ring_q5: np.ndarray, ring_v5: np.ndarray, s5: int, t_len: int, af: np.ndarray, ahf: np.ndarray, s25: int, en25: int) -> bool:
     w5 = t_len if t_len < 75 else 75
     if w5 < 25:
         return False
     i0 = t_len - w5
-    p0 = i0 * 21
-    px0, py0, pz0 = np.float64(v5[p0]), np.float64(v5[p0 + 1]), np.float64(v5[p0 + 2])
+    r0 = s5 + i0
+    if r0 >= RING_5HZ_CAP:
+        r0 -= RING_5HZ_CAP
+    px0, py0, pz0 = np.float64(ring_v5[r0, 0]), np.float64(ring_v5[r0, 1]), np.float64(ring_v5[r0, 2])
     hd, hr, br = 0.0, 0.0, 0.0
     for i in range(i0 + 1, t_len):
-        vo = i * 21
-        dx = np.float64(v5[vo]) - px0
-        dy = np.float64(v5[vo + 1]) - py0
-        dz = np.float64(v5[vo + 2]) - pz0
+        r = s5 + i
+        if r >= RING_5HZ_CAP:
+            r -= RING_5HZ_CAP
+        dx = np.float64(ring_v5[r, 0]) - px0
+        dy = np.float64(ring_v5[r, 1]) - py0
+        dz = np.float64(ring_v5[r, 2]) - pz0
         hd = max(hd, math.sqrt(dx * dx + dy * dy + dz * dz))
-        hr = max(hr, _qang_xyzw(v5, p0 + 3, v5, vo + 3))
+        hr = max(hr, _qang_xyzw(ring_v5[r0], 3, ring_v5[r], 3))
         for b in (0, 2, 3, 4):
-            br = max(br, _qang_xyzw(q5, (i0 * 9 + b) * 4, q5, (i * 9 + b) * 4))
+            br = max(br, _qang_xyzw(ring_q5[r0], b * 4, ring_q5[r], b * 4))
     w25 = en25 if en25 < 375 else 375
     if w25 >= 25:
         sc_sq, sa_sq = 0.0, 0.0
@@ -1262,17 +1284,20 @@ def _is_hmd_off_head_ring_njit(q5: np.ndarray, v5: np.ndarray, t_len: int, af: n
 
 
 @njit(nogil=True, cache=True)
-def _estimate_upright_5hz_njit(q5: np.ndarray, v5: np.ndarray, t_len: int, ys: float, eh: float) -> float:
+def _estimate_upright_5hz_njit(ring_q5: np.ndarray, ring_v5: np.ndarray, s5: int, t_len: int, ys: float, eh: float) -> float:
     if t_len <= 0:
         return 0.0
     up, r11 = 0, np.empty(7)
     for t in range(t_len):
+        r = s5 + t
+        if r >= RING_5HZ_CAP:
+            r -= RING_5HZ_CAP
         for j in (0, 2, 3, 4, 5, 6):
-            o = (t * 9 + j) * 4
-            x, y, z, w = np.float64(q5[o]), np.float64(q5[o + 1]), np.float64(q5[o + 2]), np.float64(q5[o + 3])
+            o = j * 4
+            x, y, z, w = np.float64(ring_q5[r, o]), np.float64(ring_q5[r, o + 1]), np.float64(ring_q5[r, o + 2]), np.float64(ring_q5[r, o + 3])
             n2 = x * x + y * y + z * z + w * w
             r11[j] = 1.0 - 2.0 * (x * x + z * z) * ((1.0 / n2) if n2 > 1e-12 else 1.0)
-        if _is_upright(np.float64(v5[t * 21 + 1]), ys, eh, r11[2], r11[0], r11[3], r11[4], r11[5], r11[6], True):
+        if _is_upright(np.float64(ring_v5[r, 1]), ys, eh, r11[2], r11[0], r11[3], r11[4], r11[5], r11[6], True):
             up += 1
     return up / float(t_len)
 
@@ -1698,10 +1723,7 @@ def ahr_reset_full_njit(ahr: AhrState) -> None:
 
 @njit(nogil=True, cache=True)
 def ahr_reset_yaw_njit(ahr: AhrState) -> None:
-    ahr.i64[AHR_I_CURRENT_RC] += 1
-    ahr.i64[AHR_I_RESET_EPOCH] += 1
-    _clear_core_njit(ahr)
-    _clear_clocks_njit(ahr, True, True)
+    ahr_reset_full_njit(ahr)
 
 
 @njit(nogil=True, cache=True)
@@ -1820,9 +1842,18 @@ def ahr_update_topology_njit(ahr: AhrState, hw: bool, hl: bool, hr: bool, opt_ch
     ahr.u8[AHR_U_HAS_WAIST] = 1 if hw else 0
     ahr.u8[AHR_U_HAS_LEFT_ARM] = 1 if hl else 0
     ahr.u8[AHR_U_HAS_RIGHT_ARM] = 1 if hr else 0
-    if not (opt_chg or (not hl) or (not hr)):
+    if not (opt_chg or (not hw) or (not hl) or (not hr)):
         return
     clr = False
+    if not hw:
+        if ahr.target_deg[1] != ahr.target_deg[0] or ahr.ctrl_target_deg[1] != ahr.ctrl_target_deg[0]:
+            clr = True
+        ahr.target_deg[1] = ahr.target_deg[0]
+        ahr.online_deg[1] = ahr.online_deg[0]
+        ahr.last_step[1] = ahr.last_step[0]
+        ahr.bg_delta[1] = ahr.bg_delta[0]
+        ahr.bg_delta_tgt[1] = ahr.bg_delta_tgt[0]
+        ahr.b9[AHR_B_BG_ANCHORED, 1] = ahr.b9[AHR_B_BG_ANCHORED, 0]
     for s, ok in ((7, hl), (8, hr)):
         if not ok:
             if ahr.target_deg[s] != 0.0 or ahr.ctrl_target_deg[s] != 0.0:
@@ -2087,17 +2118,23 @@ def _ingest_tail_njit(
     otpe_a_com_ch: np.ndarray, otpe_k_com_ch: np.ndarray, otpe_ah_com: np.ndarray,
     otpe_com_valid: bool, otpe_hmd_omega_deg_s: float, otpe_svf_usable_mask: int,
     drop_mask: int, frame_idx: int,
+    use_posture: bool, ps_f64: np.ndarray, ps_i64: np.ndarray, ps_u8: np.ndarray,
 ) -> int:
     if ahr.u8[AHR_U_PAUSED_CALIB] == 0:
         ahr.f64[AHR_F_ELAPSED_SINCE_RESET_S] += dt_el
     uy = ahr.scratch_sd[AHR_SD_UPY]
-    _update_standing_hmd_y_njit(
-        ahr.nat_pq[0, 0], ahr.nat_pq[0, 1], ahr.nat_pq[0, 2],
-        ahr.nat_pq[0, 4], ahr.nat_pq[0, 5], ahr.nat_pq[0, 6], ahr.nat_pq[0, 3],
-        uy[0], uy[2], uy[3], uy[4], uy[5], uy[6],
-        dt_st, expected_eye_height_m, ahr.u8[AHR_U_LAST_HMD_OFF_HEAD] != 0, ahr.stand_st,
-    )
-    up_now = _is_upright(ahr.nat_pq[0, 1], ahr.stand_st[0], expected_eye_height_m, uy[2], uy[0], uy[3], uy[4], uy[5], uy[6], True)
+    if use_posture and ps_i64[_PS_I_STEP_SEQ] > 0:
+        ahr.stand_st[0] = ps_f64[_PS_F_Y_STAND]
+        ahr.stand_st[1] = float(ps_i64[_PS_I_Y_STAND_N])
+        up_now = ps_u8[_PS_U_UPRIGHT_AHR] != 0
+    else:
+        _update_standing_hmd_y_njit(
+            ahr.nat_pq[0, 0], ahr.nat_pq[0, 1], ahr.nat_pq[0, 2],
+            ahr.nat_pq[0, 4], ahr.nat_pq[0, 5], ahr.nat_pq[0, 6], ahr.nat_pq[0, 3],
+            uy[0], uy[2], uy[3], uy[4], uy[5], uy[6],
+            dt_st, expected_eye_height_m, ahr.u8[AHR_U_LAST_HMD_OFF_HEAD] != 0, ahr.stand_st,
+        )
+        up_now = _is_upright(ahr.nat_pq[0, 1], ahr.stand_st[0], expected_eye_height_m, uy[2], uy[0], uy[3], uy[4], uy[5], uy[6], True)
     ahr.u8[AHR_U_LIVE_UPRIGHT_NOW] = 1 if (all_f and up_now) else 0
     if do5:
         _push_5hz_commit_njit(ahr, frame_idx)
@@ -2212,7 +2249,7 @@ def ahr_ingest_pre_seated_njit(
 
 
 @njit(nogil=True, cache=True)
-def ahr_ingest_post_seated_njit(
+def _ahr_ingest_post_seated_core_njit(
     ahr: AhrState,
     flags: int,
     hw: bool, hl: bool, hr: bool,
@@ -2226,6 +2263,7 @@ def ahr_ingest_post_seated_njit(
     untrusted_pol_mask: int,
     now_ns: int,
     frame_idx: int,
+    use_posture: bool, ps_f64: np.ndarray, ps_i64: np.ndarray, ps_u8: np.ndarray,
 ) -> int:
     """Phase 2 of 200 Hz ingest (after SeatedLyingDrift.step_tick populates scratch_sd[AHR_SD_DELTA]).
 
@@ -2276,20 +2314,15 @@ def ahr_ingest_post_seated_njit(
         otpe_a_com_ch, otpe_k_com_ch, otpe_ah_com,
         otpe_com_valid, otpe_hmd_omega_deg_s, otpe_svf_usable_mask,
         drop_mask, frame_idx,
+        use_posture, ps_f64, ps_i64, ps_u8,
     )
 
 
 @njit(nogil=True, cache=True)
-def ahr_ingest_pre_heading_njit(
+def ahr_ingest_post_seated_njit(
     ahr: AhrState,
-    skel_pause_tracking: bool,
-    has_req6: bool,
+    flags: int,
     hw: bool, hl: bool, hr: bool,
-    opt_mask: int,
-    otpe_has_clean_reset: bool,
-    any_body_needs_reset: bool,
-    head_present: bool,
-    head_valid: bool,
     l_hand_pos_ok: bool, l_hand_rot_ok: bool,
     r_hand_pos_ok: bool, r_hand_rot_ok: bool,
     otpe_svf_valid: bool,
@@ -2301,25 +2334,13 @@ def ahr_ingest_pre_heading_njit(
     now_ns: int,
     frame_idx: int,
 ) -> int:
-    """Single-call 200 Hz pre-heading ingest when SeatedLyingDrift is disabled or externally handled.
-
-    For coupled SeatedLyingDrift execution, invoke ahr_ingest_pre_seated_njit -> seated_drift_step_njit
-    -> ahr_ingest_post_seated_njit so scratch_sd[AHR_SD_DELTA] is populated between phases.
-    """
-    flags = ahr_ingest_pre_seated_njit(
-        ahr, skel_pause_tracking, has_req6, hw, hl, hr, opt_mask,
-        otpe_has_clean_reset, any_body_needs_reset, head_present, head_valid,
-        otpe_r_adj81, now_ns,
-    )
-    if (flags & AHR_INGEST_CONTINUE) == 0:
-        return 0
-    return ahr_ingest_post_seated_njit(
-        ahr, flags, hw, hl, hr,
-        l_hand_pos_ok, l_hand_rot_ok, r_hand_pos_ok, r_hand_rot_ok,
+    return _ahr_ingest_post_seated_core_njit(
+        ahr, flags, hw, hl, hr, l_hand_pos_ok, l_hand_rot_ok, r_hand_pos_ok, r_hand_rot_ok,
         otpe_svf_valid, otpe_a_f, otpe_k_f, otpe_ah_f, otpe_r_adj81,
         otpe_a_com_ch, otpe_k_com_ch, otpe_ah_com,
         otpe_com_valid, otpe_hmd_omega_deg_s, otpe_svf_usable_mask,
         otpe_expected_eye_height_m, untrusted_pol_mask, now_ns, frame_idx,
+        False, ahr.f64, ahr.i64, ahr.u8,
     )
 
 
@@ -2352,16 +2373,6 @@ def ahr_prepare_infer_njit(
     n25 = int(ahr.i64[AHR_I_RING25_N])
     w25 = int(ahr.i64[AHR_I_RING25_W])
     s5 = (w5 - t_len) % RING_5HZ_CAP
-    for i in range(t_len):
-        r = s5 + i
-        if r >= RING_5HZ_CAP:
-            r -= RING_5HZ_CAP
-        qo = i * 36
-        for j in range(36):
-            ws_q[qo + j] = ahr.ring_q5[r, j]
-        vo = i * 21
-        for j in range(21):
-            ws_v[vo + j] = ahr.ring_v5[r, j]
     now_s = float(ahr.i64[AHR_I_MONO_5HZ]) * SAMPLE_DT_5
     dw = ahr.u8[AHR_U_HAS_WAIST] == 0
     dl = ahr.u8[AHR_U_HAS_LEFT_ARM] == 0
@@ -2371,7 +2382,7 @@ def ahr_prepare_infer_njit(
     if n25 >= 25:
         up_f = _count_ring_bool_tail(ahr.ring_up, w25, n25, RING_25HZ_CAP) / float(n25)
     else:
-        up_f = _estimate_upright_5hz_njit(ws_q, ws_v, t_len, ahr.stand_st[0], expected_eye_height_m)
+        up_f = _estimate_upright_5hz_njit(ahr.ring_q5, ahr.ring_v5, s5, t_len, ahr.stand_st[0], expected_eye_height_m)
     en25 = n25
     if (not math.isnan(stand_clk)) and t_up <= 30.0 and n25 >= 150:
         p25 = int((t_up + 2.0) * 25.0)
@@ -2384,7 +2395,7 @@ def ahr_prepare_infer_njit(
                 up_f = tu
     s25 = (w25 - en25) % RING_25HZ_CAP
     rec2s = (_count_ring_bool_tail(ahr.ring_up, w25, 50, RING_25HZ_CAP) / 50.0) if en25 >= 50 else up_f
-    off_h = _is_hmd_off_head_ring_njit(ws_q, ws_v, t_len, ahr.ring_af, ahr.ring_ahf, s25, en25)
+    off_h = _is_hmd_off_head_ring_njit(ahr.ring_q5, ahr.ring_v5, s5, t_len, ahr.ring_af, ahr.ring_ahf, s25, en25)
     if up_f < UPRIGHT_FRAC_MIN or rec2s < 0.30 or off_h:
         ahr.u8[AHR_U_LAST_HMD_OFF_HEAD] = 1 if off_h else 0
         ahr.f64[AHR_F_LAST_UP_FRAC] = 0.0 if off_h else min(up_f, rec2s)
@@ -2410,21 +2421,27 @@ def ahr_prepare_infer_njit(
         )
         return 0
     eff_t = t_len
+    o5 = 0
     if (not math.isnan(stand_clk)) and ahr.f64[AHR_F_LAST_NON_UP_DUR_S] >= 75.0 and t_up < RING_5HZ_CAP * SAMPLE_DT_5:
         p5 = int((t_up + 2.0) * 5.0)
         if p5 > t_len:
             p5 = t_len
         if 30 <= p5 < t_len:
             o5 = t_len - p5
-            nq = p5 * 36
-            oq = o5 * 36
-            for i in range(nq):
-                ws_q[i] = ws_q[oq + i]
-            nv = p5 * 21
-            ov = o5 * 21
-            for i in range(nv):
-                ws_v[i] = ws_v[ov + i]
             eff_t = p5
+    s5_eff = s5 + o5
+    if s5_eff >= RING_5HZ_CAP:
+        s5_eff -= RING_5HZ_CAP
+    for i in range(eff_t):
+        r = s5_eff + i
+        if r >= RING_5HZ_CAP:
+            r -= RING_5HZ_CAP
+        qo = i * 36
+        for j in range(36):
+            ws_q[qo + j] = ahr.ring_q5[r, j]
+        vo = i * 21
+        for j in range(21):
+            ws_v[vo + j] = ahr.ring_v5[r, j]
     drop_mask_bits = (2 if dw else 0) | (128 if dl else 0) | (256 if dr else 0)
     crc64_u = fnv1a64_ws_njit(ws_q, ws_v, eff_t)
     crc64_i = np.int64(crc64_u)
@@ -2470,6 +2487,9 @@ def ahr_finish_infer_njit(
     Returns True if caller should invoke seated_drift_feed_svf using
     (ahr.svf_obs, ahr.b9[AHR_B_SVF_MASK], ahr.svf_ni, ahr.f64[AHR_F_SVF_CH_INFO]).
     """
+    ahr.u8[AHR_U_LAST_HMD_OFF_HEAD] = 0
+    if ahr.u8[AHR_U_RECENT_POSTURE_HOLD] != 0:
+        return False
     dw = ahr.u8[AHR_U_HAS_WAIST] == 0
     dl = ahr.u8[AHR_U_HAS_LEFT_ARM] == 0
     dr = ahr.u8[AHR_U_HAS_RIGHT_ARM] == 0
@@ -2493,9 +2513,6 @@ def ahr_finish_infer_njit(
         de, ie, re_ = np.zeros(9), np.zeros(9), np.zeros(9)
         tst_ac = cth = cinf = cr = dch = ich = 0.0
         has_raw = cok = False
-    ahr.u8[AHR_U_LAST_HMD_OFF_HEAD] = 0
-    if ahr.u8[AHR_U_RECENT_POSTURE_HOLD] != 0:
-        return False
     in_cal = (
         (ahr.u8[AHR_U_CAL_LOCKED_MOUNT_ONLY] == 0)
         and (ahr.u8[AHR_U_CALIBRATED_MOUNTING_MODE] == 0)
@@ -2938,7 +2955,7 @@ def ahr_apply_downstream_njit(
     if not any_act:
         return 0
     hs = 0 if (has_hi or has_wa) else (2 if (has_ch or has_uch) else 0)
-    ws = (1 if has_hi else 0) if has_wa else (2 if has_ch else (0 if has_hi else (2 if has_uch else 0)))
+    ws = (1 if has_separate_waist else 0) if has_wa else (2 if has_ch else (0 if has_hi else (2 if has_uch else 0)))
     dc = (has_ch or has_uch) and ((opt & 4) == 0) and (abs(ahr.applied_rad[2]) > 1e-5)
     duc = dc and ((not has_uch) or (not has_ch))
     lts = 3 if has_lt else hs
@@ -3409,7 +3426,13 @@ class AutoHeadingRecovery:
         ahr_clear_background_delta_njit(self.state)
 
     # -- 200 Hz Ingest (delegates to @njit) ---------------------------------
-    def ingest_pre_heading(self, skeleton: Any, now_ns: Optional[int] = None, frame_idx: int = -1) -> None:
+    def ingest_pre_heading(
+        self,
+        skeleton: Any,
+        now_ns: Optional[int] = None,
+        frame_idx: int = -1,
+        shared_posture: Optional[Any] = None,
+    ) -> None:
         t_ns = time.perf_counter_ns() if now_ns is None else int(now_ns)
         st = self.state
         if (st.u8[AHR_U_ENABLED] == 0) or (st.u8[AHR_U_PAUSED_TRACK] != 0) or skeleton.pause_tracking:
@@ -3419,17 +3442,19 @@ class AutoHeadingRecovery:
             st.i64[AHR_I_LAST_SEATED_NS] = 0
             return
         pt = skeleton.pos_trackers
-        pelvis = pt[6] if pt[6] is not None else pt[5]
-        waist = pt[5]
+        hip, waist = pt[6], pt[5]
+        hip_l = hip if (hip is not None and hip.send_data) else None
+        waist_l = waist if (waist is not None and waist.send_data) else None
+        pelvis = hip_l or waist_l or hip or waist
         chest = pt[4] if pt[4] is not None else pt[3]
         l_th, r_th, l_sh, r_sh = pt[7], pt[8], pt[9], pt[10]
         l_ua, r_ua, head, l_hand, r_hand = pt[15], pt[16], pt[1], pt[17], pt[18]
         if None in (pelvis, chest, l_th, r_th, l_sh, r_sh):
             return
-        hw = pt[6] is not None and waist is not None
+        hw = (hip_l is not None) and (waist_l is not None)
         hl = l_ua is not None and (not l_ua.needs_reset) and l_ua.send_data
         hr = r_ua is not None and (not r_ua.needs_reset) and r_ua.send_data
-        slots = (pelvis, waist if hw else pelvis, chest, l_th, r_th, l_sh, r_sh, l_ua if hl else None, r_ua if hr else None)
+        slots = (pelvis, waist_l if hw else pelvis, chest, l_th, r_th, l_sh, r_sh, l_ua if hl else None, r_ua if hr else None)
         opt = sum((1 << s) for s, tr in enumerate(slots) if tr is not None and tr.is_external_6dof)
         tpe = self._tpe
         has_clean = bool(_ga(tpe, "has_clean_reset", "hasCleanReset", False))
@@ -3489,7 +3514,9 @@ class AutoHeadingRecovery:
         do25_hint = svf_valid and (last_25 == 0 or (t_ns - last_25) >= 39_000_000)
         untrusted_pol = sum((1 << s) for s, tr in enumerate(slots) if tr is not None and (not tr.accel_polarity_trusted)) if do25_hint else 0
         aft = _ga(tpe, "a_f", "aF") if do25_hint else None
-        entered = ahr_ingest_post_seated_njit(
+        use_ps = shared_posture is not None and int(getattr(shared_posture, "step_seq", 0)) > 0
+        ps_st = (shared_posture.state if hasattr(shared_posture, "state") else shared_posture) if use_ps else None
+        entered = _ahr_ingest_post_seated_core_njit(
             st, flags, hw, hl, hr, lh_pok, lh_rok, rh_pok, rh_rok,
             svf_valid and (aft is not None),
             _as_f64_c(aft, 27, _ZERO27),
@@ -3504,6 +3531,10 @@ class AutoHeadingRecovery:
             int(_ga(tpe, "svf_usable_slot_mask", "svfUsableSlotMask", 0x3FF)) if do25_hint else 0x3FF,
             float(_call(tpe, "get_expected_eye_height_m", "getExpectedEyeHeightM")),
             untrusted_pol, t_ns, int(frame_idx),
+            use_ps,
+            ps_st.f64 if ps_st is not None else st.f64,
+            ps_st.i64 if ps_st is not None else st.i64,
+            ps_st.u8 if ps_st is not None else st.u8,
         )
         if entered != 0:
             self.refresh_snapshot()
@@ -3609,6 +3640,7 @@ class AutoHeadingRecovery:
             float(_ga(tpe, "hmd_inst_omega_deg_s", "hmdInstOmegaDegS", 0.0)) if do25 else 0.0,
             int(_ga(tpe, "svf_usable_slot_mask", "svfUsableSlotMask", 0x3FF)) if do25 else 0x3FF,
             self.optical_6dof_mask, int(frame_idx),
+            False, st.f64, st.i64, st.u8,
         )
         ahr_step_mhe_dt_njit(st, float(dt_s))
         if entered != 0:
@@ -3695,9 +3727,10 @@ class AutoHeadingRecovery:
         uch, ch, wa, hi = pt[3], pt[4], pt[5], pt[6]
         lt, rt, ls, rs, lf, rf = pt[7], pt[8], pt[9], pt[10], pt[11], pt[12]
         lua, rua = pt[15], pt[16]
+        hw = (hi is not None and hi.send_data) and (wa is not None and wa.send_data)
         rc = ahr_apply_downstream_njit(
             self.state, skeleton.bone_local_rot,
-            bool(skeleton.pause_tracking), bool(skeleton.has_separate_waist),
+            bool(skeleton.pause_tracking), hw,
             uch is not None, ch is not None, wa is not None, hi is not None,
             lt is not None, rt is not None, ls is not None, rs is not None,
             lf is not None, rf is not None,
@@ -3735,7 +3768,8 @@ class AutoHeadingRecovery:
         if ah_ok or om_ok or damped:
             use_ah = ah_ok and self.is_applying_live()
             st = self.state
-            hw = bool(skeleton.has_separate_waist)
+            pt = skeleton.pos_trackers
+            hw = (pt[6] is not None and pt[6].send_data) and (pt[5] is not None and pt[5].send_data)
             fn_yc = (
                 (getattr(online_mounting, "get_yaw_comp_rad", None) or getattr(online_mounting, "getYawCompRad", None))
                 if online_mounting is not None
@@ -3996,7 +4030,6 @@ __all__ = [
     "ahr_copy_yaw_sincos7_njit",
     "ahr_finish_infer_njit",
     "ahr_ingest_post_seated_njit",
-    "ahr_ingest_pre_heading_njit",
     "ahr_ingest_pre_seated_njit",
     "ahr_on_hmd_stabilizing_njit",
     "ahr_on_recenter_shift_njit",
@@ -4046,6 +4079,9 @@ from shark_py.shark.seam_abi import (
     AHR_PTR_OTPE_KCOM as _AHR_P_OT_KCOM,
     AHR_PTR_OTPE_KF as _AHR_P_OT_KF,
     AHR_PTR_OTPE_RADJ as _AHR_P_OT_RADJ,
+    AHR_PTR_PS_F64 as _AHR_P_PS_F64,
+    AHR_PTR_PS_I64 as _AHR_P_PS_I64,
+    AHR_PTR_PS_U8 as _AHR_P_PS_U8,
     AHR_PTR_SKEL_LROT as _AHR_P_SKEL_LROT,
     SEAM_N_BONES as _AHR_N_BONES,
     SIG_SEAM as _AHR_SIG_SEAM,
@@ -4135,7 +4171,10 @@ def _ahr_cfunc_entry(ptrs, iargs, fargs):
         a_com = _seam_carray(_seam_i2p(ptrs[_AHR_P_OT_ACOM]), (3,), np.float64)
         k_com = _seam_carray(_seam_i2p(ptrs[_AHR_P_OT_KCOM]), (9,), np.float64)
         ah_com = _seam_carray(_seam_i2p(ptrs[_AHR_P_OT_AHCOM]), (3,), np.float64)
-        entered = int(ahr_ingest_post_seated_njit(
+        ps_f64 = _seam_carray(_seam_i2p(ptrs[_AHR_P_PS_F64]), (16,), np.float64)
+        ps_i64 = _seam_carray(_seam_i2p(ptrs[_AHR_P_PS_I64]), (8,), np.int64)
+        ps_u8 = _seam_carray(_seam_i2p(ptrs[_AHR_P_PS_U8]), (12,), np.uint8)
+        entered = int(_ahr_ingest_post_seated_core_njit(
             ahr, fl,
             (bm & 1) != 0, (bm & 2) != 0, (bm & 4) != 0,
             (bm & 8) != 0, (bm & 16) != 0, (bm & 32) != 0, (bm & 64) != 0,
@@ -4143,6 +4182,7 @@ def _ahr_cfunc_entry(ptrs, iargs, fargs):
             a_f, k_f, ah_f, rl,
             a_com, k_com, ah_com, (bm & 256) != 0,
             fargs[0], iargs[3], fargs[1], iargs[4], iargs[5], iargs[6],
+            (bm & 512) != 0, ps_f64, ps_i64, ps_u8,
         ))
         if entered != 0:
             if ahr.u8[AHR_U_ENABLED] == 0 or ahr.u8[AHR_U_PAUSED_CALIB] != 0 or ahr.u8[AHR_U_PAUSED_TRACK] != 0 or ahr.u8[AHR_U_HAS_NET] == 0:

@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging, math, os, threading, time
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Any, NamedTuple, Optional
 import numpy as np
 from numba import njit
 from numba.extending import register_jitable
@@ -326,21 +326,6 @@ class BgRefState(NamedTuple):
     pend_i64: np.ndarray
     pend_f64: np.ndarray
     pend_u8: np.ndarray
-
-
-_BGREF_GROUP_B_FIELDS = (
-    "snap_t", "snap_q3", "snap_acc", "snap_hp", "snap_hq", "snap_hand", "snap_rc", "snap_flags",
-    "snap_rst_i32", "snap_rst_t", "snap_rst_f64",
-    "arena_seg_flags", "arena_seg_upy7", "arena_filt", "arena_trk_a", "arena_trk_b", "arena_hmd_ahf",
-    "arena_grid_tg", "arena_grid_obs", "arena_grid_locw", "arena_grid_lf", "arena_grid_vec64", "arena_grid_diag32", "arena_grid_byte",
-    "arena_seg_i32", "arena_seg_bool", "arena_seg_f64", "arena_chain_f64", "arena_strap_f64",
-    "arena_work_f64", "arena_work_i32", "arena_work_bool", "arena_arm_out_f32",
-    "priors_f64", "priors_i32", "priors_bool", "solve_i64", "solve_f64", "solve_u8",
-)
-
-
-def bgref_group_b_bytes(state: BgRefState) -> int:
-    return int(sum(getattr(state, k).nbytes for k in _BGREF_GROUP_B_FIELDS))
 
 
 def _init_default_ing_f64(ing_f64: np.ndarray) -> None:
@@ -2792,11 +2777,6 @@ def bgref_reset_njit(bg: BgRefState, reset_type_code: int) -> None:
 
 
 @njit(nogil=True, cache=True)
-def bgref_set_calibrated_mounting_mode_njit(bg: BgRefState, calibrated: bool) -> None:
-    bg.ingest_u8[BG_U_CALIBRATED_MOUNTING_MODE] = np.uint8(1 if calibrated else 0)
-
-
-@njit(nogil=True, cache=True)
 def bgref_set_frozen_online_strap_njit(bg: BgRefState, u_online_54: np.ndarray, locked_mask: int) -> None:
     n_cp = min(NUM_EDGES_TOTAL * 6, u_online_54.size)
     if n_cp < 6:
@@ -2819,28 +2799,8 @@ def bgref_request_strap_prior_reanchor_njit(bg: BgRefState, edge_mask: int) -> N
 
 
 @njit(nogil=True, cache=True)
-def bgref_on_full_reset_njit(bg: BgRefState) -> None:
-    bgref_reset_njit(bg, 3)
-
-
-@njit(nogil=True, cache=True)
-def bgref_on_mounting_reset_njit(bg: BgRefState, yaw_reset_included: bool) -> None:
-    bgref_reset_njit(bg, 2 if yaw_reset_included else 6)
-
-
-@njit(nogil=True, cache=True)
-def bgref_on_yaw_reset_njit(bg: BgRefState) -> None:
-    bgref_reset_njit(bg, 1)
-
-
-@njit(nogil=True, cache=True)
 def bgref_on_recenter_shift_njit(bg: BgRefState) -> None:
     bgref_reset_njit(bg, 4)
-
-
-@njit(nogil=True, cache=True)
-def bgref_on_strap_cold_reset_njit(bg: BgRefState) -> None:
-    bgref_reset_njit(bg, 5)
 
 
 @njit(nogil=True, cache=True)
@@ -2849,20 +2809,6 @@ def bgref_set_hmd_stabilizing_njit(bg: BgRefState, stabilizing: bool) -> None:
     if bg.ingest_u8[BG_U_HMD_STABILIZING] == v:
         return
     bg.ingest_u8[BG_U_HMD_STABILIZING] = v
-    bg.ingest_u8[BG_U_AA_NEED_RESET] = 1
-    _bgref_clear_hmd_freeze_njit(bg)
-    if v != 0:
-        bg.ingest_i64[BG_I_SOLVE_EPOCH] += 1
-    else:
-        bg.ingest_i64[BG_I_PREV_TICK_NS] = 0
-
-
-@njit(nogil=True, cache=True)
-def bgref_set_paused_calib_njit(bg: BgRefState, paused: bool) -> None:
-    v = np.uint8(1 if paused else 0)
-    if bg.ingest_u8[BG_U_PAUSED_CALIB] == v:
-        return
-    bg.ingest_u8[BG_U_PAUSED_CALIB] = v
     bg.ingest_u8[BG_U_AA_NEED_RESET] = 1
     _bgref_clear_hmd_freeze_njit(bg)
     if v != 0:
@@ -5026,7 +4972,6 @@ def bgref_advance_publish_njit(bg: BgRefState, now_ns: int) -> bool:
 _tr_send = lambda t: False if t is None else (bool(t.send_data) if hasattr(t, "send_data") else (bool(t.getSendData()) if callable(getattr(t, "getSendData", None)) else bool(getattr(t, "sendData", False))))
 _tr_hard_age = lambda t: float(fn()) if callable(fn := getattr(t, "hard_packet_age_ms", None) or getattr(t, "hardPacketAgeMs", None)) else MAX_AGE_MS
 _tr_is_opt, _tr_need_rst = (lambda t: bool(getattr(t, "is_external_6dof", getattr(t, "isExternal6DofOpticalFlag", False)))), (lambda t: bool(getattr(t, "needs_reset", getattr(t, "needReset", False))))
-def _norm_q4_into(src, dst): n = math.sqrt(float(src[0] * src[0] + src[1] * src[1] + src[2] * src[2] + src[3] * src[3])); dst[:] = (src / n) if n > 1e-12 else (0.0, 0.0, 0.0, 1.0)
 
 class BackgroundReferenceEstimator:
     NUM_IMUS, NUM_EDGES_TOTAL, MOUNT_SLOTS, EDGE_HIP_CHEST_DIRECT, CAL_PRIOR_HIST_CAP, OBS_UNOBSERVABLE, OBS_BRIDGED, OBS_OBSERVED, MAX_ARENA_BYTES, RING_CAP, RING_MASK, GUARD_SLOTS, MAX_WIN, MAX_CACHE, MAX_GRID, MAX_PAD, MAX_SEGS = NUM_IMUS, NUM_EDGES_TOTAL, MOUNT_SLOTS, EDGE_HIP_CHEST_DIRECT, CAL_PRIOR_HIST_CAP, OBS_UNOBSERVABLE, OBS_BRIDGED, OBS_OBSERVED, MAX_ARENA_BYTES, RING_CAP, RING_MASK, GUARD_SLOTS, MAX_WIN, MAX_CACHE, MAX_GRID, MAX_PAD, MAX_SEGS
@@ -5627,15 +5572,14 @@ class BackgroundReferenceEstimator:
 __all__ = [
     "CooperativePacer", "ResetType", "BackgroundReferenceResult", "BackgroundReferenceSnapshot", "DiagSummary",
     "BackgroundReferenceEstimator", "run_arm_circular_hmm_1d_batch",
-    "BgRefState", "make_bgref_state", "bgref_group_b_bytes",
+    "BgRefState", "make_bgref_state",
     "bgref_set_bone_offsets_njit", "bgref_ingest_njit", "bgref_ingest_wxyz_njit",
     "bgref_snapshot_for_solve_njit", "bgref_solve_window_njit", "bgref_advance_publish_njit",
     "bgref_invalidate_pending_njit", "bgref_invalidate_live_njit", "bgref_reset_njit",
-    "bgref_on_full_reset_njit", "bgref_on_mounting_reset_njit", "bgref_on_yaw_reset_njit",
-    "bgref_on_recenter_shift_njit", "bgref_on_strap_cold_reset_njit",
-    "bgref_set_hmd_stabilizing_njit", "bgref_set_paused_calib_njit",
+    "bgref_on_recenter_shift_njit",
+    "bgref_set_hmd_stabilizing_njit",
     "bgref_set_paused_tracking_njit", "bgref_on_unpause_tracking_njit", "bgref_get_sim_time_sec_njit",
-    "bgref_set_calibrated_mounting_mode_njit", "bgref_set_frozen_online_strap_njit", "bgref_request_strap_prior_reanchor_njit",
+    "bgref_set_frozen_online_strap_njit", "bgref_request_strap_prior_reanchor_njit",
     "get_bg_ingest_cfunc_addr",
 ]
 

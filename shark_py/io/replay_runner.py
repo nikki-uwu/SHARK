@@ -17,7 +17,7 @@ from shark_py.shark.arm_acquisition import ArmAcquisition
 
 from shark_py.io.slimebin_feeder import (
     LIVE_FLAG_SWAP_ACTIVE,
-    OUT_F64_HD_MIN_W, OUT_F64_LAST_T_S, OUT_F64_MAX_MOUNT_DEG, OUT_F64_MAX_STRETCH_MM,
+    OUT_F64_HD_MIN_W, OUT_F64_MAX_MOUNT_DEG, OUT_F64_MAX_STRETCH_MM,
     OUT_F64_MAX_YAW_DEG, OUT_F64_T0_MAX_ERR_DEG, OUT_F64_T_ALL_GREEN_S,
     OUT_I64_GLITCH_HOLD_EVENTS, OUT_I64_HD_ACTIVE_TICKS, OUT_I64_HD_DAMPED_TICKS,
     OUT_I64_HMD_LOST_EVENTS, OUT_I64_LAST_NS, OUT_I64_NAN_COUNT, OUT_I64_N_REPLAYED,
@@ -31,7 +31,7 @@ from shark_py.shark.auto_heading_recovery import (
     AHR_B_CAL_EDGE_LOCKED, AHR_B_SVF_MASK,
     AHR_F_CAL_AC_RMS, AHR_F_CAL_CH_INFO, AHR_F_CAL_CH_YAW, AHR_F_ELAPSED_SINCE_RESET_S,
     AHR_F_LAST_UP_FRAC, AHR_F_PREP_NOW_S, AHR_F_PREP_T_UP, AHR_F_PREP_UP_F, AHR_F_SVF_CH_INFO,
-    AHR_I_CAL_N25_LOCKED, AHR_I_EQ_EPOCH, AHR_I_LAST_5HZ_NS, AHR_I_OPTICAL_6DOF_MASK, AHR_I_PREP_EFF_T,
+    AHR_I_CAL_N25_LOCKED, AHR_I_EQ_EPOCH, AHR_I_LAST_5HZ_NS, AHR_I_OPTICAL_6DOF_MASK,
     AHR_I_PREP_EN25, AHR_I_RECENTER_EPOCH, AHR_I_RESET_EPOCH, AHR_I_RING5_N, AHR_I_RING5_W,
     AHR_META_DROP_MASK_BITS, AHR_META_EFF_T, AHR_META_EQ_EPOCH, AHR_META_LEN,
     AHR_META_RECENTER_EPOCH, AHR_META_RESET_EPOCH, AHR_META_WS_CRC64,
@@ -51,7 +51,7 @@ from shark_py.shark.high_disturbance_filter import K9_U_ENABLED
 from shark_py.shark.ik_heading_manager import (
     CFG_F_BG_STRIDE_S, CFG_F_LEN, CFG_F_TR_STEP, CFG_F_TR_T0, CFG_F_TR_T1, CFG_F_YAW_D_BASE,
     CFG_I_ASYNC_SWAP, CFG_I_BG_EN, CFG_I_DUMP_LV2, CFG_I_ENFORCE_C, CFG_I_IS_6T, CFG_I_LEN,
-    CFG_I_LT_EN, CFG_I_REF_SEEDED, CFG_I_RUN_AP, CFG_I_RUN_SA, CFG_I_SKEL_HAS_LH, CFG_I_SKEL_HAS_RH,
+    CFG_I_LT_EN, CFG_I_REF_SEEDED, CFG_I_RUN_SA, CFG_I_SKEL_HAS_LH, CFG_I_SKEL_HAS_RH,
     CFG_I_TRACE_EN, EVT_AH_TINYORI, EVT_BGREF_APPLY, EVT_BGREF_TRIGGER, EVT_DONE,
     EVT_RECENTER_SYNC, EVT_RESET, EVT_SWAP_EVAL,
     RUN_F_COS_PSI_BASE, RUN_F_CUR_T_S, RUN_F_LEN, RUN_F_NEXT_INFER_S,
@@ -80,7 +80,7 @@ from shark_py.shark.seated_lying_drift import SD_U8_ENABLED, seated_drift_feed_s
 from shark_py.shark.session_shift_detector import SH_U8_ENABLED
 from shark_py.slimevr.human_skeleton import HumanSkeleton, SkeletonConfigOffsets, SkeletonConfigToggles
 from shark_py.slimevr.leg_tweaks import LT_F64_FLOOR_LEVEL, LegTweaks, LegTweaksConfig
-from shark_py.slimevr.math_quat import DEG_TO_RAD, RAD_TO_DEG, f32, qmul_s, qto_mat3_s, wrap_deg
+from shark_py.slimevr.math_quat import DEG_TO_RAD, RAD_TO_DEG, f32, qmul_s, qto_mat3_s
 from shark_py.slimevr.tracker import (
     NUM_EDGES, NUM_IMUS, SPINE_OUT_DIM, TOTAL_EDGE_SLOTS,
     Tracker, TrackerDataType, TrackerPosition, TrackerStatus,
@@ -133,13 +133,6 @@ def _norm_q_xyzw(x: float, y: float, z: float, w: float) -> tuple[float, float, 
     if n2 <= 1e-12 or not math.isfinite(n2): return 0.0, 0.0, 0.0, 1.0
     inv = 1.0 / math.sqrt(n2)
     return x * inv, y * inv, z * inv, w * inv
-
-
-def mul_quat_xyzw3(left_xyzw: Sequence[float], mx: float, my: float, mz: float, mw: float, right_xyzw: Sequence[float]) -> tuple[float, float, float, float]:
-    lx, ly, lz, lw = float(left_xyzw[0]), float(left_xyzw[1]), float(left_xyzw[2]), float(left_xyzw[3])
-    rx, ry, rz, rw = float(right_xyzw[0]), float(right_xyzw[1]), float(right_xyzw[2]), float(right_xyzw[3])
-    tx, ty, tz, tw = lw * mx + lx * mw + ly * mz - lz * my, lw * my - lx * mz + ly * mw + lz * mx, lw * mz + lx * my - ly * mx + lz * mw, lw * mw - lx * mx - ly * my - lz * mz
-    return _norm_q_xyzw(tw * rx + tx * rw + ty * rz - tz * ry, tw * ry - tx * rz + ty * rw + tz * rx, tw * rz + tx * ry - ty * rx + tz * rw, tw * rw - tx * rx - ty * ry - tz * rz)
 
 
 class _StageStats:
@@ -207,6 +200,8 @@ class ReplayIkHeadingManager:
     def __init__(self, skeleton: HumanSkeleton) -> None:
         self.skeleton, self.shark_master_enabled, self.live_swap_dismissed, self.prev_pre_update_ns = skeleton, True, False, 0
         _s = lambda m, c: getattr(importlib.import_module(f"shark_py.shark.{m}"), c)
+        self.front_end_bus = _s("front_end_signal_bus", "FrontEndSignalBus")()
+        self.posture_state = _s("posture_and_standing", "PostureAndStandingState")()
         self.hmd_recenter_guard, self.otpe = _s("hmd_recenter_guard", "HmdRecenterGuard")(), _s("otpe", "OnlineTrackerPositionEstimator")()
         self.auto_heading, self.high_disturbance = _s("auto_heading_recovery", "AutoHeadingRecovery")(self.otpe), _s("high_disturbance_filter", "HighDisturbanceTrackerFilter")(enabled=False)
         self.analytical_spine = _s("analytical_smooth_spine", "AnalyticalSmoothSpine")(skeleton=skeleton, auto_heading_provider=lambda: self.auto_heading, disturbance_filter_provider=lambda: self.high_disturbance, online_mounting_provider=lambda: self.online_mounting)
@@ -265,9 +260,14 @@ class ReplayIkHeadingManager:
         if not self.live_swap_dismissed: _cm(self.live_swap, ("evaluate_if_due", "evaluateIfDue"), ns * 1e-9, minEvalIntervalS=0.0, yFloorM=float(self.skeleton.leg_tweaks.floor_level) if self.skeleton.leg_tweaks else 0.0)
         return self._build_snapshot()
     def set_paused_for_tracking(self, paused: bool) -> None:
+        if paused:
+            self.front_end_bus.reset_continuity()
+            self.posture_state.on_pause_or_recenter()
         _cm(self.auto_heading, ("set_paused_for_tracking", "setPausedForTrackingState"), paused)
         _cm(self.bg_ref, ("set_paused_for_tracking", "setPausedForTrackingState"), paused)
     def on_unpause_tracking(self) -> None:
+        self.front_end_bus.reset_continuity()
+        self.posture_state.on_pause_or_recenter()
         for obj, ns in ((self.hmd_recenter_guard, ("reset",)), (self.high_disturbance, ("reset",)), (self.otpe, ("on_yaw_reset", "onYawReset")), (self.auto_heading, ("on_unpause_tracking", "onUnpauseTracking")), (self.bg_ref, ("on_unpause_tracking", "onUnpauseTracking")), (self.session_shift, ("on_unpause_tracking", "onUnpauseTracking")), (self.online_mounting, ("on_recenter_shift", "onYawOrRecenterPause"))): _cm(obj, ns)
     def on_full_reset(self) -> None: _dispatch_reset("full", self.skeleton, self, True, reset_floor=False)
     def on_yaw_reset(self) -> None: _dispatch_reset("yaw", self.skeleton, self, True, reset_floor=False)
@@ -304,28 +304,6 @@ def apply_meta_skeleton_config(skel: HumanSkeleton, meta: Mapping[str, Any] | No
     return bool(skel.toggles[int(SkeletonConfigToggles.ENFORCE_CONSTRAINTS)]), (bool(cfg["rigidPipEnabled"]) if (isinstance(cfg, Mapping) and "rigidPipEnabled" in cfg) else True)
 
 
-def compute_live_flags(*, spine: Any, strap: Any, cur_ah_snap: Any, recenter_guard: Any, skel: HumanSkeleton, seated_tel: Any, online_mounting: Any, pose_guard: Any, shift_detected_now: bool, swap_active_now: bool) -> int:
-    f = (1 if _ga(spine, "is_active", "isActive", default=False) else 0) | (2 if _cm(strap, ("is_all_green", "isAllGreen")) else 0) | (4 if _cm(strap, ("is_locked_green", "isLockedGreen")) else 0)
-    for e in range(TOTAL_EDGE_SLOTS):
-        if _cm(strap, ("is_edge_green", "isEdgeGreen"), e): f |= 1 << (3 + e)
-        if _cm(strap, ("is_edge_suspected_slip", "isEdgeSuspectedSlip"), e): f |= 1 << (13 + e)
-    for bit, cond in ((12, _ga(cur_ah_snap, "svf_band_ok", "svfBandOk", default=False)), (22, _ga(recenter_guard, "is_stabilizing", "isStabilizing", default=False)), (23, skel.leg_tweaks is not None and skel.leg_tweaks.is_standing_active), (24, _ga(recenter_guard, "is_hmd_lost", "isHmdLost", default=False)), (25, seated_tel is not None and _ga(seated_tel, "seated_posture_active", "seatedPostureActive", default=False)), (26, bool(online_mounting.enabled) and float(_cm(online_mounting, ("max_offset_deg", "maxOffsetDeg")) or 0.0) > 0.05), (27, _ga(pose_guard, "is_active", "isActive", default=False)), (28, shift_detected_now), (29, swap_active_now)):
-        if cond: f |= 1 << bit
-    return f
-
-
-def format_trace_csv_row(*, t_s: float, frame_idx: int, rc: int, hq_wxyz: np.ndarray, hpy: float, ah: Any, strap: Any, pose_guard: Any, bg_ref: Any, bg_ref_enabled: bool, r_adj: np.ndarray, cur_app: Sequence[float], active_edge_flags: Sequence[bool]) -> str:
-    hyaw = hmd_yaw_rad(float(hq_wxyz[0]), float(hq_wxyz[1]), float(hq_wxyz[2]), float(hq_wxyz[3])) * RAD_TO_DEG
-    br = _cm(bg_ref, ("get_latest_result", "getLatestResult")) if bg_ref_enabled else None
-    bg_seq = int(_ga(br, "solve_seq", "solveSeq", default=0)) if (br is not None and getattr(br, "valid", False)) else 0
-    bg_d9 = _cm(ah, ("get_bg_delta_deg_copy", "get_bg_delta_deg_copy_for_test", "getBgDeltaDegCopyForTest"))
-    parts = [f"{clean_trace_double(t_s):.6f},{int(frame_idx)},{int(rc)},{clean_trace_double(hyaw):.3f},{clean_trace_double(hpy):.4f},{1 if _cm(ah, ('is_paused_posture', 'isPausedPosture')) else 0},{1 if _cm(ah, ('is_sideways_gaze', 'isSidewaysGaze')) else 0},{bg_seq},{int(_ga(pose_guard, 'latest_damped_count', 'latestDampedCount', default=0))}"]
-    for k in range(N_IMU):
-        grn = 1 if any(active_edge_flags[e] and ((k == 0 and _EDGE_PARENTS[e] == 0) or (k > 0 and _EDGE_CHILDREN[e] == k)) and _cm(strap, ("is_edge_green", "isEdgeGreen"), e) for e in range(TOTAL_EDGE_SLOTS)) else 0
-        parts.append(f",{clean_trace_double(vertical_yaw_rad_from_mat3(r_adj, k * 9) * RAD_TO_DEG):.3f},{clean_trace_double(float(cur_app[k])):.3f},{clean_trace_double(float(_cm(ah, ('get_online_applied_yaw_deg', 'getOnlineAppliedYawDeg'), k) or 0.0)):.3f},{clean_trace_double(float(bg_d9[k]) if (bg_d9 is not None and k < len(bg_d9)) else 0.0):.3f},{grn},{1 if _cm(pose_guard, ('is_slot_disturbed', 'isSlotDisturbed'), k) else 0}")
-    return "".join(parts) + "\n"
-
-
 def _write_trace_arrays_csv(path: Path, tf64: np.ndarray, ti64: np.ndarray, n_rows: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [TRACE_CSV_HEADER]
@@ -340,6 +318,10 @@ def _write_trace_arrays_csv(path: Path, tf64: np.ndarray, ti64: np.ndarray, n_ro
 
 def _dispatch_reset(r_type: str, skel: HumanSkeleton, mgr: ReplayIkHeadingManager, bg_en: bool, *, reset_floor: bool = True, yaw_inc: bool = True) -> None:
     rl = r_type.lower()
+    if hasattr(mgr, "front_end_bus"):
+        mgr.front_end_bus.reset_continuity()
+    if hasattr(mgr, "posture_state"):
+        mgr.posture_state.on_pause_or_recenter()
     if rl in ("full", "mounting"):
         _cm(mgr.otpe, ("on_full_reset", "onMountingOrFullReset"), skel)
         if rl == "full":
@@ -787,7 +769,6 @@ def _run_compiled_loop(
     cfg_i64[CFG_I_REF_SEEDED] = 1 if ref_seeded else 0
     cfg_i64[CFG_I_ASYNC_SWAP] = 1 if use_workers else 0
     cfg_i64[CFG_I_RUN_SA] = 0
-    cfg_i64[CFG_I_RUN_AP] = 0
     cfg_i64[CFG_I_SKEL_HAS_LH] = skel_has_lh
     cfg_i64[CFG_I_SKEL_HAS_RH] = skel_has_rh
 
@@ -832,6 +813,13 @@ def _run_compiled_loop(
     cur_swap_active = False
     ever_swap = False
 
+    def _clear_swap_alert() -> None:
+        nonlocal cur_swap_active
+        mgr.live_swap._active_alert = None
+        b.sw.u8[SW_U8_ACTIVE_ALERT] = np.uint8(0)
+        b.sw.u8[SW_U8_CLEAR_ALERT_PENDING] = np.uint8(0)
+        cur_swap_active = False
+
     def _commit_swap_patch(end_oi: int) -> None:
         nonlocal cur_swap_active, ever_swap
         if workers is None:
@@ -852,6 +840,7 @@ def _run_compiled_loop(
             prof.tic("step_chunk_njit")
             evt, f_evt = step_chunk_njit(
                 b.trk, b.skel, b.sa, b.lt, b.otpe, b.sd, b.ahr, b.k9, b.om, b.sp, b.hrg, b.sh, b.sw, b.bg,
+                b.feb, b.ps,
                 sb, out, cur_f, f_end, stride, cfg_i64, cfg_f64, run_i64, run_f64, trace_f64, trace_i64,
                 arm_acquisition.identity, arm_acquisition.yaw,
                 seam_rt.addrs, seam_rt.ptrs,
@@ -971,20 +960,14 @@ def _run_compiled_loop(
                     if ni > 0:
                         workers.submit_swap(ni, floor_y, now_ns * 1e-9)
                     elif b.sw.u8[SW_U8_CLEAR_ALERT_PENDING] != 0:
-                        mgr.live_swap._active_alert = None
-                        b.sw.u8[SW_U8_ACTIVE_ALERT] = np.uint8(0)
-                        b.sw.u8[SW_U8_CLEAR_ALERT_PENDING] = np.uint8(0)
-                        cur_swap_active = False
+                        _clear_swap_alert()
                 else:
                     ni = int(live_swap_snapshot_njit(b.sw, now_ns * 1e-9, 0.0, 400, floor_y))
                     if ni > 0:
                         alert = mgr.live_swap.evaluate_snapshot_arrays(ni, floor_y, now_ns * 1e-9, pace_enabled=False, commit=True)
                         cur_swap_active = alert is not None
                     elif b.sw.u8[SW_U8_CLEAR_ALERT_PENDING] != 0:
-                        mgr.live_swap._active_alert = None
-                        b.sw.u8[SW_U8_ACTIVE_ALERT] = np.uint8(0)
-                        b.sw.u8[SW_U8_CLEAR_ALERT_PENDING] = np.uint8(0)
-                        cur_swap_active = False
+                        _clear_swap_alert()
                     if cur_swap_active:
                         ever_swap = True
                 run_i64[RUN_I_AH_STATE_CODE] = int(_compute_ah_state_code_njit(b.ahr))
@@ -1615,5 +1598,5 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
-__all__ = ["EtalonReplayConfig", "RefSeededReplayConfig", "ReplayIkHeadingManager", "ReplayLiveSwapView", "ReplayStatusSnapshot", "SPINE_OUT_DIM", "StageProfile", "TRACE_CSV_HEADER", "TRACE_SLOT_NAMES", "apply_meta_skeleton_config", "build_arg_parser", "build_offsets_map", "clean_trace_double", "compute_live_flags", "format_trace_csv_row", "main", "make_replay_tracker", "mul_quat_xyzw3", "prescan_ref_seeded_window", "resolve_batch_workers", "resolve_post_reset_psi", "run_batch_replays", "run_etalon_replay", "run_ref_seeded_replay", "seed_online_from_reference"]
+__all__ = ["EtalonReplayConfig", "RefSeededReplayConfig", "ReplayIkHeadingManager", "ReplayLiveSwapView", "ReplayStatusSnapshot", "SPINE_OUT_DIM", "StageProfile", "TRACE_CSV_HEADER", "TRACE_SLOT_NAMES", "apply_meta_skeleton_config", "build_arg_parser", "build_offsets_map", "clean_trace_double", "main", "make_replay_tracker", "prescan_ref_seeded_window", "resolve_batch_workers", "resolve_post_reset_psi", "run_batch_replays", "run_etalon_replay", "run_ref_seeded_replay", "seed_online_from_reference"]
 if __name__ == "__main__": raise SystemExit(main())

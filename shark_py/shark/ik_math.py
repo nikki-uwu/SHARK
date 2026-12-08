@@ -10,17 +10,10 @@ import numpy as np
 from numba import njit
 from numba.extending import register_jitable
 
+from shark_py.slimevr.math_quat import hmd_yaw_rad, wrap_deg, wrap_rad
+
 DEG_TO_RAD, RAD_TO_DEG = math.pi / 180.0, 180.0 / math.pi
 DEFAULT_ZETA, DEFAULT_GAP_RESET_S, DEFAULT_SVF4_FC_HZ = 0.7071067811865476, 0.15, 4.2
-DEFAULT_QUAT_TAU_S = 1.0 / (2.0 * math.pi * 4.0)
-
-@njit(nogil=True, cache=True)
-def wrap_deg(deg: float) -> float:
-    return ((deg + 180.0) % 360.0) - 180.0
-
-@njit(nogil=True, cache=True)
-def wrap_rad(rad: float) -> float:
-    return ((rad + math.pi) % (2.0 * math.pi)) - math.pi
 
 @njit(nogil=True, cache=True)
 def is_finite_xyz(x: float, y: float, z: float) -> bool:
@@ -72,13 +65,6 @@ def mat3_to_quat_wxyz(m9: np.ndarray, off: int = 0) -> tuple[float, float, float
         return 1.0, 0.0, 0.0, 0.0
     inv = 1.0 / n
     return w * inv, x * inv, y * inv, z * inv
-
-@njit(nogil=True, cache=True)
-def hmd_yaw_rad(qw: float, qx: float, qy: float, qz: float) -> float:
-    n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-    inv = (1.0 / n) if n > 1e-8 else 1.0
-    nx, ny, nz, nw = qx * inv, qy * inv, qz * inv, qw * inv
-    return math.atan2(2.0 * (nx * nz + nw * ny), 1.0 - 2.0 * (nx * nx + ny * ny))
 
 @njit(nogil=True, cache=True)
 def hmd_yaw_rad_from_mat3(r9: np.ndarray, off: int = 0) -> float:

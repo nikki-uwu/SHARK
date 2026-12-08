@@ -74,6 +74,22 @@ from shark_py.shark.analytical_smooth_spine import (
     spine_hold_inactive_njit as _spine_hold_inactive_njit,
     spine_update_njit as _spine_update_njit,
 )
+from shark_py.shark.front_end_signal_bus import (
+    FEB_I_STEP_SEQ as _FEB_I_SEQ,
+    FrontEndBusState,
+    front_end_bus_reset_continuity_njit as _feb_reset_cont_njit,
+    front_end_bus_set_head_neck_njit as _feb_set_hn_njit,
+    front_end_bus_step_direct_njit as _feb_step_direct_njit,
+)
+from shark_py.shark.posture_and_standing import (
+    PS_F_Y_STAND as _PS_F_Y_STAND,
+    PS_I_STEP_SEQ as _PS_I_SEQ,
+    PS_U_Y_STAND_VALID as _PS_U_Y_VALID,
+    PostureState,
+    posture_on_pause_or_recenter_njit as _ps_pause_rec_njit,
+    posture_set_expected_eye_h_njit as _ps_set_eye_njit,
+    posture_step_from_r_adj_njit as _ps_step_from_radj_njit,
+)
 from shark_py.shark.hmd_recenter_guard import (
     HRG_F64_LAST_DYAW_RAD as _HRG_F_DYAW,
     HRG_F64_TOTAL_SHIFT_DEG as _HRG_F_TOT,
@@ -115,10 +131,6 @@ from shark_py.shark.seam_abi import (
     ABI_AHR_U_PTRK as _AHR_U_PTRK,
     ABI_AHR_U_SD_EN as _AHR_U_SD_EN,
     ABI_AHR_U_SVF_OK as _AHR_U_SVF_OK,
-    ABI_BG_I_CURRENT_MOUNT_EPOCH as _BG_I_MEP,
-    ABI_BG_I_CURRENT_RC as _BG_I_RC,
-    ABI_BG_I_RECENTER_EPOCH as _BG_I_REC_EP,
-    ABI_BG_I_SOLVE_EPOCH as _BG_I_SOLVE_EP,
     ABI_BG_PF_TPUB as _BG_PF_TPUB,
     ABI_BG_PF_TSOL as _BG_PF_TSOL,
     ABI_BG_PF_WEND as _BG_PF_WEND,
@@ -129,6 +141,7 @@ from shark_py.shark.seam_abi import (
     ABI_BG_PU_VALID as _BG_PU_VALID,
     ABI_K9_B_DAMP as _K9_B_DAMP,
     ABI_K9_B_QACT as _K9_B_QACT,
+    ABI_K9_F_IMU_DT as _K9_F_IMU_DT,
     ABI_K9_F_MINW as _K9_F_MINW,
     ABI_K9_F_PLIE as _K9_F_PLIE,
     ABI_K9_I_DMPC as _K9_I_DMPC,
@@ -195,6 +208,7 @@ from shark_py.shark.seam_abi import (
     OTPE_OP_STEP_DIRECT as _OTPE_OP_STEP_DIRECT,
     OTPE_PTR_DYN_AGE9 as _OTPE_P_AGE9,
     OTPE_PTR_DYN_AWORLD as _OTPE_P_AWORLD,
+    OTPE_PTR_DYN_MAXAGE9 as _OTPE_P_MAXAGE9,
     OTPE_PTR_DYN_RADJ as _OTPE_P_RADJ,
     SD_OP_STEP as _SD_OP_STEP,
     SEAM_AHR as _SEAM_AHR,
@@ -205,6 +219,7 @@ from shark_py.shark.seam_abi import (
     SEAM_SD as _SEAM_SD,
     SeamPtrs,
     call_cfunc_seam as _call_seam,
+    heading_consumer_yaw as _heading_consumer_yaw_s,
 )
 from shark_py.shark.session_shift_detector import (
     SH_SF_LAST_SAMPLE_S as _SH_SF_LAST,
@@ -218,7 +233,7 @@ from shark_py.shark.session_shift_detector import (
     shift_ingest_njit as _sh_ingest_njit,
     shift_reset_recenter_njit as _sh_reset_recenter_njit,
 )
-from shark_py.slimevr.bone import set_bone_rot_njit as _set_bone_rot_njit
+from shark_py.slimevr.bone import sync_upper_chest_arms_njit as _sync_uch_arms_core_njit
 from shark_py.slimevr.human_skeleton import (
     I_N_HEAD_BONES as _SK_I_NHEAD,
     I_PRE_ARM_MASK as _SK_I_PRE_ARM,
@@ -244,9 +259,6 @@ from shark_py.slimevr.leg_tweaks import (
 )
 from shark_py.slimevr.math_quat import (
     RAD_TO_DEG,
-    qinv_s,
-    qmul_s,
-    qnorm_s,
     qto_mat3_s as _qto_mat3_s,
     wrap_deg as _wrap_deg_s,
 )
@@ -267,6 +279,8 @@ from shark_py.slimevr.tracker import (
     SLOT_L_HAND as _SL_LH,
     SLOT_R_HAND as _SL_RH,
     TrackerSoA,
+    tracker_hard_packet_age_ms_njit as _trk_hard_age_ms,
+    tracker_soft_packet_age_ms_njit as _trk_soft_age_ms,
 )
 
 EVT_DONE: int = 0
@@ -275,7 +289,6 @@ EVT_AH_TINYORI: int = 2
 EVT_BGREF_TRIGGER: int = 3
 EVT_BGREF_APPLY: int = 4
 EVT_SWAP_EVAL: int = 5
-EVT_CALIB_TICK: int = 6
 EVT_RECENTER_SYNC: int = 7
 
 PHASE_START: int = 0
@@ -294,7 +307,6 @@ CFG_I_TRACE_EN: int = 5
 CFG_I_REF_SEEDED: int = 6
 CFG_I_ASYNC_SWAP: int = 7
 CFG_I_RUN_SA: int = 8
-CFG_I_RUN_AP: int = 9
 CFG_I_SKEL_HAS_LH: int = 10
 CFG_I_SKEL_HAS_RH: int = 11
 CFG_I_LEN: int = 16
@@ -330,6 +342,8 @@ RUN_I_CUR_NOW_NS: int = 20
 RUN_I_CUR_FLAGS: int = 21
 RUN_I_AH_STATE_CODE: int = 22
 RUN_I_AH_SVF_BAND_OK: int = 23
+RUN_I_TICK_FRESH_MASK: int = 24
+RUN_I_PREV_PAUSE: int = 25
 RUN_I_REC_FRAME_BASE: int = 32
 RUN_I_SLIP_EDGE_BASE: int = 96
 RUN_I_LOG_CAP: int = 64
@@ -349,6 +363,11 @@ RUN_F_RADJ_BASE: int = 64
 RUN_F_AGE9_BASE: int = 145
 RUN_F_REC_DATA_BASE: int = 160
 RUN_F_SLIP_T_BASE: int = 352
+RUN_F_EFF_YAW9_BASE: int = 416
+RUN_F_EFF_YAW7_BASE: int = 425
+RUN_F_OM_YC7_BASE: int = 432
+RUN_F_TICK_AGE12_BASE: int = 440
+RUN_F_MAX_AGE9_BASE: int = 452
 RUN_F_LEN: int = 512
 
 TRACE_F64_COLS: int = 39
@@ -408,57 +427,52 @@ def _k9_is_disturbed_s(k9, slot: int) -> bool:
 
 
 @_njit(nogil=True, cache=True)
-def _heading_consumer_yaw_s(bg, identity: np.ndarray, alternate_yaw: np.ndarray) -> np.ndarray:
-    if (
-        identity[0]
-        and bg.pub_u8[_BG_PU_VALID]
-        and bg.pub_i64[_BG_PI_SEQ] == identity[1]
-        and bg.pub_i64[_BG_PI_RC] == identity[2]
-        and bg.pub_i64[_BG_PI_MEP] == identity[3]
-        and bg.ingest_i64[_BG_I_RC] == identity[2]
-        and bg.ingest_i64[_BG_I_MEP] == identity[3]
-        and bg.ingest_i64[_BG_I_SOLVE_EP] == identity[4]
-        and bg.ingest_i64[_BG_I_REC_EP] == identity[5]
-    ):
-        return alternate_yaw
-    return bg.pub_psi
+def _fill_tick_fresh_njit(trk: TrackerSoA, now_ns: int, tick_age12: np.ndarray) -> int:
+    """Compute per-tick packet ages (ms) and freshness bitmask once for all downstream steps."""
+    fm = 0
+    for j in range(9):
+        tk = trk.last_ns[j]
+        age = float(now_ns - tk) * 1e-6 if (tk > 0 and now_ns > tk) else 0.0
+        tick_age12[j] = age
+        if ((trk.flags[j] & np.uint8(_TF_SEND)) != 0) and (tk <= 0 or age <= 50.0):
+            fm |= 1 << j
+    htk = trk.last_ns[_SL_HEAD]
+    hage = float(now_ns - htk) * 1e-6 if (htk > 0 and now_ns > htk) else 0.0
+    tick_age12[9] = hage
+    hfl = trk.flags[_SL_HEAD]
+    h_ok = ((hfl & np.uint8(_TF_SEND)) != 0) and ((hfl & np.uint8(_TF_POS)) != 0) and ((hfl & np.uint8(_TF_ROT)) != 0)
+    if h_ok:
+        fm |= 1 << 9
+        if htk <= 0 or hage <= 50.0:
+            fm |= 1 << 10
+        if htk <= 0 or hage <= 100.0:
+            fm |= 1 << 11
+    ltk = trk.last_ns[_SL_LH]
+    lage = float(now_ns - ltk) * 1e-6 if (ltk > 0 and now_ns > ltk) else 0.0
+    tick_age12[10] = lage
+    lfl = trk.flags[_SL_LH]
+    if ((lfl & np.uint8(_TF_SEND)) != 0) and ((lfl & np.uint8(_TF_POS)) != 0) and (ltk <= 0 or lage <= 50.0):
+        fm |= 1 << 12
+    rtk = trk.last_ns[_SL_RH]
+    rage = float(now_ns - rtk) * 1e-6 if (rtk > 0 and now_ns > rtk) else 0.0
+    tick_age12[11] = rage
+    rfl = trk.flags[_SL_RH]
+    if ((rfl & np.uint8(_TF_SEND)) != 0) and ((rfl & np.uint8(_TF_POS)) != 0) and (rtk <= 0 or rage <= 50.0):
+        fm |= 1 << 13
+    return fm
 
 
 @_njit(nogil=True, cache=True)
 def _sync_uch_arms_njit(skel: SkeletonState) -> None:
-    ul = skel.bone_local_rot[3]
-    uo = skel.bone_rot_offset[3]
-    if uo[0] == 1.0 and uo[1] == 0.0 and uo[2] == 0.0 and uo[3] == 0.0:
-        uw, ux, uy, uz = ul[0], ul[1], ul[2], ul[3]
-    else:
-        iw, ix, iy, iz = qinv_s(uo[0], uo[1], uo[2], uo[3])
-        mw, mx, my, mz = qmul_s(ul[0], ul[1], ul[2], ul[3], iw, ix, iy, iz)
-        uw, ux, uy, uz = qnorm_s(mw, mx, my, mz)
     pm = skel.pos_slot_map
-    lr = skel.bone_local_rot
-    ro = skel.bone_rot_offset
-    if skel.u8[_SK_U_LCTRL] == 0:
-        _set_bone_rot_njit(lr, ro, 29, uw, ux, uy, uz)
-        if pm[19] < 0:
-            _set_bone_rot_njit(lr, ro, 27, uw, ux, uy, uz)
-        if pm[15] < 0 and pm[13] < 0:
-            _set_bone_rot_njit(lr, ro, 25, uw, ux, uy, uz)
-            _set_bone_rot_njit(lr, ro, 23, uw, ux, uy, uz)
-            _set_bone_rot_njit(lr, ro, 21, uw, ux, uy, uz)
-            if pm[17] < 0:
-                _set_bone_rot_njit(lr, ro, 31, uw, ux, uy, uz)
-                _set_bone_rot_njit(lr, ro, 33, uw, ux, uy, uz)
-    if skel.u8[_SK_U_RCTRL] == 0:
-        _set_bone_rot_njit(lr, ro, 30, uw, ux, uy, uz)
-        if pm[20] < 0:
-            _set_bone_rot_njit(lr, ro, 28, uw, ux, uy, uz)
-        if pm[16] < 0 and pm[14] < 0:
-            _set_bone_rot_njit(lr, ro, 26, uw, ux, uy, uz)
-            _set_bone_rot_njit(lr, ro, 24, uw, ux, uy, uz)
-            _set_bone_rot_njit(lr, ro, 22, uw, ux, uy, uz)
-            if pm[18] < 0:
-                _set_bone_rot_njit(lr, ro, 32, uw, ux, uy, uz)
-                _set_bone_rot_njit(lr, ro, 34, uw, ux, uy, uz)
+    pres_mask = 0
+    for tp in range(13, 21):
+        if pm[tp] >= 0:
+            pres_mask |= 1 << tp
+    _sync_uch_arms_core_njit(
+        skel.bone_local_rot, skel.bone_rot_offset, pres_mask,
+        skel.u8[_SK_U_LCTRL] != 0, skel.u8[_SK_U_RCTRL] != 0,
+    )
 
 
 @_njit(nogil=True, cache=True)
@@ -576,31 +590,35 @@ def _feed_frame_njit(
         for base in (63, 72):
             for m in range(9):
                 r_adj[base + m] = 1.0 if (m == 0 or m == 4 or m == 8) else 0.0
+    else:
+        hip_l = (trk.flags[0] & np.uint8(_TF_SEND)) != 0
+        waist_l = (trk.flags[1] & np.uint8(_TF_SEND)) != 0
+        if hip_l and (not waist_l):
+            a_world[3] = a_world[0]; a_world[4] = a_world[1]; a_world[5] = a_world[2]
+            age9[1] = age9[0]
+            for m in range(9):
+                r_adj[9 + m] = r_adj[m]
+        elif waist_l and (not hip_l):
+            a_world[0] = a_world[3]; a_world[1] = a_world[4]; a_world[2] = a_world[5]
+            age9[0] = age9[1]
+            for m in range(9):
+                r_adj[m] = r_adj[9 + m]
     return hmd_age
 
 
 @_njit(nogil=True, cache=True)
 def _step_hrg_njit(
     hrg: HmdRecenterState, trk: TrackerSoA, out: LivePoseOutArrays, f: int, now_ns: int, t_s: float,
-    is_6t: bool, run_i64: np.ndarray, run_f64: np.ndarray,
+    is_6t: bool, tick_fm: int, run_i64: np.ndarray, run_f64: np.ndarray,
 ) -> int:
-    h_fl = trk.flags[_SL_HEAD]
-    h_tk = trk.last_ns[_SL_HEAD]
-    hmd_ok = (
-        ((h_fl & np.uint8(_TF_SEND)) != 0)
-        and ((h_fl & np.uint8(_TF_POS)) != 0)
-        and ((h_fl & np.uint8(_TF_ROT)) != 0)
-        and (h_tk <= 0 or float(now_ns - h_tk) * 1e-6 <= 100.0)
-    )
+    hmd_ok = (tick_fm & (1 << 11)) != 0
     n_cur = 0
     s_ids2 = hrg.s_ids[2]
     s_q4_2 = hrg.s_q4[2]
     for j in range(9):
         if is_6t and (j == 1 or j == 7 or j == 8):
             continue
-        rfl = trk.raw_body_flags[j]
-        rtk = trk.raw_body_last_ns[j]
-        if ((rfl & np.uint8(_TF_SEND)) != 0) and (rtk <= 0 or float(now_ns - rtk) * 1e-6 <= 50.0):
+        if (tick_fm & (1 << j)) != 0:
             s_ids2[n_cur] = 101 + j
             s_q4_2[n_cur, 0] = trk.raw_body_rot[j, 0]
             s_q4_2[n_cur, 1] = trk.raw_body_rot[j, 1]
@@ -632,7 +650,8 @@ def _step_hrg_njit(
 def _step_ahr_ingest_njit(
     ahr, otpe, trk: TrackerSoA, sd, pause_trk: bool,
     now_ns: int, f: int, is_6t: bool, skel_has_lh: bool, skel_has_rh: bool,
-    run_i64: np.ndarray, seam_addrs: np.ndarray, seam_ptrs: SeamPtrs,
+    tick_fm: int, run_i64: np.ndarray, seam_addrs: np.ndarray, seam_ptrs: SeamPtrs,
+    use_ps: bool,
 ) -> None:
     if ahr.u8[_AHR_U_EN] == 0 or ahr.u8[_AHR_U_PTRK] != 0 or pause_trk:
         ahr.u8[10] = 0
@@ -640,17 +659,13 @@ def _step_ahr_ingest_njit(
         ahr.i64[13] = 0
         ahr.i64[15] = 0
         return
-    hw = not is_6t
+    hip_l = (trk.flags[0] & np.uint8(_TF_SEND)) != 0
+    waist_l = (not is_6t) and ((trk.flags[1] & np.uint8(_TF_SEND)) != 0)
+    hw = hip_l and waist_l
+    pel_src = 0 if hip_l else (1 if waist_l else 0)
     hl = (not is_6t) and ((trk.flags[7] & np.uint8(_TF_SEND)) != 0) and ((trk.flags[7] & np.uint8(_TF_NEED_RST)) == 0)
     hr = (not is_6t) and ((trk.flags[8] & np.uint8(_TF_SEND)) != 0) and ((trk.flags[8] & np.uint8(_TF_NEED_RST)) == 0)
-    h_tk = trk.last_ns[_SL_HEAD]
-    h_fl = trk.flags[_SL_HEAD]
-    head_valid = (
-        ((h_fl & np.uint8(_TF_SEND)) != 0)
-        and ((h_fl & np.uint8(_TF_POS)) != 0)
-        and ((h_fl & np.uint8(_TF_ROT)) != 0)
-        and (h_tk <= 0 or float(now_ns - h_tk) * 1e-6 <= 50.0)
-    )
+    head_valid = (tick_fm & (1 << 10)) != 0
     if head_valid:
         ahr.nat_pq[0, 0] = trk.pos[_SL_HEAD, 0]
         ahr.nat_pq[0, 1] = trk.pos[_SL_HEAD, 1]
@@ -665,7 +680,7 @@ def _step_ahr_ingest_njit(
         if (s == 7 and not hl) or (s == 8 and not hr):
             ahr.b9[_AHR_B_PRES, s] = False
             continue
-        src = 0 if (s == 1 and not hw) else s
+        src = pel_src if (s == 0 or (s == 1 and not hw)) else s
         sfl = trk.flags[src]
         if (sfl & np.uint8(_TF_EXT6)) != 0:
             opt_mask |= 1 << s
@@ -677,8 +692,7 @@ def _step_ahr_ingest_njit(
         ahr.phys_q9[s, 0] = trk.phys_rot[src, 0]; ahr.phys_q9[s, 1] = trk.phys_rot[src, 1]
         ahr.phys_q9[s, 2] = trk.phys_rot[src, 2]; ahr.phys_q9[s, 3] = trk.phys_rot[src, 3]
         ahr.acc9[s, 0] = trk.acc[src, 0]; ahr.acc9[s, 1] = trk.acc[src, 1]; ahr.acc9[s, 2] = trk.acc[src, 2]
-        stk = trk.last_ns[src]
-        ahr.b9[_AHR_B_FRESH, s] = ((sfl & np.uint8(_TF_SEND)) != 0) and (stk <= 0 or float(now_ns - stk) * 1e-6 <= 50.0)
+        ahr.b9[_AHR_B_FRESH, s] = (tick_fm & (1 << src)) != 0
     ia = seam_ptrs.iargs
     fa = seam_ptrs.fargs
     bm_pre = (
@@ -713,24 +727,20 @@ def _step_ahr_ingest_njit(
         _call_seam(seam_addrs[_SEAM_SD], seam_ptrs.sd.ctypes.data, ia.ctypes.data, fa.ctypes.data)
     lh_pok = False; lh_rok = False; rh_pok = False; rh_rok = False
     if (fl & _AHR_FL_DO5) != 0:
-        if skel_has_lh:
-            lfl = trk.flags[_SL_LH]; ltk = trk.last_ns[_SL_LH]
-            if ((lfl & np.uint8(_TF_SEND)) != 0) and ((lfl & np.uint8(_TF_POS)) != 0) and (ltk <= 0 or float(now_ns - ltk) * 1e-6 <= 50.0):
-                lh_pok = True
-                ahr.nat_pq[1, 0] = trk.pos[_SL_LH, 0]; ahr.nat_pq[1, 1] = trk.pos[_SL_LH, 1]; ahr.nat_pq[1, 2] = trk.pos[_SL_LH, 2]
-                if (lfl & np.uint8(_TF_ROT)) != 0:
-                    lh_rok = True
-                    ahr.nat_pq[1, 3] = trk.rot[_SL_LH, 0]; ahr.nat_pq[1, 4] = trk.rot[_SL_LH, 1]
-                    ahr.nat_pq[1, 5] = trk.rot[_SL_LH, 2]; ahr.nat_pq[1, 6] = trk.rot[_SL_LH, 3]
-        if skel_has_rh:
-            rfl = trk.flags[_SL_RH]; rtk = trk.last_ns[_SL_RH]
-            if ((rfl & np.uint8(_TF_SEND)) != 0) and ((rfl & np.uint8(_TF_POS)) != 0) and (rtk <= 0 or float(now_ns - rtk) * 1e-6 <= 50.0):
-                rh_pok = True
-                ahr.nat_pq[2, 0] = trk.pos[_SL_RH, 0]; ahr.nat_pq[2, 1] = trk.pos[_SL_RH, 1]; ahr.nat_pq[2, 2] = trk.pos[_SL_RH, 2]
-                if (rfl & np.uint8(_TF_ROT)) != 0:
-                    rh_rok = True
-                    ahr.nat_pq[2, 3] = trk.rot[_SL_RH, 0]; ahr.nat_pq[2, 4] = trk.rot[_SL_RH, 1]
-                    ahr.nat_pq[2, 5] = trk.rot[_SL_RH, 2]; ahr.nat_pq[2, 6] = trk.rot[_SL_RH, 3]
+        if skel_has_lh and ((tick_fm & (1 << 12)) != 0):
+            lh_pok = True
+            ahr.nat_pq[1, 0] = trk.pos[_SL_LH, 0]; ahr.nat_pq[1, 1] = trk.pos[_SL_LH, 1]; ahr.nat_pq[1, 2] = trk.pos[_SL_LH, 2]
+            if (trk.flags[_SL_LH] & np.uint8(_TF_ROT)) != 0:
+                lh_rok = True
+                ahr.nat_pq[1, 3] = trk.rot[_SL_LH, 0]; ahr.nat_pq[1, 4] = trk.rot[_SL_LH, 1]
+                ahr.nat_pq[1, 5] = trk.rot[_SL_LH, 2]; ahr.nat_pq[1, 6] = trk.rot[_SL_LH, 3]
+        if skel_has_rh and ((tick_fm & (1 << 13)) != 0):
+            rh_pok = True
+            ahr.nat_pq[2, 0] = trk.pos[_SL_RH, 0]; ahr.nat_pq[2, 1] = trk.pos[_SL_RH, 1]; ahr.nat_pq[2, 2] = trk.pos[_SL_RH, 2]
+            if (trk.flags[_SL_RH] & np.uint8(_TF_ROT)) != 0:
+                rh_rok = True
+                ahr.nat_pq[2, 3] = trk.rot[_SL_RH, 0]; ahr.nat_pq[2, 4] = trk.rot[_SL_RH, 1]
+                ahr.nat_pq[2, 5] = trk.rot[_SL_RH, 2]; ahr.nat_pq[2, 6] = trk.rot[_SL_RH, 3]
     svf_v = otpe.i64[_OT_I_SVFV] != 0
     l25 = ahr.i64[_AHR_I_L25]
     do25 = svf_v and (l25 == 0 or (now_ns - l25) >= 39_000_000)
@@ -739,7 +749,7 @@ def _step_ahr_ingest_njit(
         for s in range(9):
             if (s == 7 and not hl) or (s == 8 and not hr):
                 continue
-            src = 0 if (s == 1 and not hw) else s
+            src = pel_src if (s == 0 or (s == 1 and not hw)) else s
             if (trk.flags[src] & np.uint8(_TF_POL_OK)) == 0:
                 untr |= 1 << s
     bm_post = (
@@ -752,6 +762,7 @@ def _step_ahr_ingest_njit(
         | (64 if rh_rok else 0)
         | (128 if svf_v else 0)
         | (256 if (otpe.i64[_OT_I_COMV] != 0) else 0)
+        | (512 if use_ps else 0)
     )
     ia[0] = _AHR_OP_INGEST_POST
     ia[1] = fl
@@ -772,7 +783,9 @@ def _step_ahr_ingest_njit(
 def _step_om_ingest_njit(
     om, trk: TrackerSoA, otpe, k9, pause_trk: bool,
     ahr_flags: np.ndarray, now_ns: int, is_6t: bool,
+    tick_age12: np.ndarray, tick_fm: int,
     seam_addrs: np.ndarray, seam_ptrs: SeamPtrs,
+    use_ps: bool,
 ) -> None:
     if om.u8[_OM_U_EN] == 0:
         return
@@ -784,17 +797,19 @@ def _step_om_ingest_njit(
         return
     if (trk.flags[_SL_HEAD] & np.uint8(_TF_SEND)) == 0:
         return
-    hw = not is_6t
-    for s in (0, 2, 3, 4, 5, 6):
+    hip_l = (trk.flags[0] & np.uint8(_TF_SEND)) != 0
+    waist_l = (not is_6t) and ((trk.flags[1] & np.uint8(_TF_SEND)) != 0)
+    if (not hip_l) and (not waist_l):
+        return
+    hw = hip_l and waist_l
+    pel_src = 0 if hip_l else 1
+    for s in (2, 3, 4, 5, 6):
         if (trk.flags[s] & np.uint8(_TF_SEND)) == 0:
             return
-    if hw and (trk.flags[1] & np.uint8(_TF_SEND)) == 0:
-        return
     now_s = float(now_ns) * 1e-9
     if (not math.isfinite(now_s)) or (om.gi[_OM_GI_HAS_ST] != 0 and -0.5 <= (now_s - om.gf[_OM_GF_LAST]) < _OM_DT_MIN):
         return
-    htk = trk.last_ns[_SL_HEAD]
-    hv = ((trk.flags[_SL_HEAD] & np.uint8(_TF_POS)) != 0) and ((trk.flags[_SL_HEAD] & np.uint8(_TF_ROT)) != 0) and (htk <= 0 or float(now_ns - htk) * 1e-6 <= 50.0)
+    hv = (tick_fm & (1 << 10)) != 0
     om.s_hp[0] = trk.pos[_SL_HEAD, 0]; om.s_hp[1] = trk.pos[_SL_HEAD, 1]; om.s_hp[2] = trk.pos[_SL_HEAD, 2]
     om.s_hr[0] = trk.rot[_SL_HEAD, 1]; om.s_hr[1] = trk.rot[_SL_HEAD, 2]; om.s_hr[2] = trk.rot[_SL_HEAD, 3]; om.s_hr[3] = trk.rot[_SL_HEAD, 0]
     for s in range(7):
@@ -804,20 +819,19 @@ def _step_om_ingest_njit(
             om.s_br[4] = 0.0; om.s_br[5] = 0.0; om.s_br[6] = 0.0; om.s_br[7] = 1.0
             om.s_ba[3] = 0.0; om.s_ba[4] = 0.0; om.s_ba[5] = 0.0
             continue
-        sfl = trk.flags[s]
+        src = pel_src if s == 0 else s
+        sfl = trk.flags[src]
         opt = (sfl & np.uint8(_TF_EXT6)) != 0
         acc_t = (not opt) and ((sfl & np.uint8(_TF_ACC)) != 0) and ((sfl & np.uint8(_TF_POL_OK)) != 0)
         om.s_opt[s] = np.int8(1 if opt else 0)
         om.s_acc_t[s] = np.int8(1 if acc_t else 0)
         om.s_max_age[s] = 50.0
-        ldt = trk.last_ns[s]
-        age = float(now_ns - ldt) * 1e-6 if (ldt > 0 and now_ns > ldt) else 0.0
-        om.s_bag[s] = age
-        om.s_bv[s] = ((sfl & np.uint8(_TF_SEND)) != 0) and ((sfl & np.uint8(_TF_ROT)) != 0) and (age <= 50.0)
-        om.s_br[s * 4] = trk.phys_rot[s, 1]; om.s_br[s * 4 + 1] = trk.phys_rot[s, 2]
-        om.s_br[s * 4 + 2] = trk.phys_rot[s, 3]; om.s_br[s * 4 + 3] = trk.phys_rot[s, 0]
+        om.s_bag[s] = tick_age12[src]
+        om.s_bv[s] = ((sfl & np.uint8(_TF_ROT)) != 0) and ((tick_fm & (1 << src)) != 0)
+        om.s_br[s * 4] = trk.phys_rot[src, 1]; om.s_br[s * 4 + 1] = trk.phys_rot[src, 2]
+        om.s_br[s * 4 + 2] = trk.phys_rot[src, 3]; om.s_br[s * 4 + 3] = trk.phys_rot[src, 0]
         if acc_t:
-            om.s_ba[s * 3] = trk.acc[s, 0]; om.s_ba[s * 3 + 1] = trk.acc[s, 1]; om.s_ba[s * 3 + 2] = trk.acc[s, 2]
+            om.s_ba[s * 3] = trk.acc[src, 0]; om.s_ba[s * 3 + 1] = trk.acc[src, 1]; om.s_ba[s * 3 + 2] = trk.acc[src, 2]
         else:
             om.s_ba[s * 3] = 0.0; om.s_ba[s * 3 + 1] = 0.0; om.s_ba[s * 3 + 2] = 0.0
     eh = _otpe_exp_eye_s(otpe)
@@ -849,7 +863,8 @@ def _step_om_ingest_njit(
         | (64 if k9_on else 0)
         | (128 if otpe_on else 0)
         | (256 if hv else 0)
-        | (512 if is_6t else 0)
+        | (512 if (not hw) else 0)
+        | (1024 if use_ps else 0)
     )
     ia[0] = _OM_OP_SYNC_INGEST
     ia[1] = bm
@@ -862,9 +877,12 @@ def _step_om_ingest_njit(
 @_njit(nogil=True, cache=True)
 def _step_bg_ingest_njit(
     trk: TrackerSoA, bg, pause_trk: bool, otpe_clean: bool, sb: SlimebinArrays,
-    now_ns: int, is_6t: bool, seam_addrs: np.ndarray, seam_ptrs: SeamPtrs,
+    now_ns: int, is_6t: bool, tick_fm: int, seam_addrs: np.ndarray, seam_ptrs: SeamPtrs,
 ) -> None:
-    hw = not is_6t
+    hip_l = (trk.flags[0] & np.uint8(_TF_SEND)) != 0
+    waist_l = (not is_6t) and ((trk.flags[1] & np.uint8(_TF_SEND)) != 0)
+    hw = hip_l and waist_l
+    pel_src = 0 if hip_l else (1 if waist_l else 0)
     hl = (not is_6t) and ((trk.flags[7] & np.uint8(_TF_SEND)) != 0) and ((trk.flags[7] & np.uint8(_TF_NEED_RST)) == 0)
     hr = (not is_6t) and ((trk.flags[8] & np.uint8(_TF_SEND)) != 0) and ((trk.flags[8] & np.uint8(_TF_NEED_RST)) == 0)
     fresh9 = bg.input_fresh
@@ -872,8 +890,8 @@ def _step_bg_ingest_njit(
     aw9 = bg.input_acc
     opt_m = 0
     for s in range(9):
-        if s == 1 and not hw:
-            src = 0
+        if s == 0 or (s == 1 and not hw):
+            src = pel_src
         elif (s == 7 and not hl) or (s == 8 and not hr):
             src = 2
         else:
@@ -884,29 +902,17 @@ def _step_bg_ingest_njit(
         pq9[s, 0] = trk.phys_rot[src, 0]; pq9[s, 1] = trk.phys_rot[src, 1]
         pq9[s, 2] = trk.phys_rot[src, 2]; pq9[s, 3] = trk.phys_rot[src, 3]
         aw9[s, 0] = trk.acc[src, 0]; aw9[s, 1] = trk.acc[src, 1]; aw9[s, 2] = trk.acc[src, 2]
-        ldt = trk.last_ns[src]
-        age = float(now_ns - ldt) * 1e-6 if (ldt > 0 and now_ns > ldt) else 0.0
-        fresh9[s] = np.uint8(1 if (((sfl & np.uint8(_TF_SEND)) != 0) and ((sfl & np.uint8(_TF_ROT)) != 0) and age <= 50.0) else 0)
-    htk = trk.last_ns[_SL_HEAD]
-    hage = float(now_ns - htk) * 1e-6 if (htk > 0 and now_ns > htk) else 0.0
-    nat_ok = ((trk.flags[_SL_HEAD] & np.uint8(_TF_SEND)) != 0) and ((trk.flags[_SL_HEAD] & np.uint8(_TF_POS)) != 0) and ((trk.flags[_SL_HEAD] & np.uint8(_TF_ROT)) != 0) and hage <= 50.0
-    lh_ok = False
-    if sb.has_hand_l[0] != 0:
-        ltk = trk.last_ns[_SL_LH]
-        lage = float(now_ns - ltk) * 1e-6 if (ltk > 0 and now_ns > ltk) else 0.0
-        lh_ok = ((trk.flags[_SL_LH] & np.uint8(_TF_SEND)) != 0) and ((trk.flags[_SL_LH] & np.uint8(_TF_POS)) != 0) and lage <= 50.0
-    rh_ok = False
-    if sb.has_hand_r[0] != 0:
-        rtk = trk.last_ns[_SL_RH]
-        rage = float(now_ns - rtk) * 1e-6 if (rtk > 0 and now_ns > rtk) else 0.0
-        rh_ok = ((trk.flags[_SL_RH] & np.uint8(_TF_SEND)) != 0) and ((trk.flags[_SL_RH] & np.uint8(_TF_POS)) != 0) and rage <= 50.0
+        fresh9[s] = np.uint8(1 if (((sfl & np.uint8(_TF_ROT)) != 0) and ((tick_fm & (1 << src)) != 0)) else 0)
+    nat_ok = (tick_fm & (1 << 10)) != 0
+    lh_ok = (sb.has_hand_l[0] != 0) and ((tick_fm & (1 << 12)) != 0)
+    rh_ok = (sb.has_hand_r[0] != 0) and ((tick_fm & (1 << 13)) != 0)
     ia = seam_ptrs.iargs
     fa = seam_ptrs.fargs
     bm = (
         (1 if nat_ok else 0)
         | (2 if lh_ok else 0)
         | (4 if rh_ok else 0)
-        | (8 if is_6t else 0)
+        | (8 if (not hw) else 0)
         | (16 if hl else 0)
         | (32 if hr else 0)
         | (64 if pause_trk else 0)
@@ -922,17 +928,15 @@ def _step_bg_ingest_njit(
 @_njit(nogil=True, cache=True)
 def _step_shift_njit(
     sh: ShiftDetectorState, trk: TrackerSoA, pause_trk: bool, g_blk: bool, now_ns: int,
-    is_6t: bool,
+    is_6t: bool, tick_age12: np.ndarray, tick_fm: int,
 ) -> None:
     if sh.u8[_SH_U_EN] == 0 or sh.si[_SH_SI_DET] != 0 or sh.si[_SH_SI_DISM] != 0:
         return
-    hfl = trk.flags[_SL_HEAD]
-    h_ok = ((hfl & np.uint8(_TF_SEND)) != 0) and ((hfl & np.uint8(_TF_POS)) != 0) and ((hfl & np.uint8(_TF_ROT)) != 0)
+    h_ok = (tick_fm & (1 << 9)) != 0
     if sh.u8[_SH_U_PAUSED] != 0 or pause_trk or g_blk or (not h_ok):
         _sh_flush_njit(sh)
         return
-    htk = trk.last_ns[_SL_HEAD]
-    h_age = max(0.0, float(now_ns - htk) * 1e-6) if htk > 0 else 0.0
+    h_age = tick_age12[9]
     if h_age > 100.0:
         _sh_flush_njit(sh)
         return
@@ -941,7 +945,7 @@ def _step_shift_njit(
         return
     sh.hp[0] = trk.pos[_SL_HEAD, 0]; sh.hp[1] = trk.pos[_SL_HEAD, 1]; sh.hp[2] = trk.pos[_SL_HEAD, 2]
     sh.hr[0] = trk.rot[_SL_HEAD, 0]; sh.hr[1] = trk.rot[_SL_HEAD, 1]; sh.hr[2] = trk.rot[_SL_HEAD, 2]; sh.hr[3] = trk.rot[_SL_HEAD, 3]
-    hw = not is_6t
+    hw = (not is_6t) and ((trk.flags[0] & np.uint8(_TF_SEND)) != 0) and ((trk.flags[1] & np.uint8(_TF_SEND)) != 0)
     for k in range(7):
         if k == 1 and not hw:
             sh.bv[1] = np.uint8(0); sh.ba[1] = 1e9
@@ -950,8 +954,7 @@ def _step_shift_njit(
         if ((sfl & np.uint8(_TF_SEND)) == 0) or ((sfl & np.uint8(_TF_ROT)) == 0) or ((sfl & np.uint8(_TF_POL_OK)) == 0) or ((sfl & np.uint8(_TF_NEED_RST)) != 0) or ((sfl & np.uint8(_TF_EXT6)) != 0):
             sh.bv[k] = np.uint8(0); sh.ba[k] = 1e9
             continue
-        tk = trk.last_ns[k]
-        age = max(0.0, float(now_ns - tk) * 1e-6) if tk > 0 else 0.0
+        age = tick_age12[k]
         if age > 100.0:
             sh.bv[k] = np.uint8(0); sh.ba[k] = 1e9
             continue
@@ -977,16 +980,14 @@ def _swap_packet_quat_njit(raw: np.ndarray, out: np.ndarray) -> None:
 @_njit(nogil=True, cache=True)
 def _step_swap_ingest_njit(
     sw: LiveSwapState, trk: TrackerSoA, sb: SlimebinArrays, frame: int, now_ns: int, is_6t: bool,
-    async_swap: bool,
+    async_swap: bool, tick_fm: int,
 ) -> None:
     last_sk = sw.i64[_SW_I_LAST]
     if last_sk != 0 and (now_ns - last_sk) < sw.i64[_SW_I_MINDT]:
         return
-    htk = trk.last_ns[_SL_HEAD]
-    hfl = trk.flags[_SL_HEAD]
-    h_ok = ((hfl & np.uint8(_TF_SEND)) != 0) and ((hfl & np.uint8(_TF_POS)) != 0) and ((hfl & np.uint8(_TF_ROT)) != 0)
-    if (not h_ok) or (htk != 0 and (now_ns - htk) > 100_000_000):
+    if (tick_fm & (1 << 11)) == 0:
         return
+    htk = trk.last_ns[_SL_HEAD]
     iv = sw.input_valid
     ip = sw.input_pol_ok
     _swap_packet_quat_njit(sb.nat_rot[frame, 0], sw.input_hmd_quat)
@@ -1010,8 +1011,8 @@ def _step_swap_ingest_njit(
                     _swap_packet_quat_njit(sb.imu_adj_q[frame, k], quats[k])
                 for j in range(3):
                     accel[k, j] = np.float32(trk.acc[k, j])
-    hl = (sb.has_hand_l[0] != 0) and ((trk.flags[_SL_LH] & np.uint8(_TF_SEND)) != 0) and ((trk.flags[_SL_LH] & np.uint8(_TF_POS)) != 0) and (trk.last_ns[_SL_LH] <= 0 or now_ns - trk.last_ns[_SL_LH] <= 50_000_000)
-    hr = (sb.has_hand_r[0] != 0) and ((trk.flags[_SL_RH] & np.uint8(_TF_SEND)) != 0) and ((trk.flags[_SL_RH] & np.uint8(_TF_POS)) != 0) and (trk.last_ns[_SL_RH] <= 0 or now_ns - trk.last_ns[_SL_RH] <= 50_000_000)
+    hl = (sb.has_hand_l[0] != 0) and ((tick_fm & (1 << 12)) != 0)
+    hr = (sb.has_hand_r[0] != 0) and ((tick_fm & (1 << 13)) != 0)
     _sw_ingest_njit(
         sw, now_ns, True, htk, trk.pos[_SL_HEAD], sw.input_hmd_quat,
         iv, ip, trk.last_ns, _SWAP_HARD_AGE_MS, quats, accel,
@@ -1025,7 +1026,8 @@ def _apply_heading_mount_njit(
     skel: SkeletonState, trk: TrackerSoA, seam_addrs: np.ndarray, seam_ptrs: SeamPtrs,
 ) -> tuple:
     pm = skel.pos_slot_map
-    hw = skel.u8[_SK_U_SEP_W] != 0
+    hi_sl = pm[6]; wa_sl = pm[5]
+    hw = (hi_sl >= 0 and (trk.flags[hi_sl] & np.uint8(_TF_SEND)) != 0) and (wa_sl >= 0 and (trk.flags[wa_sl] & np.uint8(_TF_SEND)) != 0)
     ext_k = skel.toggles[2] != 0
     l_ctrl = skel.u8[_SK_U_LCTRL] != 0
     r_ctrl = skel.u8[_SK_U_RCTRL] != 0
@@ -1074,7 +1076,7 @@ def _apply_heading_mount_njit(
             pres_m |= bit
             if tp <= 10 and ((trk.flags[sl] & np.uint8(_TF_EXT6)) != 0):
                 opt_m |= bit
-    bm_om = (2 if ext_k else 0) | (4 if l_ctrl else 0) | (8 if r_ctrl else 0)
+    bm_om = (2 if ext_k else 0) | (4 if l_ctrl else 0) | (8 if r_ctrl else 0) | (16 if hw else 0) | 32
     ia[0] = _OM_OP_APPLY_DOWN
     ia[1] = bm_om
     ia[2] = pres_m
@@ -1085,9 +1087,9 @@ def _apply_heading_mount_njit(
 
 @_njit(nogil=True, cache=True)
 def _step_k9_pose_njit(
-    skel: SkeletonState, trk: TrackerSoA, k9, om, now_ns: int, stab: bool,
-    pres_m: int, ext_k: bool, l_ctrl: bool, r_ctrl: bool, ah_live: bool, applied_rad: np.ndarray,
-    edge8_green: bool, seam_addrs: np.ndarray, seam_ptrs: SeamPtrs,
+    skel: SkeletonState, trk: TrackerSoA, k9, now_ns: int, stab: bool,
+    pres_m: int, ext_k: bool, l_ctrl: bool, r_ctrl: bool, eff_live: bool, eff_yaw9: np.ndarray,
+    edge8_green: bool, tick_fm: int, seam_addrs: np.ndarray, seam_ptrs: SeamPtrs,
 ) -> bool:
     pm = skel.pos_slot_map
     ia = seam_ptrs.iargs
@@ -1096,15 +1098,20 @@ def _step_k9_pose_njit(
         ia[0] = _OM_OP_COPY_SC7
         ia[1] = 0
         om_m = int(_call_seam(seam_addrs[_SEAM_OM], seam_ptrs.om.ctypes.data, ia.ctypes.data, fa.ctypes.data))
-        htk = trk.last_ns[_SL_HEAD]
-        h_ok = ((trk.flags[_SL_HEAD] & np.uint8(_TF_SEND)) != 0) and ((trk.flags[_SL_HEAD] & np.uint8(_TF_POS)) != 0) and ((trk.flags[_SL_HEAD] & np.uint8(_TF_ROT)) != 0)
-        h_fr = h_ok and (htk <= 0 or float(now_ns - htk) * 1e-6 <= 50.0)
+        h_ok = (tick_fm & (1 << 9)) != 0
+        h_fr = (tick_fm & (1 << 10)) != 0
         for s in range(9):
             sl = -1
             if s == 0:
-                sl = pm[6] if pm[6] >= 0 else pm[5]
+                hi_s = pm[6]; wa_s = pm[5]
+                hi_lv = hi_s if (hi_s >= 0 and (trk.flags[hi_s] & np.uint8(_TF_SEND)) != 0) else -1
+                wa_lv = wa_s if (wa_s >= 0 and (trk.flags[wa_s] & np.uint8(_TF_SEND)) != 0) else -1
+                sl = hi_lv if hi_lv >= 0 else (wa_lv if wa_lv >= 0 else (hi_s if hi_s >= 0 else wa_s))
             elif s == 1:
-                sl = pm[5] if (pm[6] >= 0 and pm[5] >= 0) else -1
+                hi_s = pm[6]; wa_s = pm[5]
+                hi_lv = hi_s if (hi_s >= 0 and (trk.flags[hi_s] & np.uint8(_TF_SEND)) != 0) else -1
+                wa_lv = wa_s if (wa_s >= 0 and (trk.flags[wa_s] & np.uint8(_TF_SEND)) != 0) else -1
+                sl = wa_lv if (hi_lv >= 0 and wa_lv >= 0) else -1
             elif s == 2:
                 sl = pm[4] if pm[4] >= 0 else pm[3]
             elif s == 3:
@@ -1138,23 +1145,36 @@ def _step_k9_pose_njit(
                 k9.in_flags[_K9_SF_AT, s] = (sfl & np.uint8(_TF_POL_OK)) != 0
                 k9.in_flags[_K9_SF_HDISP, s] = True
                 k9.in_last_ns[s] = trk.last_ns[sl]
-                k9.in_f9[0, s] = 20.0
-                k9.in_f9[1, s] = 50.0
+                k9.in_f9[0, s] = _trk_soft_age_ms(trk, sl)
+                k9.in_f9[1, s] = _trk_hard_age_ms(trk, sl)
                 k9.in_q[0, s, 0] = trk.phys_rot[sl, 0]; k9.in_q[0, s, 1] = trk.phys_rot[sl, 1]
                 k9.in_q[0, s, 2] = trk.phys_rot[sl, 2]; k9.in_q[0, s, 3] = trk.phys_rot[sl, 3]
                 k9.in_q[1, s, 0] = trk.rot[sl, 0]; k9.in_q[1, s, 1] = trk.rot[sl, 1]
                 k9.in_q[1, s, 2] = trk.rot[sl, 2]; k9.in_q[1, s, 3] = trk.rot[sl, 3]
                 k9.in_acc[s * 3] = trk.acc[sl, 0]; k9.in_acc[s * 3 + 1] = trk.acc[sl, 1]; k9.in_acc[s * 3 + 2] = trk.acc[sl, 2]
-        eff_live = ah_live
-        om_en = om.u8[_OM_U_EN] != 0
+        imu_max_nom_dt = 0.0
+        for s in range(7):
+            if s == 1 and (not k9.in_flags[_K9_SF_PRES, 1]):
+                continue
+            if k9.in_flags[_K9_SF_SEND, s] and (not k9.in_flags[_K9_SF_OPT, s]):
+                if s == 0:
+                    hi_s = pm[6]; wa_s = pm[5]
+                    hi_lv = hi_s if (hi_s >= 0 and (trk.flags[hi_s] & np.uint8(_TF_SEND)) != 0) else -1
+                    wa_lv = wa_s if (wa_s >= 0 and (trk.flags[wa_s] & np.uint8(_TF_SEND)) != 0) else -1
+                    sl_t = hi_lv if hi_lv >= 0 else (wa_lv if wa_lv >= 0 else (hi_s if hi_s >= 0 else wa_s))
+                elif s == 1:
+                    sl_t = pm[5]
+                elif s == 2:
+                    sl_t = pm[4] if pm[4] >= 0 else pm[3]
+                else:
+                    sl_t = pm[7 + (s - 3)]
+                if sl_t >= 0:
+                    ndt_s = trk.nom_dt_ms[sl_t] * 1e-3
+                    if ndt_s > imu_max_nom_dt:
+                        imu_max_nom_dt = ndt_s
+        k9.f64[_K9_F_IMU_DT] = imu_max_nom_dt
         for s in range(9):
-            v = applied_rad[s] if ah_live else 0.0
-            if s < 7 and om_en and om.si[s, _OM_SI_OPT] == 0:
-                yc = om.sf[s, _OM_SF_YAW_COMP]
-                if abs(yc) > 1e-5:
-                    v += yc
-                    eff_live = True
-            k9.in_f9[2, s] = v
+            k9.in_f9[2, s] = eff_yaw9[s]
         bm_k9 = (
             (2 if h_ok else 0)
             | (4 if h_fr else 0)
@@ -1179,8 +1199,9 @@ def _step_k9_pose_njit(
 
 @_njit(nogil=True, cache=True)
 def _recompute_pose_njit(
-    skel: SkeletonState, trk: TrackerSoA, ahr, k9, om,
-    use_ah: bool, ah_ok: bool, om_ok: bool, damped: bool,
+    skel: SkeletonState, trk: TrackerSoA, ahr, k9,
+    use_ah: bool, ah_live: bool, ah_ok: bool, om_ok: bool, damped: bool,
+    eff_yaw9: np.ndarray, om_yc7: np.ndarray, om_yc_nz: bool,
     seam_addrs: np.ndarray, seam_ptrs: SeamPtrs,
 ) -> None:
     if ah_ok or om_ok or damped:
@@ -1196,17 +1217,19 @@ def _recompute_pose_njit(
             ia[0] = _OM_OP_COPY_SC7
             ia[1] = 1
             om_m2 = int(_call_seam(seam_addrs[_SEAM_OM], seam_ptrs.om.ctypes.data, ia.ctypes.data, fa.ctypes.data))
-        hw = skel.u8[_SK_U_SEP_W] != 0
-        om_en = om.u8[_OM_U_EN] != 0
-        om_yc_nz = False
+        pm = skel.pos_slot_map
+        hi_sl = pm[6]; wa_sl = pm[5]
+        hw = (hi_sl >= 0 and (trk.flags[hi_sl] & np.uint8(_TF_SEND)) != 0) and (wa_sl >= 0 and (trk.flags[wa_sl] & np.uint8(_TF_SEND)) != 0)
+        same_ah = use_ah == ah_live
         for i in range(7):
             s = 0 if (i == 1 and not hw) else i
-            rad = ahr.applied_rad[s] if use_ah else 0.0
-            if om_en and om.si[s, _OM_SI_OPT] == 0:
-                yc = om.sf[s, _OM_SF_YAW_COMP]
-                if abs(yc) > 1e-5:
+            if same_ah:
+                rad = eff_yaw9[s]
+            else:
+                rad = ahr.applied_rad[s] if use_ah else 0.0
+                yc = om_yc7[s]
+                if yc != 0.0:
                     rad += yc
-                    om_yc_nz = True
             if rad != 0.0:
                 ahr.down_w7[i] = math.cos(0.5 * rad)
                 ahr.down_y7[i] = math.sin(0.5 * rad)
@@ -1220,8 +1243,9 @@ def _recompute_pose_njit(
 
 @_njit(nogil=True, cache=True)
 def _step_spine_pose_njit(
-    skel: SkeletonState, trk: TrackerSoA, sp: SpineState, k9, om, now_ns: int, enforce_c: bool,
-    is_lost: bool, off_head: bool, standing: float, ah_live: bool, applied_rad: np.ndarray,
+    skel: SkeletonState, trk: TrackerSoA, sp: SpineState, k9, now_ns: int, enforce_c: bool,
+    is_lost: bool, off_head: bool, standing: float, eff_yaw9: np.ndarray, eff_rad7: np.ndarray,
+    tick_fm: int, use_ps: bool, ps_y_stand: float, ps_y_valid: bool,
 ) -> None:
     if sp.u8[_SP_U_EN] == 0 or sp.u8[_SP_U_PAUSED] != 0:
         sp.u8[_SP_U_ACT] = np.uint8(0)
@@ -1230,7 +1254,7 @@ def _step_spine_pose_njit(
         _spine_hold_inactive_njit(sp)
         return
     pm = skel.pos_slot_map
-    hd_ok = (int(trk.flags[_SL_HEAD]) & (_TF_SEND | _TF_POS | _TF_ROT)) == (_TF_SEND | _TF_POS | _TF_ROT)
+    hd_ok = (tick_fm & (1 << 9)) != 0
     hi_sl = int(pm[6])
     if hi_sl >= 0 and (int(trk.flags[hi_sl]) & _TF_SEND) == 0:
         hi_sl = -1
@@ -1266,8 +1290,6 @@ def _step_spine_pose_njit(
         return
     hw = (hi_sl >= 0) and (wa_sl >= 0)
     qb7 = sp.input_quats
-    eff_rad = np.empty(7, dtype=np.float64)
-    om_en = om.u8[_OM_U_EN] != 0
     k9_dm = 0
     src_slots = (pel_sl, w_eff_sl, ch_eff_sl, lth_sl, rth_sl, lsh_sl, rsh_sl)
     for idx in range(7):
@@ -1277,12 +1299,7 @@ def _step_spine_pose_njit(
             k9_dm |= 1 << sl
         qb7[idx, 0] = trk.rot[src, 0]; qb7[idx, 1] = trk.rot[src, 1]
         qb7[idx, 2] = trk.rot[src, 2]; qb7[idx, 3] = trk.rot[src, 3]
-        v = applied_rad[sl] if ah_live else 0.0
-        if om_en and om.si[sl, _OM_SI_OPT] == 0:
-            yc = om.sf[sl, _OM_SF_YAW_COMP]
-            if abs(yc) > 1e-5:
-                v += yc
-        eff_rad[idx] = v
+        eff_rad7[idx] = eff_yaw9[sl]
     arm_m = (
         (1 if pm[19] >= 0 else 0)
         | (2 if pm[15] >= 0 else 0)
@@ -1305,13 +1322,14 @@ def _step_spine_pose_njit(
     mod = _spine_update_njit(
         sp, now_ns, False, False, True,
         has_hip_t, has_waist_t, ded_nk, ded_uc,
-        trk.pos[_SL_HEAD], trk.rot[_SL_HEAD], qb7, k9_dm, k9.eff_q, eff_rad,
+        trk.pos[_SL_HEAD], trk.rot[_SL_HEAD], qb7, k9_dm, k9.eff_q, eff_rad7,
         off_head, standing,
         skel.bone_len, skel.bone_local_rot, skel.bone_rot_offset, skel.bone_global_rot,
         skel.bone_head, skel.bone_tail, skel.bone_local_pos,
         skel.bone_order, n_head_b, skel.bone_parent, skel.bone_attach,
         skel.pre_spine_rot, skel.pre_arm_rot, enforce_c,
         pre_sp_s, pre_arm_m, arm_m,
+        use_ps, ps_y_stand, ps_y_valid,
     )
     if mod and enforce_c:
         skel.u8[_SK_U_PRE_SP] = np.uint8(0)
@@ -1430,7 +1448,7 @@ def _summarize_yaw_njit(
 
 @_njit(nogil=True, cache=True)
 def _write_pose_njit(
-    skel: SkeletonState, otpe, ahr, om, out: LivePoseOutArrays, oi: int, f: int,
+    skel: SkeletonState, otpe, ahr, om_yc7: np.ndarray, out: LivePoseOutArrays, oi: int, f: int,
     rc: int, t_s: float, n_green: int, leg_blend: float, run_i64: np.ndarray,
     seam_addrs: np.ndarray, seam_ptrs: SeamPtrs,
 ) -> None:
@@ -1443,12 +1461,11 @@ def _write_pose_njit(
     fa = seam_ptrs.fargs
     ia[0] = _AHR_OP_COMB_TGT_9
     _call_seam(seam_addrs[_SEAM_AHR], seam_ptrs.ahr.ctypes.data, ia.ctypes.data, fa.ctypes.data)
-    om_en = om.u8[_OM_U_EN] != 0
     for k in range(9):
         app_deg = ahr.applied_deg[k]
-        if k < 7 and om_en and om.si[k, _OM_SI_OPT] == 0:
-            yc = om.sf[k, _OM_SF_YAW_COMP]
-            if abs(yc) > 1e-5:
+        if k < 7:
+            yc = om_yc7[k]
+            if yc != 0.0:
                 app_deg = _wrap_deg_s(app_deg + yc * RAD_TO_DEG)
         out.applied_yaw_deg[oi, k] = np.float32(app_deg)
         out.target_yaw_deg[oi, k] = np.float32(fa[k])
@@ -1559,6 +1576,7 @@ def step_chunk_njit(
     trk: TrackerSoA, skel: SkeletonState, sa: StayAlignedState, lt: LegTweaksState, otpe,
     sd, ahr, k9, om, sp: SpineState,
     hrg: HmdRecenterState, sh: ShiftDetectorState, sw: LiveSwapState, bg,
+    feb: FrontEndBusState, ps: PostureState,
     sb: SlimebinArrays, out: LivePoseOutArrays, f_start: int, f_end: int, stride: int,
     cfg_i64: np.ndarray, cfg_f64: np.ndarray, run_i64: np.ndarray, run_f64: np.ndarray,
     trace_f64: np.ndarray, trace_i64: np.ndarray,
@@ -1584,6 +1602,11 @@ def step_chunk_njit(
     a_world = run_f64[RUN_F_AWORLD_BASE : RUN_F_AWORLD_BASE + 27]
     r_adj = run_f64[RUN_F_RADJ_BASE : RUN_F_RADJ_BASE + 81]
     age9 = run_f64[RUN_F_AGE9_BASE : RUN_F_AGE9_BASE + 9]
+    eff_yaw9 = run_f64[RUN_F_EFF_YAW9_BASE : RUN_F_EFF_YAW9_BASE + 9]
+    eff_rad7 = run_f64[RUN_F_EFF_YAW7_BASE : RUN_F_EFF_YAW7_BASE + 7]
+    om_yc7 = run_f64[RUN_F_OM_YC7_BASE : RUN_F_OM_YC7_BASE + 7]
+    tick_age12 = run_f64[RUN_F_TICK_AGE12_BASE : RUN_F_TICK_AGE12_BASE + 12]
+    max_age9 = run_f64[RUN_F_MAX_AGE9_BASE : RUN_F_MAX_AGE9_BASE + 9]
     ia = seam_ptrs.iargs
     fa = seam_ptrs.fargs
 
@@ -1621,16 +1644,20 @@ def step_chunk_njit(
             if lt_en and 0.0 < dt_s < 0.25:
                 lt.f64[_LT_F_DT_OVR] = np.float64(np.float32(dt_s))
             hmd_age = _feed_frame_njit(trk, sb, f, now_ns, flags, rc, is_6t, cos_psi, sin_psi, a_world, r_adj, age9)
+            tick_fm = _fill_tick_fresh_njit(trk, now_ns, tick_age12)
+            run_i64[RUN_I_TICK_FRESH_MASK] = tick_fm
             run_f64[RUN_F_CUR_HMD_AGE] = hmd_age
             run_i64[RUN_I_FEED_CALLS] += 1
             if run_sa:
                 _sa_step_njit(sa, trk, skel, 0, dt_s)
             was_stab = hrg.u8[_HRG_U_STAB] != 0
-            rec_ev = _step_hrg_njit(hrg, trk, out, f, now_ns, t_s, is_6t, run_i64, run_f64)
+            rec_ev = _step_hrg_njit(hrg, trk, out, f, now_ns, t_s, is_6t, tick_fm, run_i64, run_f64)
             if rec_ev == 1:
                 if bg_en and run_i64[RUN_I_BG_IN_FLIGHT] != 0:
                     run_i64[RUN_I_RESUME_PHASE] = PHASE_POST_RECENTER_SYNC
                     return EVT_RECENTER_SYNC, f
+                _feb_reset_cont_njit(feb)
+                _ps_pause_rec_njit(ps)
                 ia[0] = _OTPE_OP_RESET_YAW; fa[0] = _HRG_RET_DEB
                 _call_seam(seam_addrs[_SEAM_OTPE], seam_ptrs.otpe.ctypes.data, ia.ctypes.data, fa.ctypes.data)
                 ia[0] = _AHR_OP_ON_RECENTER
@@ -1644,6 +1671,8 @@ def step_chunk_njit(
                 ia[0] = _OM_OP_PAUSE
                 _call_seam(seam_addrs[_SEAM_OM], seam_ptrs.om.ctypes.data, ia.ctypes.data, fa.ctypes.data)
             elif rec_ev != 0 and not was_stab:
+                _feb_reset_cont_njit(feb)
+                _ps_pause_rec_njit(ps)
                 ia[0] = _OTPE_OP_RESET_YAW; fa[0] = _HRG_RET_DEB
                 _call_seam(seam_addrs[_SEAM_OTPE], seam_ptrs.otpe.ctypes.data, ia.ctypes.data, fa.ctypes.data)
                 ia[0] = _K9_OP_ON_RECENTER
@@ -1651,6 +1680,8 @@ def step_chunk_njit(
                 ia[0] = _OM_OP_PAUSE
                 _call_seam(seam_addrs[_SEAM_OM], seam_ptrs.om.ctypes.data, ia.ctypes.data, fa.ctypes.data)
             elif (hrg.u8[_HRG_U_STAB] != 0) and not was_stab:
+                _feb_reset_cont_njit(feb)
+                _ps_pause_rec_njit(ps)
                 ia[0] = _K9_OP_ON_RECENTER
                 _call_seam(seam_addrs[_SEAM_K9], seam_ptrs.k9.ctypes.data, ia.ctypes.data, fa.ctypes.data)
                 ia[0] = _OM_OP_PAUSE
@@ -1668,8 +1699,11 @@ def step_chunk_njit(
             t_s = run_f64[RUN_F_CUR_T_S]
             dt_s = run_f64[RUN_F_CUR_DT_S]
             hmd_age = run_f64[RUN_F_CUR_HMD_AGE]
+            tick_fm = int(run_i64[RUN_I_TICK_FRESH_MASK])
 
         if phase == PHASE_POST_RECENTER_SYNC:
+            _feb_reset_cont_njit(feb)
+            _ps_pause_rec_njit(ps)
             ia[0] = _OTPE_OP_RESET_YAW; fa[0] = _HRG_RET_DEB
             _call_seam(seam_addrs[_SEAM_OTPE], seam_ptrs.otpe.ctypes.data, ia.ctypes.data, fa.ctypes.data)
             ia[0] = _AHR_OP_ON_RECENTER
@@ -1694,37 +1728,71 @@ def step_chunk_njit(
         stab = run_i64[RUN_I_CUR_STAB] != 0
 
         if phase <= PHASE_START:
+            cur_pause = 1 if (skel.u8[_SK_U_PAUSE] != 0) else 0
+            if cur_pause != int(run_i64[RUN_I_PREV_PAUSE]):
+                _feb_reset_cont_njit(feb)
+                _ps_pause_rec_njit(ps)
+                run_i64[RUN_I_PREV_PAUSE] = cur_pause
             if not stab:
                 pns = int(run_i64[RUN_I_PREV_NS])
                 sdt = 0.0 if pns == 0 else float(now_ns - pns) * 1e-9
                 run_i64[RUN_I_PREV_NS] = now_ns
                 ph = trk.pos[_SL_HEAD]
                 qh = trk.rot[_SL_HEAD]
+                sep_w = (not is_6t) and ((trk.flags[0] & np.uint8(_TF_SEND)) != 0) and ((trk.flags[1] & np.uint8(_TF_SEND)) != 0)
+                otpe.u8[_OT_U_W] = np.uint8(1 if sep_w else 0)
+                for _k in range(9):
+                    max_age9[_k] = _trk_hard_age_ms(trk, _k)
+                hmd_max_age = _trk_hard_age_ms(trk, _SL_HEAD)
+                hmd_fresh_ok = ((tick_fm & (1 << 9)) != 0) and (tick_age12[9] <= hmd_max_age)
+                if cur_pause == 0:
+                    _feb_set_hn_njit(feb, otpe.bones[6], otpe.bones[7])
+                    _feb_step_direct_njit(
+                        feb, sdt, a_world, r_adj,
+                        True, ph[0], ph[1], ph[2],
+                        True, qh[0], qh[1], qh[2], qh[3],
+                        hmd_fresh_ok, True, age9, hmd_age,
+                        True, hmd_max_age, max_age9,
+                        sep_w, otpe.u8[_OT_U_LA] != 0, otpe.u8[_OT_U_RA] != 0,
+                    )
+                    _ps_set_eye_njit(ps, _otpe_exp_eye_s(otpe))
+                    _ps_step_from_radj_njit(
+                        ps, sdt, ph[0], ph[1], ph[2],
+                        True, qh[0], qh[1], qh[2], qh[3],
+                        hmd_fresh_ok, r_adj, sep_w, ahr.u8[_AHR_U_OFF_H] != 0,
+                    )
+                use_feb = feb.i64[_FEB_I_SEQ] > 0
+                use_ps = ps.i64[_PS_I_SEQ] > 0
                 seam_ptrs.otpe[_OTPE_P_AWORLD] = a_world.ctypes.data
                 seam_ptrs.otpe[_OTPE_P_RADJ] = r_adj.ctypes.data
                 seam_ptrs.otpe[_OTPE_P_AGE9] = age9.ctypes.data
+                seam_ptrs.otpe[_OTPE_P_MAXAGE9] = max_age9.ctypes.data
                 ia[0] = _OTPE_OP_STEP_DIRECT
                 ia[1] = 1
                 ia[2] = 1
+                ia[3] = 1
+                ia[4] = 1 if use_feb else 0
+                ia[5] = 1 if use_ps else 0
                 fa[0] = sdt
                 fa[1] = ph[0]; fa[2] = ph[1]; fa[3] = ph[2]
                 fa[4] = qh[0]; fa[5] = qh[1]; fa[6] = qh[2]; fa[7] = qh[3]
                 fa[8] = hmd_age
+                fa[9] = hmd_max_age
                 _call_seam(seam_addrs[_SEAM_OTPE], seam_ptrs.otpe.ctypes.data, ia.ctypes.data, fa.ctypes.data)
                 run_i64[RUN_I_OTPE_CALLS] += 1
                 _step_ahr_ingest_njit(
                     ahr, otpe, trk, sd, skel.u8[_SK_U_PAUSE] != 0, now_ns, f, is_6t, skel_has_lh,
-                    skel_has_rh, run_i64, seam_addrs, seam_ptrs,
+                    skel_has_rh, tick_fm, run_i64, seam_addrs, seam_ptrs, use_ps,
                 )
                 run_i64[RUN_I_AH_INGEST_CALLS] += 1
                 _step_om_ingest_njit(
                     om, trk, otpe, k9, skel.u8[_SK_U_PAUSE] != 0, ahr.u8, now_ns, is_6t,
-                    seam_addrs, seam_ptrs,
+                    tick_age12, tick_fm, seam_addrs, seam_ptrs, use_ps,
                 )
                 if bg_en:
                     _step_bg_ingest_njit(
                         trk, bg, skel.u8[_SK_U_PAUSE] != 0, otpe.u8[_OT_U_CLEAN] != 0, sb, now_ns, is_6t,
-                        seam_addrs, seam_ptrs,
+                        tick_fm, seam_addrs, seam_ptrs,
                     )
                     if t_s >= run_f64[RUN_F_NEXT_BG_S]:
                         nb = run_f64[RUN_F_NEXT_BG_S]
@@ -1777,9 +1845,9 @@ def step_chunk_njit(
                     ia[2] = int(bg.pub_i64[_BG_PI_MEP])
                     fa[0] = dt_s
                     _call_seam(seam_addrs[_SEAM_OM], seam_ptrs.om.ctypes.data, ia.ctypes.data, fa.ctypes.data)
-            _step_shift_njit(sh, trk, skel.u8[_SK_U_PAUSE] != 0, stab or hrg.u8[_HRG_U_LOST] != 0, now_ns, is_6t)
+            _step_shift_njit(sh, trk, skel.u8[_SK_U_PAUSE] != 0, stab or hrg.u8[_HRG_U_LOST] != 0, now_ns, is_6t, tick_age12, tick_fm)
             if not stab:
-                _step_swap_ingest_njit(sw, trk, sb, f, now_ns, is_6t, async_swap)
+                _step_swap_ingest_njit(sw, trk, sb, f, now_ns, is_6t, async_swap, tick_fm)
                 if t_s >= run_f64[RUN_F_NEXT_SWAP_S]:
                     nsw = run_f64[RUN_F_NEXT_SWAP_S]
                     while nsw <= t_s:
@@ -1800,17 +1868,34 @@ def step_chunk_njit(
         pause_trk = skel.u8[_SK_U_PAUSE] != 0
         _skel_update_transforms_njit(skel, trk)
         ah_live = ahr.u8[_AHR_U_EN] != 0 and ahr.u8[_AHR_U_PCAL] == 0 and ahr.u8[_AHR_U_PTRK] == 0
+        om_en = om.u8[_OM_U_EN] != 0
+        om_yc_nz = False
+        for s in range(9):
+            v = ahr.applied_rad[s] if ah_live else 0.0
+            if s < 7:
+                yc = 0.0
+                if om_en and om.si[s, _OM_SI_OPT] == 0:
+                    raw_yc = om.sf[s, _OM_SF_YAW_COMP]
+                    if abs(raw_yc) > 1e-5:
+                        yc = raw_yc
+                        v += yc
+                        om_yc_nz = True
+                om_yc7[s] = yc
+            eff_yaw9[s] = v
         if not pause_trk:
             ah_ok, om_ok, pres_m, ext_k, l_ctrl, r_ctrl = _apply_heading_mount_njit(skel, trk, seam_addrs, seam_ptrs)
             damped = False
             if k9.u8[_K9_U_EN] != 0:
                 damped = _step_k9_pose_njit(
-                    skel, trk, k9, om, now_ns, stab, pres_m, ext_k, l_ctrl, r_ctrl,
-                    ah_live, ahr.applied_rad, bool(otpe.edge_b[_OT_EB_GREEN, 8]),
-                    seam_addrs, seam_ptrs,
+                    skel, trk, k9, now_ns, stab, pres_m, ext_k, l_ctrl, r_ctrl,
+                    ah_live or om_yc_nz, eff_yaw9, bool(otpe.edge_b[_OT_EB_GREEN, 8]),
+                    tick_fm, seam_addrs, seam_ptrs,
                 )
             use_ah = ah_ok and ah_live
-            _recompute_pose_njit(skel, trk, ahr, k9, om, use_ah, ah_ok, om_ok, damped, seam_addrs, seam_ptrs)
+            _recompute_pose_njit(
+                skel, trk, ahr, k9, use_ah, ah_live, ah_ok, om_ok, damped,
+                eff_yaw9, om_yc7, om_yc_nz, seam_addrs, seam_ptrs,
+            )
 
         _skel_update_bones_njit(skel)
         if enforce_c and not pause_trk:
@@ -1818,8 +1903,9 @@ def step_chunk_njit(
         run_i64[RUN_I_SKEL_CALLS] += 1
         if not pause_trk:
             _step_spine_pose_njit(
-                skel, trk, sp, k9, om, now_ns, enforce_c, stab or (hrg.u8[_HRG_U_LOST] != 0),
-                ahr.u8[_AHR_U_OFF_H] != 0, ahr.stand_st[0], ah_live, ahr.applied_rad,
+                skel, trk, sp, k9, now_ns, enforce_c, stab or (hrg.u8[_HRG_U_LOST] != 0),
+                ahr.u8[_AHR_U_OFF_H] != 0, ahr.stand_st[0], eff_yaw9, eff_rad7, tick_fm,
+                ps.i64[_PS_I_SEQ] > 0, ps.f64[_PS_F_Y_STAND], ps.u8[_PS_U_Y_VALID] != 0,
             )
         run_i64[RUN_I_SPINE_CALLS] += 1
         _skel_update_computed_njit(skel, now_ns)
@@ -1835,7 +1921,7 @@ def step_chunk_njit(
         if dump_lv2 and out.out_u8[_OU_EN] != 0:
             oi = int(run_i64[RUN_I_OUT_IDX])
             _write_pose_njit(
-                skel, otpe, ahr, om, out, oi, f, rc, t_s, n_green,
+                skel, otpe, ahr, om_yc7, out, oi, f, rc, t_s, n_green,
                 lt.f64[_LT_F_BLEND] if lt_en else 0.0, run_i64,
                 seam_addrs, seam_ptrs,
             )
@@ -1860,8 +1946,8 @@ def step_chunk_njit(
 __all__ = [
     "CFG_F_BG_STRIDE_S", "CFG_F_LEN", "CFG_F_TR_STEP", "CFG_F_TR_T0", "CFG_F_TR_T1", "CFG_F_YAW_D_BASE",
     "CFG_I_ASYNC_SWAP", "CFG_I_BG_EN", "CFG_I_DUMP_LV2", "CFG_I_ENFORCE_C", "CFG_I_IS_6T", "CFG_I_LEN",
-    "CFG_I_LT_EN", "CFG_I_REF_SEEDED", "CFG_I_RUN_AP", "CFG_I_RUN_SA", "CFG_I_SKEL_HAS_LH", "CFG_I_SKEL_HAS_RH", "CFG_I_TRACE_EN",
-    "EVT_AH_TINYORI", "EVT_BGREF_APPLY", "EVT_BGREF_TRIGGER", "EVT_CALIB_TICK", "EVT_DONE",
+    "CFG_I_LT_EN", "CFG_I_REF_SEEDED", "CFG_I_RUN_SA", "CFG_I_SKEL_HAS_LH", "CFG_I_SKEL_HAS_RH", "CFG_I_TRACE_EN",
+    "EVT_AH_TINYORI", "EVT_BGREF_APPLY", "EVT_BGREF_TRIGGER", "EVT_DONE",
     "EVT_RECENTER_SYNC", "EVT_RESET", "EVT_SWAP_EVAL",
     "PHASE_POST_AH_INFER", "PHASE_POST_BGREF_APPLY", "PHASE_POST_BGREF_TRIGGER", "PHASE_POST_RECENTER_SYNC",
     "PHASE_POST_SWAP_EVAL", "PHASE_START",

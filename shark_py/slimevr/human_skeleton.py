@@ -12,17 +12,17 @@ from numba import njit
 from numba.extending import register_jitable
 
 from shark_py.slimevr.bone import (
-    BONE_IS_UPPER_CHEST, LEFT_FINGER_BONES_15, N_BONES, RIGHT_FINGER_BONES_15,
-    SPINE_LOWER_BONES_12, BodyPart, BoneType, build_default_constraints,
+    BONE_IS_UPPER_CHEST, N_BONES,
+    SPINE_LOWER_BONES_12, BodyPart, build_default_constraints,
     build_topology, copy_local_rots_njit, fk_constraints_njit, fk_update_njit,
     quat_from_neg_y_to_njit, restore_local_rots_njit, set_bone_rot_njit,
-    set_bone_rot_raw_njit, set_bones_rot_batch_njit,
+    set_bone_rot_raw_njit, sync_upper_chest_arms_restore_njit,
 )
-from shark_py.slimevr.math_quat import qinterp_r_s, qinv_s, qlerp_r_s, qmul_s, qnorm_s, qpow_s
+from shark_py.slimevr.math_quat import _proj_y_unit_s, qinterp_r_s, qinv_s, qlerp_r_s, qmul_s, qnorm_s, qpow_s
 from shark_py.slimevr.tracker import (
     ALL_BODY_PARTS_BUT_FINGERS, F_POS, F_ROT, F_SEND, N_SLOTS, TPOS_TO_SLOT,
-    Tracker, TrackerDataType, TrackerPosition, TrackerSoA, TrackerStatus,
-    _copy_soa_slot, get_first_available_tracker, get_tracker_for_skeleton,
+    Tracker, TrackerPosition, TrackerSoA, TrackerStatus,
+    _copy_soa_slot, get_tracker_for_skeleton,
     make_tracker_soa, tracker_get_adjusted_rot_s_njit,
     tracker_update_constraint_fix_njit,
 )
@@ -32,12 +32,6 @@ _NUM_OM_SLOTS: int = 7
 _PHALANX_SUM: float = 4.6
 _SHARK_BODY_PARTS: frozenset[int] = frozenset((3, 4, 5, 6, 7, 8, 9, 16, 17, 22))
 
-# Lower-body computed tracker indices (matching SkeletonState.comp_pos (5,3) / comp_rot (5,4))
-COMP_HIP: int = 0
-COMP_L_KNEE: int = 1
-COMP_R_KNEE: int = 2
-COMP_L_FOOT: int = 3
-COMP_R_FOOT: int = 4
 N_COMP_LOWER: int = 5
 N_COMP_TOTAL: int = 11
 
@@ -47,12 +41,7 @@ _COMPUTED_SLOTS: tuple[tuple[int, int], ...] = (
     (6, 8), (7, 13), (8, 14), (11, 19), (12, 20),
     (1, 1), (3, 4), (15, 23), (16, 24), (17, 33), (18, 34),
 )
-_COMP_BONES_11: tuple[int, ...] = (8, 13, 14, 19, 20, 1, 4, 23, 24, 33, 34)
 _IMU_POSITIONS: tuple[int, ...] = (6, 5, 4, 7, 8, 9, 10, 15, 16)
-_BONE_TO_TPOS: dict[int, int] = {
-    0: 1, 2: 2, 3: 3, 5: 4, 6: 5, 7: 6, 11: 7, 12: 8, 15: 9, 16: 10,
-    17: 11, 18: 12, 27: 19, 28: 20, 25: 15, 26: 16, 21: 13, 22: 14, 31: 17, 32: 18,
-}
 
 # SkeletonState.i64 scalar indices
 I_N_HEAD_BONES: int = 0
@@ -246,12 +235,6 @@ def make_skeleton_state() -> SkeletonState:
     state, _ = _make_skeleton_state_with_comp_soa()
     compute_all_node_offsets_njit(state.offsets, False, False, False, state.bone_len, state.bone_rot_offset)
     return state
-
-
-@njit(nogil=True, cache=True)
-def _proj_y_unit_s(w: float, x: float, y: float, z: float):
-    m = math.sqrt(w * w + y * y)
-    return (0.0, 0.0, 0.0, 0.0) if m == 0.0 else (w / m, 0.0, y / m, 0.0)
 
 
 @njit(nogil=True, cache=True)
@@ -1028,48 +1011,6 @@ def skel_recompute_post_ah_raw_njit(
 
 
 @njit(nogil=True, cache=True)
-def skel_recompute_post_ah_njit(
-    skel: SkeletonState, trk: TrackerSoA,
-    use_ah: bool, yaw_w7: np.ndarray, yaw_y7: np.ndarray,
-    k9_eff: np.ndarray, om_off: np.ndarray,
-) -> None:
-    """Recompute extended models post-AH/K9/OM (CONTRACT_V3 Sec 2 entrypoint).
-
-    Conventions:
-    - k9_eff: float64 (9, 4) [w, x, y, z]; damped slots have norm2 > 0.5, undamped slots are [0, 0, 0, 0].
-    - om_off: float64 (7,) applied mount offset in radians (online_mounting.sf[s, 3]; 0.0 = inactive).
-      Compensated downstream by right-multiplying qrot_y(-om_off[s]) when abs(om_off[s]) > 1e-5.
-    """
-    if skel.u8[U_PAUSE_TRACKING] != 0:
-        return
-    k9_mask = 0
-    if k9_eff.shape[0] >= 7:
-        for s in range(7):
-            w0, x0, y0, z0 = np.float64(k9_eff[s, 0]), np.float64(k9_eff[s, 1]), np.float64(k9_eff[s, 2]), np.float64(k9_eff[s, 3])
-            if w0 * w0 + x0 * x0 + y0 * y0 + z0 * z0 > 0.5:
-                k9_mask |= (1 << s)
-    om_mask = 0
-    om_w7 = skel.om_w7
-    om_y7 = skel.om_y7
-    if om_off.shape[0] >= _NUM_OM_SLOTS:
-        for s in range(_NUM_OM_SLOTS):
-            off_rad = np.float64(om_off[s])
-            if abs(off_rad) > 1e-5:
-                rad = -off_rad
-                om_w7[s] = math.cos(0.5 * rad)
-                om_y7[s] = math.sin(0.5 * rad)
-                om_mask |= (1 << s)
-            else:
-                om_w7[s] = 1.0
-                om_y7[s] = 0.0
-    else:
-        for s in range(_NUM_OM_SLOTS):
-            om_w7[s] = 1.0
-            om_y7[s] = 0.0
-    skel_recompute_post_ah_raw_njit(skel, trk, use_ah, yaw_w7, yaw_y7, k9_mask, k9_eff, om_mask, om_w7, om_y7)
-
-
-@njit(nogil=True, cache=True)
 def _save_pre_constraint_arms_njit(skel: SkeletonState) -> None:
     mask = 0
     psm = skel.pos_slot_map
@@ -1116,16 +1057,6 @@ def skel_update_bones_njit(skel: SkeletonState) -> None:
         skel.u8[U_PRE_SPINE_SAVED] = np.uint8(0)
     fk_update_njit(
         skel.bone_order, 0, N_BONES, skel.bone_parent, skel.bone_attach,
-        skel.bone_local_rot, skel.bone_global_rot, skel.bone_head,
-        skel.bone_tail, skel.bone_local_pos, skel.bone_len,
-    )
-
-
-@njit(nogil=True, cache=True)
-def skel_update_head_bones_njit(skel: SkeletonState) -> None:
-    """Propagate FK over the head-rooted bone tree (0 .. n_head_bones)."""
-    fk_update_njit(
-        skel.bone_order, 0, int(skel.i64[I_N_HEAD_BONES]), skel.bone_parent, skel.bone_attach,
         skel.bone_local_rot, skel.bone_global_rot, skel.bone_head,
         skel.bone_tail, skel.bone_local_pos, skel.bone_len,
     )
@@ -1217,72 +1148,19 @@ def skel_restore_pre_lower_body_njit(skel: SkeletonState) -> None:
 
 @njit(nogil=True, cache=True)
 def skel_sync_upper_chest_arms_njit(skel: SkeletonState, trk: TrackerSoA, restore_pre_arms: bool = False) -> None:
-    lr = skel.bone_local_rot
-    roff = skel.bone_rot_offset
-    ulw, ulx, uly, ulz = lr[3, 0], lr[3, 1], lr[3, 2], lr[3, 3]
-    uow, uox, uoy, uoz = roff[3, 0], roff[3, 1], roff[3, 2], roff[3, 3]
-    if uow == 1.0 and uox == 0.0 and uoy == 0.0 and uoz == 0.0:
-        uqw, uqx, uqy, uqz = ulw, ulx, uly, ulz
-    else:
-        iow, iox, ioy, ioz = qinv_s(uow, uox, uoy, uoz)
-        mw, mx, my, mz = qmul_s(ulw, ulx, uly, ulz, iow, iox, ioy, ioz)
-        uqw, uqx, uqy, uqz = qnorm_s(mw, mx, my, mz)
-
     cur_mask = int(skel.i64[I_PRE_ARM_MASK])
     rmask = cur_mask if (restore_pre_arms and skel.toggles[10] != 0 and cur_mask != 0) else 0
     if rmask != 0:
         skel.i64[I_PRE_ARM_MASK] = 0
-
     psm = skel.pos_slot_map
-    pa = skel.pre_arm_rot
-
-    # Left arm (base=0: sh=19, ua=15, la=13, ha=17; bones us=29, sh=27, ua=25, el=23, la=21, ha=31, ht=33)
-    if not skel_is_ctrl_arm_njit(skel, trk, True):
-        set_bone_rot_njit(lr, roff, 29, uqw, uqx, uqy, uqz)
-        if psm[19] < 0:
-            set_bone_rot_njit(lr, roff, 27, uqw, uqx, uqy, uqz)
-        elif (rmask & 1) != 0:
-            lr[27, 0], lr[27, 1], lr[27, 2], lr[27, 3] = pa[0, 0], pa[0, 1], pa[0, 2], pa[0, 3]
-        if psm[15] < 0 and psm[13] < 0:
-            set_bone_rot_njit(lr, roff, 25, uqw, uqx, uqy, uqz)
-            set_bone_rot_njit(lr, roff, 23, uqw, uqx, uqy, uqz)
-            set_bone_rot_njit(lr, roff, 21, uqw, uqx, uqy, uqz)
-            if psm[17] < 0:
-                set_bone_rot_njit(lr, roff, 31, uqw, uqx, uqy, uqz)
-                set_bone_rot_njit(lr, roff, 33, uqw, uqx, uqy, uqz)
-            elif (rmask & (1 << 3)) != 0:
-                lr[31, 0], lr[31, 1], lr[31, 2], lr[31, 3] = pa[3, 0], pa[3, 1], pa[3, 2], pa[3, 3]
-        else:
-            if (rmask & (1 << 1)) != 0:
-                lr[25, 0], lr[25, 1], lr[25, 2], lr[25, 3] = pa[1, 0], pa[1, 1], pa[1, 2], pa[1, 3]
-            if (rmask & (1 << 2)) != 0:
-                lr[21, 0], lr[21, 1], lr[21, 2], lr[21, 3] = pa[2, 0], pa[2, 1], pa[2, 2], pa[2, 3]
-            if (rmask & (1 << 3)) != 0:
-                lr[31, 0], lr[31, 1], lr[31, 2], lr[31, 3] = pa[3, 0], pa[3, 1], pa[3, 2], pa[3, 3]
-
-    # Right arm (base=4: sh=20, ua=16, la=14, ha=18; bones us=30, sh=28, ua=26, el=24, la=22, ha=32, ht=34)
-    if not skel_is_ctrl_arm_njit(skel, trk, False):
-        set_bone_rot_njit(lr, roff, 30, uqw, uqx, uqy, uqz)
-        if psm[20] < 0:
-            set_bone_rot_njit(lr, roff, 28, uqw, uqx, uqy, uqz)
-        elif (rmask & (1 << 4)) != 0:
-            lr[28, 0], lr[28, 1], lr[28, 2], lr[28, 3] = pa[4, 0], pa[4, 1], pa[4, 2], pa[4, 3]
-        if psm[16] < 0 and psm[14] < 0:
-            set_bone_rot_njit(lr, roff, 26, uqw, uqx, uqy, uqz)
-            set_bone_rot_njit(lr, roff, 24, uqw, uqx, uqy, uqz)
-            set_bone_rot_njit(lr, roff, 22, uqw, uqx, uqy, uqz)
-            if psm[18] < 0:
-                set_bone_rot_njit(lr, roff, 32, uqw, uqx, uqy, uqz)
-                set_bone_rot_njit(lr, roff, 34, uqw, uqx, uqy, uqz)
-            elif (rmask & (1 << 7)) != 0:
-                lr[32, 0], lr[32, 1], lr[32, 2], lr[32, 3] = pa[7, 0], pa[7, 1], pa[7, 2], pa[7, 3]
-        else:
-            if (rmask & (1 << 5)) != 0:
-                lr[26, 0], lr[26, 1], lr[26, 2], lr[26, 3] = pa[5, 0], pa[5, 1], pa[5, 2], pa[5, 3]
-            if (rmask & (1 << 6)) != 0:
-                lr[22, 0], lr[22, 1], lr[22, 2], lr[22, 3] = pa[6, 0], pa[6, 1], pa[6, 2], pa[6, 3]
-            if (rmask & (1 << 7)) != 0:
-                lr[32, 0], lr[32, 1], lr[32, 2], lr[32, 3] = pa[7, 0], pa[7, 1], pa[7, 2], pa[7, 3]
+    pres_mask = 0
+    for tp in range(13, 21):
+        if psm[tp] >= 0:
+            pres_mask |= 1 << tp
+    sync_upper_chest_arms_restore_njit(
+        skel.bone_local_rot, skel.bone_rot_offset, skel.pre_arm_rot, rmask, pres_mask,
+        skel_is_ctrl_arm_njit(skel, trk, True), skel_is_ctrl_arm_njit(skel, trk, False),
+    )
 
 
 @njit(nogil=True, cache=True)
@@ -1779,7 +1657,6 @@ class HumanSkeleton:
 
 
 __all__ = [
-    "COMP_HIP", "COMP_L_FOOT", "COMP_L_KNEE", "COMP_R_FOOT", "COMP_R_KNEE",
     "I_HIP_SLOT", "I_N_HEAD_BONES", "I_PRE_ARM_MASK", "I_WAIST_SLOT",
     "N_COMP_LOWER", "N_COMP_TOTAL", "N_SKEL_I64", "N_SKEL_U8",
     "OFFSET_BY_KEY", "OFFSET_DEFAULTS", "OFFSET_KEYS",
@@ -1796,10 +1673,10 @@ __all__ = [
     "extended_pelvis_yaw_roll_njit", "make_skeleton_state",
     "skel_apply_constraints_njit", "skel_apply_constraints_to_trackers_njit",
     "skel_copy_pre_spine_rot_njit", "skel_is_ctrl_arm_njit",
-    "skel_rebuild_topology_njit", "skel_recompute_post_ah_njit",
+    "skel_rebuild_topology_njit",
     "skel_recompute_post_ah_raw_njit", "skel_resolve_waist_slot_njit",
     "skel_restore_pre_lower_body_njit", "skel_restore_pre_spine_rot_njit",
     "skel_sync_tracker_flags_njit", "skel_sync_upper_chest_arms_njit",
     "skel_update_bones_njit", "skel_update_computed_njit",
-    "skel_update_head_bones_njit", "skel_update_transforms_njit",
+    "skel_update_transforms_njit",
 ]

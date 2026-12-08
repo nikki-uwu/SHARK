@@ -9,6 +9,12 @@ from typing import NamedTuple, Optional, Sequence
 import numpy as np
 from numba import njit
 
+from shark_py.shark.front_end_signal_bus import (
+    FEB_F_W_HMD_EMA as _FEB_F_W_HMD_EMA,
+    FEB_I_HMD_FRESH as _FEB_I_HMD_FRESH,
+    FEB_I_HMD_USABLE as _FEB_I_HMD_USABLE,
+    FrontEndBusState,
+)
 from shark_py.slimevr.human_skeleton import HumanSkeleton
 from shark_py.slimevr.math_quat import RAD_TO_DEG, clamp, qrot_s, qto_mat3_s
 from shark_py.slimevr.tracker import NUM_IMUS, O24_COUNT, O24_PERM, O24_SIGN, Tracker, TrackerDataType, apply_o24_vec3
@@ -23,7 +29,6 @@ STAGE2_MIN_EXC2 = STAGE2_MIN_EXC * STAGE2_MIN_EXC
 STAGE2_HMD_MIN_EXC = 0.35
 STAGE2_RATIO_MIN, STAGE2_RATIO_MAX = 0.40, 2.50
 STAGE2_REPROBE_COOLDOWN_S = 10.0
-SF_S2_RETRY_AFTER_S: int = 77
 WC, HP_WC = 2.0 * math.pi * 3.0, 2.0 * math.pi * 0.30
 WC2 = WC * WC
 
@@ -42,7 +47,7 @@ PEER_NEIGHBORS = np.array(
     dtype=np.int8,
 )
 
-# AccelPolarityState scalar index constants
+# AccelPolarityState global float64 layout (12,)
 AP_F64_HEAD_SHIFT: int = 0
 AP_F64_NECK_LEN: int = 1
 AP_F64_SIM_TIME_S: int = 2
@@ -50,7 +55,10 @@ AP_F64_LAST_EVAL_S: int = 3
 AP_F64_HMD_WARMUP_S: int = 4
 AP_F64_HMD_ANG_DPS: int = 5
 AP_F64_S2_WARMUP_S: int = 6
+AP_F64_PREV_HMD_Q_BASE: int = 8
+AP_F64_PREV_HMD_Q_END: int = 12
 
+# AccelPolarityState global int64 layout (16,)
 AP_I64_LAST_NS: int = 0
 AP_I64_HMD_SVF_INIT: int = 1
 AP_I64_HMD_Q_INIT: int = 2
@@ -58,29 +66,111 @@ AP_I64_ACTIVE_S2_SLOT: int = 3
 AP_I64_S2_SVF_INIT: int = 4
 AP_I64_TRUSTED_MASK: int = 5
 AP_I64_S2_CNT_BASE: int = 6
+AP_I64_S2_CNT_END: int = 11
 
 AP_U8_ENABLED: int = 0
 
+# SVF buffer row indices: rows 0..4 low-pass cascade, 5 HP state, 6 bandpass output
+AP_SVF_OUT_ROW: int = 6
+AP_HSVF_S2_R0: int = 7
+AP_HSVF_S2_OUT_ROW: int = 13
+
+# Per-slot integer state columns: si (9, 13)
+AP_SI_RESOLVED_OP: int = 0
+AP_SI_CANDIDATE_OP: int = 1
+AP_SI_STAGE: int = 2
+AP_SI_TRUSTED: int = 3
+AP_SI_SVF0_INIT: int = 4
+AP_SI_SVFW_INIT: int = 5
+AP_SI_O24_CNT: int = 6
+AP_SI_O24_BOUTS: int = 7
+AP_SI_O24_BOUT_RUN: int = 8
+AP_SI_RZ_CNT: int = 9
+AP_SI_RZ_BOUTS: int = 10
+AP_SI_RZ_BOUT_RUN: int = 11
+AP_SI_MAG_CNT: int = 12
+AP_SI_COLS: int = 13
+
+# Per-slot float64 accumulator columns: sf (9, 78)
+AP_SF_WARMUP0_S: int = 0
+AP_SF_WARMUPW_S: int = 1
+AP_SF_LAST_ID_CORR: int = 2
+AP_SF_LAST_BEST_CORR: int = 3
+AP_SF_O24_SUM_H2: int = 4
+AP_SF_O24_SUM_GXY: int = 5
+AP_SF_O24_LAST_BOUT_S: int = 6
+AP_SF_RZ_SUM_H2: int = 7
+AP_SF_RZ_LAST_BOUT_S: int = 8
+AP_SF_MAG_SUM_H: int = 9
+AP_SF_MAG_SUM_S: int = 10
+AP_SF_MAG_SUM_H2: int = 11
+AP_SF_MAG_SUM_S2: int = 12
+AP_SF_MAG_SUM_HS: int = 13
+AP_SF_O24_HY_BASE: int = 14
+AP_SF_O24_GG_BASE: int = 23
+AP_SF_RZ_HY_BASE: int = 68
+AP_SF_RZ_HY0: int = 68
+AP_SF_RZ_HY1: int = 69
+AP_SF_RZ_HY2: int = 70
+AP_SF_RZ_G00: int = 71
+AP_SF_RZ_G01: int = 72
+AP_SF_RZ_G02: int = 73
+AP_SF_RZ_G11: int = 74
+AP_SF_RZ_G12: int = 75
+AP_SF_RZ_G22: int = 76
+AP_SF_S2_RETRY_AFTER_S: int = 77
+SF_S2_RETRY_AFTER_S: int = AP_SF_S2_RETRY_AFTER_S
+AP_SF_COLS: int = 78
+
+# Stage-1 peer accumulator columns: p1f (9, 4, 13)
+AP_P1F_SUM_P2: int = 0
+AP_P1F_DOT_BASE: int = 1
+AP_P1F_N2_BASE: int = 5
+AP_P1F_DIFF2_BASE: int = 9
+AP_P1F_COLS: int = 13
+
+# Stage-2 peer/HMD accumulator columns: s2f (5, 7)
+AP_S2F_DOT0: int = 0
+AP_S2F_NJ0: int = 1
+AP_S2F_NPS: int = 2
+AP_S2F_DIFF0: int = 3
+AP_S2F_DOTC: int = 4
+AP_S2F_NJC: int = 5
+AP_S2F_DIFFC: int = 6
+AP_S2F_COLS: int = 7
+
 
 class AccelPolarityState(NamedTuple):
-    pol_op: np.ndarray       # (9,) int8: resolved O_24 op per slot (mirrors si[:, 0])
-    stage: np.ndarray        # (9,) int8: stage per slot (mirrors si[:, 2])
+    pol_op: np.ndarray       # (9,) int8: resolved O_24 op per slot (mirrors si[:, AP_SI_RESOLVED_OP])
+    stage: np.ndarray        # (9,) int8: stage per slot (mirrors si[:, AP_SI_STAGE])
     f64: np.ndarray          # (12,) float64: global floats + prev HMD quat [8:12]
     i64: np.ndarray          # (16,) int64: global ints/masks/Stage-2 counts
     u8: np.ndarray           # (1,) uint8: [ENABLED]
     hsvf: np.ndarray         # (14, 3) float64: HMD + Stage-2 SVF buffers
     ssvf: np.ndarray         # (9, 7, 21) float64: per-slot SVF buffers
     si: np.ndarray           # (9, 13) int64: per-slot integer state
-    sf: np.ndarray           # (9, 78) float64: per-slot float accumulators + [77]=s2_retry_after_s
+    sf: np.ndarray           # (9, 78) float64: per-slot float accumulators
     p1c: np.ndarray          # (9, 4) int64: Stage-1 peer sample counts
     p1f: np.ndarray          # (9, 4, 13) float64: Stage-1 peer accumulators
     s2f: np.ndarray          # (5, 7) float64: Stage-2 accumulators
     bound_proto: np.ndarray  # (9,) int64: protocol versions for bound slots
-    live_ph3: np.ndarray     # (3,) float64 scratch
-    live_qh4: np.ndarray     # (4,) float64 scratch
-    live_qr: np.ndarray      # (9, 4) float64 scratch
-    live_acc: np.ndarray     # (9, 3) float64 scratch
-    live_qwf: np.ndarray     # (9, 4) float64 scratch
+    live_ph3: np.ndarray     # (3,) float64 live wrapper scratch
+    live_qh4: np.ndarray     # (4,) float64 live wrapper scratch
+    live_qr: np.ndarray      # (9, 4) float64 live wrapper scratch
+    live_acc: np.ndarray     # (9, 3) float64 live wrapper scratch
+    live_qwf: np.ndarray     # (9, 4) float64 live wrapper scratch
+    work_inp: np.ndarray     # (21,) float64 ingest SVF input scratch
+    work_rh: np.ndarray      # (9,) float64 HMD rotation matrix scratch
+    work_a4: np.ndarray      # (4, 3) float64 Stage-1 peer candidate accel scratch
+    work_n4: np.ndarray      # (4,) float64 Stage-1 peer candidate norm2 scratch
+    work_ps: np.ndarray      # (9,) int64 gate-eval peel slot scratch
+    work_pc: np.ndarray      # (9,) int64 gate-eval peel candidate scratch
+    work_pr0: np.ndarray     # (9,) float64 gate-eval peel r0 scratch
+    work_prb: np.ndarray     # (9,) float64 gate-eval peel rbest scratch
+    work_r24: np.ndarray     # (24,) float64 gate-eval O_24 correlation scratch
+    work_votes: np.ndarray   # (4,) int64 gate-eval peer votes scratch
+    work_sr0: np.ndarray     # (4,) float64 gate-eval peer r0 sum scratch
+    work_srb: np.ndarray     # (4,) float64 gate-eval peer rbest sum scratch
 
 
 def make_accel_polarity_state(enabled: bool = True) -> AccelPolarityState:
@@ -93,25 +183,40 @@ def make_accel_polarity_state(enabled: bool = True) -> AccelPolarityState:
     u8 = np.array((1 if enabled else 0,), dtype=np.uint8)
     hsvf = np.zeros((14, 3), dtype=np.float64)
     ssvf = np.zeros((9, 7, 21), dtype=np.float64)
-    si = np.zeros((9, 13), dtype=np.int64)
-    si[:, 3] = 1
-    sf = np.zeros((9, 78), dtype=np.float64)
-    sf[:, 0:2] = SVF_WARMUP_S
-    sf[:, 2:4] = math.nan
-    sf[:, 6] = -1e9
-    sf[:, 8] = -1e9
+    si = np.zeros((9, AP_SI_COLS), dtype=np.int64)
+    si[:, AP_SI_TRUSTED] = 1
+    sf = np.zeros((9, AP_SF_COLS), dtype=np.float64)
+    sf[:, AP_SF_WARMUP0_S : AP_SF_WARMUPW_S + 1] = SVF_WARMUP_S
+    sf[:, AP_SF_LAST_ID_CORR : AP_SF_LAST_BEST_CORR + 1] = math.nan
+    sf[:, AP_SF_O24_LAST_BOUT_S] = -1e9
+    sf[:, AP_SF_RZ_LAST_BOUT_S] = -1e9
     p1c = np.zeros((9, 4), dtype=np.int64)
-    p1f = np.zeros((9, 4, 13), dtype=np.float64)
-    s2f = np.zeros((5, 7), dtype=np.float64)
+    p1f = np.zeros((9, 4, AP_P1F_COLS), dtype=np.float64)
+    s2f = np.zeros((5, AP_S2F_COLS), dtype=np.float64)
     bound_proto = np.full(9, -1, dtype=np.int64)
     live_ph3 = np.zeros(3, dtype=np.float64)
     live_qh4 = np.array((1.0, 0.0, 0.0, 0.0), dtype=np.float64)
     live_qr = np.zeros((9, 4), dtype=np.float64)
     live_acc = np.zeros((9, 3), dtype=np.float64)
     live_qwf = np.zeros((9, 4), dtype=np.float64)
+    work_inp = np.zeros(21, dtype=np.float64)
+    work_rh = np.zeros(9, dtype=np.float64)
+    work_a4 = np.zeros((4, 3), dtype=np.float64)
+    work_n4 = np.zeros(4, dtype=np.float64)
+    work_ps = np.zeros(9, dtype=np.int64)
+    work_pc = np.zeros(9, dtype=np.int64)
+    work_pr0 = np.zeros(9, dtype=np.float64)
+    work_prb = np.zeros(9, dtype=np.float64)
+    work_r24 = np.zeros(24, dtype=np.float64)
+    work_votes = np.zeros(4, dtype=np.int64)
+    work_sr0 = np.zeros(4, dtype=np.float64)
+    work_srb = np.zeros(4, dtype=np.float64)
     return AccelPolarityState(
         pol_op, stage, f64, i64, u8, hsvf, ssvf, si, sf, p1c, p1f, s2f,
         bound_proto, live_ph3, live_qh4, live_qr, live_acc, live_qwf,
+        work_inp, work_rh, work_a4, work_n4,
+        work_ps, work_pc, work_pr0, work_prb, work_r24,
+        work_votes, work_sr0, work_srb,
     )
 
 
@@ -199,10 +304,18 @@ def _svf(svf: np.ndarray, r0: int, inp: np.ndarray, c0: int, c1: int, seed: bool
 
 
 @njit(nogil=True, cache=True)
+def _tri9_idx(a: int, b: int) -> int:
+    if a > b:
+        a, b = b, a
+    return ((a * (17 - a)) >> 1) + b
+
+
+@njit(nogil=True, cache=True)
 def _clear_s1(j: int, si: np.ndarray, sf: np.ndarray, p1c: np.ndarray, p1f: np.ndarray) -> None:
-    si[j, 6:13] = 0
-    sf[j, 4:77] = 0.0
-    sf[j, 6] = sf[j, 8] = -1e9
+    si[j, AP_SI_O24_CNT:AP_SI_COLS] = 0
+    sf[j, AP_SF_O24_SUM_H2:AP_SF_S2_RETRY_AFTER_S] = 0.0
+    sf[j, AP_SF_O24_LAST_BOUT_S] = -1e9
+    sf[j, AP_SF_RZ_LAST_BOUT_S] = -1e9
     p1c[j] = 0
     p1f[j] = 0.0
     for s in range(9):
@@ -213,49 +326,72 @@ def _clear_s1(j: int, si: np.ndarray, sf: np.ndarray, p1c: np.ndarray, p1f: np.n
 
 
 @njit(nogil=True, cache=True)
-def _sync_s2(gi: np.ndarray, gf: np.ndarray, si: np.ndarray, sf: np.ndarray, s2f: np.ndarray, pol_op: np.ndarray, stage: np.ndarray, pick: bool) -> None:
-    m, best, br0 = 0, -1, math.inf
+def _sync_s2(
+    gi: np.ndarray,
+    gf: np.ndarray,
+    si: np.ndarray,
+    sf: np.ndarray,
+    s2f: np.ndarray,
+    pol_op: np.ndarray,
+    stage: np.ndarray,
+    pick: bool,
+) -> None:
+    trusted_mask = 0
+    best = -1
+    best_r0 = math.inf
     for j in range(9):
-        pol_op[j] = np.int8(si[j, 0])
-        stage[j] = np.int8(si[j, 2])
-        if si[j, 3] != 0:
-            m |= 1 << j
-        if pick and si[j, 2] == STAGE_QUARANTINED:
-            r = sf[j, 2] if math.isfinite(sf[j, 2]) else 0.0
-            if r < br0:
-                br0, best = r, j
+        pol_op[j] = np.int8(si[j, AP_SI_RESOLVED_OP])
+        stage[j] = np.int8(si[j, AP_SI_STAGE])
+        if si[j, AP_SI_TRUSTED] != 0:
+            trusted_mask |= 1 << j
+        if pick and si[j, AP_SI_STAGE] == STAGE_QUARANTINED:
+            r = sf[j, AP_SF_LAST_ID_CORR] if math.isfinite(sf[j, AP_SF_LAST_ID_CORR]) else 0.0
+            if r < best_r0:
+                best_r0 = r
+                best = j
     if pick and best < 0:
-        sim_t, bt = gf[AP_F64_SIM_TIME_S], math.inf
+        sim_t = gf[AP_F64_SIM_TIME_S]
+        best_retry_t = math.inf
         for j in range(9):
-            if si[j, 2] == STAGE_UNRESOLVABLE and si[j, 1] > 0 and sim_t >= sf[j, SF_S2_RETRY_AFTER_S]:
-                if sf[j, SF_S2_RETRY_AFTER_S] < bt:
-                    bt, best = sf[j, SF_S2_RETRY_AFTER_S], j
-    gi[AP_I64_TRUSTED_MASK] = m
+            if (
+                si[j, AP_SI_STAGE] == STAGE_UNRESOLVABLE
+                and si[j, AP_SI_CANDIDATE_OP] > 0
+                and sim_t >= sf[j, AP_SF_S2_RETRY_AFTER_S]
+            ):
+                if sf[j, AP_SF_S2_RETRY_AFTER_S] < best_retry_t:
+                    best_retry_t = sf[j, AP_SF_S2_RETRY_AFTER_S]
+                    best = j
+    gi[AP_I64_TRUSTED_MASK] = trusted_mask
     if pick:
         gi[AP_I64_ACTIVE_S2_SLOT] = best
         gi[AP_I64_S2_SVF_INIT] = 0
         gf[AP_F64_S2_WARMUP_S] = SVF_WARMUP_S
-        gi[6:11] = 0
+        gi[AP_I64_S2_CNT_BASE:AP_I64_S2_CNT_END] = 0
         s2f[:] = 0.0
 
 
 @njit(nogil=True, cache=True)
 def _op_corr(j: int, op: int, sf: np.ndarray) -> float:
-    sh = sf[j, 4]
-    m0, m1, m2 = int(O24_PERM[op, 0]), 3 + int(O24_PERM[op, 1]), 6 + int(O24_PERM[op, 2])
-    s0, s1, s2 = np.float64(O24_SIGN[op, 0]), np.float64(O24_SIGN[op, 1]), np.float64(O24_SIGN[op, 2])
-    a0, b0 = min(m0, m1), max(m0, m1)
-    a1, b1 = min(m0, m2), max(m0, m2)
-    a2, b2 = min(m1, m2), max(m1, m2)
-    num = s0 * sf[j, 14 + m0] + s1 * sf[j, 14 + m1] + s2 * sf[j, 14 + m2]
+    sh = sf[j, AP_SF_O24_SUM_H2]
+    m0 = int(O24_PERM[op, 0])
+    m1 = 3 + int(O24_PERM[op, 1])
+    m2 = 6 + int(O24_PERM[op, 2])
+    s0 = np.float64(O24_SIGN[op, 0])
+    s1 = np.float64(O24_SIGN[op, 1])
+    s2 = np.float64(O24_SIGN[op, 2])
+    num = (
+        s0 * sf[j, AP_SF_O24_HY_BASE + m0]
+        + s1 * sf[j, AP_SF_O24_HY_BASE + m1]
+        + s2 * sf[j, AP_SF_O24_HY_BASE + m2]
+    )
     den = (
-        sf[j, 23 + ((m0 * (17 - m0)) >> 1) + m0]
-        + sf[j, 23 + ((m1 * (17 - m1)) >> 1) + m1]
-        + sf[j, 23 + ((m2 * (17 - m2)) >> 1) + m2]
+        sf[j, AP_SF_O24_GG_BASE + _tri9_idx(m0, m0)]
+        + sf[j, AP_SF_O24_GG_BASE + _tri9_idx(m1, m1)]
+        + sf[j, AP_SF_O24_GG_BASE + _tri9_idx(m2, m2)]
         + 2.0 * (
-            s0 * s1 * sf[j, 23 + ((a0 * (17 - a0)) >> 1) + b0]
-            + s0 * s2 * sf[j, 23 + ((a1 * (17 - a1)) >> 1) + b1]
-            + s1 * s2 * sf[j, 23 + ((a2 * (17 - a2)) >> 1) + b2]
+            s0 * s1 * sf[j, AP_SF_O24_GG_BASE + _tri9_idx(m0, m1)]
+            + s0 * s2 * sf[j, AP_SF_O24_GG_BASE + _tri9_idx(m0, m2)]
+            + s1 * s2 * sf[j, AP_SF_O24_GG_BASE + _tri9_idx(m1, m2)]
         )
     )
     r = (num / math.sqrt(sh * den)) if (sh > 1e-12 and den > 1e-12) else 0.0
@@ -264,363 +400,761 @@ def _op_corr(j: int, op: int, sf: np.ndarray) -> float:
 
 @njit(nogil=True, cache=True)
 def _rz_corr(j: int, k: int, sf: np.ndarray) -> float:
-    sh, s, b = sf[j, 7], (1.0 if k < 2 else -1.0), (k & 1)
-    num = s * sf[j, 68 + b] + sf[j, 70]
-    den = sf[j, 71 + 3 * b] + sf[j, 76] + 2.0 * s * sf[j, 73 + 2 * b]
+    sh = sf[j, AP_SF_RZ_SUM_H2]
+    s = 1.0 if k < 2 else -1.0
+    b = k & 1
+    num = s * sf[j, AP_SF_RZ_HY_BASE + b] + sf[j, AP_SF_RZ_HY2]
+    den = (
+        sf[j, AP_SF_RZ_G00 + 3 * b]
+        + sf[j, AP_SF_RZ_G22]
+        + 2.0 * s * sf[j, AP_SF_RZ_G02 + 2 * b]
+    )
     r = (num / math.sqrt(sh * den)) if (sh > 1e-12 and den > 1e-12) else 0.0
     return clamp(r, -1.0, 1.0) if math.isfinite(r) else 0.0
 
 
 @njit(nogil=True, cache=True)
-def _healthy_peer(p: int, excl: int, awm: int, si: np.ndarray, sf: np.ndarray, p1c: np.ndarray, p1f: np.ndarray) -> bool:
-    if (awm & (1 << p)) == 0 or si[p, 3] == 0:
+def _healthy_peer(
+    p: int,
+    excl: int,
+    awm: int,
+    si: np.ndarray,
+    sf: np.ndarray,
+    p1c: np.ndarray,
+    p1f: np.ndarray,
+) -> bool:
+    if (awm & (1 << p)) == 0 or si[p, AP_SI_TRUSTED] == 0:
         return False
-    if math.isfinite(sf[p, 2]) and sf[p, 2] >= 0.50:
+    if math.isfinite(sf[p, AP_SF_LAST_ID_CORR]) and sf[p, AP_SF_LAST_ID_CORR] >= 0.50:
         return True
-    if si[p, 6] < 50:
+    if si[p, AP_SI_O24_CNT] < 50:
         for pi in range(4):
             o = int(PEER_NEIGHBORS[p, pi])
-            if o >= 0 and o != excl and si[o, 3] != 0 and p1c[p, pi] >= 100 and (p1f[p, pi, 1] / math.sqrt(max(1e-12, p1f[p, pi, 5] * p1f[p, pi, 0]))) >= 0.65:
+            if (
+                o >= 0
+                and o != excl
+                and si[o, AP_SI_TRUSTED] != 0
+                and p1c[p, pi] >= 100
+                and (
+                    p1f[p, pi, AP_P1F_DOT_BASE]
+                    / math.sqrt(max(1e-12, p1f[p, pi, AP_P1F_N2_BASE] * p1f[p, pi, AP_P1F_SUM_P2]))
+                ) >= 0.65
+            ):
                 return True
     return False
 
 
 @njit(nogil=True, cache=True)
-def _eval_gates(awm: int, gf: np.ndarray, gi: np.ndarray, si: np.ndarray, sf: np.ndarray, p1c: np.ndarray, p1f: np.ndarray, s2f: np.ndarray, pol_op: np.ndarray, stage: np.ndarray) -> int:
-    changed, n_peel = 0, 0
-    ps, pc, pr0, prb, r24 = np.empty(9, dtype=np.int64), np.empty(9, dtype=np.int64), np.empty(9), np.empty(9), np.empty(24)
+def _eval_gates(
+    awm: int,
+    gf: np.ndarray,
+    gi: np.ndarray,
+    si: np.ndarray,
+    sf: np.ndarray,
+    p1c: np.ndarray,
+    p1f: np.ndarray,
+    s2f: np.ndarray,
+    pol_op: np.ndarray,
+    stage: np.ndarray,
+    ps: np.ndarray,
+    pc: np.ndarray,
+    pr0: np.ndarray,
+    prb: np.ndarray,
+    r24: np.ndarray,
+    votes: np.ndarray,
+    sr0: np.ndarray,
+    srb: np.ndarray,
+) -> int:
+    changed = 0
+    n_peel = 0
     for j in range(9):
-        if si[j, 6] >= 50:
-            sf[j, 2] = _op_corr(j, int(si[j, 0]), sf)
-        if si[j, 2] != STAGE_MONITORING:
+        if si[j, AP_SI_O24_CNT] >= 50:
+            sf[j, AP_SF_LAST_ID_CORR] = _op_corr(j, int(si[j, AP_SI_RESOLVED_OP]), sf)
+        if si[j, AP_SI_STAGE] != STAGE_MONITORING:
             continue
-        cand, cr0, crb, mn, mag_ok = 0, 0.0, 0.0, si[j, 12], False
+        cand = 0
+        cr0 = 0.0
+        crb = 0.0
+        mn = si[j, AP_SI_MAG_CNT]
+        mag_ok = False
         if mn >= 50:
-            mh, ms = sf[j, 9] / mn, sf[j, 10] / mn
-            vh, vs = sf[j, 11] - mn * mh * mh, sf[j, 12] - mn * ms * ms
-            if vh > 1e-12 and vs > 1e-12 and ms >= STAGE1_MIN_MAG_SENS and ms >= STAGE1_MIN_MAG_RATIO * mh:
-                mc = (sf[j, 13] - mn * mh * ms) / math.sqrt(vh * vs)
+            mh = sf[j, AP_SF_MAG_SUM_H] / mn
+            ms = sf[j, AP_SF_MAG_SUM_S] / mn
+            vh = sf[j, AP_SF_MAG_SUM_H2] - mn * mh * mh
+            vs = sf[j, AP_SF_MAG_SUM_S2] - mn * ms * ms
+            if (
+                vh > 1e-12
+                and vs > 1e-12
+                and ms >= STAGE1_MIN_MAG_SENS
+                and ms >= STAGE1_MIN_MAG_RATIO * mh
+            ):
+                mc = (sf[j, AP_SF_MAG_SUM_HS] - mn * mh * ms) / math.sqrt(vh * vs)
                 mag_ok = math.isfinite(mc) and clamp(mc, -1.0, 1.0) >= 0.35
         if mag_ok:
-            if si[j, 9] >= 100 and si[j, 10] >= 2:
+            if si[j, AP_SI_RZ_CNT] >= 100 and si[j, AP_SI_RZ_BOUTS] >= 2:
                 r0 = _rz_corr(j, 0, sf)
                 if math.isfinite(r0) and r0 < 0.25:
-                    r24[0], r24[1], r24[2], r24[3] = r0, _rz_corr(j, 1, sf), _rz_corr(j, 2, sf), _rz_corr(j, 3, sf)
+                    r24[0] = r0
+                    r24[1] = _rz_corr(j, 1, sf)
+                    r24[2] = _rz_corr(j, 2, sf)
+                    r24[3] = _rz_corr(j, 3, sf)
                     bo, bv, sec = _top2(r24, 1, 4)
-                    if (bo == 2 and r0 < -0.25 and bv >= 0.60 and bv - r0 >= 0.50 and bv - sec >= 0.25) or ((bo == 1 or bo == 3) and bv >= 0.70 and bv - r0 >= 0.50 and bv - sec >= 0.30):
-                        cand, cr0, crb = bo, r0, bv
-            if cand == 0 and si[j, 6] >= 100 and si[j, 7] >= 2 and math.isfinite(sf[j, 2]) and sf[j, 2] < 0.25:
-                r0 = sf[j, 2]
-                r24[0], r24[1], r24[2], r24[3] = r0, _op_corr(j, 1, sf), _op_corr(j, 2, sf), _op_corr(j, 3, sf)
-                if sf[j, 5] / max(1, si[j, 6]) >= 0.45:
+                    if (
+                        (bo == 2 and r0 < -0.25 and bv >= 0.60 and bv - r0 >= 0.50 and bv - sec >= 0.25)
+                        or ((bo == 1 or bo == 3) and bv >= 0.70 and bv - r0 >= 0.50 and bv - sec >= 0.30)
+                    ):
+                        cand = bo
+                        cr0 = r0
+                        crb = bv
+            if (
+                cand == 0
+                and si[j, AP_SI_O24_CNT] >= 100
+                and si[j, AP_SI_O24_BOUTS] >= 2
+                and math.isfinite(sf[j, AP_SF_LAST_ID_CORR])
+                and sf[j, AP_SF_LAST_ID_CORR] < 0.25
+            ):
+                r0 = sf[j, AP_SF_LAST_ID_CORR]
+                r24[0] = r0
+                r24[1] = _op_corr(j, 1, sf)
+                r24[2] = _op_corr(j, 2, sf)
+                r24[3] = _op_corr(j, 3, sf)
+                if sf[j, AP_SF_O24_SUM_GXY] / max(1, si[j, AP_SI_O24_CNT]) >= 0.45:
                     bo, bv, sec = _top2(r24, 1, 4)
-                    if (bo == 2 and r0 < -0.25 and bv >= 0.60 and bv - r0 >= 0.50 and bv - sec >= 0.25) or ((bo == 1 or bo == 3) and bv >= 0.70 and bv - r0 >= 0.50 and bv - sec >= 0.30):
-                        cand, cr0, crb = bo, r0, bv
+                    if (
+                        (bo == 2 and r0 < -0.25 and bv >= 0.60 and bv - r0 >= 0.50 and bv - sec >= 0.25)
+                        or ((bo == 1 or bo == 3) and bv >= 0.70 and bv - r0 >= 0.50 and bv - sec >= 0.30)
+                    ):
+                        cand = bo
+                        cr0 = r0
+                        crb = bv
                 if cand == 0:
                     for op in range(4, 24):
                         r24[op] = _op_corr(j, op, sf)
                     bo, bv, sec = _top2(r24, 0, 24)
                     if bo >= 4 and r0 < -0.25 and bv >= 0.70 and bv - r0 >= 0.55 and bv - sec >= 0.25:
-                        cand, cr0, crb = bo, r0, bv
-        if cand == 0 and not ((si[j, 6] >= 50 and math.isfinite(sf[j, 2]) and sf[j, 2] >= 0.25) or (si[j, 9] >= 50 and _rz_corr(j, 0, sf) >= 0.25)):
-            votes, sr0, srb = np.zeros(4, dtype=np.int64), np.zeros(4), np.zeros(4)
+                        cand = bo
+                        cr0 = r0
+                        crb = bv
+        id_healthy = (
+            (si[j, AP_SI_O24_CNT] >= 50 and math.isfinite(sf[j, AP_SF_LAST_ID_CORR]) and sf[j, AP_SF_LAST_ID_CORR] >= 0.25)
+            or (si[j, AP_SI_RZ_CNT] >= 50 and _rz_corr(j, 0, sf) >= 0.25)
+        )
+        if cand == 0 and (not id_healthy):
+            votes[:] = 0
+            sr0[:] = 0.0
+            srb[:] = 0.0
             for pi in range(4):
                 p = int(PEER_NEIGHBORS[j, pi])
-                if p < 0 or si[p, 3] == 0 or (si[p, 6] >= 50 and math.isfinite(sf[p, 2]) and sf[p, 2] < 0.25) or p1c[j, pi] < 100 or p1f[j, pi, 0] <= 1e-12:
+                if (
+                    p < 0
+                    or si[p, AP_SI_TRUSTED] == 0
+                    or (si[p, AP_SI_O24_CNT] >= 50 and math.isfinite(sf[p, AP_SF_LAST_ID_CORR]) and sf[p, AP_SF_LAST_ID_CORR] < 0.25)
+                    or p1c[j, pi] < 100
+                    or p1f[j, pi, AP_P1F_SUM_P2] <= 1e-12
+                ):
                     continue
                 for k in range(4):
-                    rk = p1f[j, pi, 1 + k] / math.sqrt(max(1e-12, p1f[j, pi, 5 + k] * p1f[j, pi, 0]))
+                    rk = p1f[j, pi, AP_P1F_DOT_BASE + k] / math.sqrt(
+                        max(1e-12, p1f[j, pi, AP_P1F_N2_BASE + k] * p1f[j, pi, AP_P1F_SUM_P2])
+                    )
                     r24[k] = clamp(rk, -1.0, 1.0) if math.isfinite(rk) else 0.0
                 if r24[0] >= 0.05:
                     continue
                 bo, bv, sec = _top2(r24, 1, 4)
-                rms0, rmsb = math.sqrt(p1f[j, pi, 9] / p1c[j, pi]), math.sqrt(p1f[j, pi, 9 + bo] / p1c[j, pi])
-                if bv >= 0.72 and bv - r24[0] >= 0.65 and bv - sec >= 0.30 and ((1.0 - rmsb / rms0) if rms0 > 1e-6 else 0.0) >= 0.40:
+                rms0 = math.sqrt(p1f[j, pi, AP_P1F_DIFF2_BASE] / p1c[j, pi])
+                rmsb = math.sqrt(p1f[j, pi, AP_P1F_DIFF2_BASE + bo] / p1c[j, pi])
+                rms_impr = (1.0 - rmsb / rms0) if rms0 > 1e-6 else 0.0
+                if bv >= 0.72 and bv - r24[0] >= 0.65 and bv - sec >= 0.30 and rms_impr >= 0.40:
                     votes[bo] += 1
                     sr0[bo] += r24[0]
                     srb[bo] += bv
             wo = int(np.argmax(votes[1:4])) + 1
             if votes[wo] > 1:
-                cand, cr0, crb = wo, sr0[wo] / votes[wo], srb[wo] / votes[wo]
+                cand = wo
+                cr0 = sr0[wo] / votes[wo]
+                crb = srb[wo] / votes[wo]
         if cand > 0:
-            ps[n_peel], pc[n_peel], pr0[n_peel], prb[n_peel] = j, cand, cr0, crb
+            ps[n_peel] = j
+            pc[n_peel] = cand
+            pr0[n_peel] = cr0
+            prb[n_peel] = crb
             n_peel += 1
     # Stable insertion sort by pr0 ascending (preserves slot index order on ties)
     for i in range(1, n_peel):
-        ks, kc, kr0, krb, m = ps[i], pc[i], pr0[i], prb[i], i - 1
+        ks = ps[i]
+        kc = pc[i]
+        kr0 = pr0[i]
+        krb = prb[i]
+        m = i - 1
         while m >= 0 and pr0[m] > kr0:
-            ps[m + 1], pc[m + 1], pr0[m + 1], prb[m + 1] = ps[m], pc[m], pr0[m], prb[m]
+            ps[m + 1] = ps[m]
+            pc[m + 1] = pc[m]
+            pr0[m + 1] = pr0[m]
+            prb[m + 1] = prb[m]
             m -= 1
-        ps[m + 1], pc[m + 1], pr0[m + 1], prb[m + 1] = ks, kc, kr0, krb
+        ps[m + 1] = ks
+        pc[m + 1] = kc
+        pr0[m + 1] = kr0
+        prb[m + 1] = krb
     for i in range(n_peel):
         j = ps[i]
-        si[j, 2], si[j, 1], si[j, 3], sf[j, 3] = STAGE_QUARANTINED, pc[i], 0, prb[i]
+        si[j, AP_SI_STAGE] = STAGE_QUARANTINED
+        si[j, AP_SI_CANDIDATE_OP] = pc[i]
+        si[j, AP_SI_TRUSTED] = 0
+        sf[j, AP_SF_LAST_BEST_CORR] = prb[i]
         changed |= 1 << j
     if n_peel > 0:
         cur_s2 = int(gi[AP_I64_ACTIVE_S2_SLOT])
-        _sync_s2(gi, gf, si, sf, s2f, pol_op, stage, cur_s2 < 0 or si[cur_s2, 2] == STAGE_UNRESOLVABLE)
+        _sync_s2(gi, gf, si, sf, s2f, pol_op, stage, cur_s2 < 0 or si[cur_s2, AP_SI_STAGE] == STAGE_UNRESOLVABLE)
     elif gi[AP_I64_ACTIVE_S2_SLOT] < 0:
         sim_t = gf[AP_F64_SIM_TIME_S]
         for j in range(9):
-            if si[j, 2] == STAGE_UNRESOLVABLE and si[j, 1] > 0 and sim_t >= sf[j, SF_S2_RETRY_AFTER_S]:
+            if (
+                si[j, AP_SI_STAGE] == STAGE_UNRESOLVABLE
+                and si[j, AP_SI_CANDIDATE_OP] > 0
+                and sim_t >= sf[j, AP_SF_S2_RETRY_AFTER_S]
+            ):
                 _sync_s2(gi, gf, si, sf, s2f, pol_op, stage, True)
                 break
     if gi[AP_I64_ACTIVE_S2_SLOT] >= 0:
-        s2, any_h = int(gi[AP_I64_ACTIVE_S2_SLOT]), False
+        s2 = int(gi[AP_I64_ACTIVE_S2_SLOT])
+        any_h = False
         for pi in range(4):
             if PEER_NEIGHBORS[s2, pi] >= 0 and _healthy_peer(int(PEER_NEIGHBORS[s2, pi]), s2, awm, si, sf, p1c, p1f):
                 any_h = True
                 break
-        b_pi, b_rc, b_r0, b_rms0, b_rmsc, max_c = -1, -2.0, 0.0, 0.0, 0.0, 0
-        for pi in range(0 if any_h else 4, 4 if any_h else 5):
-            cnt = int(gi[6 + pi])
+        b_pi = -1
+        b_rc = -2.0
+        b_r0 = 0.0
+        b_rms0 = 0.0
+        b_rmsc = 0.0
+        max_c = 0
+        pi_start = 0 if any_h else 4
+        pi_end = 4 if any_h else 5
+        for pi in range(pi_start, pi_end):
+            cnt = int(gi[AP_I64_S2_CNT_BASE + pi])
             max_c = max(max_c, cnt)
             if cnt < 100:
                 continue
-            r0 = s2f[pi, 0] / math.sqrt(max(1e-12, s2f[pi, 1] * s2f[pi, 2]))
-            rc = s2f[pi, 4] / math.sqrt(max(1e-12, s2f[pi, 5] * s2f[pi, 2]))
+            r0 = s2f[pi, AP_S2F_DOT0] / math.sqrt(max(1e-12, s2f[pi, AP_S2F_NJ0] * s2f[pi, AP_S2F_NPS]))
+            rc = s2f[pi, AP_S2F_DOTC] / math.sqrt(max(1e-12, s2f[pi, AP_S2F_NJC] * s2f[pi, AP_S2F_NPS]))
             if math.isfinite(rc) and math.isfinite(r0) and rc > b_rc:
-                b_rc, b_r0, b_rms0, b_rmsc, b_pi = rc, r0, math.sqrt(s2f[pi, 3] / cnt), math.sqrt(s2f[pi, 6] / cnt), pi
-        if b_pi >= 0 and b_rc >= 0.65 and b_rc - b_r0 >= 0.40 and ((1.0 - b_rmsc / b_rms0) if b_rms0 > 1e-6 else 0.0) >= 0.35:
-            si[s2, 0], si[s2, 3], si[s2, 2] = si[s2, 1], 1, STAGE_CONFIRMED
+                b_rc = rc
+                b_r0 = r0
+                b_rms0 = math.sqrt(s2f[pi, AP_S2F_DIFF0] / cnt)
+                b_rmsc = math.sqrt(s2f[pi, AP_S2F_DIFFC] / cnt)
+                b_pi = pi
+        rms_impr_s2 = (1.0 - b_rmsc / b_rms0) if b_rms0 > 1e-6 else 0.0
+        if b_pi >= 0 and b_rc >= 0.65 and b_rc - b_r0 >= 0.40 and rms_impr_s2 >= 0.35:
+            si[s2, AP_SI_RESOLVED_OP] = si[s2, AP_SI_CANDIDATE_OP]
+            si[s2, AP_SI_TRUSTED] = 1
+            si[s2, AP_SI_STAGE] = STAGE_CONFIRMED
             _sync_s2(gi, gf, si, sf, s2f, pol_op, stage, True)
             changed |= 1 << s2
         elif max_c >= 300:
             if b_pi >= 0 and b_r0 >= 0.55 and b_rms0 < b_rmsc:
-                si[s2, 0] = si[s2, 1] = 0
-                si[s2, 3], si[s2, 2] = 1, STAGE_MONITORING
-                sf[s2, SF_S2_RETRY_AFTER_S] = 0.0
+                si[s2, AP_SI_RESOLVED_OP] = 0
+                si[s2, AP_SI_CANDIDATE_OP] = 0
+                si[s2, AP_SI_TRUSTED] = 1
+                si[s2, AP_SI_STAGE] = STAGE_MONITORING
+                sf[s2, AP_SF_S2_RETRY_AFTER_S] = 0.0
                 _clear_s1(s2, si, sf, p1c, p1f)
                 changed |= 1 << s2
             else:
-                si[s2, 0], si[s2, 3], si[s2, 2] = 0, 0, STAGE_UNRESOLVABLE
-                sf[s2, SF_S2_RETRY_AFTER_S] = gf[AP_F64_SIM_TIME_S] + STAGE2_REPROBE_COOLDOWN_S
+                si[s2, AP_SI_RESOLVED_OP] = 0
+                si[s2, AP_SI_TRUSTED] = 0
+                si[s2, AP_SI_STAGE] = STAGE_UNRESOLVABLE
+                sf[s2, AP_SF_S2_RETRY_AFTER_S] = gf[AP_F64_SIM_TIME_S] + STAGE2_REPROBE_COOLDOWN_S
             _sync_s2(gi, gf, si, sf, s2f, pol_op, stage, True)
     return changed
 
 
 @njit(nogil=True, cache=True)
-def _polarity_ingest_core(
-    now_ns: int, ph3: np.ndarray, qh4: np.ndarray, hmd_fresh: bool,
-    q_raw: np.ndarray, a_sens: np.ndarray, fresh_m: int, conn_m: int,
-    q_wf: np.ndarray, has_qwf: bool, wf_m: int,
-    gf: np.ndarray, gi: np.ndarray, hsvf: np.ndarray, ssvf: np.ndarray,
-    si: np.ndarray, sf: np.ndarray, p1c: np.ndarray, p1f: np.ndarray, s2f: np.ndarray,
-    pol_op: np.ndarray, stage: np.ndarray,
-) -> int:
-    if gi[0] != 0 and 0 <= (now_ns - gi[0]) < MIN_DT_NS:
-        return 0
-    dt = 0.02 if gi[0] == 0 else (now_ns - gi[0]) * 1e-9
-    gi[0] = now_ns
-    if (not math.isfinite(dt)) or dt <= 0.0 or dt > MAX_DT_S:
-        gi[1] = gi[2] = gi[4] = 0
-        gf[4] = gf[6] = SVF_WARMUP_S
-        gf[5] = 0.0
-        hsvf[6] = 0.0
-        si[:, 4:6] = 0
-        sf[:, 0:2] = SVF_WARMUP_S
-        return 0
-    gf[2] += dt
-    a = WC * dt
-    e, a2, eh = math.exp(-a), 0.5 * a * a, math.exp(-HP_WC * dt)
-    a3, omeh, hmd_ok, inp = a2 * a / 3.0, 1.0 - eh, False, np.empty(21)
+def _step1_hmd_svf(
+    dt: float,
+    ph3: np.ndarray,
+    qh4: np.ndarray,
+    hmd_fresh: bool,
+    gf: np.ndarray,
+    gi: np.ndarray,
+    hsvf: np.ndarray,
+    inp: np.ndarray,
+    rh: np.ndarray,
+    a: float,
+    e: float,
+    a2: float,
+    a3: float,
+    eh: float,
+    omeh: float,
+) -> bool:
+    hmd_ok = False
     if hmd_fresh and math.isfinite(ph3[0] + ph3[1] + ph3[2]) and _fin_q(qh4):
-        rh = np.empty(9)
         qto_mat3_s(qh4[0], qh4[1], qh4[2], qh4[3], rh, 0)
-        inp[0] = ph3[0] + gf[0] * rh[2] - gf[1] * rh[1]
-        inp[1] = ph3[1] + gf[0] * rh[5] - gf[1] * rh[4]
-        inp[2] = ph3[2] + gf[0] * rh[8] - gf[1] * rh[7]
-        if gi[2] == 0:
-            gf[8:12] = qh4
-            gi[2] = 1
-            gf[5] = 0.0
+        hs = gf[AP_F64_HEAD_SHIFT]
+        nl = gf[AP_F64_NECK_LEN]
+        inp[0] = ph3[0] + hs * rh[2] - nl * rh[1]
+        inp[1] = ph3[1] + hs * rh[5] - nl * rh[4]
+        inp[2] = ph3[2] + hs * rh[8] - nl * rh[7]
+        if gi[AP_I64_HMD_Q_INIT] == 0:
+            gf[AP_F64_PREV_HMD_Q_BASE:AP_F64_PREV_HMD_Q_END] = qh4
+            gi[AP_I64_HMD_Q_INIT] = 1
+            gf[AP_F64_HMD_ANG_DPS] = 0.0
         else:
-            den = math.sqrt(float(np.dot(qh4, qh4)) * float(np.dot(gf[8:12], gf[8:12])))
-            ang = 0.0 if ((not math.isfinite(den)) or den < 1e-12) else 2.0 * math.acos(clamp(abs(float(np.dot(qh4, gf[8:12]))) / den, 0.0, 1.0)) * RAD_TO_DEG
-            gf[8:12] = qh4
-            gf[5] += (dt / (0.04 + dt)) * (min(2000.0, (ang if math.isfinite(ang) else 0.0) / dt) - gf[5])
-        seedh = gi[1] == 0
+            prev_q = gf[AP_F64_PREV_HMD_Q_BASE:AP_F64_PREV_HMD_Q_END]
+            den = math.sqrt(float(np.dot(qh4, qh4)) * float(np.dot(prev_q, prev_q)))
+            ang = (
+                0.0
+                if ((not math.isfinite(den)) or den < 1e-12)
+                else 2.0 * math.acos(clamp(abs(float(np.dot(qh4, prev_q))) / den, 0.0, 1.0)) * RAD_TO_DEG
+            )
+            gf[AP_F64_PREV_HMD_Q_BASE:AP_F64_PREV_HMD_Q_END] = qh4
+            gf[AP_F64_HMD_ANG_DPS] += (dt / (0.04 + dt)) * (
+                min(2000.0, (ang if math.isfinite(ang) else 0.0) / dt) - gf[AP_F64_HMD_ANG_DPS]
+            )
+        seedh = gi[AP_I64_HMD_SVF_INIT] == 0
         _svf(hsvf, 0, inp, 0, 3, seedh, WC2, a, e, a2, a3, eh, omeh)
         if seedh:
-            gi[1] = 1
-            gf[4] = SVF_WARMUP_S
+            gi[AP_I64_HMD_SVF_INIT] = 1
+            gf[AP_F64_HMD_WARMUP_S] = SVF_WARMUP_S
         else:
-            gf[4] = max(0.0, gf[4] - dt)
-            hmd_ok = gf[4] <= 0.0
+            gf[AP_F64_HMD_WARMUP_S] = max(0.0, gf[AP_F64_HMD_WARMUP_S] - dt)
+            hmd_ok = gf[AP_F64_HMD_WARMUP_S] <= 0.0
     else:
-        gi[1] = gi[2] = 0
-        gf[4] = SVF_WARMUP_S
-        gf[5] = 0.0
-    ay_h, m_h = hsvf[6, 1], math.sqrt(float(np.dot(hsvf[6], hsvf[6])))
-    h_calm, sw_m, sww_m, s2_act = (hmd_ok and gf[5] <= 180.0), 0, 0, (gi[3] >= 0)
-    h_excy = h_calm and abs(ay_h) > 0.35
+        gi[AP_I64_HMD_SVF_INIT] = 0
+        gi[AP_I64_HMD_Q_INIT] = 0
+        gf[AP_F64_HMD_WARMUP_S] = SVF_WARMUP_S
+        gf[AP_F64_HMD_ANG_DPS] = 0.0
+    return hmd_ok
+
+
+@njit(nogil=True, cache=True)
+def _step1_hmd_from_bus(
+    dt: float,
+    bus_f64: np.ndarray,
+    bus_i64: np.ndarray,
+    bus_ah_f: np.ndarray,
+    gf: np.ndarray,
+    gi: np.ndarray,
+    hsvf: np.ndarray,
+    eh: float,
+    omeh: float,
+) -> bool:
+    """Apply only the 3-ch 0.30 Hz HPF on shared 200 Hz FrontEndSignalBus HMD ah_f."""
+    if (
+        bus_i64[_FEB_I_HMD_FRESH] != 0
+        and bus_i64[_FEB_I_HMD_USABLE] != 0
+        and math.isfinite(bus_ah_f[0] + bus_ah_f[1] + bus_ah_f[2])
+    ):
+        w_ema = bus_f64[_FEB_F_W_HMD_EMA]
+        gf[AP_F64_HMD_ANG_DPS] = w_ema if math.isfinite(w_ema) else 0.0
+        if gi[AP_I64_HMD_SVF_INIT] == 0:
+            for c in range(3):
+                hsvf[5, c] = 0.0
+                hsvf[AP_SVF_OUT_ROW, c] = 0.0
+            gi[AP_I64_HMD_SVF_INIT] = 1
+            gf[AP_F64_HMD_WARMUP_S] = SVF_WARMUP_S
+            return False
+        for c in range(3):
+            y = bus_ah_f[c]
+            hp = eh * hsvf[5, c] + omeh * y
+            hsvf[5, c] = 0.0 if abs(hp) < 1e-20 else hp
+            hsvf[AP_SVF_OUT_ROW, c] = y - hsvf[5, c]
+        gf[AP_F64_HMD_WARMUP_S] = max(0.0, gf[AP_F64_HMD_WARMUP_S] - dt)
+        return gf[AP_F64_HMD_WARMUP_S] <= 0.0
+    gi[AP_I64_HMD_SVF_INIT] = 0
+    gf[AP_F64_HMD_WARMUP_S] = SVF_WARMUP_S
+    gf[AP_F64_HMD_ANG_DPS] = 0.0
+    hsvf[AP_SVF_OUT_ROW, 0] = 0.0
+    hsvf[AP_SVF_OUT_ROW, 1] = 0.0
+    hsvf[AP_SVF_OUT_ROW, 2] = 0.0
+    return False
+
+
+@njit(nogil=True, cache=True)
+def _step2_slots_svf_and_s1_hmd(
+    dt: float,
+    q_raw: np.ndarray,
+    a_sens: np.ndarray,
+    fresh_m: int,
+    conn_m: int,
+    q_wf: np.ndarray,
+    has_qwf: bool,
+    wf_m: int,
+    h_calm: bool,
+    h_excy: bool,
+    ay_h: float,
+    m_h: float,
+    s2_act: bool,
+    gf: np.ndarray,
+    si: np.ndarray,
+    sf: np.ndarray,
+    ssvf: np.ndarray,
+    inp: np.ndarray,
+    a: float,
+    e: float,
+    a2: float,
+    a3: float,
+    eh: float,
+    omeh: float,
+) -> tuple[int, int]:
+    sw_m = 0
+    sww_m = 0
+    sim_t = gf[AP_F64_SIM_TIME_S]
     for j in range(9):
-        bit, ax, ay, az = 1 << j, a_sens[j, 0], a_sens[j, 1], a_sens[j, 2]
-        if (conn_m & bit) == 0 or (fresh_m & bit) == 0 or (not _fin_q(q_raw[j])) or (not math.isfinite(ax + ay + az)) or (ax * ax + ay * ay + az * az) > 1600.0:
-            si[j, 4:6] = 0
-            sf[j, 0:2] = SVF_WARMUP_S
+        bit = 1 << j
+        ax = a_sens[j, 0]
+        ay = a_sens[j, 1]
+        az = a_sens[j, 2]
+        if (
+            (conn_m & bit) == 0
+            or (fresh_m & bit) == 0
+            or (not _fin_q(q_raw[j]))
+            or (not math.isfinite(ax + ay + az))
+            or (ax * ax + ay * ay + az * az) > 1600.0
+        ):
+            si[j, AP_SI_SVF0_INIT : AP_SI_SVFW_INIT + 1] = 0
+            sf[j, AP_SF_WARMUP0_S : AP_SF_WARMUPW_S + 1] = SVF_WARMUP_S
             continue
-        qw, qx, qy, qz = q_raw[j, 0], q_raw[j, 1], q_raw[j, 2], q_raw[j, 3]
+        qw = q_raw[j, 0]
+        qx = q_raw[j, 1]
+        qy = q_raw[j, 2]
+        qz = q_raw[j, 3]
         qi = 1.0 / math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
-        qw, qx, qy, qz = qw * qi, qx * qi, qy * qi, qz * qi
-        gx, gy, gz = 2.0 * (qx * qy + qw * qz), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz - qw * qx)
-        inp[0], inp[1], inp[2] = gx * ax, gx * ay, gx * az
-        inp[3], inp[4], inp[5] = gy * ax, gy * ay, gy * az
-        inp[6], inp[7], inp[8] = gz * ax, gz * ay, gz * az
-        inp[9], inp[10], inp[11] = ax, ay, az
+        qw *= qi
+        qx *= qi
+        qy *= qi
+        qz *= qi
+        gx = 2.0 * (qx * qy + qw * qz)
+        gy = 1.0 - 2.0 * (qx * qx + qz * qz)
+        gz = 2.0 * (qy * qz - qw * qx)
+        inp[0] = gx * ax
+        inp[1] = gx * ay
+        inp[2] = gx * az
+        inp[3] = gy * ax
+        inp[4] = gy * ay
+        inp[5] = gy * az
+        inp[6] = gz * ax
+        inp[7] = gz * ay
+        inp[8] = gz * az
+        inp[9] = ax
+        inp[10] = ay
+        inp[11] = az
         want_w = (wf_m & bit) != 0 and ((not has_qwf) or _fin_q(q_wf[j])) and (s2_act or has_qwf)
         if want_w:
-            lx, ly, lz = apply_o24_vec3(int(si[j, 0]), ax, ay, az)
+            lx, ly, lz = apply_o24_vec3(int(si[j, AP_SI_RESOLVED_OP]), ax, ay, az)
             awf = has_qwf and _fin_q(q_wf[j])
             for c0, vx, vy, vz in ((12, lx, ly, 0.0), (15, -ly, lx, 0.0), (18, 0.0, 0.0, lz)):
                 rx, ry, rz = qrot_s(qw, qx, qy, qz, vx, vy, vz)
-                inp[c0], inp[c0 + 1], inp[c0 + 2] = qrot_s(q_wf[j, 0], q_wf[j, 1], q_wf[j, 2], q_wf[j, 3], rx, ry, rz) if awf else (rx, ry, rz)
-        seed0 = si[j, 4] == 0
+                if awf:
+                    rx, ry, rz = qrot_s(q_wf[j, 0], q_wf[j, 1], q_wf[j, 2], q_wf[j, 3], rx, ry, rz)
+                inp[c0] = rx
+                inp[c0 + 1] = ry
+                inp[c0 + 2] = rz
+        seed0 = si[j, AP_SI_SVF0_INIT] == 0
         _svf(ssvf[j], 0, inp, 0, 12, seed0, 0.0, a, e, a2, a3, eh, omeh)
         if seed0:
-            si[j, 4] = 1
-            sf[j, 0] = SVF_WARMUP_S
+            si[j, AP_SI_SVF0_INIT] = 1
+            sf[j, AP_SF_WARMUP0_S] = SVF_WARMUP_S
         if want_w:
-            seedw = seed0 or si[j, 5] == 0
+            seedw = seed0 or si[j, AP_SI_SVFW_INIT] == 0
             _svf(ssvf[j], 0, inp, 12, 21, seedw, 0.0, a, e, a2, a3, eh, omeh)
             if seedw:
-                si[j, 5] = 1
-                sf[j, 1] = SVF_WARMUP_S
+                si[j, AP_SI_SVFW_INIT] = 1
+                sf[j, AP_SF_WARMUPW_S] = SVF_WARMUP_S
             else:
-                sf[j, 1] = max(0.0, sf[j, 1] - dt)
-                sww_m |= bit if sf[j, 1] <= 0.0 else 0
+                sf[j, AP_SF_WARMUPW_S] = max(0.0, sf[j, AP_SF_WARMUPW_S] - dt)
+                if sf[j, AP_SF_WARMUPW_S] <= 0.0:
+                    sww_m |= bit
         else:
-            si[j, 5] = 0
-            sf[j, 1] = SVF_WARMUP_S
-        if seed0 or sf[j, 0] > 0.0:
-            sf[j, 0] = sf[j, 0] if seed0 else max(0.0, sf[j, 0] - dt)
+            si[j, AP_SI_SVFW_INIT] = 0
+            sf[j, AP_SF_WARMUPW_S] = SVF_WARMUP_S
+        if seed0 or sf[j, AP_SF_WARMUP0_S] > 0.0:
+            if not seed0:
+                sf[j, AP_SF_WARMUP0_S] = max(0.0, sf[j, AP_SF_WARMUP0_S] - dt)
             continue
         sw_m |= bit
-        bp = ssvf[j, 6]
-        if h_calm and (si[j, 2] == STAGE_MONITORING or si[j, 2] == STAGE_CONFIRMED):
+        bp = ssvf[j, AP_SVF_OUT_ROW]
+        if h_calm and (si[j, AP_SI_STAGE] == STAGE_MONITORING or si[j, AP_SI_STAGE] == STAGE_CONFIRMED):
             ms = math.sqrt(bp[9] * bp[9] + bp[10] * bp[10] + bp[11] * bp[11])
             if m_h > 0.20 or ms > 0.20:
-                si[j, 12] += 1
-                sf[j, 9] += m_h
-                sf[j, 10] += ms
-                sf[j, 11] += m_h * m_h
-                sf[j, 12] += ms * ms
-                sf[j, 13] += m_h * ms
+                si[j, AP_SI_MAG_CNT] += 1
+                sf[j, AP_SF_MAG_SUM_H] += m_h
+                sf[j, AP_SF_MAG_SUM_S] += ms
+                sf[j, AP_SF_MAG_SUM_H2] += m_h * m_h
+                sf[j, AP_SF_MAG_SUM_S2] += ms * ms
+                sf[j, AP_SF_MAG_SUM_HS] += m_h * ms
             if h_excy:
                 gxy = math.hypot(gx, gy)
-                si[j, 6] += 1
-                sf[j, 4] += ay_h * ay_h
-                sf[j, 5] += gxy
-                u = 23
+                si[j, AP_SI_O24_CNT] += 1
+                sf[j, AP_SF_O24_SUM_H2] += ay_h * ay_h
+                sf[j, AP_SF_O24_SUM_GXY] += gxy
+                u = AP_SF_O24_GG_BASE
                 for p in range(9):
-                    sf[j, 14 + p] += ay_h * bp[p]
+                    sf[j, AP_SF_O24_HY_BASE + p] += ay_h * bp[p]
                     for q in range(p, 9):
                         sf[j, u] += bp[p] * bp[q]
                         u += 1
-                if si[j, 7] == 0 or (gf[2] - sf[j, 6]) >= 2.0:
-                    si[j, 8] += 1
-                    if si[j, 8] >= 35:
-                        si[j, 7] += 1
-                        sf[j, 6] = gf[2]
-                        si[j, 8] = 0
+                if si[j, AP_SI_O24_BOUTS] == 0 or (sim_t - sf[j, AP_SF_O24_LAST_BOUT_S]) >= 2.0:
+                    si[j, AP_SI_O24_BOUT_RUN] += 1
+                    if si[j, AP_SI_O24_BOUT_RUN] >= 35:
+                        si[j, AP_SI_O24_BOUTS] += 1
+                        sf[j, AP_SF_O24_LAST_BOUT_S] = sim_t
+                        si[j, AP_SI_O24_BOUT_RUN] = 0
                 if gxy >= 0.70:
-                    b0, b1, b2 = bp[0] + bp[4], -bp[1] + bp[3], bp[8]
-                    si[j, 9] += 1
-                    sf[j, 7] += ay_h * ay_h
-                    sf[j, 68] += ay_h * b0
-                    sf[j, 69] += ay_h * b1
-                    sf[j, 70] += ay_h * b2
-                    sf[j, 71] += b0 * b0
-                    sf[j, 72] += b0 * b1
-                    sf[j, 73] += b0 * b2
-                    sf[j, 74] += b1 * b1
-                    sf[j, 75] += b1 * b2
-                    sf[j, 76] += b2 * b2
-                    if si[j, 10] == 0 or (gf[2] - sf[j, 8]) >= 2.0:
-                        si[j, 11] += 1
-                        if si[j, 11] >= 35:
-                            si[j, 10] += 1
-                            sf[j, 8] = gf[2]
-                            si[j, 11] = 0
-    if h_calm and has_qwf and sww_m != 0:
-        a4, n4 = np.empty((4, 3)), np.empty(4)
-        for j in range(9):
-            if (si[j, 2] != STAGE_MONITORING and si[j, 2] != STAGE_CONFIRMED) or (sww_m & (1 << j)) == 0:
+                    b0 = bp[0] + bp[4]
+                    b1 = -bp[1] + bp[3]
+                    b2 = bp[8]
+                    si[j, AP_SI_RZ_CNT] += 1
+                    sf[j, AP_SF_RZ_SUM_H2] += ay_h * ay_h
+                    sf[j, AP_SF_RZ_HY0] += ay_h * b0
+                    sf[j, AP_SF_RZ_HY1] += ay_h * b1
+                    sf[j, AP_SF_RZ_HY2] += ay_h * b2
+                    sf[j, AP_SF_RZ_G00] += b0 * b0
+                    sf[j, AP_SF_RZ_G01] += b0 * b1
+                    sf[j, AP_SF_RZ_G02] += b0 * b2
+                    sf[j, AP_SF_RZ_G11] += b1 * b1
+                    sf[j, AP_SF_RZ_G12] += b1 * b2
+                    sf[j, AP_SF_RZ_G22] += b2 * b2
+                    if si[j, AP_SI_RZ_BOUTS] == 0 or (sim_t - sf[j, AP_SF_RZ_LAST_BOUT_S]) >= 2.0:
+                        si[j, AP_SI_RZ_BOUT_RUN] += 1
+                        if si[j, AP_SI_RZ_BOUT_RUN] >= 35:
+                            si[j, AP_SI_RZ_BOUTS] += 1
+                            sf[j, AP_SF_RZ_LAST_BOUT_S] = sim_t
+                            si[j, AP_SI_RZ_BOUT_RUN] = 0
+    return sw_m, sww_m
+
+
+@njit(nogil=True, cache=True)
+def _step3_s1_peer_accum(
+    sww_m: int,
+    si: np.ndarray,
+    ssvf: np.ndarray,
+    p1c: np.ndarray,
+    p1f: np.ndarray,
+    a4: np.ndarray,
+    n4: np.ndarray,
+) -> None:
+    for j in range(9):
+        if (
+            (si[j, AP_SI_STAGE] != STAGE_MONITORING and si[j, AP_SI_STAGE] != STAGE_CONFIRMED)
+            or (sww_m & (1 << j)) == 0
+        ):
+            continue
+        u0 = ssvf[j, AP_SVF_OUT_ROW, 12:15]
+        u9 = ssvf[j, AP_SVF_OUT_ROW, 15:18]
+        uz = ssvf[j, AP_SVF_OUT_ROW, 18:21]
+        a4[0] = u0 + uz
+        a4[1] = u9 + uz
+        a4[2] = -u0 + uz
+        a4[3] = -u9 + uz
+        for k in range(4):
+            n4[k] = float(np.dot(a4[k], a4[k]))
+        if n4[0] < 0.2025:
+            continue
+        n0 = math.sqrt(n4[0])
+        for pi in range(4):
+            p = int(PEER_NEIGHBORS[j, pi])
+            if p < 0 or (sww_m & (1 << p)) == 0 or si[p, AP_SI_TRUSTED] == 0:
                 continue
-            u0, u9, uz = ssvf[j, 6, 12:15], ssvf[j, 6, 15:18], ssvf[j, 6, 18:21]
-            a4[0], a4[1], a4[2], a4[3] = u0 + uz, u9 + uz, -u0 + uz, -u9 + uz
+            pv = ssvf[p, AP_SVF_OUT_ROW, 12:15] + ssvf[p, AP_SVF_OUT_ROW, 18:21]
+            nps = float(np.dot(pv, pv))
+            if nps < 0.2025 or not (0.40 <= n0 / math.sqrt(nps) <= 2.50):
+                continue
+            p1c[j, pi] += 1
+            p1f[j, pi, AP_P1F_SUM_P2] += nps
             for k in range(4):
-                n4[k] = float(np.dot(a4[k], a4[k]))
-            if n4[0] < 0.2025:
-                continue
-            n0 = math.sqrt(n4[0])
-            for pi in range(4):
-                p = int(PEER_NEIGHBORS[j, pi])
-                if p < 0 or (sww_m & (1 << p)) == 0 or si[p, 3] == 0:
+                d = a4[k] - pv
+                p1f[j, pi, AP_P1F_DOT_BASE + k] += float(np.dot(a4[k], pv))
+                p1f[j, pi, AP_P1F_N2_BASE + k] += n4[k]
+                p1f[j, pi, AP_P1F_DIFF2_BASE + k] += float(np.dot(d, d))
+
+
+@njit(nogil=True, cache=True)
+def _step4_s2_confirm_accum(
+    dt: float,
+    s2: int,
+    awm: int,
+    sw_m: int,
+    sww_m: int,
+    wf_m: int,
+    q_raw: np.ndarray,
+    a_sens: np.ndarray,
+    q_wf: np.ndarray,
+    has_qwf: bool,
+    h_calm: bool,
+    ay_h: float,
+    m_h: float,
+    gf: np.ndarray,
+    gi: np.ndarray,
+    hsvf: np.ndarray,
+    ssvf: np.ndarray,
+    si: np.ndarray,
+    sf: np.ndarray,
+    p1c: np.ndarray,
+    p1f: np.ndarray,
+    s2f: np.ndarray,
+    inp: np.ndarray,
+    a: float,
+    e: float,
+    a2: float,
+    a3: float,
+    eh: float,
+    omeh: float,
+) -> None:
+    if (
+        ((sw_m & sww_m) & (1 << s2)) == 0
+        or (wf_m & (1 << s2)) == 0
+        or (has_qwf and not _fin_q(q_wf[s2]))
+    ):
+        gi[AP_I64_S2_SVF_INIT] = 0
+        gf[AP_F64_S2_WARMUP_S] = SVF_WARMUP_S
+        return
+    cx, cy, cz = apply_o24_vec3(int(si[s2, AP_SI_CANDIDATE_OP]), a_sens[s2, 0], a_sens[s2, 1], a_sens[s2, 2])
+    rx, ry, rz = qrot_s(q_raw[s2, 0], q_raw[s2, 1], q_raw[s2, 2], q_raw[s2, 3], cx, cy, cz)
+    if has_qwf:
+        rx, ry, rz = qrot_s(q_wf[s2, 0], q_wf[s2, 1], q_wf[s2, 2], q_wf[s2, 3], rx, ry, rz)
+    inp[0] = rx
+    inp[1] = ry
+    inp[2] = rz
+    seed2 = gi[AP_I64_S2_SVF_INIT] == 0
+    _svf(hsvf, AP_HSVF_S2_R0, inp, 0, 3, seed2, 0.0, a, e, a2, a3, eh, omeh)
+    if seed2:
+        gi[AP_I64_S2_SVF_INIT] = 1
+        gf[AP_F64_S2_WARMUP_S] = SVF_WARMUP_S
+    elif gf[AP_F64_S2_WARMUP_S] > 0.0:
+        gf[AP_F64_S2_WARMUP_S] = max(0.0, gf[AP_F64_S2_WARMUP_S] - dt)
+    elif h_calm:
+        j0 = ssvf[s2, AP_SVF_OUT_ROW, 12:15] + ssvf[s2, AP_SVF_OUT_ROW, 18:21]
+        jc = hsvf[AP_HSVF_S2_OUT_ROW]
+        nj0 = float(np.dot(j0, j0))
+        njc = float(np.dot(jc, jc))
+        nj = nj0 if nj0 >= njc else njc
+        for pi in range(5):
+            if pi < 4:
+                p = int(PEER_NEIGHBORS[s2, pi])
+                if p < 0 or not _healthy_peer(p, s2, awm, si, sf, p1c, p1f):
                     continue
-                pv = ssvf[p, 6, 12:15] + ssvf[p, 6, 18:21]
+                pv = ssvf[p, AP_SVF_OUT_ROW, 12:15] + ssvf[p, AP_SVF_OUT_ROW, 18:21]
                 nps = float(np.dot(pv, pv))
-                if nps < 0.2025 or not (0.40 <= n0 / math.sqrt(nps) <= 2.50):
+                if nps < 0.25 and abs(ay_h) <= 0.35:
                     continue
-                p1c[j, pi] += 1
-                p1f[j, pi, 0] += nps
-                for k in range(4):
-                    d = a4[k] - pv
-                    p1f[j, pi, 1 + k] += float(np.dot(a4[k], pv))
-                    p1f[j, pi, 5 + k] += n4[k]
-                    p1f[j, pi, 9 + k] += float(np.dot(d, d))
-    awm, s2 = (sw_m & sww_m & wf_m), int(gi[3])
+                if nps < STAGE2_MIN_EXC2 or nj < STAGE2_MIN_EXC2:
+                    continue
+                ratio = math.sqrt(nj / nps)
+                if ratio < STAGE2_RATIO_MIN or ratio > STAGE2_RATIO_MAX:
+                    continue
+            else:
+                if m_h < STAGE2_HMD_MIN_EXC or nj < STAGE2_MIN_EXC2:
+                    continue
+                pv = hsvf[AP_SVF_OUT_ROW]
+                nps = m_h * m_h
+                ratio = math.sqrt(nj / nps)
+                if ratio < STAGE2_RATIO_MIN or ratio > STAGE2_RATIO_MAX:
+                    continue
+            d0 = j0 - pv
+            dc = jc - pv
+            gi[AP_I64_S2_CNT_BASE + pi] += 1
+            s2f[pi, AP_S2F_DOT0] += float(np.dot(j0, pv))
+            s2f[pi, AP_S2F_NJ0] += nj0
+            s2f[pi, AP_S2F_NPS] += nps
+            s2f[pi, AP_S2F_DIFF0] += float(np.dot(d0, d0))
+            s2f[pi, AP_S2F_DOTC] += float(np.dot(jc, pv))
+            s2f[pi, AP_S2F_NJC] += njc
+            s2f[pi, AP_S2F_DIFFC] += float(np.dot(dc, dc))
+
+
+@njit(nogil=True, cache=True)
+def _polarity_ingest_core(
+    now_ns: int,
+    ph3: np.ndarray,
+    qh4: np.ndarray,
+    hmd_fresh: bool,
+    q_raw: np.ndarray,
+    a_sens: np.ndarray,
+    fresh_m: int,
+    conn_m: int,
+    q_wf: np.ndarray,
+    has_qwf: bool,
+    wf_m: int,
+    ap: AccelPolarityState,
+    use_bus: bool,
+    bus_f64: np.ndarray,
+    bus_i64: np.ndarray,
+    bus_ah_f: np.ndarray,
+) -> int:
+    gf = ap.f64
+    gi = ap.i64
+    hsvf = ap.hsvf
+    ssvf = ap.ssvf
+    si = ap.si
+    sf = ap.sf
+    p1c = ap.p1c
+    p1f = ap.p1f
+    s2f = ap.s2f
+    if gi[AP_I64_LAST_NS] != 0 and 0 <= (now_ns - gi[AP_I64_LAST_NS]) < MIN_DT_NS:
+        return 0
+    dt = 0.02 if gi[AP_I64_LAST_NS] == 0 else (now_ns - gi[AP_I64_LAST_NS]) * 1e-9
+    gi[AP_I64_LAST_NS] = now_ns
+    if (not math.isfinite(dt)) or dt <= 0.0 or dt > MAX_DT_S:
+        gi[AP_I64_HMD_SVF_INIT] = 0
+        gi[AP_I64_HMD_Q_INIT] = 0
+        gi[AP_I64_S2_SVF_INIT] = 0
+        gf[AP_F64_HMD_WARMUP_S] = SVF_WARMUP_S
+        gf[AP_F64_S2_WARMUP_S] = SVF_WARMUP_S
+        gf[AP_F64_HMD_ANG_DPS] = 0.0
+        hsvf[AP_SVF_OUT_ROW] = 0.0
+        si[:, AP_SI_SVF0_INIT : AP_SI_SVFW_INIT + 1] = 0
+        sf[:, AP_SF_WARMUP0_S : AP_SF_WARMUPW_S + 1] = SVF_WARMUP_S
+        return 0
+    gf[AP_F64_SIM_TIME_S] += dt
+    a = WC * dt
+    e = math.exp(-a)
+    a2 = 0.5 * a * a
+    a3 = a2 * a / 3.0
+    eh = math.exp(-HP_WC * dt)
+    omeh = 1.0 - eh
+
+    # Step 1: HMD neck-pivot SVF4 bandpass + angular-rate calmness gate
+    if use_bus:
+        hmd_ok = _step1_hmd_from_bus(dt, bus_f64, bus_i64, bus_ah_f, gf, gi, hsvf, eh, omeh)
+    else:
+        hmd_ok = _step1_hmd_svf(
+            dt, ph3, qh4, hmd_fresh, gf, gi, hsvf, ap.work_inp, ap.work_rh, a, e, a2, a3, eh, omeh,
+        )
+    ay_h = hsvf[AP_SVF_OUT_ROW, 1]
+    m_h = math.sqrt(float(np.dot(hsvf[AP_SVF_OUT_ROW], hsvf[AP_SVF_OUT_ROW])))
+    h_calm = hmd_ok and gf[AP_F64_HMD_ANG_DPS] <= 180.0
+    h_excy = h_calm and abs(ay_h) > 0.35
+    s2 = int(gi[AP_I64_ACTIVE_S2_SLOT])
+
+    # Step 2: Per-slot body + world SVF4 and Stage-1 HMD O_24 / Rz accumulators
+    sw_m, sww_m = _step2_slots_svf_and_s1_hmd(
+        dt, q_raw, a_sens, fresh_m, conn_m, q_wf, has_qwf, wf_m,
+        h_calm, h_excy, ay_h, m_h, s2 >= 0, gf, si, sf, ssvf, ap.work_inp,
+        a, e, a2, a3, eh, omeh,
+    )
+
+    # Step 3: Stage-1 peer Rz correlation accumulators
+    if h_calm and has_qwf and sww_m != 0:
+        _step3_s1_peer_accum(sww_m, si, ssvf, p1c, p1f, ap.work_a4, ap.work_n4)
+
+    # Step 4: Stage-2 active quarantined-slot confirmation accumulator
+    awm = sw_m & sww_m & wf_m
     if s2 >= 0:
-        if ((sw_m & sww_m) & (1 << s2)) == 0 or (wf_m & (1 << s2)) == 0 or (has_qwf and not _fin_q(q_wf[s2])):
-            gi[4] = 0
-            gf[6] = SVF_WARMUP_S
-        else:
-            rx, ry, rz = qrot_s(q_raw[s2, 0], q_raw[s2, 1], q_raw[s2, 2], q_raw[s2, 3], *apply_o24_vec3(int(si[s2, 1]), a_sens[s2, 0], a_sens[s2, 1], a_sens[s2, 2]))
-            inp[0], inp[1], inp[2] = qrot_s(q_wf[s2, 0], q_wf[s2, 1], q_wf[s2, 2], q_wf[s2, 3], rx, ry, rz) if has_qwf else (rx, ry, rz)
-            seed2 = gi[4] == 0
-            _svf(hsvf, 7, inp, 0, 3, seed2, 0.0, a, e, a2, a3, eh, omeh)
-            if seed2:
-                gi[4] = 1
-                gf[6] = SVF_WARMUP_S
-            elif gf[6] > 0.0:
-                gf[6] = max(0.0, gf[6] - dt)
-            elif h_calm:
-                j0, jc = ssvf[s2, 6, 12:15] + ssvf[s2, 6, 18:21], hsvf[13]
-                nj0, njc = float(np.dot(j0, j0)), float(np.dot(jc, jc))
-                nj = nj0 if nj0 >= njc else njc
-                for pi in range(5):
-                    if pi < 4:
-                        p = int(PEER_NEIGHBORS[s2, pi])
-                        if p < 0 or not _healthy_peer(p, s2, awm, si, sf, p1c, p1f):
-                            continue
-                        pv = ssvf[p, 6, 12:15] + ssvf[p, 6, 18:21]
-                        nps = float(np.dot(pv, pv))
-                        if nps < 0.25 and abs(ay_h) <= 0.35:
-                            continue
-                        if nps < STAGE2_MIN_EXC2 or nj < STAGE2_MIN_EXC2:
-                            continue
-                        ratio = math.sqrt(nj / nps)
-                        if ratio < STAGE2_RATIO_MIN or ratio > STAGE2_RATIO_MAX:
-                            continue
-                    else:
-                        if m_h < STAGE2_HMD_MIN_EXC or nj < STAGE2_MIN_EXC2:
-                            continue
-                        pv, nps = hsvf[6], m_h * m_h
-                        ratio = math.sqrt(nj / nps)
-                        if ratio < STAGE2_RATIO_MIN or ratio > STAGE2_RATIO_MAX:
-                            continue
-                    d0, dc = j0 - pv, jc - pv
-                    gi[6 + pi] += 1
-                    s2f[pi, 0] += float(np.dot(j0, pv))
-                    s2f[pi, 1] += nj0
-                    s2f[pi, 2] += nps
-                    s2f[pi, 3] += float(np.dot(d0, d0))
-                    s2f[pi, 4] += float(np.dot(jc, pv))
-                    s2f[pi, 5] += njc
-                    s2f[pi, 6] += float(np.dot(dc, dc))
-    if (gf[2] - gf[3]) >= 1.0:
-        gf[3] = gf[2]
-        return _eval_gates(awm, gf, gi, si, sf, p1c, p1f, s2f, pol_op, stage)
+        _step4_s2_confirm_accum(
+            dt, s2, awm, sw_m, sww_m, wf_m, q_raw, a_sens, q_wf, has_qwf,
+            h_calm, ay_h, m_h, gf, gi, hsvf, ssvf, si, sf, p1c, p1f, s2f, ap.work_inp,
+            a, e, a2, a3, eh, omeh,
+        )
+
+    # Step 5: 1 Hz Stage-1 peeling & Stage-2 confirmation/reprobe gate evaluation
+    if (gf[AP_F64_SIM_TIME_S] - gf[AP_F64_LAST_EVAL_S]) >= 1.0:
+        gf[AP_F64_LAST_EVAL_S] = gf[AP_F64_SIM_TIME_S]
+        return _eval_gates(
+            awm, gf, gi, si, sf, p1c, p1f, s2f, ap.pol_op, ap.stage,
+            ap.work_ps, ap.work_pc, ap.work_pr0, ap.work_prb, ap.work_r24,
+            ap.work_votes, ap.work_sr0, ap.work_srb,
+        )
     return 0
 
 
@@ -643,27 +1177,28 @@ def accel_polarity_step_njit(
         return 0
     return _polarity_ingest_core(
         now_ns, ph3, qh4, hmd_fresh, q_raw, a_sens, fresh_m, conn_m,
-        q_wf, has_qwf, wf_m,
-        ap.f64, ap.i64, ap.hsvf, ap.ssvf, ap.si, ap.sf, ap.p1c, ap.p1f, ap.s2f,
-        ap.pol_op, ap.stage,
+        q_wf, has_qwf, wf_m, ap, False, ap.f64, ap.i64, ap.live_ph3,
     )
 
 
 @njit(nogil=True, cache=True)
-def polarity_ingest_njit(
-    now_ns: int, ph3: np.ndarray, qh4: np.ndarray, hmd_fresh: bool,
-    q_raw: np.ndarray, a_sens: np.ndarray, fresh_m: int, conn_m: int,
-    q_wf: np.ndarray, has_qwf: bool, wf_m: int,
-    gf: np.ndarray, gi: np.ndarray, hsvf: np.ndarray, ssvf: np.ndarray,
-    si: np.ndarray, sf: np.ndarray, p1c: np.ndarray, p1f: np.ndarray, s2f: np.ndarray,
+def accel_polarity_step_with_bus_njit(
+    ap: AccelPolarityState,
+    now_ns: int,
+    bus: FrontEndBusState,
+    q_raw: np.ndarray,
+    a_sens: np.ndarray,
+    fresh_m: int,
+    conn_m: int,
+    q_wf: np.ndarray,
+    has_qwf: bool,
+    wf_m: int,
 ) -> int:
-    pol_tmp = np.zeros(9, dtype=np.int8)
-    stg_tmp = np.zeros(9, dtype=np.int8)
+    if ap.u8[AP_U8_ENABLED] == 0:
+        return 0
     return _polarity_ingest_core(
-        now_ns, ph3, qh4, hmd_fresh, q_raw, a_sens, fresh_m, conn_m,
-        q_wf, has_qwf, wf_m,
-        gf, gi, hsvf, ssvf, si, sf, p1c, p1f, s2f,
-        pol_tmp, stg_tmp,
+        now_ns, ap.live_ph3, ap.live_qh4, False, q_raw, a_sens, fresh_m, conn_m,
+        q_wf, has_qwf, wf_m, ap, True, bus.f64, bus.i64, bus.ah_f,
     )
 
 
@@ -676,23 +1211,23 @@ def accel_polarity_pause_njit(ap: AccelPolarityState) -> None:
     ap.f64[AP_F64_HMD_WARMUP_S] = SVF_WARMUP_S
     ap.f64[AP_F64_S2_WARMUP_S] = SVF_WARMUP_S
     ap.f64[AP_F64_HMD_ANG_DPS] = 0.0
-    ap.hsvf[6, 0] = 0.0
-    ap.hsvf[6, 1] = 0.0
-    ap.hsvf[6, 2] = 0.0
-    ap.si[:, 4:6] = 0
-    ap.sf[:, 0:2] = SVF_WARMUP_S
+    ap.hsvf[AP_SVF_OUT_ROW, 0] = 0.0
+    ap.hsvf[AP_SVF_OUT_ROW, 1] = 0.0
+    ap.hsvf[AP_SVF_OUT_ROW, 2] = 0.0
+    ap.si[:, AP_SI_SVF0_INIT : AP_SI_SVFW_INIT + 1] = 0
+    ap.sf[:, AP_SF_WARMUP0_S : AP_SF_WARMUPW_S + 1] = SVF_WARMUP_S
 
 
 @njit(nogil=True, cache=True)
 def accel_polarity_full_reset_njit(ap: AccelPolarityState) -> None:
     accel_polarity_pause_njit(ap)
     for j in range(9):
-        if ap.si[j, 2] == STAGE_UNRESOLVABLE:
-            ap.sf[j, SF_S2_RETRY_AFTER_S] = ap.f64[AP_F64_SIM_TIME_S]
+        if ap.si[j, AP_SI_STAGE] == STAGE_UNRESOLVABLE:
+            ap.sf[j, AP_SF_S2_RETRY_AFTER_S] = ap.f64[AP_F64_SIM_TIME_S]
     if ap.i64[AP_I64_ACTIVE_S2_SLOT] >= 0:
         ap.i64[AP_I64_S2_SVF_INIT] = 0
         ap.f64[AP_F64_S2_WARMUP_S] = SVF_WARMUP_S
-        ap.i64[6:11] = 0
+        ap.i64[AP_I64_S2_CNT_BASE:AP_I64_S2_CNT_END] = 0
         ap.s2f[:] = 0.0
 
 
@@ -707,11 +1242,11 @@ def accel_polarity_reset_njit(ap: AccelPolarityState) -> None:
     ap.pol_op[:] = 0
     ap.stage[:] = STAGE_MONITORING
     ap.si[:] = 0
-    ap.si[:, 3] = 1
+    ap.si[:, AP_SI_TRUSTED] = 1
     ap.sf[:] = 0.0
-    ap.sf[:, 2:4] = math.nan
-    ap.sf[:, 6] = -1e9
-    ap.sf[:, 8] = -1e9
+    ap.sf[:, AP_SF_LAST_ID_CORR : AP_SF_LAST_BEST_CORR + 1] = math.nan
+    ap.sf[:, AP_SF_O24_LAST_BOUT_S] = -1e9
+    ap.sf[:, AP_SF_RZ_LAST_BOUT_S] = -1e9
     ap.p1c[:] = 0
     ap.p1f[:] = 0.0
     ap.s2f[:] = 0.0
@@ -729,38 +1264,38 @@ def accel_polarity_set_head_neck_njit(ap: AccelPolarityState, hs: float, nl: flo
 @njit(nogil=True, cache=True)
 def accel_polarity_rebind_slot_njit(ap: AccelPolarityState, j: int, is_none: bool, p_chg: bool, tr_op: int, tr_trusted: bool) -> int:
     _clear_s1(j, ap.si, ap.sf, ap.p1c, ap.p1f)
-    ap.si[j, 4] = 0
-    ap.si[j, 5] = 0
-    ap.sf[j, 0] = SVF_WARMUP_S
-    ap.sf[j, 1] = SVF_WARMUP_S
-    ap.sf[j, 2] = math.nan
-    ap.sf[j, 3] = math.nan
-    ap.sf[j, SF_S2_RETRY_AFTER_S] = 0.0
+    ap.si[j, AP_SI_SVF0_INIT] = 0
+    ap.si[j, AP_SI_SVFW_INIT] = 0
+    ap.sf[j, AP_SF_WARMUP0_S] = SVF_WARMUP_S
+    ap.sf[j, AP_SF_WARMUPW_S] = SVF_WARMUP_S
+    ap.sf[j, AP_SF_LAST_ID_CORR] = math.nan
+    ap.sf[j, AP_SF_LAST_BEST_CORR] = math.nan
+    ap.sf[j, AP_SF_S2_RETRY_AFTER_S] = 0.0
     sync_bit = 0
     if p_chg and (not is_none):
-        ap.si[j, 0] = 0
-        ap.si[j, 1] = 0
-        ap.si[j, 2] = 0
-        ap.si[j, 3] = 1
+        ap.si[j, AP_SI_RESOLVED_OP] = 0
+        ap.si[j, AP_SI_CANDIDATE_OP] = 0
+        ap.si[j, AP_SI_STAGE] = STAGE_MONITORING
+        ap.si[j, AP_SI_TRUSTED] = 1
         sync_bit = 1 << j
     elif is_none:
-        ap.si[j, 0] = 0
-        ap.si[j, 1] = 0
-        ap.si[j, 2] = 0
-        ap.si[j, 3] = 1
+        ap.si[j, AP_SI_RESOLVED_OP] = 0
+        ap.si[j, AP_SI_CANDIDATE_OP] = 0
+        ap.si[j, AP_SI_STAGE] = STAGE_MONITORING
+        ap.si[j, AP_SI_TRUSTED] = 1
     else:
         op = 0 if tr_op < 0 else (O24_COUNT - 1 if tr_op >= O24_COUNT else tr_op)
         if op == 0 and (not tr_trusted):
-            ap.si[j, 0] = 0
-            ap.si[j, 1] = 0
-            ap.si[j, 2] = 0
-            ap.si[j, 3] = 1
+            ap.si[j, AP_SI_RESOLVED_OP] = 0
+            ap.si[j, AP_SI_CANDIDATE_OP] = 0
+            ap.si[j, AP_SI_STAGE] = STAGE_MONITORING
+            ap.si[j, AP_SI_TRUSTED] = 1
             sync_bit = 1 << j
         else:
-            ap.si[j, 0] = op
-            ap.si[j, 1] = op
-            ap.si[j, 3] = 1 if tr_trusted else 0
-            ap.si[j, 2] = STAGE_CONFIRMED if op != 0 else STAGE_MONITORING
+            ap.si[j, AP_SI_RESOLVED_OP] = op
+            ap.si[j, AP_SI_CANDIDATE_OP] = op
+            ap.si[j, AP_SI_TRUSTED] = 1 if tr_trusted else 0
+            ap.si[j, AP_SI_STAGE] = STAGE_CONFIRMED if op != 0 else STAGE_MONITORING
     _sync_s2(ap.i64, ap.f64, ap.si, ap.sf, ap.s2f, ap.pol_op, ap.stage, ap.i64[AP_I64_ACTIVE_S2_SLOT] == j)
     return sync_bit
 
@@ -814,16 +1349,16 @@ class TrackerAccelPolarityMonitor:
         return int(self.state.pol_op[s]) if 0 <= s < 9 else 0
 
     def is_slot_trusted(self, s: int) -> bool:
-        return bool(self.state.si[s, 3]) if 0 <= s < 9 else True
+        return bool(self.state.si[s, AP_SI_TRUSTED]) if 0 <= s < 9 else True
 
     def get_stage(self, s: int) -> int:
         return int(self.state.stage[s]) if 0 <= s < 9 else STAGE_MONITORING
 
     def get_candidate_op(self, s: int) -> int:
-        return int(self.state.si[s, 1]) if 0 <= s < 9 else 0
+        return int(self.state.si[s, AP_SI_CANDIDATE_OP]) if 0 <= s < 9 else 0
 
     def get_last_identity_corr(self, s: int) -> float:
-        return float(self.state.sf[s, 2]) if 0 <= s < 9 else math.nan
+        return float(self.state.sf[s, AP_SF_LAST_ID_CORR]) if 0 <= s < 9 else math.nan
 
     def snapshot(self) -> AccelPolaritySnapshot:
         ap = self.state
@@ -836,10 +1371,10 @@ class TrackerAccelPolarityMonitor:
             float(ap.f64[AP_F64_SIM_TIME_S]),
             tuple(
                 AccelPolaritySlotStatus(
-                    j, SLOT_LABELS[j], int(ap.stage[j]), bool(ap.si[j, 3]),
+                    j, SLOT_LABELS[j], int(ap.stage[j]), bool(ap.si[j, AP_SI_TRUSTED]),
                     int(ap.pol_op[j]), o24_label(int(ap.pol_op[j])),
-                    int(ap.si[j, 1]), o24_label(int(ap.si[j, 1])),
-                    float(ap.sf[j, 2]), float(ap.sf[j, 3]),
+                    int(ap.si[j, AP_SI_CANDIDATE_OP]), o24_label(int(ap.si[j, AP_SI_CANDIDATE_OP])),
+                    float(ap.sf[j, AP_SF_LAST_ID_CORR]), float(ap.sf[j, AP_SF_LAST_BEST_CORR]),
                 )
                 for j in range(9)
             ),
@@ -898,7 +1433,41 @@ class TrackerAccelPolarityMonitor:
             int(conn_mask if world_fix_mask is None else world_fix_mask),
         ))
 
-    def update_from_skeleton(self, skeleton: HumanSkeleton, now_ns: Optional[int] = None) -> int:
+    def ingest_direct_with_bus(
+        self,
+        now_ns: int,
+        shared_bus: object,
+        q_raw9x4: np.ndarray,
+        a_sens9x3: np.ndarray,
+        fresh_mask: int,
+        conn_mask: int,
+        q_world_fix9x4: Optional[np.ndarray] = None,
+        world_fix_mask: Optional[int] = None,
+    ) -> int:
+        ap = self.state
+        if ap.u8[AP_U8_ENABLED] == 0:
+            return 0
+        bus_st = shared_bus.state if hasattr(shared_bus, "state") else shared_bus
+        qwf = ap.live_qwf if q_world_fix9x4 is None else np.ascontiguousarray(q_world_fix9x4, dtype=np.float64).reshape(9, 4)
+        return int(accel_polarity_step_with_bus_njit(
+            ap,
+            int(now_ns),
+            bus_st,
+            np.ascontiguousarray(q_raw9x4, dtype=np.float64).reshape(9, 4),
+            np.ascontiguousarray(a_sens9x3, dtype=np.float64).reshape(9, 3),
+            int(fresh_mask),
+            int(conn_mask),
+            qwf,
+            q_world_fix9x4 is not None,
+            int(conn_mask if world_fix_mask is None else world_fix_mask),
+        ))
+
+    def update_from_skeleton(
+        self,
+        skeleton: HumanSkeleton,
+        now_ns: Optional[int] = None,
+        shared_bus: Optional[object] = None,
+    ) -> int:
         ap = self.state
         if ap.u8[AP_U8_ENABLED] == 0 or skeleton.pause_tracking:
             return 0
@@ -943,17 +1512,21 @@ class TrackerAccelPolarityMonitor:
                 if tr.allow_reset and (not tr.needs_reset) and _fin_q(tr.world_heading_fix):
                     qwf[j] = tr.world_heading_fix
                     wf_m |= 1 << j
-        hd, hmd_fresh = skeleton.head_tracker, False
-        if hd is not None and hd.send_data and hd.has_pos and hd.has_rot and (hd.last_data_tick_ns <= 0 or max(0.0, (t_ns - hd.last_data_tick_ns) * 1e-6) <= hd.hard_packet_age_ms()):
-            hd.get_adjusted_rot(qh4)
-            if math.isfinite(float(hd.pos[0] + hd.pos[1] + hd.pos[2])) and _fin_q(qh4):
-                ph3[:] = hd.pos
-                hmd_fresh = True
-        tot = sync_m | int(accel_polarity_step_njit(ap, t_ns, ph3, qh4, hmd_fresh, qr, as_, fresh_m, conn_m, qwf, True, wf_m))
+        if shared_bus is not None and int(getattr(shared_bus, "step_seq", 0)) > 0:
+            bus_st = shared_bus.state if hasattr(shared_bus, "state") else shared_bus
+            tot = sync_m | int(accel_polarity_step_with_bus_njit(ap, t_ns, bus_st, qr, as_, fresh_m, conn_m, qwf, True, wf_m))
+        else:
+            hd, hmd_fresh = skeleton.head_tracker, False
+            if hd is not None and hd.send_data and hd.has_pos and hd.has_rot and (hd.last_data_tick_ns <= 0 or max(0.0, (t_ns - hd.last_data_tick_ns) * 1e-6) <= hd.hard_packet_age_ms()):
+                hd.get_adjusted_rot(qh4)
+                if math.isfinite(float(hd.pos[0] + hd.pos[1] + hd.pos[2])) and _fin_q(qh4):
+                    ph3[:] = hd.pos
+                    hmd_fresh = True
+            tot = sync_m | int(accel_polarity_step_njit(ap, t_ns, ph3, qh4, hmd_fresh, qr, as_, fresh_m, conn_m, qwf, True, wf_m))
         for j, tr in enumerate(live):
             if tr is not None and (tot & (1 << j)) != 0:
                 tr.accel_polarity_op = int(ap.pol_op[j])
-                tr.accel_polarity_trusted = bool(ap.si[j, 3])
+                tr.accel_polarity_trusted = bool(ap.si[j, AP_SI_TRUSTED])
         return tot
 
     ingest_from_skeleton = update_from_skeleton
@@ -999,10 +1572,10 @@ __all__ = [
     "accel_polarity_reset_njit",
     "accel_polarity_set_head_neck_njit",
     "accel_polarity_step_njit",
+    "accel_polarity_step_with_bus_njit",
     "apply_o24_vec3",
     "is_physical_imu_with_accel",
     "is_tracker_live",
     "make_accel_polarity_state",
     "o24_label",
-    "polarity_ingest_njit",
 ]

@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -72,13 +73,68 @@ from shark_py.shark.ik_math import (
     mat3_mul_trans_b,
     rot_y_mat3,
     so3_exp,
-    so3_log,
     wrap_rad,
 )
 
 if TYPE_CHECKING:
     from shark_py.shark.blind_tracker_auto_id import SwapCandidate
-    from shark_py.shark.calib_proportions import ProportionsStatus
+
+
+class ProportionsStatus(Enum):
+    RAW_DEFAULT = "RAW_DEFAULT"
+    HEIGHT_SCALED_ONLY = "HEIGHT_SCALED_ONLY"
+    CALIBRATED = "CALIBRATED"
+
+
+@dataclass(frozen=True, slots=True)
+class AccelPolarityDiagnostic:
+    """Detected accelerometer polarity fault on a body slot.
+
+    o24Index uses shark_py.shark.ik_math O_24 ordering (0=I, 1=Rx180, 2=Ry180, 3=Rz180);
+    never pass directly into Tracker.accel_polarity_op (which uses tracker.py O24_PERM).
+    """
+
+    slot: int
+    bodyPart: str
+    o24Index: int
+    label: str
+    votes: int
+    r2: float
+    vertCorr: float
+
+    @property
+    def body_part(self) -> str:
+        return self.bodyPart
+
+    @property
+    def o24_index(self) -> int:
+        return self.o24Index
+
+    @property
+    def vert_corr(self) -> float:
+        return self.vertCorr
+
+
+DEFAULT_PROPORTIONS_HEIGHT_M: float = 1.58
+
+
+def is_physical_body_imu_base(tr: Any) -> bool:
+    if tr is None:
+        return False
+    return bool(getattr(tr, "has_rot", False)) and not (
+        bool(getattr(tr, "is_internal", False))
+        or bool(getattr(tr, "is_hmd", False))
+        or bool(getattr(tr, "is_computed", False))
+        or bool(getattr(tr, "is_external_6dof", False))
+    )
+
+
+def maybe_yield(pacer: Any) -> None:
+    if pacer is None:
+        return
+    fn = getattr(pacer, "maybe_yield", None) or getattr(pacer, "maybeYield", None)
+    if fn is not None:
+        fn(0)
 
 # ---------------------------------------------------------------------------
 # Public topology, bone, slot, residual, and bound constants (UCS:38-89)
@@ -98,21 +154,6 @@ BONE_SHOULDERS_WIDTH: int = 9
 BONE_SHOULDERS_DISTANCE: int = 10
 BONE_UPPER_ARM: int = 11
 BONE_LOWER_ARM: int = 12
-
-# Internal 13-parameter bone vector layout produced by slimevr_bones_to_internal()
-IBONE_HEAD: int = 0
-IBONE_NECK: int = 1
-IBONE_SPINE: int = 2
-IBONE_DSPL: int = 3
-IBONE_HIP: int = 4
-IBONE_W_HIP: int = 5
-IBONE_THIGH: int = 6
-IBONE_TIBIA: int = 7
-IBONE_H_ANK: int = 8
-IBONE_W_SH: int = 9
-IBONE_D_SH: int = 10
-IBONE_UA: int = 11
-IBONE_LA: int = 12
 
 MAX_BODY_SLOTS: int = 11
 NUM_CORE_SLOTS: int = 9
@@ -235,9 +276,7 @@ DEFAULT_SPINE_PRIOR_NEFF_NORM: bool = True
 DEFAULT_ARM_SIG_DIST_M: float = 0.025
 
 
-def _default_prior_status() -> Any:
-    from shark_py.shark.calib_proportions import ProportionsStatus
-
+def _default_prior_status() -> ProportionsStatus:
     return ProportionsStatus.RAW_DEFAULT
 
 

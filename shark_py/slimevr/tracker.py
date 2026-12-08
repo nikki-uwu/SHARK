@@ -11,7 +11,7 @@ from numba import njit
 
 from shark_py.slimevr.bone import _FINGER_PART_NAMES
 from shark_py.slimevr.math_quat import (
-    EulerOrder, mat3_to_euler_s, q_from_euler_s, qinv_s, qmul_s, qnorm_s,
+    EulerOrder, _proj_y_unit_s, mat3_to_euler_s, q_from_euler_s, qinv_s, qmul_s, qnorm_s,
     qrot_s, qrot_y_s, qto_mat3_s, qtwin_nearest_s,
 )
 
@@ -313,12 +313,6 @@ def _yaw_quat_yzx_s(rw, rx, ry, rz):
 
 
 @njit(nogil=True, cache=True)
-def _proj_y_unit_s(w, x, y, z):
-    m = math.sqrt(w * w + y * y)
-    return (0.0, 0.0, 0.0, 0.0) if m == 0.0 else (w / m, 0.0, y / m, 0.0)
-
-
-@njit(nogil=True, cache=True)
 def _update_left_fix_slot_njit(trk: TrackerSoA, slot: int) -> None:
     imw, imx, imy, imz = qinv_s(
         trk.mount_fix[slot, 0], trk.mount_fix[slot, 1], trk.mount_fix[slot, 2], trk.mount_fix[slot, 3]
@@ -559,16 +553,6 @@ def tracker_apply_playspace_yaw_njit(trk: TrackerSoA, slot: int, dyaw_rad: float
     nw, nx, ny, nz = qnorm_s(yw, yx, yy, yz)
     trk.yaw_fix[slot, 0], trk.yaw_fix[slot, 1], trk.yaw_fix[slot, 2], trk.yaw_fix[slot, 3] = nw, nx, ny, nz
     _update_left_fix_slot_njit(trk, slot)
-
-
-@njit(nogil=True, cache=True)
-def tracker_apply_playspace_yaw_all_imus_njit(trk: TrackerSoA, dyaw_rad: float) -> None:
-    if (not math.isfinite(dyaw_rad)) or abs(dyaw_rad) < 1e-6:
-        return
-    n = NUM_IMUS if trk.tpos.shape[0] >= NUM_IMUS else trk.tpos.shape[0]
-    for s in range(n):
-        if tracker_is_phys_imu_njit(trk, s):
-            tracker_apply_playspace_yaw_njit(trk, s, dyaw_rad)
 
 
 @njit(nogil=True, cache=True)
@@ -1150,7 +1134,9 @@ class Tracker:
     @property
     def status(self) -> TrackerStatus: return _STATUS_ENUM[int(self._soa.status[self._slot])]
     @status.setter
-    def status(self, v: TrackerStatus) -> None: self._soa.status[self._slot] = np.uint8(int(v))
+    def status(self, v: TrackerStatus) -> None:
+        self._soa.status[self._slot] = np.uint8(int(v))
+        _set_flag_bit(self._soa.flags, self._slot, F_SEND, bool(v.send_data))
     @property
     def arms_reset_mode(self) -> ArmsResetModes: return _ARMS_ENUM[int(self._soa.arms_mode[self._slot])]
     @arms_reset_mode.setter

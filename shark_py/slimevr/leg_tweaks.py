@@ -45,7 +45,6 @@ CORRECTION_WEIGHT_MIN: float = 0.55
 CORRECTION_WEIGHT_MAX: float = 0.70
 CONTINUOUS_CORRECTION_DIST: float = 0.5
 CONTINUOUS_CORRECTION_WARMUP: int = 175
-KNEE_CORRECTION_WEIGHT: float = 0.0
 KNEE_LATERAL_WEIGHT: float = 0.8
 WAIST_PUSH_WEIGHT: float = 0.2
 ROTATION_CORRECTION_VERTICAL: float = 0.1
@@ -126,6 +125,10 @@ LT_F64_INV_DT: int = 23
 LT_F64_VEL_THRESH: int = 24
 LT_F64_ACC_THRESH: int = 25
 LT_F64_HMD_ANCHOR_VALID: int = 26
+LT_F64_HMD_POS_BASE: int = 27
+LT_F64_HMD_ROT_BASE: int = 30
+LT_F64_CHEST_ROT_BASE: int = 34
+LT_F64_HIP_ROT_BASE: int = 38
 LT_F64_HMD_STILL_S: int = 42
 LT_F64_BODY_TURN_DEG: int = 43
 LT_F64_BASELINE_VALID: int = 44
@@ -137,6 +140,7 @@ LT_F64_JUMP_DWELL_S: int = 49
 LT_F64_JUMP_SWAY_S: int = 50
 LT_F64_JUMP_SUM_Y: int = 51
 LT_F64_JUMP_CNT: int = 52
+LT_F64_JUMP_END: int = 53
 LT_F64_CORR_STRENGTH: int = 54
 LT_F64_STEP_DT_OVERRIDE: int = 55
 LT_F64_LEN: int = 64
@@ -376,21 +380,24 @@ def _is_non_standing(hy: float, lfy: float, rfy: float, fl: float, h2f: float, l
 
 @njit(nogil=True, cache=True)
 def _update_standing(st: np.ndarray, pos: np.ndarray, leg_len: float, up6: np.ndarray, dt_s: float) -> bool:
-    st[8] = st[7]
-    ns = _is_non_standing(pos[0, 1], pos[3, 1], pos[4, 1], st[4], st[5], leg_len, up6)
+    st[LT_F64_PREV_STANDING_BLEND] = st[LT_F64_STANDING_BLEND]
+    ns = _is_non_standing(
+        pos[0, 1], pos[3, 1], pos[4, 1],
+        st[LT_F64_FLOOR_LEVEL], st[LT_F64_HIP_TO_FLOOR], leg_len, up6,
+    )
     if dt_s > 0.0:
         if ns:
-            st[7] = max(0.0, st[7] - dt_s / POSTURE_DISENGAGE_TAU_S)
+            st[LT_F64_STANDING_BLEND] = max(0.0, st[LT_F64_STANDING_BLEND] - dt_s / POSTURE_DISENGAGE_TAU_S)
         else:
-            st[7] = min(1.0, st[7] + dt_s / POSTURE_REENGAGE_TAU_S)
-    fl, h2f = st[4], st[5]
+            st[LT_F64_STANDING_BLEND] = min(1.0, st[LT_F64_STANDING_BLEND] + dt_s / POSTURE_REENGAGE_TAU_S)
+    fl, h2f = st[LT_F64_FLOOR_LEVEL], st[LT_F64_HIP_TO_FLOOR]
     cutoff = fl + h2f - h2f * STANDING_CUTOFF_VERTICAL
     if h2f > MIN_CALIBRATED_HIP_DIST_M and pos[0, 1] < cutoff and (fl - cutoff) < -1e-4:
-        st[6] = clamp((1.0 - (fl - pos[0, 1]) / (fl - cutoff)) * MAX_DISENGAGEMENT_OFFSET, 0.0, MAX_DISENGAGEMENT_OFFSET)
+        st[LT_F64_DISENG_OFFSET] = clamp((1.0 - (fl - pos[0, 1]) / (fl - cutoff)) * MAX_DISENGAGEMENT_OFFSET, 0.0, MAX_DISENGAGEMENT_OFFSET)
     else:
-        st[6] = 0.0
-    act = st[7] > POSTURE_ACTIVE_THRESH
-    st[9] = 1.0 if act else 0.0
+        st[LT_F64_DISENG_OFFSET] = 0.0
+    act = st[LT_F64_STANDING_BLEND] > POSTURE_ACTIVE_THRESH
+    st[LT_F64_STANDING_ACTIVE] = 1.0 if act else 0.0
     return act
 
 
@@ -422,47 +429,62 @@ def _clip_pos(pos: np.ndarray, lq: np.ndarray, rq: np.ndarray, fl: float, flen: 
 def _floor_jump_step(st: np.ndarray, pos: np.ndarray, leg_len: float, up6: np.ndarray, p: np.ndarray) -> None:
     dt_s = p[20]
     if p[22] < 0.5:
-        st[26] = 0.0
-        st[42] = 0.0
-        st[43] = 0.0
-        st[46] = 0.0
-        st[47] = 0.0
-        st[49:53] = 0.0
+        st[LT_F64_HMD_ANCHOR_VALID] = 0.0
+        st[LT_F64_HMD_STILL_S] = 0.0
+        st[LT_F64_BODY_TURN_DEG] = 0.0
+        st[LT_F64_BASELINE_WARMUP_S] = 0.0
+        st[LT_F64_BASELINE_DOWN_DWELL_S] = 0.0
+        st[LT_F64_JUMP_DWELL_S:LT_F64_JUMP_END] = 0.0
         return
-    reset_a = st[26] < 0.5
+    reset_a = st[LT_F64_HMD_ANCHOR_VALID] < 0.5
     if not reset_a:
-        disp = math.sqrt((p[24] - st[27]) ** 2 + (p[25] - st[28]) ** 2 + (p[26] - st[29]) ** 2)
+        disp = math.sqrt(
+            (p[24] - st[LT_F64_HMD_POS_BASE]) ** 2
+            + (p[25] - st[LT_F64_HMD_POS_BASE + 1]) ** 2
+            + (p[26] - st[LT_F64_HMD_POS_BASE + 2]) ** 2
+        )
         reset_a = (
             disp > HMD_TABLE_DISP_M
-            or _quat_ang_deg(p[27], p[28], p[29], p[30], st[30], st[31], st[32], st[33]) > HMD_TABLE_ANG_DEG
+            or _quat_ang_deg(
+                p[27], p[28], p[29], p[30],
+                st[LT_F64_HMD_ROT_BASE], st[LT_F64_HMD_ROT_BASE + 1], st[LT_F64_HMD_ROT_BASE + 2], st[LT_F64_HMD_ROT_BASE + 3],
+            ) > HMD_TABLE_ANG_DEG
         )
     if reset_a:
-        st[27:30] = p[24:27]
-        st[30:34] = p[27:31]
-        st[34:38] = p[31:35]
-        st[38:42] = p[35:39]
-        st[42] = 0.0
-        st[43] = 0.0
-        st[26] = 1.0
+        st[LT_F64_HMD_POS_BASE : LT_F64_HMD_POS_BASE + 3] = p[24:27]
+        st[LT_F64_HMD_ROT_BASE : LT_F64_HMD_ROT_BASE + 4] = p[27:31]
+        st[LT_F64_CHEST_ROT_BASE : LT_F64_CHEST_ROT_BASE + 4] = p[31:35]
+        st[LT_F64_HIP_ROT_BASE : LT_F64_HIP_ROT_BASE + 4] = p[35:39]
+        st[LT_F64_HMD_STILL_S] = 0.0
+        st[LT_F64_BODY_TURN_DEG] = 0.0
+        st[LT_F64_HMD_ANCHOR_VALID] = 1.0
     elif dt_s > 0.0:
-        st[42] += dt_s
-        cs = _quat_ang_deg(p[31], p[32], p[33], p[34], st[34], st[35], st[36], st[37])
-        hs = _quat_ang_deg(p[35], p[36], p[37], p[38], st[38], st[39], st[40], st[41])
-        st[34:38] = p[31:35]
-        st[38:42] = p[35:39]
-        st[43] = clamp(
-            st[43] - BODY_TURN_DECAY_DEG_S * dt_s + min(max(cs, hs), BODY_STEP_SLEW_CAP_DEG_S * dt_s),
+        st[LT_F64_HMD_STILL_S] += dt_s
+        cs = _quat_ang_deg(
+            p[31], p[32], p[33], p[34],
+            st[LT_F64_CHEST_ROT_BASE], st[LT_F64_CHEST_ROT_BASE + 1], st[LT_F64_CHEST_ROT_BASE + 2], st[LT_F64_CHEST_ROT_BASE + 3],
+        )
+        hs = _quat_ang_deg(
+            p[35], p[36], p[37], p[38],
+            st[LT_F64_HIP_ROT_BASE], st[LT_F64_HIP_ROT_BASE + 1], st[LT_F64_HIP_ROT_BASE + 2], st[LT_F64_HIP_ROT_BASE + 3],
+        )
+        st[LT_F64_CHEST_ROT_BASE : LT_F64_CHEST_ROT_BASE + 4] = p[31:35]
+        st[LT_F64_HIP_ROT_BASE : LT_F64_HIP_ROT_BASE + 4] = p[35:39]
+        st[LT_F64_BODY_TURN_DEG] = clamp(
+            st[LT_F64_BODY_TURN_DEG] - BODY_TURN_DECAY_DEG_S * dt_s + min(max(cs, hs), BODY_STEP_SLEW_CAP_DEG_S * dt_s),
             0.0,
             BODY_TURN_CAP_DEG,
         )
-    hmd_ok = (p[23] < 0.5) and (not (st[42] >= HMD_TABLE_MIN_STILL_S and st[43] > BODY_ROT_WHILE_HMD_FROZEN_DEG))
+    hmd_ok = (p[23] < 0.5) and (
+        not (st[LT_F64_HMD_STILL_S] >= HMD_TABLE_MIN_STILL_S and st[LT_F64_BODY_TURN_DEG] > BODY_ROT_WHILE_HMD_FROZEN_DEG)
+    )
     mfy = min(pos[3, 1], pos[4, 1])
     fsp = abs(pos[3, 1] - pos[4, 1])
     h2f = pos[0, 1] - mfy
     if (not math.isfinite(mfy)) or (not math.isfinite(fsp)) or (not math.isfinite(h2f)):
-        st[46] = 0.0
-        st[47] = 0.0
-        st[49:53] = 0.0
+        st[LT_F64_BASELINE_WARMUP_S] = 0.0
+        st[LT_F64_BASELINE_DOWN_DWELL_S] = 0.0
+        st[LT_F64_JUMP_DWELL_S:LT_F64_JUMP_END] = 0.0
         return
     very = (
         up6[0] > 0.96 and up6[1] > 0.96 and up6[2] > 0.94 and up6[3] > 0.94
@@ -475,62 +497,66 @@ def _floor_jump_step(st: np.ndarray, pos: np.ndarray, leg_len: float, up6: np.nd
         and (leg_len <= 0.10 or h2f >= 0.88 * leg_len)
     )
     if (not hmd_ok) or (not strict):
-        st[46] = 0.0
-        st[47] = 0.0
-        st[49:53] = 0.0
+        st[LT_F64_BASELINE_WARMUP_S] = 0.0
+        st[LT_F64_BASELINE_DOWN_DWELL_S] = 0.0
+        st[LT_F64_JUMP_DWELL_S:LT_F64_JUMP_END] = 0.0
         return
-    fl = st[4]
+    fl = st[LT_F64_FLOOR_LEVEL]
     trig = (
         (mfy <= fl - FLOOR_JUMP_MIN_DIFF_M)
-        or (st[44] > 0.5 and mfy >= fl + FLOOR_JUMP_MIN_DIFF_M and mfy >= st[45] + FLOOR_JUMP_MIN_DIFF_M)
-        or (st[48] > 0.5 and mfy <= fl - FLOOR_AUTO_REFINE_DIFF_M)
+        or (
+            st[LT_F64_BASELINE_VALID] > 0.5
+            and mfy >= fl + FLOOR_JUMP_MIN_DIFF_M
+            and mfy >= st[LT_F64_BASELINE_Y] + FLOOR_JUMP_MIN_DIFF_M
+        )
+        or (st[LT_F64_AUTO_REFINED] > 0.5 and mfy <= fl - FLOOR_AUTO_REFINE_DIFF_M)
     )
     if trig:
-        st[46] = 0.0
-        st[47] = 0.0
+        st[LT_F64_BASELINE_WARMUP_S] = 0.0
+        st[LT_F64_BASELINE_DOWN_DWELL_S] = 0.0
         if very:
-            st[50] = 0.0
+            st[LT_F64_JUMP_SWAY_S] = 0.0
             if dt_s > 0.0:
-                if st[52] > 0.0 and abs(mfy - st[51] / st[52]) > FLOOR_JUMP_TARGET_TOL_M:
-                    st[49] = dt_s
-                    st[51] = mfy
-                    st[52] = 1.0
+                if st[LT_F64_JUMP_CNT] > 0.0 and abs(mfy - st[LT_F64_JUMP_SUM_Y] / st[LT_F64_JUMP_CNT]) > FLOOR_JUMP_TARGET_TOL_M:
+                    st[LT_F64_JUMP_DWELL_S] = dt_s
+                    st[LT_F64_JUMP_SUM_Y] = mfy
+                    st[LT_F64_JUMP_CNT] = 1.0
                 else:
-                    st[49] += dt_s
-                    st[51] += mfy
-                    st[52] += 1.0
-                if st[49] >= FLOOR_JUMP_DWELL_S and st[52] > 0.0:
-                    nf = st[51] / st[52]
-                    st[4] = nf
-                    st[5] = pos[0, 1] - nf
-                    st[48] = 1.0
-                    st[44] = 1.0
-                    st[45] = nf
-                    st[2] = 1.0
-                    st[49:53] = 0.0
+                    st[LT_F64_JUMP_DWELL_S] += dt_s
+                    st[LT_F64_JUMP_SUM_Y] += mfy
+                    st[LT_F64_JUMP_CNT] += 1.0
+                if st[LT_F64_JUMP_DWELL_S] >= FLOOR_JUMP_DWELL_S and st[LT_F64_JUMP_CNT] > 0.0:
+                    nf = st[LT_F64_JUMP_SUM_Y] / st[LT_F64_JUMP_CNT]
+                    st[LT_F64_FLOOR_LEVEL] = nf
+                    st[LT_F64_HIP_TO_FLOOR] = pos[0, 1] - nf
+                    st[LT_F64_AUTO_REFINED] = 1.0
+                    st[LT_F64_BASELINE_VALID] = 1.0
+                    st[LT_F64_BASELINE_Y] = nf
+                    st[LT_F64_RESET_BUF] = 1.0
+                    st[LT_F64_JUMP_DWELL_S:LT_F64_JUMP_END] = 0.0
         elif dt_s > 0.0:
-            st[50] += dt_s
-            if st[50] > FLOOR_JUMP_BRIEF_SWAY_S:
-                st[49:53] = 0.0
+            st[LT_F64_JUMP_SWAY_S] += dt_s
+            if st[LT_F64_JUMP_SWAY_S] > FLOOR_JUMP_BRIEF_SWAY_S:
+                st[LT_F64_JUMP_DWELL_S:LT_F64_JUMP_END] = 0.0
     else:
-        st[49:53] = 0.0
+        st[LT_F64_JUMP_DWELL_S:LT_F64_JUMP_END] = 0.0
         if very and dt_s > 0.0:
-            if st[44] < 0.5:
-                st[46] += dt_s
-                if st[46] >= FLOOR_BASELINE_WARMUP_S:
-                    st[44] = 1.0
-                    st[45] = mfy
-            elif abs(mfy - st[45]) < FLOOR_JUMP_MIN_DIFF_M:
-                st[47] = 0.0
-                st[45] += clamp(dt_s / FLOOR_BASELINE_EMA_TAU_S, 0.0, 0.25) * (mfy - st[45])
-            elif mfy <= st[45] - FLOOR_JUMP_MIN_DIFF_M:
-                st[47] += dt_s
-                if st[47] >= FLOOR_JUMP_DWELL_S:
-                    st[45] = mfy
-                    st[47] = 0.0
+            if st[LT_F64_BASELINE_VALID] < 0.5:
+                st[LT_F64_BASELINE_WARMUP_S] += dt_s
+                if st[LT_F64_BASELINE_WARMUP_S] >= FLOOR_BASELINE_WARMUP_S:
+                    st[LT_F64_BASELINE_VALID] = 1.0
+                    st[LT_F64_BASELINE_Y] = mfy
+            elif abs(mfy - st[LT_F64_BASELINE_Y]) < FLOOR_JUMP_MIN_DIFF_M:
+                st[LT_F64_BASELINE_DOWN_DWELL_S] = 0.0
+                st[LT_F64_BASELINE_Y] += clamp(dt_s / FLOOR_BASELINE_EMA_TAU_S, 0.0, 0.25) * (mfy - st[LT_F64_BASELINE_Y])
+            elif mfy <= st[LT_F64_BASELINE_Y] - FLOOR_JUMP_MIN_DIFF_M:
+                st[LT_F64_BASELINE_DOWN_DWELL_S] += dt_s
+                if st[LT_F64_BASELINE_DOWN_DWELL_S] >= FLOOR_JUMP_DWELL_S:
+                    st[LT_F64_BASELINE_Y] = mfy
+                    st[LT_F64_BASELINE_DOWN_DWELL_S] = 0.0
         elif not very:
-            st[46] = 0.0
-            st[47] = 0.0
+            st[LT_F64_BASELINE_WARMUP_S] = 0.0
+            st[LT_F64_BASELINE_DOWN_DWELL_S] = 0.0
 
 
 @njit(nogil=True, cache=True)
@@ -543,33 +569,43 @@ def _leg_tweaks_pre_update_core(
     leg_len = params[6]
     flen = params[7]
     loc_mode = params[18] > 0.5
-    if st[3] < 0.5:
+    if st[LT_F64_FLOOR_INITED] < 0.5:
         nf = (cur_pos5x3[3, 1] + cur_pos5x3[4, 1]) * 0.5 + FLOOR_CALIBRATION_OFFSET
-        st[4] = nf
-        st[5] = cur_pos5x3[0, 1] - nf
-        st[2] = 1.0
-        st[3] = 1.0
-    if st[3] > 0.5 and (not loc_mode):
+        st[LT_F64_FLOOR_LEVEL] = nf
+        st[LT_F64_HIP_TO_FLOOR] = cur_pos5x3[0, 1] - nf
+        st[LT_F64_RESET_BUF] = 1.0
+        st[LT_F64_FLOOR_INITED] = 1.0
+    if st[LT_F64_FLOOR_INITED] > 0.5 and (not loc_mode):
         _floor_jump_step(st, cur_pos5x3, leg_len, up6, params)
-    hd = int(st[0])
-    if st[2] > 0.5 and (not loc_mode):
+    hd = int(st[LT_F64_HEAD])
+    if st[LT_F64_RESET_BUF] > 0.5 and (not loc_mode):
         b_pos[hd] = cur_pos5x3
-        init_bl = 0.0 if _is_non_standing(cur_pos5x3[0, 1], cur_pos5x3[3, 1], cur_pos5x3[4, 1], st[4], st[5], leg_len, up6) else 1.0
-        st[7] = init_bl
-        st[8] = init_bl
+        init_bl = (
+            0.0
+            if _is_non_standing(
+                cur_pos5x3[0, 1], cur_pos5x3[3, 1], cur_pos5x3[4, 1],
+                st[LT_F64_FLOOR_LEVEL], st[LT_F64_HIP_TO_FLOOR], leg_len, up6,
+            )
+            else 1.0
+        )
+        st[LT_F64_STANDING_BLEND] = init_bl
+        st[LT_F64_PREV_STANDING_BLEND] = init_bl
         act = _update_standing(st, cur_pos5x3, leg_len, up6, 0.0)
         if act:
-            _clip_pos(cur_pos5x3, cur_rot5x4[3], cur_rot5x4[4], st[4], flen, st[6], st[7])
+            _clip_pos(
+                cur_pos5x3, cur_rot5x4[3], cur_rot5x4[4],
+                st[LT_F64_FLOOR_LEVEL], flen, st[LT_F64_DISENG_OFFSET], st[LT_F64_STANDING_BLEND],
+            )
         b_cpos[hd] = cur_pos5x3
-        st[10] = float(UNLOCKED)
-        st[11] = float(UNLOCKED)
-        st[2] = 0.0
+        st[LT_F64_LOCKED_L] = float(UNLOCKED)
+        st[LT_F64_LOCKED_R] = float(UNLOCKED)
+        st[LT_F64_RESET_BUF] = 0.0
     else:
         act = _update_standing(st, cur_pos5x3, leg_len, up6, params[19])
     prev = hd
     hd = (hd + 1) % BUF_LEN
-    st[0] = float(hd)
-    st[1] = 1.0
+    st[LT_F64_HEAD] = float(hd)
+    st[LT_F64_HAS_PREV] = 1.0
     b_pos[hd] = cur_pos5x3
     b_frot[hd, 0] = cur_rot5x4[3]
     b_frot[hd, 1] = cur_rot5x4[4]
@@ -581,26 +617,30 @@ def _leg_tweaks_pre_update_core(
     u0, u1, u2 = _col_z_unit(cur_rot5x4[3, 0], cur_rot5x4[3, 1], cur_rot5x4[3, 2], cur_rot5x4[3, 3])
     o0, o1, o2 = _col_z_unit(b_frot[prev, 0, 0], b_frot[prev, 0, 1], b_frot[prev, 0, 2], b_frot[prev, 0, 3])
     lad = math.sqrt((u0 - o0) ** 2 + (u1 - o1) ** 2 + (u2 - o2) ** 2)
-    l_fl = st[4] + flen * clamp(u1, 0.0, DYNAMIC_DISPLACEMENT_CUTOFF) - st[6]
+    l_fl = st[LT_F64_FLOOR_LEVEL] + flen * clamp(u1, 0.0, DYNAMIC_DISPLACEMENT_CUTOFF) - st[LT_F64_DISENG_OFFSET]
     u0, u1, u2 = _col_z_unit(cur_rot5x4[4, 0], cur_rot5x4[4, 1], cur_rot5x4[4, 2], cur_rot5x4[4, 3])
     o0, o1, o2 = _col_z_unit(b_frot[prev, 1, 0], b_frot[prev, 1, 1], b_frot[prev, 1, 2], b_frot[prev, 1, 3])
     rad = math.sqrt((u0 - o0) ** 2 + (u1 - o1) ** 2 + (u2 - o2) ** 2)
-    r_fl = st[4] + flen * clamp(u1, 0.0, DYNAMIC_DISPLACEMENT_CUTOFF) - st[6]
+    r_fl = st[LT_F64_FLOOR_LEVEL] + flen * clamp(u1, 0.0, DYNAMIC_DISPLACEMENT_CUTOFF) - st[LT_F64_DISENG_OFFSET]
     lam = math.sqrt(params[8] ** 2 + params[9] ** 2 + params[10] ** 2)
     ram = math.sqrt(params[11] ** 2 + params[12] ** 2 + params[13] ** 2)
     b_com[hd, 1] = b_com[hd, 0] - b_com[prev, 0]
     b_com[hd, 2] = b_com[hd, 1] - b_com[prev, 1]
-    a_th = st[25] * SKATING_LOCK_ENGAGE_PERCENT if int(params[17]) == FOOT_ACCEL else st[25] + SIX_TRACKER_TOLERANCE
+    a_th = (
+        st[LT_F64_ACC_THRESH] * SKATING_LOCK_ENGAGE_PERCENT
+        if int(params[17]) == FOOT_ACCEL
+        else st[LT_F64_ACC_THRESH] + SIX_TRACKER_TOLERANCE
+    )
     dv = abs(lvm - rvm)
     sv = 0.25 if dv > 1.75 else (3.2 if dv < 0.1 else 3.2 * (dv - 1.75) / (0.1 - 1.75) - 1.0)
-    pl, pr, st[14] = _pressure_pred(b_com[hd, 0], cur_pos5x3[3], cur_pos5x3[4], b_com[hd, 2], l_fl, r_fl)
+    pl, pr, st[LT_F64_PRESSURE_VALID] = _pressure_pred(b_com[hd, 0], cur_pos5x3[3], cur_pos5x3[4], b_com[hd, 2], l_fl, r_fl)
     l_sv = (1.0 + sv * 0.5) * clamp(pl * 2.0, 0.1, 1.9)
     r_sv = (1.0 + sv * 0.5) * clamp(pr * 2.0, 0.1, 1.9)
     inv_dt = _ieee_div(1.0, params[21] if params[21] > 0.0 else dt_s)
-    st[23] = inv_dt
+    st[LT_F64_INV_DT] = inv_dt
     if not act:
-        st[10] = float(UNLOCKED)
-        st[11] = float(UNLOCKED)
+        st[LT_F64_LOCKED_L] = float(UNLOCKED)
+        st[LT_F64_LOCKED_R] = float(UNLOCKED)
     else:
         for s in range(2):
             if s == 0:
@@ -608,25 +648,28 @@ def _leg_tweaks_pre_update_core(
             else:
                 vm, ad, am, sv_i, fl_i = rvm, rad, ram, r_sv, r_fl
             fi = 3 + s
-            sc = SKATING_LOCK_ENGAGE_PERCENT if int(st[10 + s]) == UNLOCKED else 1.0
+            sc = SKATING_LOCK_ENGAGE_PERCENT if int(st[LT_F64_LOCKED_L + s]) == UNLOCKED else 1.0
             hd_i = math.hypot(b_cpos[prev, fi, 0] - cur_pos5x3[fi, 0], b_cpos[prev, fi, 2] - cur_pos5x3[fi, 2])
             unl = (
                 hd_i > SKATING_DISTANCE_CUTOFF * sc
-                or vm * inv_dt > st[24] * sc * sv_i
+                or vm * inv_dt > st[LT_F64_VEL_THRESH] * sc * sv_i
                 or ad * inv_dt > SKATING_ROTVELOCITY_THRESHOLD * sc * sv_i
                 or cur_pos5x3[fi, 1] > fl_i + FLOOR_DISTANCE_CUTOFF
                 or am > a_th
             )
-            st[10 + s] = float(UNLOCKED if unl else LOCKED)
-            st[12 + s] = (_ieee_div(vm * inv_dt, st[24] * sv_i) + _ieee_div(am, st[25] * sv)) * 0.5
+            st[LT_F64_LOCKED_L + s] = float(UNLOCKED if unl else LOCKED)
+            st[LT_F64_LOCK_METRIC_L + s] = (
+                _ieee_div(vm * inv_dt, st[LT_F64_VEL_THRESH] * sv_i)
+                + _ieee_div(am, st[LT_F64_ACC_THRESH] * sv)
+            ) * 0.5
     for s in range(2):
-        if int(st[10 + s]) == LOCKED:
-            st[17 + s] = 0.0
-            st[15 + s] += 1.0
+        if int(st[LT_F64_LOCKED_L + s]) == LOCKED:
+            st[LT_F64_FRAMES_UNLOCKED_L + s] = 0.0
+            st[LT_F64_FRAMES_LOCKED_L + s] += 1.0
         else:
-            st[15 + s] = 0.0
-            st[17 + s] += 1.0
-    return st[7], act
+            st[LT_F64_FRAMES_LOCKED_L + s] = 0.0
+            st[LT_F64_FRAMES_UNLOCKED_L + s] += 1.0
+    return st[LT_F64_STANDING_BLEND], act
 
 
 @njit(nogil=True, cache=True)
@@ -707,9 +750,9 @@ def _leg_tweaks_tweak_legs_core(
     out_pos5x3: np.ndarray, out_rot5x4: np.ndarray,
     floor_lvl: float, flags: np.ndarray, params: np.ndarray, m9: np.ndarray,
 ) -> None:
-    hd = int(st[0])
+    hd = int(st[LT_F64_HEAD])
     prev = (hd - 1) % BUF_LEN
-    has_prev = st[1] > 0.5
+    has_prev = st[LT_F64_HAS_PREV] > 0.5
     flen = params[0]
     loc_mode = params[1] > 0.5
     inited = params[2] > 0.5
@@ -757,7 +800,7 @@ def _leg_tweaks_tweak_legs_core(
                     tw = 0.0
                 else:
                     tw = clamp(1.0 - _ieee_div(fy - floor_lvl - flen, flen * (TOE_SNAP_COOLDOWN - 1.0)), 0.0, 1.0)
-                ti = 19 + 2 * s
+                ti = LT_F64_TOE_W_L + 2 * s
                 if st[ti + 1] < 0.5:
                     tw = min(tw, st[ti])
                 if not has_ft:
@@ -775,12 +818,15 @@ def _leg_tweaks_tweak_legs_core(
             out_rot5x4[fi, 0], out_rot5x4[fi, 1], out_rot5x4[fi, 2], out_rot5x4[fi, 3] = qw, qx, qy, qz
     # CRITICAL INVARIANT: pass raw foot rotations b_frot[hd] (never post-plant out_rot5x4) to _clip_pos
     if flags[2] != 0 and (not loc_mode):
-        _clip_pos(out_pos5x3, b_frot[hd, 0], b_frot[hd, 1], floor_lvl, flen, st[6], st[7])
-    if flags[3] != 0 and has_prev and st[7] > 0.0:
+        _clip_pos(
+            out_pos5x3, b_frot[hd, 0], b_frot[hd, 1], floor_lvl, flen,
+            st[LT_F64_DISENG_OFFSET], st[LT_F64_STANDING_BLEND],
+        )
+    if flags[3] != 0 and has_prev and st[LT_F64_STANDING_BLEND] > 0.0:
         rlx, rlz, rrx, rrz = out_pos5x3[3, 0], out_pos5x3[3, 2], out_pos5x3[4, 0], out_pos5x3[4, 2]
         for s in range(2):
             fi = 3 + s
-            if int(st[10 + s]) == LOCKED:
+            if int(st[LT_F64_LOCKED_L + s]) == LOCKED:
                 out_pos5x3[fi, 0] = b_cpos[prev, fi, 0]
                 out_pos5x3[fi, 2] = b_cpos[prev, fi, 2]
             else:
@@ -789,15 +835,15 @@ def _leg_tweaks_tweak_legs_core(
                     b_pos[prev, fi, 0], b_pos[prev, fi, 2],
                     b_cpos[prev, fi, 0], b_cpos[prev, fi, 2],
                     b_vel[hd, s, 0], b_vel[hd, s, 2],
-                    st[17 + s], st[17], st[23],
+                    st[LT_F64_FRAMES_UNLOCKED_L + s], st[LT_F64_FRAMES_UNLOCKED_L], st[LT_F64_INV_DT],
                 )
-        if st[7] < st[8] and st[8] > 1e-4:
-            sr = st[7] / st[8]
+        if st[LT_F64_STANDING_BLEND] < st[LT_F64_PREV_STANDING_BLEND] and st[LT_F64_PREV_STANDING_BLEND] > 1e-4:
+            sr = st[LT_F64_STANDING_BLEND] / st[LT_F64_PREV_STANDING_BLEND]
             out_pos5x3[3, 0] = rlx + sr * (out_pos5x3[3, 0] - rlx)
             out_pos5x3[3, 2] = rlz + sr * (out_pos5x3[3, 2] - rlz)
             out_pos5x3[4, 0] = rrx + sr * (out_pos5x3[4, 0] - rrx)
             out_pos5x3[4, 2] = rrz + sr * (out_pos5x3[4, 2] - rrz)
-    if inited and st[7] > 0.0:
+    if inited and st[LT_F64_STANDING_BLEND] > 0.0:
         for s in range(2):
             fi = 3 + s
             ki = 1 + s
@@ -846,11 +892,11 @@ def _compute_com_soa(
 @njit(nogil=True, cache=True)
 def _reset_floor_mon_njit(lt: LegTweaksState) -> None:
     lt.i64[LT_I64_LAST_FLOOR_NS] = 0
-    for k in range(26, 44):
+    for k in range(LT_F64_HMD_ANCHOR_VALID, LT_F64_BASELINE_VALID):
         lt.f64[k] = 0.0
-    lt.f64[46] = 0.0
-    lt.f64[47] = 0.0
-    for k in range(49, 53):
+    lt.f64[LT_F64_BASELINE_WARMUP_S] = 0.0
+    lt.f64[LT_F64_BASELINE_DOWN_DWELL_S] = 0.0
+    for k in range(LT_F64_JUMP_DWELL_S, LT_F64_JUMP_END):
         lt.f64[k] = 0.0
 
 
@@ -906,16 +952,6 @@ def leg_tweaks_set_localizer_mode_njit(lt: LegTweaksState, enabled: bool) -> Non
         lt.f64[LT_F64_BASELINE_Y] = 0.0
         lt.f64[LT_F64_AUTO_REFINED] = 0.0
         _reset_floor_mon_njit(lt)
-
-
-@njit(nogil=True, cache=True)
-def leg_tweaks_sync_toggles_njit(lt: LegTweaksState, skel) -> None:
-    """Copy skeleton toggles[4..7] (floorClip, skatingCorrection, toeSnap, footPlant) into LegTweaksState."""
-    if skel.toggles.shape[0] >= 8:
-        lt.u8[LT_U8_FLOOR_CLIP] = np.uint8(1 if skel.toggles[4] != 0 else 0)
-        lt.u8[LT_U8_SKATING_CORR] = np.uint8(1 if skel.toggles[5] != 0 else 0)
-        lt.u8[LT_U8_TOE_SNAP] = np.uint8(1 if skel.toggles[6] != 0 else 0)
-        lt.u8[LT_U8_FOOT_PLANT] = np.uint8(1 if skel.toggles[7] != 0 else 0)
 
 
 @njit(nogil=True, cache=True)
@@ -1353,6 +1389,6 @@ __all__ = [
     "leg_tweaks_clear_ring_njit", "leg_tweaks_pre_update", "leg_tweaks_reset_buffer_njit",
     "leg_tweaks_reset_floor_njit", "leg_tweaks_set_correction_strength_njit",
     "leg_tweaks_set_localizer_mode_njit", "leg_tweaks_solve_lower_body",
-    "leg_tweaks_step_njit", "leg_tweaks_sync_toggles_njit", "leg_tweaks_tweak_legs",
+    "leg_tweaks_step_njit", "leg_tweaks_tweak_legs",
     "make_leg_tweaks_state",
 ]

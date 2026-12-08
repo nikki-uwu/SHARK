@@ -33,7 +33,6 @@ assert SLIMEHR1_REC_DTYPE.itemsize == SLIMEHR1_RECORD_BYTES
 SLIMELV1_MAGIC, SLIMELV1_VERSION, SLIMELV1_RECORD_BYTES = b"SLIMELV1", 1, 824
 SLIMELV2_MAGIC, SLIMELV2_VERSION, SLIMELV2_HEADER_BYTES, SLIMELV2_RECORD_BYTES = b"SLIMELV2", 2, 32, 1288
 N_DUMP_BONES, N_DUMP_IMUS, N_MOUNT_SLOTS, N_EDGES, TOTAL_EDGE_SLOTS, N_COMPUTED_LEG_POS = 18, 9, 7, 8, 9, 5
-DUMP_BONE_NAMES = ("HEAD", "NECK", "UPPER_CHEST", "CHEST", "WAIST", "HIP", "LEFT_UPPER_LEG", "RIGHT_UPPER_LEG", "LEFT_LOWER_LEG", "RIGHT_LOWER_LEG", "LEFT_FOOT", "RIGHT_FOOT", "LEFT_UPPER_ARM", "RIGHT_UPPER_ARM", "LEFT_LOWER_ARM", "RIGHT_LOWER_ARM", "LEFT_KNEE_TRACKER", "RIGHT_KNEE_TRACKER")
 _DUMP_BONE_IDX = np.array([0, 2, 3, 5, 6, 7, 11, 12, 15, 16, 17, 18, 25, 26, 21, 22, 13, 14], dtype=np.int32)
 _DUMP_BONE_IDX.setflags(write=False)
 DUMP_BONE_IDX = _DUMP_BONE_IDX
@@ -55,7 +54,6 @@ OUT_F64_LEN = 16
 OUT_U8_ENABLED, OUT_U8_EVER_SHIFT, OUT_U8_EVER_SWAP, OUT_U8_PREV_SLIP_BASE = 0, 1, 2, 3
 OUT_U8_LEN = 16
 AH_STATE_TO_CODE = {"WARMING": 0, "CORRECTING": 1, "MONITORING": 2, "PAUSED_POSTURE": 3, "RESET": 4}
-CODE_TO_AH_STATE = {v: k for k, v in AH_STATE_TO_CODE.items()}
 LIVE_FLAG_SPINE_ACTIVE, LIVE_FLAG_STRAP_ALL_GREEN, LIVE_FLAG_STRAP_LOCKED_GREEN = 1 << 0, 1 << 1, 1 << 2
 LIVE_FLAG_EDGE_GREEN_BASE, LIVE_FLAG_SVF_BAND_OK, LIVE_FLAG_EDGE_SLIP_BASE = 3, 1 << 12, 13
 LIVE_FLAG_RECENTER_STABILIZING, LIVE_FLAG_LEG_TWEAKS_STANDING, LIVE_FLAG_HMD_LOST = 1 << 22, 1 << 23, 1 << 24
@@ -75,10 +73,6 @@ def encode_reset_type(reset_type: str | None) -> int:
     if rl == "full": return RST_TYPE_FULL
     if rl == "mounting": return RST_TYPE_MOUNTING
     return RST_TYPE_YAW
-def decode_reset_type(code: int) -> str:
-    if code == RST_TYPE_FULL: return "full"
-    if code == RST_TYPE_MOUNTING: return "mounting"
-    return "yaw"
 
 @njit(nogil=True, cache=True)
 def _seg_psi_njit(raw_xyzw: np.ndarray, adj_xyzw: np.ndarray, st: int, en: int, lag: int) -> np.ndarray:
@@ -625,21 +619,6 @@ def lookup_seg_psi_njit(sb: SlimebinArrays, rc: int, out_cos9: np.ndarray, out_s
 
 
 @njit(nogil=True, cache=True)
-def lookup_reset_type_njit(sb: SlimebinArrays, rc_old: int, rc_new: int) -> int:
-    n_rst = sb.meta_i64[SB_I64_N_RESETS]
-    for k in range(n_rst):
-        if sb.rst_rc_old[k] == rc_old and sb.rst_rc_new[k] == rc_new:
-            return int(sb.rst_type[k])
-    for k in range(n_rst):
-        if sb.rst_rc_new[k] == rc_new:
-            return int(sb.rst_type[k])
-    idx = rc_new - sb.meta_i64[SB_I64_SEG_RC_BASE]
-    if 0 <= idx < sb.meta_i64[SB_I64_SEG_RC_LEN]:
-        return int(sb.rc_reset_type[idx])
-    return RST_TYPE_YAW
-
-
-@njit(nogil=True, cache=True)
 def extract_dump_bones_row_njit(
     hpos: np.ndarray, tpos: np.ndarray, grot: np.ndarray, roff: np.ndarray,
     idx18: np.ndarray, out_bones: np.ndarray, out_idx: int,
@@ -949,7 +928,7 @@ def write_live_pose_bulk(
 
 
 __all__ = [
-    "ABSENT_6T_SLOTS", "AH_STATE_TO_CODE", "CODE_TO_AH_STATE", "COMPUTED_LEG_NAMES", "DUMP_BONE_NAMES", "HR_FLAG_HMD_CONN", "HR_FLAG_IMU_CONN_BASE", "HR_FLAG_L_HAND_CONN", "HR_FLAG_PAUSE_TRACKING", "HR_FLAG_R_HAND_CONN", "HR_FLAG_SPINE_IK_ACTIVE", "HR_FLAG_UPDATE_MASK", "IMU_NAMES",
+    "ABSENT_6T_SLOTS", "AH_STATE_TO_CODE", "COMPUTED_LEG_NAMES", "HR_FLAG_HMD_CONN", "HR_FLAG_IMU_CONN_BASE", "HR_FLAG_L_HAND_CONN", "HR_FLAG_PAUSE_TRACKING", "HR_FLAG_R_HAND_CONN", "HR_FLAG_SPINE_IK_ACTIVE", "HR_FLAG_UPDATE_MASK", "IMU_NAMES",
     "LIVE_FLAG_EDGE_GREEN_BASE", "LIVE_FLAG_EDGE_SLIP_BASE", "LIVE_FLAG_HMD_LOST", "LIVE_FLAG_LEG_TWEAKS_STANDING", "LIVE_FLAG_ONLINE_MOUNTING", "LIVE_FLAG_POSE_GUARD_ACTIVE", "LIVE_FLAG_RECENTER_STABILIZING", "LIVE_FLAG_SEATED_POSTURE", "LIVE_FLAG_SHIFT_DETECTED", "LIVE_FLAG_SPINE_ACTIVE", "LIVE_FLAG_STRAP_ALL_GREEN", "LIVE_FLAG_STRAP_LOCKED_GREEN", "LIVE_FLAG_SVF_BAND_OK", "LIVE_FLAG_SWAP_ACTIVE",
     "NATIVE_NAMES", "N_COMPUTED_LEG_POS", "N_DUMP_BONES", "N_DUMP_IMUS", "N_EDGES", "N_IMU", "N_MOUNT_SLOTS", "N_NATIVE", "N_OUT_JOINTS", "OUT_JOINT_NAMES", "SLIMEHR1_HEADER_BYTES", "SLIMEHR1_IMU_DTYPE", "SLIMEHR1_MAGIC", "SLIMEHR1_NATIVE_DTYPE", "SLIMEHR1_RECORD_BYTES", "SLIMEHR1_REC_DTYPE", "SLIMEHR1_VERSION",
     "SLIMELV1_MAGIC", "SLIMELV1_RECORD_BYTES", "SLIMELV1_REC_DTYPE", "SLIMELV1_VERSION", "SLIMELV2_HEADER_BYTES", "SLIMELV2_MAGIC", "SLIMELV2_RECORD_BYTES", "SLIMELV2_REC_DTYPE", "SLIMELV2_VERSION", "SLOTS_6T", "SLOTS_9T", "TOTAL_EDGE_SLOTS",
@@ -959,5 +938,5 @@ __all__ = [
     "OUT_U8_ENABLED", "OUT_U8_EVER_SHIFT", "OUT_U8_EVER_SWAP", "OUT_U8_LEN", "OUT_U8_PREV_SLIP_BASE",
     "RST_TYPE_FULL", "RST_TYPE_MOUNTING", "RST_TYPE_YAW",
     "SB_I64_F_END", "SB_I64_F_START", "SB_I64_LAYOUT", "SB_I64_LEN", "SB_I64_N_FRAMES", "SB_I64_N_RESETS", "SB_I64_SEG_RC_BASE", "SB_I64_SEG_RC_LEN", "SB_I64_T0_NS",
-    "SlimebinArrays", "allocate_live_pose_out", "build_slimebin_arrays", "decode_reset_type", "encode_reset_type", "extract_computed_leg_pos_row_njit", "extract_dump_bones_row_njit", "lookup_reset_type_njit", "lookup_seg_psi_njit", "mul_quat_wxyz3_s", "norm_wxyz_f32_s", "tick_ns_s", "write_live_pose_bulk",
+    "SlimebinArrays", "allocate_live_pose_out", "build_slimebin_arrays", "encode_reset_type", "extract_computed_leg_pos_row_njit", "extract_dump_bones_row_njit", "lookup_seg_psi_njit", "mul_quat_wxyz3_s", "norm_wxyz_f32_s", "tick_ns_s", "write_live_pose_bulk",
 ]

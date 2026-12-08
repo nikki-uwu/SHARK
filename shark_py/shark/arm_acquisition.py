@@ -12,21 +12,7 @@ import numpy as np
 from numba import njit
 
 from shark_py.shark import bg_reference_estimator as bgref
-
-
-@njit(cache=True, nogil=True)
-def heading_consumer_yaw(bg, identity, alternate_yaw):
-    """Match the native publication and epoch before handing AHR a separate vector."""
-    if (identity[0] and bg.pub_u8[bgref.BG_PU_VALID]
-            and bg.pub_i64[bgref.BG_PI_SOLVE_SEQ] == identity[1]
-            and bg.pub_i64[bgref.BG_PI_RC] == identity[2]
-            and bg.pub_i64[bgref.BG_PI_MOUNT_EPOCH] == identity[3]
-            and bg.ingest_i64[bgref.BG_I_CURRENT_RC] == identity[2]
-            and bg.ingest_i64[bgref.BG_I_CURRENT_MOUNT_EPOCH] == identity[3]
-            and bg.ingest_i64[bgref.BG_I_SOLVE_EPOCH] == identity[4]
-            and bg.ingest_i64[bgref.BG_I_RECENTER_EPOCH] == identity[5]):
-        return alternate_yaw
-    return bg.pub_psi
+from shark_py.shark.seam_abi import heading_consumer_yaw
 
 
 def _pending_key(bg):

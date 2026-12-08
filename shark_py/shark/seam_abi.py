@@ -16,7 +16,7 @@ from typing import Any, NamedTuple, Sequence
 
 import numpy as np
 from llvmlite import ir
-from numba import types
+from numba import njit, types
 from numba.extending import intrinsic
 
 # Unified 3-pointer C ABI: int64(int64* ptrs, int64* iargs, float64* fargs)
@@ -151,6 +151,7 @@ ABI_K9_U_ACT: int = 3
 ABI_K9_I_DMPC: int = 2
 ABI_K9_F_PLIE: int = 3
 ABI_K9_F_MINW: int = 5
+ABI_K9_F_IMU_DT: int = 7
 ABI_K9_SF_PRES: int = 0
 ABI_K9_SF_SEND: int = 1
 ABI_K9_SF_OPT: int = 2
@@ -255,6 +256,7 @@ SEAM_CONSTANT_CHECKS: dict[str, tuple[tuple[str, Any], ...]] = {
         ("K9_I_DAMPED_COUNT", ABI_K9_I_DMPC),
         ("K9_F_PLIE", ABI_K9_F_PLIE),
         ("K9_F_MINW", ABI_K9_F_MINW),
+        ("K9_F_IMU_DT", ABI_K9_F_IMU_DT),
         ("K9_SF_PRESENT", ABI_K9_SF_PRES),
         ("K9_SF_SEND", ABI_K9_SF_SEND),
         ("K9_SF_OPT", ABI_K9_SF_OPT),
@@ -363,10 +365,22 @@ OTPE_PTR_BG_PUB_G_BG: int = 59
 OTPE_PTR_BG_PUB_EDGE_B: int = 60
 OTPE_PTR_BG_PUB_RHS_BG: int = 61
 OTPE_PTR_BG_PUB_U_WIN_BG: int = 62
-OTPE_PTR_DYN_AWORLD: int = 63
-OTPE_PTR_DYN_RADJ: int = 64
-OTPE_PTR_DYN_AGE9: int = 65
-OTPE_PTRS_LEN: int = 66
+OTPE_PTR_FEB_F64: int = 63
+OTPE_PTR_FEB_I64: int = 64
+OTPE_PTR_FEB_AF: int = 65
+OTPE_PTR_FEB_KF: int = 66
+OTPE_PTR_FEB_AHF: int = 67
+OTPE_PTR_FEB_PNECK: int = 68
+OTPE_PTR_FEB_SUSABLE: int = 69
+OTPE_PTR_FEB_SFRESH: int = 70
+OTPE_PTR_PS_F64: int = 71
+OTPE_PTR_PS_I64: int = 72
+OTPE_PTR_PS_U8: int = 73
+OTPE_PTR_DYN_AWORLD: int = 74
+OTPE_PTR_DYN_RADJ: int = 75
+OTPE_PTR_DYN_AGE9: int = 76
+OTPE_PTR_DYN_MAXAGE9: int = 77
+OTPE_PTRS_LEN: int = 78
 
 SD_STATE_SPEC: tuple[StateFieldSpec, ...] = (
     ("rls", (9, 4, 25), "float64"),
@@ -456,14 +470,16 @@ AHR_PTR_OTPE_AHF: int = 53
 AHR_PTR_OTPE_ACOM: int = 54
 AHR_PTR_OTPE_KCOM: int = 55
 AHR_PTR_OTPE_AHCOM: int = 56
-AHR_PTR_BG_PUB_PSI: int = 57
-AHR_PTR_BG_PUB_OBS: int = 58
-AHR_PTR_BG_PUB_SIG: int = 59
-AHR_PTR_BG_PUB_ME: int = 60
-AHR_PTR_BG_PUB_LSP: int = 61
-AHR_PTR_SKEL_LROT: int = 62
-AHR_PTR_DYN_YAW_FOR_HDG: int = 63
-AHR_PTRS_LEN: int = 64
+AHR_PTR_BG_PUB_OBS: int = 57
+AHR_PTR_BG_PUB_SIG: int = 58
+AHR_PTR_BG_PUB_ME: int = 59
+AHR_PTR_BG_PUB_LSP: int = 60
+AHR_PTR_SKEL_LROT: int = 61
+AHR_PTR_PS_F64: int = 62
+AHR_PTR_PS_I64: int = 63
+AHR_PTR_PS_U8: int = 64
+AHR_PTR_DYN_YAW_FOR_HDG: int = 65
+AHR_PTRS_LEN: int = 66
 
 K9_STATE_SPEC: tuple[StateFieldSpec, ...] = (
     ("props12", (12,), "float64"),
@@ -496,7 +512,7 @@ K9_STATE_SPEC: tuple[StateFieldSpec, ...] = (
     ("nb", (8, 9), "bool"),
     ("oke", (10,), "bool"),
     ("pvc7", (2, 3), "float64"),
-    ("f64", (6,), "float64"),
+    ("f64", (8,), "float64"),
     ("i64", (4,), "int64"),
     ("u8", (14,), "uint8"),
     ("in_q", (2, 9, 4), "float64"),
@@ -580,7 +596,9 @@ OM_PTR_SKEL_ROFF: int = 50
 OM_PTR_K9_OM_WY: int = 51
 OM_PTR_SKEL_OM_W7: int = 52
 OM_PTR_SKEL_OM_Y7: int = 53
-OM_PTRS_LEN: int = 54
+OM_PTR_PS_F64: int = 54
+OM_PTR_PS_U8: int = 55
+OM_PTRS_LEN: int = 56
 
 BG_STATE_SPEC: tuple[StateFieldSpec, ...] = (
     ("ring_t", (16384,), "float64"),
@@ -835,8 +853,19 @@ class SeamRuntime:
                 ("bg.pub_edge_b", bundle.bg.pub_edge_b, (3, 9), "bool", 0),
                 ("bg.pub_rhs_bg", bundle.bg.pub_rhs_bg, (9, 6), "float64", 0),
                 ("bg.pub_u_win_bg", bundle.bg.pub_u_win_bg, (9, 6), "float64", 0),
+                ("feb.f64", bundle.feb.f64, (16,), "float64", 0),
+                ("feb.i64", bundle.feb.i64, (16,), "int64", 0),
+                ("feb.a_f", bundle.feb.a_f, (27,), "float64", 0),
+                ("feb.k_f", bundle.feb.k_f, (81,), "float64", 0),
+                ("feb.ah_f", bundle.feb.ah_f, (3,), "float64", 0),
+                ("feb.p_neck", bundle.feb.p_neck, (3,), "float64", 0),
+                ("feb.slot_usable", bundle.feb.slot_usable, (9,), "bool", 0),
+                ("feb.slot_fresh", bundle.feb.slot_fresh, (9,), "bool", 0),
+                ("ps.f64", bundle.ps.f64, (16,), "float64", 0),
+                ("ps.i64", bundle.ps.i64, (8,), "int64", 0),
+                ("ps.u8", bundle.ps.u8, (12,), "uint8", 0),
             ),
-            n_dynamic_tail=3,
+            n_dynamic_tail=4,
         )
         assert otpe_ptrs.size == OTPE_PTRS_LEN
 
@@ -861,12 +890,14 @@ class SeamRuntime:
                 ("otpe.a_com_ch", bundle.otpe.a_com_ch, (3,), "float64", 0),
                 ("otpe.k_com_ch", bundle.otpe.k_com_ch, (9,), "float64", 0),
                 ("otpe.ah_com", bundle.otpe.ah_com, (3,), "float64", 0),
-                ("bg.pub_psi", bundle.bg.pub_psi, (9,), "float64", 0),
                 ("bg.pub_obs", bundle.bg.pub_obs, (9,), "int32", 0),
                 ("bg.pub_sig", bundle.bg.pub_sig, (9,), "float64", 0),
                 ("bg.pub_me", bundle.bg.pub_me, (9,), "float64", 0),
                 ("bg.pub_lsp", bundle.bg.pub_lsp, (81,), "float64", 0),
                 ("skel.bone_local_rot", bundle.skel.bone_local_rot, (SEAM_N_BONES, 4), "float64", 0),
+                ("ps.f64", bundle.ps.f64, (16,), "float64", 0),
+                ("ps.i64", bundle.ps.i64, (8,), "int64", 0),
+                ("ps.u8", bundle.ps.u8, (12,), "uint8", 0),
             ),
             n_dynamic_tail=1,
         )
@@ -899,6 +930,8 @@ class SeamRuntime:
                 ("k9.om_wy", bundle.k9.om_wy, (2, 7), "float64", 0),
                 ("skel.om_w7", bundle.skel.om_w7, (7,), "float64", 0),
                 ("skel.om_y7", bundle.skel.om_y7, (7,), "float64", 0),
+                ("ps.f64", bundle.ps.f64, (16,), "float64", 0),
+                ("ps.u8", bundle.ps.u8, (12,), "uint8", 0),
             ),
         )
         assert om_ptrs.size == OM_PTRS_LEN
@@ -944,19 +977,42 @@ def verify_module_constants(module_map: dict[str, Any]) -> None:
                 )
 
 
+@njit(nogil=True, cache=True)
+def heading_consumer_yaw(bg, identity: np.ndarray, alternate_yaw: np.ndarray) -> np.ndarray:
+    """Match the native publication and epoch before handing AHR a separate vector."""
+    if (
+        identity[0]
+        and bg.pub_u8[ABI_BG_PU_VALID]
+        and bg.pub_i64[ABI_BG_PI_SEQ] == identity[1]
+        and bg.pub_i64[ABI_BG_PI_RC] == identity[2]
+        and bg.pub_i64[ABI_BG_PI_MEP] == identity[3]
+        and bg.ingest_i64[ABI_BG_I_CURRENT_RC] == identity[2]
+        and bg.ingest_i64[ABI_BG_I_CURRENT_MOUNT_EPOCH] == identity[3]
+        and bg.ingest_i64[ABI_BG_I_SOLVE_EPOCH] == identity[4]
+        and bg.ingest_i64[ABI_BG_I_RECENTER_EPOCH] == identity[5]
+    ):
+        return alternate_yaw
+    return bg.pub_psi
+
+
 __all__ = [
     "AHR_OP_APPLY_DOWNSTREAM", "AHR_OP_COMB_TGT_9", "AHR_OP_INGEST_POST", "AHR_OP_INGEST_PRE",
-    "AHR_OP_ON_RECENTER", "AHR_OP_STEP_BG_FUSION", "AHR_PTRS_LEN", "AHR_STATE_SPEC",
+    "AHR_OP_ON_RECENTER", "AHR_OP_STEP_BG_FUSION", "AHR_PTR_PS_F64", "AHR_PTR_PS_I64", "AHR_PTR_PS_U8",
+    "AHR_PTRS_LEN", "AHR_STATE_SPEC",
     "BG_OP_INGEST_WXYZ", "BG_OP_ON_RECENTER", "BG_OP_REQ_REANCHOR", "BG_OP_SET_STAB_PAUSE",
     "BG_OP_SIM_T", "BG_PTRS_LEN", "BG_STATE_SPEC",
     "K9_OP_CLEAR_DAMPED", "K9_OP_ON_RECENTER", "K9_OP_STEP", "K9_PTRS_LEN", "K9_STATE_SPEC",
     "N_SEAMS", "OM_OP_APPLY_BGREF", "OM_OP_APPLY_DOWNSTREAM", "OM_OP_COPY_SC7",
-    "OM_OP_PAUSE", "OM_OP_SYNC_AND_INGEST", "OM_PTRS_LEN", "OM_STATE_SPEC",
-    "OTPE_OP_APPLY_BGREF", "OTPE_OP_RESET_YAW", "OTPE_OP_STEP_DIRECT", "OTPE_PTRS_LEN", "OTPE_STATE_SPEC",
+    "OM_OP_PAUSE", "OM_OP_SYNC_AND_INGEST", "OM_PTR_PS_F64", "OM_PTR_PS_U8", "OM_PTRS_LEN", "OM_STATE_SPEC",
+    "OTPE_OP_APPLY_BGREF", "OTPE_OP_RESET_YAW", "OTPE_OP_STEP_DIRECT",
+    "OTPE_PTR_FEB_AF", "OTPE_PTR_FEB_AHF", "OTPE_PTR_FEB_F64", "OTPE_PTR_FEB_I64",
+    "OTPE_PTR_FEB_KF", "OTPE_PTR_FEB_PNECK", "OTPE_PTR_FEB_SFRESH", "OTPE_PTR_FEB_SUSABLE",
+    "OTPE_PTR_PS_F64", "OTPE_PTR_PS_I64", "OTPE_PTR_PS_U8",
+    "OTPE_PTR_DYN_MAXAGE9", "OTPE_PTRS_LEN", "OTPE_STATE_SPEC",
     "SD_OP_STEP", "SD_PTRS_LEN", "SD_STATE_SPEC",
     "SEAM_AHR", "SEAM_BG_INGEST", "SEAM_CONSTANT_CHECKS", "SEAM_FARGS_LEN", "SEAM_IARGS_LEN",
     "SEAM_K9", "SEAM_MIN_TRK_SLOTS", "SEAM_N_BONES", "SEAM_N_OFFSETS", "SEAM_OM", "SEAM_OTPE",
     "SEAM_SD", "SEAM_SL_HEAD", "SEAM_SL_LH", "SEAM_SL_RH", "SIG_SEAM",
-    "SeamPtrs", "SeamRuntime", "call_cfunc_seam", "int_to_voidptr",
+    "SeamPtrs", "SeamRuntime", "call_cfunc_seam", "heading_consumer_yaw", "int_to_voidptr",
     "pack_namedtuple_ptrs", "validate_array_ptr", "verify_module_constants",
 ]

@@ -9,13 +9,12 @@ import numpy as np
 from numba import njit
 from numba.extending import register_jitable
 
-from shark_py.slimevr.math_quat import qfrom_to_s, qmul_s
+from shark_py.slimevr.math_quat import qfrom_to_s, qinv_s, qmul_s, qnorm_s
 
 N_BONES: int = 65
 _DEG_TO_RAD: float = math.pi / 180.0
 CTYPE_COMPLETE, CTYPE_TWIST_SWING, CTYPE_HINGE, CTYPE_LOOSE_HINGE = 0, 1, 2, 3
 CONSTRAINT_ANGLE_THRESHOLD: float = 0.004  # ~0.25 deg
-CONSTRAINT_FILTER_IMPACT_THRESHOLD: float = 0.0349  # ~2 deg
 
 ConstraintType = IntEnum("ConstraintType", {"COMPLETE": 0, "NONE": 0, "TWIST_SWING": 1, "HINGE": 2, "LOOSE_HINGE": 3})
 
@@ -311,9 +310,85 @@ def set_bone_rot_raw_njit(lrot, bone_i, rw, rx, ry, rz):
     _set_bone_rot_raw_impl(lrot, int(bone_i), rw, rx, ry, rz)
 
 @njit(nogil=True, cache=True)
-def set_bones_rot_batch_njit(lrot, roff, idxs, rw, rx, ry, rz):
-    for k in range(idxs.shape[0]):
-        set_bone_rot_njit(lrot, roff, idxs[k], rw, rx, ry, rz)
+def sync_upper_chest_arms_njit(
+    lrot: np.ndarray,
+    roff: np.ndarray,
+    pres_mask: int,
+    l_from_ctrl: bool,
+    r_from_ctrl: bool,
+) -> None:
+    """Sync upper-chest-derived shoulder/arm bones when not driven by controllers or trackers."""
+    ul0, ul1, ul2, ul3 = lrot[3, 0], lrot[3, 1], lrot[3, 2], lrot[3, 3]
+    uo0, uo1, uo2, uo3 = roff[3, 0], roff[3, 1], roff[3, 2], roff[3, 3]
+    if uo0 == 1.0 and uo1 == 0.0 and uo2 == 0.0 and uo3 == 0.0:
+        uw, ux, uy, uz = ul0, ul1, ul2, ul3
+    else:
+        iw, ix, iy, iz = qinv_s(uo0, uo1, uo2, uo3)
+        mw, mx, my, mz = qmul_s(ul0, ul1, ul2, ul3, iw, ix, iy, iz)
+        uw, ux, uy, uz = qnorm_s(mw, mx, my, mz)
+    if not l_from_ctrl:
+        set_bone_rot_njit(lrot, roff, 29, uw, ux, uy, uz)
+        if (pres_mask & (1 << 19)) == 0:
+            set_bone_rot_njit(lrot, roff, 27, uw, ux, uy, uz)
+        if (pres_mask & ((1 << 15) | (1 << 13))) == 0:
+            set_bone_rot_njit(lrot, roff, 25, uw, ux, uy, uz)
+            set_bone_rot_njit(lrot, roff, 23, uw, ux, uy, uz)
+            set_bone_rot_njit(lrot, roff, 21, uw, ux, uy, uz)
+            if (pres_mask & (1 << 17)) == 0:
+                set_bone_rot_njit(lrot, roff, 31, uw, ux, uy, uz)
+                set_bone_rot_njit(lrot, roff, 33, uw, ux, uy, uz)
+    if not r_from_ctrl:
+        set_bone_rot_njit(lrot, roff, 30, uw, ux, uy, uz)
+        if (pres_mask & (1 << 20)) == 0:
+            set_bone_rot_njit(lrot, roff, 28, uw, ux, uy, uz)
+        if (pres_mask & ((1 << 16) | (1 << 14))) == 0:
+            set_bone_rot_njit(lrot, roff, 26, uw, ux, uy, uz)
+            set_bone_rot_njit(lrot, roff, 24, uw, ux, uy, uz)
+            set_bone_rot_njit(lrot, roff, 22, uw, ux, uy, uz)
+            if (pres_mask & (1 << 18)) == 0:
+                set_bone_rot_njit(lrot, roff, 32, uw, ux, uy, uz)
+                set_bone_rot_njit(lrot, roff, 34, uw, ux, uy, uz)
+
+@njit(nogil=True, cache=True)
+def sync_upper_chest_arms_restore_njit(
+    lrot: np.ndarray,
+    roff: np.ndarray,
+    pre_arm_rot: np.ndarray,
+    rmask: int,
+    pres_mask: int,
+    l_from_ctrl: bool,
+    r_from_ctrl: bool,
+) -> None:
+    """Sync upper-chest-derived arm bones with optional pre-constraint rotation restore."""
+    sync_upper_chest_arms_njit(lrot, roff, pres_mask, l_from_ctrl, r_from_ctrl)
+    if rmask == 0:
+        return
+    if not l_from_ctrl:
+        if (pres_mask & (1 << 19)) != 0 and (rmask & 1) != 0:
+            lrot[27, 0], lrot[27, 1], lrot[27, 2], lrot[27, 3] = pre_arm_rot[0, 0], pre_arm_rot[0, 1], pre_arm_rot[0, 2], pre_arm_rot[0, 3]
+        if (pres_mask & ((1 << 15) | (1 << 13))) == 0:
+            if (pres_mask & (1 << 17)) != 0 and (rmask & (1 << 3)) != 0:
+                lrot[31, 0], lrot[31, 1], lrot[31, 2], lrot[31, 3] = pre_arm_rot[3, 0], pre_arm_rot[3, 1], pre_arm_rot[3, 2], pre_arm_rot[3, 3]
+        else:
+            if (rmask & (1 << 1)) != 0:
+                lrot[25, 0], lrot[25, 1], lrot[25, 2], lrot[25, 3] = pre_arm_rot[1, 0], pre_arm_rot[1, 1], pre_arm_rot[1, 2], pre_arm_rot[1, 3]
+            if (rmask & (1 << 2)) != 0:
+                lrot[21, 0], lrot[21, 1], lrot[21, 2], lrot[21, 3] = pre_arm_rot[2, 0], pre_arm_rot[2, 1], pre_arm_rot[2, 2], pre_arm_rot[2, 3]
+            if (rmask & (1 << 3)) != 0:
+                lrot[31, 0], lrot[31, 1], lrot[31, 2], lrot[31, 3] = pre_arm_rot[3, 0], pre_arm_rot[3, 1], pre_arm_rot[3, 2], pre_arm_rot[3, 3]
+    if not r_from_ctrl:
+        if (pres_mask & (1 << 20)) != 0 and (rmask & (1 << 4)) != 0:
+            lrot[28, 0], lrot[28, 1], lrot[28, 2], lrot[28, 3] = pre_arm_rot[4, 0], pre_arm_rot[4, 1], pre_arm_rot[4, 2], pre_arm_rot[4, 3]
+        if (pres_mask & ((1 << 16) | (1 << 14))) == 0:
+            if (pres_mask & (1 << 18)) != 0 and (rmask & (1 << 7)) != 0:
+                lrot[32, 0], lrot[32, 1], lrot[32, 2], lrot[32, 3] = pre_arm_rot[7, 0], pre_arm_rot[7, 1], pre_arm_rot[7, 2], pre_arm_rot[7, 3]
+        else:
+            if (rmask & (1 << 5)) != 0:
+                lrot[26, 0], lrot[26, 1], lrot[26, 2], lrot[26, 3] = pre_arm_rot[5, 0], pre_arm_rot[5, 1], pre_arm_rot[5, 2], pre_arm_rot[5, 3]
+            if (rmask & (1 << 6)) != 0:
+                lrot[22, 0], lrot[22, 1], lrot[22, 2], lrot[22, 3] = pre_arm_rot[6, 0], pre_arm_rot[6, 1], pre_arm_rot[6, 2], pre_arm_rot[6, 3]
+            if (rmask & (1 << 7)) != 0:
+                lrot[32, 0], lrot[32, 1], lrot[32, 2], lrot[32, 3] = pre_arm_rot[7, 0], pre_arm_rot[7, 1], pre_arm_rot[7, 2], pre_arm_rot[7, 3]
 
 @njit(nogil=True, cache=True)
 def copy_local_rots_njit(lrot, idxs, out):

@@ -16,7 +16,11 @@ from shark_py.shark.ik_math import (
     hmd_yaw_rad_from_mat3,
     vertical_yaw_rad_from_mat3,
 )
-from shark_py.slimevr.bone import set_bone_rot_njit
+from shark_py.shark.posture_and_standing import (
+    PS_F_Y_STAND as _PS_F_Y_STAND,
+    PS_U_Y_STAND_VALID as _PS_U_Y_STAND_VALID,
+)
+from shark_py.slimevr.bone import set_bone_rot_njit, sync_upper_chest_arms_njit as _sync_upper_chest_arms_njit
 from shark_py.slimevr.math_quat import (
     Quaternion,
     clamp,
@@ -95,7 +99,6 @@ OM_GF_T_DT = 15
 OM_GF_AC_EMA = 16
 OM_GF_W_TW_S = 17
 OM_GF_W_S0 = 18
-OM_GF_W_S1 = 19
 OM_GF_K9_LY = 20
 OM_GF_PERS_T = 21
 
@@ -368,11 +371,6 @@ def _rot_bone_lr_y_njit(
     lrot: np.ndarray, roff: np.ndarray, b: int, lw: float, ly: float, rw: float, ry: float
 ) -> None:
     _rot_bone_lr_y_impl(lrot, roff, int(b), lw, ly, rw, ry)
-
-
-@njit(nogil=True, cache=True)
-def _rot_bone_y_njit(lrot: np.ndarray, roff: np.ndarray, b: int, mw: float, my: float) -> None:
-    _rot_bone_lr_y_njit(lrot, roff, b, 1.0, 0.0, mw, my)
 
 
 @njit(nogil=True, cache=True)
@@ -897,6 +895,9 @@ def _step_50hz_njit(
     bval: np.ndarray,
     is6t: bool,
     om: OmState,
+    use_posture: bool,
+    ps_f64: np.ndarray,
+    ps_u8: np.ndarray,
 ) -> bool:
     sf, si, gf, gi, cf = om.sf, om.si, om.gf, om.gi, om.cf
     ah_yaw, ah_svf, ah_info, k9_dist = om.ah_yaw, om.ah_svf, om.ah_info, om.k9_dist
@@ -1151,72 +1152,92 @@ def _step_50hz_njit(
                 max_om = om_mag[k]
 
     ph_nz = math.isfinite(phy) and (phx * phx + phy * phy + phz * phz > 1e-6)
-    if hmd_ok and gf[OM_GF_RST_CD] <= 0.0 and core_ok and min_ry > 0.86 and max_om < 60.0:
-        if gi[OM_GI_HAS_STAND_Y] == 0:
-            if ph_nz and (phy > 0.25 or hmd_mv):
-                gf[OM_GF_Y_STAND] = phy
-                gi[OM_GI_HAS_STAND_Y] = 1
-                gi[OM_GI_STAND_INIT] = 1
-                gf[OM_GF_LAST_UP] = t_cur
-        elif phy >= gf[OM_GF_Y_STAND] - 0.18 * gf[OM_GF_EXP_H]:
-            if cf[OM_CF_HMD_OFF_HEAD] == 0:
-                gf[OM_GF_LAST_UP] = t_cur
-            if gi[OM_GI_STAND_INIT] < 5 or (hmd_mv and cf[OM_CF_HMD_OFF_HEAD] == 0):
-                gf[OM_GF_Y_STAND] += (1.0 - math.exp(-dt / (5.0 if phy > gf[OM_GF_Y_STAND] else 30.0))) * (
-                    phy - gf[OM_GF_Y_STAND]
-                )
-                gi[OM_GI_STAND_INIT] = min(1000, int(gi[OM_GI_STAND_INIT]) + 1)
-
-    clr_ys = True
-    if (
-        gi[OM_GI_HAS_STAND_Y] != 0
-        and abs(phy - gf[OM_GF_Y_STAND]) > 0.18 * gf[OM_GF_EXP_H]
-        and hmd_ok
-        and cf[OM_CF_HMD_OFF_HEAD] == 0
-        and gf[OM_GF_RST_CD] <= 0.0
-        and ph_nz
-        and core_ok
-        and ry[0] > 0.88
-        and ry[2] > 0.88
-        and ry[3] > 0.85
-        and ry[4] > 0.85
-        and ry[5] > 0.78
-        and ry[6] > 0.78
-    ):
-        if not hmd_mv:
-            gf[OM_GF_YS_FR] += dt
-            clr_ys = gf[OM_GF_YS_FR] > 1.0
+    if use_posture:
+        if ps_u8[_PS_U_Y_STAND_VALID] != 0:
+            gf[OM_GF_Y_STAND] = ps_f64[_PS_F_Y_STAND]
+            gi[OM_GI_HAS_STAND_Y] = 1
+            if gi[OM_GI_STAND_INIT] < 5:
+                gi[OM_GI_STAND_INIT] = 5
         else:
-            gf[OM_GF_YS_FR] = 0.0
-            clr_ys = False
-            if (
-                ry[0] > 0.90
-                and ry[2] > 0.90
-                and (is6t or ry[1] > 0.90)
-                and ry[3] > 0.90
-                and ry[4] > 0.90
-                and ry[5] > 0.85
-                and ry[6] > 0.85
-                and max_om < 60.0
-            ):
-                if gi[OM_GI_YS_CNT] > 0 and abs(phy - gf[OM_GF_YS_SUM] / gi[OM_GI_YS_CNT]) <= 0.12:
-                    gf[OM_GF_YS_SUM] += phy
-                    gi[OM_GI_YS_CNT] += 1
-                    gf[OM_GF_YS_DW] += dt
-                else:
-                    gf[OM_GF_YS_SUM] = phy
-                    gi[OM_GI_YS_CNT] = 1
-                    gf[OM_GF_YS_DW] = dt
-                if gf[OM_GF_YS_DW] >= 2.5 and gi[OM_GI_YS_CNT] > 0:
-                    gf[OM_GF_Y_STAND] = gf[OM_GF_YS_SUM] / gi[OM_GI_YS_CNT]
-                    gi[OM_GI_STAND_INIT] = max(int(gi[OM_GI_STAND_INIT]), 10)
+            gi[OM_GI_HAS_STAND_Y] = 0
+        if (
+            hmd_ok
+            and gf[OM_GF_RST_CD] <= 0.0
+            and core_ok
+            and min_ry > 0.86
+            and max_om < 60.0
+            and gi[OM_GI_HAS_STAND_Y] != 0
+            and phy >= gf[OM_GF_Y_STAND] - 0.18 * gf[OM_GF_EXP_H]
+            and cf[OM_CF_HMD_OFF_HEAD] == 0
+        ):
+            gf[OM_GF_LAST_UP] = t_cur
+    else:
+        if hmd_ok and gf[OM_GF_RST_CD] <= 0.0 and core_ok and min_ry > 0.86 and max_om < 60.0:
+            if gi[OM_GI_HAS_STAND_Y] == 0:
+                if ph_nz and (phy > 0.25 or hmd_mv):
+                    gf[OM_GF_Y_STAND] = phy
+                    gi[OM_GI_HAS_STAND_Y] = 1
+                    gi[OM_GI_STAND_INIT] = 1
                     gf[OM_GF_LAST_UP] = t_cur
-                    clr_ys = True
-    if clr_ys:
-        gf[OM_GF_YS_DW] = 0.0
-        gf[OM_GF_YS_FR] = 0.0
-        gf[OM_GF_YS_SUM] = 0.0
-        gi[OM_GI_YS_CNT] = 0
+            elif phy >= gf[OM_GF_Y_STAND] - 0.18 * gf[OM_GF_EXP_H]:
+                if cf[OM_CF_HMD_OFF_HEAD] == 0:
+                    gf[OM_GF_LAST_UP] = t_cur
+                if gi[OM_GI_STAND_INIT] < 5 or (hmd_mv and cf[OM_CF_HMD_OFF_HEAD] == 0):
+                    gf[OM_GF_Y_STAND] += (1.0 - math.exp(-dt / (5.0 if phy > gf[OM_GF_Y_STAND] else 30.0))) * (
+                        phy - gf[OM_GF_Y_STAND]
+                    )
+                    gi[OM_GI_STAND_INIT] = min(1000, int(gi[OM_GI_STAND_INIT]) + 1)
+
+        clr_ys = True
+        if (
+            gi[OM_GI_HAS_STAND_Y] != 0
+            and abs(phy - gf[OM_GF_Y_STAND]) > 0.18 * gf[OM_GF_EXP_H]
+            and hmd_ok
+            and cf[OM_CF_HMD_OFF_HEAD] == 0
+            and gf[OM_GF_RST_CD] <= 0.0
+            and ph_nz
+            and core_ok
+            and ry[0] > 0.88
+            and ry[2] > 0.88
+            and ry[3] > 0.85
+            and ry[4] > 0.85
+            and ry[5] > 0.78
+            and ry[6] > 0.78
+        ):
+            if not hmd_mv:
+                gf[OM_GF_YS_FR] += dt
+                clr_ys = gf[OM_GF_YS_FR] > 1.0
+            else:
+                gf[OM_GF_YS_FR] = 0.0
+                clr_ys = False
+                if (
+                    ry[0] > 0.90
+                    and ry[2] > 0.90
+                    and (is6t or ry[1] > 0.90)
+                    and ry[3] > 0.90
+                    and ry[4] > 0.90
+                    and ry[5] > 0.85
+                    and ry[6] > 0.85
+                    and max_om < 60.0
+                ):
+                    if gi[OM_GI_YS_CNT] > 0 and abs(phy - gf[OM_GF_YS_SUM] / gi[OM_GI_YS_CNT]) <= 0.12:
+                        gf[OM_GF_YS_SUM] += phy
+                        gi[OM_GI_YS_CNT] += 1
+                        gf[OM_GF_YS_DW] += dt
+                    else:
+                        gf[OM_GF_YS_SUM] = phy
+                        gi[OM_GI_YS_CNT] = 1
+                        gf[OM_GF_YS_DW] = dt
+                    if gf[OM_GF_YS_DW] >= 2.5 and gi[OM_GI_YS_CNT] > 0:
+                        gf[OM_GF_Y_STAND] = gf[OM_GF_YS_SUM] / gi[OM_GI_YS_CNT]
+                        gi[OM_GI_STAND_INIT] = max(int(gi[OM_GI_STAND_INIT]), 10)
+                        gf[OM_GF_LAST_UP] = t_cur
+                        clr_ys = True
+        if clr_ys:
+            gf[OM_GF_YS_DW] = 0.0
+            gf[OM_GF_YS_FR] = 0.0
+            gf[OM_GF_YS_SUM] = 0.0
+            gi[OM_GI_YS_CNT] = 0
 
     h_rat = (1.0 - (gf[OM_GF_Y_STAND] - phy) / gf[OM_GF_EXP_H]) if gi[OM_GI_HAS_STAND_Y] != 0 else 0.0
     min_ry_t = (
@@ -1408,7 +1429,7 @@ def _step_50hz_njit(
 
 
 @njit(nogil=True, cache=True)
-def om_ingest_njit(
+def _om_ingest_core_njit(
     om: OmState,
     now_s: float,
     hp3: np.ndarray,
@@ -1422,6 +1443,9 @@ def om_ingest_njit(
     slot_opt7: np.ndarray,
     slot_acc_t7: np.ndarray,
     slot_max_age7: np.ndarray,
+    use_posture: bool,
+    ps_f64: np.ndarray,
+    ps_u8: np.ndarray,
 ) -> bool:
     """50 Hz causal online mounting ingest kernel. Returns True when 5 Hz window update ran."""
     if om.u8[OM_U8_ENABLED] == 0 or (not math.isfinite(now_s)):
@@ -1459,9 +1483,34 @@ def om_ingest_njit(
             om.sf[s, OM_SF_COMP_CACHE_Y] = 0.0
             om.offsets_deg[s] = 0.0
 
-    ran = _step_50hz_njit(now_s, dt, hp3, hr_xyzw4, hmd_v, brots_xyzw36, baccs27, bages9, bval9, is6t, om)
+    ran = _step_50hz_njit(
+        now_s, dt, hp3, hr_xyzw4, hmd_v, brots_xyzw36, baccs27, bages9, bval9, is6t, om,
+        use_posture, ps_f64, ps_u8,
+    )
     _sync_offsets_deg_njit(om)
     return ran
+
+
+@njit(nogil=True, cache=True)
+def om_ingest_njit(
+    om: OmState,
+    now_s: float,
+    hp3: np.ndarray,
+    hr_xyzw4: np.ndarray,
+    hmd_v: bool,
+    brots_xyzw36: np.ndarray,
+    baccs27: np.ndarray,
+    bages9: np.ndarray,
+    bval9: np.ndarray,
+    is6t: bool,
+    slot_opt7: np.ndarray,
+    slot_acc_t7: np.ndarray,
+    slot_max_age7: np.ndarray,
+) -> bool:
+    return _om_ingest_core_njit(
+        om, now_s, hp3, hr_xyzw4, hmd_v, brots_xyzw36, baccs27, bages9, bval9, is6t,
+        slot_opt7, slot_acc_t7, slot_max_age7, False, om.gf, om.u8,
+    )
 
 
 @njit(nogil=True, cache=True)
@@ -1530,48 +1579,6 @@ def om_apply_bgref_njit(
 
 
 @njit(nogil=True, cache=True)
-def _sync_upper_chest_arms_njit(
-    lrot: np.ndarray,
-    roff: np.ndarray,
-    pres_mask: int,
-    l_arm_from_ctrl: bool,
-    r_arm_from_ctrl: bool,
-) -> None:
-    ul0, ul1, ul2, ul3 = lrot[3, 0], lrot[3, 1], lrot[3, 2], lrot[3, 3]
-    uo0, uo1, uo2, uo3 = roff[3, 0], roff[3, 1], roff[3, 2], roff[3, 3]
-    if uo0 == 1.0 and uo1 == 0.0 and uo2 == 0.0 and uo3 == 0.0:
-        uw, ux, uy, uz = ul0, ul1, ul2, ul3
-    else:
-        iw, ix, iy, iz = qinv_s(uo0, uo1, uo2, uo3)
-        mw, mx, my, mz = qmul_s(ul0, ul1, ul2, ul3, iw, ix, iy, iz)
-        uw, ux, uy, uz = qnorm_s(mw, mx, my, mz)
-
-    if not l_arm_from_ctrl:
-        set_bone_rot_njit(lrot, roff, 29, uw, ux, uy, uz)
-        if (pres_mask & (1 << 19)) == 0:
-            set_bone_rot_njit(lrot, roff, 27, uw, ux, uy, uz)
-        if (pres_mask & ((1 << 15) | (1 << 13))) == 0:
-            set_bone_rot_njit(lrot, roff, 25, uw, ux, uy, uz)
-            set_bone_rot_njit(lrot, roff, 23, uw, ux, uy, uz)
-            set_bone_rot_njit(lrot, roff, 21, uw, ux, uy, uz)
-            if (pres_mask & (1 << 17)) == 0:
-                set_bone_rot_njit(lrot, roff, 31, uw, ux, uy, uz)
-                set_bone_rot_njit(lrot, roff, 33, uw, ux, uy, uz)
-
-    if not r_arm_from_ctrl:
-        set_bone_rot_njit(lrot, roff, 30, uw, ux, uy, uz)
-        if (pres_mask & (1 << 20)) == 0:
-            set_bone_rot_njit(lrot, roff, 28, uw, ux, uy, uz)
-        if (pres_mask & ((1 << 16) | (1 << 14))) == 0:
-            set_bone_rot_njit(lrot, roff, 26, uw, ux, uy, uz)
-            set_bone_rot_njit(lrot, roff, 24, uw, ux, uy, uz)
-            set_bone_rot_njit(lrot, roff, 22, uw, ux, uy, uz)
-            if (pres_mask & (1 << 18)) == 0:
-                set_bone_rot_njit(lrot, roff, 32, uw, ux, uy, uz)
-                set_bone_rot_njit(lrot, roff, 34, uw, ux, uy, uz)
-
-
-@njit(nogil=True, cache=True)
 def om_apply_downstream_njit(
     om: OmState,
     bone_local_rot: np.ndarray,
@@ -1582,6 +1589,7 @@ def om_apply_downstream_njit(
     opt_mask: int,
     l_arm_from_ctrl: bool,
     r_arm_from_ctrl: bool,
+    has_sep_w: bool = True,
 ) -> bool:
     """Apply active mounting offsets directly to skeleton bone_local_rot in-place."""
     if om.u8[OM_U8_ENABLED] == 0 or pause_tracking:
@@ -1637,9 +1645,11 @@ def om_apply_downstream_njit(
     # Waist bone (6)
     wa_slot = -1
     wa_opt = True
-    if has_wa:
-        wa_slot = 1 if has_hi else 0
-        wa_opt = opt_wa
+    if has_sep_w and has_wa and has_hi:
+        wa_slot, wa_opt = 1, opt_wa
+    elif has_wa:
+        wa_slot = 0
+        wa_opt = opt_hi if has_hi else opt_wa
     elif has_ch:
         wa_slot, wa_opt = 2, opt_ch
     elif has_hi:
@@ -1961,6 +1971,7 @@ class OnlineMountingEstimator:
         autoHeading: Optional[Any] = None,
         disturbanceFilter: Optional[Any] = None,
         trackerPositionEstimator: Optional[Any] = None,
+        shared_posture: Optional[Any] = None,
     ) -> None:
         st = self.state
         if st.u8[OM_U8_ENABLED] == 0:
@@ -2008,9 +2019,12 @@ class OnlineMountingEstimator:
         for s, t in ((2, ch), (3, lth), (4, rth), (5, lsh), (6, rsh)):
             self._pack_slot(s, t, t_ns)
         self.sync_coupling(autoHeading, disturbanceFilter, trackerPositionEstimator)
-        ran = om_ingest_njit(
+        use_ps = shared_posture is not None and int(getattr(shared_posture, "step_seq", 0)) > 0
+        ps_st = (shared_posture.state if hasattr(shared_posture, "state") else shared_posture) if use_ps else None
+        ran = _om_ingest_core_njit(
             st, now_s, st.s_hp, st.s_hr, hv, st.s_br, st.s_ba, st.s_bag, st.s_bv,
             not has_w, st.s_opt, st.s_acc_t, st.s_max_age,
+            use_ps, ps_st.f64 if ps_st is not None else st.gf, ps_st.u8 if ps_st is not None else st.u8,
         )
         if ran:
             self._maybe_persist(now_s)
@@ -2118,6 +2132,8 @@ class OnlineMountingEstimator:
                 pres_mask |= bit
                 if tp <= 10 and tr.is_external_6dof:
                     opt_mask |= bit
+        hi, wa = pt[6], pt[5]
+        has_sep_w = (hi is not None and hi.send_data) and (wa is not None and wa.send_data)
         return bool(
             om_apply_downstream_njit(
                 self.state,
@@ -2129,6 +2145,7 @@ class OnlineMountingEstimator:
                 opt_mask,
                 bool(skeleton.is_tracking_left_arm_from_controller),
                 bool(skeleton.is_tracking_right_arm_from_controller),
+                has_sep_w,
             )
         )
 
@@ -2243,7 +2260,6 @@ __all__ = [
     "OM_GF_AC_EMA",
     "OM_GF_W_TW_S",
     "OM_GF_W_S0",
-    "OM_GF_W_S1",
     "OM_GF_K9_LY",
     "OM_GF_PERS_T",
     "OM_GI_MOUNT_EPOCH",
@@ -2312,6 +2328,8 @@ from shark_py.shark.seam_abi import (
     OM_PTR_AHR_SVF_OBS as _OM_P_AHR_SVF_OBS,
     OM_PTR_BG_PUB_MOUNT as _OM_P_BG_MOUNT,
     OM_PTR_K9_OM_WY as _OM_P_K9_WY,
+    OM_PTR_PS_F64 as _OM_P_PS_F64,
+    OM_PTR_PS_U8 as _OM_P_PS_U8,
     OM_PTR_SKEL_LROT as _OM_P_LROT,
     OM_PTR_SKEL_OM_W7 as _OM_P_SK_W7,
     OM_PTR_SKEL_OM_Y7 as _OM_P_SK_Y7,
@@ -2382,10 +2400,13 @@ def _om_cfunc_entry(ptrs, iargs, fargs):
             online_deg, svf_obs, svf_ni,
             (bm & 64) != 0, fargs[1], om.k9_dist, (bm & 128) != 0, om.str_ed,
         )
-        om_ingest_njit(
+        ps_f64 = _seam_carray(_seam_i2p(ptrs[_OM_P_PS_F64]), (16,), np.float64)
+        ps_u8 = _seam_carray(_seam_i2p(ptrs[_OM_P_PS_U8]), (12,), np.uint8)
+        _om_ingest_core_njit(
             om, fargs[2], om.s_hp, om.s_hr, (bm & 256) != 0,
             om.s_br, om.s_ba, om.s_bag, om.s_bv, (bm & 512) != 0,
             om.s_opt, om.s_acc_t, om.s_max_age,
+            (bm & 1024) != 0, ps_f64, ps_u8,
         )
         return 0
     if op == _OM_OP_APPLY_BGREF:
@@ -2397,8 +2418,9 @@ def _om_cfunc_entry(ptrs, iargs, fargs):
         bm = iargs[1]
         lrot = _seam_carray(_seam_i2p(ptrs[_OM_P_LROT]), (_OM_N_BONES, 4), np.float64)
         roff = _seam_carray(_seam_i2p(ptrs[_OM_P_ROFF]), (_OM_N_BONES, 4), np.float64)
+        has_sep_w = ((bm & 16) != 0) if ((bm & 32) != 0) else (((iargs[2] & (1 << 5)) != 0) and ((iargs[2] & (1 << 6)) != 0))
         ok = om_apply_downstream_njit(
-            om, lrot, roff, (bm & 1) != 0, (bm & 2) != 0, iargs[2], iargs[3], (bm & 4) != 0, (bm & 8) != 0,
+            om, lrot, roff, (bm & 1) != 0, (bm & 2) != 0, iargs[2], iargs[3], (bm & 4) != 0, (bm & 8) != 0, has_sep_w,
         )
         return 1 if ok else 0
     if op == _OM_OP_PAUSE:

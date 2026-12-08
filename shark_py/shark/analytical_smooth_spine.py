@@ -15,6 +15,7 @@ from shark_py.slimevr.bone import (
     restore_local_rots_njit,
     set_bone_rot_njit,
     set_bone_rot_raw_njit,
+    sync_upper_chest_arms_restore_njit,
 )
 from shark_py.slimevr.math_quat import (
     DEG_TO_RAD,
@@ -31,13 +32,34 @@ SPINE_OUT_DIM = OUT_DIM = 12
 SLERP_TAU_S, INV_SQRT3 = 0.020, 0.5773502691896257
 DEFAULT_BONE_LENGTHS_5 = (0.07949, 0.19991, 0.19991, 0.18464, 0.041122817)
 
-# SpineState scalar index constants
+# SpineState scalar index constants (buf[:28] = fs)
 SP_BUF_W_SM: int = 0
 SP_BUF_STANDING_Y: int = 1
 SP_BUF_FLOOR_GAIN: int = 2
 SP_BUF_MCK: int = 3
+SP_BUF_VEL_PX: int = 4
+SP_BUF_VEL_PY: int = 5
+SP_BUF_VEL_PZ: int = 6
+SP_BUF_VEL_RH_BASE: int = 7
+SP_BUF_VEL_RH_END: int = 16
+SP_BUF_VEL_T0: int = 16
+SP_BUF_VEL_CLK: int = 17
+SP_BUF_LIN_SPD: int = 18
+SP_BUF_ANG_SPD: int = 19
 SP_BUF_EXP_H: int = 20
+SP_BUF_CLK: int = 21
 SP_BUF_LAST_MOV_T: int = 22
+SP_BUF_STEP_DWELL_S: int = 23
+SP_BUF_STEP_STILL_S: int = 24
+SP_BUF_STEP_SUM_Y: int = 25
+
+# Packed 7-slot 3x3 rotation buffer (rsl, 7*9) Y-axis (up) column indices
+_RSL_HIP_UP_Y: int = 4
+_RSL_CHEST_UP_Y: int = 22
+_RSL_LTH_UP_Y: int = 31
+_RSL_RTH_UP_Y: int = 40
+_RSL_LSH_UP_Y: int = 49
+_RSL_RSH_UP_Y: int = 58
 
 SP_F64_LAST_STEP_MS: int = 0
 
@@ -155,81 +177,137 @@ def compute_raw_deltas_rad_batch(r_hmd: np.ndarray, r_sl: np.ndarray) -> np.ndar
 
 
 @njit(nogil=True, cache=True)
-def step_floor_damper_njit(phx: float, phy: float, phz: float, rh: np.ndarray, rsl: np.ndarray, dt_s: float, fallback_y: float, fs: np.ndarray, ist: np.ndarray) -> float:
-    fs[17] += dt_s
-    fs[21] += dt_s
-    if ist[1] == 0:
-        fs[4], fs[5], fs[6], fs[7:16], fs[16], ist[1], fs[18], fs[19] = phx, phy, phz, rh[:9], fs[17], 1, 0.0, 0.0
-    elif fs[17] - fs[16] >= 0.18:
-        dta = fs[17] - fs[16]
-        fs[18] = math.sqrt((phx - fs[4]) ** 2 + (phy - fs[5]) ** 2 + (phz - fs[6]) ** 2) / dta
-        tr = float(np.dot(fs[7:16], rh[:9]))
-        fs[19], fs[4], fs[5], fs[6], fs[7:16], fs[16] = math.acos(clamp((tr - 1.0) * 0.5, -1.0, 1.0)) / dta, phx, phy, phz, rh[:9], fs[17]
-    r_hp, r_ch, r_lt, r_rt = rsl[4], rsl[22], rsl[31], rsl[40]
-    mck = 0.5 * (rsl[28] * rsl[46] + r_lt * rsl[49] + rsl[34] * rsl[52] + rsl[37] * rsl[55] + r_rt * rsl[58] + rsl[43] * rsl[61])
-    fs[3] = mck
-    mov = (fs[18] > 0.015) or (fs[19] > 0.04)
-    if mov:
-        fs[22] = fs[21]
-    mov_rec, phy_ok, off_hd, exp_h = (fs[21] - fs[22]) <= 0.60, math.isfinite(phy) and (phx * phx + phy * phy + phz * phz > 1e-6), (ist[2] != 0), fs[20]
-    if phy_ok and (phy > 0.25 or mov) and r_ch > 0.90 and r_hp > 0.90 and r_lt > 0.90 and r_rt > 0.90 and mck > 0.85:
-        if ist[0] < 40:
-            if ist[0] < 5 or (mov and (not off_hd) and phy >= fs[1] - 0.12 * exp_h):
-                fs[1] = phy if ist[0] == 0 else (0.9 * fs[1] + 0.1 * phy)
-                ist[0] += 1
-        elif mov and (not off_hd) and phy >= fs[1] - 0.12 * exp_h:
-            fs[1] += clamp(1.0 - math.exp(-(dt_s / 4.0)), 0.0005, 0.02) * (phy - fs[1])
-    reset_step = True
-    if ist[0] >= 5 and abs(phy - fs[1]) > 0.12 * exp_h and phy_ok and (not off_hd):
-        r_ls, r_rs = rsl[49], rsl[58]
-        if r_ch > 0.88 and r_hp > 0.88 and r_lt > 0.85 and r_rt > 0.85 and r_ls > 0.78 and r_rs > 0.78 and mck > 0.80:
-            if not mov_rec:
-                fs[24] += dt_s
-                reset_step = fs[24] > 1.0
-            else:
-                fs[24] = 0.0
-                reset_step = False
-                if r_ch > 0.90 and r_hp > 0.90 and r_lt > 0.90 and r_rt > 0.90 and r_ls > 0.85 and r_rs > 0.85 and mck > 0.85:
-                    if ist[3] > 0 and abs(phy - fs[25] / ist[3]) <= 0.12:
-                        fs[25] += phy
-                        ist[3] += 1
-                        fs[23] += dt_s
-                    else:
-                        fs[25], ist[3], fs[23] = phy, 1, dt_s
-                    if fs[23] >= 2.5 and ist[3] > 0:
-                        fs[1] = fs[25] / ist[3]
-                        ist[0] = max(ist[0], 40)
-                        reset_step = True
-    if reset_step:
-        fs[23] = fs[24] = fs[25] = 0.0
-        ist[3] = 0
-    ref_y, has_ref = (fs[1] if ist[0] >= 5 else fallback_y), ((ist[0] >= 5) or (math.isfinite(fallback_y) and fallback_y > 0.25))
+def step_floor_damper_njit(
+    phx: float, phy: float, phz: float, rh: np.ndarray, rsl: np.ndarray,
+    dt_s: float, fallback_y: float, fs: np.ndarray, ist: np.ndarray,
+    use_shared_stand: bool = False, shared_y_stand: float = 0.0, shared_y_valid: bool = False,
+) -> float:
+    r_hp = rsl[_RSL_HIP_UP_Y]
+    r_ch = rsl[_RSL_CHEST_UP_Y]
+    r_lt = rsl[_RSL_LTH_UP_Y]
+    r_rt = rsl[_RSL_RTH_UP_Y]
+    mck = 0.5 * (
+        rsl[28] * rsl[46] + r_lt * rsl[_RSL_LSH_UP_Y] + rsl[34] * rsl[52]
+        + rsl[37] * rsl[55] + r_rt * rsl[_RSL_RSH_UP_Y] + rsl[43] * rsl[61]
+    )
+    fs[SP_BUF_MCK] = mck
+    exp_h = fs[SP_BUF_EXP_H]
+    if use_shared_stand:
+        if shared_y_valid and math.isfinite(shared_y_stand):
+            fs[SP_BUF_STANDING_Y] = shared_y_stand
+            if ist[SP_IST_STAND_N] < 5:
+                ist[SP_IST_STAND_N] = 5
+            ref_y = shared_y_stand
+            has_ref = True
+        else:
+            ref_y = fallback_y
+            has_ref = math.isfinite(fallback_y) and fallback_y > 0.25
+    else:
+        fs[SP_BUF_VEL_CLK] += dt_s
+        fs[SP_BUF_CLK] += dt_s
+        if ist[SP_IST_VEL_INIT] == 0:
+            fs[SP_BUF_VEL_PX] = phx
+            fs[SP_BUF_VEL_PY] = phy
+            fs[SP_BUF_VEL_PZ] = phz
+            fs[SP_BUF_VEL_RH_BASE:SP_BUF_VEL_RH_END] = rh[:9]
+            fs[SP_BUF_VEL_T0] = fs[SP_BUF_VEL_CLK]
+            ist[SP_IST_VEL_INIT] = 1
+            fs[SP_BUF_LIN_SPD] = 0.0
+            fs[SP_BUF_ANG_SPD] = 0.0
+        elif fs[SP_BUF_VEL_CLK] - fs[SP_BUF_VEL_T0] >= 0.18:
+            dta = fs[SP_BUF_VEL_CLK] - fs[SP_BUF_VEL_T0]
+            fs[SP_BUF_LIN_SPD] = math.sqrt(
+                (phx - fs[SP_BUF_VEL_PX]) ** 2
+                + (phy - fs[SP_BUF_VEL_PY]) ** 2
+                + (phz - fs[SP_BUF_VEL_PZ]) ** 2
+            ) / dta
+            tr = float(np.dot(fs[SP_BUF_VEL_RH_BASE:SP_BUF_VEL_RH_END], rh[:9]))
+            fs[SP_BUF_ANG_SPD] = math.acos(clamp((tr - 1.0) * 0.5, -1.0, 1.0)) / dta
+            fs[SP_BUF_VEL_PX] = phx
+            fs[SP_BUF_VEL_PY] = phy
+            fs[SP_BUF_VEL_PZ] = phz
+            fs[SP_BUF_VEL_RH_BASE:SP_BUF_VEL_RH_END] = rh[:9]
+            fs[SP_BUF_VEL_T0] = fs[SP_BUF_VEL_CLK]
+        mov = (fs[SP_BUF_LIN_SPD] > 0.015) or (fs[SP_BUF_ANG_SPD] > 0.04)
+        if mov:
+            fs[SP_BUF_LAST_MOV_T] = fs[SP_BUF_CLK]
+        mov_rec = (fs[SP_BUF_CLK] - fs[SP_BUF_LAST_MOV_T]) <= 0.60
+        phy_ok = math.isfinite(phy) and (phx * phx + phy * phy + phz * phz > 1e-6)
+        off_hd = ist[SP_IST_OFF_HEAD] != 0
+        if phy_ok and (phy > 0.25 or mov) and r_ch > 0.90 and r_hp > 0.90 and r_lt > 0.90 and r_rt > 0.90 and mck > 0.85:
+            if ist[SP_IST_STAND_N] < 40:
+                if ist[SP_IST_STAND_N] < 5 or (mov and (not off_hd) and phy >= fs[SP_BUF_STANDING_Y] - 0.12 * exp_h):
+                    fs[SP_BUF_STANDING_Y] = phy if ist[SP_IST_STAND_N] == 0 else (0.9 * fs[SP_BUF_STANDING_Y] + 0.1 * phy)
+                    ist[SP_IST_STAND_N] += 1
+            elif mov and (not off_hd) and phy >= fs[SP_BUF_STANDING_Y] - 0.12 * exp_h:
+                fs[SP_BUF_STANDING_Y] += clamp(1.0 - math.exp(-(dt_s / 4.0)), 0.0005, 0.02) * (phy - fs[SP_BUF_STANDING_Y])
+        reset_step = True
+        if ist[SP_IST_STAND_N] >= 5 and abs(phy - fs[SP_BUF_STANDING_Y]) > 0.12 * exp_h and phy_ok and (not off_hd):
+            r_ls = rsl[_RSL_LSH_UP_Y]
+            r_rs = rsl[_RSL_RSH_UP_Y]
+            if r_ch > 0.88 and r_hp > 0.88 and r_lt > 0.85 and r_rt > 0.85 and r_ls > 0.78 and r_rs > 0.78 and mck > 0.80:
+                if not mov_rec:
+                    fs[SP_BUF_STEP_STILL_S] += dt_s
+                    reset_step = fs[SP_BUF_STEP_STILL_S] > 1.0
+                else:
+                    fs[SP_BUF_STEP_STILL_S] = 0.0
+                    reset_step = False
+                    if r_ch > 0.90 and r_hp > 0.90 and r_lt > 0.90 and r_rt > 0.90 and r_ls > 0.85 and r_rs > 0.85 and mck > 0.85:
+                        if ist[SP_IST_STEP_N] > 0 and abs(phy - fs[SP_BUF_STEP_SUM_Y] / ist[SP_IST_STEP_N]) <= 0.12:
+                            fs[SP_BUF_STEP_SUM_Y] += phy
+                            ist[SP_IST_STEP_N] += 1
+                            fs[SP_BUF_STEP_DWELL_S] += dt_s
+                        else:
+                            fs[SP_BUF_STEP_SUM_Y] = phy
+                            ist[SP_IST_STEP_N] = 1
+                            fs[SP_BUF_STEP_DWELL_S] = dt_s
+                        if fs[SP_BUF_STEP_DWELL_S] >= 2.5 and ist[SP_IST_STEP_N] > 0:
+                            fs[SP_BUF_STANDING_Y] = fs[SP_BUF_STEP_SUM_Y] / ist[SP_IST_STEP_N]
+                            ist[SP_IST_STAND_N] = max(ist[SP_IST_STAND_N], 40)
+                            reset_step = True
+        if reset_step:
+            fs[SP_BUF_STEP_DWELL_S] = 0.0
+            fs[SP_BUF_STEP_STILL_S] = 0.0
+            fs[SP_BUF_STEP_SUM_Y] = 0.0
+            ist[SP_IST_STEP_N] = 0
+        ref_y = fs[SP_BUF_STANDING_Y] if ist[SP_IST_STAND_N] >= 5 else fallback_y
+        has_ref = (ist[SP_IST_STAND_N] >= 5) or (math.isfinite(fallback_y) and fallback_y > 0.25)
     tgt = 0.25 if (has_ref and (ref_y - phy) > clamp(0.305 * exp_h, 0.42, 0.58) and mck < 0.72) else 1.0
-    fs[2] += clamp(1.0 - math.exp(-(dt_s / (0.15 if tgt < fs[2] else 0.55))), 0.005, 1.0) * (tgt - fs[2])
-    return fs[2]
+    fs[SP_BUF_FLOOR_GAIN] += clamp(
+        1.0 - math.exp(-(dt_s / (0.15 if tgt < fs[SP_BUF_FLOOR_GAIN] else 0.55))), 0.005, 1.0
+    ) * (tgt - fs[SP_BUF_FLOOR_GAIN])
+    return fs[SP_BUF_FLOOR_GAIN]
 
 
 @njit(nogil=True, cache=True)
-def step_gate_and_damper_njit(phx: float, phy: float, phz: float, rh: np.ndarray, rsl: np.ndarray, dt_s: float, apply_damper: bool, apply_smooth: bool, fallback_y: float, fs: np.ndarray, ist: np.ndarray) -> float:
-    uhx, uhy, uhz, ucx, ucy, ucz, upx, upy, upz = rh[1], rh[4], rh[7], rsl[19], rsl[22], rsl[25], rsl[1], rsl[4], rsl[7]
+def step_gate_and_damper_njit(
+    phx: float, phy: float, phz: float, rh: np.ndarray, rsl: np.ndarray,
+    dt_s: float, apply_damper: bool, apply_smooth: bool, fallback_y: float,
+    fs: np.ndarray, ist: np.ndarray,
+    use_shared_stand: bool = False, shared_y_stand: float = 0.0, shared_y_valid: bool = False,
+) -> float:
+    uhx, uhy, uhz, ucx, ucy, ucz, upx, upy, upz = rh[1], rh[4], rh[7], rsl[19], rsl[_RSL_CHEST_UP_Y], rsl[25], rsl[1], rsl[_RSL_HIP_UP_Y], rsl[7]
     ih, ic = 1.0 / max(math.hypot(uhx, uhz), 1e-12), 1.0 / max(math.hypot(ucx, ucz), 1e-12)
     w_c = smoothstep(((ucy - uhy) * smoothstep(((uhx * ih) * (ucx * ic) + (uhz * ih) * (ucz * ic) + 0.1) / 0.5) - 0.03) / 0.12)
-    raw_d = step_floor_damper_njit(phx, phy, phz, rh, rsl, dt_s, fallback_y, fs, ist) if apply_damper else 1.0
-    g_nl = smoothstep((upy - 0.35) / 0.22) * smoothstep((0.5 * (rsl[49] + rsl[58]) - 0.30) / 0.35)
+    raw_d = step_floor_damper_njit(
+        phx, phy, phz, rh, rsl, dt_s, fallback_y, fs, ist,
+        use_shared_stand, shared_y_stand, shared_y_valid,
+    ) if apply_damper else 1.0
+    g_nl = smoothstep((upy - 0.35) / 0.22) * smoothstep((0.5 * (rsl[_RSL_LSH_UP_Y] + rsl[_RSL_RSH_UP_Y]) - 0.30) / 0.35)
     g_act, tilt_ch = 0.0, 0.0
     if g_nl > 0.0:
         tilt_ch, tilt_hd, tilt_hp = math.acos(clamp(ucy, -1.0, 1.0)) * RAD_TO_DEG, math.acos(clamp(uhy, -1.0, 1.0)) * RAD_TO_DEG, math.acos(clamp(upy, -1.0, 1.0)) * RAD_TO_DEG
         ang_ch, ang_hc = math.acos(clamp(ucx * upx + ucy * upy + ucz * upz, -1.0, 1.0)) * RAD_TO_DEG, math.acos(clamp(uhx * ucx + uhy * ucy + uhz * ucz, -1.0, 1.0)) * RAD_TO_DEG
-        sleg = smoothstep((0.5 * (rsl[31] + rsl[40]) - 0.65) / 0.20)
+        sleg = smoothstep((0.5 * (rsl[_RSL_LTH_UP_Y] + rsl[_RSL_RTH_UP_Y]) - 0.65) / 0.20)
         csup = 1.0 - (1.0 - sleg) * (1.0 - smoothstep((tilt_ch - 45.0) / 18.0))
         g_t, g_b = smoothstep((tilt_ch + 0.35 * w_c * max(tilt_hd - tilt_ch, 0.0) - 20.0) / 14.0), smoothstep(((ang_ch + 0.45 * ang_hc) - 18.0) / 22.0)
         g_act = g_nl * csup * max(g_t * g_b, sleg * smoothstep((tilt_hp - 12.0) / 16.0) * smoothstep((ang_ch - 12.0) / 14.0))
     if g_act > 0.0:
         df = smoothstep((tilt_ch - 76.0) / 16.0)
-        w_eff = g_act * (min(raw_d + (1.0 - raw_d) * df, 1.0 - 0.75 * smoothstep((0.68 - fs[3]) / 0.30) * (1.0 - df)) if apply_damper else 1.0)
+        w_eff = g_act * (min(raw_d + (1.0 - raw_d) * df, 1.0 - 0.75 * smoothstep((0.68 - fs[SP_BUF_MCK]) / 0.30) * (1.0 - df)) if apply_damper else 1.0)
     else:
         w_eff = 0.0
-    fs[0] += (clamp(1.0 - math.exp(-(clamp(dt_s, 0.0005, 0.1) / SLERP_TAU_S)), 0.01, 1.0) if apply_smooth else 1.0) * (w_eff - fs[0])
+    fs[SP_BUF_W_SM] += (clamp(1.0 - math.exp(-(clamp(dt_s, 0.0005, 0.1) / SLERP_TAU_S)), 0.01, 1.0) if apply_smooth else 1.0) * (w_eff - fs[SP_BUF_W_SM])
     return w_c
 
 
@@ -391,13 +469,13 @@ def step_direct_njit(ph: np.ndarray, qh: np.ndarray, qi: np.ndarray, bl5: np.nda
         qto_mat3_s(qi[j, 0], qi[j, 1], qi[j, 2], qi[j, 3], rsl, j * 9)
     q_hp, q_ch = qnorm_s(qi[0, 0], qi[0, 1], qi[0, 2], qi[0, 3]), qnorm_s(qi[2, 0], qi[2, 1], qi[2, 2], qi[2, 3])
     q_wa0 = _slerp_s(*q_ch, *q_hp, 0.30) if mode_6t else qnorm_s(qi[1, 0], qi[1, 1], qi[1, 2], qi[1, 3])
-    fs[20] = clamp((float(bl5.sum()) / 0.66) * 1.60, 1.10, 2.20) if has_bl else 1.60
-    ist[2] = 0
+    fs[SP_BUF_EXP_H] = clamp((float(bl5.sum()) / 0.66) * 1.60, 1.10, 2.20) if has_bl else 1.60
+    ist[SP_IST_OFF_HEAD] = 0
     w_c = step_gate_and_damper_njit(ph[0], ph[1], ph[2], rh, rsl, dt_s, apply_damper, apply_smooth, fb_y, fs, ist)
     q_hk = qnorm_s(qh[0], qh[1], qh[2], qh[3])
     if q_hk[0] == 0.0 and q_hk[1] == 0.0 and q_hk[2] == 0.0 and q_hk[3] == 0.0:
         q_hk = (1.0, 0.0, 0.0, 0.0)
-    if fs[0] < 1e-6:
+    if fs[SP_BUF_W_SM] < 1e-6:
         out_d[:] = 0.0
         for c in range(4):
             out_q[0, c], out_q[1, c], out_q[2, c], out_q[3, c] = q_hk[c], q_ch[c], q_ch[c], q_wa0[c]
@@ -407,7 +485,7 @@ def step_direct_njit(ph: np.ndarray, qh: np.ndarray, qi: np.ndarray, bl5: np.nda
     qb, qwk, q_wak = q_scratch[:4], q_scratch[4], (_slerp_s(*q_ch, *q_hp, 0.06 + 0.35 * w_c) if mode_6t else q_wa0)
     for c in range(4):
         qb[0, c], qb[1, c], qb[2, c], qb[3, c], qwk[c] = q_hk[c], q_ch[c], q_ch[c], q_wa0[c], q_wak[c]
-    solve_m2c_cosserat_njit(rh, rsl, bl5, w_c, fs[0], qb, qwk, False, False, out_q, out_d, work)
+    solve_m2c_cosserat_njit(rh, rsl, bl5, w_c, fs[SP_BUF_W_SM], qb, qwk, False, False, out_q, out_d, work)
 
 
 @njit(nogil=True, cache=True)
@@ -456,64 +534,6 @@ def spine_hold_inactive_njit(sp: SpineState) -> None:
 
 
 @njit(nogil=True, cache=True)
-def _sync_upper_chest_arms_njit(
-    bone_local_rot: np.ndarray,
-    bone_rot_offset: np.ndarray,
-    pre_arm_rot: np.ndarray,
-    enforce_c: bool,
-    pre_arm_mask: int,
-    arm_trk_mask: int,
-) -> None:
-    ul0, ul1, ul2, ul3 = bone_local_rot[3, 0], bone_local_rot[3, 1], bone_local_rot[3, 2], bone_local_rot[3, 3]
-    uo0, uo1, uo2, uo3 = bone_rot_offset[3, 0], bone_rot_offset[3, 1], bone_rot_offset[3, 2], bone_rot_offset[3, 3]
-    if uo0 == 1.0 and uo1 == 0.0 and uo2 == 0.0 and uo3 == 0.0:
-        uq0, uq1, uq2, uq3 = ul0, ul1, ul2, ul3
-    else:
-        iw, ix, iy, iz = qinv_s(uo0, uo1, uo2, uo3)
-        mw, mx, my, mz = qmul_s(ul0, ul1, ul2, ul3, iw, ix, iy, iz)
-        uq0, uq1, uq2, uq3 = qnorm_s(mw, mx, my, mz)
-    rmask = pre_arm_mask if (enforce_c and pre_arm_mask != 0) else 0
-    for side in range(2):
-        base = 0 if side == 0 else 4
-        if (arm_trk_mask & (256 if side == 0 else 512)) != 0:
-            continue
-        sh_has = (arm_trk_mask & (1 << base)) != 0
-        ua_has = (arm_trk_mask & (1 << (base + 1))) != 0
-        la_has = (arm_trk_mask & (1 << (base + 2))) != 0
-        ha_has = (arm_trk_mask & (1 << (base + 3))) != 0
-        if side == 0:
-            us_b, sh_b, ua_b, el_b, la_b, ha_b, ht_b = 29, 27, 25, 23, 21, 31, 33
-        else:
-            us_b, sh_b, ua_b, el_b, la_b, ha_b, ht_b = 30, 28, 26, 24, 22, 32, 34
-        set_bone_rot_njit(bone_local_rot, bone_rot_offset, us_b, uq0, uq1, uq2, uq3)
-        if not sh_has:
-            set_bone_rot_njit(bone_local_rot, bone_rot_offset, sh_b, uq0, uq1, uq2, uq3)
-        elif (rmask & (1 << base)) != 0:
-            for c in range(4):
-                bone_local_rot[sh_b, c] = pre_arm_rot[base, c]
-        if (not ua_has) and (not la_has):
-            set_bone_rot_njit(bone_local_rot, bone_rot_offset, ua_b, uq0, uq1, uq2, uq3)
-            set_bone_rot_njit(bone_local_rot, bone_rot_offset, el_b, uq0, uq1, uq2, uq3)
-            set_bone_rot_njit(bone_local_rot, bone_rot_offset, la_b, uq0, uq1, uq2, uq3)
-            if not ha_has:
-                set_bone_rot_njit(bone_local_rot, bone_rot_offset, ha_b, uq0, uq1, uq2, uq3)
-                set_bone_rot_njit(bone_local_rot, bone_rot_offset, ht_b, uq0, uq1, uq2, uq3)
-            elif (rmask & (1 << (base + 3))) != 0:
-                for c in range(4):
-                    bone_local_rot[ha_b, c] = pre_arm_rot[base + 3, c]
-        else:
-            if (rmask & (1 << (base + 1))) != 0:
-                for c in range(4):
-                    bone_local_rot[ua_b, c] = pre_arm_rot[base + 1, c]
-            if (rmask & (1 << (base + 2))) != 0:
-                for c in range(4):
-                    bone_local_rot[la_b, c] = pre_arm_rot[base + 2, c]
-            if (rmask & (1 << (base + 3))) != 0:
-                for c in range(4):
-                    bone_local_rot[ha_b, c] = pre_arm_rot[base + 3, c]
-
-
-@njit(nogil=True, cache=True)
 def spine_update_njit(
     sp: SpineState,
     now_ns: int,
@@ -549,6 +569,9 @@ def spine_update_njit(
     pre_spine_saved: bool,
     pre_arm_mask: int,
     arm_trk_mask: int,
+    use_shared_stand: bool = False,
+    shared_y_stand: float = 0.0,
+    shared_y_valid: bool = False,
 ) -> bool:
     sp.u8[SP_U8_DID_MODIFY_BONES] = 0
     if sp.u8[SP_U8_ENABLED] == 0 or sp.u8[SP_U8_PAUSED_AUTO_BONE] != 0 or pause_tracking:
@@ -618,7 +641,10 @@ def spine_update_njit(
     lg_l = bone_len[11] + bone_len[15]
     fs[SP_BUF_EXP_H] = clamp(sp_l + lg_l + 0.02, 1.10, 2.20) if lg_l > 0.2 else clamp((sp_l / 0.66) * 1.60, 1.10, 2.20)
     sp.ist[SP_IST_OFF_HEAD] = 1 if ah_off_head else 0
-    w_c = step_gate_and_damper_njit(ph0, ph1, ph2, rh, rsl, dt_s, True, True, ah_fallback_y, fs, sp.ist)
+    w_c = step_gate_and_damper_njit(
+        ph0, ph1, ph2, rh, rsl, dt_s, True, True, ah_fallback_y, fs, sp.ist,
+        use_shared_stand, shared_y_stand, shared_y_valid,
+    )
     if fs[SP_BUF_W_SM] < 1e-6:
         for i in range(OUT_DIM):
             sp.deltas_f64[i] = 0.0
@@ -659,7 +685,21 @@ def spine_update_njit(
     elif use_pre:
         for c in range(4):
             bone_local_rot[3, c] = pre_spine_rot[0, c]
-    _sync_upper_chest_arms_njit(bone_local_rot, bone_rot_offset, pre_arm_rot, enforce_c, pre_arm_mask, arm_trk_mask)
+    rmask = pre_arm_mask if (enforce_c and pre_arm_mask != 0) else 0
+    arm_pres_mask = (
+        ((1 << 19) if (arm_trk_mask & (1 << 0)) != 0 else 0)
+        | ((1 << 15) if (arm_trk_mask & (1 << 1)) != 0 else 0)
+        | ((1 << 13) if (arm_trk_mask & (1 << 2)) != 0 else 0)
+        | ((1 << 17) if (arm_trk_mask & (1 << 3)) != 0 else 0)
+        | ((1 << 20) if (arm_trk_mask & (1 << 4)) != 0 else 0)
+        | ((1 << 16) if (arm_trk_mask & (1 << 5)) != 0 else 0)
+        | ((1 << 14) if (arm_trk_mask & (1 << 6)) != 0 else 0)
+        | ((1 << 18) if (arm_trk_mask & (1 << 7)) != 0 else 0)
+    )
+    sync_upper_chest_arms_restore_njit(
+        bone_local_rot, bone_rot_offset, pre_arm_rot, rmask, arm_pres_mask,
+        (arm_trk_mask & 256) != 0, (arm_trk_mask & 512) != 0,
+    )
     set_bone_rot_raw_njit(bone_local_rot, 5, sp.solved_quats[2, 0], sp.solved_quats[2, 1], sp.solved_quats[2, 2], sp.solved_quats[2, 3])
     if not ded_uc:
         co0, co1, co2, co3 = bone_rot_offset[5, 0], bone_rot_offset[5, 1], bone_rot_offset[5, 2], bone_rot_offset[5, 3]
@@ -851,7 +891,7 @@ class AnalyticalSmoothSpine:
         sp.deltas[:] = sp.deltas_f64.astype(np.float32)
         return sp.deltas_f64
 
-    def update(self, now_ns: Optional[int] = None) -> bool:
+    def update(self, now_ns: Optional[int] = None, shared_posture: Optional[Any] = None) -> bool:
         sp = self.state
         sp.u8[SP_U8_DID_MODIFY_BONES] = 0
         skel = self.skeleton
@@ -921,6 +961,9 @@ class AnalyticalSmoothSpine:
         t_ns = time.monotonic_ns() if now_ns is None else int(now_ns)
         t0 = time.perf_counter_ns()
         enforce_c = bool(skel.toggles[10])
+        use_sp = shared_posture is not None and int(getattr(shared_posture, "step_seq", 0)) > 0
+        sp_y = float(shared_posture.y_stand_m) if use_sp else 0.0
+        sp_ok = bool(shared_posture.y_stand_valid) if use_sp else False
         modified = bool(spine_update_njit(
             sp, t_ns, bool(skel.pause_tracking), False, True,
             hi is not None, wa_t is not None, nk_t is not None, (uch_t is not None and ch_t is not None),
@@ -930,6 +973,7 @@ class AnalyticalSmoothSpine:
             skel.bone_order, int(skel.n_head_bones), skel.bone_parent, skel.bone_attach,
             skel.pre_spine_rot, skel.pre_arm_rot, enforce_c,
             bool(skel.pre_spine_saved), int(skel.pre_arm_mask), arm_mask,
+            use_sp, sp_y, sp_ok,
         ))
         sp.f64[SP_F64_LAST_STEP_MS] = (time.perf_counter_ns() - t0) * 1e-6
         if modified and enforce_c:

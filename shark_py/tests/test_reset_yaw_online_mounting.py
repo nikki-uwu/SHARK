@@ -36,9 +36,10 @@ for _k in (
 import numpy as np
 import pytest
 
-from shark_py.shark.ik_heading_manager import (
-    IkHeadingManager,
+from shark_py.shark.ik_heading_manager import IkHeadingManager
+from shark_py.shark.replay_loop_kernel import (
     _apply_heading_mount_njit,
+    _fill_tick_fresh_njit,
     _recompute_pose_njit,
     _step_k9_pose_njit,
     _step_spine_pose_njit,
@@ -402,24 +403,37 @@ def test_compiled_njit_pipeline_composes_ahr_and_yaw_comp_once(tmp_path: Path) -
         true_bent = _set_physical_pose(head, slot_map, 20.0, mount_err, drift_post, pitches, now_ns + 20_000_000)
         skel.update_transforms()
 
+        from shark_py.shark.ik_heading_manager import build_pipeline_bundle, build_seam_runtime
+
+        bundle = build_pipeline_bundle(skel, mgr)
+        rt = build_seam_runtime(bundle)
+        seam_addrs, seam_ptrs = rt.addrs, rt.ptrs
+        om_yc7 = np.array([float(mgr.online_mounting.get_yaw_comp_rad(s)) for s in range(7)], dtype=np.float64)
+        eff_yaw9 = mgr.auto_heading.state.applied_rad.copy()
+        eff_yaw9[:7] += om_yc7
+        eff_rad7 = np.zeros(7, dtype=np.float64)
+        tick_age12 = np.zeros(12, dtype=np.float64)
+        tick_fm = _fill_tick_fresh_njit(skel.trk_soa, now_ns + 20_000_000, tick_age12)
+
         ah_ok, om_ok, pres_m, ext_k, l_ctrl, r_ctrl = _apply_heading_mount_njit(
-            skel.state, skel.trk_soa, mgr.auto_heading.state, mgr.online_mounting.state
+            skel.state, skel.trk_soa, seam_addrs, seam_ptrs
         )
         assert ah_ok and om_ok
         damped = _step_k9_pose_njit(
-            skel.state, skel.trk_soa, mgr.high_disturbance.state, mgr.online_mounting.state,
+            skel.state, skel.trk_soa, mgr.high_disturbance.state,
             now_ns + 20_000_000, False, pres_m, ext_k, l_ctrl, r_ctrl,
-            True, mgr.auto_heading.state.applied_rad, mgr.otpe.state.u_hat, False,
+            True, eff_yaw9, False, tick_fm, seam_addrs, seam_ptrs,
         )
         _recompute_pose_njit(
             skel.state, skel.trk_soa, mgr.auto_heading.state, mgr.high_disturbance.state,
-            mgr.online_mounting.state, True, ah_ok, om_ok, damped,
+            True, True, ah_ok, om_ok, damped,
+            eff_yaw9, om_yc7, True, seam_addrs, seam_ptrs,
         )
         skel.update_bones()
         _step_spine_pose_njit(
             skel.state, skel.trk_soa, mgr.analytical_spine.state, mgr.high_disturbance.state,
-            mgr.online_mounting.state, now_ns + 20_000_000, False, False, False, 1.65,
-            True, mgr.auto_heading.state.applied_rad,
+            now_ns + 20_000_000, False, False, False, 1.65,
+            eff_yaw9, eff_rad7, tick_fm, False, 0.0, False,
         )
 
         # Verify leg bones match true_bent with zero double-application
@@ -431,8 +445,8 @@ def test_compiled_njit_pipeline_composes_ahr_and_yaw_comp_once(tmp_path: Path) -
         out = allocate_live_pose_out(1, enabled=True)
         run_i64 = np.zeros(32, dtype=np.int64)
         _write_pose_njit(
-            skel.state, mgr.otpe.state, mgr.auto_heading.state, mgr.online_mounting.state,
-            out, 0, 0, 1, 1.0, 0, 0.0, run_i64,
+            skel.state, mgr.otpe.state, mgr.auto_heading.state, om_yc7,
+            out, 0, 0, 1, 1.0, 0, 0.0, run_i64, seam_addrs, seam_ptrs,
         )
         for k in range(7):
             expected = wrap_deg(ahr_deg + mount_err[k])

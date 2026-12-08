@@ -34,21 +34,24 @@ from shark_py.shark.calib_unified_types import (
     BONE_UPPER_CHEST,
     BONE_UPPER_LEG,
     BONE_WAIST,
+    DEFAULT_PROPORTIONS_HEIGHT_M,
     MAX_BODY_SLOTS,
     NUM_BONES,
     SLOT_L_FOOT,
     SLOT_R_FOOT,
     TOTAL_EDGE_SLOTS,
+    AccelPolarityDiagnostic,
     CaptureInput,
+    ProportionsStatus,
     SolveConfig,
     SolveResult,
     StandAnchorInput,
+    is_physical_body_imu_base as _is_physical_body_imu_base,
 )
 from shark_py.shark.ik_capture_buffer import IkCaptureBuffer, IkSkeletonCaptureHelper
 from shark_py.shark.ik_math import is_finite_quat, is_finite_xyz, project_to_so3, svd_2x2_scatter
 from shark_py.slimevr.human_skeleton import HumanSkeleton, OFFSET_DEFAULTS, SkeletonConfigOffsets
 from shark_py.slimevr.math_quat import (
-    DEG_TO_RAD,
     RAD_TO_DEG,
     Quaternion,
     clamp,
@@ -247,17 +250,6 @@ def _so3_mean(mats: np.ndarray) -> tuple[np.ndarray, Quaternion]:
     rm = np.empty(9, dtype=np.float64)
     project_to_so3(np.sum(mats, axis=0).ravel(), 0, rm, 0)
     return rm, Quaternion(*mat3_to_q_s(rm, 0))
-
-
-def _is_physical_body_imu_base(tr: Any) -> bool:
-    if tr is None:
-        return False
-    return bool(getattr(tr, "has_rot", False)) and not (
-        bool(getattr(tr, "is_internal", False))
-        or bool(getattr(tr, "is_hmd", False))
-        or bool(getattr(tr, "is_computed", False))
-        or bool(getattr(tr, "is_external_6dof", False))
-    )
 
 
 class State(Enum):
@@ -944,8 +936,6 @@ class ContinuousMountingCalibrator:
 
     @classmethod
     def _detect_status_from_bones13(cls, bones13: np.ndarray) -> Any:
-        from shark_py.shark.calib_proportions import PhysicsProportionsCalibrator, ProportionsStatus
-
         O = SkeletonConfigOffsets
         height_m = float(
             bones13[BONE_NECK]
@@ -956,7 +946,7 @@ class ContinuousMountingCalibrator:
             + bones13[BONE_UPPER_LEG]
             + bones13[BONE_LOWER_LEG]
         )
-        sc = (height_m / PhysicsProportionsCalibrator.DEFAULT_HEIGHT_M) if PhysicsProportionsCalibrator.DEFAULT_HEIGHT_M > 0.1 else 1.0
+        sc = (height_m / DEFAULT_PROPORTIONS_HEIGHT_M) if DEFAULT_PROPORTIONS_HEIGHT_M > 0.1 else 1.0
         max_raw = 0.0
         max_sc = 0.0
         scalable = (
@@ -1040,8 +1030,6 @@ class ContinuousMountingCalibrator:
     ) -> SolveOutcome:
         if not res.solved:
             return cls._invalid_outcome(conn_hint, res.message, slot_mountable_flags=slot_mountable_flags)
-
-        from shark_py.shark.calib_proportions import AccelPolarityDiagnostic
 
         applied_cnt = 0
         total_cnt = 0
@@ -2073,7 +2061,6 @@ class ContinuousMountingCalibrator:
                     np.zeros(self.NUM_TRACKERS, dtype=np.bool_),
                     self._last_res.summary if self._last_res is not None else "Auto-Mount is not active",
                 )
-            from shark_py.shark.calib_proportions import PhysicsProportionsCalibrator
 
             o = skeleton.offsets
             O = SkeletonConfigOffsets
@@ -2106,7 +2093,22 @@ class ContinuousMountingCalibrator:
                     lc += int(use_l)
                     u_nom.append(dst)
 
-            prior_st = PhysicsProportionsCalibrator.detectStatus(skeleton).status
+            bones13_cur = self._build_initial_bones13(
+                headShift=float(o[int(O.HEAD)]),
+                neckLength=float(o[int(O.NECK)]),
+                shouldersWidth=float(o[int(O.SHOULDERS_WIDTH)]),
+                shouldersDistance=float(o[int(O.SHOULDERS_DISTANCE)]),
+                upperArmLength=float(o[int(O.UPPER_ARM)]),
+                lowerArmLength=float(o[int(O.LOWER_ARM)]),
+                upperChestLen=float(o[int(O.UPPER_CHEST)]),
+                chestLen=float(o[int(O.CHEST)]),
+                waistLen=float(o[int(O.WAIST)]),
+                hipLen=float(o[int(O.HIP)]),
+                upperLegLen=float(o[int(O.UPPER_LEG)]),
+                lowerLegLen=float(o[int(O.LOWER_LEG)]),
+                hipsWidth=float(o[int(O.HIPS_WIDTH)]),
+            )
+            prior_st = self._detect_status_from_bones13(bones13_cur)
             out = self.stopAndSolve(
                 uNomPriors=u_nom,
                 usingLearnedU=(lc > 0),

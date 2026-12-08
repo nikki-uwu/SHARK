@@ -17,6 +17,21 @@ import numpy as np
 from numba import njit
 
 from . import ik_math
+from .front_end_signal_bus import (
+    FEB_F_W_HMD_EMA as _FEB_F_W_HMD_EMA,
+    FEB_I_HMD_USABLE as _FEB_I_HMD_USABLE,
+    compute_hmd_neck_pivot_njit as _bus_hmd_neck_njit,
+    step_svf4_channel_range_njit as _bus_svf4_njit,
+)
+from .posture_and_standing import (
+    PS_F_HMD_ROT_DPS as _PS_F_HMD_ROT_DPS,
+    PS_F_HMD_SPD as _PS_F_HMD_SPD,
+    PS_F_Y_STAND as _PS_F_Y_STAND,
+    PS_I_STEP_SEQ as _PS_I_STEP_SEQ,
+    PS_I_Y_STAND_N as _PS_I_Y_STAND_N,
+    PS_U_HMD_LIVE as _PS_U_HMD_LIVE,
+    PS_U_UPRIGHT_OTPE as _PS_U_UPRIGHT_OTPE,
+)
 from ..slimevr.human_skeleton import HumanSkeleton
 from ..slimevr.math_quat import RAD_TO_DEG as _RAD_TO_DEG, clamp as _clamp_s, qangle_r_s, qmul_s, qto_mat3_s
 from ..slimevr.tracker import Tracker, TrackerDataType
@@ -54,8 +69,6 @@ E0_NON_UPRIGHT_WEIGHT = 0.25
 RESET_WARMUP_S = 1.5
 STALE_RECOVERY_WARMUP_S = 0.25
 
-MAX_ACC_MPS2 = 35.0
-MAX_K_FROB = 250.0
 MIN_EDGE_K_FROB = 4.0
 TORSO_K_FROB_MIN = 1.2
 TORSO_CO_MOVE_K_MIN = 0.85
@@ -92,7 +105,6 @@ _BATCH_BCLS_NOISE_MULT = 2.5
 
 VERIFY_MIN_EXC_S = 3.0
 VERIFY_MIN_Y2 = 1.5
-VERIFY_MIN_Y_MPS2 = 0.20
 VERIFY_MIN_EIG = 12.0
 VERIFY_MAX_REL_RMS = 0.95
 VERIFY_MAX_DU_M = 0.065
@@ -400,17 +412,6 @@ def otpe_is_locked_green_njit(otpe: OtpeState) -> bool:
 def otpe_get_expected_eye_height_njit(otpe: OtpeState) -> float:
     b = otpe.bones
     return _clamp_s(b[3] + b[4] + b[0] + b[2] + b[1] + b[7] + 0.02, 1.10, 2.20)
-
-
-@njit(nogil=True, cache=True)
-def otpe_copy_edge_u_for_heading_njit(otpe: OtpeState, e: int, dst6: np.ndarray) -> None:
-    if (e == 6 or e == 7) and (not otpe.edge_b[EB_WARM, e]):
-        ai = e - 6
-        for i in range(6):
-            dst6[i] = otpe.u_arm[ai, i]
-    else:
-        for i in range(6):
-            dst6[i] = otpe.u_hat[e, i]
 
 
 @njit(nogil=True, cache=True)
@@ -995,31 +996,12 @@ def _relearn(otpe: OtpeState, e: int, ch: float, sh: float) -> None:
 
 @njit(nogil=True, cache=True)
 def _svf4(svf: np.ndarray, i0: int, i1: int, a: float, e: float) -> None:
-    a2 = 0.5 * a * a
-    a3 = a2 * a / 3.0
-    for i in range(i0, i1):
-        xn = svf[0, i]
-        u = 0.5 * (svf[1, i] + xn)
-        svf[1, i] = xn
-        e1 = svf[2, i] - u
-        e2 = svf[3, i] - u
-        e3 = svf[4, i] - u
-        e4 = svf[5, i] - u
-        svf[2, i] = _ftz(u + e * e1)
-        svf[3, i] = _ftz(u + e * (e2 + a * e1))
-        svf[4, i] = _ftz(u + e * (e3 + a * e2 + a2 * e1))
-        svf[5, i] = _ftz(u + e * (e4 + a * e3 + a2 * e2 + a3 * e1))
+    _bus_svf4_njit(svf, i0, i1, a, e)
 
 
 @njit(nogil=True, cache=True)
 def _hmd_neck(hq: bool, qw: float, qx: float, qy: float, qz: float, ph: np.ndarray, bn: np.ndarray, rm: np.ndarray, out: np.ndarray) -> None:
-    if hq:
-        qto_mat3_s(qw, qx, qy, qz, rm, 0)
-        out[0] = ph[0] + bn[6] * rm[2] - bn[7] * rm[1]
-        out[1] = ph[1] + bn[6] * rm[5] - bn[7] * rm[4]
-        out[2] = ph[2] + bn[6] * rm[8] - bn[7] * rm[7]
-    else:
-        out[0], out[1], out[2] = ph[0], ph[1], ph[2]
+    _bus_hmd_neck_njit(hq, qw, qx, qy, qz, ph, bn[6], bn[7], rm, out)
 
 
 @njit(nogil=True, cache=True)
@@ -1107,7 +1089,10 @@ def _accum_g6(ae: np.ndarray, ye: np.ndarray, u: np.ndarray, dsc: float, sdt: fl
 
 
 @njit(nogil=True, cache=True)
-def _eval_guard(otpe: OtpeState, dt: float, hq: bool, qw: float, qx: float, qy: float, qz: float, hage: float) -> int:
+def _eval_guard(
+    otpe: OtpeState, dt: float, hq: bool, qw: float, qx: float, qy: float, qz: float, hage: float,
+    use_posture: bool, ps_f64: np.ndarray, ps_i64: np.ndarray, ps_u8: np.ndarray,
+) -> int:
     ph = otpe.p_hmd
     rl = otpe.r_adj
     anc = otpe.hmd_anc
@@ -1120,68 +1105,78 @@ def _eval_guard(otpe: OtpeState, dt: float, hq: bool, qw: float, qx: float, qy: 
     off_h = otpe.u8[U_EXT_HMD_OFF_HEAD] != 0
     e0d = otpe.u8[U_EXT_E0_DISTURBED] != 0
     eb = otpe.edge_b
-
-    if sci[I_HAS_ANC] == 0 or (scf[F_ELAPSED] - scf[F_HMD_ANC_CLK]) >= 0.20:
-        if sci[I_HAS_ANC] == 0:
-            scf[F_HMD_SPD] = 0.0
-            scf[F_HMD_ROT_DEG_S] = 0.0
-        else:
-            dw = scf[F_ELAPSED] - scf[F_HMD_ANC_CLK]
-            scf[F_HMD_SPD] = math.sqrt((ph[0] - anc[0]) ** 2 + (ph[1] - anc[1]) ** 2 + (ph[2] - anc[2]) ** 2) / dw
-            scf[F_HMD_ROT_DEG_S] = (qangle_r_s(qw, qx, qy, qz, anc[3], anc[4], anc[5], anc[6]) * _RAD_TO_DEG / dw) if hq else 0.0
-        anc[0], anc[1], anc[2] = ph[0], ph[1], ph[2]
-        n = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz) if hq else 1.0
-        inv = (1.0 / n) if (hq and n > 1e-8) else 1.0
-        if hq:
-            anc[3], anc[4], anc[5], anc[6] = qw * inv, qx * inv, qy * inv, qz * inv
-        else:
-            anc[3], anc[4], anc[5], anc[6] = 1.0, 0.0, 0.0, 0.0
-        scf[F_HMD_ANC_CLK] = scf[F_ELAPSED]
-        sci[I_HAS_ANC] = 1
     rh, rch, rlth, rrth, rlsh, rrsh = rl[4], rl[22], rl[31], rl[40], rl[49], rl[58]
-    hl = (hage <= scf[F_HMD_MAX_AGE]) and (scf[F_HMD_ROT_DEG_S] > 0.8 or scf[F_HMD_SPD] > 0.015)
-    eye = _clamp_s(b[3] + b[4] + b[0] + b[2] + b[1] + b[7] + 0.02, 1.10, 2.20)
-    py = ph[1]
-    pok = math.isfinite(py) and (ph[0] * ph[0] + py * py + ph[2] * ph[2] > 1e-6) and (py > 0.25 or hl)
-    sup = rh > 0.90 and rch > 0.90 and rlth > 0.88 and rrth > 0.88 and rlsh > 0.80 and rrsh > 0.80
-    vup = rh > 0.92 and rch > 0.92 and rlth > 0.92 and rrth > 0.92 and rlsh > 0.85 and rrsh > 0.85
-    if hl and (not off_h) and pok and vup:
-        if sci[I_Y_STAND_N] < 50:
-            scf[F_Y_STAND] = py if sci[I_Y_STAND_N] == 0 else (0.9 * scf[F_Y_STAND] + 0.1 * py)
-            sci[I_Y_STAND_N] += 1
-        elif py >= scf[F_Y_STAND] - 0.12 * eye:
-            scf[F_Y_STAND] += _clamp_s(1.0 - math.exp(-dt / 15.0), 0.0, 0.05) * (py - scf[F_Y_STAND])
-    rst = not (sci[I_Y_STAND_N] >= 5 and pok and sup and (not off_h) and abs(py - scf[F_Y_STAND]) > 0.12 * eye)
-    if not rst:
-        if not hl:
-            scf[F_Y_STEP_FROZEN] += dt
-            rst = scf[F_Y_STEP_FROZEN] > 1.0
-        else:
-            scf[F_Y_STEP_FROZEN] = 0.0
-            if vup:
-                if sci[I_Y_STEP_N] > 0 and abs(py - scf[F_Y_STEP_SUM] / sci[I_Y_STEP_N]) > 0.12:
-                    scf[F_Y_STEP_DWELL] = dt
-                    scf[F_Y_STEP_SUM] = py
-                    sci[I_Y_STEP_N] = 1
-                else:
-                    scf[F_Y_STEP_DWELL] += dt
-                    scf[F_Y_STEP_SUM] += py
-                    sci[I_Y_STEP_N] += 1
-                if scf[F_Y_STEP_DWELL] >= 2.5 and sci[I_Y_STEP_N] > 0:
-                    scf[F_Y_STAND] = scf[F_Y_STEP_SUM] / sci[I_Y_STEP_N]
-                    if sci[I_Y_STAND_N] < 50:
-                        sci[I_Y_STAND_N] = 50
-                    rst = True
-    if rst:
-        scf[F_Y_STEP_DWELL] = 0.0
-        scf[F_Y_STEP_FROZEN] = 0.0
-        scf[F_Y_STEP_SUM] = 0.0
-        sci[I_Y_STEP_N] = 0
     scf[F_E0_COOLDOWN] = E0_DISTURB_COOLDOWN_S if e0d else max(0.0, scf[F_E0_COOLDOWN] - dt)
-    if not hl:
-        return 0
-    if (sci[I_Y_STAND_N] < 5 or py >= scf[F_Y_STAND] - 0.16 * eye) and min(min(rh, rch), min(rlth, rrth)) >= 0.65 and max(rlsh, rrsh) >= 0.45:
-        return 2
+
+    if use_posture and ps_i64[_PS_I_STEP_SEQ] > 0:
+        scf[F_Y_STAND] = ps_f64[_PS_F_Y_STAND]
+        sci[I_Y_STAND_N] = ps_i64[_PS_I_Y_STAND_N]
+        scf[F_HMD_SPD] = ps_f64[_PS_F_HMD_SPD]
+        scf[F_HMD_ROT_DEG_S] = ps_f64[_PS_F_HMD_ROT_DPS]
+        if ps_u8[_PS_U_HMD_LIVE] == 0:
+            return 0
+        if ps_u8[_PS_U_UPRIGHT_OTPE] != 0:
+            return 2
+    else:
+        if sci[I_HAS_ANC] == 0 or (scf[F_ELAPSED] - scf[F_HMD_ANC_CLK]) >= 0.20:
+            if sci[I_HAS_ANC] == 0:
+                scf[F_HMD_SPD] = 0.0
+                scf[F_HMD_ROT_DEG_S] = 0.0
+            else:
+                dw = scf[F_ELAPSED] - scf[F_HMD_ANC_CLK]
+                scf[F_HMD_SPD] = math.sqrt((ph[0] - anc[0]) ** 2 + (ph[1] - anc[1]) ** 2 + (ph[2] - anc[2]) ** 2) / dw
+                scf[F_HMD_ROT_DEG_S] = (qangle_r_s(qw, qx, qy, qz, anc[3], anc[4], anc[5], anc[6]) * _RAD_TO_DEG / dw) if hq else 0.0
+            anc[0], anc[1], anc[2] = ph[0], ph[1], ph[2]
+            n = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz) if hq else 1.0
+            inv = (1.0 / n) if (hq and n > 1e-8) else 1.0
+            if hq:
+                anc[3], anc[4], anc[5], anc[6] = qw * inv, qx * inv, qy * inv, qz * inv
+            else:
+                anc[3], anc[4], anc[5], anc[6] = 1.0, 0.0, 0.0, 0.0
+            scf[F_HMD_ANC_CLK] = scf[F_ELAPSED]
+            sci[I_HAS_ANC] = 1
+        hl = (hage <= scf[F_HMD_MAX_AGE]) and (scf[F_HMD_ROT_DEG_S] > 0.8 or scf[F_HMD_SPD] > 0.015)
+        eye = _clamp_s(b[3] + b[4] + b[0] + b[2] + b[1] + b[7] + 0.02, 1.10, 2.20)
+        py = ph[1]
+        pok = math.isfinite(py) and (ph[0] * ph[0] + py * py + ph[2] * ph[2] > 1e-6) and (py > 0.25 or hl)
+        sup = rh > 0.90 and rch > 0.90 and rlth > 0.88 and rrth > 0.88 and rlsh > 0.80 and rrsh > 0.80
+        vup = rh > 0.92 and rch > 0.92 and rlth > 0.92 and rrth > 0.92 and rlsh > 0.85 and rrsh > 0.85
+        if hl and (not off_h) and pok and vup:
+            if sci[I_Y_STAND_N] < 50:
+                scf[F_Y_STAND] = py if sci[I_Y_STAND_N] == 0 else (0.9 * scf[F_Y_STAND] + 0.1 * py)
+                sci[I_Y_STAND_N] += 1
+            elif py >= scf[F_Y_STAND] - 0.12 * eye:
+                scf[F_Y_STAND] += _clamp_s(1.0 - math.exp(-dt / 15.0), 0.0, 0.05) * (py - scf[F_Y_STAND])
+        rst = not (sci[I_Y_STAND_N] >= 5 and pok and sup and (not off_h) and abs(py - scf[F_Y_STAND]) > 0.12 * eye)
+        if not rst:
+            if not hl:
+                scf[F_Y_STEP_FROZEN] += dt
+                rst = scf[F_Y_STEP_FROZEN] > 1.0
+            else:
+                scf[F_Y_STEP_FROZEN] = 0.0
+                if vup:
+                    if sci[I_Y_STEP_N] > 0 and abs(py - scf[F_Y_STEP_SUM] / sci[I_Y_STEP_N]) > 0.12:
+                        scf[F_Y_STEP_DWELL] = dt
+                        scf[F_Y_STEP_SUM] = py
+                        sci[I_Y_STEP_N] = 1
+                    else:
+                        scf[F_Y_STEP_DWELL] += dt
+                        scf[F_Y_STEP_SUM] += py
+                        sci[I_Y_STEP_N] += 1
+                    if scf[F_Y_STEP_DWELL] >= 2.5 and sci[I_Y_STEP_N] > 0:
+                        scf[F_Y_STAND] = scf[F_Y_STEP_SUM] / sci[I_Y_STEP_N]
+                        if sci[I_Y_STAND_N] < 50:
+                            sci[I_Y_STAND_N] = 50
+                        rst = True
+        if rst:
+            scf[F_Y_STEP_DWELL] = 0.0
+            scf[F_Y_STEP_FROZEN] = 0.0
+            scf[F_Y_STEP_SUM] = 0.0
+            sci[I_Y_STEP_N] = 0
+        if not hl:
+            return 0
+        if (sci[I_Y_STAND_N] < 5 or py >= scf[F_Y_STAND] - 0.16 * eye) and min(min(rh, rch), min(rlth, rrth)) >= 0.65 and max(rlsh, rrsh) >= 0.45:
+            return 2
     if (
         _e_act(0, hw, hla, hra)
         and (not eb[EB_VER, 0])
@@ -1366,7 +1361,7 @@ def otpe_solve_green_njit(otpe: OtpeState, t_now_s: float) -> int:
 
 
 @njit(nogil=True, cache=True)
-def otpe_step_packed_njit(
+def _otpe_step_packed_core_njit(
     otpe: OtpeState,
     dt: float,
     ages: np.ndarray,
@@ -1380,17 +1375,21 @@ def otpe_step_packed_njit(
     phmd: bool,
     hinv: bool,
     pval: bool,
+    use_bus: bool,
+    bus_f64: np.ndarray,
+    bus_i64: np.ndarray,
+    bus_af: np.ndarray,
+    bus_kf: np.ndarray,
+    bus_ahf: np.ndarray,
+    bus_pneck: np.ndarray,
+    bus_susable: np.ndarray,
+    bus_sfresh: np.ndarray,
+    use_posture: bool,
+    ps_f64: np.ndarray,
+    ps_i64: np.ndarray,
+    ps_u8: np.ndarray,
 ) -> int:
-    """Run one causal OTPE step from packed svf[0]/r_adj/p_hmd buffers.
-
-    Automatically triggers periodic otpe_solve_green_njit when due.
-    Returns bitmask:
-      bit 0 (1): svf_valid step completed (past warmup)
-      bit 1 (2): periodic solve_green ran
-      bit 2 (4): snapshot dirty (verify/slip/solve state changed)
-      bit 3 (8): newly persisted (caller may invoke persist callback)
-      bit 4 (16): newly rejected (caller may log warning)
-    """
+    """Core causal OTPE step with optional shared FrontEndSignalBus + PostureAndStandingState."""
     scf = otpe.f64
     sci = otpe.i64
     sf = otpe.slot_f
@@ -1451,10 +1450,15 @@ def otpe_step_packed_njit(
             sb[SB_INIT, t] = sb[SB_FRESH, t]
             sf[SF_STALE, t] = 0.0
             sf[SF_WARM, t] = 0.0
-            if sb[SB_FRESH, t]:
+            if (not use_bus) and sb[SB_FRESH, t]:
                 svf[1:6, t * 12 : t * 12 + 12] = svf[0, t * 12 : t * 12 + 12]
         if hf:
-            _hmd_neck(hq, qw, qx, qy, qz, ph, bn, rm, phs[0])
+            if use_bus:
+                phs[0, 0] = bus_pneck[0]
+                phs[0, 1] = bus_pneck[1]
+                phs[0, 2] = bus_pneck[2]
+            else:
+                _hmd_neck(hq, qw, qx, qy, qz, ph, bn, rm, phs[0])
             phs[1:6, :] = phs[0, :]
             ahf[:] = 0.0
             sci[I_HMD_INIT] = 1
@@ -1488,79 +1492,116 @@ def otpe_step_packed_njit(
         scf[F_WARMUP] = STALE_RECOVERY_WARMUP_S if sgap else RESET_WARMUP_S
         return 0
 
-    a = WC * sdt
-    ee0 = math.exp(-a)
-    smask = 0
-    for t in range(9):
-        b_i = t * 12
-        ei = b_i + 12
-        if not sb[SB_FRESH, t]:
-            if sb[SB_INIT, t]:
-                sf[SF_STALE, t] = min(MAX_DT_S + 1.0, sf[SF_STALE, t] + sdt)
-        else:
-            hdt = sf[SF_STALE, t]
-            sf[SF_STALE, t] = 0.0
-            tdt = (sdt + hdt) if hdt > 0.0 else sdt
-            if (not sb[SB_INIT, t]) or (hdt > 0.0 and tdt > MAX_DT_S):
-                svf[1:6, b_i:ei] = svf[0, b_i:ei]
-                sb[SB_INIT, t] = True
-                sf[SF_WARM, t] = STALE_RECOVERY_WARMUP_S
-            else:
-                aa = WC * tdt if hdt > 0.0 else a
-                _svf4(svf, b_i, ei, aa, math.exp(-aa) if hdt > 0.0 else ee0)
-                if sf[SF_WARM, t] > 0.0:
+    if use_bus:
+        smask = 0
+        for t in range(9):
+            us = bool(sb[SB_FRESH, t] and bus_susable[t])
+            if sf[SF_WARM, t] > 0.0:
+                if sb[SB_FRESH, t]:
                     sf[SF_WARM, t] = max(0.0, sf[SF_WARM, t] - sdt)
-        us = bool(sb[SB_FRESH, t] and sb[SB_INIT, t] and sf[SF_WARM, t] <= 0.0)
-        sb[SB_USABLE, t] = us
-        ao = t * 3
-        ko = t * 9
-        if us:
-            smask |= 1 << t
-            af[ao] = svf[5, b_i]
-            af[ao + 1] = svf[5, b_i + 1]
-            af[ao + 2] = svf[5, b_i + 2]
-            for m in range(9):
-                ci = b_i + 3 + m
-                kf[ko + m] = WC2 * (svf[3, ci] - 2.0 * svf[4, ci] + svf[5, ci])
+                if sf[SF_WARM, t] > 0.0:
+                    us = False
+            sb[SB_USABLE, t] = us
+            ao = t * 3
+            ko = t * 9
+            if us:
+                smask |= 1 << t
+                af[ao] = bus_af[ao]
+                af[ao + 1] = bus_af[ao + 1]
+                af[ao + 2] = bus_af[ao + 2]
+                for m in range(9):
+                    kf[ko + m] = bus_kf[ko + m]
+            else:
+                af[ao : ao + 3] = 0.0
+                kf[ko : ko + 9] = 0.0
+        scf[F_HMD_INST_OMEGA] = bus_f64[_FEB_F_W_HMD_EMA]
+        if hf:
+            phs[0, 0] = bus_pneck[0]
+            phs[0, 1] = bus_pneck[1]
+            phs[0, 2] = bus_pneck[2]
+        hus = hf and (bus_i64[_FEB_I_HMD_USABLE] != 0)
+        if hus:
+            ahf[0] = bus_ahf[0]
+            ahf[1] = bus_ahf[1]
+            ahf[2] = bus_ahf[2]
         else:
-            af[ao : ao + 3] = 0.0
-            kf[ko : ko + 9] = 0.0
-
-    pomg = otpe.prev_omg
-    if not hf:
-        if sci[I_HMD_INIT] != 0:
-            scf[F_HMD_STALE] = min(MAX_DT_S + 1.0, scf[F_HMD_STALE] + sdt)
+            ahf[0] = 0.0
+            ahf[1] = 0.0
+            ahf[2] = 0.0
     else:
-        _hmd_neck(hq, qw, qx, qy, qz, ph, bn, rm, phs[0])
-        hdt = scf[F_HMD_STALE]
-        scf[F_HMD_STALE] = 0.0
-        hdt_t = (sdt + hdt) if hdt > 0.0 else sdt
-        nsd = (sci[I_HMD_INIT] == 0) or (hdt > 0.0 and hdt_t > MAX_DT_S)
-        if not hq:
-            sci[I_HAS_PREV_OMG] = 0
-            scf[F_HMD_INST_OMEGA] = 0.0
-        elif nsd or sci[I_HAS_PREV_OMG] == 0:
-            pomg[0], pomg[1], pomg[2], pomg[3] = qw, qx, qy, qz
-            sci[I_HAS_PREV_OMG] = 1
-            scf[F_HMD_INST_OMEGA] = 0.0
-        elif hdt_t > 1e-4:
-            inst = min(2000.0, qangle_r_s(qw, qx, qy, qz, pomg[0], pomg[1], pomg[2], pomg[3]) * _RAD_TO_DEG / hdt_t)
-            pomg[0], pomg[1], pomg[2], pomg[3] = qw, qx, qy, qz
-            scf[F_HMD_INST_OMEGA] = _ftz(scf[F_HMD_INST_OMEGA] + (hdt_t / (0.04 + hdt_t)) * (inst - scf[F_HMD_INST_OMEGA]))
-        if nsd:
-            phs[1:6, :] = phs[0, :]
-            ahf[:] = 0.0
-            sci[I_HMD_INIT] = 1
-            scf[F_HMD_WARMUP] = STALE_RECOVERY_WARMUP_S
-        else:
-            aa = WC * hdt_t if hdt > 0.0 else a
-            _svf4(phs, 0, 3, aa, math.exp(-aa) if hdt > 0.0 else ee0)
-            for i in range(3):
-                ahf[i] = WC2 * (phs[3, i] - 2.0 * phs[4, i] + phs[5, i])
-            if scf[F_HMD_WARMUP] > 0.0:
-                scf[F_HMD_WARMUP] = max(0.0, scf[F_HMD_WARMUP] - sdt)
+        a = WC * sdt
+        ee0 = math.exp(-a)
+        smask = 0
+        for t in range(9):
+            b_i = t * 12
+            ei = b_i + 12
+            if not sb[SB_FRESH, t]:
+                if sb[SB_INIT, t]:
+                    sf[SF_STALE, t] = min(MAX_DT_S + 1.0, sf[SF_STALE, t] + sdt)
+            else:
+                hdt = sf[SF_STALE, t]
+                sf[SF_STALE, t] = 0.0
+                tdt = (sdt + hdt) if hdt > 0.0 else sdt
+                if (not sb[SB_INIT, t]) or (hdt > 0.0 and tdt > MAX_DT_S):
+                    svf[1:6, b_i:ei] = svf[0, b_i:ei]
+                    sb[SB_INIT, t] = True
+                    sf[SF_WARM, t] = STALE_RECOVERY_WARMUP_S
+                else:
+                    aa = WC * tdt if hdt > 0.0 else a
+                    _svf4(svf, b_i, ei, aa, math.exp(-aa) if hdt > 0.0 else ee0)
+                    if sf[SF_WARM, t] > 0.0:
+                        sf[SF_WARM, t] = max(0.0, sf[SF_WARM, t] - sdt)
+            us = bool(sb[SB_FRESH, t] and sb[SB_INIT, t] and sf[SF_WARM, t] <= 0.0)
+            sb[SB_USABLE, t] = us
+            ao = t * 3
+            ko = t * 9
+            if us:
+                smask |= 1 << t
+                af[ao] = svf[5, b_i]
+                af[ao + 1] = svf[5, b_i + 1]
+                af[ao + 2] = svf[5, b_i + 2]
+                for m in range(9):
+                    ci = b_i + 3 + m
+                    kf[ko + m] = WC2 * (svf[3, ci] - 2.0 * svf[4, ci] + svf[5, ci])
+            else:
+                af[ao : ao + 3] = 0.0
+                kf[ko : ko + 9] = 0.0
 
-    hus = hf and sci[I_HMD_INIT] != 0 and scf[F_HMD_WARMUP] <= 0.0
+        pomg = otpe.prev_omg
+        if not hf:
+            if sci[I_HMD_INIT] != 0:
+                scf[F_HMD_STALE] = min(MAX_DT_S + 1.0, scf[F_HMD_STALE] + sdt)
+        else:
+            _hmd_neck(hq, qw, qx, qy, qz, ph, bn, rm, phs[0])
+            hdt = scf[F_HMD_STALE]
+            scf[F_HMD_STALE] = 0.0
+            hdt_t = (sdt + hdt) if hdt > 0.0 else sdt
+            nsd = (sci[I_HMD_INIT] == 0) or (hdt > 0.0 and hdt_t > MAX_DT_S)
+            if not hq:
+                sci[I_HAS_PREV_OMG] = 0
+                scf[F_HMD_INST_OMEGA] = 0.0
+            elif nsd or sci[I_HAS_PREV_OMG] == 0:
+                pomg[0], pomg[1], pomg[2], pomg[3] = qw, qx, qy, qz
+                sci[I_HAS_PREV_OMG] = 1
+                scf[F_HMD_INST_OMEGA] = 0.0
+            elif hdt_t > 1e-4:
+                inst = min(2000.0, qangle_r_s(qw, qx, qy, qz, pomg[0], pomg[1], pomg[2], pomg[3]) * _RAD_TO_DEG / hdt_t)
+                pomg[0], pomg[1], pomg[2], pomg[3] = qw, qx, qy, qz
+                scf[F_HMD_INST_OMEGA] = _ftz(scf[F_HMD_INST_OMEGA] + (hdt_t / (0.04 + hdt_t)) * (inst - scf[F_HMD_INST_OMEGA]))
+            if nsd:
+                phs[1:6, :] = phs[0, :]
+                ahf[:] = 0.0
+                sci[I_HMD_INIT] = 1
+                scf[F_HMD_WARMUP] = STALE_RECOVERY_WARMUP_S
+            else:
+                aa = WC * hdt_t if hdt > 0.0 else a
+                _svf4(phs, 0, 3, aa, math.exp(-aa) if hdt > 0.0 else ee0)
+                for i in range(3):
+                    ahf[i] = WC2 * (phs[3, i] - 2.0 * phs[4, i] + phs[5, i])
+                if scf[F_HMD_WARMUP] > 0.0:
+                    scf[F_HMD_WARMUP] = max(0.0, scf[F_HMD_WARMUP] - sdt)
+
+        hus = hf and sci[I_HMD_INIT] != 0 and scf[F_HMD_WARMUP] <= 0.0
     if not (sb[SB_USABLE, 2] and hus):
         if sci[I_COM_INIT] != 0:
             scf[F_COM_STALE] = min(MAX_DT_S + 1.0, scf[F_COM_STALE] + sdt)
@@ -1618,7 +1659,7 @@ def otpe_step_packed_njit(
     all_lck = _topo_locked(eb, hw, hla, hra, sci)
     up_ok = True
     if enf_g:
-        gm = _eval_guard(otpe, sdt, hq, qw, qx, qy, qz, hage)
+        gm = _eval_guard(otpe, sdt, hq, qw, qx, qy, qz, hage, use_posture, ps_f64, ps_i64, ps_u8)
         if gm == 0:
             return 1
         up_ok = gm == 2
@@ -1853,6 +1894,133 @@ def otpe_step_packed_njit(
 
 
 @njit(nogil=True, cache=True)
+def rate_adaptive_hard_age_ms(dt_s: float) -> float:
+    if (not math.isfinite(dt_s)) or dt_s <= 0.0 or dt_s > MAX_DT_S:
+        return MAX_AGE_MS
+    v = 3.0 * (dt_s * 1000.0) + 20.0
+    if v < 50.0:
+        return 50.0
+    return 120.0 if v > 120.0 else v
+
+
+@njit(nogil=True, cache=True)
+def otpe_step_packed_njit(
+    otpe: OtpeState,
+    dt: float,
+    ages: np.ndarray,
+    enf_g: bool,
+    hq: bool,
+    qw: float,
+    qx: float,
+    qy: float,
+    qz: float,
+    hage: float,
+    phmd: bool,
+    hinv: bool,
+    pval: bool,
+) -> int:
+    """Run one causal OTPE step from packed svf[0]/r_adj/p_hmd buffers (standalone fallback)."""
+    return _otpe_step_packed_core_njit(
+        otpe, dt, ages, enf_g, hq, qw, qx, qy, qz, hage, phmd, hinv, pval,
+        False, otpe.f64, otpe.i64, otpe.a_f, otpe.k_f, otpe.ah_f, otpe.p_hmd,
+        otpe.slot_b[SB_USABLE], otpe.slot_b[SB_FRESH],
+        False, otpe.f64, otpe.i64, otpe.u8,
+    )
+
+
+@njit(nogil=True, cache=True)
+def _otpe_step_direct_core_njit(
+    otpe: OtpeState,
+    dt: float,
+    a27: np.ndarray,
+    r81: np.ndarray,
+    px: float,
+    py: float,
+    pz: float,
+    guarded: bool,
+    qw: float,
+    qx: float,
+    qy: float,
+    qz: float,
+    hmd_age_ms: float,
+    has_ages: bool,
+    age_ms_9: np.ndarray,
+    has_max_ages: bool,
+    hmd_max_age_ms: float,
+    slot_max_age_9: np.ndarray,
+    use_bus: bool,
+    bus_f64: np.ndarray,
+    bus_i64: np.ndarray,
+    bus_af: np.ndarray,
+    bus_kf: np.ndarray,
+    bus_ahf: np.ndarray,
+    bus_pneck: np.ndarray,
+    bus_susable: np.ndarray,
+    bus_sfresh: np.ndarray,
+    use_posture: bool,
+    ps_f64: np.ndarray,
+    ps_i64: np.ndarray,
+    ps_u8: np.ndarray,
+) -> int:
+    """Direct array-fed OTPE step (un-guarded or live-guarded) with rate-adaptive MAX_AGE_MS."""
+    otpe.u8[U_EXT_HMD_OFF_HEAD] = 0
+    otpe.u8[U_EXT_E0_DISTURBED] = 0
+    eff_max_age = rate_adaptive_hard_age_ms(dt)
+    if has_max_ages and math.isfinite(hmd_max_age_ms) and hmd_max_age_ms > eff_max_age:
+        otpe.f64[F_HMD_MAX_AGE] = hmd_max_age_ms
+    else:
+        otpe.f64[F_HMD_MAX_AGE] = eff_max_age
+    for k in range(9):
+        if has_max_ages:
+            sv = np.float64(slot_max_age_9[k])
+            otpe.slot_f[SF_MAX_AGE, k] = sv if (math.isfinite(sv) and sv > eff_max_age) else eff_max_age
+        else:
+            otpe.slot_f[SF_MAX_AGE, k] = eff_max_age
+    otpe.slot_b[SB_EXCL, :] = False
+
+    ok = math.isfinite(px + py + pz) and (
+        (not guarded) or (math.isfinite(qw + qx + qy + qz) and qw * qw + qx * qx + qy * qy + qz * qz > 1e-24)
+    )
+    if ok:
+        for i in range(81):
+            if not math.isfinite(np.float64(r81[i])):
+                ok = False
+                break
+            if i < 27 and not math.isfinite(np.float64(a27[i])):
+                ok = False
+                break
+    if not ok:
+        otpe.r_adj[:] = 0.0
+        ha0 = 1e9 if guarded else 0.0
+        return _otpe_step_packed_core_njit(
+            otpe, dt, otpe.age_scr, guarded, False, 1.0, 0.0, 0.0, 0.0, ha0, guarded, True, False,
+            use_bus, bus_f64, bus_i64, bus_af, bus_kf, bus_ahf, bus_pneck, bus_susable, bus_sfresh,
+            use_posture, ps_f64, ps_i64, ps_u8,
+        )
+
+    for k in range(9):
+        b_i, ao, ro = k * 12, k * 3, k * 9
+        age = np.float64(age_ms_9[k]) if has_ages else 0.0
+        otpe.age_scr[k] = age
+        otpe.svf[0, b_i] = np.float64(a27[ao])
+        otpe.svf[0, b_i + 1] = np.float64(a27[ao + 1])
+        otpe.svf[0, b_i + 2] = np.float64(a27[ao + 2])
+        lim = otpe.slot_f[SF_MAX_AGE, k]
+        for m in range(9):
+            rv = np.float64(r81[ro + m])
+            otpe.svf[0, b_i + 3 + m] = rv
+            otpe.r_adj[ro + m] = rv if age <= lim else 0.0
+    otpe.p_hmd[0] = px
+    otpe.p_hmd[1] = py
+    otpe.p_hmd[2] = pz
+    return _otpe_step_packed_core_njit(
+        otpe, dt, otpe.age_scr, guarded, guarded, qw, qx, qy, qz, hmd_age_ms, guarded, False, True,
+        use_bus, bus_f64, bus_i64, bus_af, bus_kf, bus_ahf, bus_pneck, bus_susable, bus_sfresh,
+        use_posture, ps_f64, ps_i64, ps_u8,
+    )
+
+
+@njit(nogil=True, cache=True)
 def otpe_step_direct_njit(
     otpe: OtpeState,
     dt: float,
@@ -1871,46 +2039,12 @@ def otpe_step_direct_njit(
     age_ms_9: np.ndarray,
 ) -> int:
     """Direct array-fed OTPE step (un-guarded or live-guarded)."""
-    otpe.u8[U_EXT_HMD_OFF_HEAD] = 0
-    otpe.u8[U_EXT_E0_DISTURBED] = 0
-    otpe.f64[F_HMD_MAX_AGE] = MAX_AGE_MS
-    otpe.slot_f[SF_MAX_AGE, :] = MAX_AGE_MS
-    otpe.slot_b[SB_EXCL, :] = False
-
-    ok = math.isfinite(px + py + pz) and (
-        (not guarded) or (math.isfinite(qw + qx + qy + qz) and qw * qw + qx * qx + qy * qy + qz * qz > 1e-24)
-    )
-    if ok:
-        for i in range(81):
-            if not math.isfinite(np.float64(r81[i])):
-                ok = False
-                break
-            if i < 27 and not math.isfinite(np.float64(a27[i])):
-                ok = False
-                break
-    if not ok:
-        otpe.r_adj[:] = 0.0
-        ha0 = 1e9 if guarded else 0.0
-        return otpe_step_packed_njit(
-            otpe, dt, otpe.age_scr, guarded, False, 1.0, 0.0, 0.0, 0.0, ha0, guarded, True, False
-        )
-
-    for k in range(9):
-        b_i, ao, ro = k * 12, k * 3, k * 9
-        age = np.float64(age_ms_9[k]) if has_ages else 0.0
-        otpe.age_scr[k] = age
-        otpe.svf[0, b_i] = np.float64(a27[ao])
-        otpe.svf[0, b_i + 1] = np.float64(a27[ao + 1])
-        otpe.svf[0, b_i + 2] = np.float64(a27[ao + 2])
-        for m in range(9):
-            rv = np.float64(r81[ro + m])
-            otpe.svf[0, b_i + 3 + m] = rv
-            otpe.r_adj[ro + m] = rv if age <= MAX_AGE_MS else 0.0
-    otpe.p_hmd[0] = px
-    otpe.p_hmd[1] = py
-    otpe.p_hmd[2] = pz
-    return otpe_step_packed_njit(
-        otpe, dt, otpe.age_scr, guarded, guarded, qw, qx, qy, qz, hmd_age_ms, guarded, False, True
+    return _otpe_step_direct_core_njit(
+        otpe, dt, a27, r81, px, py, pz, guarded, qw, qx, qy, qz, hmd_age_ms, has_ages, age_ms_9,
+        False, MAX_AGE_MS, otpe.age_scr,
+        False, otpe.f64, otpe.i64, otpe.a_f, otpe.k_f, otpe.ah_f, otpe.p_hmd,
+        otpe.slot_b[SB_USABLE], otpe.slot_b[SB_FRESH],
+        False, otpe.f64, otpe.i64, otpe.u8,
     )
 
 
@@ -1982,7 +2116,7 @@ def otpe_compute_mount_deltas_njit(otpe: OtpeState, slot_has: np.ndarray, slot_e
 
 
 @njit(nogil=True, cache=True)
-def otpe_update_from_arrays_njit(
+def _otpe_update_from_arrays_core_njit(
     otpe: OtpeState,
     now_ns: int,
     pause_tracking: bool,
@@ -2004,6 +2138,19 @@ def otpe_update_from_arrays_njit(
     hmd_adj_q4: np.ndarray,
     ext_hmd_off_head: bool,
     ext_e0_disturbed: bool,
+    use_bus: bool,
+    bus_f64: np.ndarray,
+    bus_i64: np.ndarray,
+    bus_af: np.ndarray,
+    bus_kf: np.ndarray,
+    bus_ahf: np.ndarray,
+    bus_pneck: np.ndarray,
+    bus_susable: np.ndarray,
+    bus_sfresh: np.ndarray,
+    use_posture: bool,
+    ps_f64: np.ndarray,
+    ps_i64: np.ndarray,
+    ps_u8: np.ndarray,
 ) -> int:
     """Full compiled equivalent of OnlineTrackerPositionEstimator.update(skeleton, now_ns).
 
@@ -2155,8 +2302,46 @@ def otpe_update_from_arrays_njit(
 
     otpe.u8[U_EXT_HMD_OFF_HEAD] = 1 if ext_hmd_off_head else 0
     otpe.u8[U_EXT_E0_DISTURBED] = 1 if ext_e0_disturbed else 0
-    return otpe_step_packed_njit(
-        otpe, dt, otpe.age_scr, True, has_q, hqw, hqx, hqy, hqz, h_age, pos_hmd, has_inv, not has_inv
+    return _otpe_step_packed_core_njit(
+        otpe, dt, otpe.age_scr, True, has_q, hqw, hqx, hqy, hqz, h_age, pos_hmd, has_inv, not has_inv,
+        use_bus, bus_f64, bus_i64, bus_af, bus_kf, bus_ahf, bus_pneck, bus_susable, bus_sfresh,
+        use_posture, ps_f64, ps_i64, ps_u8,
+    )
+
+
+@njit(nogil=True, cache=True)
+def otpe_update_from_arrays_njit(
+    otpe: OtpeState,
+    now_ns: int,
+    pause_tracking: bool,
+    sep_waist: bool,
+    slot_present: np.ndarray,
+    slot_send_data: np.ndarray,
+    slot_needs_reset: np.ndarray,
+    slot_hard_age_ms: np.ndarray,
+    slot_last_ns: np.ndarray,
+    slot_eligible: np.ndarray,
+    slot_phys_q: np.ndarray,
+    slot_world_acc: np.ndarray,
+    slot_eff_mnt_q: np.ndarray,
+    has_head: bool,
+    hmd_pos_ok: bool,
+    hmd_hard_age_ms: float,
+    hmd_last_ns: int,
+    hmd_pos3: np.ndarray,
+    hmd_adj_q4: np.ndarray,
+    ext_hmd_off_head: bool,
+    ext_e0_disturbed: bool,
+) -> int:
+    return _otpe_update_from_arrays_core_njit(
+        otpe, now_ns, pause_tracking, sep_waist,
+        slot_present, slot_send_data, slot_needs_reset, slot_hard_age_ms, slot_last_ns,
+        slot_eligible, slot_phys_q, slot_world_acc, slot_eff_mnt_q,
+        has_head, hmd_pos_ok, hmd_hard_age_ms, hmd_last_ns, hmd_pos3, hmd_adj_q4,
+        ext_hmd_off_head, ext_e0_disturbed,
+        False, otpe.f64, otpe.i64, otpe.a_f, otpe.k_f, otpe.ah_f, otpe.p_hmd,
+        otpe.slot_b[SB_USABLE], otpe.slot_b[SB_FRESH],
+        False, otpe.f64, otpe.i64, otpe.u8,
     )
 
 
@@ -3559,10 +3744,12 @@ class OnlineTrackerPositionEstimator:
     def set_nominal_priors_from_skeleton(self, skeleton: HumanSkeleton, use_anatomical_cold_priors: bool = True) -> None:
         o, pt = skeleton.offsets, skeleton.pos_trackers
         self.set_head_neck_offsets(float(o[0]), float(o[1]))
+        hip_l = pt[6] if (pt[6] is not None and pt[6].send_data) else None
+        waist_l = pt[5] if (pt[5] is not None and pt[5].send_data) else None
         if (pt[6] or pt[5]) and (pt[4] or pt[3]) and all(pt[i] is not None for i in (7, 8, 9, 10)):
             otpe_set_active_topology_njit(
                 self.state,
-                (pt[6] is not None and pt[5] is not None),
+                (hip_l is not None and waist_l is not None),
                 pt[15] is not None,
                 pt[16] is not None,
             )
@@ -3861,9 +4048,13 @@ class OnlineTrackerPositionEstimator:
     def _rslot(sk: HumanSkeleton, s: int) -> Optional[Tracker]:
         pt = sk.pos_trackers
         if s == 0:
-            return pt[6] or pt[5]
+            hip_l = pt[6] if (pt[6] is not None and pt[6].send_data) else None
+            waist_l = pt[5] if (pt[5] is not None and pt[5].send_data) else None
+            return hip_l or waist_l or pt[6] or pt[5]
         if s == 1:
-            return pt[5] if (pt[6] and pt[5]) else (pt[6] or pt[5])
+            hip_l = pt[6] if (pt[6] is not None and pt[6].send_data) else None
+            waist_l = pt[5] if (pt[5] is not None and pt[5].send_data) else None
+            return waist_l if (hip_l is not None and waist_l is not None) else (hip_l or waist_l or pt[6] or pt[5])
         if s == 2:
             return pt[4] or pt[3]
         if 3 <= s <= 8:
@@ -3889,8 +4080,10 @@ class OnlineTrackerPositionEstimator:
     def _extract_skel_mount_info(self, skeleton: HumanSkeleton) -> tuple[bool, bool, bool, bool]:
         self._upd_off21[:] = np.asarray(skeleton.offsets, dtype=np.float64)[:21]
         pt = skeleton.pos_trackers
+        hip_l = pt[6] if (pt[6] is not None and pt[6].send_data) else None
+        waist_l = pt[5] if (pt[5] is not None and pt[5].send_data) else None
         has_core = bool((pt[6] or pt[5]) and (pt[4] or pt[3]) and all(pt[i] is not None for i in (7, 8, 9, 10)))
-        sep_w = bool(pt[6] is not None and pt[5] is not None)
+        sep_w = bool(hip_l is not None and waist_l is not None)
         has_la = pt[15] is not None
         has_ra = pt[16] is not None
         for k in range(9):
@@ -3957,19 +4150,27 @@ class OnlineTrackerPositionEstimator:
             self.last_snapshot = self._build_snapshot()
         return (flags & 1) != 0
 
-    def update(self, skeleton: HumanSkeleton, now_ns: Optional[int] = None) -> bool:
+    def update(
+        self,
+        skeleton: HumanSkeleton,
+        now_ns: Optional[int] = None,
+        shared_bus: Optional[Any] = None,
+        shared_posture: Optional[Any] = None,
+    ) -> bool:
         if skeleton.pause_tracking:
             return False
         pt = skeleton.pos_trackers
         hip, waist, chest = pt[6], pt[5], (pt[4] or pt[3])
         l_th, r_th, l_sh, r_sh, l_ua, r_ua = pt[7], pt[8], pt[9], pt[10], pt[15], pt[16]
         head = skeleton.head_tracker
-        pelvis = hip or waist
+        hip_l = hip if (hip is not None and hip.send_data) else None
+        waist_l = waist if (waist is not None and waist.send_data) else None
+        pelvis = hip_l or waist_l or hip or waist
         if any(x is None for x in (pelvis, chest, l_th, r_th, l_sh, r_sh)):
             return False
-        sep_w = (hip is not None) and (waist is not None)
+        sep_w = (hip_l is not None) and (waist_l is not None)
         t_ns = time.monotonic_ns() if now_ns is None else int(now_ns)
-        trs = (pelvis, waist if sep_w else pelvis, chest, l_th, r_th, l_sh, r_sh, l_ua, r_ua)
+        trs = (pelvis, waist_l if sep_w else pelvis, chest, l_th, r_th, l_sh, r_sh, l_ua, r_ua)
         for idx, tr in enumerate(trs):
             if tr is None:
                 self._upd_present[idx] = 0
@@ -4035,29 +4236,72 @@ class OnlineTrackerPositionEstimator:
                 gl = _attr(hd, "get_lying_prob", "getLyingProb")
                 ext_e0_d = bool(is_d(0) or is_d(1) or gw(0) < 0.95 or gw(1) < 0.95 or gl() >= 0.15)
 
-        flags = otpe_update_from_arrays_njit(
-            self.state,
-            t_ns,
-            False,
-            sep_w,
-            self._upd_present,
-            self._upd_send,
-            self._upd_nrst,
-            self._upd_hage,
-            self._upd_lns,
-            self._upd_elig,
-            self._upd_pq,
-            self._upd_wacc,
-            self._upd_emnt,
-            has_head,
-            hmd_pos_ok,
-            hmd_hard_age,
-            hmd_lns,
-            self._upd_hpos,
-            self._upd_hq,
-            ext_off_h,
-            ext_e0_d,
-        )
+        use_bus = shared_bus is not None and int(getattr(shared_bus, "step_seq", 0)) > 0
+        bus_st = (shared_bus.state if hasattr(shared_bus, "state") else shared_bus) if use_bus else None
+        use_ps = shared_posture is not None and int(getattr(shared_posture, "step_seq", 0)) > 0
+        ps_st = (shared_posture.state if hasattr(shared_posture, "state") else shared_posture) if use_ps else None
+        if use_bus or use_ps:
+            st = self.state
+            flags = _otpe_update_from_arrays_core_njit(
+                st,
+                t_ns,
+                False,
+                sep_w,
+                self._upd_present,
+                self._upd_send,
+                self._upd_nrst,
+                self._upd_hage,
+                self._upd_lns,
+                self._upd_elig,
+                self._upd_pq,
+                self._upd_wacc,
+                self._upd_emnt,
+                has_head,
+                hmd_pos_ok,
+                hmd_hard_age,
+                hmd_lns,
+                self._upd_hpos,
+                self._upd_hq,
+                ext_off_h,
+                ext_e0_d,
+                use_bus,
+                bus_st.f64 if bus_st is not None else st.f64,
+                bus_st.i64 if bus_st is not None else st.i64,
+                bus_st.a_f if bus_st is not None else st.a_f,
+                bus_st.k_f if bus_st is not None else st.k_f,
+                bus_st.ah_f if bus_st is not None else st.ah_f,
+                bus_st.p_neck if bus_st is not None else st.p_hmd,
+                bus_st.slot_usable if bus_st is not None else st.slot_b[SB_USABLE],
+                bus_st.slot_fresh if bus_st is not None else st.slot_b[SB_FRESH],
+                use_ps,
+                ps_st.f64 if ps_st is not None else st.f64,
+                ps_st.i64 if ps_st is not None else st.i64,
+                ps_st.u8 if ps_st is not None else st.u8,
+            )
+        else:
+            flags = otpe_update_from_arrays_njit(
+                self.state,
+                t_ns,
+                False,
+                sep_w,
+                self._upd_present,
+                self._upd_send,
+                self._upd_nrst,
+                self._upd_hage,
+                self._upd_lns,
+                self._upd_elig,
+                self._upd_pq,
+                self._upd_wacc,
+                self._upd_emnt,
+                has_head,
+                hmd_pos_ok,
+                hmd_hard_age,
+                hmd_lns,
+                self._upd_hpos,
+                self._upd_hq,
+                ext_off_h,
+                ext_e0_d,
+            )
         return self._post_step_flags(flags)
 
     update_from_skeleton = update
@@ -4344,10 +4588,8 @@ __all__ = [
     "I_USABLE_MASK",
     "I_Y_STAND_N",
     "I_Y_STEP_N",
-    "MAX_ACC_MPS2",
     "MAX_AGE_MS",
     "MAX_DT_S",
-    "MAX_K_FROB",
     "MAX_LEVER_M",
     "MAX_SAVED_LEVER_NORM_M",
     "MAX_SAVED_RADIAL_M",
@@ -4406,7 +4648,6 @@ __all__ = [
     "VERIFY_MIN_EIG",
     "VERIFY_MIN_EXC_S",
     "VERIFY_MIN_Y2",
-    "VERIFY_MIN_Y_MPS2",
     "VERIFY_REL_DU_GATE_M",
     "WARM_LAMBDA",
     "WC",
@@ -4421,7 +4662,6 @@ __all__ = [
     "otpe_compute_mount_deltas_njit",
     "otpe_consume_pending_bg_reanchor_mask_njit",
     "otpe_copy_edge_u_for_disturbance_filter_njit",
-    "otpe_copy_edge_u_for_heading_njit",
     "otpe_copy_heading_snapshot_njit",
     "otpe_copy_online_strap_snapshot_njit",
     "otpe_evaluate_m4a_reanchor_njit",
@@ -4442,6 +4682,7 @@ __all__ = [
     "otpe_set_nominal_priors_njit",
     "otpe_solve_green_njit",
     "otpe_step_direct_njit",
+    "rate_adaptive_hard_age_ms",
     "otpe_step_packed_njit",
     "otpe_update_from_arrays_njit",
     "solve_batch_zp_svf4_warm_start",
@@ -4468,7 +4709,19 @@ from shark_py.shark.seam_abi import (
     OTPE_PTR_BG_PUB_U_WIN_BG as _OTPE_P_U_WIN_BG,
     OTPE_PTR_DYN_AGE9 as _OTPE_P_AGE9,
     OTPE_PTR_DYN_AWORLD as _OTPE_P_AWORLD,
+    OTPE_PTR_DYN_MAXAGE9 as _OTPE_P_MAXAGE9,
     OTPE_PTR_DYN_RADJ as _OTPE_P_RADJ,
+    OTPE_PTR_FEB_AF as _OTPE_P_FEB_AF,
+    OTPE_PTR_FEB_AHF as _OTPE_P_FEB_AHF,
+    OTPE_PTR_FEB_F64 as _OTPE_P_FEB_F64,
+    OTPE_PTR_FEB_I64 as _OTPE_P_FEB_I64,
+    OTPE_PTR_FEB_KF as _OTPE_P_FEB_KF,
+    OTPE_PTR_FEB_PNECK as _OTPE_P_FEB_PNECK,
+    OTPE_PTR_FEB_SFRESH as _OTPE_P_FEB_SFRESH,
+    OTPE_PTR_FEB_SUSABLE as _OTPE_P_FEB_SUSABLE,
+    OTPE_PTR_PS_F64 as _OTPE_P_PS_F64,
+    OTPE_PTR_PS_I64 as _OTPE_P_PS_I64,
+    OTPE_PTR_PS_U8 as _OTPE_P_PS_U8,
     SIG_SEAM as _OTPE_SIG_SEAM,
     int_to_voidptr as _seam_i2p,
 )
@@ -4539,11 +4792,32 @@ def _otpe_cfunc_entry(ptrs, iargs, fargs):
         a_world = _seam_carray(_seam_i2p(ptrs[_OTPE_P_AWORLD]), (27,), np.float64)
         r_adj = _seam_carray(_seam_i2p(ptrs[_OTPE_P_RADJ]), (81,), np.float64)
         age9 = _seam_carray(_seam_i2p(ptrs[_OTPE_P_AGE9]), (9,), np.float64)
-        otpe_step_direct_njit(
+        has_ma = iargs[3] != 0
+        use_bus = iargs[4] != 0
+        use_ps = iargs[5] != 0
+        ma9 = _seam_carray(_seam_i2p(ptrs[_OTPE_P_MAXAGE9]), (9,), np.float64) if has_ma else otpe.age_scr
+        bus_f64 = _seam_carray(_seam_i2p(ptrs[_OTPE_P_FEB_F64]), (16,), np.float64)
+        bus_i64 = _seam_carray(_seam_i2p(ptrs[_OTPE_P_FEB_I64]), (16,), np.int64)
+        bus_af = _seam_carray(_seam_i2p(ptrs[_OTPE_P_FEB_AF]), (27,), np.float64)
+        bus_kf = _seam_carray(_seam_i2p(ptrs[_OTPE_P_FEB_KF]), (81,), np.float64)
+        bus_ahf = _seam_carray(_seam_i2p(ptrs[_OTPE_P_FEB_AHF]), (3,), np.float64)
+        bus_pneck = _seam_carray(_seam_i2p(ptrs[_OTPE_P_FEB_PNECK]), (3,), np.float64)
+        bus_susable = _seam_carray(_seam_i2p(ptrs[_OTPE_P_FEB_SUSABLE]), (9,), np.bool_)
+        bus_sfresh = _seam_carray(_seam_i2p(ptrs[_OTPE_P_FEB_SFRESH]), (9,), np.bool_)
+        ps_f64 = _seam_carray(_seam_i2p(ptrs[_OTPE_P_PS_F64]), (16,), np.float64)
+        ps_i64 = _seam_carray(_seam_i2p(ptrs[_OTPE_P_PS_I64]), (8,), np.int64)
+        ps_u8 = _seam_carray(_seam_i2p(ptrs[_OTPE_P_PS_U8]), (12,), np.uint8)
+        grd = iargs[1] != 0
+        hag = iargs[2] != 0
+        hma = fargs[9] if has_ma else MAX_AGE_MS
+        _otpe_step_direct_core_njit(
             otpe, fargs[0], a_world, r_adj,
-            fargs[1], fargs[2], fargs[3], iargs[1] != 0,
+            fargs[1], fargs[2], fargs[3], grd,
             fargs[4], fargs[5], fargs[6], fargs[7],
-            fargs[8], iargs[2] != 0, age9,
+            fargs[8], hag, age9,
+            has_ma, hma, ma9,
+            use_bus, bus_f64, bus_i64, bus_af, bus_kf, bus_ahf, bus_pneck, bus_susable, bus_sfresh,
+            use_ps, ps_f64, ps_i64, ps_u8,
         )
         return 0
     if op == _OTPE_OP_APPLY_BGREF:

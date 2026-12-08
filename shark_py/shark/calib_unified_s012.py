@@ -64,9 +64,9 @@ from shark_py.shark.calib_unified_types import (
     TridiagVarPro,
     active_tree_edges,
     compute_stance_episodes,
-    is_calibrated_prior,
     is_custom_calibrated_shoulders_width,
     is_live_stand_lock,
+    maybe_yield as _maybe_yield,
     quats_to_mats,
     rot_y_batch,
     so3_log_batch,
@@ -102,14 +102,6 @@ from shark_py.shark.ik_math import (
 
 _TWO_PI: float = 2.0 * math.pi
 _O24_MATS_3X3: np.ndarray = OCTAHEDRAL_O24_MATS.reshape(O24_COUNT, 3, 3)
-
-
-def _maybe_yield(pacer: Any) -> None:
-    if pacer is None:
-        return
-    fn = getattr(pacer, "maybe_yield", None) or getattr(pacer, "maybeYield", None)
-    if fn is not None:
-        fn(0)
 
 
 def _round_to_int(x: float) -> int:

@@ -237,7 +237,7 @@ def test_seam_constants_and_state_specs_match_live_modules() -> None:
         "bg_reference_estimator": bg_mod,
     }
     total_const = sum(len(pairs) for pairs in SEAM_CONSTANT_CHECKS.values())
-    assert total_const == 91, f"Expected 91 mirrored seam constants, got {total_const}"
+    assert total_const == 92, f"Expected 92 mirrored seam constants, got {total_const}"
     verify_module_constants(module_map)
 
     # Confirm mismatch detection works.

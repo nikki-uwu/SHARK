@@ -8,8 +8,6 @@
 """
 from __future__ import annotations
 
-import numpy as np
-
 from shark_py.shark.calib_unified_map import run_stages_3_to_4_from_s012
 from shark_py.shark.calib_unified_s012 import run_stages_0_to_2
 from shark_py.shark.calib_unified_types import (

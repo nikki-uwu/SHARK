@@ -1434,14 +1434,6 @@ def _eval_priors(
     out_res: np.ndarray,
     stage_mode: int,
 ) -> None:
-    l_neck = b[1]
-    l_sp = b[2]
-    l_hip = b[4]
-    w_hip = b[5]
-    l_th = b[6]
-    l_ti = b[7]
-    h_ank = b[8]
-    w_sh = b[9]
     y_floor = x[lay.idx_floor]
     psi0 = x[lay.idx_psi0]
     w6t = x[lay.idx_w6t]
