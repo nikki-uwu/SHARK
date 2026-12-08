@@ -212,7 +212,7 @@ All slices ran `--layout 9 --end-time-s 60.0` against `sessions_highrate/rec_*.s
 Before running a replay compile after editing `shark_py/`:
 1. **Tier F1 - Static syntax check (`< 0.5 s`):** `python -m py_compile <edited_files>` (and optional `ruff check`).
 2. **Tier F2 - Pure-Python shape/logic smoke (`~1-2 s`):** `NUMBA_DISABLE_JIT=1 pytest shark_py/tests/test_<module>.py -q` (fast, `pdb`-friendly, but does not check Numba typing).
-3. **Tier F3 - Fast Numba `nopython` typing/lowering check (`~3-15 s`, edited module only):** `NUMBA_OPT=0 NUMBA_DISABLE_CACHE=1 pytest shark_py/tests/test_<module>.py -q` (runs 100% of Numba IR/typing/lowering while skipping LLVM `-O3` passes; cache isolation also protects `-O3` caches even if caching is enabled).
+3. **Tier F3 - Fast targeted compiled pytest (`tools/run_suite.py --tier fast`):** `tools/run_suite.py --tier fast --py-target shark_py/tests/test_<module>.py` (the earlier `NUMBA_OPT=0` / `NUMBA_DISABLE_CACHE=1` recipe was retired after multi-worker uncached `-O0` builds spiked RAM; `tools/run_suite.py` strips `NUMBA_OPT != 3` and `NUMBA_DISABLE_CACHE` and runs single-process `-n 0` against the normal compiled transitive cache in `processing_cache/numba_cache/`).
 4. **Warm/Rebuild:** Run `python -m shark_py build --free-cores 1` (or `--targets replay` / specific seam name) before `--max-speed` parallel sweeps so Windows workers never race on uncached targets. Use `python -m shark_py build --check-only` to inspect transitive cache warmth in milliseconds without loading LLVM.
 
 ---
