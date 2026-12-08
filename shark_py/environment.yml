@@ -17,3 +17,6 @@ dependencies:
   - numba>=0.65
   - pytest
   - psutil
+  - pip
+  - pip:
+    - pytest-xdist

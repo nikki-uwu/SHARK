@@ -962,3 +962,7 @@ Eyeball inspection of Contain (`062454` at `414.75 s`) plus a 29-clip corpus sca
 
 
 
+
+### 2026-12-08 (Parallel `pytest-xdist` + Workflow Dependency & Host-Mode Alignment)
+- Installed `pytest-xdist` (`3.8.0`) in conda env `shark_py`, added `pytest-xdist` to `shark_py/environment.yml` and `shark_py/requirements.txt`, and verified full suite from `SHARK` root via `pytest -n 15 --dist loadscope shark_py/tests` (`202 passed, 17 skipped, 0 failed` in `282.86 s` vs `510 s` sequential; also identified `test_wave3_unified_calib.py` single-worker tail under `--dist loadscope` for upcoming `xdist_group` / `pyproject.toml` standardization audit).
+- Updated `engineering_review/AGENT_BRIEF.md` and `engineering_review/REVIEWER_PLAYBOOK.md` with dependency-graph parallel pre-planning, `NUMBA_OPT=0` + parallel `pytest` before PR review (single `-O3` build after review fixes), dynamic `physical_cores - 1` worker sizing (`>= 6 GB` free RAM), and 3-mode (`both`/`win`/`spark`) host-collision arbitration.
