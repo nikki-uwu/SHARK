@@ -11,10 +11,13 @@ from pathlib import Path
 import pytest
 
 from shark_py.numba_cache import (
+    ALLOW_ISOLATED_CACHE_ENV,
     compute_module_transitive_hashes,
     current_opt_profile,
     expected_nbi_path,
+    is_isolated_cache_allowed,
     prune_cache,
+    resolve_cache_root,
     resolve_host_repo_root,
 )
 
@@ -33,6 +36,7 @@ def _base_env(repo_root: Path, *, extra: dict[str, str] | None = None) -> dict[s
         env[k] = "1"
     env.pop("NUMBA_CACHE_DIR", None)
     env.pop("SHARK_NUMBA_CACHE_DIR", None)
+    env.pop(ALLOW_ISOLATED_CACHE_ENV, None)
     env.pop("NUMBA_CACHE_LOCATOR_CLASSES", None)
     env.pop("NUMBA_OPT", None)
     env.pop("NUMBA_LOOP_VECTORIZE", None)
@@ -92,7 +96,9 @@ def _run_probe(repo_root: Path, *, extra_env: dict[str, str] | None = None) -> d
         check=False,
     )
     assert p.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{p.stdout}\nSTDERR:\n{p.stderr}"
-    return json.loads(p.stdout.strip().splitlines()[-1])
+    res = json.loads(p.stdout.strip().splitlines()[-1])
+    res["stderr"] = p.stderr
+    return res
 
 
 @pytest.mark.slow
@@ -104,7 +110,10 @@ def test_transitive_callee_edit_invalidates_caller(tmp_path: Path) -> None:
     repo = tmp_path / "repo_a"
     cache_dir = tmp_path / "shared_cache"
     pkg = _make_synthetic_repo(repo, callee_val=10.0)
-    extra = {"SHARK_NUMBA_CACHE_DIR": str(cache_dir)}
+    extra = {
+        "SHARK_NUMBA_CACHE_DIR": str(cache_dir),
+        ALLOW_ISOLATED_CACHE_ENV: "1",
+    }
 
     r1 = _run_probe(repo, extra_env=extra)
     assert r1["val"] == 26.0
@@ -146,8 +155,22 @@ def test_opt_profile_isolation(tmp_path: Path) -> None:
     cache_dir = tmp_path / "opt_cache"
     _make_synthetic_repo(repo, callee_val=7.0)
 
-    r_o0 = _run_probe(repo, extra_env={"SHARK_NUMBA_CACHE_DIR": str(cache_dir), "NUMBA_OPT": "0"})
-    r_o3 = _run_probe(repo, extra_env={"SHARK_NUMBA_CACHE_DIR": str(cache_dir), "NUMBA_OPT": "3"})
+    r_o0 = _run_probe(
+        repo,
+        extra_env={
+            "SHARK_NUMBA_CACHE_DIR": str(cache_dir),
+            ALLOW_ISOLATED_CACHE_ENV: "1",
+            "NUMBA_OPT": "0",
+        },
+    )
+    r_o3 = _run_probe(
+        repo,
+        extra_env={
+            "SHARK_NUMBA_CACHE_DIR": str(cache_dir),
+            ALLOW_ISOLATED_CACHE_ENV: "1",
+            "NUMBA_OPT": "3",
+        },
+    )
     assert r_o0["val"] == 20.0
     assert r_o3["val"] == 20.0
 
@@ -159,8 +182,22 @@ def test_opt_profile_isolation(tmp_path: Path) -> None:
 
     # Re-run both and verify warm 0-miss hits in each isolated opt directory.
     # (At NUMBA_OPT=0 Numba does not inline cross-file callees, so leaf_add caches while run_caller skips caching.)
-    r_o0_warm = _run_probe(repo, extra_env={"SHARK_NUMBA_CACHE_DIR": str(cache_dir), "NUMBA_OPT": "0"})
-    r_o3_warm = _run_probe(repo, extra_env={"SHARK_NUMBA_CACHE_DIR": str(cache_dir), "NUMBA_OPT": "3"})
+    r_o0_warm = _run_probe(
+        repo,
+        extra_env={
+            "SHARK_NUMBA_CACHE_DIR": str(cache_dir),
+            ALLOW_ISOLATED_CACHE_ENV: "1",
+            "NUMBA_OPT": "0",
+        },
+    )
+    r_o3_warm = _run_probe(
+        repo,
+        extra_env={
+            "SHARK_NUMBA_CACHE_DIR": str(cache_dir),
+            ALLOW_ISOLATED_CACHE_ENV: "1",
+            "NUMBA_OPT": "3",
+        },
+    )
     assert r_o0_warm["leaf_hits"] >= 1 and r_o0_warm["leaf_misses"] == 0
     assert r_o3_warm["hits"] >= 1 and r_o3_warm["misses"] == 0
 
@@ -177,7 +214,10 @@ def test_relocatable_cross_copy_cache_sharing(tmp_path: Path) -> None:
     _make_synthetic_repo(copy1, callee_val=4.0)
     _make_synthetic_repo(copy2, callee_val=4.0)
 
-    extra = {"SHARK_NUMBA_CACHE_DIR": str(cache_dir)}
+    extra = {
+        "SHARK_NUMBA_CACHE_DIR": str(cache_dir),
+        ALLOW_ISOLATED_CACHE_ENV: "1",
+    }
     r1 = _run_probe(copy1, extra_env=extra)
     assert r1["val"] == 14.0 and r1["misses"] >= 1
 
@@ -189,9 +229,9 @@ def test_relocatable_cross_copy_cache_sharing(tmp_path: Path) -> None:
 
 @pytest.mark.slow
 def test_numba_cache_dir_override_and_pure_stdlib_helpers(tmp_path: Path) -> None:
-    """Invariant: NUMBA_CACHE_DIR overrides SHARK_NUMBA_CACHE_DIR; host-root, lazy import, and prune work cleanly.
+    """Invariant: NUMBA_CACHE_DIR overrides SHARK_NUMBA_CACHE_DIR when SHARK_ALLOW_ISOLATED_NUMBA_CACHE=1; host-root, lazy import, and prune work cleanly.
     Tier: Tier 1 (parallel-safe, isolated tmp_path).
-    Budget: 2 short sequential child processes (OMP/NUMBA=1), < 256 MB RAM.
+    Budget: 3 short sequential child processes (OMP/NUMBA=1), < 256 MB RAM.
     """
     repo = tmp_path / "repo_override"
     shark_dir = tmp_path / "shark_dir_unused"
@@ -203,11 +243,27 @@ def test_numba_cache_dir_override_and_pure_stdlib_helpers(tmp_path: Path) -> Non
         extra_env={
             "SHARK_NUMBA_CACHE_DIR": str(shark_dir),
             "NUMBA_CACHE_DIR": str(nb_override),
+            ALLOW_ISOLATED_CACHE_ENV: "1",
         },
     )
     assert r1["val"] == 16.0
+    assert r1["stderr"] == ""
     assert any(nb_override.rglob("*.nbc"))
     assert not shark_dir.exists()
+
+    # Without SHARK_ALLOW_ISOLATED_NUMBA_CACHE=1, real Numba compilation ignores
+    # custom NUMBA_CACHE_DIR, emits one stderr warning, and writes to shared cache.
+    blocked_dir = tmp_path / "blocked_nb_dir"
+    r_blocked = _run_probe(
+        repo,
+        extra_env={"NUMBA_CACHE_DIR": str(blocked_dir)},
+    )
+    assert r_blocked["val"] == 16.0
+    assert not blocked_dir.exists()
+    shared_repo_cache = repo / "processing_cache" / "numba_cache"
+    assert any(shared_repo_cache.rglob("*.nbc"))
+    warn_lines = [ln for ln in str(r_blocked["stderr"]).splitlines() if "Ignoring custom NUMBA_CACHE_DIR" in ln]
+    assert len(warn_lines) == 1, f"Expected exactly 1 lock warning, got:\n{r_blocked['stderr']}"
 
     # Check expected_nbi_path matches actual file written under nb_override.
     nbi = expected_nbi_path(
@@ -244,7 +300,13 @@ def test_numba_cache_dir_override_and_pure_stdlib_helpers(tmp_path: Path) -> Non
     )
     p = subprocess.run(
         [sys.executable, "-c", lazy_code],
-        env=_base_env(_REAL_SHARK_PY.parent, extra={"SHARK_NUMBA_CACHE_DIR": str(tmp_path / "empty_c")}),
+        env=_base_env(
+            _REAL_SHARK_PY.parent,
+            extra={
+                "SHARK_NUMBA_CACHE_DIR": str(tmp_path / "empty_c"),
+                ALLOW_ISOLATED_CACHE_ENV: "1",
+            },
+        ),
         capture_output=True,
         text=True,
         check=False,
@@ -254,3 +316,135 @@ def test_numba_cache_dir_override_and_pure_stdlib_helpers(tmp_path: Path) -> Non
     assert lazy_res["numba"] is False
     assert lazy_res["torch"] is False
     assert len(compute_module_transitive_hashes(pkg, force_refresh=True)) >= 4
+
+
+@pytest.fixture(autouse=True)
+def _isolate_warned_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    import shark_py.numba_cache as _nc
+
+    monkeypatch.setattr(_nc, "_WARNED_OVERRIDES", set())
+
+
+def _make_fake_pkg_root(base: Path) -> tuple[Path, Path]:
+    pkg = base / "shark_py"
+    pkg.mkdir(parents=True, exist_ok=True)
+    (pkg / "__init__.py").write_text("", encoding="ascii")
+    shared = (base / "processing_cache" / "numba_cache").resolve()
+    return pkg, shared
+
+
+def test_custom_numba_cache_dir_blocked_without_opt_in_and_warns_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Invariant: Custom NUMBA_CACHE_DIR or SHARK_NUMBA_CACHE_DIR without opt-in falls back to shared processing_cache/numba_cache/ with a one-time stderr warning.
+    Tier: Tier 1 (parallel-safe, pure in-process stdlib, < 0.1 s, zero subprocess/LLVM load).
+    Budget: 1 thread, < 32 MB RAM.
+    """
+    pkg, shared = _make_fake_pkg_root(tmp_path / "repo_block")
+    custom_nb = tmp_path / "scratch_nb_cache"
+    custom_shark = tmp_path / "scratch_shark_cache"
+
+    monkeypatch.delenv(ALLOW_ISOLATED_CACHE_ENV, raising=False)
+    monkeypatch.delenv("SHARK_NUMBA_CACHE_DIR", raising=False)
+    monkeypatch.setenv("NUMBA_CACHE_DIR", str(custom_nb))
+
+    assert is_isolated_cache_allowed() is False
+    assert resolve_cache_root(pkg) == shared
+    err1 = capsys.readouterr().err
+    assert "NUMBA_CACHE_DIR" in err1
+    assert ALLOW_ISOLATED_CACHE_ENV in err1
+    assert str(shared) in err1
+
+    # Second call (and explicit numba_cache_dir arg from Numba config) must NOT repeat warning.
+    assert resolve_cache_root(pkg) == shared
+    assert resolve_cache_root(pkg, str(custom_nb)) == shared
+    assert capsys.readouterr().err == ""
+
+    # Same lock applies to SHARK_NUMBA_CACHE_DIR without opt-in.
+    monkeypatch.delenv("NUMBA_CACHE_DIR", raising=False)
+    monkeypatch.setenv("SHARK_NUMBA_CACHE_DIR", str(custom_shark))
+    assert resolve_cache_root(pkg) == shared
+    err_shark = capsys.readouterr().err
+    assert "SHARK_NUMBA_CACHE_DIR" in err_shark
+    assert ALLOW_ISOLATED_CACHE_ENV in err_shark
+    assert resolve_cache_root(pkg) == shared
+    assert capsys.readouterr().err == ""
+
+
+def test_numba_cache_dir_equal_to_shared_emits_no_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Invariant: Setting NUMBA_CACHE_DIR or SHARK_NUMBA_CACHE_DIR to the shared processing_cache/numba_cache/ emits zero warning.
+    Tier: Tier 1 (parallel-safe, pure in-process stdlib, < 0.1 s, zero subprocess/LLVM load).
+    Budget: 1 thread, < 32 MB RAM.
+    """
+    pkg, shared = _make_fake_pkg_root(tmp_path / "repo_same")
+    monkeypatch.delenv(ALLOW_ISOLATED_CACHE_ENV, raising=False)
+    monkeypatch.delenv("SHARK_NUMBA_CACHE_DIR", raising=False)
+    monkeypatch.setenv("NUMBA_CACHE_DIR", str(shared))
+
+    assert resolve_cache_root(pkg) == shared
+    assert resolve_cache_root(pkg, str(shared)) == shared
+    assert capsys.readouterr().err == ""
+
+    monkeypatch.delenv("NUMBA_CACHE_DIR", raising=False)
+    monkeypatch.setenv("SHARK_NUMBA_CACHE_DIR", str(shared))
+    assert resolve_cache_root(pkg) == shared
+    assert capsys.readouterr().err == ""
+
+
+def test_custom_numba_cache_dir_honored_with_opt_in_and_no_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Invariant: Setting SHARK_ALLOW_ISOLATED_NUMBA_CACHE=1 honors custom NUMBA_CACHE_DIR and SHARK_NUMBA_CACHE_DIR with zero warning.
+    Tier: Tier 1 (parallel-safe, pure in-process stdlib, < 0.1 s, zero subprocess/LLVM load).
+    Budget: 1 thread, < 32 MB RAM.
+    """
+    pkg, _shared = _make_fake_pkg_root(tmp_path / "repo_allow")
+    custom_nb = (tmp_path / "allowed_nb_cache").resolve()
+    custom_shark = (tmp_path / "allowed_shark_cache").resolve()
+
+    monkeypatch.setenv("NUMBA_CACHE_DIR", str(custom_nb))
+    monkeypatch.setenv("SHARK_NUMBA_CACHE_DIR", str(custom_shark))
+    for opt_val in ("1", "true", "TRUE", "yes"):
+        monkeypatch.setenv(ALLOW_ISOLATED_CACHE_ENV, opt_val)
+        assert is_isolated_cache_allowed() is True
+        assert resolve_cache_root(pkg) == custom_nb
+        assert resolve_cache_root(pkg, str(custom_nb)) == custom_nb
+        assert capsys.readouterr().err == ""
+
+    monkeypatch.delenv("NUMBA_CACHE_DIR", raising=False)
+    monkeypatch.setenv(ALLOW_ISOLATED_CACHE_ENV, "1")
+    assert resolve_cache_root(pkg) == custom_shark
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("bad_val", ["0", "", "false", "FALSE", "no", "2"])
+def test_invalid_opt_in_values_still_block_custom_numba_cache_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    bad_val: str,
+) -> None:
+    """Invariant: Non-truthy or invalid SHARK_ALLOW_ISOLATED_NUMBA_CACHE values ('0', '', 'false', etc.) keep custom NUMBA_CACHE_DIR blocked.
+    Tier: Tier 1 (parallel-safe, pure in-process stdlib, < 0.1 s, zero subprocess/LLVM load).
+    Budget: 1 thread, < 32 MB RAM.
+    """
+    pkg, shared = _make_fake_pkg_root(tmp_path / "repo_invalid_opt")
+    custom_nb = tmp_path / f"blocked_{bad_val or 'empty'}"
+
+    monkeypatch.delenv("SHARK_NUMBA_CACHE_DIR", raising=False)
+    monkeypatch.setenv("NUMBA_CACHE_DIR", str(custom_nb))
+    monkeypatch.setenv(ALLOW_ISOLATED_CACHE_ENV, bad_val)
+
+    assert is_isolated_cache_allowed() is False
+    assert resolve_cache_root(pkg) == shared
+    err = capsys.readouterr().err
+    assert "NUMBA_CACHE_DIR" in err
+    assert ALLOW_ISOLATED_CACHE_ENV in err

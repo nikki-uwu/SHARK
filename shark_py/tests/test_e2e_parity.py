@@ -555,6 +555,7 @@ def test_warm_nbc_cache_two_subprocess_load(tmp_path: pathlib.Path) -> None:
     for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS", "TORCH_NUM_THREADS"):
         env[k] = "1"
     env["NUMBA_CACHE_DIR"] = str(cache_dir)
+    env["SHARK_ALLOW_ISOLATED_NUMBA_CACHE"] = "1"
     env["PYTHONPATH"] = str(proj_root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     probe_code = (
         "import json, sys, time, numpy as np\n"

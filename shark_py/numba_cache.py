@@ -21,6 +21,9 @@ _GRAPH_LOCK = threading.Lock()
 # where file_to_info[resolved_file_str] = (pkg_root, rel_dir_posix, trans_hash)
 _GRAPH_CACHE: dict[str, tuple[dict[str, str], dict[str, tuple[Path, str, str]]]] = {}
 _LOCATOR_CLASS: Any = None
+ALLOW_ISOLATED_CACHE_ENV = "SHARK_ALLOW_ISOLATED_NUMBA_CACHE"
+_WARNED_LOCK = threading.Lock()
+_WARNED_OVERRIDES: set[tuple[str, str]] = set()
 
 
 def _parse_bool_flag(val: Any, default: bool) -> int:
@@ -102,22 +105,64 @@ def resolve_host_repo_root(pkg_root: Path) -> Path:
     return outermost
 
 
+def is_isolated_cache_allowed() -> bool:
+    """Return True iff explicit opt-in ``SHARK_ALLOW_ISOLATED_NUMBA_CACHE`` is enabled."""
+    val = os.environ.get(ALLOW_ISOLATED_CACHE_ENV, "").strip().lower()
+    return val in ("1", "true", "yes")
+
+
+def _same_resolved_path(a: Path, b: Path) -> bool:
+    return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
+
+
+def _warn_ignored_override(env_name: str, requested: Path, shared_root: Path) -> None:
+    key = (env_name, os.path.normcase(str(requested)))
+    with _WARNED_LOCK:
+        if key in _WARNED_OVERRIDES:
+            return
+        _WARNED_OVERRIDES.add(key)
+    sys.stderr.write(
+        f"[shark_py.numba_cache] Ignoring custom {env_name}={requested} "
+        f"without {ALLOW_ISOLATED_CACHE_ENV}=1; using shared cache {shared_root} "
+        f"to avoid rebuilding from scratch. Set {ALLOW_ISOLATED_CACHE_ENV}=1 "
+        f"for isolated cache tests.\n"
+    )
+
+
 def resolve_cache_root(pkg_root: Path | None = None, numba_cache_dir: str = "") -> Path:
     """Resolve the active Numba cache root directory.
 
-    Priority:
+    Priority (custom overrides pointing away from the shared host cache require
+    explicit ``SHARK_ALLOW_ISOLATED_NUMBA_CACHE=1`` opt-in; otherwise they are
+    ignored with a one-time stderr warning and fall back to the shared cache):
       1. Explicit ``numba_cache_dir`` (or ``NUMBA_CACHE_DIR`` env var).
       2. Explicit ``SHARK_NUMBA_CACHE_DIR`` env var.
       3. Host-local ``<outermost_repo_root>/processing_cache/numba_cache``.
     """
-    nb_dir = (numba_cache_dir or os.environ.get("NUMBA_CACHE_DIR", "")).strip()
+    root = default_pkg_root() if pkg_root is None else pkg_root.resolve()
+    shared_root = (resolve_host_repo_root(root) / "processing_cache" / "numba_cache").resolve()
+
+    nb_dir = str(numba_cache_dir or "").strip() or os.environ.get("NUMBA_CACHE_DIR", "").strip()
     if nb_dir:
-        return Path(nb_dir).resolve()
+        nb_path = Path(nb_dir).resolve()
+        if _same_resolved_path(nb_path, shared_root):
+            return shared_root
+        if is_isolated_cache_allowed():
+            return nb_path
+        _warn_ignored_override("NUMBA_CACHE_DIR", nb_path, shared_root)
+        return shared_root
+
     env_override = os.environ.get("SHARK_NUMBA_CACHE_DIR", "").strip()
     if env_override:
-        return Path(env_override).resolve()
-    root = default_pkg_root() if pkg_root is None else pkg_root.resolve()
-    return resolve_host_repo_root(root) / "processing_cache" / "numba_cache"
+        env_path = Path(env_override).resolve()
+        if _same_resolved_path(env_path, shared_root):
+            return shared_root
+        if is_isolated_cache_allowed():
+            return env_path
+        _warn_ignored_override("SHARK_NUMBA_CACHE_DIR", env_path, shared_root)
+        return shared_root
+
+    return shared_root
 
 
 def invalidate_graph_cache(pkg_root: Path | None = None) -> None:
@@ -488,6 +533,7 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "ALLOW_ISOLATED_CACHE_ENV",
     "SharkTransitiveCacheLocator",
     "compute_module_transitive_hashes",
     "current_opt_profile",
@@ -496,6 +542,7 @@ __all__ = [
     "expected_nbi_path",
     "find_shark_pkg_root",
     "invalidate_graph_cache",
+    "is_isolated_cache_allowed",
     "is_replay_cache_warm",
     "lookup_shark_file_info",
     "prune_cache",
