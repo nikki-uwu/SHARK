@@ -272,23 +272,20 @@ def live_swap_ingest_njit(
         if imu_valid[k] != 0:
             if imu_pol_ok[k] == 0:
                 q_mask |= 1 << k
-                sq[qo] = 1.0; sq[qo + 1] = 0.0; sq[qo + 2] = 0.0; sq[qo + 3] = 0.0
-                sa[ao] = 0.0; sa[ao + 1] = 0.0; sa[ao + 2] = 0.0
-            else:
-                conn |= 1 << k
-                tk = int(imu_last_ns[k])
-                age_lim = int(np.float64(imu_hard_age_ms[k]) * 1_000_000.0)
-                if age_lim < _STALE_IMU_NS:
-                    age_lim = _STALE_IMU_NS
-                if tk == 0 or (now_ns - tk) <= age_lim:
-                    fresh |= 1 << k
-                sq[qo] = np.float64(imu_raw_q_wxyz[k, 0])
-                sq[qo + 1] = np.float64(imu_raw_q_wxyz[k, 1])
-                sq[qo + 2] = np.float64(imu_raw_q_wxyz[k, 2])
-                sq[qo + 3] = np.float64(imu_raw_q_wxyz[k, 3])
-                sa[ao] = np.float64(imu_ref_acc[k, 0])
-                sa[ao + 1] = np.float64(imu_ref_acc[k, 1])
-                sa[ao + 2] = np.float64(imu_ref_acc[k, 2])
+            conn |= 1 << k
+            tk = int(imu_last_ns[k])
+            age_lim = int(np.float64(imu_hard_age_ms[k]) * 1_000_000.0)
+            if age_lim < _STALE_IMU_NS:
+                age_lim = _STALE_IMU_NS
+            if tk == 0 or (now_ns - tk) <= age_lim:
+                fresh |= 1 << k
+            sq[qo] = np.float64(imu_raw_q_wxyz[k, 0])
+            sq[qo + 1] = np.float64(imu_raw_q_wxyz[k, 1])
+            sq[qo + 2] = np.float64(imu_raw_q_wxyz[k, 2])
+            sq[qo + 3] = np.float64(imu_raw_q_wxyz[k, 3])
+            sa[ao] = np.float64(imu_ref_acc[k, 0])
+            sa[ao + 1] = np.float64(imu_ref_acc[k, 1])
+            sa[ao + 2] = np.float64(imu_ref_acc[k, 2])
         else:
             sq[qo] = 1.0; sq[qo + 1] = 0.0; sq[qo + 2] = 0.0; sq[qo + 3] = 0.0
             sa[ao] = 0.0; sa[ao + 1] = 0.0; sa[ao + 2] = 0.0
@@ -323,7 +320,7 @@ def live_swap_snapshot_njit(
         return 0
     ts = (f64[SW_F64_LAST_INGEST_S] if i64[SW_I64_COUNT] > 0 else 0.0) if math.isnan(now_s) else now_s
     qm = int(i64[SW_I64_Q_MASK])
-    if (qm & _CORE_MASK_6T) != 0:
+    if (qm & (qm - 1)) != 0:
         u8[SW_U8_ACTIVE_ALERT] = np.uint8(0)
         u8[SW_U8_CLEAR_ALERT_PENDING] = np.uint8(1)
         f64[SW_F64_LAST_EVAL_S] = ts
@@ -581,23 +578,19 @@ class LiveSwapMonitor:
                 if tr is not None and hasattr(tr, "raw_rot"):
                     if tr.send_data and (not tr.is_external_6dof) and tr.is_imu and tr.has_rot and tr.has_acc and (not tr.is_internal) and (not tr.is_hmd):
                         iv[k] = 1
-                        if not tr.accel_polarity_trusted:
-                            ip[k] = 0
-                        else:
-                            ip[k] = 1; ins[k] = tr.last_data_tick_ns; iage[k] = float(tr.hard_packet_age_ms())
-                            qr = tr.raw_rot; ac = tr.get_reference_adjusted_accel(self._tmp_a3) if tr.allow_reset else tr.acc
-                            iq[k, 0], iq[k, 1], iq[k, 2], iq[k, 3] = qr[0], qr[1], qr[2], qr[3]
-                            ia[k, 0], ia[k, 1], ia[k, 2] = ac[0], ac[1], ac[2]
+                        ip[k] = 1 if tr.accel_polarity_trusted else 0
+                        ins[k] = tr.last_data_tick_ns; iage[k] = float(tr.hard_packet_age_ms())
+                        qr = tr.raw_rot; ac = tr.get_reference_adjusted_accel(self._tmp_a3) if tr.allow_reset else tr.acc
+                        iq[k, 0], iq[k, 1], iq[k, 2], iq[k, 3] = qr[0], qr[1], qr[2], qr[3]
+                        ia[k, 0], ia[k, 1], ia[k, 2] = ac[0], ac[1], ac[2]
                         continue
                 elif tr is not None and _is_live(tr) and (not _is_ext6(tr)) and _is_phys_imu_acc(tr):
                     iv[k] = 1
-                    if not getattr(tr, "accelPolarityTrusted", True):
-                        ip[k] = 0
-                    else:
-                        ip[k] = 1; ins[k] = int(getattr(tr, "lastDataTickNs", 0)); iage[k] = _hard_age_ms(tr)
-                        qr, ac = tr.getRawRotation(), tr.getAcceleration()
-                        iq[k, 0], iq[k, 1], iq[k, 2], iq[k, 3] = qr.w, qr.x, qr.y, qr.z
-                        ia[k, 0], ia[k, 1], ia[k, 2] = ac.x, ac.y, ac.z
+                    ip[k] = 1 if getattr(tr, "accelPolarityTrusted", True) else 0
+                    ins[k] = int(getattr(tr, "lastDataTickNs", 0)); iage[k] = _hard_age_ms(tr)
+                    qr, ac = tr.getRawRotation(), tr.getAcceleration()
+                    iq[k, 0], iq[k, 1], iq[k, 2], iq[k, 3] = qr.w, qr.x, qr.y, qr.z
+                    ia[k, 0], ia[k, 1], ia[k, 2] = ac.x, ac.y, ac.z
                     continue
                 iv[k] = 0; ip[k] = 0
             px, py, pz = _vec3_xyz(hd.pos if hasattr(hd, "pos") else hd.position)
@@ -647,8 +640,45 @@ class LiveSwapMonitor:
                 self._state_gen.set(ep)
             pacer.beginPass(ep)
         cand_alert, det, aborted = None, None, False
+        q_slot = -1
+        if qm != 0 and (qm & (qm - 1)) == 0:
+            for s in range(_NUM_IMUS):
+                if (qm & (1 << s)) != 0:
+                    q_slot = s
+                    break
+        q_bak_view = None
+        ea2_q = None
         try:
-            det = self._eval_soa(n, yf, ws, pacer, ep)
+            if q_slot >= 0:
+                ws.ensureFull(n)
+                bak_q = ws.polBackupSlotQ
+                ea2_q = st.eval_a[: n * 27].reshape(n, 27)
+                q_bak_view = bak_q[: n * 3].reshape(n, 3)
+                q_off = q_slot * 3
+                q_bak_view[:] = ea2_q[:, q_off : q_off + 3]
+                best_det = self._eval_soa(n, yf, ws, pacer, ep)
+                best_op = 0
+                best_sc = float(best_det.autoId.treeScore) if (best_det is not None and best_det.autoId.ok and math.isfinite(best_det.autoId.treeScore)) else -1e18
+                for op in (2, 1, 3):
+                    if pacer is not None and pacer.shouldAbort(self._state_gen):
+                        best_det = None
+                        break
+                    _apply_slot_rz_op_njit(n, q_slot, op, st.eval_q, bak_q, st.eval_a)
+                    alt_d = self._eval_soa(n, yf, ws, pacer, ep)
+                    if alt_d is None:
+                        best_det = None
+                        break
+                    if alt_d.autoId.ok and math.isfinite(alt_d.autoId.treeScore) and float(alt_d.autoId.treeScore) > best_sc + 0.15:
+                        best_sc = float(alt_d.autoId.treeScore)
+                        best_op = op
+                        best_det = alt_d
+                if best_op == 0:
+                    ea2_q[:, q_off : q_off + 3] = q_bak_view
+                else:
+                    _apply_slot_rz_op_njit(n, q_slot, best_op, st.eval_q, bak_q, st.eval_a)
+                det = best_det
+            else:
+                det = self._eval_soa(n, yf, ws, pacer, ep)
             aborted = pacer is not None and pacer.shouldAbort(self._state_gen)
             if det is not None and not aborted:
                 res = det.autoId
@@ -657,15 +687,18 @@ class LiveSwapMonitor:
                     has_lr, has_ua = any(c.roleA == 3 and c.roleB == 4 for c in cands), any(c.roleA == 7 and c.roleB == 8 for c in cands)
                     lr_f = res.snrLr >= self.SNR_LR_ALERT and res.wSignedCm < -self.W_SIGNED_ALERT_CM and has_lr
                     ua_f = res.snrUa >= self.SNR_UA_ALERT and res.wUaCm < -self.W_UA_ALERT_CM and has_ua
-                    tr_f = (det.bestTreeGap >= self.TREE_GAP_ALERT and det.bestNormResDrop >= self.NORM_RES_DROP_ALERT) or (det.bestTreeGap >= self.STRONG_TREE_GAP_ALERT and det.bestNormResDrop >= self.STRONG_NORM_RES_DROP_ALERT)
+                    eff_gap = float(cands[0].gapScore) if qm != 0 else float(det.bestTreeGap)
+                    tr_f = (eff_gap >= self.TREE_GAP_ALERT and det.bestNormResDrop >= self.NORM_RES_DROP_ALERT) or (eff_gap >= self.STRONG_TREE_GAP_ALERT and det.bestNormResDrop >= self.STRONG_NORM_RES_DROP_ALERT)
                     ha_f = has_ua and res.snrLr >= 12.0 and det.bestNormResDrop >= self.STRONG_NORM_RES_DROP_ALERT
                     hw_f = any(c.roleA == 0 and c.roleB == 1 and c.gapScore >= self.HIP_WAIST_GAP_ALERT for c in cands)
                     if lr_f or ua_f or tr_f or ha_f or hw_f:
                         pri = cands[0]; is_pol = self._is_explained_by_polarity(n, yf, ws, pacer, ep, det, pri, lr_f, ua_f)
                         aborted = pacer is not None and pacer.shouldAbort(self._state_gen)
                         if not (aborted or is_pol):
-                            cand_alert = SwapAlert(cands, pri, f"Possible tracker swap detected: {pri.label}", now_s, float(res.snrLr), float(res.wSignedCm), float(res.snrUa), float(res.wUaCm), float(det.bestTreeGap))
+                            cand_alert = SwapAlert(cands, pri, f"Possible tracker swap detected: {pri.label}", now_s, float(res.snrLr), float(res.wSignedCm), float(res.snrUa), float(res.wUaCm), eff_gap)
         finally:
+            if q_slot >= 0 and ea2_q is not None and q_bak_view is not None:
+                ea2_q[:, q_slot * 3 : q_slot * 3 + 3] = q_bak_view
             if pacer is not None: pacer.endPass()
         if not commit:
             return None if (det is None or aborted) else cand_alert

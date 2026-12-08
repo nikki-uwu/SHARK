@@ -19,6 +19,7 @@ from typing import Any, Callable, List, Optional, Sequence
 import numpy as np
 from numba import njit
 
+from shark_py.shark.blind_tracker_auto_id import defaultApplySwapsForCandidates
 from shark_py.shark.calib_unified_types import MAX_BODY_SLOTS, TOTAL_EDGE_SLOTS
 from shark_py.shark.ik_capture_buffer import IkCaptureBuffer, IkSkeletonCaptureHelper
 from shark_py.shark.ik_math import RAD_TO_DEG, is_finite_quat, is_finite_xyz
@@ -577,14 +578,15 @@ class FirstTimeSetupCalibrator:
                         else f"Low turn excitation (SNR_LR={snr_lr:.1f}): torso confident; take 2 steps or turn slightly to confirm L/R limbs."
                     )
                     self._last_summary = self._build_summary(skeleton, prop, pred_slots, mappings, swaps, snr_lr, lr_c, extra)
+                    orig_assigned_canon = np.where(self._initial_slots >= 0, seed_slots, -1).astype(np.int32)
                     self._pending_cal = pcal
                     self._pending_prop = prop
                     self._pending_blind_mode = True
                     self._pending_lr_confident = lr_c
                     self._pending_swaps = swaps
-                    self._pending_initial_canon_slots = seed_slots
+                    self._pending_initial_canon_slots = orig_assigned_canon
                     self._pending_predicted_slots = pred_slots
-                    self._pending_raw_slot_for_canonical = self._build_orig_slot_for_canonical(seed_slots, pred_slots)
+                    self._pending_raw_slot_for_canonical = self._build_orig_slot_for_canonical(orig_assigned_canon, pred_slots)
                     self._last_error = None
                     self._capture_state = SetupState.SOLVED
                     return self.snapshot(skeleton)
@@ -764,17 +766,19 @@ class FirstTimeSetupCalibrator:
                     if applyMounting and eff_prop.mountingAvailable:
                         eff_gam = getattr(eff_prop, "solvedStrapGamma", None)
                         if (eff_warm is not None and len(eff_warm) > 0) or eff_gam is not None:
-                            keep_mask = None
-                            if (not need_re_solve) and keep_assigned_unswapped:
-                                raw_arr = np.asarray(self._pending_raw_slot_for_canonical, dtype=np.int32).ravel()
-                                from shark_py.shark.otpe import ALL_EDGES as _OTPE_EDGES
-                                keep_mask = [
-                                    bool(
-                                        (0 <= int(ed.child) < raw_arr.size and int(raw_arr[int(ed.child)]) == int(ed.child))
-                                        and (int(ed.parent) < 0 or (0 <= int(ed.parent) < raw_arr.size and int(raw_arr[int(ed.parent)]) == int(ed.parent)))
-                                    )
-                                    for ed in _OTPE_EDGES
-                                ]
+                            q_mask = int(getattr(eff_prop, "accelPolarityQuarantinedMask", 0))
+                            from shark_py.shark.calib_mounting import ContinuousMountingCalibrator
+
+                            orig_for_keep = (
+                                self._build_orig_slot_for_canonical(self._pending_initial_canon_slots, target)
+                                if need_re_solve
+                                else self._pending_raw_slot_for_canonical
+                            )
+                            keep_mask = ContinuousMountingCalibrator.buildAllowKeepMask(
+                                orig_for_keep,
+                                rolesSwappedToCanonical=roles_swapped_to_can,
+                                accelPolarityQuarantinedMask=q_mask,
+                            )
                             fn_merge = getattr(trackerPositionEstimator, "merge_warm_start_per_edge_guarded", getattr(trackerPositionEstimator, "mergeWarmStartPerEdgeGuarded", None))
                             if fn_merge is not None and eff_gam is not None:
                                 fn_merge(
@@ -1272,7 +1276,11 @@ class FirstTimeSetupCalibrator:
             len(swaps) > 0,
             float(snr_lr),
             bool(lr_c),
-            float(snr_lr) >= self.SNR_LR_CONFIDENT,
+            defaultApplySwapsForCandidates(
+                swaps,
+                float(snr_lr),
+                hasUnassigned=(len(unass) > 0),
+            ),
             swaps,
             list(prop.diffs),
         )

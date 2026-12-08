@@ -442,6 +442,20 @@ def spine_reset_all_njit(sp: SpineState) -> None:
 
 
 @njit(nogil=True, cache=True)
+def spine_hold_inactive_njit(sp: SpineState) -> None:
+    if (
+        sp.u8[SP_U8_IS_ACTIVE] != 0
+        or sp.buf[SP_BUF_W_SM] != 0.0
+        or sp.ist[SP_IST_LAST_NS] != 0
+        or sp.ist[SP_IST_VEL_INIT] != 0
+    ):
+        spine_reset_njit(sp)
+    else:
+        sp.u8[SP_U8_IS_ACTIVE] = 0
+        sp.u8[SP_U8_DID_MODIFY_BONES] = 0
+
+
+@njit(nogil=True, cache=True)
 def _sync_upper_chest_arms_njit(
     bone_local_rot: np.ndarray,
     bone_rot_offset: np.ndarray,
@@ -537,8 +551,11 @@ def spine_update_njit(
     arm_trk_mask: int,
 ) -> bool:
     sp.u8[SP_U8_DID_MODIFY_BONES] = 0
-    if sp.u8[SP_U8_ENABLED] == 0 or sp.u8[SP_U8_PAUSED_AUTO_BONE] != 0 or pause_tracking or is_hmd_lost or (not has_required):
+    if sp.u8[SP_U8_ENABLED] == 0 or sp.u8[SP_U8_PAUSED_AUTO_BONE] != 0 or pause_tracking:
         sp.u8[SP_U8_IS_ACTIVE] = 0
+        return False
+    if is_hmd_lost or (not has_required):
+        spine_hold_inactive_njit(sp)
         return False
     ph0, ph1, ph2 = p_hmd3[0], p_hmd3[1], p_hmd3[2]
     qh0, qh1, qh2, qh3 = q_hmd4[0], q_hmd4[1], q_hmd4[2], q_hmd4[3]
@@ -627,7 +644,7 @@ def spine_update_njit(
                 sp.deltas_f64[i] = 0.0
                 sp.deltas[i] = np.float32(0.0)
             return False
-    if has_waist_t:
+    if has_hip_t and has_waist_t:
         w2, x2, y2, z2 = qnorm_s(qb[3, 0], qb[3, 1], qb[3, 2], qb[3, 3])
     else:
         w2, x2, y2, z2 = _slerp_s(qt[1, 0], qt[1, 1], qt[1, 2], qt[1, 3], qt[0, 0], qt[0, 1], qt[0, 2], qt[0, 3], 0.06 + 0.35 * w_c)
@@ -842,19 +859,25 @@ class AnalyticalSmoothSpine:
             return False
         rg = getattr(skel.ik_heading_manager, "hmd_recenter_guard", None) if skel.ik_heading_manager is not None else None
         is_lost = rg is not None and bool(rg.is_hmd_lost)
-        if sp.u8[SP_U8_ENABLED] == 0 or sp.u8[SP_U8_PAUSED_AUTO_BONE] != 0 or skel.pause_tracking or is_lost:
+        is_stab = rg is not None and bool(getattr(rg, "is_stabilizing", getattr(rg, "isStabilizing", False)))
+        if sp.u8[SP_U8_ENABLED] == 0 or sp.u8[SP_U8_PAUSED_AUTO_BONE] != 0 or skel.pause_tracking:
             sp.u8[SP_U8_IS_ACTIVE] = 0
             return False
+        if is_lost or is_stab:
+            spine_hold_inactive_njit(sp)
+            return False
         pt = skel.pos_trackers
-        hd, hi, wa_t, ch_t, uch_t = pt[1], pt[6], pt[5], pt[4], pt[3]
+        _live = lambda t: t if (t is not None and bool(t.send_data)) else None
+        hd, hi, wa_t, ch_t, uch_t, nk_t = _live(pt[1]), _live(pt[6]), _live(pt[5]), _live(pt[4]), _live(pt[3]), _live(pt[2])
         pelvis, waist, chest = (hi or wa_t), (wa_t or hi), (ch_t or uch_t)
+        l_th, r_th, l_sh, r_sh = _live(pt[7]), _live(pt[8]), _live(pt[9]), _live(pt[10])
         has_req = (
             hd is not None and hd.has_pos and hd.has_rot
             and pelvis is not None and waist is not None and chest is not None
-            and pt[7] is not None and pt[8] is not None and pt[9] is not None and pt[10] is not None
+            and l_th is not None and r_th is not None and l_sh is not None and r_sh is not None
         )
         if not has_req:
-            sp.u8[SP_U8_IS_ACTIVE] = 0
+            spine_hold_inactive_njit(sp)
             return False
         ah = self.auto_heading_provider() if self.auto_heading_provider is not None else None
         pg = self.disturbance_filter_provider() if self.disturbance_filter_provider is not None else None
@@ -872,7 +895,7 @@ class AnalyticalSmoothSpine:
         fn_yc = (getattr(om, "get_yaw_comp_rad", None) or getattr(om, "getYawCompRad", None)) if om is not None else None
         k9_mask = 0
         qb7, k9q7, ahy7 = self._qb7, self._k9q7, self._ahy7
-        for idx, (tr, slot) in enumerate(((pelvis, 0), (waist, w_slot), (chest, 2), (pt[7], 3), (pt[8], 4), (pt[9], 5), (pt[10], 6))):
+        for idx, (tr, slot) in enumerate(((pelvis, 0), (waist, w_slot), (chest, 2), (l_th, 3), (r_th, 4), (l_sh, 5), (r_sh, 6))):
             if fn_d is not None and fn_d(slot):
                 k9_mask |= 1 << slot
                 fn_c(slot, k9q7[slot])
@@ -899,8 +922,8 @@ class AnalyticalSmoothSpine:
         t0 = time.perf_counter_ns()
         enforce_c = bool(skel.toggles[10])
         modified = bool(spine_update_njit(
-            sp, t_ns, bool(skel.pause_tracking), is_lost, True,
-            hi is not None, wa_t is not None, pt[2] is not None, (uch_t is not None and ch_t is not None),
+            sp, t_ns, bool(skel.pause_tracking), False, True,
+            hi is not None, wa_t is not None, nk_t is not None, (uch_t is not None and ch_t is not None),
             ph, qh, qb7, k9_mask, k9q7, ahy7, off_head, fb_y,
             skel.bone_len, skel.bone_local_rot, skel.bone_rot_offset, skel.bone_global_rot,
             skel.bone_head_pos, skel.bone_tail_pos, skel.bone_local_pos,
@@ -948,6 +971,7 @@ __all__ = [
     "smoothstep",
     "softplus",
     "solve_m2c_cosserat_njit",
+    "spine_hold_inactive_njit",
     "spine_reset_all_njit",
     "spine_reset_njit",
     "spine_update_njit",

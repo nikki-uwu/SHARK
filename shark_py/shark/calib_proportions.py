@@ -154,6 +154,10 @@ class CalibrationProposal:
     mountGamma: Optional[Dict[str, float]] = None
     mountSigmaDeg: Optional[Dict[str, float]] = None
     verifiedRoleSlots: Optional[List[int]] = None
+    swapDetected: bool = False
+    swapCount: int = 0
+    defaultApplySwaps: bool = False
+    accelPolarityQuarantinedMask: int = 0
 
     @property
     def hmd_height_cm(self) -> float: return self.hmdHeightCm
@@ -1195,6 +1199,12 @@ class PhysicsProportionsCalibrator:
             parts_msg.append(f", llGamma={float(res.bone_gamma[BONE_LOWER_LEG]):.2f})")
             summary_msg = "".join(parts_msg)
 
+            from shark_py.shark.blind_tracker_auto_id import defaultApplySwapsForCandidates
+
+            sw_cands = list(res.swap_candidates)
+            sw_snr = float(res.swap_snr_lr)
+            sw_lrc = bool(res.swap_lr_confident)
+            sw_def = defaultApplySwapsForCandidates(sw_cands, sw_snr, hasUnassigned=False)
             prop = CalibrationProposal(
                 ok=True,
                 message=summary_msg,
@@ -1221,9 +1231,9 @@ class PhysicsProportionsCalibrator:
                 proposedMeters=proposed_map,
                 solvedStrapWarmStart=res.strap_warm_start,
                 solvedStrapGamma=np.array(res.strap_gamma, dtype=np.float64, copy=True),
-                swapCandidates=list(res.swap_candidates),
-                swapSnrLr=float(res.swap_snr_lr),
-                swapLrConfident=bool(res.swap_lr_confident),
+                swapCandidates=sw_cands,
+                swapSnrLr=sw_snr,
+                swapLrConfident=sw_lrc,
                 boneGamma=bone_gamma_map,
                 boneSigmaCm=bone_sigma_cm_map,
                 rawFloorOffsetM=float(res.raw_floor_offset_m),
@@ -1233,6 +1243,10 @@ class PhysicsProportionsCalibrator:
                 mountGamma=mount_gamma_map,
                 mountSigmaDeg=mount_sigma_deg_map,
                 verifiedRoleSlots=[int(v) for v in res.predicted_slots.tolist()],
+                swapDetected=len(sw_cands) > 0,
+                swapCount=len(sw_cands),
+                defaultApplySwaps=sw_def,
+                accelPolarityQuarantinedMask=int(res.accel_polarity_quarantined_mask),
             )
             self._pendingMountingOutcome = mount_outcome
             self._lastCanonicalStrapWarmStart = res.strap_warm_start
@@ -1311,11 +1325,22 @@ class PhysicsProportionsCalibrator:
 
     get_last_raw_slot_for_canonical = getLastRawSlotForCanonical
 
+    def getLastAccelPolarityQuarantinedMask(self) -> int:
+        with self._lock:
+            if self._pendingMountingOutcome is not None:
+                return int(getattr(self._pendingMountingOutcome, "accelPolarityQuarantinedMask", 0))
+            if self.lastProposal is not None:
+                return int(getattr(self.lastProposal, "accelPolarityQuarantinedMask", 0))
+            return 0
+
+    get_last_accel_polarity_quarantined_mask = getLastAccelPolarityQuarantinedMask
+
     def applyLastProposal(
         self,
         target: Any,
         applyMounting: bool = True,
         rolesSwappedToCanonical: bool = False,
+        applySwaps: bool = False,
     ) -> bool:
         with self._lock:
             prop = self.lastProposal
@@ -1345,15 +1370,33 @@ class PhysicsProportionsCalibrator:
             raw_map = getattr(mnt, "rawSlotForCanonical", None) if mnt is not None else None
             if raw_map is None:
                 raw_map = self._lastRawSlotForCanonical
-            if (not rolesSwappedToCanonical) and prop.solvedStrapWarmStart is not None:
+
+            eff_swapped = bool(rolesSwappedToCanonical)
+            updated_prop = prop
+            if applySwaps and (not eff_swapped) and skel is not None and prop.swapCandidates:
+                from shark_py.shark.calib_mounting import ContinuousMountingCalibrator
+
+                if ContinuousMountingCalibrator.applyCanonicalRolePermutationToSkeleton(skel, raw_map):
+                    eff_swapped = True
+                    self._lastRawSlotForCanonical = np.arange(self.MAX_SLOTS, dtype=np.int32)
+                    updated_prop = replace(
+                        prop,
+                        swapCandidates=[],
+                        swapDetected=False,
+                        swapCount=0,
+                        defaultApplySwaps=False,
+                    )
+                    self.lastProposal = updated_prop
+
+            if (not eff_swapped) and updated_prop.solvedStrapWarmStart is not None:
                 from shark_py.shark.calib_mounting import ContinuousMountingCalibrator
 
                 filtered_ws = ContinuousMountingCalibrator.filterStrapWarmStartForUnswapped(
-                    prop.solvedStrapWarmStart,
+                    updated_prop.solvedStrapWarmStart,
                     raw_map,
                 )
-                if filtered_ws is not prop.solvedStrapWarmStart:
-                    self.lastProposal = replace(prop, solvedStrapWarmStart=filtered_ws)
+                if filtered_ws is not updated_prop.solvedStrapWarmStart:
+                    self.lastProposal = replace(updated_prop, solvedStrapWarmStart=filtered_ws)
 
             if skel is not None:
                 if applyMounting and mnt is not None and mnt.valid:
@@ -1363,7 +1406,7 @@ class PhysicsProportionsCalibrator:
                         mnt,
                         skel,
                         resetSource="PhysicsProportionsV2",
-                        rolesSwappedToCanonical=rolesSwappedToCanonical,
+                        rolesSwappedToCanonical=eff_swapped,
                     )
                 else:
                     loc = getattr(skel, "localizer", None)

@@ -71,6 +71,7 @@ from shark_py.shark.analytical_smooth_spine import (
     SP_U8_IS_ACTIVE as _SP_U_ACT,
     SP_U8_PAUSED_AUTO_BONE as _SP_U_PAUSED,
     SpineState,
+    spine_hold_inactive_njit as _spine_hold_inactive_njit,
     spine_update_njit as _spine_update_njit,
 )
 from shark_py.shark.hmd_recenter_guard import (
@@ -1222,61 +1223,100 @@ def _step_spine_pose_njit(
     skel: SkeletonState, trk: TrackerSoA, sp: SpineState, k9, om, now_ns: int, enforce_c: bool,
     is_lost: bool, off_head: bool, standing: float, ah_live: bool, applied_rad: np.ndarray,
 ) -> None:
-    if sp.u8[_SP_U_EN] != 0 and sp.u8[_SP_U_PAUSED] == 0 and not is_lost:
-        pm = skel.pos_slot_map
-        hw = skel.u8[_SK_U_SEP_W] != 0
-        qb7 = sp.input_quats
-        eff_rad = np.empty(7, dtype=np.float64)
-        om_en = om.u8[_OM_U_EN] != 0
-        k9_dm = 0
-        for idx in range(7):
-            sl = 0 if (idx == 1 and not hw) else idx
-            if k9.u8[_K9_U_EN] != 0 and _k9_is_damped_s(k9, sl):
-                k9_dm |= 1 << sl
-            qb7[idx, 0] = trk.rot[sl, 0]; qb7[idx, 1] = trk.rot[sl, 1]
-            qb7[idx, 2] = trk.rot[sl, 2]; qb7[idx, 3] = trk.rot[sl, 3]
-            v = applied_rad[sl] if ah_live else 0.0
-            if om_en and om.si[sl, _OM_SI_OPT] == 0:
-                yc = om.sf[sl, _OM_SF_YAW_COMP]
-                if abs(yc) > 1e-5:
-                    v += yc
-            eff_rad[idx] = v
-        arm_m = (
-            (1 if pm[19] >= 0 else 0)
-            | (2 if pm[15] >= 0 else 0)
-            | (4 if pm[13] >= 0 else 0)
-            | (8 if pm[17] >= 0 else 0)
-            | (16 if pm[20] >= 0 else 0)
-            | (32 if pm[16] >= 0 else 0)
-            | (64 if pm[14] >= 0 else 0)
-            | (128 if pm[18] >= 0 else 0)
-            | (256 if skel.u8[_SK_U_LCTRL] != 0 else 0)
-            | (512 if skel.u8[_SK_U_RCTRL] != 0 else 0)
-        )
-        has_hip_t = pm[6] >= 0
-        has_waist_t = pm[5] >= 0
-        ded_nk = pm[2] >= 0
-        ded_uc = (pm[3] >= 0) and (pm[4] >= 0)
-        pre_sp_s = skel.u8[_SK_U_PRE_SP] != 0
-        pre_arm_m = int(skel.i64[_SK_I_PRE_ARM])
-        n_head_b = int(skel.i64[_SK_I_NHEAD])
-        mod = _spine_update_njit(
-            sp, now_ns, False, False, True,
-            has_hip_t, has_waist_t, ded_nk, ded_uc,
-            trk.pos[_SL_HEAD], trk.rot[_SL_HEAD], qb7, k9_dm, k9.eff_q, eff_rad,
-            off_head, standing,
-            skel.bone_len, skel.bone_local_rot, skel.bone_rot_offset, skel.bone_global_rot,
-            skel.bone_head, skel.bone_tail, skel.bone_local_pos,
-            skel.bone_order, n_head_b, skel.bone_parent, skel.bone_attach,
-            skel.pre_spine_rot, skel.pre_arm_rot, enforce_c,
-            pre_sp_s, pre_arm_m, arm_m,
-        )
-        if mod and enforce_c:
-            skel.u8[_SK_U_PRE_SP] = np.uint8(0)
-            skel.i64[_SK_I_PRE_ARM] = 0
-            _skel_apply_constraints_njit(skel, False)
-    else:
+    if sp.u8[_SP_U_EN] == 0 or sp.u8[_SP_U_PAUSED] != 0:
         sp.u8[_SP_U_ACT] = np.uint8(0)
+        return
+    if is_lost:
+        _spine_hold_inactive_njit(sp)
+        return
+    pm = skel.pos_slot_map
+    hd_ok = (int(trk.flags[_SL_HEAD]) & (_TF_SEND | _TF_POS | _TF_ROT)) == (_TF_SEND | _TF_POS | _TF_ROT)
+    hi_sl = int(pm[6])
+    if hi_sl >= 0 and (int(trk.flags[hi_sl]) & _TF_SEND) == 0:
+        hi_sl = -1
+    wa_sl = int(pm[5])
+    if wa_sl >= 0 and (int(trk.flags[wa_sl]) & _TF_SEND) == 0:
+        wa_sl = -1
+    ch_sl = int(pm[4])
+    if ch_sl >= 0 and (int(trk.flags[ch_sl]) & _TF_SEND) == 0:
+        ch_sl = -1
+    uch_sl = int(pm[3])
+    if uch_sl >= 0 and (int(trk.flags[uch_sl]) & _TF_SEND) == 0:
+        uch_sl = -1
+    nk_sl = int(pm[2])
+    if nk_sl >= 0 and (int(trk.flags[nk_sl]) & _TF_SEND) == 0:
+        nk_sl = -1
+    pel_sl = hi_sl if hi_sl >= 0 else wa_sl
+    w_eff_sl = wa_sl if wa_sl >= 0 else pel_sl
+    ch_eff_sl = ch_sl if ch_sl >= 0 else uch_sl
+    lth_sl = int(pm[7])
+    if lth_sl >= 0 and (int(trk.flags[lth_sl]) & _TF_SEND) == 0:
+        lth_sl = -1
+    rth_sl = int(pm[8])
+    if rth_sl >= 0 and (int(trk.flags[rth_sl]) & _TF_SEND) == 0:
+        rth_sl = -1
+    lsh_sl = int(pm[9])
+    if lsh_sl >= 0 and (int(trk.flags[lsh_sl]) & _TF_SEND) == 0:
+        lsh_sl = -1
+    rsh_sl = int(pm[10])
+    if rsh_sl >= 0 and (int(trk.flags[rsh_sl]) & _TF_SEND) == 0:
+        rsh_sl = -1
+    if (not hd_ok) or pel_sl < 0 or w_eff_sl < 0 or ch_eff_sl < 0 or lth_sl < 0 or rth_sl < 0 or lsh_sl < 0 or rsh_sl < 0:
+        _spine_hold_inactive_njit(sp)
+        return
+    hw = (hi_sl >= 0) and (wa_sl >= 0)
+    qb7 = sp.input_quats
+    eff_rad = np.empty(7, dtype=np.float64)
+    om_en = om.u8[_OM_U_EN] != 0
+    k9_dm = 0
+    src_slots = (pel_sl, w_eff_sl, ch_eff_sl, lth_sl, rth_sl, lsh_sl, rsh_sl)
+    for idx in range(7):
+        sl = 0 if (idx == 1 and not hw) else idx
+        src = src_slots[idx]
+        if k9.u8[_K9_U_EN] != 0 and _k9_is_damped_s(k9, sl):
+            k9_dm |= 1 << sl
+        qb7[idx, 0] = trk.rot[src, 0]; qb7[idx, 1] = trk.rot[src, 1]
+        qb7[idx, 2] = trk.rot[src, 2]; qb7[idx, 3] = trk.rot[src, 3]
+        v = applied_rad[sl] if ah_live else 0.0
+        if om_en and om.si[sl, _OM_SI_OPT] == 0:
+            yc = om.sf[sl, _OM_SF_YAW_COMP]
+            if abs(yc) > 1e-5:
+                v += yc
+        eff_rad[idx] = v
+    arm_m = (
+        (1 if pm[19] >= 0 else 0)
+        | (2 if pm[15] >= 0 else 0)
+        | (4 if pm[13] >= 0 else 0)
+        | (8 if pm[17] >= 0 else 0)
+        | (16 if pm[20] >= 0 else 0)
+        | (32 if pm[16] >= 0 else 0)
+        | (64 if pm[14] >= 0 else 0)
+        | (128 if pm[18] >= 0 else 0)
+        | (256 if skel.u8[_SK_U_LCTRL] != 0 else 0)
+        | (512 if skel.u8[_SK_U_RCTRL] != 0 else 0)
+    )
+    has_hip_t = hi_sl >= 0
+    has_waist_t = wa_sl >= 0
+    ded_nk = nk_sl >= 0
+    ded_uc = (uch_sl >= 0) and (ch_sl >= 0)
+    pre_sp_s = skel.u8[_SK_U_PRE_SP] != 0
+    pre_arm_m = int(skel.i64[_SK_I_PRE_ARM])
+    n_head_b = int(skel.i64[_SK_I_NHEAD])
+    mod = _spine_update_njit(
+        sp, now_ns, False, False, True,
+        has_hip_t, has_waist_t, ded_nk, ded_uc,
+        trk.pos[_SL_HEAD], trk.rot[_SL_HEAD], qb7, k9_dm, k9.eff_q, eff_rad,
+        off_head, standing,
+        skel.bone_len, skel.bone_local_rot, skel.bone_rot_offset, skel.bone_global_rot,
+        skel.bone_head, skel.bone_tail, skel.bone_local_pos,
+        skel.bone_order, n_head_b, skel.bone_parent, skel.bone_attach,
+        skel.pre_spine_rot, skel.pre_arm_rot, enforce_c,
+        pre_sp_s, pre_arm_m, arm_m,
+    )
+    if mod and enforce_c:
+        skel.u8[_SK_U_PRE_SP] = np.uint8(0)
+        skel.i64[_SK_I_PRE_ARM] = 0
+        _skel_apply_constraints_njit(skel, False)
 
 
 @_njit(nogil=True, cache=True)
@@ -1778,7 +1818,7 @@ def step_chunk_njit(
         run_i64[RUN_I_SKEL_CALLS] += 1
         if not pause_trk:
             _step_spine_pose_njit(
-                skel, trk, sp, k9, om, now_ns, enforce_c, hrg.u8[_HRG_U_LOST] != 0,
+                skel, trk, sp, k9, om, now_ns, enforce_c, stab or (hrg.u8[_HRG_U_LOST] != 0),
                 ahr.u8[_AHR_U_OFF_H] != 0, ahr.stand_st[0], ah_live, ahr.applied_rad,
             )
         run_i64[RUN_I_SPINE_CALLS] += 1

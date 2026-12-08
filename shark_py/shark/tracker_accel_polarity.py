@@ -16,6 +16,14 @@ from shark_py.slimevr.tracker import NUM_IMUS, O24_COUNT, O24_PERM, O24_SIGN, Tr
 O24_IDENTITY, O24_RZ_90, O24_RZ_180, O24_RZ_270 = 0, 1, 2, 3
 STAGE_MONITORING, STAGE_QUARANTINED, STAGE_CONFIRMED, STAGE_UNRESOLVABLE = 0, 1, 2, 3
 MIN_DT_NS, MAX_DT_S, SVF_WARMUP_S = 19_000_000, 0.25, 0.60
+STAGE1_MIN_MAG_SENS = 0.20
+STAGE1_MIN_MAG_RATIO = 0.25
+STAGE2_MIN_EXC = 0.20
+STAGE2_MIN_EXC2 = STAGE2_MIN_EXC * STAGE2_MIN_EXC
+STAGE2_HMD_MIN_EXC = 0.35
+STAGE2_RATIO_MIN, STAGE2_RATIO_MAX = 0.40, 2.50
+STAGE2_REPROBE_COOLDOWN_S = 10.0
+SF_S2_RETRY_AFTER_S: int = 77
 WC, HP_WC = 2.0 * math.pi * 3.0, 2.0 * math.pi * 0.30
 WC2 = WC * WC
 
@@ -63,7 +71,7 @@ class AccelPolarityState(NamedTuple):
     hsvf: np.ndarray         # (14, 3) float64: HMD + Stage-2 SVF buffers
     ssvf: np.ndarray         # (9, 7, 21) float64: per-slot SVF buffers
     si: np.ndarray           # (9, 13) int64: per-slot integer state
-    sf: np.ndarray           # (9, 77) float64: per-slot float accumulators
+    sf: np.ndarray           # (9, 78) float64: per-slot float accumulators + [77]=s2_retry_after_s
     p1c: np.ndarray          # (9, 4) int64: Stage-1 peer sample counts
     p1f: np.ndarray          # (9, 4, 13) float64: Stage-1 peer accumulators
     s2f: np.ndarray          # (5, 7) float64: Stage-2 accumulators
@@ -87,7 +95,7 @@ def make_accel_polarity_state(enabled: bool = True) -> AccelPolarityState:
     ssvf = np.zeros((9, 7, 21), dtype=np.float64)
     si = np.zeros((9, 13), dtype=np.int64)
     si[:, 3] = 1
-    sf = np.zeros((9, 77), dtype=np.float64)
+    sf = np.zeros((9, 78), dtype=np.float64)
     sf[:, 0:2] = SVF_WARMUP_S
     sf[:, 2:4] = math.nan
     sf[:, 6] = -1e9
@@ -216,6 +224,12 @@ def _sync_s2(gi: np.ndarray, gf: np.ndarray, si: np.ndarray, sf: np.ndarray, s2f
             r = sf[j, 2] if math.isfinite(sf[j, 2]) else 0.0
             if r < br0:
                 br0, best = r, j
+    if pick and best < 0:
+        sim_t, bt = gf[AP_F64_SIM_TIME_S], math.inf
+        for j in range(9):
+            if si[j, 2] == STAGE_UNRESOLVABLE and si[j, 1] > 0 and sim_t >= sf[j, SF_S2_RETRY_AFTER_S]:
+                if sf[j, SF_S2_RETRY_AFTER_S] < bt:
+                    bt, best = sf[j, SF_S2_RETRY_AFTER_S], j
     gi[AP_I64_TRUSTED_MASK] = m
     if pick:
         gi[AP_I64_ACTIVE_S2_SLOT] = best
@@ -284,7 +298,7 @@ def _eval_gates(awm: int, gf: np.ndarray, gi: np.ndarray, si: np.ndarray, sf: np
         if mn >= 50:
             mh, ms = sf[j, 9] / mn, sf[j, 10] / mn
             vh, vs = sf[j, 11] - mn * mh * mh, sf[j, 12] - mn * ms * ms
-            if vh > 1e-12 and vs > 1e-12:
+            if vh > 1e-12 and vs > 1e-12 and ms >= STAGE1_MIN_MAG_SENS and ms >= STAGE1_MIN_MAG_RATIO * mh:
                 mc = (sf[j, 13] - mn * mh * ms) / math.sqrt(vh * vs)
                 mag_ok = math.isfinite(mc) and clamp(mc, -1.0, 1.0) >= 0.35
         if mag_ok:
@@ -343,7 +357,14 @@ def _eval_gates(awm: int, gf: np.ndarray, gi: np.ndarray, si: np.ndarray, sf: np
         si[j, 2], si[j, 1], si[j, 3], sf[j, 3] = STAGE_QUARANTINED, pc[i], 0, prb[i]
         changed |= 1 << j
     if n_peel > 0:
-        _sync_s2(gi, gf, si, sf, s2f, pol_op, stage, gi[AP_I64_ACTIVE_S2_SLOT] < 0)
+        cur_s2 = int(gi[AP_I64_ACTIVE_S2_SLOT])
+        _sync_s2(gi, gf, si, sf, s2f, pol_op, stage, cur_s2 < 0 or si[cur_s2, 2] == STAGE_UNRESOLVABLE)
+    elif gi[AP_I64_ACTIVE_S2_SLOT] < 0:
+        sim_t = gf[AP_F64_SIM_TIME_S]
+        for j in range(9):
+            if si[j, 2] == STAGE_UNRESOLVABLE and si[j, 1] > 0 and sim_t >= sf[j, SF_S2_RETRY_AFTER_S]:
+                _sync_s2(gi, gf, si, sf, s2f, pol_op, stage, True)
+                break
     if gi[AP_I64_ACTIVE_S2_SLOT] >= 0:
         s2, any_h = int(gi[AP_I64_ACTIVE_S2_SLOT]), False
         for pi in range(4):
@@ -368,10 +389,12 @@ def _eval_gates(awm: int, gf: np.ndarray, gi: np.ndarray, si: np.ndarray, sf: np
             if b_pi >= 0 and b_r0 >= 0.55 and b_rms0 < b_rmsc:
                 si[s2, 0] = si[s2, 1] = 0
                 si[s2, 3], si[s2, 2] = 1, STAGE_MONITORING
+                sf[s2, SF_S2_RETRY_AFTER_S] = 0.0
                 _clear_s1(s2, si, sf, p1c, p1f)
                 changed |= 1 << s2
             else:
                 si[s2, 0], si[s2, 3], si[s2, 2] = 0, 0, STAGE_UNRESOLVABLE
+                sf[s2, SF_S2_RETRY_AFTER_S] = gf[AP_F64_SIM_TIME_S] + STAGE2_REPROBE_COOLDOWN_S
             _sync_s2(gi, gf, si, sf, s2f, pol_op, stage, True)
     return changed
 
@@ -564,6 +587,7 @@ def _polarity_ingest_core(
             elif h_calm:
                 j0, jc = ssvf[s2, 6, 12:15] + ssvf[s2, 6, 18:21], hsvf[13]
                 nj0, njc = float(np.dot(j0, j0)), float(np.dot(jc, jc))
+                nj = nj0 if nj0 >= njc else njc
                 for pi in range(5):
                     if pi < 4:
                         p = int(PEER_NEIGHBORS[s2, pi])
@@ -573,10 +597,18 @@ def _polarity_ingest_core(
                         nps = float(np.dot(pv, pv))
                         if nps < 0.25 and abs(ay_h) <= 0.35:
                             continue
-                    elif m_h < 0.35:
-                        continue
+                        if nps < STAGE2_MIN_EXC2 or nj < STAGE2_MIN_EXC2:
+                            continue
+                        ratio = math.sqrt(nj / nps)
+                        if ratio < STAGE2_RATIO_MIN or ratio > STAGE2_RATIO_MAX:
+                            continue
                     else:
+                        if m_h < STAGE2_HMD_MIN_EXC or nj < STAGE2_MIN_EXC2:
+                            continue
                         pv, nps = hsvf[6], m_h * m_h
+                        ratio = math.sqrt(nj / nps)
+                        if ratio < STAGE2_RATIO_MIN or ratio > STAGE2_RATIO_MAX:
+                            continue
                     d0, dc = j0 - pv, jc - pv
                     gi[6 + pi] += 1
                     s2f[pi, 0] += float(np.dot(j0, pv))
@@ -654,6 +686,9 @@ def accel_polarity_pause_njit(ap: AccelPolarityState) -> None:
 @njit(nogil=True, cache=True)
 def accel_polarity_full_reset_njit(ap: AccelPolarityState) -> None:
     accel_polarity_pause_njit(ap)
+    for j in range(9):
+        if ap.si[j, 2] == STAGE_UNRESOLVABLE:
+            ap.sf[j, SF_S2_RETRY_AFTER_S] = ap.f64[AP_F64_SIM_TIME_S]
     if ap.i64[AP_I64_ACTIVE_S2_SLOT] >= 0:
         ap.i64[AP_I64_S2_SVF_INIT] = 0
         ap.f64[AP_F64_S2_WARMUP_S] = SVF_WARMUP_S
@@ -700,6 +735,7 @@ def accel_polarity_rebind_slot_njit(ap: AccelPolarityState, j: int, is_none: boo
     ap.sf[j, 1] = SVF_WARMUP_S
     ap.sf[j, 2] = math.nan
     ap.sf[j, 3] = math.nan
+    ap.sf[j, SF_S2_RETRY_AFTER_S] = 0.0
     sync_bit = 0
     if p_chg and (not is_none):
         ap.si[j, 0] = 0

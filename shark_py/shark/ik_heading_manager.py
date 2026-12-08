@@ -549,7 +549,7 @@ class IkHeadingManager:
             lc += int(use_l)
         return out, lc > 0
 
-    def handle_proportions_action(self, action: str, apply_mounting: bool = True) -> IkStatusSnapshot:
+    def handle_proportions_action(self, action: str, apply_mounting: bool = True, apply_swaps: bool = False) -> IkStatusSnapshot:
         act = action.lower()
         if act == "start": self._cancel_other_calibs("proportions"); self.set_paused_for_auto_bone(True); _cm(self.proportions, ("start_capture", "startCapture")); self._start_calib_rec("proportions")
         elif act == "stop":
@@ -560,11 +560,14 @@ class IkHeadingManager:
         elif act == "cancel": self._stop_calib_rec(); _cm(self.proportions, ("cancel_capture", "cancelCapture")); self.set_paused_for_auto_bone(False); _cm(self.session_shift, ("on_unpause_tracking", "onUnpauseTracking"))
         elif act == "apply":
             prop = _ga(self.proportions, "lastProposal", "last_proposal")
-            warm_start = _cm(self.proportions, ("get_last_solved_strap_warm_start", "getLastSolvedStrapWarmStart"), False)
+            do_swaps = bool(apply_swaps) and bool(prop is not None and _ga(prop, "swapCandidates", "swap_candidates", default=[]))
+            warm_start = _cm(self.proportions, ("get_last_solved_strap_warm_start", "getLastSolvedStrapWarmStart"), do_swaps)
             strap_gamma = _cm(self.proportions, ("get_last_solved_strap_gamma", "getLastSolvedStrapGamma"))
             raw_slot_map = _cm(self.proportions, ("get_last_raw_slot_for_canonical", "getLastRawSlotForCanonical"))
+            q_mask = int(_cm(self.proportions, ("get_last_accel_polarity_quarantined_mask", "getLastAccelPolarityQuarantinedMask")) or 0)
             had_mount = bool(_ga(prop, "mountingAvailable", "mounting_available", default=False)) if prop is not None else False
-            if _cm(self.proportions, ("apply_last_proposal", "applyLastProposal"), self.skeleton, applyMounting=apply_mounting):
+            pre_slots = tuple(self.skeleton.imu_trackers) if do_swaps else None
+            if _cm(self.proportions, ("apply_last_proposal", "applyLastProposal"), self.skeleton, applyMounting=apply_mounting, applySwaps=do_swaps):
                 _cm(self.otpe, ("set_nominal_priors_from_skeleton", "setNominalPriorsFromSkeleton"), self.skeleton)
                 _cm(self.bg_ref, ("set_bone_offsets_from_skeleton", "setBoneOffsetsFromSkeleton"), self.skeleton)
                 if apply_mounting and had_mount:
@@ -573,36 +576,45 @@ class IkHeadingManager:
                         if fn_merge is not None and strap_gamma is not None:
                             keep_mask = None
                             if raw_slot_map is not None:
-                                raw_arr = np.asarray(raw_slot_map, dtype=np.int32).ravel()
-                                from shark_py.shark.otpe import ALL_EDGES as _OTPE_EDGES
-                                keep_mask = [
-                                    bool(
-                                        (0 <= int(ed.child) < raw_arr.size and int(raw_arr[int(ed.child)]) == int(ed.child))
-                                        and (int(ed.parent) < 0 or (0 <= int(ed.parent) < raw_arr.size and int(raw_arr[int(ed.parent)]) == int(ed.parent)))
-                                    )
-                                    for ed in _OTPE_EDGES
-                                ]
+                                from shark_py.shark.calib_mounting import ContinuousMountingCalibrator
+                                keep_mask = ContinuousMountingCalibrator.buildAllowKeepMask(
+                                    raw_slot_map,
+                                    rolesSwappedToCanonical=do_swaps,
+                                    accelPolarityQuarantinedMask=q_mask,
+                                )
                             fn_merge(warm_start, strap_gamma=strap_gamma, skeleton=self.skeleton, allow_keep_mask=keep_mask)
                         elif warm_start is not None and len(warm_start) > 0:
                             _cm(self.otpe, ("load_warm_start_per_edge_guarded", "load_warm_start", "loadWarmStartDoubleArrays"), warm_start)
                             _cm(self.otpe, ("capture_current_mount_rot_fix", "captureCurrentMountRotFix"), self.skeleton)
                     self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=True, shark_calibrated=True)
                     _cm(self.session_shift, ("mark_calibrated_this_session", "markCalibratedThisSession"))
+                elif do_swaps:
+                    if pre_slots is not None:
+                        post_slots = tuple(self.skeleton.imu_trackers)
+                        for k in range(min(len(pre_slots), len(post_slots))):
+                            if pre_slots[k] is not post_slots[k]:
+                                _cm(self.otpe, ("reset_edges_touching_slot", "resetEdgesTouchingSlot"), k)
+                    self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=True, shark_calibrated=False)
                 else:
                     _cm(self.analytical_spine, ("reset",))
         elif act == "dismiss": self._update_cfg(lambda c: setattr(c, "proportionsPromptDismissed", True))
         return self.force_refresh_snapshot()
-    def handle_mounting_action(self, action: str) -> IkStatusSnapshot:
+    def handle_mounting_action(self, action: str, apply_swaps: bool = False) -> IkStatusSnapshot:
         act = action.lower()
         if act == "start": self._cancel_other_calibs("mounting"); self._paused_mount = True; self._sync_calib_pause(); _cm(self.mounting, ("start",)); self._start_calib_rec("mounting")
         elif act == "stop":
             self._stop_calib_rec(); ok = False
             try:
-                if getattr(_cm(self.mounting, ("stop_and_apply", "stopAndApply"), self.skeleton, self.otpe), "valid", False):
+                if getattr(_cm(self.mounting, ("stop_and_apply", "stopAndApply"), self.skeleton, self.otpe, applySwaps=apply_swaps), "valid", False):
                     self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=False, shark_calibrated=True); _cm(self.session_shift, ("mark_calibrated_this_session", "markCalibratedThisSession")); ok = True
             finally:
                 self._paused_mount = False; self._sync_calib_pause()
                 if not ok: _cm(self.session_shift, ("on_unpause_tracking", "onUnpauseTracking"))
+        elif act == "apply":
+            res = _cm(self.mounting, ("apply_last_outcome_swaps", "applyLastOutcomeSwaps"), self.skeleton, self.otpe, applySwaps=apply_swaps)
+            if apply_swaps and getattr(res, "valid", False):
+                self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=False, shark_calibrated=True)
+                _cm(self.session_shift, ("mark_calibrated_this_session", "markCalibratedThisSession"))
         elif act == "cancel": self._stop_calib_rec(); _cm(self.mounting, ("cancel",)); self._paused_mount = False; self._sync_calib_pause(); _cm(self.session_shift, ("on_unpause_tracking", "onUnpauseTracking"))
         return self.force_refresh_snapshot()
     def handle_first_time_setup_action(self, action: str, apply_mounting: bool = True, apply_swaps: Optional[bool] = None) -> IkStatusSnapshot:
@@ -614,7 +626,32 @@ class IkHeadingManager:
             finally: self.set_paused_for_auto_bone(False)
         elif act == "cancel": self._stop_calib_rec(); _cm(self.first_time_setup, ("cancel",)); self.set_paused_for_auto_bone(False); _cm(self.session_shift, ("on_unpause_tracking", "onUnpauseTracking"))
         elif act == "apply":
-            _cm(self.first_time_setup, ("apply",), self.skeleton, self.otpe, applyMounting=apply_mounting, applySwaps=apply_swaps, onMountingApplied=(lambda: (self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=False, shark_calibrated=True), _cm(self.session_shift, ("mark_calibrated_this_session", "markCalibratedThisSession")))))
+            pre_slots = tuple(self.skeleton.imu_trackers)
+            def _on_fts_no_mount() -> None:
+                post_slots = tuple(self.skeleton.imu_trackers)
+                roles_changed = False
+                for k in range(min(len(pre_slots), len(post_slots))):
+                    if pre_slots[k] is not post_slots[k]:
+                        roles_changed = True
+                        _cm(self.otpe, ("reset_edges_touching_slot", "resetEdgesTouchingSlot"), k)
+                if roles_changed:
+                    self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=True, shark_calibrated=False)
+                else:
+                    _cm(self.live_swap, ("reset",))
+                    self._swap_dismissed = False
+                    self._last_swap_ns = 0
+                    _cm(self.analytical_spine, ("reset",))
+                    _cm(self.bg_ref, ("set_bone_offsets_from_skeleton", "setBoneOffsetsFromSkeleton"), self.skeleton)
+            _cm(
+                self.first_time_setup,
+                ("apply",),
+                self.skeleton,
+                self.otpe,
+                applyMounting=apply_mounting,
+                applySwaps=apply_swaps,
+                onMountingApplied=(lambda: (self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=False, shark_calibrated=True), _cm(self.session_shift, ("mark_calibrated_this_session", "markCalibratedThisSession")))),
+                onNoMountingApplied=_on_fts_no_mount,
+            )
         return self.force_refresh_snapshot()
     def dismiss_shift_alert(self) -> IkStatusSnapshot: _cm(self.session_shift, ("dismiss",)); return self.force_refresh_snapshot()
     def dismiss_swap_alert(self) -> IkStatusSnapshot: _cm(self.live_swap, ("dismiss",)); self._swap_dismissed = True; return self.force_refresh_snapshot()

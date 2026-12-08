@@ -57,9 +57,37 @@ class SwapEvalResult:
 class EvalWorkspace:
     minCap: int = 0
     polBackupSlotA: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float32))
+    polBackupSlotQ: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float32))
     def ensureFull(self, n: int) -> None:
         n3 = max(int(n), self.minCap) * 3
         if self.polBackupSlotA.size < n3: self.polBackupSlotA = np.empty(n3, dtype=np.float32)
+        if self.polBackupSlotQ.size < n3: self.polBackupSlotQ = np.empty(n3, dtype=np.float32)
+
+def isLeftSlot(slot: int) -> bool:
+    return slot in (SLOT_L_TH, SLOT_L_SH, SLOT_L_UA, 9)
+
+def isRightSlot(slot: int) -> bool:
+    return slot in (SLOT_R_TH, SLOT_R_SH, SLOT_R_UA, 10)
+
+def hasLrMirrorSwap(candidates: Sequence[SwapCandidate]) -> bool:
+    for c in candidates:
+        if not hasattr(c, "roleA") or not hasattr(c, "roleB"):
+            return True
+        ra, rb = int(c.roleA), int(c.roleB)
+        if (isLeftSlot(ra) and isRightSlot(rb)) or (isRightSlot(ra) and isLeftSlot(rb)):
+            return True
+    return False
+
+def defaultApplySwapsForCandidates(
+    candidates: Sequence[SwapCandidate],
+    snrLr: float,
+    hasUnassigned: bool = False,
+) -> bool:
+    if hasUnassigned:
+        return float(snrLr) >= SNR_LR_CONFIDENT
+    if not candidates:
+        return False
+    return (float(snrLr) >= SNR_LR_CONFIDENT) or (not hasLrMirrorSwap(candidates))
 def _pace_abort(pacer: Any, epoch: int, src: Any) -> bool:
     fn = (getattr(pacer, "maybeYield", None) or getattr(pacer, "shouldAbort", None)) if pacer is not None else None
     return bool(fn(src if src is not None else epoch)) if fn is not None else False
@@ -560,22 +588,90 @@ class BlindTrackerAutoId:
                     if has_lh: ah_m += float(lh_std[ra_b] - lh_std[la_b]); am_std = min(am_std, float(lh_std[la_b]), float(lh_std[ra_b]))
                     if has_rh: ah_m += float(rh_std[la_b] - rh_std[ra_b]); am_std = min(am_std, float(rh_std[la_b]), float(rh_std[ra_b]))
                 same_th = {int(inv_a[lthL]), int(inv_a[rthL])} == {int(best_a[lthL]), int(best_a[rthL])}
+                same_sh = {int(inv_a[lshL]), int(inv_a[rshL])} == {int(best_a[lshL]), int(best_a[rshL])}
                 same_arm = has_arms and ({int(inv_a[luaL]), int(inv_a[ruaL])} == {int(best_a[luaL]), int(best_a[ruaL])})
-                pairs = [(SLOT_L_TH, SLOT_R_TH), (SLOT_L_SH, SLOT_R_SH), (SLOT_HIP, SLOT_CHEST)] + ([(SLOT_HIP, SLOT_WAIST), (SLOT_WAIST, SLOT_CHEST)] if waL >= 0 else []) + ([(SLOT_L_UA, SLOT_R_UA)] if has_arms else []) + [(SLOT_L_TH, SLOT_L_SH), (SLOT_R_TH, SLOT_R_SH)]
-                lth_trig, th_ok, sh_ok, sh_match, cw = False, (r_snr_lr >= SNR_LR_CONFIDENT and r_w_cm > SWAP_W_SIGNED_MIN_CM), (r_snr_ua >= 12.0 and r_w_ua > SWAP_W_UA_MIN_CM), (int(inv_a[lshL]) == int(best_a[lshL]) and int(inv_a[rshL]) == int(best_a[rshL])), inv_a.copy()
+                # Decompose DFS permutation (inv_a -> best_a) into disjoint cycles so cross-body
+                # 2-cycles (e.g. CHEST<->L_SH) are tested directly while >=3-cycles never emit bogus pairs.
+                best_rl_for_b = np.full(k, -1, np.int32)
+                for rl in range(k):
+                    best_rl_for_b[int(best_a[rl])] = rl
+                perm_rl = np.array([int(best_rl_for_b[int(inv_a[rl])]) for rl in range(k)], np.int32)
+                in_multi_cycle = np.zeros(k, np.bool_)
+                visited = np.zeros(k, np.bool_)
+                pairs: list[tuple[int, int]] = []
+                seen_pairs: set[tuple[int, int]] = set()
+                def _add_pair(r0: int, r1: int) -> None:
+                    p = (r0, r1) if r0 < r1 else (r1, r0)
+                    if p[0] != p[1] and p not in seen_pairs:
+                        seen_pairs.add(p)
+                        pairs.append(p)
+                for rl in range(k):
+                    if visited[rl]:
+                        continue
+                    cyc: list[int] = []
+                    cur = rl
+                    while cur >= 0 and not visited[cur]:
+                        visited[cur] = True
+                        cyc.append(cur)
+                        cur = int(perm_rl[cur])
+                    if len(cyc) == 2:
+                        _add_pair(int(slots[cyc[0]]), int(slots[cyc[1]]))
+                    elif len(cyc) >= 3:
+                        for node in cyc:
+                            in_multi_cycle[node] = True
+                # Always evaluate symmetry-invariant L/R pairs (thighs before shins) when legs/arms are not in a >=3-cycle.
+                if same_th and same_sh and not (in_multi_cycle[lthL] or in_multi_cycle[rthL] or in_multi_cycle[lshL] or in_multi_cycle[rshL]):
+                    _add_pair(SLOT_L_TH, SLOT_R_TH)
+                    _add_pair(SLOT_L_SH, SLOT_R_SH)
+                if same_arm and not (in_multi_cycle[luaL] or in_multi_cycle[ruaL]):
+                    _add_pair(SLOT_L_UA, SLOT_R_UA)
+                if waL >= 0 and not (in_multi_cycle[hpL] or in_multi_cycle[waL]) and {int(inv_a[hpL]), int(inv_a[waL])} == {int(best_a[hpL]), int(best_a[waL])}:
+                    _add_pair(SLOT_HIP, SLOT_WAIST)
+                # Ensure (L_TH, R_TH) precedes (L_SH, R_SH) when both are checked so paired full-leg logic stays ordered.
+                if (SLOT_L_TH, SLOT_R_TH) in seen_pairs and (SLOT_L_SH, SLOT_R_SH) in seen_pairs:
+                    i_th, i_sh = pairs.index((SLOT_L_TH, SLOT_R_TH)), pairs.index((SLOT_L_SH, SLOT_R_SH))
+                    if i_th > i_sh:
+                        pairs[i_sh], pairs[i_th] = pairs[i_th], pairs[i_sh]
+                cw = inv_a.copy()
+                knee_cross_ambig = False
+                if same_th and same_sh and not (in_multi_cycle[lthL] or in_multi_cycle[rthL] or in_multi_cycle[lshL] or in_multi_cycle[rshL]):
+                    cw[:] = inv_a; cw[lthL], cw[rthL] = inv_a[rthL], inv_a[lthL]
+                    gap_th_pre = _tsc(cw) - ass_sc
+                    cw[:] = inv_a; cw[lshL], cw[rshL] = inv_a[rshL], inv_a[lshL]
+                    gap_sh_pre = _tsc(cw) - ass_sc
+                    knee_cross_ambig = (
+                        gap_th_pre >= SWAP_TREE_GAP_MIN
+                        and gap_sh_pre >= SWAP_TREE_GAP_MIN
+                        and abs(gap_th_pre - gap_sh_pre) < 0.15
+                    )
+                lth_trig = False
+                th_swapped = r_snr_lr >= SNR_LR_CONFIDENT and r_w_cm < -SWAP_W_SIGNED_MIN_CM
+                th_ok = r_snr_lr >= SNR_LR_CONFIDENT and r_w_cm > SWAP_W_SIGNED_MIN_CM
+                sh_ok = r_snr_ua >= 12.0 and r_w_ua > SWAP_W_UA_MIN_CM
+                sh_match = int(inv_a[lshL]) == int(best_a[lshL]) and int(inv_a[rshL]) == int(best_a[rshL])
                 for r0, r1 in pairs:
                     ra, rb = (r0, r1) if r0 < r1 else (r1, r0); rla, rlb = int(r2l[ra]), int(r2l[rb])
                     if rla < 0 or rlb < 0: continue
                     cw[:] = inv_a; cw[rla], cw[rlb] = inv_a[rlb], inv_a[rla]
                     gap, drop, lbl = _tsc(cw) - ass_sc, _nrd(inv_a, cw, rla, rlb), f"{cls.roleLabel(ra)}<->{cls.roleLabel(rb)}"
-                    if gap > best_gap: best_gap, best_drop = gap, drop
+                    suppressed_ambig = False
                     if ra == SLOT_L_TH and rb == SLOT_R_TH:
-                        lr_lk = same_th and r_snr_lr >= SNR_LR_CONFIDENT and r_w_cm < -SWAP_W_SIGNED_MIN_CM and gap >= SWAP_TURN_TREE_GAP_FLOOR
-                        if lr_lk or (gap >= SWAP_TREE_GAP_MIN and drop >= SWAP_NORM_RES_DROP_MIN and not (th_ok and not sh_match)):
+                        lr_lk = same_th and th_swapped and gap >= SWAP_TURN_TREE_GAP_FLOOR
+                        if knee_cross_ambig:
+                            if lr_lk:
+                                lth_trig = True; cands.append(SwapCandidate(ra, rb, lbl, gap, f"Turning L/R lock (snrLr={r_snr_lr:.1f}, wSigned={r_w_cm:.1f} cm, treeGap={gap:.2f})"))
+                            else:
+                                suppressed_ambig = True
+                        elif lr_lk or (gap >= SWAP_TREE_GAP_MIN and drop >= SWAP_NORM_RES_DROP_MIN and not (th_ok and not sh_match)):
                             lth_trig = True; cands.append(SwapCandidate(ra, rb, lbl, gap, f"Turning L/R lock (snrLr={r_snr_lr:.1f}, wSigned={r_w_cm:.1f} cm, treeGap={gap:.2f})" if lr_lk else f"Kinematic tree gap={gap:.2f}, normResDrop={drop:.2f}"))
                     elif ra == SLOT_L_SH and rb == SLOT_R_SH:
                         pfl = lth_trig and int(inv_a[lshL]) == int(best_a[rshL]) and int(inv_a[rshL]) == int(best_a[lshL])
-                        if pfl or (gap >= SWAP_TREE_GAP_MIN and drop >= SWAP_NORM_RES_DROP_MIN and not (lth_trig and sh_match)):
+                        if knee_cross_ambig:
+                            if th_ok and gap >= SWAP_TREE_GAP_MIN and drop >= SWAP_NORM_RES_DROP_MIN:
+                                cands.append(SwapCandidate(ra, rb, lbl, gap, f"Turning-verified shin swap (snrLr={r_snr_lr:.1f}, wSigned={r_w_cm:.1f} cm, treeGap={gap:.2f})"))
+                            else:
+                                suppressed_ambig = True
+                        elif pfl or (gap >= SWAP_TREE_GAP_MIN and drop >= SWAP_NORM_RES_DROP_MIN and not (lth_trig and sh_match)):
                             cands.append(SwapCandidate(ra, rb, lbl, gap, f"Paired full-leg L/R swap with thighs (snrLr={r_snr_lr:.1f})" if pfl else f"Kinematic tree gap={gap:.2f}, normResDrop={drop:.2f}"))
                     elif ra == SLOT_L_UA and rb == SLOT_R_UA:
                         s_lk = same_arm and r_snr_ua >= SWAP_SNR_UA_MIN and r_w_ua < -SWAP_W_UA_MIN_CM and gap >= SWAP_TURN_TREE_GAP_FLOOR
@@ -587,11 +683,13 @@ class BlindTrackerAutoId:
                             cands.append(SwapCandidate(ra, rb, lbl, gap, f"Kinematic tree gap={gap:.2f}, normResDrop={drop:.2f}, gravImproved={'true' if gi else 'false'}"))
                     elif (gap >= SWAP_TREE_GAP_MIN and drop >= SWAP_NORM_RES_DROP_MIN) or (gap >= SWAP_STRONG_TREE_GAP_MIN and (drop >= SWAP_STRONG_NORM_RES_DROP_MIN or _gv(cw) < gv_a)):
                         cands.append(SwapCandidate(ra, rb, lbl, gap, f"Kinematic tree gap={gap:.2f}, normResDrop={drop:.2f}"))
+                    if (not suppressed_ambig) and gap > best_gap:
+                        best_gap, best_drop = gap, drop
                 if len(cands) > 1: cands.sort(key=lambda c: c.gapScore, reverse=True)
         lr_conf = r_snr_lr >= SNR_LR_CONFIDENT
         return SwapEvalResult(AutoIdResult(True, topo, pred, [cls.roleToBoneTier(int(pred[bi])) for bi in range(k)], lr_conf, arm_conf, r_snr_lr, r_w_cm, r_snr_ua, r_w_ua, best_tsc, PROMPT_LOW_TURN if not lr_conf else None, cands), best_gap, best_drop, ass_sc)
 
 BlindTrackerAutoId.Companion = BlindTrackerAutoId
-__all__ = ["AutoIdResult", "BlindTrackerAutoId", "BoneTier", "EDGE_TRIM_S", "EvalWorkspace", "GAP_RESET_S", "HMD_UPRIGHT_Y_MIN", "MAX_HAND_FIT_SAMPLES", "MAX_PAIR_FIT_SAMPLES", "MAX_SUBSAMPLED_FRAMES", "MIN_FIT_SAMPLES", "MIN_HAND_FIT_SAMPLES", "N_YAW_GRID", "PROMPT_LOW_TURN", "SNR_LR_CONFIDENT", "SVF_FC_HZ", "SWAP_ARM_HAND_NORM_DROP_MIN", "SWAP_HIP_WAIST_GAP_MIN", "SWAP_NORM_RES_DROP_MIN", "SWAP_SNR_UA_MIN", "SWAP_STRONG_NORM_RES_DROP_MIN", "SWAP_STRONG_TREE_GAP_MIN", "SWAP_TREE_GAP_MIN", "SWAP_TURN_TREE_GAP_FLOOR", "SWAP_W_SIGNED_MIN_CM", "SWAP_W_UA_MIN_CM", "SwapAlert", "SwapCandidate", "SwapEvalResult", "TARGET_SAMPLE_DT_S", "Topology"]
+__all__ = ["AutoIdResult", "BlindTrackerAutoId", "BoneTier", "EDGE_TRIM_S", "EvalWorkspace", "GAP_RESET_S", "HMD_UPRIGHT_Y_MIN", "MAX_HAND_FIT_SAMPLES", "MAX_PAIR_FIT_SAMPLES", "MAX_SUBSAMPLED_FRAMES", "MIN_FIT_SAMPLES", "MIN_HAND_FIT_SAMPLES", "N_YAW_GRID", "PROMPT_LOW_TURN", "SNR_LR_CONFIDENT", "SVF_FC_HZ", "SWAP_ARM_HAND_NORM_DROP_MIN", "SWAP_HIP_WAIST_GAP_MIN", "SWAP_NORM_RES_DROP_MIN", "SWAP_SNR_UA_MIN", "SWAP_STRONG_NORM_RES_DROP_MIN", "SWAP_STRONG_TREE_GAP_MIN", "SWAP_TREE_GAP_MIN", "SWAP_TURN_TREE_GAP_FLOOR", "SWAP_W_SIGNED_MIN_CM", "SWAP_W_UA_MIN_CM", "SwapAlert", "SwapCandidate", "SwapEvalResult", "TARGET_SAMPLE_DT_S", "Topology", "defaultApplySwapsForCandidates", "hasLrMirrorSwap", "isLeftSlot", "isRightSlot"]
 for _n in __all__:
     if _n != "BlindTrackerAutoId": setattr(BlindTrackerAutoId, _n, globals()[_n])

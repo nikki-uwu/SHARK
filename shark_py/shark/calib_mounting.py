@@ -287,6 +287,12 @@ class MountingResult:
     skippedParts: List[str]
     mermaidRefined: bool
     summary: str
+    swapDetected: bool = False
+    swapCount: int = 0
+    swapSnrLr: float = 0.0
+    swapLrConfident: bool = False
+    defaultApplySwaps: bool = False
+    swapCandidates: List[Any] = field(default_factory=list)
 
     @property
     def applied_count(self) -> int: return self.appliedCount
@@ -296,6 +302,18 @@ class MountingResult:
     def skipped_parts(self) -> List[str]: return self.skippedParts
     @property
     def mermaid_refined(self) -> bool: return self.mermaidRefined
+    @property
+    def swap_detected(self) -> bool: return self.swapDetected
+    @property
+    def swap_count(self) -> int: return self.swapCount
+    @property
+    def swap_snr_lr(self) -> float: return self.swapSnrLr
+    @property
+    def swap_lr_confident(self) -> bool: return self.swapLrConfident
+    @property
+    def default_apply_swaps(self) -> bool: return self.defaultApplySwaps
+    @property
+    def swap_candidates(self) -> List[Any]: return self.swapCandidates
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,6 +375,9 @@ class SolveOutcome:
     accelPolarityFaults: List[Any] = field(default_factory=list)
     rawSlotForCanonical: np.ndarray = field(default_factory=lambda: np.arange(MAX_BODY_SLOTS, dtype=np.int32))
     stanceDyRad: Optional[np.ndarray] = None
+    swapSnrLr: float = 0.0
+    swapLrConfident: bool = False
+    defaultApplySwaps: bool = False
 
     @property
     def stand_locked(self) -> bool: return self.standLocked
@@ -606,6 +627,121 @@ class ContinuousMountingCalibrator:
         return filtered if filtered else None
 
     filter_strap_warm_start_for_unswapped = filterStrapWarmStartForUnswapped
+
+    @classmethod
+    def buildAllowKeepMask(
+        cls,
+        rawSlotForCanonical: Sequence[int] | np.ndarray,
+        rolesSwappedToCanonical: bool = False,
+        accelPolarityQuarantinedMask: int = 0,
+    ) -> List[bool]:
+        from shark_py.shark.otpe import ALL_EDGES as _OTPE_EDGES
+
+        _ = rolesSwappedToCanonical
+        raw_arr = np.asarray(rawSlotForCanonical, dtype=np.int32).ravel()
+        q_mask = int(accelPolarityQuarantinedMask)
+        out: List[bool] = []
+        for ed in _OTPE_EDGES:
+            c = int(ed.child)
+            p = int(ed.parent)
+            child_unmoved = (0 <= c < raw_arr.size) and (int(raw_arr[c]) == c)
+            parent_unmoved = (p < 0) or ((0 <= p < raw_arr.size) and (int(raw_arr[p]) == p))
+            child_clean = (q_mask & (1 << c)) == 0
+            parent_clean = (p < 0) or ((q_mask & (1 << p)) == 0)
+            out.append(bool(child_unmoved and parent_unmoved and child_clean and parent_clean))
+        return out
+
+    build_allow_keep_mask = buildAllowKeepMask
+
+    @classmethod
+    def applyCanonicalRolePermutationToSkeleton(
+        cls,
+        skeleton: HumanSkeleton,
+        rawSlotForCanonical: Sequence[int] | np.ndarray,
+        maxSlots: int = MAX_BODY_SLOTS,
+    ) -> bool:
+        raw_arr = np.asarray(rawSlotForCanonical, dtype=np.int32).ravel()
+        n_lim = min(int(maxSlots), cls.MAX_SLOTS, int(raw_arr.size))
+        t11: List[Optional[Tracker]] = [None] * cls.MAX_SLOTS
+        cls.fillSkeletonTrackers11(skeleton, t11)
+        default_pos = (
+            TrackerPosition.HIP,
+            TrackerPosition.WAIST,
+            TrackerPosition.CHEST,
+            TrackerPosition.LEFT_UPPER_LEG,
+            TrackerPosition.RIGHT_UPPER_LEG,
+            TrackerPosition.LEFT_LOWER_LEG,
+            TrackerPosition.RIGHT_LOWER_LEG,
+            TrackerPosition.LEFT_UPPER_ARM,
+            TrackerPosition.RIGHT_UPPER_ARM,
+            TrackerPosition.LEFT_FOOT,
+            TrackerPosition.RIGHT_FOOT,
+        )
+        orig_pos = [
+            (getattr(tr, "position", getattr(tr, "trackerPosition", None)) if tr is not None else None)
+            for tr in t11
+        ]
+        seen_raw: set[int] = set()
+        any_diff = False
+        for c in range(n_lim):
+            r = int(raw_arr[c])
+            if r < 0 or r >= cls.MAX_SLOTS:
+                continue
+            tr = t11[r]
+            if tr is None:
+                continue
+            if r in seen_raw:
+                return False
+            seen_raw.add(r)
+            if r != c:
+                any_diff = True
+        if not any_diff:
+            return False
+        modified: List[Tracker] = []
+        for c in range(n_lim):
+            r = int(raw_arr[c])
+            if r < 0 or r >= cls.MAX_SLOTS or r == c:
+                continue
+            tr = t11[r]
+            if tr is None:
+                continue
+            target_pos = orig_pos[c] if orig_pos[c] is not None else default_pos[c]
+            if hasattr(tr, "set_position_role"):
+                tr.set_position_role(target_pos)
+            elif hasattr(tr, "trackerPosition"):
+                tr.trackerPosition = target_pos
+            else:
+                tr.position = target_pos
+            modified.append(tr)
+        if not modified:
+            return False
+        srv = getattr(getattr(skeleton, "humanPoseManager", None), "server", None)
+        fb = getattr(getattr(skeleton, "highRateRecorder", None), "fallbackTrackersOverride", getattr(skeleton, "fallback_trackers_override", None))
+        if srv is not None and getattr(srv, "allTrackers", None) is not None:
+            sync_list = list(srv.allTrackers)
+        elif fb is not None:
+            sync_list = list(fb)
+        else:
+            seen_ids: Dict[int, Any] = {}
+            for tr in list(getattr(skeleton, "pos_trackers", None) or []) + modified:
+                if tr is not None:
+                    seen_ids[id(tr)] = tr
+            sync_list = list(seen_ids.values())
+        set_fn = getattr(skeleton, "setTrackersFromList", getattr(skeleton, "set_trackers", None))
+        if callable(set_fn):
+            set_fn(sync_list)
+        if srv is not None:
+            cfg = getattr(srv, "configManager", None)
+            for tr in modified:
+                for fn in (getattr(getattr(srv, "humanPoseManager", None), "trackerUpdated", None), getattr(getattr(cfg, "vrConfig", None), "writeTrackerConfig", None)):
+                    if callable(fn):
+                        fn(tr)
+            for fn in (getattr(srv, "refreshTrackersDriftCompensationEnabled", None) if cfg is not None else None, getattr(cfg, "saveConfig", None) if cfg is not None else None, getattr(srv, "updateSkeletonModel", None)):
+                if callable(fn):
+                    fn()
+        return True
+
+    apply_canonical_role_permutation_to_skeleton = applyCanonicalRolePermutationToSkeleton
 
     @classmethod
     def _apply_foot_mounting_to_trackers11(
@@ -958,12 +1094,24 @@ class ContinuousMountingCalibrator:
             for f in res.accel_polarity_faults
         ]
 
+        from shark_py.shark.blind_tracker_auto_id import defaultApplySwapsForCandidates
+
+        sw_cands = list(res.swap_candidates)
+        sw_snr = float(res.swap_snr_lr)
+        sw_lrc = bool(res.swap_lr_confident)
+        sw_def = defaultApplySwapsForCandidates(sw_cands, sw_snr, hasUnassigned=False)
         mnt_res = MountingResult(
             appliedCount=applied_cnt,
             totalCount=total_cnt,
             skippedParts=skipped_parts,
             mermaidRefined=bool(res.mermaid_refined),
             summary=summary,
+            swapDetected=len(sw_cands) > 0,
+            swapCount=len(sw_cands),
+            swapSnrLr=sw_snr,
+            swapLrConfident=sw_lrc,
+            defaultApplySwaps=sw_def,
+            swapCandidates=sw_cands,
         )
         raw_map = np.full(cls.MAX_SLOTS, -1, dtype=np.int32)
         n_copy = min(cls.MAX_SLOTS, res.raw_slot_for_canonical.size)
@@ -998,11 +1146,14 @@ class ContinuousMountingCalibrator:
             accelPolarityQuarantinedMask=int(res.accel_polarity_quarantined_mask),
             mountSigmaDeg=np.array(res.mount_sigma_deg[: cls.NUM_TRACKERS], dtype=np.float64, copy=True),
             mountGamma=np.array(res.mount_gamma[: cls.NUM_TRACKERS], dtype=np.float64, copy=True),
-            swapCandidates=list(res.swap_candidates),
+            swapCandidates=sw_cands,
             verifiedRoleSlots=[int(v) for v in res.predicted_slots.tolist()],
             accelPolarityFaults=pol_diags,
             rawSlotForCanonical=raw_map,
             stanceDyRad=np.array(res.stance_dy_rad[: cls.NUM_TRACKERS], dtype=np.float64, copy=True),
+            swapSnrLr=sw_snr,
+            swapLrConfident=sw_lrc,
+            defaultApplySwaps=sw_def,
         )
 
     @classmethod
@@ -1201,6 +1352,7 @@ class ContinuousMountingCalibrator:
         self._l_t_h = np.zeros(64, dtype=np.float64)
         self._last_res: Optional[MountingResult] = None
         self._last_out: Optional[SolveOutcome] = None
+        self._last_canon_out: Optional[SolveOutcome] = None
 
     state = property(lambda self: self._state)
     lastResult = property(lambda self: self._last_res)
@@ -1276,11 +1428,13 @@ class ContinuousMountingCalibrator:
         with self._lock:
             self._last_res = None
             self._last_out = None
+            self._last_canon_out = None
 
     def syncAppliedResult(self, result: MountingResult) -> None:
         with self._lock:
             self._last_res = result
             self._last_out = None
+            self._last_canon_out = None
 
     def start(self, nowNs: Optional[int] = None) -> None:
         with self._lock:
@@ -1289,6 +1443,7 @@ class ContinuousMountingCalibrator:
             self._cap.ensure_allocated()
             self._last_res = None
             self._last_out = None
+            self._last_canon_out = None
             self._state = State.SETTLING
             self._start_ns = time.monotonic_ns() if nowNs is None else int(nowNs)
             self._last_elapsed = 0.0
@@ -1313,6 +1468,7 @@ class ContinuousMountingCalibrator:
             self._stand_locked = False
             self._last_elapsed = 0.0
             self._last_out = None
+            self._last_canon_out = None
             self._slot_is_imu.fill(True)
             self._slot_has_acc.fill(True)
             self._slot_allow_mount.fill(True)
@@ -1863,7 +2019,52 @@ class ContinuousMountingCalibrator:
                 self._helper.reset_timing()
                 self._reset_live()
 
-    def stopAndApply(self, skeleton: HumanSkeleton, trackerPositionEstimator: Any = None) -> SolveOutcome:
+    def _merge_otpe_warm_start(
+        self,
+        est: Any,
+        skeleton: HumanSkeleton,
+        out: SolveOutcome,
+        warm_start: Optional[Dict[str, np.ndarray]],
+        roles_swapped: bool,
+    ) -> None:
+        if est is None or (warm_start is None and out.solvedStrapGamma is None):
+            return
+        ga = lambda s, c: getattr(est, s, getattr(est, c, None))
+        if (fn_nom := ga("set_nominal_priors_from_skeleton", "setNominalPriorsFromSkeleton")) is not None:
+            fn_nom(skeleton)
+        keep_mask = self.buildAllowKeepMask(
+            out.rawSlotForCanonical,
+            rolesSwappedToCanonical=roles_swapped,
+            accelPolarityQuarantinedMask=out.accelPolarityQuarantinedMask,
+        )
+        fn_merge = ga("merge_warm_start_per_edge_guarded", "mergeWarmStartPerEdgeGuarded")
+        fn_load = ga("load_warm_start_per_edge_guarded", "loadWarmStartDoubleArrays")
+        if fn_merge is not None and out.solvedStrapGamma is not None:
+            fn_merge(
+                warm_start,
+                strap_gamma=out.solvedStrapGamma,
+                skeleton=skeleton,
+                allow_keep_mask=keep_mask,
+            )
+        elif warm_start is not None and fn_load is not None:
+            try:
+                fn_load(
+                    warm_start,
+                    strap_gamma=out.solvedStrapGamma,
+                    skeleton=skeleton,
+                    allow_keep_mask=keep_mask,
+                )
+            except TypeError:
+                fn_load(warm_start)
+                if (fn_cap := ga("capture_current_mount_rot_fix", "captureCurrentMountRotFix")) is not None:
+                    fn_cap(skeleton)
+
+    def stopAndApply(
+        self,
+        skeleton: HumanSkeleton,
+        trackerPositionEstimator: Any = None,
+        applySwaps: bool = False,
+    ) -> SolveOutcome:
         with self._lock:
             if self._state == State.IDLE:
                 if self._last_out is not None:
@@ -1927,48 +2128,101 @@ class ContinuousMountingCalibrator:
             if not out.valid:
                 return out
 
-            self.applyOutcomeToSkeleton(out, skeleton, "ContinuousAutoMount", rolesSwappedToCanonical=False)
-            warm_start = self.filterStrapWarmStartForUnswapped(out.solvedStrapWarmStart, out.rawSlotForCanonical)
-            if est is not None and (warm_start is not None or out.solvedStrapGamma is not None):
-                if (fn_nom := ga("set_nominal_priors_from_skeleton", "setNominalPriorsFromSkeleton")) is not None:
-                    fn_nom(skeleton)
-                raw_arr = np.asarray(out.rawSlotForCanonical, dtype=np.int32).ravel()
-                from shark_py.shark.otpe import ALL_EDGES as _OTPE_EDGES
-                keep_mask = [
-                    bool(
-                        (0 <= int(ed.child) < raw_arr.size and int(raw_arr[int(ed.child)]) == int(ed.child))
-                        and (int(ed.parent) < 0 or (0 <= int(ed.parent) < raw_arr.size and int(raw_arr[int(ed.parent)]) == int(ed.parent)))
-                    )
-                    for ed in _OTPE_EDGES
-                ]
-                fn_merge = ga("merge_warm_start_per_edge_guarded", "mergeWarmStartPerEdgeGuarded")
-                fn_load = ga("load_warm_start_per_edge_guarded", "loadWarmStartDoubleArrays")
-                if fn_merge is not None and out.solvedStrapGamma is not None:
-                    fn_merge(
-                        warm_start,
-                        strap_gamma=out.solvedStrapGamma,
-                        skeleton=skeleton,
-                        allow_keep_mask=keep_mask,
-                    )
-                elif warm_start is not None and fn_load is not None:
-                    try:
-                        fn_load(
-                            warm_start,
-                            strap_gamma=out.solvedStrapGamma,
-                            skeleton=skeleton,
-                            allow_keep_mask=keep_mask,
-                        )
-                    except TypeError:
-                        fn_load(warm_start)
-                        if (fn_cap := ga("capture_current_mount_rot_fix", "captureCurrentMountRotFix")) is not None:
-                            fn_cap(skeleton)
-            if warm_start is not out.solvedStrapWarmStart:
+            self._last_canon_out = out
+            did_swap = False
+            if applySwaps and out.swapCandidates:
+                did_swap = self.applyCanonicalRolePermutationToSkeleton(skeleton, out.rawSlotForCanonical)
+            self.applyOutcomeToSkeleton(out, skeleton, "ContinuousAutoMount", rolesSwappedToCanonical=did_swap)
+            warm_start = (
+                out.solvedStrapWarmStart
+                if did_swap
+                else self.filterStrapWarmStartForUnswapped(out.solvedStrapWarmStart, out.rawSlotForCanonical)
+            )
+            self._merge_otpe_warm_start(est, skeleton, out, warm_start, did_swap)
+            if did_swap:
+                cleared_res = replace(
+                    out.result,
+                    swapDetected=False,
+                    swapCount=0,
+                    defaultApplySwaps=False,
+                    swapCandidates=[],
+                )
+                out = replace(
+                    out,
+                    result=cleared_res,
+                    swapCandidates=[],
+                    defaultApplySwaps=False,
+                    solvedStrapWarmStart=warm_start,
+                )
+                self._last_res = cleared_res
+                self._last_out = out
+                self._last_canon_out = None
+            elif warm_start is not out.solvedStrapWarmStart:
                 out = replace(out, solvedStrapWarmStart=warm_start)
                 self._last_out = out
             return out
 
+    def applyLastOutcomeSwaps(
+        self,
+        skeleton: HumanSkeleton,
+        trackerPositionEstimator: Any = None,
+        applySwaps: bool = True,
+    ) -> Optional[SolveOutcome]:
+        with self._lock:
+            canon = getattr(self, "_last_canon_out", None) or self._last_out
+            if canon is None or (not canon.valid):
+                return canon
+            if not applySwaps:
+                cleared_res = replace(
+                    canon.result,
+                    swapDetected=False,
+                    swapCount=0,
+                    defaultApplySwaps=False,
+                    swapCandidates=[],
+                )
+                updated = replace(
+                    self._last_out if self._last_out is not None else canon,
+                    result=cleared_res,
+                    swapCandidates=[],
+                    defaultApplySwaps=False,
+                )
+                self._last_res = cleared_res
+                self._last_out = updated
+                self._last_canon_out = None
+                return updated
+            if not canon.swapCandidates:
+                return None
+            did_swap = self.applyCanonicalRolePermutationToSkeleton(
+                skeleton,
+                canon.rawSlotForCanonical,
+            )
+            if not did_swap:
+                return None
+            self.applyOutcomeToSkeleton(canon, skeleton, "ContinuousAutoMount", rolesSwappedToCanonical=True)
+            warm_start = canon.solvedStrapWarmStart
+            self._merge_otpe_warm_start(trackerPositionEstimator, skeleton, canon, warm_start, True)
+            cleared_res = replace(
+                canon.result,
+                swapDetected=False,
+                swapCount=0,
+                defaultApplySwaps=False,
+                swapCandidates=[],
+            )
+            updated = replace(
+                canon,
+                result=cleared_res,
+                swapCandidates=[],
+                defaultApplySwaps=False,
+                solvedStrapWarmStart=warm_start,
+            )
+            self._last_res = cleared_res
+            self._last_out = updated
+            self._last_canon_out = None
+            return updated
+
     stop_and_solve = stopAndSolve
     stop_and_apply = stopAndApply
+    apply_last_outcome_swaps = applyLastOutcomeSwaps
 
     def snapshot(self) -> MountingSnapshot:
         with self._lock:
