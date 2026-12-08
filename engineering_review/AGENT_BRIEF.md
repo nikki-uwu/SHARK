@@ -1,6 +1,19 @@
 # SHARK Agent Brief (Shared Team Guide)
 
-Read this card first on any delegated task. It is the single source of truth for how we work - adapt when a task genuinely needs something else, and escalate when in doubt.
+## 0. Mandatory Boot Read & Full-Speed Mandate (Non-Negotiable)
+
+- **Mandatory 6-File Full Read (Every Agent, Every Time, Forever):** Every Manager, Sub-Manager, and Worker spawned by anyone MUST read all 6 handbook files **in full, every single line** (continuing past any `read_file` byte-offset truncation until EOF - never trim, skip, or grep-substitute):
+  1. `README.md`
+  2. `DEVELOPMENT_STORY.md`
+  3. `LESSONS_LEARNED.md`
+  4. `engineering_review/AGENT_BRIEF.md`
+  5. `engineering_review/CHECKLIST.md`
+  6. `engineering_review/REVIEWER_PLAYBOOK.md`
+  *(Managers and Sub-Managers also read `to_delete/backups/handoffs/NIKKI_SESSION_RECOVERY_GUIDE.md` and the latest session handoff. `CODE_MAP.md` is a lookup map and does not need to be read in full.)*
+- **Standing Full-Speed Hardware Mandate (from `nikki`):**
+  > "Until `nikki` says otherwise, every task runs at **full speed across all available hardware** (Windows CPU + RTX 5090 GPU AND DGX Spark) - no single-thread builds when parallel builds exist, and no single-thread tests or sweeps when multi-core/multi-host execution is safe. During planning, design your steps to utilize the hardware cleanly (within Section 4 headroom caps) using the rules in the 6 handbook files; if anything is unclear, ask `nikki` through the Manager upfront."
+
+---
 
 ## 1. The 30-Second System Map
 - **Recordings (`sessions_highrate/`):** 28 curated real VR captures (`~160-200 Hz` `.slimebin` + `.meta.json` + `_resets.jsonl`, `10.5545 hr` / `5,992,214` frames; frozen `etalon/baseline_shark_v1.json` covers all `28/28` captures on `0b6adc1a4` + `ref_v3_2`).
@@ -42,7 +55,14 @@ Read this card first on any delegated task. It is the single source of truth for
 - **Closed-loop decoupling & sibling sweep:** Feed causal downstream consumers pre-BgRef `getOnlineAppliedYawDeg()`, gate 6-DoF arm closure on `chestCredible`, and whenever fixing a real bug pattern in one module, sweep sibling modules for the same pattern (`LESSONS_LEARNED.md` Sec 18.3).
 - **Parallel Everywhere & Hardware Headroom:** Run independent Python sweeps (`--max-speed`, `num_threads=3` on single clips and multi-clip splits across Windows + Spark) and multi-case tests (`>= 4` independent solves/clips/child-JVMs collected deterministically by index) in parallel. Both `tools/run_suite.py` and `--max-speed` sweeps enforce hardware headroom: **`>= 1` physical core free** (`2` SMT threads on x86; `18/20` cores on ARM64 Spark via `taskset -c 1-9,11-19`, keeping `:8002` + OS on cores `0, 10`), **`>= 8 GB` free RAM** (`>= 10 GB` reserve on Spark `.ref.npz` rebuilds), **`>= 6 GB` free GPU VRAM**, and all 6 `*_NUM_THREADS=1` inside parallel Python workers. Declare invariant, Tier 1 (parallel) vs Tier 2 (standalone timing), and headroom budget on every new test.
 
-### How We Run Tests - Single Source of Truth (`tools/run_suite.py`)
+### How We Build, Cache & Run Tests - Single Source of Truth (`shark_py build` & `tools/run_suite.py`)
+
+**Compiled Python (`shark_py/`) Build & Cache Rules (Follow on Main AND Isolated `to_delete/<track>/` Copies):**
+- **Shared AST-hashed cache (`processing_cache/numba_cache/`):** `SharkTransitiveCacheLocator` hashes every file and its transitive imports by SHA-256 and automatically shares `processing_cache/numba_cache/` across the main repo and any `to_delete/<track>/` copy (`0 s` hit on untouched modules, `~27-56 s` on a 1-file edit, instant rollback).
+- **Check warmth first & build in parallel (NEVER single-core cold-compile):** Run `python -m shark_py build --check-only` (`< 20 ms`, zero LLVM load) to check if the cache is already warm. When any edited/uncached target needs compiling (on main or in an isolated copy), build it in parallel via `python -m shark_py build --free-cores 1` (or `--targets <seam|replay>`) before running sweeps - never let a raw single-process script cold-compile the repo on 1 core.
+- **Leave `NUMBA_CACHE_DIR` unset (do NOT point it at an empty scratch folder):** A custom `NUMBA_CACHE_DIR` is not banned for dedicated cache-isolation unit tests, but pointing it at an empty folder throws away `processing_cache/numba_cache/` and burns ~16 minutes single-core rebuilding everything from scratch. For isolated work in `to_delete/<track>/`, leave `NUMBA_CACHE_DIR` unset so untouched modules reuse `processing_cache/numba_cache/` automatically while edited files compile safely under their own SHA-256 hashes.
+- **Fast edit funnel:** `python -m py_compile <files>` (`< 0.5 s`) -> optional `NUMBA_DISABLE_JIT=1 pytest <test> -q` (`~1-2 s` pure-Python logic smoke) -> `tools/run_suite.py --tier fast --py-target <test>` -> `python -m shark_py build --free-cores 1` before `--max-speed` parallel sweeps.
+
 Use `tools/run_suite.py` for all Python, Gradle, and Spark test runs instead of hand-crafted `pytest -n` / `gradlew --init-script` flags. On Windows run `C:\Users\manok\anaconda3\envs\shark_py\python.exe tools\run_suite.py ...` (or after `conda activate shark_py`); on Spark run `.venv/bin/python tools/run_suite.py ...`. Markers live in `pyproject.toml` (`slow`, `tier2`, `xdist_group`; normal unit tests carry no markers).
 
 | Tier | Command | What Runs | Measured Time / Peak RSS |
