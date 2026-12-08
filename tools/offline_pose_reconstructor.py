@@ -53,7 +53,9 @@ from forensic_reconstruct import (  # noqa: E402
     SHORT_NAMES,
     WIDE_RESET_PRIOR_SIGMA_DEG,
     _assimilate_info_linear,
+    _detect_relative_slip_events,
     _normalize_vec,
+    _slip_ref_node,
     _smoothstep_np,
     _so3_interp_batch,
     _solve_spatial_fg,
@@ -2882,6 +2884,16 @@ def _solve_rts_1d_segment(
     return m_cur
 
 
+def _l_mount_step_yaw_deg(L_pre: np.ndarray, L_post: np.ndarray) -> float:
+    """Extract tilt-invariant bone-local yaw step Delta (deg) from dL = L_pre^T @ L_post."""
+    dL = L_pre.T @ L_post
+    s = float(dL[0, 2] - dL[2, 0])
+    c = float(dL[0, 0] + dL[2, 2])
+    if (s * s + c * c) < 1e-12:
+        return 0.0
+    return math.degrees(math.atan2(s, c))
+
+
 def _fit_rts_mount_track(
     t_rel: np.ndarray,
     ts: np.ndarray,
@@ -2895,9 +2907,13 @@ def _fit_rts_mount_track(
     q_drift_deg_per_sqrt_s: float = 0.14,
     cauchy_c_deg: float = 5.0,
     max_clamp_deg: float = 30.0,
+    cum_yaw_full: np.ndarray | None = None,
+    cum_yaw_50: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Fit smooth forward-backward RTS mounting trajectory per L_mount epoch, with smooth C1
-    cosine ramps across per-tracker handling windows. Never copies residuals across L_mount cuts.
+    cosine ramps across per-tracker handling windows. When cum_yaw_full/cum_yaw_50 are provided,
+    smooths in the algebraically transported physical gauge (m_phys = m_obs - cum_yaw) and
+    transforms observed epochs back by +cum_yaw_full.
 
     Returns:
       (m_deg_full[n_sub], q_acc_50[ns])
@@ -2908,6 +2924,9 @@ def _fit_rts_mount_track(
     q_acc_50 = np.zeros(ns, dtype=np.float64)
     if n_sub == 0 or ns == 0:
         return m_out_k, q_acc_50
+    if cum_yaw_full is not None and cum_yaw_50 is None:
+        idx_map = np.clip(np.searchsorted(t_rel, ts, side="left"), 0, n_sub - 1)
+        cum_yaw_50 = cum_yaw_full[idx_map]
 
     dur = float(t_rel[-1])
     cuts_clean = sorted(set(float(ct) for ct in l_mount_cuts if 0.0 < float(ct) < dur))
@@ -2951,10 +2970,22 @@ def _fit_rts_mount_track(
             ts_iv = ts[idx_iv]
             dts_iv = dts[idx_iv]
             q_iv = Q_k[idx_iv]
-            m_iv = m_k[idx_iv]
-            ok_iv = (q_iv >= q_flash_min) & np.isfinite(m_iv)
-            if not np.any(ok_iv):
-                continue
+            if cum_yaw_50 is not None:
+                m_phys_raw = m_k[idx_iv] - cum_yaw_50[idx_iv]
+                ok_iv = (q_iv >= q_flash_min) & np.isfinite(m_phys_raw)
+                if not np.any(ok_iv):
+                    continue
+                w_mu = (q_iv[ok_iv] * q_iv[ok_iv]) * dts_iv[ok_iv]
+                rad_ok = np.radians(m_phys_raw[ok_iv])
+                s_mu = float(np.sum(w_mu * np.sin(rad_ok)))
+                c_mu = float(np.sum(w_mu * np.cos(rad_ok)))
+                mu0_phys = math.degrees(math.atan2(s_mu, c_mu)) if (s_mu * s_mu + c_mu * c_mu) > 1e-18 else 0.0
+                m_iv = mu0_phys + wrap_deg(m_phys_raw - mu0_phys)
+            else:
+                m_iv = m_k[idx_iv]
+                ok_iv = (q_iv >= q_flash_min) & np.isfinite(m_iv)
+                if not np.any(ok_iv):
+                    continue
 
             span_len = max(1e-3, s_hi - s_lo)
             if is_leg:
@@ -3006,7 +3037,8 @@ def _fit_rts_mount_track(
             if m_bins is None:
                 continue
 
-            m_bins = np.clip(m_bins, -max_clamp_deg, max_clamp_deg)
+            if cum_yaw_full is None:
+                m_bins = np.clip(m_bins, -max_clamp_deg, max_clamp_deg)
             acc_local = ok_iv & has_b[bidx_all]
             q_acc_50[idx_iv[acc_local]] = q_iv[acc_local]
 
@@ -3050,7 +3082,11 @@ def _fit_rts_mount_track(
                 if np.any(in_tr):
                     u = np.clip((t_rel[in_tr] - lo_tr) / max(hi_tr - lo_tr, 1e-6), 0.0, 1.0)
                     alpha = 0.5 - 0.5 * np.cos(math.pi * u)
-                    m_out_k[in_tr] = v_left + alpha * (v_right - v_left)
+                    dv = float(wrap_deg(v_right - v_left))
+                    m_out_k[in_tr] = v_left + alpha * dv
+
+        if cum_yaw_full is not None:
+            m_out_k[ep_full] = wrap_deg(m_out_k[ep_full] + cum_yaw_full[ep_full])
 
     return np.clip(m_out_k, -max_clamp_deg, max_clamp_deg), np.clip(q_acc_50, 0.0, 1.0)
 
@@ -3438,6 +3474,8 @@ def _estimate_span_offline_mounting(
     expected_body_height_m: float = 1.60,
     handling_windows_by_k: dict[int, list[tuple[float, float]]] | None = None,
     l_mount_cuts_by_k: dict[int, list[float]] | None = None,
+    cum_yaw_full: np.ndarray | None = None,
+    reset_adj_cuts_by_k: dict[int, list[float]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
     """Non-causal v2 continuous Leg (valgus-free knee-hinge Q_leg * q_ab + 1.0 s bouts) +
     Torso (planted co-planar lean + sustained progression walk Q_torso) + 1D smooth RTS
@@ -3479,11 +3517,12 @@ def _estimate_span_offline_mounting(
     if mode_6t:
         tk_ok[:, 1] = tk_ok[:, 0]
 
-    # Per-tracker L_mount epoch IDs and derivative-adjacency guards across > 2 deg L_mount cuts
+    # Per-tracker L_mount epoch IDs and derivative-adjacency guards across software resets
     epoch_id_50 = np.zeros((ns, 7), dtype=np.int32)
     cut_adj_50 = np.zeros((ns, 7), dtype=bool)
-    if l_mount_cuts_by_k:
-        for k, cuts in l_mount_cuts_by_k.items():
+    adj_cuts = reset_adj_cuts_by_k if reset_adj_cuts_by_k is not None else l_mount_cuts_by_k
+    if adj_cuts:
+        for k, cuts in adj_cuts.items():
             if not (0 <= k < 7) or not cuts:
                 continue
             for ct in sorted(set(float(v) for v in cuts)):
@@ -4003,6 +4042,7 @@ def _estimate_span_offline_mounting(
     #    on handling windows & > 2 deg L_mount cuts; never crossing L_mount cuts)
     # -----------------------------------------------------------------------
     frame_map = np.clip((np.arange(n_sub) + stride // 2) // stride, 0, ns - 1)
+    cum_yaw_50 = cum_yaw_full[idx_50] if cum_yaw_full is not None else None
     for k in range(7):
         if (not slot_present[k]) or (mode_6t and k == 1):
             continue
@@ -4021,6 +4061,8 @@ def _estimate_span_offline_mounting(
             q_drift_deg_per_sqrt_s=0.14,
             cauchy_c_deg=5.0,
             max_clamp_deg=30.0,
+            cum_yaw_full=(cum_yaw_full[:, k] if cum_yaw_full is not None else None),
+            cum_yaw_50=(cum_yaw_50[:, k] if cum_yaw_50 is not None else None),
         )
         m_out[:, k] = m_deg_k
         obs_k_full = q_acc_50_k[frame_map]
@@ -4046,6 +4088,7 @@ def _estimate_offline_mounting(
     detect_strap_shifts: bool = True,
     y_floor_m: float | None = None,
     attachment_events: list[dict[str, Any]] | None = None,
+    L_base: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
     """Solve non-causal clean-window mounting angles & observability masks for torso/legs (0..6)
     continuously across software resets, with per-tracker smooth ramps across handling windows."""
@@ -4071,9 +4114,11 @@ def _estimate_offline_mounting(
         if 0 <= k < 7:
             handling_windows_by_k.setdefault(k, []).append((float(ev["start_s"]) - t0, float(ev["end_s"]) - t0))
 
-    # Only cut an individual tracker k if its OWN software mounting matrix L_0 jumped (> 2 deg)
-    # across a reset boundary (never split globally on proportion/yaw/mounting resets or strap shifts).
-    l_mount_cuts_by_k: dict[int, list[float]] = {}
+    # Transport L_0 software-reset yaw steps algebraically into one unified physical gauge
+    # while keeping finite-difference/window isolation at any > 0.25 deg L_src reset boundary.
+    L_src = sess["L_mount"] if L_base is None else L_base
+    cum_yaw_full = np.zeros((n, 7), dtype=np.float64)
+    reset_adj_cuts_by_k: dict[int, list[float]] = {}
     for sp in sub_spans:
         s0 = int(sp["s0"])
         if s0 <= 0 or s0 >= n:
@@ -4081,8 +4126,15 @@ def _estimate_offline_mounting(
         for k in range(7):
             if not slot_present[k] or (mode_6t and k == 1):
                 continue
-            if float(geodesic_deg(sess["L_mount"][s0 - 1, k], sess["L_mount"][s0, k])) > 2.0:
-                l_mount_cuts_by_k.setdefault(k, []).append(float(t[s0] - t0))
+            L_pre = L_src[s0 - 1, k]
+            L_post = L_src[s0, k]
+            dy_step = _l_mount_step_yaw_deg(L_pre, L_post)
+            if abs(dy_step) > 1e-9:
+                cum_yaw_full[s0:, k] += dy_step
+            if float(geodesic_deg(L_pre, L_post)) > 0.25:
+                reset_adj_cuts_by_k.setdefault(k, []).append(float(t[s0] - t0))
+    if mode_6t:
+        cum_yaw_full[:, 1] = cum_yaw_full[:, 0]
 
     m_ref_deg = np.zeros((n, 9), dtype=np.float64)
     obs_mount_clean = np.zeros((n, 9), dtype=np.float64)
@@ -4116,7 +4168,9 @@ def _estimate_offline_mounting(
         y_floor_m=y_floor_m,
         expected_body_height_m=exp_body_h,
         handling_windows_by_k=handling_windows_by_k,
-        l_mount_cuts_by_k=l_mount_cuts_by_k,
+        l_mount_cuts_by_k={},
+        cum_yaw_full=cum_yaw_full,
+        reset_adj_cuts_by_k=reset_adj_cuts_by_k,
     )
     m_ref_deg[:, :7] = m_sub
     obs_mount_clean[:, :7] = obs_sub
@@ -5633,57 +5687,25 @@ def _reconstruct_span_pass2(
     Q_base = _build_q_steps(win_active)
     mu_f, L_f, mu_fp, L_fp, mu_bp, L_bp = _run_fb(Q_base, theta_loc_g, L_loc_g, win_active)
 
-    k_sep = max(1, int(round(half_w / step_s)))
-    delta_fb_deg = np.zeros((M, 9), dtype=np.float64)
-    z_fb = np.zeros((M, 9), dtype=np.float64)
-    for m in range(M):
-        ml = max(0, m - k_sep)
-        mr = min(M - 1, m + k_sep)
-        pf = np.diag(np.linalg.inv(L_fp[ml] + 1e-4 * np.eye(9)))
-        pb = np.diag(np.linalg.inv(L_bp[mr] + 1e-4 * np.eye(9)))
-        dt_span = max(0.0, t_g[mr] - t_g[ml])
-        have_both = (np.diag(L_fp[ml]) > 35.0) & (np.diag(L_bp[mr]) > 35.0)
-        diff = wrap_deg((mu_bp[mr] - mu_fp[ml]) * RAD2DEG)
-        sig_sum = np.sqrt(pf + pb + q_act_var * dt_span) * RAD2DEG
-        delta_fb_deg[m] = np.where(have_both, diff, 0.0)
-        z_fb[m] = np.where(have_both, np.abs(diff) / np.maximum(2.0, sig_sum), 0.0)
-
     Q_adapt = Q_base.copy()
-    slip_events: list[dict[str, Any]] = []
+    delta_fb_deg, z_fb, slip_events = _detect_relative_slip_events(
+        t_g,
+        float(prep["t_abs"][0]),
+        mu_fp,
+        L_fp,
+        mu_bp,
+        L_bp,
+        theta_loc_g,
+        obs_local_node,
+        Q_adapt,
+        half_w=half_w,
+        step_s=step_s,
+        q_act_var=q_act_var,
+        mode_6t=bool(prep.get("mode_6t", False)),
+    )
     bump_events: list[dict[str, Any]] = []
-    sep = max(1, int(round(12.0 / step_s)))
     for k in range(7):
         obs_k = np.where(obs_local_node[:, k])[0]
-        score = z_fb[:, k]
-        cand = np.where((score >= 2.15) & (np.abs(delta_fb_deg[:, k]) >= 4.5))[0]
-        used = np.zeros(M, dtype=bool)
-        order = cand[np.argsort(-(np.abs(delta_fb_deg[cand, k]) * score[cand]))]
-        for idx_p in order:
-            if used[idx_p]:
-                continue
-            used[max(0, idx_p - sep):min(M, idx_p + sep + 1)] = True
-            tc = t_g[idx_p]
-            m_pre = obs_k[(t_g[obs_k] >= tc - 14.0) & (t_g[obs_k] <= tc - 3.0)]
-            m_pst = obs_k[(t_g[obs_k] >= tc + 3.0) & (t_g[obs_k] <= tc + 14.0)]
-            if len(m_pre) >= 3 and len(m_pst) >= 3:
-                th_loc_deg_k = wrap_deg(theta_loc_g[:, k] * RAD2DEG)
-                step_persist = abs(float(wrap_deg(np.median(th_loc_deg_k[m_pst]) - np.median(th_loc_deg_k[m_pre]))))
-                if step_persist < 3.5:
-                    continue
-            slip_events.append({
-                "tracker": SHORT_NAMES[k],
-                "tracker_idx": int(k),
-                "t_s": float(tc),
-                "t_abs": float(prep["t_abs"][0] + tc),
-                "delta_fb_deg": float(delta_fb_deg[idx_p, k]),
-                "z_fb": float(z_fb[idx_p, k]),
-            })
-            w_rad = max(1, int(round(2.5 / step_s)))
-            j0 = max(0, idx_p - w_rad)
-            j1 = min(max(0, M - 2), idx_p + w_rad)
-            if M > 1 and j1 >= j0:
-                jump_var = (max(abs(delta_fb_deg[idx_p, k]), 8.0) * DEG2RAD) ** 2
-                Q_adapt[j0:j1 + 1, k, k] += jump_var / max(1, (j1 - j0 + 1))
 
         if len(obs_k) >= 12:
             th_k_deg = wrap_deg(theta_loc_g[:, k] * RAD2DEG)
@@ -5841,7 +5863,7 @@ def _snapshot_inspector_pass(
     # 1. Tracker local position (X, Y, Z) in cm in each bone's local frame (proximal joint origin)
     pos_cm = np.full((t_len, 9, 3), np.nan, dtype=np.float32)
     L_ref_sub = L_mount_ref[insp_idx]
-    L_0_sub = sess["L_mount"][insp_idx]
+    L_0_init = sess["L_mount"][0]
     v_sub = pcb_to_prox[insp_idx]
     for k in range(9):
         if (not slot_present[k]) or (mode_6t and k == 1):
@@ -5860,7 +5882,7 @@ def _snapshot_inspector_pass(
         for k in range(9):
             if (not slot_present[k]) or (mode_6t and k == 1):
                 continue
-            R_rel = np.einsum("fji,fjk->fik", L_0_sub[:, k], L_ref_sub[:, k])
+            R_rel = np.einsum("ji,fjk->fik", L_0_init[k], L_ref_sub[:, k])
             R_rel_insp[:, k] = R_rel
             mount_deg[:, k, :] = Rotation.from_matrix(R_rel).as_euler("YXZ", degrees=True).astype(np.float32)
 
@@ -6787,6 +6809,7 @@ def reconstruct_reference(
         detect_strap_shifts=detect_strap_shifts,
         y_floor_m=y_floor_pre,
         attachment_events=attachment_events,
+        L_base=L_base_p2,
     )
     if mount_shift_events:
         strap_shift_events.extend(mount_shift_events)

@@ -403,7 +403,7 @@ def _warm_phase1_leaves() -> dict[str, Any]:
         True, 0.0, 1.6, 0.0, True, 1.0, 0.0, 0.0, 0.0, True,
         True, np.zeros(9, dtype=np.float64), 0.0,
         True, 50.0, np.full(9, 50.0, dtype=np.float64),
-        True, True, True,
+        True, True, True, 0,
     )
     feb_mod.front_end_bus_reset_continuity_njit(feb_st)
     ps_st = ps_mod.make_posture_state()
@@ -670,7 +670,7 @@ def _warm_replay_loop() -> dict[str, Any]:
     dec_yaw = np.zeros(9, dtype=np.float64)
     evt, f_evt = step_chunk_njit(
         b.trk, b.skel, b.sa, b.lt, b.otpe, b.sd, b.ahr, b.k9, b.om, b.sp, b.hrg, b.sh, b.sw, b.bg,
-        b.feb, b.ps,
+        b.feb, b.ps, b.ap,
         sb, out, 0, 0, 1, cfg_i64, cfg_f64, run_i64, run_f64, trace_f64, trace_i64,
         dec_id, dec_yaw, rt.addrs, rt.ptrs,
     )

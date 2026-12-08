@@ -1445,16 +1445,17 @@ from shark_py.shark.replay_loop_kernel import (
     CFG_I_ASYNC_SWAP, CFG_I_BG_EN, CFG_I_DUMP_LV2, CFG_I_ENFORCE_C, CFG_I_IS_6T, CFG_I_LEN,
     CFG_I_LT_EN, CFG_I_REF_SEEDED, CFG_I_RUN_SA, CFG_I_SKEL_HAS_LH, CFG_I_SKEL_HAS_RH, CFG_I_TRACE_EN,
     EVT_AH_TINYORI, EVT_BGREF_APPLY, EVT_BGREF_TRIGGER, EVT_DONE,
-    EVT_RECENTER_SYNC, EVT_RESET, EVT_SWAP_EVAL,
-    PHASE_POST_AH_INFER, PHASE_POST_BGREF_APPLY, PHASE_POST_BGREF_TRIGGER, PHASE_POST_RECENTER_SYNC,
+    EVT_POLARITY_CHANGED, EVT_RECENTER_SYNC, EVT_RESET, EVT_SWAP_EVAL,
+    PHASE_POST_AH_INFER, PHASE_POST_BGREF_APPLY, PHASE_POST_BGREF_TRIGGER,
+    PHASE_POST_POLARITY_CHANGED, PHASE_POST_RECENTER_SYNC,
     PHASE_POST_SWAP_EVAL, PHASE_START,
     RUN_F_AGE9_BASE, RUN_F_AWORLD_BASE, RUN_F_COS_PSI_BASE, RUN_F_CUR_DT_S, RUN_F_CUR_HMD_AGE,
-    RUN_F_CUR_T_S, RUN_F_LEN, RUN_F_NEXT_BG_S, RUN_F_NEXT_INFER_S, RUN_F_NEXT_SWAP_S,
+    RUN_F_CUR_SDT_S, RUN_F_CUR_T_S, RUN_F_LEN, RUN_F_NEXT_BG_S, RUN_F_NEXT_INFER_S, RUN_F_NEXT_SWAP_S,
     RUN_F_RADJ_BASE, RUN_F_REC_DATA_BASE, RUN_F_SIN_PSI_BASE, RUN_F_SLIP_T_BASE, RUN_F_TR_LAST_T,
     RUN_I_AH_INGEST_CALLS, RUN_I_AH_STATE_CODE, RUN_I_AH_SVF_BAND_OK, RUN_I_BG_HAS_PENDING,
     RUN_I_BG_IN_FLIGHT, RUN_I_BG_PUBLISH_AT_NS, RUN_I_COMP_LT_CALLS, RUN_I_CUR_F, RUN_I_CUR_FLAGS,
     RUN_I_CUR_NOW_NS, RUN_I_CUR_RC, RUN_I_CUR_STAB, RUN_I_FEED_CALLS, RUN_I_LEN, RUN_I_LOG_CAP,
-    RUN_I_OTPE_CALLS, RUN_I_OUT_IDX, RUN_I_PREV_NS, RUN_I_PREV_RC, RUN_I_REC_COUNT,
+    RUN_I_OTPE_CALLS, RUN_I_OUT_IDX, RUN_I_POL_CHANGED_MASK, RUN_I_PREV_NS, RUN_I_PREV_RC, RUN_I_REC_COUNT,
     RUN_I_REC_FRAME_BASE, RUN_I_RESUME_PHASE, RUN_I_SKEL_CALLS, RUN_I_SLIP_COUNT, RUN_I_SLIP_EDGE_BASE,
     RUN_I_SPINE_CALLS, RUN_I_TR_COUNT, RUN_I_TR_EMITTED,
     TRACE_F64_COLS, TRACE_I64_COLS,
@@ -1689,19 +1690,21 @@ def step_chunk_njit(
     decision_identity: Any = None, decision_yaw: Any = None,
     seam_addrs: Any = None, seam_ptrs: Any = None,
     feb: Optional[FrontEndBusState] = None, ps: Optional[PostureState] = None,
+    ap: Optional[AccelPolarityState] = None,
 ) -> tuple[int, int]:
     """Backward-compatible entry delegating to decoupled replay_loop_kernel.step_chunk_njit."""
     feb_st = _make_feb_state() if feb is None else feb
     ps_st = _make_ps_state() if ps is None else ps
+    ap_st = _make_ap_state(enabled=False) if ap is None else ap
     if seam_addrs is None or seam_ptrs is None:
         tmp_b = PipelineBundle(
-            trk, skel, sa, lt, otpe, sd, ahr, k9, om, sp, hrg, _make_ap_state(enabled=False), sh, sw, bg,
+            trk, skel, sa, lt, otpe, sd, ahr, k9, om, sp, hrg, ap_st, sh, sw, bg,
             feb_st, ps_st,
         )
         rt = build_seam_runtime(tmp_b)
         seam_addrs, seam_ptrs = rt.addrs, rt.ptrs
     return _step_chunk_kernel_njit(
-        trk, skel, sa, lt, otpe, sd, ahr, k9, om, sp, hrg, sh, sw, bg, feb_st, ps_st,
+        trk, skel, sa, lt, otpe, sd, ahr, k9, om, sp, hrg, sh, sw, bg, feb_st, ps_st, ap_st,
         sb, out, f_start, f_end, stride, cfg_i64, cfg_f64, run_i64, run_f64,
         trace_f64, trace_i64, decision_identity, decision_yaw, seam_addrs, seam_ptrs,
     )
@@ -1712,18 +1715,19 @@ __all__ = [
     "CFG_I_ASYNC_SWAP", "CFG_I_BG_EN", "CFG_I_DUMP_LV2", "CFG_I_ENFORCE_C", "CFG_I_IS_6T", "CFG_I_LEN",
     "CFG_I_LT_EN", "CFG_I_REF_SEEDED", "CFG_I_RUN_SA", "CFG_I_SKEL_HAS_LH", "CFG_I_SKEL_HAS_RH", "CFG_I_TRACE_EN",
     "ConfigView", "EVT_AH_TINYORI", "EVT_BGREF_APPLY", "EVT_BGREF_TRIGGER", "EVT_DONE",
-    "EVT_RECENTER_SYNC", "EVT_RESET", "EVT_SWAP_EVAL",
+    "EVT_POLARITY_CHANGED", "EVT_RECENTER_SYNC", "EVT_RESET", "EVT_SWAP_EVAL",
     "FirstTimeSetupView", "HighDisturbanceTrackerFilterView", "IkDefaults", "IkHeadingConfig", "IkHeadingConfigManager",
     "IkHeadingManager", "IkStatusSnapshot", "IkThreadSchedulerHook", "LiveSwapView", "OnlineMountingView",
-    "PHASE_POST_AH_INFER", "PHASE_POST_BGREF_APPLY", "PHASE_POST_BGREF_TRIGGER", "PHASE_POST_RECENTER_SYNC",
+    "PHASE_POST_AH_INFER", "PHASE_POST_BGREF_APPLY", "PHASE_POST_BGREF_TRIGGER",
+    "PHASE_POST_POLARITY_CHANGED", "PHASE_POST_RECENTER_SYNC",
     "PHASE_POST_SWAP_EVAL", "PHASE_START", "PipelineBundle", "ProportionsView",
     "RUN_F_AGE9_BASE", "RUN_F_AWORLD_BASE", "RUN_F_COS_PSI_BASE", "RUN_F_CUR_DT_S", "RUN_F_CUR_HMD_AGE",
-    "RUN_F_CUR_T_S", "RUN_F_LEN", "RUN_F_NEXT_BG_S", "RUN_F_NEXT_INFER_S", "RUN_F_NEXT_SWAP_S",
+    "RUN_F_CUR_SDT_S", "RUN_F_CUR_T_S", "RUN_F_LEN", "RUN_F_NEXT_BG_S", "RUN_F_NEXT_INFER_S", "RUN_F_NEXT_SWAP_S",
     "RUN_F_RADJ_BASE", "RUN_F_REC_DATA_BASE", "RUN_F_SIN_PSI_BASE", "RUN_F_SLIP_T_BASE", "RUN_F_TR_LAST_T",
     "RUN_I_AH_INGEST_CALLS", "RUN_I_AH_STATE_CODE", "RUN_I_AH_SVF_BAND_OK", "RUN_I_BG_HAS_PENDING",
     "RUN_I_BG_IN_FLIGHT", "RUN_I_BG_PUBLISH_AT_NS", "RUN_I_COMP_LT_CALLS", "RUN_I_CUR_F", "RUN_I_CUR_FLAGS",
     "RUN_I_CUR_NOW_NS", "RUN_I_CUR_RC", "RUN_I_CUR_STAB", "RUN_I_FEED_CALLS", "RUN_I_LEN", "RUN_I_LOG_CAP",
-    "RUN_I_OTPE_CALLS", "RUN_I_OUT_IDX", "RUN_I_PREV_NS", "RUN_I_PREV_RC", "RUN_I_REC_COUNT",
+    "RUN_I_OTPE_CALLS", "RUN_I_OUT_IDX", "RUN_I_POL_CHANGED_MASK", "RUN_I_PREV_NS", "RUN_I_PREV_RC", "RUN_I_REC_COUNT",
     "RUN_I_REC_FRAME_BASE", "RUN_I_RESUME_PHASE", "RUN_I_SKEL_CALLS", "RUN_I_SLIP_COUNT", "RUN_I_SLIP_EDGE_BASE",
     "RUN_I_SPINE_CALLS", "RUN_I_TR_COUNT", "RUN_I_TR_EMITTED",
     "RecorderView", "RigidSpineView", "SeatedDriftView", "SessionShiftView", "SetupSummaryView",

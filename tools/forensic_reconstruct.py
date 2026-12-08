@@ -1828,6 +1828,133 @@ WIDE_RESET_PRIOR_SIGMA_DEG = np.array(
 )
 
 
+def _slip_ref_node(k: int, mode_6t: bool) -> int:
+    """Return anatomical reference parent/neighbor node for relative slip checking."""
+    if k == 0:
+        return 2 if mode_6t else 1
+    if k == 1:
+        return 2
+    if k == 2:
+        return 0 if mode_6t else 1
+    if k in (3, 4):
+        return 0
+    if k == 5:
+        return 3
+    if k == 6:
+        return 4
+    return 2
+
+
+def _detect_relative_slip_events(
+    t_g: np.ndarray,
+    t_abs_0: float,
+    mu_fp: np.ndarray,
+    L_fp: np.ndarray,
+    mu_bp: np.ndarray,
+    L_bp: np.ndarray,
+    theta_loc_g: np.ndarray,
+    obs_local_node: np.ndarray,
+    Q_adapt: np.ndarray,
+    half_w: float,
+    step_s: float,
+    q_act_var: float,
+    mode_6t: bool,
+) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
+    """Relative-to-parent disjoint past-vs-future slip detector with wrap-safe body-median blame attribution."""
+    M = len(t_g)
+    k_sep = max(1, int(round(half_w / step_s)))
+    delta_fb_deg = np.zeros((M, 9), dtype=np.float64)
+    z_fb = np.zeros((M, 9), dtype=np.float64)
+    blame_ok = np.zeros((M, 9), dtype=bool)
+    eye9 = 1e-4 * np.eye(9, dtype=np.float64)
+
+    for m in range(M):
+        ml = max(0, m - k_sep)
+        mr = min(M - 1, m + k_sep)
+        dt_span = max(0.0, float(t_g[mr] - t_g[ml]))
+        P_f = np.linalg.inv(L_fp[ml] + eye9)
+        P_b = np.linalg.inv(L_bp[mr] + eye9)
+
+        ok_node = np.zeros(7, dtype=bool)
+        da_all = np.zeros(7, dtype=np.float64)
+        for j in range(7):
+            if mode_6t and j == 1:
+                continue
+            if L_fp[ml, j, j] > 35.0 and L_bp[mr, j, j] > 35.0:
+                ok_node[j] = True
+                da_all[j] = float(wrap_deg(float(mu_bp[mr, j] - mu_fp[ml, j]) * RAD2DEG))
+
+        for k in range(7):
+            if mode_6t and k == 1:
+                continue
+            p = _slip_ref_node(k, mode_6t)
+            if not (ok_node[k] and ok_node[p]):
+                continue
+            da_k = da_all[k]
+            da_p = da_all[p]
+            diff_rel = float(wrap_deg(da_k - da_p))
+            vf_rel = max(0.0, float(P_f[k, k] + P_f[p, p] - 2.0 * P_f[k, p]))
+            vb_rel = max(0.0, float(P_b[k, k] + P_b[p, p] - 2.0 * P_b[k, p]))
+            sig_rel = math.sqrt(max(0.0, vf_rel + vb_rel + 2.0 * q_act_var * dt_span)) * RAD2DEG
+            z_rel = abs(diff_rel) / max(2.0, sig_rel)
+            delta_fb_deg[m, k] = diff_rel
+            z_fb[m, k] = z_rel
+            if z_rel >= 2.15 and abs(diff_rel) >= 4.5:
+                core_diffs = [float(wrap_deg(da_all[j] - da_p)) for j in range(7) if ok_node[j]]
+                if len(core_diffs) >= 3:
+                    d_med_rel_p = float(np.median(core_diffs))
+                    db_p = float(wrap_deg(-d_med_rel_p))
+                    db_k = float(wrap_deg(diff_rel - d_med_rel_p))
+                else:
+                    db_p = da_p
+                    db_k = da_k
+                if (db_k * diff_rel > 0.0) and (abs(db_k) >= abs(db_p)):
+                    blame_ok[m, k] = True
+
+    slip_events: list[dict[str, Any]] = []
+    sep = max(1, int(round(12.0 / step_s)))
+    w_rad = max(1, int(round(2.5 / step_s)))
+    for k in range(7):
+        if mode_6t and k == 1:
+            continue
+        p = _slip_ref_node(k, mode_6t)
+        score = z_fb[:, k]
+        cand = np.where(blame_ok[:, k])[0]
+        if len(cand) == 0:
+            continue
+        used = np.zeros(M, dtype=bool)
+        order = cand[np.argsort(-(np.abs(delta_fb_deg[cand, k]) * score[cand]))]
+        obs_kp = np.where(obs_local_node[:, k] & obs_local_node[:, p])[0]
+        rel_loc_deg = wrap_deg((theta_loc_g[:, k] - theta_loc_g[:, p]) * RAD2DEG)
+        for idx_p in order:
+            if used[idx_p]:
+                continue
+            used[max(0, idx_p - sep):min(M, idx_p + sep + 1)] = True
+            tc = float(t_g[idx_p])
+            m_pre = obs_kp[(t_g[obs_kp] >= tc - 14.0) & (t_g[obs_kp] <= tc - 3.0)]
+            m_pst = obs_kp[(t_g[obs_kp] >= tc + 3.0) & (t_g[obs_kp] <= tc + 14.0)]
+            if len(m_pre) >= 3 and len(m_pst) >= 3:
+                step_persist_rel = abs(float(wrap_deg(float(np.median(rel_loc_deg[m_pst])) - float(np.median(rel_loc_deg[m_pre])))))
+                if step_persist_rel < 3.5:
+                    continue
+            diff_val = float(delta_fb_deg[idx_p, k])
+            slip_events.append({
+                "tracker": SHORT_NAMES[k],
+                "tracker_idx": int(k),
+                "t_s": tc,
+                "t_abs": float(t_abs_0 + tc),
+                "delta_fb_deg": diff_val,
+                "z_fb": float(z_fb[idx_p, k]),
+            })
+            j0 = max(0, idx_p - w_rad)
+            j1 = min(max(0, M - 2), idx_p + w_rad)
+            if M > 1 and j1 >= j0:
+                jump_var = (max(abs(diff_val), 8.0) * DEG2RAD) ** 2
+                Q_adapt[j0:j1 + 1, k, k] += jump_var / max(1, (j1 - j0 + 1))
+
+    return delta_fb_deg, z_fb, slip_events
+
+
 def reconstruct_span(
     prep: dict[str, Any],
     anchor_start: bool = True,
@@ -2143,63 +2270,29 @@ def reconstruct_span(
     Q_base = _build_q_steps(win_active)
     mu_f, L_f, mu_fp, L_fp, mu_b, L_b, mu_bp, L_bp = _run_fb_passes(Q_base, theta_loc_g, L_loc_g, win_active)
 
-    # Disjoint past-vs-future predictive test at separation gap = win_s (no shared frames!)
-    k_sep = max(1, int(round(half_w / step_s)))
-    delta_fb_deg = np.zeros((M, 9), dtype=np.float64)
-    z_fb = np.zeros((M, 9), dtype=np.float64)
-    for m in range(M):
-        ml = max(0, m - k_sep)
-        mr = min(M - 1, m + k_sep)
-        # Require substantial non-overlapping past AND future precision (>= 35 rad^-2 -> sigma <= 9.7 deg)
-        pf = np.diag(np.linalg.inv(L_fp[ml] + 1e-4 * np.eye(9)))
-        pb = np.diag(np.linalg.inv(L_bp[mr] + 1e-4 * np.eye(9)))
-        dt_span = max(0.0, t_g[mr] - t_g[ml])
-        have_both = (np.diag(L_fp[ml]) > 35.0) & (np.diag(L_bp[mr]) > 35.0)
-        diff = wrap_deg((mu_bp[mr] - mu_fp[ml]) * RAD2DEG)
-        sig_sum = np.sqrt(pf + pb + q_act_var * dt_span) * RAD2DEG
-        delta_fb_deg[m] = np.where(have_both, diff, 0.0)
-        z_fb[m] = np.where(have_both, np.abs(diff) / np.maximum(2.0, sig_sum), 0.0)
-
-    # Pass 2: Adaptive jump/slip Q inflation & step-vs-bump separation
+    # Relative-to-parent disjoint past-vs-future slip test with body-median blame attribution
     Q_adapt = Q_base.copy()
-    slip_events: list[dict[str, Any]] = []
+    delta_fb_deg, z_fb, slip_events = _detect_relative_slip_events(
+        t_g,
+        float(prep["t_abs"][0]),
+        mu_fp,
+        L_fp,
+        mu_bp,
+        L_bp,
+        theta_loc_g,
+        obs_local_node,
+        Q_adapt,
+        half_w=half_w,
+        step_s=step_s,
+        q_act_var=q_act_var,
+        mode_6t=bool(prep.get("mode_6t", False)),
+    )
+
     bump_events: list[dict[str, Any]] = []
-    sep = max(1, int(round(12.0 / step_s)))
     for k in range(9):
         if k in (7, 8) and not cal_arm_ok[k - 7]:
             continue
         obs_k = np.where(obs_local_node[:, k])[0]
-        score = z_fb[:, k]
-        cand = np.where((score >= 2.15) & (np.abs(delta_fb_deg[:, k]) >= 4.5))[0]
-        used = np.zeros(M, dtype=bool)
-        order = cand[np.argsort(-(np.abs(delta_fb_deg[cand, k]) * score[cand]))]
-        for idx_p in order:
-            if used[idx_p]:
-                continue
-            used[max(0, idx_p - sep):min(M, idx_p + sep + 1)] = True
-            # Verify persistent step change between [t-14s..t-3s] and [t+3s..t+14s] to avoid confusing 5s bumps with steps
-            tc = t_g[idx_p]
-            m_pre = obs_k[(t_g[obs_k] >= tc - 14.0) & (t_g[obs_k] <= tc - 3.0)]
-            m_pst = obs_k[(t_g[obs_k] >= tc + 3.0) & (t_g[obs_k] <= tc + 14.0)]
-            if len(m_pre) >= 3 and len(m_pst) >= 3:
-                th_loc_deg_k = wrap_deg(theta_loc_g[:, k] * RAD2DEG)
-                step_persist = abs(float(wrap_deg(np.median(th_loc_deg_k[m_pst]) - np.median(th_loc_deg_k[m_pre]))))
-                if step_persist < 3.5:
-                    continue
-            slip_events.append({
-                "tracker": SHORT_NAMES[k],
-                "tracker_idx": int(k),
-                "t_s": float(tc),
-                "t_abs": float(prep["t_abs"][0] + tc),
-                "delta_fb_deg": float(delta_fb_deg[idx_p, k]),
-                "z_fb": float(z_fb[idx_p, k]),
-            })
-            w_rad = max(1, int(round(2.5 / step_s)))
-            j0 = max(0, idx_p - w_rad)
-            j1 = min(max(0, M - 2), idx_p + w_rad)
-            if j1 >= j0:
-                jump_var = (max(abs(delta_fb_deg[idx_p, k]), 8.0) * DEG2RAD) ** 2
-                Q_adapt[j0:j1 + 1, k, k] += jump_var / max(1, (j1 - j0 + 1))
 
         if len(obs_k) >= 12:
             th_k_deg = wrap_deg(theta_loc_g[:, k] * RAD2DEG)

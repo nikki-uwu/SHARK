@@ -4509,7 +4509,8 @@ function getHeatmapSpecs() {
     { id: "on_edge_eig",      title: "9. On Offset Cum",    sub: "eig/12",       arr: state.data.on_edge_eig,      rows: 9, labels: eNames, fullLabels: eFull, gutterLabels: eMini,  mode: "unit" },
     { id: "on_mount_gate",    title: "10. On Mount Latch",  sub: "active 0..6",  arr: state.data.on_mount_gate,    rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit" },
     { id: "on_seated_gate",   title: "11. On Seated",       sub: "drift gate",   arr: state.data.on_seated_gate,   rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit" },
-    { id: "on_hd_weight",     title: "12. On Disturb",      sub: "hd_weight",    arr: state.data.on_hd_weight,     rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit" },
+    { id: "on_hd_weight",     title: "12. On Disturb",      sub: "1 - hd_w",     arr: state.data.on_hd_weight,     rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit",
+      tipNote: "0=clean / K9 OFF | 1=heavy damping (1 - hd_weight)" },
     { id: "on_global_gate",   title: "13. Global Gate",     sub: "band / ah",    arr: state.data.on_global_gate,   rows: 2, labels: ["svf_band", "ah_state"], mode: "global" },
   ];
 }

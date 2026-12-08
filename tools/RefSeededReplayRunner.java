@@ -10,15 +10,19 @@ import dev.slimevr.tracking.processor.config.SkeletonConfigToggles;
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine;
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery;
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator;
+import dev.slimevr.tracking.processor.ik.FrontEndSignalBus;
 import dev.slimevr.tracking.processor.ik.HighDisturbanceTrackerFilter;
 import dev.slimevr.tracking.processor.ik.HmdRecenterGuard;
+import dev.slimevr.tracking.processor.ik.IkDefaults;
 import dev.slimevr.tracking.processor.ik.IkHeadingManager;
 import dev.slimevr.tracking.processor.ik.IkMath;
 import dev.slimevr.tracking.processor.ik.LiveSwapMonitor;
 import dev.slimevr.tracking.processor.ik.OnlineMountingEstimator;
 import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator;
+import dev.slimevr.tracking.processor.ik.PostureAndStandingState;
 import dev.slimevr.tracking.processor.ik.SeatedLyingDriftEstimator;
 import dev.slimevr.tracking.processor.ik.SessionShiftDetector;
+import dev.slimevr.tracking.processor.ik.TrackerAccelPolarityMonitor;
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton;
 import dev.slimevr.tracking.trackers.Tracker;
 import dev.slimevr.tracking.trackers.TrackerPosition;
@@ -88,7 +92,6 @@ public final class RefSeededReplayRunner {
     private static final MethodHandle MH_TRACKER_SET_ROT;
     private static final MethodHandle MH_TRACKER_SET_ACC;
     private static final VarHandle VH_TRACKER_LAST_TICK;
-    private static final MethodHandle MH_STRAP_STEP_GUARDED;
     private static final MethodHandle MH_SKEL_UPDATE_TRANSFORMS;
     private static final MethodHandle MH_SKEL_UPDATE_COMPUTED_TRACKERS;
 
@@ -100,7 +103,6 @@ public final class RefSeededReplayRunner {
             MH_TRACKER_SET_ROT = pub.unreflect(findByPrefix(Tracker.class, "setRotation-"));
             MH_TRACKER_SET_ACC = pub.unreflect(findByPrefix(Tracker.class, "setAcceleration-"));
             VH_TRACKER_LAST_TICK = privTracker.findVarHandle(Tracker.class, "lastDataTickNs", long.class);
-            MH_STRAP_STEP_GUARDED = pub.unreflect(findByPrefixExactArgs(OnlineTrackerPositionEstimator.class, "stepDirectGuarded-", 10));
 
             Method updTrans = HumanSkeleton.class.getDeclaredMethod("updateTransforms");
             updTrans.setAccessible(true);
@@ -121,15 +123,6 @@ public final class RefSeededReplayRunner {
             }
         }
         throw new IllegalStateException("Method not found with prefix '" + prefix + "' on " + cls.getName());
-    }
-
-    private static Method findByPrefixExactArgs(Class<?> cls, String prefix, int paramCount) {
-        for (Method m : cls.getMethods()) {
-            if (m.getName().startsWith(prefix) && !m.getName().endsWith("$default") && m.getParameterCount() == paramCount) {
-                return m;
-            }
-        }
-        throw new IllegalStateException("Method not found: " + prefix + " (args=" + paramCount + ") on " + cls.getName());
     }
 
     private static Field getField(Class<?> cls, String name) throws NoSuchFieldException {
@@ -556,11 +549,14 @@ public final class RefSeededReplayRunner {
         getField(AutoHeadingRecovery.class, "lastUprightFrac").setDouble(ah, isUprightStart ? 1.0 : 0.0);
         ah.refreshSnapshot();
 
-        // 4. AnalyticalSmoothSpine: seed standing HMD height + steady-state 1st-order EMA state at t_0
+        // 4. AnalyticalSmoothSpine & PostureAndStandingState: seed standing HMD height + steady-state 1st-order EMA state at t_0
         //    so Frame 0 starts warm without cold-start lag or crouched standingHmdY corruption.
         if (Double.isFinite(standHmdY) && standHmdY > 0.25) {
             getField(AnalyticalSmoothSpine.class, "standingHmdY").setFloat(spine, (float) standHmdY);
             getField(AnalyticalSmoothSpine.class, "standingHmdYSamples").setInt(spine, 40);
+            PostureAndStandingState ps = skel.getIkHeadingManager().getPostureState();
+            getField(PostureAndStandingState.class, "yStandM").setDouble(ps, standHmdY);
+            getField(PostureAndStandingState.class, "yStandSamples").setInt(ps, 100);
         }
         if (Double.isFinite(spineWSm)) {
             double clampedW = Math.max(0.0, Math.min(1.0, spineWSm));
@@ -825,6 +821,9 @@ public final class RefSeededReplayRunner {
         skel.getLegTweaks().setEnabled(legTweaksEnabled);
 
         IkHeadingManager mgr = skel.getIkHeadingManager();
+        FrontEndSignalBus frontEndBus = mgr.getFrontEndBus();
+        PostureAndStandingState postureState = mgr.getPostureState();
+        TrackerAccelPolarityMonitor polMon = mgr.getTrackerAccelPolarityMonitor();
         HmdRecenterGuard recenterGuard = mgr.getHmdRecenterGuard();
         OnlineTrackerPositionEstimator strap = mgr.getTrackerPositionEstimator();
         AutoHeadingRecovery ah = mgr.getAutoHeading();
@@ -834,6 +833,22 @@ public final class RefSeededReplayRunner {
         SessionShiftDetector shiftDet = mgr.getSessionShiftDetector();
         LiveSwapMonitor swapMon = mgr.getLiveSwapMonitor();
         BackgroundReferenceEstimator bgRef = mgr.getBackgroundReferenceEstimator();
+
+        boolean sharkEnabled = (cfgNode == null) || cfgNode.path("sharkEnabled").asBoolean(true);
+        boolean polMonEnabled = sharkEnabled && !"false".equalsIgnoreCase(System.getProperty("probe.polMon", "true"));
+        double headShiftM = (double) hpm.getOffset(SkeletonConfigOffsets.HEAD);
+        double neckLengthM = (double) hpm.getOffset(SkeletonConfigOffsets.NECK);
+        frontEndBus.reset();
+        frontEndBus.setHeadNeckOffsets(headShiftM, neckLengthM);
+        postureState.setExpectedEyeHeightM(PostureAndStandingState.expectedEyeHeightFromSkeleton(skel));
+        postureState.reset();
+        polMon.setHeadNeckOffsets(headShiftM, neckLengthM);
+        polMon.setEnabled(polMonEnabled);
+        polMon.reset();
+        for (int j = 0; j < N_IMUS; j++) {
+            imuSkel[j].setAccelPolarityOp(0);
+            imuSkel[j].setAccelPolarityTrusted(true);
+        }
 
         boolean bgRefEnabled = !"false".equalsIgnoreCase(System.getProperty("probe.bgRef", "true"));
         double bgRefLagS = parseDoubleProp("probe.bgRefLagS", BackgroundReferenceEstimator.LAG_NOMINAL_S);
@@ -882,16 +897,25 @@ public final class RefSeededReplayRunner {
         double[] tmpHdW9 = new double[N_IMUS];
         double[] tmpSvfInfo9 = new double[N_IMUS];
         double[] pHmd3 = new double[3];
-        double[] aWorld = new double[N_IMUS * 3];
-        double[] rAdj = new double[N_IMUS * 9];
-        double[] ageMs9 = new double[N_IMUS];
+        double[] qHmd4 = new double[]{0.0, 0.0, 0.0, 1.0};
+        double[] polQRaw36 = new double[N_IMUS * 4];
+        double[] polASens27 = new double[N_IMUS * 3];
+        double[] polQWf36 = new double[N_IMUS * 4];
+        double[] polRot3 = new double[3];
+        double[] polCand3 = new double[3];
+        List<Map<String, Object>> polTransitions = new ArrayList<>();
+        for (int j = 0; j < N_IMUS; j++) {
+            polQWf36[j * 4 + 0] = 0.0;
+            polQWf36[j * 4 + 1] = Math.sin(0.5 * curPsi[j]);
+            polQWf36[j * 4 + 2] = 0.0;
+            polQWf36[j * 4 + 3] = Math.cos(0.5 * curPsi[j]);
+        }
         float[] qScratch = new float[4];
 
         long tWall0 = System.nanoTime();
         int nFramesOut = 0;
         int prevRc = -1;
         int psiUpdatesMidclip = 0;
-        long prevPreUpdateNs = 0L;
         double lastTS = 0.0;
         double nextInferS = 0.0;
         double nextBgSolveS = 0.0;
@@ -947,6 +971,9 @@ public final class RefSeededReplayRunner {
                         nextSwapEvalS = tS + 5.0;
                     } else if (rc != prevRc) {
                         String rType = resetTypes.getOrDefault(rc, "yaw");
+                        frontEndBus.resetContinuity();
+                        postureState.onPauseOrRecenter();
+                        polMon.onFullReset();
                         if ("full".equalsIgnoreCase(rType) || "mounting".equalsIgnoreCase(rType)) {
                             strap.onMountingOrFullReset(skel);
                             if ("full".equalsIgnoreCase(rType)) {
@@ -983,10 +1010,13 @@ public final class RefSeededReplayRunner {
                         for (int j = 0; j < N_IMUS; j++) {
                             curCosPsi[j] = Math.cos(curPsi[j]);
                             curSinPsi[j] = Math.sin(curPsi[j]);
+                            polQWf36[j * 4 + 0] = 0.0;
+                            polQWf36[j * 4 + 1] = Math.sin(0.5 * curPsi[j]);
+                            polQWf36[j * 4 + 2] = 0.0;
+                            polQWf36[j * 4 + 3] = Math.cos(0.5 * curPsi[j]);
                         }
                         psiUpdatesMidclip++;
                         nextInferS = tS + 3.5;
-                        prevPreUpdateNs = 0L;
                     }
 
                     // Native devices
@@ -997,8 +1027,8 @@ public final class RefSeededReplayRunner {
 
                     normQuatXyzwInto(hqx, hqy, hqz, hqw, qScratch);
                     float hnx = qScratch[0], hny = qScratch[1], hnz = qScratch[2], hnw = qScratch[3];
+                    qHmd4[0] = hnx; qHmd4[1] = hny; qHmd4[2] = hnz; qHmd4[3] = hnw;
                     setTrackerPose(headTracker, hpx, hpy, hpz, hnw, hnx, hny, hnz, hmdConn, hAge, nowNs);
-                    double hmdAgeMs = hmdConn ? (hAge >= 0f ? (double) hAge : 0.0) : 1e9;
 
                     if (lHandTracker != null) {
                         boolean lc = (flags & (1 << 13)) != 0;
@@ -1017,6 +1047,9 @@ public final class RefSeededReplayRunner {
 
                     // 9 IMUs
                     boolean rawMountOverrideNow = useRawMountOverride && (rc == rawMountOverrideRc);
+                    int polConnMask = 0;
+                    int polFreshMask = 0;
+                    final boolean polActive = polMon.getEnabled();
                     for (int j = 0; j < N_IMUS; j++) {
                         int o = base + 120 + j * 48;
                         float qrx = bb.getFloat(o + 0), qry = bb.getFloat(o + 4), qrz = bb.getFloat(o + 8), qrw = bb.getFloat(o + 12);
@@ -1025,17 +1058,59 @@ public final class RefSeededReplayRunner {
                         float iAge = bb.getFloat(o + 44);
                         boolean iConn = (flags & (1 << (15 + j))) != 0;
 
-                        double cp = curCosPsi[j];
-                        double sp = curSinPsi[j];
-                        double awx = cp * ax + sp * az;
-                        double awy = ay;
-                        double awz = -sp * ax + cp * az;
-                        aWorld[j * 3 + 0] = awx;
-                        aWorld[j * 3 + 1] = awy;
-                        aWorld[j * 3 + 2] = awz;
-
+                        double qrN2 = (double) qrx * qrx + (double) qry * qry + (double) qrz * qrz + (double) qrw * qrw;
+                        boolean qRawValid = Double.isFinite(qrN2) && qrN2 > 1e-12;
+                        boolean aRawValid = Float.isFinite(ax) && Float.isFinite(ay) && Float.isFinite(az);
                         normQuatXyzwInto(qrx, qry, qrz, qrw, qScratch);
                         float rnx = qScratch[0], rny = qScratch[1], rnz = qScratch[2], rnw = qScratch[3];
+
+                        int qOffPol = j * 4;
+                        int aOffPol = j * 3;
+                        polQRaw36[qOffPol + 0] = rnx;
+                        polQRaw36[qOffPol + 1] = rny;
+                        polQRaw36[qOffPol + 2] = rnz;
+                        polQRaw36[qOffPol + 3] = rnw;
+                        if (qRawValid && aRawValid) {
+                            IkMath.rotateVecByQuatInto(-rnx, -rny, -rnz, rnw, ax, ay, az, polRot3);
+                            polASens27[aOffPol + 0] = polRot3[0];
+                            polASens27[aOffPol + 1] = polRot3[1];
+                            polASens27[aOffPol + 2] = polRot3[2];
+                        } else {
+                            polASens27[aOffPol + 0] = 0.0;
+                            polASens27[aOffPol + 1] = 0.0;
+                            polASens27[aOffPol + 2] = 0.0;
+                        }
+
+                        boolean activeImu = !isSixTracker || (j != 1 && j != 7 && j != 8);
+                        double ageVal = iConn ? (iAge >= 0f ? (double) iAge : 0.0) : 1e9;
+                        if (activeImu && iConn) {
+                            polConnMask |= (1 << j);
+                            if (qRawValid && aRawValid && ageVal <= IkDefaults.hardPacketAgeMs(imuSkel[j])) {
+                                polFreshMask |= (1 << j);
+                            }
+                        }
+
+                        int polOp = polActive ? polMon.getResolvedOp(j) : 0;
+                        boolean polTrusted = !polActive || polMon.isSlotTrusted(j);
+                        double cp = curCosPsi[j];
+                        double sp = curSinPsi[j];
+                        double awx, awy, awz;
+                        if (polOp == 0) {
+                            awx = cp * ax + sp * az;
+                            awy = ay;
+                            awz = -sp * ax + cp * az;
+                        } else {
+                            IkDefaults.applyO24Into(
+                                polOp,
+                                polASens27[aOffPol + 0], polASens27[aOffPol + 1], polASens27[aOffPol + 2],
+                                polCand3, 0
+                            );
+                            IkMath.rotateVecByQuatInto(rnx, rny, rnz, rnw, polCand3[0], polCand3[1], polCand3[2], polRot3);
+                            double rx = polRot3[0], ry = polRot3[1], rz = polRot3[2];
+                            awx = cp * rx + sp * rz;
+                            awy = ry;
+                            awz = -sp * rx + cp * rz;
+                        }
 
                         if (rawMountOverrideNow) {
                             // Reconstruct exact Reference R_meas_0 = Ry(psi_seg) * R_raw * L_mount
@@ -1045,37 +1120,23 @@ public final class RefSeededReplayRunner {
                             normQuatXyzwInto(qax, qay, qaz, qaw, qScratch);
                         }
                         float anx = qScratch[0], any = qScratch[1], anz = qScratch[2], anw = qScratch[3];
-                        IkMath.INSTANCE.quatToMat3(anx, any, anz, anw, rAdj, j * 9);
-
-                        boolean activeImu = !isSixTracker || (j != 1 && j != 7 && j != 8);
-                        double ageVal = iConn ? (iAge >= 0f ? (double) iAge : 0.0) : 1e9;
-                        ageMs9[j] = activeImu ? ageVal : 0.0;
 
                         setImuTracker(imuSkel[j], anw, anx, any, anz,
                             (float) awx, (float) awy, (float) awz, iConn, iAge, nowNs);
+                        if (imuSkel[j].getAccelPolarityOp() != polOp) imuSkel[j].setAccelPolarityOp(polOp);
+                        if (imuSkel[j].getAccelPolarityTrusted() != polTrusted) imuSkel[j].setAccelPolarityTrusted(polTrusted);
 
                         setImuTracker(imuRaw[j], rnw, rnx, rny, rnz,
                             ax, ay, az, iConn, iAge, nowNs);
-                    }
-
-                    if (isSixTracker) {
-                        System.arraycopy(aWorld, 0, aWorld, 3, 3);
-                        System.arraycopy(rAdj, 0, rAdj, 9, 9);
-                        ageMs9[1] = ageMs9[0];
-                        for (int slotAbs : new int[]{7, 8}) {
-                            Arrays.fill(aWorld, slotAbs * 3, slotAbs * 3 + 3, 0.0);
-                            Arrays.fill(rAdj, slotAbs * 9, slotAbs * 9 + 9, 0.0);
-                            rAdj[slotAbs * 9 + 0] = 1.0;
-                            rAdj[slotAbs * 9 + 4] = 1.0;
-                            rAdj[slotAbs * 9 + 8] = 1.0;
-                            ageMs9[slotAbs] = 0.0;
-                        }
                     }
 
                     // 1. HmdRecenterGuard
                     boolean wasStab = recenterGuard.isStabilizing();
                     HmdRecenterGuard.Event recEv = recenterGuard.update(headTracker, rawBodyList, nowNs);
                     if (recEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+                        frontEndBus.resetContinuity();
+                        postureState.onPauseOrRecenter();
+                        polMon.onFullReset();
                         strap.onYawReset(HmdRecenterGuard.RETURN_DEBOUNCE_S);
                         ah.onPlayspaceYawShift();
                         if (bgRefEnabled) {
@@ -1085,10 +1146,16 @@ public final class RefSeededReplayRunner {
                         poseGuard.onYawOrRecenterReset();
                         onlineMounting.onYawOrRecenterPause();
                     } else if (recEv != HmdRecenterGuard.Event.NONE && !wasStab) {
+                        frontEndBus.resetContinuity();
+                        postureState.onPauseOrRecenter();
+                        polMon.onPauseTracking();
                         strap.onYawReset(HmdRecenterGuard.RETURN_DEBOUNCE_S);
                         poseGuard.onYawOrRecenterReset();
                         onlineMounting.onYawOrRecenterPause();
                     } else if (recenterGuard.isStabilizing() && !wasStab) {
+                        frontEndBus.resetContinuity();
+                        postureState.onPauseOrRecenter();
+                        polMon.onPauseTracking();
                         poseGuard.onYawOrRecenterReset();
                         onlineMounting.onYawOrRecenterPause();
                     }
@@ -1097,17 +1164,79 @@ public final class RefSeededReplayRunner {
                         bgRef.setPausedForTrackingState(skel.getPauseTracking());
                     }
 
-                    // 2. Online estimators + BackgroundReference ingestion
+                    // 2. FrontEndSignalBus + PostureAndStandingState + TrackerAccelPolarityMonitor + Online estimators + BgRef
                     if (!recenterGuard.isStabilizing()) {
-                        double strapDt = (prevPreUpdateNs == 0L) ? 0.0 : (nowNs - prevPreUpdateNs) * 1e-9;
-                        prevPreUpdateNs = nowNs;
-                        boolean ignored = (boolean) MH_STRAP_STEP_GUARDED.invokeExact(
-                            strap, strapDt, aWorld, rAdj, pHmd3,
-                            hnw, hnx, hny, hnz,
-                            hmdAgeMs, ageMs9
-                        );
-                        ah.ingestPreHeadingFromSkeleton(skel, nowNs);
-                        onlineMounting.ingestFromSkeleton(skel, nowNs, ah, poseGuard, strap);
+                        frontEndBus.updateFromSkeleton(skel, nowNs);
+                        postureState.updateFromSkeleton(skel, nowNs, ah.isHmdOffHeadLatest$core(), frontEndBus);
+                        if (polActive) {
+                            int polChangedMask = polMon.ingestDirect(
+                                nowNs, pHmd3, qHmd4, frontEndBus.getHmdFresh(),
+                                polQRaw36, polASens27, polFreshMask, polConnMask,
+                                polQWf36, polConnMask, frontEndBus
+                            );
+                            if (polChangedMask != 0) {
+                                boolean sepWaist = !isSixTracker && ((flags & (1 << 15)) != 0) && ((flags & (1 << 16)) != 0);
+                                for (int j = 0; j < N_IMUS; j++) {
+                                    if ((polChangedMask & (1 << j)) == 0) continue;
+                                    int newOp = polMon.getResolvedOp(j);
+                                    boolean newTrusted = polMon.isSlotTrusted(j);
+                                    if (imuSkel[j].getAccelPolarityOp() != newOp) imuSkel[j].setAccelPolarityOp(newOp);
+                                    if (imuSkel[j].getAccelPolarityTrusted() != newTrusted) imuSkel[j].setAccelPolarityTrusted(newTrusted);
+                                    double cp = curCosPsi[j], sp = curSinPsi[j];
+                                    double awxNew, awyNew, awzNew;
+                                    if (newOp == 0) {
+                                        int oPol = base + 120 + j * 48;
+                                        double ax0 = (double) bb.getFloat(oPol + 32);
+                                        double ay0 = (double) bb.getFloat(oPol + 36);
+                                        double az0 = (double) bb.getFloat(oPol + 40);
+                                        awxNew = cp * ax0 + sp * az0;
+                                        awyNew = ay0;
+                                        awzNew = -sp * ax0 + cp * az0;
+                                    } else {
+                                        int aOffPol = j * 3;
+                                        int qOffPol = j * 4;
+                                        IkDefaults.applyO24Into(
+                                            newOp,
+                                            polASens27[aOffPol + 0], polASens27[aOffPol + 1], polASens27[aOffPol + 2],
+                                            polCand3, 0
+                                        );
+                                        IkMath.rotateVecByQuatInto(
+                                            polQRaw36[qOffPol + 0], polQRaw36[qOffPol + 1], polQRaw36[qOffPol + 2], polQRaw36[qOffPol + 3],
+                                            polCand3[0], polCand3[1], polCand3[2], polRot3
+                                        );
+                                        awxNew = cp * polRot3[0] + sp * polRot3[2];
+                                        awyNew = polRot3[1];
+                                        awzNew = -sp * polRot3[0] + cp * polRot3[2];
+                                    }
+                                    MH_TRACKER_SET_ACC.invokeExact(imuSkel[j], (float) awxNew, (float) awyNew, (float) awzNew);
+                                    frontEndBus.resetSlot(j);
+                                    if (j == 0 && !sepWaist) {
+                                        frontEndBus.resetSlot(1);
+                                    }
+                                    strap.resetEdgesTouchingSlot(j);
+                                    poseGuard.clearSlotState(j);
+                                    Map<String, Object> pt = new LinkedHashMap<>();
+                                    pt.put("t_s", round3(tS));
+                                    pt.put("slot", j);
+                                    pt.put("name", IMU_NAMES[j]);
+                                    pt.put("op", newOp);
+                                    pt.put("label", IkDefaults.o24Label(newOp));
+                                    pt.put("stage", polMon.getStage(j));
+                                    pt.put("trusted", newTrusted);
+                                    polTransitions.add(pt);
+                                }
+                                strap.bumpMountEpochForPolarityFix();
+                                ah.onMountingReset(false);
+                                if (bgRefEnabled) {
+                                    bgRef.onMountingReset(false);
+                                }
+                                swapMon.reset();
+                                onlineMounting.onYawOrRecenterPause();
+                            }
+                        }
+                        strap.updateFromSkeleton(skel, nowNs, frontEndBus, postureState);
+                        ah.ingestPreHeadingFromSkeleton(skel, nowNs, postureState);
+                        onlineMounting.ingestFromSkeleton(skel, nowNs, ah, poseGuard, strap, postureState);
 
                         if (bgRefEnabled) {
                             bgRef.ingestFromSkeleton(skel, nowNs, strap.getHasCleanReset(), false);
@@ -1306,6 +1435,19 @@ public final class RefSeededReplayRunner {
         bgRefObj.put("green_strap_edges", bgSnap.getGreenStrapEdges());
         bgRefObj.put("mount_observed_slots", bgSnap.getMountObservedSlots());
 
+        int[] polResolvedOps = new int[N_IMUS];
+        int[] polStages = new int[N_IMUS];
+        for (int j = 0; j < N_IMUS; j++) {
+            polResolvedOps[j] = polMon.getResolvedOp(j);
+            polStages[j] = polMon.getStage(j);
+        }
+        Map<String, Object> polObj = new LinkedHashMap<>();
+        polObj.put("enabled", polMonEnabled);
+        polObj.put("trusted_mask", polMon.getAccelTrustedMask());
+        polObj.put("resolved_ops", polResolvedOps);
+        polObj.put("stages", polStages);
+        polObj.put("transitions", polTransitions);
+
         Path dumpStatusPath = Paths.get(dumpPosePath.toString() + ".status.json");
         Map<String, Object> statusSidecar = new LinkedHashMap<>();
         statusSidecar.put("schema_version", 2);
@@ -1322,6 +1464,7 @@ public final class RefSeededReplayRunner {
         statusSidecar.put("server_version", jarGitHash);
         statusSidecar.put("capture_server_version", captureVer);
         statusSidecar.put("background_reference", bgRefObj);
+        statusSidecar.put("accel_polarity", polObj);
         ObjectMapper sm = new ObjectMapper().configure(SerializationFeature.INDENT_OUTPUT, false);
         Files.write(dumpStatusPath, sm.writeValueAsBytes(statusSidecar));
 

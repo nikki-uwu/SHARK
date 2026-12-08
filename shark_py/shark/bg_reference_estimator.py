@@ -566,6 +566,40 @@ def _marginal_var_9x9(l_arr, l_off, out_v9):
     if solve_spd_cholesky(9, a, np.zeros(9), out_v9, lf, 1e-12): invert_spd_diag_from_cholesky(9, lf, out_v9, np.empty(9))
     else: out_v9[:9] = 1e4
 @njit(nogil=True, cache=True)
+def _slip_ref_node(k, mode6t):
+    if k == 0: return 2 if mode6t else 1
+    if k == 1: return 2
+    if k == 2: return 0 if mode6t else 1
+    if k == 3 or k == 4: return 0
+    if k == 5: return 3
+    if k == 6: return 4
+    return 2
+@njit(nogil=True, cache=True)
+def _marginal_rel_var_9x9(l_arr, l_off, mode6t, out_v9):
+    lm = l_arr[l_off : l_off + 81].reshape((9, 9)); a = np.ascontiguousarray(0.5 * (lm + lm.T)).ravel(); lf = np.empty(81)
+    for i in range(9): a[i * 10] += 1e-4
+    if not solve_spd_cholesky(9, a, np.zeros(9), out_v9, lf, 1e-12):
+        out_v9[:9] = 1e4
+        return
+    linv = np.empty(81)
+    for k in range(9):
+        coff = k * 9
+        for i in range(k): linv[coff + i] = 0.0
+        for i in range(k, 9):
+            ioff = i * 9
+            rhs = 1.0 if i == k else 0.0
+            for m in range(k, i): rhs -= lf[ioff + m] * linv[coff + m]
+            linv[coff + i] = rhs / lf[ioff + i]
+    for k in range(9):
+        p = _slip_ref_node(k, mode6t)
+        koff, poff = k * 9, p * 9
+        istart = k if k < p else p
+        s = 0.0
+        for i in range(istart, 9):
+            d = linv[koff + i] - linv[poff + i]
+            s += d * d
+        out_v9[k] = s
+@njit(nogil=True, cache=True)
 def _reconstruct_loc_prec(grid_locw, gm, out81):
     out81[:81] = 0.0; wo = gm * GRID_LOCW_STRIDE; out81[20] += grid_locw[wo]
     for e in range(9):
@@ -1262,7 +1296,7 @@ def _fill_rst_prior_diag(mat81, is_rst):
     mat81[:81] = 0.0
     for k in range(9): sr = (WIDE_RESET_PRIOR_SIGMA_DEG[k] if is_rst else 120.0) * DEG_TO_RAD; mat81[k * 10] = 1.0 / (sr * sr)
 @njit(nogil=True, cache=True)
-def _chain_fb_njit(grid_tg, grid_locw, grid_lf, grid_v64, grid_d32, grid_b, seg_val, seg_go, seg_gl, seg_t0, seg_rc, seg_rt, seg_at, c_dhw, c_qrob, c_mpre, c_lpre, c_mpst, c_lpst, sh, st, use_rp, w_sm, save_diag, bwd_only, cap_exit, t_next, use_ws, yp_v, yp_rc, yp_mu, yp_l, yp_t, cand_state, cand_mu, cand_l):
+def _chain_fb_njit(grid_tg, grid_locw, grid_lf, grid_v64, grid_d32, grid_b, seg_val, seg_go, seg_gl, seg_t0, seg_rc, seg_rt, seg_at, c_dhw, c_qrob, c_mpre, c_lpre, c_mpst, c_lpst, sh, st, use_rp, w_sm, save_diag, bwd_only, cap_exit, t_next, use_ws, yp_v, yp_rc, yp_mu, yp_l, yp_t, cand_state, cand_mu, cand_l, mode6t):
     is_ch, rh = (st - sh) >= 2, seg_rt[sh]; fr = seg_at[sh] and (rh == 1 or rh == 2 or rh == 3); uh = use_rp and use_ws and sh == 0 and yp_v and yp_rc == seg_rc[sh] and (not fr)
     cmu, cl, tl, ll, q9, z9, v9 = np.zeros(9), np.zeros(81), np.empty(81), np.empty(81), np.empty(9), np.zeros(9), np.empty(9)
     if not bwd_only:
@@ -1284,7 +1318,7 @@ def _chain_fb_njit(grid_tg, grid_locw, grid_lf, grid_v64, grid_d32, grid_b, seg_
                 gm = mo + lm
                 if lm > 0: q9[:] = grid_v64[(gm - 1) * GRID_VEC64_STRIDE + GV_QDIAG : (gm - 1) * GRID_VEC64_STRIDE + GV_QDIAG + 9]; _woodbury_predict_9x9(cl, q9, tl); cl[:] = tl
                 if save_diag:
-                    _marginal_var_9x9(cl, 0, v9); do = gm * GRID_DIAG32_STRIDE
+                    _marginal_rel_var_9x9(cl, 0, mode6t, v9); do = gm * GRID_DIAG32_STRIDE
                     for k in range(9): grid_d32[do + GD_MUFP + k], grid_d32[do + GD_PFD + k], grid_d32[do + GD_LFPD + k] = np.float32(cmu[k]), np.float32(v9[k]), np.float32(cl[k * 10])
                 if grid_b[gm * GRID_BYTE_STRIDE + GB_WIN_ACT] != 0: _reconstruct_loc_prec(grid_locw, gm, ll); _assimilate_info_9x9(cmu, cl, grid_v64, gm * GRID_VEC64_STRIDE + GV_THLOC, ll)
                 if w_sm: grid_v64[gm * GRID_VEC64_STRIDE + GV_MUF : gm * GRID_VEC64_STRIDE + GV_MUF + 9] = cmu; _sym9_io(cl, grid_lf, gm * GRID_LF_STRIDE, True)
@@ -1312,7 +1346,7 @@ def _chain_fb_njit(grid_tg, grid_locw, grid_lf, grid_v64, grid_d32, grid_b, seg_
             gm = mo + lm
             if lm < ml - 1: q9[:] = grid_v64[gm * GRID_VEC64_STRIDE + GV_QDIAG : gm * GRID_VEC64_STRIDE + GV_QDIAG + 9]; _woodbury_predict_9x9(cl, q9, tl); cl[:] = tl
             if save_diag and not bwd_only:
-                _marginal_var_9x9(cl, 0, v9); do = gm * GRID_DIAG32_STRIDE
+                _marginal_rel_var_9x9(cl, 0, mode6t, v9); do = gm * GRID_DIAG32_STRIDE
                 for k in range(9): grid_d32[do + GD_MUBP + k], grid_d32[do + GD_PBD + k], grid_d32[do + GD_LBPD + k] = np.float32(cmu[k]), np.float32(v9[k]), np.float32(cl[k * 10])
             if w_sm:
                 _sym9_io(lfg, grid_lf, gm * GRID_LF_STRIDE, False); _info_fuse_9x9(grid_v64, gm * GRID_VEC64_STRIDE + GV_MUF, lfg, cmu, 0, cl, 1e-4, grid_v64, gm * GRID_VEC64_STRIDE + GV_THSM, sum_l, True)
@@ -1325,10 +1359,11 @@ def _chain_fb_njit(grid_tg, grid_locw, grid_lf, grid_v64, grid_d32, grid_b, seg_
             if grid_b[gm * GRID_BYTE_STRIDE + GB_WIN_ACT] != 0: _reconstruct_loc_prec(grid_locw, gm, ll); _assimilate_info_9x9(cmu, cl, grid_v64, gm * GRID_VEC64_STRIDE + GV_THLOC, ll)
         if is_ch: c_mpst[s * 9 : (s + 1) * 9], c_lpst[s * 81 : (s + 1) * 81] = cmu, cl
 @njit(nogil=True, cache=True)
-def _lr_window_meds(grid_tg, grid_b, th_d, sig_k, m_off, m_len, k, tc, d_lo, d_hi, sig_max, sb1, sb2):
+def _lr_window_meds(grid_tg, grid_b, th_d, sig_k, m_off, m_len, k, p_ref, tc, d_lo, d_hi, sig_max, sb1, sb2):
     np1 = np2 = 0
     for j in range(m_len):
-        if grid_b[(m_off + j) * GRID_BYTE_STRIDE + GB_OBSLOC + k] == 0 or (sig_max > 0.0 and sig_k[j] > sig_max): continue
+        bo = (m_off + j) * GRID_BYTE_STRIDE + GB_OBSLOC
+        if grid_b[bo + k] == 0 or (p_ref >= 0 and grid_b[bo + p_ref] == 0) or (sig_max > 0.0 and sig_k[j] > sig_max): continue
         d2 = grid_tg[m_off + j] - tc
         if -d_hi <= d2 <= -d_lo and np1 < SORT_BUF_CAP: sb1[np1] = th_d[j]; np1 += 1
         elif d_lo <= d2 <= d_hi and np2 < HUBER_CAP: sb2[np2] = th_d[j]; np2 += 1
@@ -1343,24 +1378,54 @@ def _add_q_window(grid_v64, m_off, m_len, k, ctr, rad, deg_val):
 def _detect_slips_bumps_njit(grid_tg, grid_locw, grid_v64, grid_d32, grid_b, seg_slip, m_off, m_len, cal_l, cal_r, mode6t):
     if m_len < 6: return 0
     k_sep, sep, w_rad, w_bmp = max(1, int(math.floor(WIN_HALF_S / GRID_STEP_S + 0.5))), max(1, int(math.floor(12.0 / GRID_STEP_S + 0.5))), max(1, int(math.floor(2.5 / GRID_STEP_S + 0.5))), max(1, int(math.floor(4.0 / GRID_STEP_S + 0.5)))
-    n_sl = n_bm = 0; c_idx, used, df_a, sc_a, th_d, raw_d, sig_k, sb1, sb2 = np.empty(m_len, np.int32), np.empty(m_len, np.uint8), np.empty(m_len), np.empty(m_len), np.empty(m_len), np.empty(m_len), np.empty(m_len), np.empty(SORT_BUF_CAP), np.empty(HUBER_CAP)
+    n_sl = n_bm = 0; c_idx, used, df_a, sc_a, th_d, th_rel_d, raw_d, sig_k, sb1, sb2, core_buf = np.empty(m_len, np.int32), np.empty(m_len, np.uint8), np.empty(m_len), np.empty(m_len), np.empty(m_len), np.empty(m_len), np.empty(m_len), np.empty(m_len), np.empty(SORT_BUF_CAP), np.empty(HUBER_CAP), np.empty(9)
     for k in range(9):
         if (mode6t and k == 1) or (k == 7 and not cal_l) or (k == 8 and not cal_r): continue
+        p = _slip_ref_node(k, mode6t)
         nc = 0
         for lm in range(m_len):
             gm, ml, mr = m_off + lm, m_off + max(0, lm - k_sep), m_off + min(m_len - 1, lm + k_sep)
-            df = wrap_deg(np.float64(np.float32(grid_d32[mr * GRID_DIAG32_STRIDE + GD_MUBP + k] - grid_d32[ml * GRID_DIAG32_STRIDE + GD_MUFP + k])) * RAD_TO_DEG)
-            ss = math.sqrt(np.float64(np.float32(grid_d32[ml * GRID_DIAG32_STRIDE + GD_PFD + k] + grid_d32[mr * GRID_DIAG32_STRIDE + GD_PBD + k])) + Q_ACT_VAR * max(0.0, grid_tg[mr] - grid_tg[ml])) * RAD_TO_DEG
-            ad = abs(df); zv = ad / max(ss, 2.0); df_a[lm], sc_a[lm] = df, ad * zv
-            if np.float64(grid_d32[ml * GRID_DIAG32_STRIDE + GD_LFPD + k]) > 35.0 and np.float64(grid_d32[mr * GRID_DIAG32_STRIDE + GD_LBPD + k]) > 35.0 and zv >= 2.15 and ad >= 4.5: c_idx[nc] = lm; nc += 1
-            rv = grid_v64[gm * GRID_VEC64_STRIDE + GV_THLOC + k] * RAD_TO_DEG; raw_d[lm], th_d[lm], used[lm] = rv, wrap_deg(rv), 0
+            d_l, d_r = ml * GRID_DIAG32_STRIDE, mr * GRID_DIAG32_STRIDE
+            vo = gm * GRID_VEC64_STRIDE + GV_THLOC
+            rv = grid_v64[vo + k] * RAD_TO_DEG
+            raw_d[lm], th_d[lm], used[lm] = rv, wrap_deg(rv), 0
+            th_rel_d[lm] = wrap_deg((grid_v64[vo + k] - grid_v64[vo + p]) * RAD_TO_DEG)
+            if (np.float64(grid_d32[d_l + GD_LFPD + k]) > 35.0
+                and np.float64(grid_d32[d_r + GD_LBPD + k]) > 35.0
+                and np.float64(grid_d32[d_l + GD_LFPD + p]) > 35.0
+                and np.float64(grid_d32[d_r + GD_LBPD + p]) > 35.0):
+                dt_span = max(0.0, grid_tg[mr] - grid_tg[ml])
+                da_k = wrap_deg((np.float64(grid_d32[d_r + GD_MUBP + k]) - np.float64(grid_d32[d_l + GD_MUFP + k])) * RAD_TO_DEG)
+                da_p = wrap_deg((np.float64(grid_d32[d_r + GD_MUBP + p]) - np.float64(grid_d32[d_l + GD_MUFP + p])) * RAD_TO_DEG)
+                diff_rel = wrap_deg(da_k - da_p)
+                sig_rel = math.sqrt(max(0.0, np.float64(grid_d32[d_l + GD_PFD + k]) + np.float64(grid_d32[d_r + GD_PBD + k]) + 2.0 * Q_ACT_VAR * dt_span)) * RAD_TO_DEG
+                ad = abs(diff_rel)
+                z_rel = ad / max(2.0, sig_rel)
+                if z_rel >= 2.15 and ad >= 4.5:
+                    n_core = 0
+                    for j in range(7):
+                        if mode6t and j == 1: continue
+                        if np.float64(grid_d32[d_l + GD_LFPD + j]) > 35.0 and np.float64(grid_d32[d_r + GD_LBPD + j]) > 35.0:
+                            da_j = wrap_deg((np.float64(grid_d32[d_r + GD_MUBP + j]) - np.float64(grid_d32[d_l + GD_MUFP + j])) * RAD_TO_DEG)
+                            core_buf[n_core] = wrap_deg(da_j - da_p)
+                            n_core += 1
+                    if n_core >= 3:
+                        d_med_rel_p = _median_inplace_njit(core_buf, n_core)
+                        db_p = wrap_deg(-d_med_rel_p)
+                        db_k = wrap_deg(diff_rel - d_med_rel_p)
+                    else:
+                        db_p = da_p
+                        db_k = da_k
+                    if db_k * diff_rel > 0.0 and abs(db_k) >= abs(db_p):
+                        df_a[lm], sc_a[lm] = diff_rel, ad * z_rel
+                        c_idx[nc] = lm; nc += 1
         for _ in range(nc):
             bp, bsc, bdf = -1, -1.0, 0.0
             for ci in range(nc):
                 lm = c_idx[ci]
                 if used[lm] == 0 and sc_a[lm] > bsc: bsc, bp, bdf = sc_a[lm], lm, df_a[lm]
             if bp < 0: break
-            used[max(0, bp - sep) : min(m_len, bp + sep + 1)] = 1; np1, np2 = _lr_window_meds(grid_tg, grid_b, th_d, sig_k, m_off, m_len, k, grid_tg[m_off + bp], 3.0, 14.0, 0.0, sb1, sb2)
+            used[max(0, bp - sep) : min(m_len, bp + sep + 1)] = 1; np1, np2 = _lr_window_meds(grid_tg, grid_b, th_rel_d, sig_k, m_off, m_len, k, p, grid_tg[m_off + bp], 3.0, 14.0, 0.0, sb1, sb2)
             if np1 >= 3 and np2 >= 3 and abs(wrap_deg(_median_inplace_njit(sb2, np2) - _median_inplace_njit(sb1, np1))) < 3.5: continue
             seg_slip[k] = True; n_sl += 1; _add_q_window(grid_v64, m_off, m_len, k, bp, w_rad, max(abs(bdf), 8.0))
         for lm in range(m_len):
@@ -1371,7 +1436,7 @@ def _detect_slips_bumps_njit(grid_tg, grid_locw, grid_v64, grid_d32, grid_b, seg
         for lm in range(m_len):
             tc = grid_tg[m_off + lm]
             if grid_b[(m_off + lm) * GRID_BYTE_STRIDE + GB_OBSLOC + k] == 0 or sig_k[lm] > 4.5 or tc - last_bt <= 8.0: continue
-            np1, np2 = _lr_window_meds(grid_tg, grid_b, th_d, sig_k, m_off, m_len, k, tc, 6.5, 22.0, 5.5, sb1, sb2)
+            np1, np2 = _lr_window_meds(grid_tg, grid_b, th_d, sig_k, m_off, m_len, k, -1, tc, 6.5, 22.0, 5.5, sb1, sb2)
             if np1 < 5 or np2 < 5: continue
             vp, vs = _median_inplace_njit(sb1, np1), _median_inplace_njit(sb2, np2); bm = 0.5 * (vp + vs); exc = wrap_deg(th_d[lm] - bm)
             if abs(wrap_deg(vs - vp)) >= 3.0 or abs(exc) < 5.5: continue
@@ -1401,7 +1466,7 @@ def _recompute_obs_state_njit(grid_tg, grid_d32, grid_b, m_off, m_len):
 def _smooth_yaw_chain_njit(grid_tg, grid_locw, grid_lf, grid_v64, grid_d32, grid_b, seg_val, seg_go, seg_gl, seg_t0, seg_rc, seg_rt, seg_at, c_dhw, c_ld, c_qrob, c_mpre, c_lpre, c_mpst, c_lpst, sh, st, last_valid_seg, t_next, use_ws, yp_v, yp_rc, yp_mu, yp_l, yp_t, cand_state, cand_mu, cand_l):
     sv, lpo, vp, vs = YAW_CONT_SLIP_RAD * YAW_CONT_SLIP_RAD, math.log(YAW_CONT_P_SLIP / (1.0 - YAW_CONT_P_SLIP)), np.empty(9), np.empty(9); c_qrob[(sh + 1) * 9 : st * 9] = sv
     for _ in range(2):
-        _chain_fb_njit(grid_tg, grid_locw, grid_lf, grid_v64, grid_d32, grid_b, seg_val, seg_go, seg_gl, seg_t0, seg_rc, seg_rt, seg_at, c_dhw, c_qrob, c_mpre, c_lpre, c_mpst, c_lpst, sh, st, False, False, False, False, False, t_next, use_ws, yp_v, yp_rc, yp_mu, yp_l, yp_t, cand_state, cand_mu, cand_l)
+        _chain_fb_njit(grid_tg, grid_locw, grid_lf, grid_v64, grid_d32, grid_b, seg_val, seg_go, seg_gl, seg_t0, seg_rc, seg_rt, seg_at, c_dhw, c_qrob, c_mpre, c_lpre, c_mpst, c_lpst, sh, st, False, False, False, False, False, t_next, use_ws, yp_v, yp_rc, yp_mu, yp_l, yp_t, cand_state, cand_mu, cand_l, False)
         for s in range(sh + 1, st):
             if (not seg_val[s - 1]) or (not seg_val[s]): continue
             mpe, mcs = seg_go[s - 1] + seg_gl[s - 1] - 1, seg_go[s]
@@ -1436,7 +1501,7 @@ def _smooth_yaw_chain_njit(grid_tg, grid_locw, grid_lf, grid_v64, grid_d32, grid
                     c_qrob[s * 9 + k] = min(max_qv, max(qin, q_eff)) if math.isfinite(q_eff) else sv
                 else:
                     c_qrob[s * 9 + k] = min(max_qv, max(qin, q_raw))
-    _chain_fb_njit(grid_tg, grid_locw, grid_lf, grid_v64, grid_d32, grid_b, seg_val, seg_go, seg_gl, seg_t0, seg_rc, seg_rt, seg_at, c_dhw, c_qrob, c_mpre, c_lpre, c_mpst, c_lpst, sh, st, True, True, False, False, use_ws, t_next, use_ws, yp_v, yp_rc, yp_mu, yp_l, yp_t, cand_state, cand_mu, cand_l)
+    _chain_fb_njit(grid_tg, grid_locw, grid_lf, grid_v64, grid_d32, grid_b, seg_val, seg_go, seg_gl, seg_t0, seg_rc, seg_rt, seg_at, c_dhw, c_qrob, c_mpre, c_lpre, c_mpst, c_lpst, sh, st, True, True, False, False, use_ws, t_next, use_ws, yp_v, yp_rc, yp_mu, yp_l, yp_t, cand_state, cand_mu, cand_l, False)
     for s in range(sh, st):
         if seg_val[s]: _recompute_obs_state_njit(grid_tg, grid_d32, grid_b, seg_go[s], seg_gl[s])
 @njit(nogil=True, cache=True)
@@ -4751,7 +4816,7 @@ def bgref_solve_window_njit(bg: BgRefState) -> bool:
         _bgref_run_edge_groups_njit(bg, s, 0, use_sp, False, False, False, m6, hl, hr, s_seq)
         _solve_spatial_fg_seg(bg.arena_grid_obs, bg.arena_grid_locw, bg.arena_grid_vec64, bg.arena_grid_byte, mo, ml, False, False, m6, hl, hr)
         _fill_q_seg_njit(bg.arena_grid_tg, bg.arena_grid_byte, bg.arena_grid_vec64, mo, ml)
-        _chain_fb_njit(bg.arena_grid_tg, bg.arena_grid_locw, bg.arena_grid_lf, bg.arena_grid_vec64, bg.arena_grid_diag32, bg.arena_grid_byte, seg_valid, seg_go, seg_gl, seg_t0, seg_rc, seg_rst, seg_at_rc, chain_dhw, chain_qrob, chain_mupre, chain_lpre, chain_mupost, chain_lpost, s, s + 1, True, True, False, False, False, t_next, use_ws, snap_yv, snap_yrc, snap_ymu, snap_yl, snap_yt, yc_st, yc_mu, yc_l)
+        _chain_fb_njit(bg.arena_grid_tg, bg.arena_grid_locw, bg.arena_grid_lf, bg.arena_grid_vec64, bg.arena_grid_diag32, bg.arena_grid_byte, seg_valid, seg_go, seg_gl, seg_t0, seg_rc, seg_rst, seg_at_rc, chain_dhw, chain_qrob, chain_mupre, chain_lpre, chain_mupost, chain_lpost, s, s + 1, True, True, False, False, False, t_next, use_ws, snap_yv, snap_yrc, snap_ymu, snap_yl, snap_yt, yc_st, yc_mu, yc_l, m6)
         acc_ex_flag = use_ws and (t_next > t_w0 + 1e-6)
         ef = _bgref_run_edge_groups_njit(bg, s, 1, use_sp, acc_ex_flag, ap_c, rc_c, m6, hl, hr, s_seq)
         tot_ef += ef
@@ -4770,12 +4835,12 @@ def bgref_solve_window_njit(bg: BgRefState) -> bool:
         cal_r = hr and ap_c and bool(cal_lck[7])
         _solve_spatial_fg_seg(bg.arena_grid_obs, bg.arena_grid_locw, bg.arena_grid_vec64, bg.arena_grid_byte, mo, ml, cal_l, cal_r, m6, hl, hr)
         _fill_q_seg_njit(bg.arena_grid_tg, bg.arena_grid_byte, bg.arena_grid_vec64, mo, ml)
-        _chain_fb_njit(bg.arena_grid_tg, bg.arena_grid_locw, bg.arena_grid_lf, bg.arena_grid_vec64, bg.arena_grid_diag32, bg.arena_grid_byte, seg_valid, seg_go, seg_gl, seg_t0, seg_rc, seg_rst, seg_at_rc, chain_dhw, chain_qrob, chain_mupre, chain_lpre, chain_mupost, chain_lpost, s, s + 1, True, True, True, False, False, t_next, use_ws, snap_yv, snap_yrc, snap_ymu, snap_yl, snap_yt, yc_st, yc_mu, yc_l)
+        _chain_fb_njit(bg.arena_grid_tg, bg.arena_grid_locw, bg.arena_grid_lf, bg.arena_grid_vec64, bg.arena_grid_diag32, bg.arena_grid_byte, seg_valid, seg_go, seg_gl, seg_t0, seg_rc, seg_rst, seg_at_rc, chain_dhw, chain_qrob, chain_mupre, chain_lpre, chain_mupost, chain_lpost, s, s + 1, True, True, True, False, False, t_next, use_ws, snap_yv, snap_yrc, snap_ymu, snap_yl, snap_yt, yc_st, yc_mu, yc_l, m6)
         sbp = int(_detect_slips_bumps_njit(bg.arena_grid_tg, bg.arena_grid_locw, bg.arena_grid_vec64, bg.arena_grid_diag32, bg.arena_grid_byte, seg_slip, mo, ml, cal_l, cal_r, m6))
         nsl = sbp >> 16; nbm = sbp & 0xFFFF
         tot_sl += nsl; tot_bm += nbm
         no_sb = (nsl == 0) and (nbm == 0)
-        _chain_fb_njit(bg.arena_grid_tg, bg.arena_grid_locw, bg.arena_grid_lf, bg.arena_grid_vec64, bg.arena_grid_diag32, bg.arena_grid_byte, seg_valid, seg_go, seg_gl, seg_t0, seg_rc, seg_rst, seg_at_rc, chain_dhw, chain_qrob, chain_mupre, chain_lpre, chain_mupost, chain_lpost, s, s + 1, True, True, False, no_sb, use_ws, t_next, use_ws, snap_yv, snap_yrc, snap_ymu, snap_yl, snap_yt, yc_st, yc_mu, yc_l)
+        _chain_fb_njit(bg.arena_grid_tg, bg.arena_grid_locw, bg.arena_grid_lf, bg.arena_grid_vec64, bg.arena_grid_diag32, bg.arena_grid_byte, seg_valid, seg_go, seg_gl, seg_t0, seg_rc, seg_rst, seg_at_rc, chain_dhw, chain_qrob, chain_mupre, chain_lpre, chain_mupost, chain_lpost, s, s + 1, True, True, False, no_sb, use_ws, t_next, use_ws, snap_yv, snap_yrc, snap_ymu, snap_yl, snap_yt, yc_st, yc_mu, yc_l, m6)
         _recompute_obs_state_njit(bg.arena_grid_tg, bg.arena_grid_diag32, bg.arena_grid_byte, mo, ml)
         segs_ok += 1
     if segs_ok == 0:

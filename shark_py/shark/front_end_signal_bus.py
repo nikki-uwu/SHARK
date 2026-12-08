@@ -535,6 +535,7 @@ def front_end_bus_step_direct_njit(
     has_waist: bool,
     has_left_arm: bool,
     has_right_arm: bool,
+    excl_mask: int = 0,
 ) -> bool:
     """Deterministic direct step for replay_loop_kernel and unit tests (zero heap allocs)."""
     bus.f64[FEB_F_LAST_DT] = dt_s
@@ -556,7 +557,7 @@ def front_end_bus_step_direct_njit(
             bus.slot_max_age_ms[k] = mv if (math.isfinite(mv) and mv > eff_max) else eff_max
         else:
             bus.slot_max_age_ms[k] = eff_max
-        bus.slot_excl[k] = False
+        bus.slot_excl[k] = (excl_mask & (1 << k)) != 0
 
     h_inv = False
     if has_phmd and (not (math.isfinite(phx) and math.isfinite(phy) and math.isfinite(phz))):
@@ -579,16 +580,25 @@ def front_end_bus_step_direct_njit(
         ro = k * 9
         base = k * CHANNELS_PER_SLOT
         age = np.float64(age_ms9[k]) if has_ages else 0.0
+        r_fin = True
+        for m in range(9):
+            if not math.isfinite(np.float64(r_adj81[ro + m])):
+                r_fin = False
+                break
+        if bus.slot_excl[k]:
+            if r_fin and (age <= bus.slot_max_age_ms[k]):
+                for m in range(9):
+                    bus.r_adj_latest[ro + m] = np.float64(r_adj81[ro + m])
+            else:
+                for m in range(9):
+                    bus.r_adj_latest[ro + m] = 0.0
+            bus.slot_age_ms[k] = 1e9
+            continue
         bus.slot_age_ms[k] = age
         ax = np.float64(a_world27[ao])
         ay = np.float64(a_world27[ao + 1])
         az = np.float64(a_world27[ao + 2])
-        fin_ok = math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az)
-        if fin_ok:
-            for m in range(9):
-                if not math.isfinite(np.float64(r_adj81[ro + m])):
-                    fin_ok = False
-                    break
+        fin_ok = r_fin and math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az)
         if not fin_ok:
             any_inv = True
             bus.slot_age_ms[k] = 1e9
@@ -744,6 +754,7 @@ class FrontEndSignalBus:
         has_waist: bool = True,
         has_left_arm: bool = True,
         has_right_arm: bool = True,
+        excl_mask: int = 0,
     ) -> bool:
         a27 = np.ascontiguousarray(a_world_9x3, dtype=np.float64).ravel()
         r81 = np.ascontiguousarray(r_adj_9x9, dtype=np.float64).ravel()
@@ -760,6 +771,7 @@ class FrontEndSignalBus:
                 age_ms_9 is not None, ag9, float(hmd_age_ms),
                 False, MAX_AGE_MS, self._tmp_m9,
                 bool(has_waist), bool(has_left_arm), bool(has_right_arm),
+                int(excl_mask),
             )
         )
 

@@ -1008,6 +1008,212 @@ def test_v41_stage5_sigma_dead_zone_honesty():
     np.testing.assert_allclose(sigma_deg[dead_win, :7], 45.0, atol=0.5)
 
 
+def test_l_mount_step_yaw_deg_tilt_invariance():
+    """Invariant: _l_mount_step_yaw_deg(L_pre, L_post) recovers exact bone-local yaw Delta
+    invariant to arbitrary 0..170 deg tilts (< 1e-10 deg) and returns 0.0 at 180 deg singularity.
+    Tier 1 (parallel-safe, zero shared mutable state); headroom: 1 thread, < 5 MB RAM.
+    """
+    rng = np.random.default_rng(4201)
+    tilts = (0.0, 2.02, 15.0, 45.0, 90.0, 135.0, 170.0)
+    yaws = (-170.0, -60.0, -3.28, 0.0, 12.5, 95.0, 170.0)
+    azimuths = (0.0, 0.7, 1.9, 3.8)
+    for tilt_deg in tilts:
+        for yaw_deg in yaws:
+            for az in azimuths:
+                L_pre = Rotation.random(random_state=rng).as_matrix()
+                axis = np.array([np.cos(az), 0.0, np.sin(az)], dtype=np.float64)
+                T_tilt = Rotation.from_rotvec(np.radians(tilt_deg) * axis).as_matrix()
+                R_yaw = rot_y_mat(np.radians(yaw_deg))
+                for dL in (T_tilt @ R_yaw, R_yaw @ T_tilt):
+                    got = off._l_mount_step_yaw_deg(L_pre, L_pre @ dL)
+                    err = abs(float(off.wrap_deg(got - yaw_deg)))
+                    assert err < 1e-10, f"tilt={tilt_deg}, yaw={yaw_deg}: got={got}, err={err}"
+
+    # 180 deg horizontal-axis tilt flip singularity guard -> returns strictly 0.0
+    for yaw_deg in (-45.0, 0.0, 30.0, 120.0):
+        L_pre = Rotation.random(random_state=rng).as_matrix()
+        T_180 = Rotation.from_rotvec([np.pi, 0.0, 0.0]).as_matrix()
+        got = off._l_mount_step_yaw_deg(L_pre, L_pre @ T_180 @ rot_y_mat(np.radians(yaw_deg)))
+        assert got == 0.0, f"180 deg singularity guard failed for yaw={yaw_deg}: got={got}"
+
+
+def test_rts_unified_gauge_transport_and_handling():
+    """Invariant: _fit_rts_mount_track with algebraic L_0 transport preserves continuous L_ref
+    yaw (0.000 deg step) across software resets + silent tails, ramps smoothly across physical
+    handling windows, avoids clamping m_phys on large -60 deg resets, and keeps unobserved
+    trackers strictly 0.000 deg.
+    Tier 1 (parallel-safe, zero shared mutable state); headroom: 1 thread, < 10 MB RAM.
+    """
+    fs_full = 100.0
+    t_rel = np.arange(0.0, 60.0, 1.0 / fs_full, dtype=np.float64)
+    idx_50 = np.arange(0, len(t_rel), 2)
+    ts = t_rel[idx_50]
+    dts = np.full(len(ts), 0.02, dtype=np.float64)
+    n_sub = len(t_rel)
+    ns = len(ts)
+
+    # 1. Sideways FULL reset (tilt=2.02 deg, yaw=-3.28 deg) at t=40 s + silent tail [40, 60 s]
+    i_rst_full = int(round(40.0 * fs_full))
+    L_pre = Rotation.from_euler("YXZ", [14.0, -5.0, 3.0], degrees=True).as_matrix()
+    T_tilt = Rotation.from_rotvec(np.radians(2.02) * np.array([0.6, 0.0, 0.8])).as_matrix()
+    L_post = L_pre @ T_tilt @ rot_y_mat(np.radians(-3.28))
+    L_0 = np.broadcast_to(L_pre, (n_sub, 3, 3)).copy()
+    L_0[i_rst_full:] = L_post
+    dy_step = off._l_mount_step_yaw_deg(L_pre, L_post)
+    assert abs(dy_step - (-3.28)) < 1e-10
+    cum_full = np.zeros(n_sub, dtype=np.float64)
+    cum_full[i_rst_full:] = dy_step
+    cum_50 = cum_full[idx_50]
+
+    Q_k = np.where((ts >= 5.0) & (ts <= 35.0), 0.90, 0.0)
+    m_k = np.where((ts >= 5.0) & (ts <= 35.0), -3.18, 0.0)
+    m_out, _ = off._fit_rts_mount_track(
+        t_rel, ts, dts, Q_k, m_k, is_leg=False,
+        handling_windows=[], l_mount_cuts=[],
+        cum_yaw_full=cum_full, cum_yaw_50=cum_50,
+    )
+    L_ref = np.einsum("fij,fjk->fik", L_0, rot_y_mat(-np.radians(m_out)))
+    dLref_y = abs(off._l_mount_step_yaw_deg(L_ref[i_rst_full - 1], L_ref[i_rst_full]))
+    assert dLref_y < 1e-9, f"Expected 0.000 deg L_ref yaw jump across R5, got {dLref_y}"
+    np.testing.assert_allclose(m_out[:i_rst_full], -3.18, atol=1e-4)
+    np.testing.assert_allclose(m_out[i_rst_full:], -3.18 - 3.28, atol=1e-4)
+
+    # 2. Physical handling [20, 24 s] (+4 -> +11 deg) + later -25 deg mounting reset at t=40 s
+    cum_full_2 = np.zeros(n_sub, dtype=np.float64)
+    cum_full_2[i_rst_full:] = -25.0
+    cum_50_2 = cum_full_2[idx_50]
+    Q_2 = np.where(((ts >= 4.0) & (ts <= 18.0)) | ((ts >= 26.0) & (ts <= 38.0)) | ((ts >= 42.0) & (ts <= 56.0)), 0.90, 0.0)
+    m_2 = np.zeros(ns, dtype=np.float64)
+    m_2[ts < 20.0] = 4.0
+    m_2[(ts >= 24.0) & (ts < 40.0)] = 11.0
+    m_2[ts >= 40.0] = 11.0 - 25.0  # -14.0 deg in post-reset frame
+    m_out_2, _ = off._fit_rts_mount_track(
+        t_rel, ts, dts, Q_2, m_2, is_leg=False,
+        handling_windows=[(20.0, 24.0)], l_mount_cuts=[],
+        cum_yaw_full=cum_full_2, cum_yaw_50=cum_50_2,
+    )
+    np.testing.assert_allclose(m_out_2[t_rel <= 20.0], 4.0, atol=1e-3)
+    np.testing.assert_allclose(m_out_2[(t_rel >= 24.0) & (t_rel < 40.0)], 11.0, atol=1e-3)
+    np.testing.assert_allclose(m_out_2[t_rel >= 40.0], -14.0, atol=1e-3)
+    mid_h = int(np.argmin(np.abs(t_rel - 22.0)))
+    assert abs(float(m_out_2[mid_h]) - 7.5) < 0.05
+    L_0_2 = np.broadcast_to(np.eye(3), (n_sub, 3, 3)).copy()
+    L_0_2[i_rst_full:] = rot_y_mat(np.radians(-25.0))
+    L_ref_2 = np.einsum("fij,fjk->fik", L_0_2, rot_y_mat(-np.radians(m_out_2)))
+    assert abs(off._l_mount_step_yaw_deg(L_ref_2[i_rst_full - 1], L_ref_2[i_rst_full])) < 1e-9
+
+    # 3. Large -60 deg reset at t=30 s (post-reset m_obs=+2 deg -> m_phys=+62 deg > 30 deg clamp):
+    #    must NOT clamp m_phys to +30 deg (which would corrupt post-reset m_out to -30 deg)
+    i_rst_30 = int(round(30.0 * fs_full))
+    cum_full_3 = np.zeros(n_sub, dtype=np.float64)
+    cum_full_3[i_rst_30:] = -60.0
+    cum_50_3 = cum_full_3[idx_50]
+    Q_3 = np.where((ts >= 35.0) & (ts <= 55.0), 0.90, 0.0)
+    m_3 = np.where((ts >= 35.0) & (ts <= 55.0), 2.0, 0.0)
+    m_out_3, _ = off._fit_rts_mount_track(
+        t_rel, ts, dts, Q_3, m_3, is_leg=False,
+        handling_windows=[], l_mount_cuts=[],
+        max_clamp_deg=30.0,
+        cum_yaw_full=cum_full_3, cum_yaw_50=cum_50_3,
+    )
+    np.testing.assert_allclose(m_out_3[i_rst_30:], 2.0, atol=1e-4)
+
+    # 4. Unobserved tracker across -60 deg reset MUST stay strictly 0.000 deg
+    m_out_4, _ = off._fit_rts_mount_track(
+        t_rel, ts, dts, np.zeros(ns, dtype=np.float64), np.zeros(ns, dtype=np.float64),
+        is_leg=False, handling_windows=[], l_mount_cuts=[],
+        cum_yaw_full=cum_full_3, cum_yaw_50=cum_50_3,
+    )
+    np.testing.assert_array_equal(m_out_4, 0.0)
+
+
+def test_offline_relative_slip_detector_common_mode_vs_single():
+    """Invariant: _detect_relative_slip_events rejects common-mode body yaw swings (0 slips in
+    6T and 9T), flags ONLY the single slipped tracker with 0 collateral triggers, and never
+    emits a phantom WAIST slip in 6T mode.
+    Tier 1 (parallel-safe, zero shared mutable state); headroom: 1 thread, < 5 MB RAM.
+    """
+    from forensic_reconstruct import DEG2RAD, _detect_relative_slip_events
+
+    step_s = 0.5
+    half_w = 2.0
+    t_g = np.arange(0.25, 60.0, step_s, dtype=np.float64)
+    M = len(t_g)
+    i_step = int(np.argmin(np.abs(t_g - 30.0)))
+    q_act_var = (0.70 * DEG2RAD) ** 2
+    obs_local = np.ones((M, 9), dtype=bool)
+    # Realistic coupled factor-graph precision: moderate room anchor + strong parent-child edges
+    # so P[k,k] + P[p,p] - 2*P[k,p] tests the cross-covariance cancellation of common-mode uncertainty.
+    L_base = np.eye(9, dtype=np.float64) * 50.0
+    L_base[2, 2] += 100.0
+    for p_e, c_e in ((0, 1), (1, 2), (0, 2), (0, 3), (0, 4), (3, 5), (4, 6)):
+        L_base[p_e, p_e] += 300.0
+        L_base[c_e, c_e] += 300.0
+        L_base[p_e, c_e] -= 300.0
+        L_base[c_e, p_e] -= 300.0
+    L_const = np.broadcast_to(L_base, (M, 9, 9)).copy()
+
+    # 1. Common-mode -12 deg swing across all trackers -> 0 slips in both 6T and 9T
+    for mode_6t in (False, True):
+        th_deg = np.zeros((M, 9), dtype=np.float64)
+        th_deg[i_step:, :] = -12.0
+        th_rad = np.radians(th_deg)
+        Q_adapt = np.zeros((M - 1, 9, 9), dtype=np.float64)
+        _, _, slips = _detect_relative_slip_events(
+            t_g, 0.0, th_rad, L_const, th_rad, L_const, th_rad, obs_local, Q_adapt,
+            half_w=half_w, step_s=step_s, q_act_var=q_act_var, mode_6t=mode_6t,
+        )
+        assert len(slips) == 0, f"Common-mode swing falsely flagged in mode_6t={mode_6t}: {slips}"
+        np.testing.assert_array_equal(Q_adapt, 0.0)
+
+    # 2. Single-tracker +18 deg slip -> flags ONLY that tracker, 0 collateral triggers
+    cases = [
+        (False, 0),
+        (False, 1),
+        (False, 2),
+        (False, 4),
+        (False, 5),
+        (True, 0),
+        (True, 2),
+        (True, 4),
+        (True, 5),
+    ]
+    for mode_6t, k_slip in cases:
+        th_deg = np.zeros((M, 9), dtype=np.float64)
+        # Add simultaneous -12 deg common-mode swing PLUS +18 deg single-tracker slip
+        th_deg[i_step:, :] = -12.0
+        th_deg[i_step:, k_slip] += 18.0
+        if mode_6t:
+            # Mirror slot 0 onto slot 1 as 6T prep does; WAIST must still never emit a slip
+            th_deg[:, 1] = th_deg[:, 0]
+        th_rad = np.radians(th_deg)
+        Q_adapt = np.zeros((M - 1, 9, 9), dtype=np.float64)
+        _, _, slips = _detect_relative_slip_events(
+            t_g, 0.0, th_rad, L_const, th_rad, L_const, th_rad, obs_local, Q_adapt,
+            half_w=half_w, step_s=step_s, q_act_var=q_act_var, mode_6t=mode_6t,
+        )
+        assert len(slips) == 1, f"mode_6t={mode_6t}, k={k_slip}: expected 1 slip, got {slips}"
+        ev = slips[0]
+        assert ev["tracker_idx"] == k_slip
+        assert abs(ev["t_s"] - 30.0) <= 2.5
+        assert abs(ev["delta_fb_deg"] - 18.0) < 0.5
+        for k_other in range(9):
+            if k_other != k_slip:
+                np.testing.assert_array_equal(Q_adapt[:, k_other, k_other], 0.0)
+        assert float(np.sum(Q_adapt[:, k_slip, k_slip])) > 0.0
+
+    # 3. 6T phantom WAIST check: even if slot 1 jumps alone by +25 deg, 6T skips k == 1
+    th_deg_w = np.zeros((M, 9), dtype=np.float64)
+    th_deg_w[i_step:, 1] = 25.0
+    th_rad_w = np.radians(th_deg_w)
+    Q_adapt_w = np.zeros((M - 1, 9, 9), dtype=np.float64)
+    _, _, slips_w = _detect_relative_slip_events(
+        t_g, 0.0, th_rad_w, L_const, th_rad_w, L_const, th_rad_w, obs_local, Q_adapt_w,
+        half_w=half_w, step_s=step_s, q_act_var=q_act_var, mode_6t=True,
+    )
+    assert len(slips_w) == 0, f"6T emitted phantom WAIST slip: {slips_w}"
+
+
 if __name__ == "__main__":
     test_endpoint_jacobian()
     test_optical_neck_residual_geometry()
@@ -1023,4 +1229,7 @@ if __name__ == "__main__":
     test_v41_stage3_smooth_per_tracker_handling_twist_and_uch_sign()
     test_v41_pass2_stage2_preserves_lbase_wdcs_without_stage5_u_override()
     test_v41_stage5_sigma_dead_zone_honesty()
+    test_l_mount_step_yaw_deg_tilt_invariance()
+    test_rts_unified_gauge_transport_and_handling()
+    test_offline_relative_slip_detector_common_mode_vs_single()
     print("All physical, V4.1 feedback, arm Schur, continuity, and cache regression checks passed.")

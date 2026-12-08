@@ -223,7 +223,7 @@ _DEFAULT_ENGINE: str = "python"
 SLIMEBIN_MAGIC = b"SLIMEHR1"
 SLIMEBIN_HEADER_BYTES = 32
 SLIMEBIN_RECORD_BYTES = 776
-BUNDLE_SCHEMA_VERSION = 7
+BUNDLE_SCHEMA_VERSION = 8
 EQUALIZE_SCHEMA_VERSION = 2
 DEFAULT_MAX_HZ = 30.0
 
@@ -3207,9 +3207,9 @@ def _extract_online_arrays_at_indices(
     on_seated = np.repeat(seated_act[:, None], 9, axis=1).astype(np.float32)
 
     if has_v2 and live.get("hd_weight") is not None:
-        on_hd = np.clip(live["hd_weight"][live_idx], 0.0, 1.0).astype(np.float32)
+        on_hd = np.clip(1.0 - live["hd_weight"][live_idx], 0.0, 1.0).astype(np.float32)
     else:
-        on_hd = np.ones((n, 9), dtype=np.float32)
+        on_hd = np.zeros((n, 9), dtype=np.float32)
 
     svf_band = flags["svf_band_ok"].astype(np.float32)
     ah_code = live["ah_state_code"][live_idx].astype(np.float32)
