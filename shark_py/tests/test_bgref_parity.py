@@ -234,6 +234,7 @@ def test_arm_hmm_batch_cpu_parity_and_no_torch_import() -> None:
         assert all(_merr(out[k], refs[k]) < tol for k, tol in (("th_sm", 1e-12), ("sig_loc", 1e-11), ("s_loc", 1e-12), ("m_far", 1e-11)))
         assert "torch" not in sys.modules
 
+@pytest.mark.tier2
 def test_five_cycle_lifecycle_rss_determinism_and_zero_zombies() -> None:
     proc = psutil.Process(os.getpid())
     t_before, c_before = {t.ident for t in threading.enumerate()}, len(proc.children(recursive=True))
@@ -344,6 +345,7 @@ def test_kotlin_parity_5min_replay(gold_name: str) -> None:
     assert "torch" not in sys.modules
 
 
+@pytest.mark.tier2
 def test_worker_throttled_freerun_floor_zero_catchup_and_epoch_race() -> None:
     """Verify Python BackgroundReferenceEstimator workerLoop 15s floor, zero catch-up, stride sanitization, and epoch/release race."""
     assert m.STRIDE_S == 15.0 and B.STRIDE_S == 15.0

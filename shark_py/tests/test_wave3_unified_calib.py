@@ -49,6 +49,8 @@ for _env_key in _THREAD_PIN_KEYS:
 import numpy as np
 import pytest
 
+pytestmark = pytest.mark.slow
+
 if __package__ in (None, ""):
     _repo_root = str(Path(__file__).resolve().parents[2])
     if _repo_root not in sys.path:
@@ -152,6 +154,8 @@ def _pool_worker_init() -> None:
 
 
 def _max_pool_workers(requested: int | None = None) -> int:
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        return 1
     cpu_cnt = os.cpu_count() or 2
     cap = min(12, max(1, cpu_cnt - 2))
     if requested is None:
@@ -1724,6 +1728,7 @@ def test_ucst_08_zero_controller_6t_and_8t_with_feet_topologies() -> None:
         assert float(outs[2]["slot_errs_deg"][k]) < 6.0
 
 
+@pytest.mark.tier2
 def test_ucst_09_five_minute_60k_frame_streaming_bounded_heap() -> None:
     """UCST:1123 - 60,000-frame 5-min capture solves within < 15 s and < 6.0 MB retained heap."""
     _warm_jit_cache_once()

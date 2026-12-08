@@ -23,12 +23,15 @@ Tier 1 (parallel-safe, zero shared mutable state). Headroom budget: <= 4 threads
 """
 from __future__ import annotations
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict
 
 import numpy as np
 import pytest
+
+pytestmark = pytest.mark.slow
 
 from shark_py.shark.blind_tracker_auto_id import (
     BlindTrackerAutoId,
@@ -323,9 +326,12 @@ def test_live_swap_monitor_user1_quarantined_hip_still_detects_swaps() -> None:
                     labels.append(al.primary.label)
         return labels
 
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        futures = [ex.submit(_run_case, perm) for perm, _ in cases]
-        results = [fut.result() for fut in futures]
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        results = [_run_case(perm) for perm, _ in cases]
+    else:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futures = [ex.submit(_run_case, perm) for perm, _ in cases]
+            results = [fut.result() for fut in futures]
 
     for (_, expected), labels in zip(cases, results):
         if expected is None:

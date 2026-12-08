@@ -13,6 +13,8 @@ import numpy as np
 import psutil
 import pytest
 
+pytestmark = [pytest.mark.slow, pytest.mark.xdist_group("batch_calib")]
+
 import shark_py
 from shark_py.io.calib_eval import (
     CLEAN_REPEATABILITY_KEYS, SYNTH_BONE_ERR_KEYS, _resolve_sessions_dir,
@@ -57,7 +59,7 @@ def calib_eval_report() -> dict[str, Any]:
     sdir = _resolve_sessions_path()
     if sdir is None or not sdir.is_dir():
         pytest.skip("Sessions directory not found")
-    report = run_calib_eval(sdir, parallel=True, rss_check=True)
+    report = run_calib_eval(sdir, parallel=not bool(os.environ.get("PYTEST_XDIST_WORKER")), rss_check=True)
     gc.collect()
     return report
 

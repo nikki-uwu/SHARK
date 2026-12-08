@@ -22,6 +22,8 @@ import numpy as np
 import pytest
 from numba import njit
 
+pytestmark = [pytest.mark.slow, pytest.mark.xdist_group("haar_1m")]
+
 from shark_py.shark import calib_unified_s012 as s012_mod
 from shark_py.shark import calib_unified_types as t_mod
 from shark_py.shark.calib_unified import solve_unified_calibration

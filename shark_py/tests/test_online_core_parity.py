@@ -393,6 +393,7 @@ print(json.dumps({"rss_mb": rss, "steady_delta_mb": max(rss[1:]) - rss[1], "torc
 """
 
 
+@pytest.mark.tier2
 def test_online_core_isolated_rss_and_track_b_hygiene() -> None:
     env = os.environ.copy()
     for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS", "TORCH_NUM_THREADS"):

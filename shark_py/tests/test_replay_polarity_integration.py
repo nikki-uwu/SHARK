@@ -31,6 +31,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+pytestmark = pytest.mark.slow
+
 from shark_py.io.replay_runner import (
     EtalonReplayConfig,
     ReplayIkHeadingManager,

@@ -1,0 +1,8 @@
+[tool.pytest.ini_options]
+testpaths = ["shark_py/tests"]
+addopts = ["-ra", "--strict-markers"]
+markers = [
+    "slow: heavy > 10 s replay, calibration, or subprocess suites (excluded from --tier fast)",
+    "tier2: isolated RSS, latency, or wall-clock tests (must run serial with -n 0)",
+    "xdist_group(name): pin fixture-sharing module tests to one xdist worker",
+]

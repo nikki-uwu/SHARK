@@ -112,13 +112,17 @@ def resolve_targets(raw: str = "all", *, with_calib: bool = False) -> tuple[str,
     return tuple(out)
 
 
+BUILD_WORKER_GB = 5.0
+MIN_FREE_RAM_GB = 8.0
+
+
 def compute_worker_count(
     n_targets: int,
     *,
     workers: int | None = None,
     free_cores: int = 1,
 ) -> int:
-    """Compute safe Phase-2 worker count honoring free-core and >= 6 GB RAM headroom."""
+    """Compute safe Phase-2 worker count honoring free-core and >= 8 GB RAM headroom (5.0 GB/worker)."""
     if n_targets <= 0:
         return 1
     fc = max(0, int(free_cores))
@@ -133,8 +137,8 @@ def compute_worker_count(
         import psutil  # type: ignore
 
         avail_gb = float(psutil.virtual_memory().available) / (1024.0 ** 3)
-        headroom_gb = max(0.0, avail_gb - 6.0)
-        ram_cap = max(1, int(headroom_gb / 0.75)) if avail_gb > 6.5 else 1
+        headroom_gb = max(0.0, avail_gb - MIN_FREE_RAM_GB)
+        ram_cap = max(1, int(headroom_gb // BUILD_WORKER_GB)) if avail_gb > MIN_FREE_RAM_GB else 1
     except Exception:
         pass
 

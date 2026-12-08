@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Standard SHARK test suite runner for Windows and DGX Spark (100% stdlib)."""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import os
+import platform
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+THREAD_CAPS = {
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "NUMBA_NUM_THREADS": "1",
+    "TORCH_NUM_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+}
+DEFAULT_SPARK_DIR = "/home/nikki/Inverse Kinematic Heading Recovery"
+SPARK_TASKSET_CPUS = "1-9,11-19"
+PYTEST_WORKER_GB = 4.0
+BUILD_WORKER_GB = 5.0
+MIN_FREE_RAM_GB = 8.0
+SPIKE_GATE_ARGS = [
+    "tools/run_ref_spike_gate.py", "--all", "--layout", "9",
+    "--engine", "python", "--max-speed", "--diff-baseline", "etalon/baseline_shark_v1.json",
+]
+_PRINT_LOCK = threading.Lock()
+
+
+def log(msg: str, *, err: bool = False) -> None:
+    with _PRINT_LOCK:
+        print(msg, file=sys.stderr if err else sys.stdout, flush=True)
+
+
+def find_repo_root() -> Path:
+    here = Path(__file__).resolve()
+    for p in here.parents:
+        if (p / "shark_py").is_dir():
+            return p
+    return here.parents[1]
+
+
+def free_ram_gb() -> float:
+    if os.name == "nt":
+        class _MemStatus(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+        st = _MemStatus(dwLength=ctypes.sizeof(_MemStatus))
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return st.ullAvailPhys / (1024.0 ** 3)
+        return 16.0
+    try:
+        mem_kb = {
+            parts[0][:-1]: int(parts[1])
+            for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines()
+            if len(parts := line.split()) >= 2 and parts[0].endswith(":")
+        }
+        return mem_kb.get("MemAvailable", mem_kb.get("MemFree", 16 * 1024 * 1024)) / (1024.0 ** 2)
+    except OSError:
+        return 16.0
+
+
+def compute_workers(
+    free_cores: int,
+    worker_gb: float = PYTEST_WORKER_GB,
+    min_free_ram_gb: float = MIN_FREE_RAM_GB,
+) -> tuple[int, dict[str, object]]:
+    logical = os.cpu_count() or 2
+    arch = platform.machine().lower() or "unknown"
+    is_arm = ("arm" in arch) or ("aarch64" in arch)
+    phys = logical if is_arm else max(1, logical // 2)
+    avail_gb = free_ram_gb()
+    ram_cap = max(1, int((avail_gb - min_free_ram_gb) // worker_gb)) if avail_gb > min_free_ram_gb else 1
+    workers = max(1, min(19 if is_arm else 15, phys - max(0, free_cores), ram_cap))
+    return workers, {
+        "arch": arch,
+        "is_arm": is_arm,
+        "logical": logical,
+        "phys": phys,
+        "free_ram_gb": round(avail_gb, 2),
+        "worker_gb": worker_gb,
+        "min_free_ram_gb": min_free_ram_gb,
+    }
+
+
+def resolve_python(repo_root: Path) -> str:
+    if override := os.environ.get("SHARK_PY_PYTHON", "").strip():
+        return override
+    if os.name == "nt":
+        conda_py = Path.home() / "anaconda3" / "envs" / "shark_py" / "python.exe"
+        return str(conda_py) if conda_py.is_file() else sys.executable
+    venv_py = repo_root / ".venv" / "bin" / "python"
+    return str(venv_py) if venv_py.is_file() else sys.executable
+
+
+def resolve_gradle(repo_root: Path) -> tuple[Path, Path, Path, Path]:
+    server_dir = repo_root.parent / "SlimeVR-Server"
+    jdk_dir = server_dir / ".tooling" / "jdk" / "jdk-17.0.21.1+2"
+    gradlew = server_dir / ("gradlew.bat" if os.name == "nt" else "gradlew")
+    return server_dir, jdk_dir, gradlew, repo_root / "tools" / "gradle_parallel_tests.init.gradle.kts"
+
+
+def build_env(java_home: Path | None = None, *, warn_stripped: bool = False) -> dict[str, str]:
+    env = os.environ.copy()
+    env.update(THREAD_CAPS)
+    if env.pop("NUMBA_DISABLE_CACHE", None) is not None and warn_stripped:
+        log("[guard] Unset NUMBA_DISABLE_CACHE (always use SharkTransitiveCacheLocator compiled cache).")
+    if env.get("NUMBA_OPT", "").strip() == "0":
+        env.pop("NUMBA_OPT", None)
+        if warn_stripped:
+            log("[guard] Unset inherited NUMBA_OPT=0 (never run unoptimized -O0 in any tier).")
+    if java_home is not None and java_home.is_dir():
+        env["JAVA_HOME"] = str(java_home)
+    return env
+
+
+def run_step(
+    label: str, cmd: list[str], *, cwd: Path, env: dict[str, str],
+    dry_run: bool, allow_exit_codes: tuple[int, ...] = (0,),
+) -> int:
+    printable = subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd)
+    log(f"[step] {label}\n  cwd: {cwd}\n  cmd: {printable}")
+    if dry_run:
+        return 0
+    rc = subprocess.call(cmd, cwd=str(cwd), env=env)
+    if rc not in allow_exit_codes:
+        log(f"[FAIL] {label} exited with code {rc}", err=True)
+    elif rc != 0:
+        log(f"[note] {label} exited with allowed code {rc}")
+    return rc
+
+
+def wrap_arm_taskset(cmd: list[str], is_arm: bool) -> list[str]:
+    if os.name != "nt" and is_arm and shutil.which("taskset"):
+        return ["taskset", "-c", SPARK_TASKSET_CPUS, *cmd]
+    return cmd
+
+
+def run_local_python(args: argparse.Namespace, repo_root: Path, workers: int, build_workers: int, is_arm: bool) -> int:
+    py, env, targets = resolve_python(repo_root), build_env(warn_stripped=True), list(args.py_target or [])
+    if args.tier == "fast":
+        py_files = [t.split("::", 1)[0] for t in targets if t.split("::", 1)[0].endswith(".py")]
+        compile_cmd = [py, "-m", "py_compile", *py_files] if py_files else [py, "-m", "compileall", "-q", "shark_py"]
+        rc = run_step("Python syntax compile", compile_cmd, cwd=repo_root, env=env, dry_run=args.dry_run)
+        if rc != 0:
+            return rc
+        pytest_cmd = [py, "-m", "pytest", "-n", "0", *targets] if targets else [py, "-m", "pytest", "-n", "0", "-m", "not slow and not tier2"]
+        return run_step("Python fast pytest (single-process)", wrap_arm_taskset(pytest_cmd, is_arm), cwd=repo_root, env=env, dry_run=args.dry_run)
+
+    # Pre-build changed Numba modules once before spawning parallel xdist workers
+    # so workers never race on cold compiles or duplicate 5-7 GB LLVM IR in RAM.
+    build_cmd = [py, "-m", "shark_py", "build", "--free-cores", str(int(args.free_cores)), "--workers", str(build_workers)]
+    rc0 = run_step("Python Numba pre-build (incremental)", wrap_arm_taskset(build_cmd, is_arm), cwd=repo_root, env=env, dry_run=args.dry_run)
+    if rc0 != 0:
+        return rc0
+
+    allow_tgt = (0, 5) if targets else (0,)
+    p1 = [py, "-m", "pytest", "-n", str(workers), "--dist", "loadgroup", "-m", "not tier2", *targets]
+    rc1 = run_step("Python Pass 1 (parallel loadgroup, non-tier2)", wrap_arm_taskset(p1, is_arm), cwd=repo_root, env=env, dry_run=args.dry_run, allow_exit_codes=allow_tgt)
+    if rc1 not in allow_tgt:
+        return rc1
+    p2 = [py, "-m", "pytest", "-n", "0", "-m", "tier2", *targets]
+    rc2 = run_step("Python Pass 2 (serial tier2)", wrap_arm_taskset(p2, is_arm), cwd=repo_root, env=env, dry_run=args.dry_run, allow_exit_codes=allow_tgt)
+    if rc2 not in allow_tgt:
+        return rc2
+    if targets and not args.dry_run and rc1 == 5 and rc2 == 5:
+        log("[FAIL] No pytest items collected across Pass 1 and Pass 2 for --py-target.", err=True)
+        return 5
+    if not targets:
+        return run_step("Python verify-clean", [py, "-m", "shark_py", "verify-clean"], cwd=repo_root, env=env, dry_run=args.dry_run)
+    return 0
+
+
+def run_local_gradle(args: argparse.Namespace, repo_root: Path) -> int:
+    server_dir, jdk_dir, gradlew, init_script = resolve_gradle(repo_root)
+    env, gtests = build_env(java_home=jdk_dir), list(args.gradle_test or [])
+    if args.tier == "fast":
+        if not gtests:
+            return 0
+        cmd = [str(gradlew), "--init-script", str(init_script), ":server:core:test", "-PexcludeSoak"]
+        for fqcn in gtests:
+            cmd.extend(["--tests", fqcn])
+        return run_step("Gradle targeted fast test", cmd, cwd=server_dir, env=env, dry_run=args.dry_run)
+    if args.tier == "full":
+        cmd = [str(gradlew), "--init-script", str(init_script), ":server:core:test", ":server:desktop:test", "-PexcludeSoak"]
+        for fqcn in gtests:
+            cmd.extend(["--tests", fqcn])
+        rc = run_step("Gradle Pass 1 (parallel -PexcludeSoak)", cmd, cwd=server_dir, env=env, dry_run=args.dry_run)
+        if rc != 0 or not args.with_soak:
+            return rc
+        soak = [str(gradlew), ":server:core:test", "--rerun", "--tests", "*PerformanceAndLeakSoakTest", "--no-daemon"]
+        return run_step("Gradle Tier 2 standalone soak", soak, cwd=server_dir, env=env, dry_run=args.dry_run)
+    t3 = [str(gradlew), "--init-script", str(init_script), "spotlessCheck", ":server:core:test", ":server:desktop:test", ":server:desktop:shadowJar", "-PexcludeSoak", "--rerun-tasks", "--no-daemon"]
+    rc = run_step("Gradle Tier 3 clean release gate", t3, cwd=server_dir, env=env, dry_run=args.dry_run)
+    if rc != 0:
+        return rc
+    soak = [str(gradlew), ":server:core:test", "--tests", "*PerformanceAndLeakSoakTest", "--rerun-tasks", "--no-daemon"]
+    return run_step("Gradle Tier 2 standalone soak (release)", soak, cwd=server_dir, env=env, dry_run=args.dry_run)
+
+
+def build_spark_remote_script(remote_dir: str, inner_cmds: list[str], wait_lock: bool) -> str:
+    q_dir = shlex.quote(remote_dir)
+    lock_path = f"{remote_dir}/to_delete/.spark_suite.lock"
+    q_lock = shlex.quote(lock_path)
+    flock_flag = "" if wait_lock else "-E 75 -n "
+    exports = " ".join(f"{k}={v}" for k, v in THREAD_CAPS.items())
+    body = "set -e; " + " && ".join(inner_cmds)
+    return (
+        f"set -e; mkdir -p {q_dir}/to_delete; cd {q_dir}; export {exports}; "
+        f"read load1 _ < /proc/loadavg; echo \"[spark] 1-min loadavg=$load1 lock={lock_path}\"; "
+        f"flock {flock_flag}{q_lock} taskset -c {SPARK_TASKSET_CPUS} bash -c {shlex.quote(body)} "
+        f"|| {{ rc=$?; if [ $rc -eq 75 ]; then echo '[spark] Spark busy: lock held (re-run with --wait to queue)' >&2; fi; exit $rc; }}"
+    )
+
+
+def run_spark_ssh(args: argparse.Namespace, repo_root: Path, run_py_suite: bool, run_spike_gate: bool) -> int:
+    spark_host = os.environ.get("SPARK_HOST", "").strip()
+    remote_dir = os.environ.get("SPARK_REMOTE_DIR", "").strip() or DEFAULT_SPARK_DIR
+    if not spark_host:
+        if not args.dry_run:
+            log("[FAIL] SPARK_HOST environment variable is not set.", err=True)
+            return 2
+        spark_host = "${SPARK_HOST}"
+    rem_py = shlex.quote(f"{remote_dir}/.venv/bin/python")
+    inner_cmds: list[str] = []
+    if run_py_suite:
+        py_tier = "full" if args.tier == "release" else args.tier
+        sub = [f"{rem_py} tools/run_suite.py --tier {shlex.quote(py_tier)} --host spark --python-only --free-cores {int(args.free_cores)}"]
+        sub.extend(f"--py-target {shlex.quote(t)}" for t in (args.py_target or []))
+        inner_cmds.append(" ".join(sub))
+    if run_spike_gate:
+        inner_cmds.append(f"{rem_py} " + " ".join(shlex.quote(a) for a in SPIKE_GATE_ARGS))
+    parts = ([f"tier={args.tier} python"] if run_py_suite else []) + (["28/28 spike gate"] if run_spike_gate else [])
+    script = build_spark_remote_script(remote_dir, inner_cmds, wait_lock=args.wait)
+    return run_step(f"Spark SSH ({' + '.join(parts)})", ["ssh", spark_host, script], cwd=repo_root, env=build_env(), dry_run=args.dry_run)
+
+
+def run_both_parallel(args: argparse.Namespace, repo_root: Path, workers: int, build_workers: int, is_arm: bool) -> int:
+    """Run Windows lane (pytest + Gradle) concurrently with Spark lane (28/28 spike gate)."""
+    results = {"win": 0, "spark": 0}
+
+    def _win_lane() -> None:
+        if not args.gradle_only:
+            rc = run_local_python(args, repo_root, workers, build_workers, is_arm)
+            if rc != 0:
+                results["win"] = rc
+                return
+        if not args.python_only:
+            results["win"] = run_local_gradle(args, repo_root)
+
+    def _spark_lane() -> None:
+        results["spark"] = run_spark_ssh(args, repo_root, run_py_suite=False, run_spike_gate=True)
+
+    log("[parallel] Running Windows lane (pytest/Gradle) concurrently with Spark lane (28/28 spike gate)")
+    if args.dry_run:
+        _win_lane()
+        _spark_lane()
+    else:
+        t_win, t_spark = threading.Thread(target=_win_lane), threading.Thread(target=_spark_lane)
+        t_win.start(); t_spark.start(); t_win.join(); t_spark.join()
+    log(f"[parallel] Done: win_rc={results['win']} spark_rc={results['spark']}")
+    return results["win"] if results["win"] != 0 else results["spark"]
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="SHARK standard test runner (Windows + DGX Spark).")
+    ap.add_argument("--tier", choices=("fast", "full", "release"), default="fast")
+    ap.add_argument("--host", choices=("auto", "win", "spark", "both"), default="auto")
+    ap.add_argument("--py-target", action="append", default=[], help="Targeted pytest file or nodeid (repeatable).")
+    ap.add_argument("--gradle-test", action="append", default=[], help="Targeted Gradle test FQCN (repeatable).")
+    ap.add_argument("--python-only", action="store_true", help="Run only Python checks.")
+    ap.add_argument("--gradle-only", action="store_true", help="Run only Gradle checks.")
+    ap.add_argument("--with-soak", action="store_true", help="Include standalone Tier 2 Gradle soak on --tier full.")
+    ap.add_argument("--free-cores", type=int, default=1, help="Physical cores to keep free (default: 1).")
+    ap.add_argument("--wait", action="store_true", help="Block on Spark flock instead of fail-fast flock -n.")
+    ap.add_argument("--dry-run", action="store_true", help="Print planned commands, env, workers, and routing only.")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.python_only and args.gradle_only:
+        log("[FAIL] Cannot combine --python-only and --gradle-only.", err=True)
+        return 2
+    repo_root, on_win = find_repo_root(), (os.name == "nt")
+    spark_set = bool(os.environ.get("SPARK_HOST", "").strip())
+    eff_host = ("both" if (args.tier == "release" and spark_set) else "win") if (args.host == "auto" and on_win) else ("spark" if args.host == "auto" else args.host)
+    workers, hw = compute_workers(args.free_cores, worker_gb=PYTEST_WORKER_GB)
+    build_workers, _ = compute_workers(args.free_cores, worker_gb=BUILD_WORKER_GB)
+    server_dir, jdk_dir, _, _ = resolve_gradle(repo_root)
+    log(f"[plan] tier={args.tier} host={args.host} -> effective={eff_host} repo={repo_root}")
+    log(
+        f"[hw]   arch={hw['arch']} logical={hw['logical']} phys={hw['phys']} "
+        f"free_ram_gb={hw['free_ram_gb']} free_cores={args.free_cores} "
+        f"-> pytest_workers={workers} ({PYTEST_WORKER_GB:.1f} GB/w, floor {MIN_FREE_RAM_GB:.1f} GB) "
+        f"build_workers={build_workers} ({BUILD_WORKER_GB:.1f} GB/w)"
+    )
+    log("[env]  " + " ".join(f"{k}={v}" for k, v in THREAD_CAPS.items()))
+    if on_win:
+        log(f"[java] JAVA_HOME={jdk_dir} (server={server_dir})")
+
+    if on_win:
+        if eff_host == "win":
+            if not args.gradle_only:
+                rc = run_local_python(args, repo_root, workers, build_workers, bool(hw["is_arm"]))
+                if rc != 0:
+                    return rc
+            return run_local_gradle(args, repo_root) if not args.python_only else 0
+        if eff_host == "both":
+            return run_both_parallel(args, repo_root, workers, build_workers, bool(hw["is_arm"]))
+        if args.gradle_only:
+            log("[FAIL] Gradle tests run on Windows only (not Spark).", err=True)
+            return 2
+        if not args.python_only:
+            log("[note] Gradle runs on Windows only; skipping Gradle on --host spark.")
+        return run_spark_ssh(args, repo_root, run_py_suite=True, run_spike_gate=(args.tier == "release"))
+
+    if args.gradle_only:
+        log("[FAIL] Gradle tests run on Windows only.", err=True)
+        return 2
+    if not args.gradle_only:
+        rc = run_local_python(args, repo_root, workers, build_workers, bool(hw["is_arm"]))
+        if rc != 0:
+            return rc
+        if args.tier == "release":
+            py = resolve_python(repo_root)
+            return run_step("Spark local 28/28 spike gate", wrap_arm_taskset([py, *SPIKE_GATE_ARGS], bool(hw["is_arm"])), cwd=repo_root, env=build_env(), dry_run=args.dry_run)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

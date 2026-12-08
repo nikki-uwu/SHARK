@@ -11,6 +11,8 @@ import numpy as np
 import psutil
 import pytest
 
+pytestmark = pytest.mark.slow
+
 from shark_py.io.replay_runner import (
     TRACE_CSV_HEADER,
     EtalonReplayConfig,
@@ -283,6 +285,7 @@ def test_bgref_replay_validates_its_own_recenter_epoch(tmp_path: pathlib.Path, m
 
 
 # 2. Clean Start / Shutdown 5-Cycle Lifecycle, Determinism, RSS, Zero-Zombie & Zero-Torch
+@pytest.mark.tier2
 def test_e2e_lifecycle_five_cycles_determinism_rss_zero_zombie(tmp_path: pathlib.Path) -> None:
     r_raw = os.environ.get("SHARK_PY_RECORDINGS_DIR", "").strip()
     real_sb = pathlib.Path(r_raw) / "rec_2026-11-30_023041.slimebin" if r_raw else pathlib.Path("")
@@ -537,6 +540,7 @@ def test_sequential_in_process_replay_isolation(tmp_path: pathlib.Path) -> None:
 
 
 # 12. Tier-1: Two-Subprocess Cold-Then-Warm .nbc Numba Cache Load Test
+@pytest.mark.tier2
 def test_warm_nbc_cache_two_subprocess_load(tmp_path: pathlib.Path) -> None:
     """Invariant: Fresh warm subprocess loads .nbc Numba cache in < 1.0 s with hits >= 1, misses == 0, no torch.
     Tier: Tier 1 (cache/hygiene verification, isolated per-test NUMBA_CACHE_DIR, parallel-safe).
