@@ -62,8 +62,9 @@ from shark_py.shark.ik_heading_manager import (
     RUN_I_OTPE_CALLS, RUN_I_OUT_IDX, RUN_I_PREV_NS, RUN_I_PREV_RC, RUN_I_REC_COUNT,
     RUN_I_REC_FRAME_BASE, RUN_I_SKEL_CALLS, RUN_I_SLIP_COUNT, RUN_I_SLIP_EDGE_BASE,
     RUN_I_SPINE_CALLS, RUN_I_TR_COUNT, TRACE_F64_COLS, TRACE_I64_COLS,
-    _compute_ah_state_code_njit, build_pipeline_bundle, build_speculative_5hz_njit, step_chunk_njit,
+    _compute_ah_state_code_njit, build_pipeline_bundle, build_seam_runtime, build_speculative_5hz_njit,
 )
+from shark_py.shark.replay_loop_kernel import step_chunk_njit
 from shark_py.shark.ik_math import hmd_yaw_rad, vertical_yaw_rad_from_mat3
 from shark_py.shark.live_swap_monitor import (
     SW_I64_MIN_DT_NS, SW_U8_ACTIVE_ALERT, SW_U8_CLEAR_ALERT_PENDING, live_swap_snapshot_njit,
@@ -772,6 +773,7 @@ def _run_compiled_loop(
     b = build_pipeline_bundle(skel, mgr)
     if not shark_en:
         _disable_shark_bundle(b)
+    seam_rt = build_seam_runtime(b)
     skel_has_lh = int(b.skel.pos_slot_map[17] >= 0)
     skel_has_rh = int(b.skel.pos_slot_map[18] >= 0)
 
@@ -852,6 +854,7 @@ def _run_compiled_loop(
                 b.trk, b.skel, b.sa, b.lt, b.otpe, b.sd, b.ahr, b.k9, b.om, b.sp, b.hrg, b.sh, b.sw, b.bg,
                 sb, out, cur_f, f_end, stride, cfg_i64, cfg_f64, run_i64, run_f64, trace_f64, trace_i64,
                 arm_acquisition.identity, arm_acquisition.yaw,
+                seam_rt.addrs, seam_rt.ptrs,
             )
             prof.toc("step_chunk_njit")
             if evt == EVT_DONE:

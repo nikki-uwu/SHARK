@@ -8,6 +8,7 @@ from typing import Any, Callable, NamedTuple, Optional, Sequence
 
 import numpy as np
 from numba import njit
+from numba.extending import register_jitable
 
 from shark_py.shark.ik_math import (
     DEG_TO_RAD,
@@ -330,7 +331,7 @@ def _svf4_vec3(
 
 
 @njit(nogil=True, cache=True)
-def _rot_bone_lr_y_njit(
+def _rot_bone_lr_y_impl(
     lrot: np.ndarray, roff: np.ndarray, b: int, lw: float, ly: float, rw: float, ry: float
 ) -> None:
     has_l = lw != 1.0 or ly != 0.0
@@ -362,6 +363,13 @@ def _rot_bone_lr_y_njit(
     lrot[b, 0], lrot[b, 1], lrot[b, 2], lrot[b, 3] = cw, cx, cy, cz
 
 
+@register_jitable
+def _rot_bone_lr_y_njit(
+    lrot: np.ndarray, roff: np.ndarray, b: int, lw: float, ly: float, rw: float, ry: float
+) -> None:
+    _rot_bone_lr_y_impl(lrot, roff, int(b), lw, ly, rw, ry)
+
+
 @njit(nogil=True, cache=True)
 def _rot_bone_y_njit(lrot: np.ndarray, roff: np.ndarray, b: int, mw: float, my: float) -> None:
     _rot_bone_lr_y_njit(lrot, roff, b, 1.0, 0.0, mw, my)
@@ -386,7 +394,7 @@ def _sync_offsets_deg_njit(om: OmState) -> None:
 
 
 @njit(nogil=True, cache=True)
-def _slot_wy_njit(om: OmState, s: int) -> tuple[float, float]:
+def _slot_wy_impl(om: OmState, s: int) -> tuple[float, float]:
     if om.u8[OM_U8_ENABLED] == 0 or s < 0 or s >= NUM_SLOTS or om.si[s, OM_SI_OPT] != 0 or abs(om.sf[s, OM_SF_M_HAT]) <= 1e-5:
         return 1.0, 0.0
     rad = -om.sf[s, OM_SF_M_HAT]
@@ -397,8 +405,13 @@ def _slot_wy_njit(om: OmState, s: int) -> tuple[float, float]:
     return om.sf[s, OM_SF_CACHE_W], om.sf[s, OM_SF_CACHE_Y]
 
 
+@register_jitable
+def _slot_wy_njit(om: OmState, s: int) -> tuple[float, float]:
+    return _slot_wy_impl(om, int(s))
+
+
 @njit(nogil=True, cache=True)
-def _slot_comp_wy_njit(om: OmState, s: int) -> tuple[float, float]:
+def _slot_comp_wy_impl(om: OmState, s: int) -> tuple[float, float]:
     if om.u8[OM_U8_ENABLED] == 0 or s < 0 or s >= NUM_SLOTS or om.si[s, OM_SI_OPT] != 0 or abs(om.sf[s, OM_SF_YAW_COMP]) <= 1e-5:
         return 1.0, 0.0
     rad = om.sf[s, OM_SF_YAW_COMP]
@@ -407,6 +420,11 @@ def _slot_comp_wy_njit(om: OmState, s: int) -> tuple[float, float]:
         om.sf[s, OM_SF_COMP_CACHE_W] = math.cos(0.5 * rad)
         om.sf[s, OM_SF_COMP_CACHE_Y] = math.sin(0.5 * rad)
     return om.sf[s, OM_SF_COMP_CACHE_W], om.sf[s, OM_SF_COMP_CACHE_Y]
+
+
+@register_jitable
+def _slot_comp_wy_njit(om: OmState, s: int) -> tuple[float, float]:
+    return _slot_comp_wy_impl(om, int(s))
 
 
 @njit(nogil=True, cache=True)
@@ -2273,4 +2291,145 @@ __all__ = [
     "om_load_saved_offsets_njit",
     "OnlineMountingEstimator",
     "OnlineMountingSnapshot",
+    "get_om_cfunc_addr",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Lazy @cfunc(cache=True) C-ABI seam (zero eager compile at import time)
+# ---------------------------------------------------------------------------
+
+import threading as _seam_threading
+from numba import carray as _seam_carray
+from shark_py.shark.seam_abi import (
+    OM_OP_APPLY_BGREF as _OM_OP_APPLY_BGREF,
+    OM_OP_APPLY_DOWNSTREAM as _OM_OP_APPLY_DOWN,
+    OM_OP_COPY_SC7 as _OM_OP_COPY_SC7,
+    OM_OP_PAUSE as _OM_OP_PAUSE,
+    OM_OP_SYNC_AND_INGEST as _OM_OP_SYNC_INGEST,
+    OM_PTR_AHR_ONLINE as _OM_P_AHR_ONLINE,
+    OM_PTR_AHR_SVF_NI as _OM_P_AHR_SVF_NI,
+    OM_PTR_AHR_SVF_OBS as _OM_P_AHR_SVF_OBS,
+    OM_PTR_BG_PUB_MOUNT as _OM_P_BG_MOUNT,
+    OM_PTR_K9_OM_WY as _OM_P_K9_WY,
+    OM_PTR_SKEL_LROT as _OM_P_LROT,
+    OM_PTR_SKEL_OM_W7 as _OM_P_SK_W7,
+    OM_PTR_SKEL_OM_Y7 as _OM_P_SK_Y7,
+    OM_PTR_SKEL_ROFF as _OM_P_ROFF,
+    SEAM_N_BONES as _OM_N_BONES,
+    SIG_SEAM as _OM_SIG_SEAM,
+    int_to_voidptr as _seam_i2p,
+)
+
+
+def _om_cfunc_entry(ptrs, iargs, fargs):
+    om = OmState(
+        _seam_carray(_seam_i2p(ptrs[0]), (7, 17), np.float64),
+        _seam_carray(_seam_i2p(ptrs[1]), (7, 5), np.int8),
+        _seam_carray(_seam_i2p(ptrs[2]), (22,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[3]), (18,), np.int64),
+        _seam_carray(_seam_i2p(ptrs[4]), (8,), np.int8),
+        _seam_carray(_seam_i2p(ptrs[5]), (7,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[6]), (2,), np.uint8),
+        _seam_carray(_seam_i2p(ptrs[7]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[8]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[9]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[10]), (9,), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[11]), (9,), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[12]), (7, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[13]), (7, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[14]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[15]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[16]), (7, 3), np.float64),
+        _seam_carray(_seam_i2p(ptrs[17]), (4, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[18]), (2, 3), np.float64),
+        _seam_carray(_seam_i2p(ptrs[19]), (64, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[20]), (160,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[21]), (160, 3, 3), np.float64),
+        _seam_carray(_seam_i2p(ptrs[22]), (160, 3), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[23]), (128, 2), np.float64),
+        _seam_carray(_seam_i2p(ptrs[24]), (128, 3), np.float64),
+        _seam_carray(_seam_i2p(ptrs[25]), (128, 3), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[26]), (192, 2), np.float64),
+        _seam_carray(_seam_i2p(ptrs[27]), (192, 4, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[28]), (192, 2), np.float64),
+        _seam_carray(_seam_i2p(ptrs[29]), (192, 4), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[30]), (128,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[31]), (3,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[32]), (4,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[33]), (36,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[34]), (27,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[35]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[36]), (9,), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[37]), (7,), np.int8),
+        _seam_carray(_seam_i2p(ptrs[38]), (7,), np.int8),
+        _seam_carray(_seam_i2p(ptrs[39]), (7,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[40]), (3, 7), np.float64),
+        _seam_carray(_seam_i2p(ptrs[41]), (2, 7), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[42]), (2, 7, 3), np.float64),
+        _seam_carray(_seam_i2p(ptrs[43]), (9, 7), np.float64),
+        _seam_carray(_seam_i2p(ptrs[44]), (7,), np.bool_),
+    )
+    op = iargs[0]
+    if op == _OM_OP_SYNC_INGEST:
+        bm = iargs[1]
+        online_deg = _seam_carray(_seam_i2p(ptrs[_OM_P_AHR_ONLINE]), (9,), np.float64)
+        svf_obs = _seam_carray(_seam_i2p(ptrs[_OM_P_AHR_SVF_OBS]), (9,), np.float64)
+        svf_ni = _seam_carray(_seam_i2p(ptrs[_OM_P_AHR_SVF_NI]), (9,), np.float64)
+        om_sync_coupling_njit(
+            om, fargs[0],
+            (bm & 1) != 0, (bm & 2) != 0, (bm & 4) != 0, (bm & 8) != 0, (bm & 16) != 0, (bm & 32) != 0,
+            online_deg, svf_obs, svf_ni,
+            (bm & 64) != 0, fargs[1], om.k9_dist, (bm & 128) != 0, om.str_ed,
+        )
+        om_ingest_njit(
+            om, fargs[2], om.s_hp, om.s_hr, (bm & 256) != 0,
+            om.s_br, om.s_ba, om.s_bag, om.s_bv, (bm & 512) != 0,
+            om.s_opt, om.s_acc_t, om.s_max_age,
+        )
+        return 0
+    if op == _OM_OP_APPLY_BGREF:
+        bm = iargs[1]
+        pub_m = _seam_carray(_seam_i2p(ptrs[_OM_P_BG_MOUNT]), (2, 7), np.float64)
+        om_apply_bgref_njit(om, fargs[0], (bm & 1) != 0, (bm & 2) != 0, iargs[2], pub_m[1], pub_m[0])
+        return 0
+    if op == _OM_OP_APPLY_DOWN:
+        bm = iargs[1]
+        lrot = _seam_carray(_seam_i2p(ptrs[_OM_P_LROT]), (_OM_N_BONES, 4), np.float64)
+        roff = _seam_carray(_seam_i2p(ptrs[_OM_P_ROFF]), (_OM_N_BONES, 4), np.float64)
+        ok = om_apply_downstream_njit(
+            om, lrot, roff, (bm & 1) != 0, (bm & 2) != 0, iargs[2], iargs[3], (bm & 4) != 0, (bm & 8) != 0,
+        )
+        return 1 if ok else 0
+    if op == _OM_OP_PAUSE:
+        om_pause_njit(om)
+        return 0
+    if op == _OM_OP_COPY_SC7:
+        if iargs[1] == 0:
+            kwy = _seam_carray(_seam_i2p(ptrs[_OM_P_K9_WY]), (2, 7), np.float64)
+            return int(om_copy_mount_sin_cos7_njit(om, kwy[0], kwy[1]))
+        sw7 = _seam_carray(_seam_i2p(ptrs[_OM_P_SK_W7]), (7,), np.float64)
+        sy7 = _seam_carray(_seam_i2p(ptrs[_OM_P_SK_Y7]), (7,), np.float64)
+        return int(om_copy_mount_sin_cos7_njit(om, sw7, sy7))
+    return -1
+
+
+_OM_CFUNC = None
+_OM_CFUNC_LOCK = _seam_threading.Lock()
+
+
+def get_om_cfunc_addr() -> int:
+    """Lazily compile/load the OnlineMountingEstimator @cfunc seam."""
+    global _OM_CFUNC
+    from numba.core import config as _nb_config
+    if _nb_config.DISABLE_JIT:
+        return 0
+    cf = _OM_CFUNC
+    if cf is None:
+        with _OM_CFUNC_LOCK:
+            cf = _OM_CFUNC
+            if cf is None:
+                from numba import cfunc as _nb_cfunc
+                cf = _nb_cfunc(_OM_SIG_SEAM, nopython=True, cache=True)(_om_cfunc_entry)
+                _OM_CFUNC = cf
+    return int(cf.address)

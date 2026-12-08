@@ -8,6 +8,7 @@ import math
 
 import numpy as np
 from numba import njit
+from numba.extending import register_jitable
 
 DEG_TO_RAD, RAD_TO_DEG = math.pi / 180.0, 180.0 / math.pi
 DEFAULT_ZETA, DEFAULT_GAP_RESET_S, DEFAULT_SVF4_FC_HZ = 0.7071067811865476, 0.15, 4.2
@@ -178,7 +179,7 @@ def _write_eye(out: np.ndarray, n: int, off: int = 0) -> None:
         out[off + i * n + i] = 1.0
 
 @njit(nogil=True, cache=True)
-def cyclic_jacobi_symmetric(n: int, a_flat: np.ndarray, a_off: int, out_eigs: np.ndarray, work_a: np.ndarray, out_v_flat: np.ndarray | None, ascending: bool = True, max_sweeps: int = 20) -> int:
+def _cyclic_jacobi_symmetric_impl(n: int, a_flat: np.ndarray, a_off: int, out_eigs: np.ndarray, work_a: np.ndarray, out_v_flat: np.ndarray | None, ascending: bool, max_sweeps: int) -> int:
     nn = n * n
     if n <= 0 or a_off < 0 or max_sweeps <= 0 or a_flat.size < a_off + nn or out_eigs.size < n or work_a.size < nn or (out_v_flat is not None and out_v_flat.size < nn):
         return 0
@@ -240,6 +241,11 @@ def cyclic_jacobi_symmetric(n: int, a_flat: np.ndarray, a_off: int, out_eigs: np
                     out_v_flat[ro + i], out_v_flat[ro + best] = out_v_flat[ro + best], out_v_flat[ro + i]
     return 1
 
+
+@register_jitable
+def cyclic_jacobi_symmetric(n: int, a_flat: np.ndarray, a_off: int, out_eigs: np.ndarray, work_a: np.ndarray, out_v_flat: np.ndarray | None, ascending: bool = True, max_sweeps: int = 20) -> int:
+    return _cyclic_jacobi_symmetric_impl(int(n), a_flat, int(a_off), out_eigs, work_a, out_v_flat, bool(ascending), int(max_sweeps))
+
 @njit(nogil=True, cache=True)
 def project_to_so3(m9: np.ndarray, off: int, out9: np.ndarray, out_off: int) -> bool:
     if np.all(np.isfinite(m9[off : off + 9])):
@@ -281,7 +287,7 @@ def _finite_prefix(values: np.ndarray, size: int) -> bool:
 
 
 @njit(nogil=True, cache=True)
-def solve_from_cholesky_in_place(n: int, l_flat: np.ndarray, b: np.ndarray, x_out: np.ndarray) -> bool:
+def _solve_from_cholesky_in_place_impl(n: int, l_flat: np.ndarray, b: np.ndarray, x_out: np.ndarray) -> bool:
     nn = n * n
     if n <= 0 or l_flat.size < nn or b.size < n or x_out.size < n:
         return False
@@ -313,8 +319,13 @@ def solve_from_cholesky_in_place(n: int, l_flat: np.ndarray, b: np.ndarray, x_ou
     return True
 
 
+@register_jitable
+def solve_from_cholesky_in_place(n: int, l_flat: np.ndarray, b: np.ndarray, x_out: np.ndarray) -> bool:
+    return _solve_from_cholesky_in_place_impl(int(n), l_flat, b, x_out)
+
+
 @njit(nogil=True, cache=True)
-def solve_spd_cholesky(n: int, a_flat: np.ndarray, b: np.ndarray, x_out: np.ndarray, l_flat: np.ndarray, reg_eps: float = 1e-12, strict_spd: bool = False) -> bool:
+def _solve_spd_cholesky_impl(n: int, a_flat: np.ndarray, b: np.ndarray, x_out: np.ndarray, l_flat: np.ndarray, reg_eps: float, strict_spd: bool) -> bool:
     nn = n * n
     if n <= 0 or not math.isfinite(reg_eps) or reg_eps <= 0.0 or a_flat.size < nn or b.size < n or x_out.size < n or l_flat.size < nn:
         return False
@@ -354,6 +365,11 @@ def solve_spd_cholesky(n: int, a_flat: np.ndarray, b: np.ndarray, x_out: np.ndar
             return solve_from_cholesky_in_place(n, l_flat, b, x_out)
     x_out[:n] = 0.0
     return False
+
+
+@register_jitable
+def solve_spd_cholesky(n: int, a_flat: np.ndarray, b: np.ndarray, x_out: np.ndarray, l_flat: np.ndarray, reg_eps: float = 1e-12, strict_spd: bool = False) -> bool:
+    return _solve_spd_cholesky_impl(int(n), a_flat, b, x_out, l_flat, float(reg_eps), bool(strict_spd))
 
 @njit(nogil=True, cache=True)
 def invert_spd_diag_from_cholesky(n: int, l_flat: np.ndarray, out_diag: np.ndarray, scratch: np.ndarray) -> None:

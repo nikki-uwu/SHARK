@@ -7,6 +7,7 @@ from typing import Any, NamedTuple, Optional, Sequence
 
 import numpy as np
 from numba import njit
+from numba.extending import register_jitable
 
 from shark_py.shark.ik_math import safe_so3_log_vec
 from shark_py.slimevr.bone import set_bone_rot_njit
@@ -207,7 +208,7 @@ def _exp_m3(vx: float, vy: float, vz: float, out: np.ndarray) -> None:
 
 
 @njit(nogil=True, cache=True)
-def _mm3(a: np.ndarray, ao: int, b: np.ndarray, bo: int, out: np.ndarray, oo: int, mode: int) -> None:
+def _mm3_impl(a: np.ndarray, ao: int, b: np.ndarray, bo: int, out: np.ndarray, oo: int, mode: int) -> None:
     for r in range(3):
         ro = oo + r * 3
         a0, a1, a2 = (
@@ -223,6 +224,11 @@ def _mm3(a: np.ndarray, ao: int, b: np.ndarray, bo: int, out: np.ndarray, oo: in
             out[ro] = a0 * b[bo] + a1 * b[bo + 3] + a2 * b[bo + 6]
             out[ro + 1] = a0 * b[bo + 1] + a1 * b[bo + 4] + a2 * b[bo + 7]
             out[ro + 2] = a0 * b[bo + 2] + a1 * b[bo + 5] + a2 * b[bo + 8]
+
+
+@register_jitable
+def _mm3(a: np.ndarray, ao: int, b: np.ndarray, bo: int, out: np.ndarray, oo: int, mode: int) -> None:
+    _mm3_impl(a, int(ao), b, int(bo), out, int(oo), int(mode))
 
 
 @njit(nogil=True, cache=True)
@@ -363,7 +369,7 @@ def _cs_step(is_s4: bool, bi: int, x: np.ndarray, xo: int, t_s: float, dt_s: flo
 
 
 @njit(nogil=True, cache=True)
-def _lpli_reset(is_li: bool, bi: int, x: np.ndarray, xo: int, t_s: float, f: np.ndarray, t0: np.ndarray) -> None:
+def _lpli_reset_impl(is_li: bool, bi: int, x: np.ndarray, xo: int, t_s: float, f: np.ndarray, t0: np.ndarray) -> None:
     o, n = (_LI_OFF[bi], _LI_N[bi]) if is_li else (_LP_OFF[bi], _LP_N[bi])
     for c in range(n):
         v = x[xo + c]
@@ -371,8 +377,13 @@ def _lpli_reset(is_li: bool, bi: int, x: np.ndarray, xo: int, t_s: float, f: np.
     t0[bi] = t_s
 
 
+@register_jitable
+def _lpli_reset(is_li: bool, bi: int, x: np.ndarray, xo: int, t_s: float, f: np.ndarray, t0: np.ndarray) -> None:
+    _lpli_reset_impl(bool(is_li), int(bi), x, int(xo), t_s, f, t0)
+
+
 @njit(nogil=True, cache=True)
-def _lpli_step(is_li: bool, bi: int, x: np.ndarray, xo: int, t_s: float, dt_s: float, f: np.ndarray, t0: np.ndarray) -> None:
+def _lpli_step_impl(is_li: bool, bi: int, x: np.ndarray, xo: int, t_s: float, dt_s: float, f: np.ndarray, t0: np.ndarray) -> None:
     o, n, tau, boot = (
         (_LI_OFF[bi], _LI_N[bi], _LI_TAU[bi], _LI_BOOT[bi])
         if is_li
@@ -395,6 +406,11 @@ def _lpli_step(is_li: bool, bi: int, x: np.ndarray, xo: int, t_s: float, dt_s: f
         mid = 0.5 * (f[0, i] + xn)
         f[0, i] = xn
         f[1, i] = flush_denormal((dec * f[1, i] + gain * mid) if is_li else (f[1, i] + al * (mid - f[1, i])))
+
+
+@register_jitable
+def _lpli_step(is_li: bool, bi: int, x: np.ndarray, xo: int, t_s: float, dt_s: float, f: np.ndarray, t0: np.ndarray) -> None:
+    _lpli_step_impl(bool(is_li), int(bi), x, int(xo), t_s, dt_s, f, t0)
 
 
 @njit(nogil=True, cache=True)
@@ -1625,7 +1641,7 @@ def k9_get_slot_disturbance_score_njit(k9: K9State, slot: int) -> float:
 
 
 @njit(nogil=True, cache=True)
-def _write_bone_njit(
+def _write_bone_impl(
     eff_q: np.ndarray,
     bone_local_rot: np.ndarray,
     bone_rot_offset: np.ndarray,
@@ -1645,6 +1661,20 @@ def _write_bone_njit(
     rn2 = rw * rw + rx * rx + ry * ry + rz * rz
     inv = (1.0 / math.sqrt(rn2)) if rn2 > 1e-24 else 1.0
     bone_local_rot[bi, 0], bone_local_rot[bi, 1], bone_local_rot[bi, 2], bone_local_rot[bi, 3] = rw * inv, rx * inv, ry * inv, rz * inv
+
+
+@register_jitable
+def _write_bone_njit(
+    eff_q: np.ndarray,
+    bone_local_rot: np.ndarray,
+    bone_rot_offset: np.ndarray,
+    bi: int,
+    slot: int,
+    om_mask: int,
+    om_w7: np.ndarray,
+    om_y7: np.ndarray,
+) -> None:
+    _write_bone_impl(eff_q, bone_local_rot, bone_rot_offset, int(bi), int(slot), int(om_mask), om_w7, om_y7)
 
 
 @njit(nogil=True, cache=True)
@@ -2527,4 +2557,134 @@ __all__ = [
     "k9_get_slot_weight_njit",
     "k9_get_slot_disturbance_score_njit",
     "HighDisturbanceTrackerFilter",
+    "get_k9_cfunc_addr",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Lazy @cfunc(cache=True) C-ABI seam (zero eager compile at import time)
+# ---------------------------------------------------------------------------
+
+import threading as _seam_threading
+from numba import carray as _seam_carray
+from shark_py.shark.seam_abi import (
+    K9_OP_CLEAR_DAMPED as _K9_OP_CLEAR_DAMPED,
+    K9_OP_ON_RECENTER as _K9_OP_ON_RECENTER,
+    K9_OP_STEP as _K9_OP_STEP,
+    K9_PTR_OTPE_UHAT as _K9_P_UHAT,
+    K9_PTR_SKEL_LROT as _K9_P_LROT,
+    K9_PTR_SKEL_OFFSETS as _K9_P_OFFS,
+    K9_PTR_SKEL_ROFF as _K9_P_ROFF,
+    K9_PTR_TRK_POS as _K9_P_TRK_POS,
+    K9_PTR_TRK_ROT as _K9_P_TRK_ROT,
+    SEAM_MIN_TRK_SLOTS as _K9_MIN_TRK,
+    SEAM_N_BONES as _K9_N_BONES,
+    SEAM_N_OFFSETS as _K9_N_OFFS,
+    SEAM_SL_HEAD as _K9_SL_HEAD,
+    SIG_SEAM as _K9_SIG_SEAM,
+    int_to_voidptr as _seam_i2p,
+)
+
+_K9_SEAM_ID_Q4 = np.array((1.0, 0.0, 0.0, 0.0), dtype=np.float64)
+
+
+def _k9_cfunc_entry(ptrs, iargs, fargs):
+    k9 = K9State(
+        _seam_carray(_seam_i2p(ptrs[0]), (12,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[1]), (9, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[2]), (3, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[3]), (9,), np.int32),
+        _seam_carray(_seam_i2p(ptrs[4]), (9, 4, 2), np.int32),
+        _seam_carray(_seam_i2p(ptrs[5]), (9, 4, 3), np.float64),
+        _seam_carray(_seam_i2p(ptrs[6]), (27,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[7]), (4, 81), np.float64),
+        _seam_carray(_seam_i2p(ptrs[8]), (3, 9, 4), np.float64),
+        _seam_carray(_seam_i2p(ptrs[9]), (9, 4), np.float64),
+        _seam_carray(_seam_i2p(ptrs[10]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[11]), (2, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[12]), (6, 249), np.float64),
+        _seam_carray(_seam_i2p(ptrs[13]), (7, 4), np.float64),
+        _seam_carray(_seam_i2p(ptrs[14]), (8, 111), np.float64),
+        _seam_carray(_seam_i2p(ptrs[15]), (3, 4), np.float64),
+        _seam_carray(_seam_i2p(ptrs[16]), (2, 242), np.float64),
+        _seam_carray(_seam_i2p(ptrs[17]), (10,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[18]), (2, 54), np.float64),
+        _seam_carray(_seam_i2p(ptrs[19]), (2,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[20]), (50, 512), np.float64),
+        _seam_carray(_seam_i2p(ptrs[21]), (50, 512), np.float64),
+        _seam_carray(_seam_i2p(ptrs[22]), (50, 3), np.int32),
+        _seam_carray(_seam_i2p(ptrs[23]), (50,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[24]), (2, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[25]), (12, 27), np.float64),
+        _seam_carray(_seam_i2p(ptrs[26]), (11, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[27]), (8, 9), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[28]), (10,), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[29]), (2, 3), np.float64),
+        _seam_carray(_seam_i2p(ptrs[30]), (6,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[31]), (4,), np.int64),
+        _seam_carray(_seam_i2p(ptrs[32]), (14,), np.uint8),
+        _seam_carray(_seam_i2p(ptrs[33]), (2, 9, 4), np.float64),
+        _seam_carray(_seam_i2p(ptrs[34]), (27,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[35]), (3, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[36]), (7, 9), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[37]), (9,), np.int64),
+        _seam_carray(_seam_i2p(ptrs[38]), (9, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[39]), (11,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[40]), (2, 7), np.float64),
+        _seam_carray(_seam_i2p(ptrs[41]), (2, 1), np.float64),
+        _seam_carray(_seam_i2p(ptrs[42]), (3, 3), np.float64),
+        _seam_carray(_seam_i2p(ptrs[43]), (2, 5), np.float64),
+        _seam_carray(_seam_i2p(ptrs[44]), (12, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[45]), (7, 10), np.float64),
+        _seam_carray(_seam_i2p(ptrs[46]), (15, 27), np.float64),
+        _seam_carray(_seam_i2p(ptrs[47]), (2, 30), np.float64),
+        _seam_carray(_seam_i2p(ptrs[48]), (5, 81), np.float64),
+    )
+    op = iargs[0]
+    if op == _K9_OP_STEP:
+        bm = iargs[2]
+        trk_pos = _seam_carray(_seam_i2p(ptrs[_K9_P_TRK_POS]), (_K9_MIN_TRK, 3), np.float64)
+        trk_rot = _seam_carray(_seam_i2p(ptrs[_K9_P_TRK_ROT]), (_K9_MIN_TRK, 4), np.float64)
+        u_hat = _seam_carray(_seam_i2p(ptrs[_K9_P_UHAT]), (9, 6), np.float64)
+        offs = _seam_carray(_seam_i2p(ptrs[_K9_P_OFFS]), (_K9_N_OFFS,), np.float64)
+        lrot = _seam_carray(_seam_i2p(ptrs[_K9_P_LROT]), (_K9_N_BONES, 4), np.float64)
+        roff = _seam_carray(_seam_i2p(ptrs[_K9_P_ROFF]), (_K9_N_BONES, 4), np.float64)
+        k9_step_njit(
+            k9, iargs[1], (bm & 1) != 0, (bm & 2) != 0, (bm & 4) != 0,
+            trk_pos[_K9_SL_HEAD], trk_rot[_K9_SL_HEAD],
+            False, _K9_SEAM_ID_Q4, k9.in_flags, k9.in_last_ns, k9.in_f9[0], k9.in_f9[1],
+            k9.in_q[0], k9.in_q[1], k9.in_acc, (bm & 8) != 0, k9.in_f9[2],
+            (bm & 16) != 0, u_hat, (bm & 32) != 0,
+            offs, lrot, roff,
+            iargs[3], (bm & 64) != 0, (bm & 128) != 0, (bm & 256) != 0,
+            iargs[4], k9.om_wy[0], k9.om_wy[1],
+        )
+        return 0
+    if op == _K9_OP_CLEAR_DAMPED:
+        k9_clear_damped_njit(k9)
+        return 0
+    if op == _K9_OP_ON_RECENTER:
+        k9_reset_yaw_or_recenter_njit(k9)
+        return 0
+    return -1
+
+
+_K9_CFUNC = None
+_K9_CFUNC_LOCK = _seam_threading.Lock()
+
+
+def get_k9_cfunc_addr() -> int:
+    """Lazily compile/load the K9 HighDisturbanceTrackerFilter @cfunc seam."""
+    global _K9_CFUNC
+    from numba.core import config as _nb_config
+    if _nb_config.DISABLE_JIT:
+        return 0
+    cf = _K9_CFUNC
+    if cf is None:
+        with _K9_CFUNC_LOCK:
+            cf = _K9_CFUNC
+            if cf is None:
+                from numba import cfunc as _nb_cfunc
+                cf = _nb_cfunc(_K9_SIG_SEAM, nopython=True, cache=True)(_k9_cfunc_entry)
+                _K9_CFUNC = cf
+    return int(cf.address)

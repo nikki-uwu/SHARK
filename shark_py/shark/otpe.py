@@ -4446,4 +4446,141 @@ __all__ = [
     "otpe_update_from_arrays_njit",
     "solve_batch_zp_svf4_warm_start",
     "solve_batch_zp_svf4_warm_start_streaming",
+    "get_otpe_cfunc_addr",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Lazy @cfunc(cache=True) C-ABI seam (zero eager compile at import time)
+# ---------------------------------------------------------------------------
+
+import threading as _seam_threading
+from numba import carray as _seam_carray
+from shark_py.shark.seam_abi import (
+    OTPE_OP_APPLY_BGREF as _OTPE_OP_APPLY_BGREF,
+    OTPE_OP_RESET_YAW as _OTPE_OP_RESET_YAW,
+    OTPE_OP_STEP_DIRECT as _OTPE_OP_STEP_DIRECT,
+    OTPE_PTR_BG_PUB_EDGE_B as _OTPE_P_EDGE_B,
+    OTPE_PTR_BG_PUB_G_BG as _OTPE_P_G_BG,
+    OTPE_PTR_BG_PUB_ME as _OTPE_P_ME,
+    OTPE_PTR_BG_PUB_RHS_BG as _OTPE_P_RHS_BG,
+    OTPE_PTR_BG_PUB_U_BG as _OTPE_P_U_BG,
+    OTPE_PTR_BG_PUB_U_WIN_BG as _OTPE_P_U_WIN_BG,
+    OTPE_PTR_DYN_AGE9 as _OTPE_P_AGE9,
+    OTPE_PTR_DYN_AWORLD as _OTPE_P_AWORLD,
+    OTPE_PTR_DYN_RADJ as _OTPE_P_RADJ,
+    SIG_SEAM as _OTPE_SIG_SEAM,
+    int_to_voidptr as _seam_i2p,
+)
+
+
+def _otpe_cfunc_entry(ptrs, iargs, fargs):
+    otpe = OtpeState(
+        _seam_carray(_seam_i2p(ptrs[0]), (21,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[1]), (26,), np.int64),
+        _seam_carray(_seam_i2p(ptrs[2]), (9,), np.uint8),
+        _seam_carray(_seam_i2p(ptrs[3]), (27,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[4]), (81,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[5]), (3,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[6]), (81,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[7]), (3,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[8]), (3,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[9]), (3,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[10]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[11]), (6, 108), np.float64),
+        _seam_carray(_seam_i2p(ptrs[12]), (6, 3), np.float64),
+        _seam_carray(_seam_i2p(ptrs[13]), (8, 15), np.float64),
+        _seam_carray(_seam_i2p(ptrs[14]), (5, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[15]), (4, 9), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[16]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[17]), (9, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[18]), (9, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[19]), (9, 36), np.float64),
+        _seam_carray(_seam_i2p(ptrs[20]), (9, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[21]), (9, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[22]), (9, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[23]), (9, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[24]), (9, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[25]), (9, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[26]), (2, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[27]), (2, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[28]), (2, 43), np.float64),
+        _seam_carray(_seam_i2p(ptrs[29]), (15, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[30]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[31]), (6, 9), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[32]), (9,), np.int32),
+        _seam_carray(_seam_i2p(ptrs[33]), (9, 5, 16), np.float64),
+        _seam_carray(_seam_i2p(ptrs[34]), (9, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[35]), (9, 55), np.float64),
+        _seam_carray(_seam_i2p(ptrs[36]), (9, 3), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[37]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[38]), (3,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[39]), (3,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[40]), (3,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[41]), (9, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[42]), (3,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[43]), (9, 4), np.float64),
+        _seam_carray(_seam_i2p(ptrs[44]), (9,), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[45]), (9, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[46]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[47]), (9,), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[48]), (16,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[49]), (16, 9, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[50]), (7,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[51]), (4,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[52]), (8,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[53]), (54,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[54]), (6,), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[55]), (6,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[56]), (6, 6), np.float64),
+    )
+    op = iargs[0]
+    if op == _OTPE_OP_STEP_DIRECT:
+        a_world = _seam_carray(_seam_i2p(ptrs[_OTPE_P_AWORLD]), (27,), np.float64)
+        r_adj = _seam_carray(_seam_i2p(ptrs[_OTPE_P_RADJ]), (81,), np.float64)
+        age9 = _seam_carray(_seam_i2p(ptrs[_OTPE_P_AGE9]), (9,), np.float64)
+        otpe_step_direct_njit(
+            otpe, fargs[0], a_world, r_adj,
+            fargs[1], fargs[2], fargs[3], iargs[1] != 0,
+            fargs[4], fargs[5], fargs[6], fargs[7],
+            fargs[8], iargs[2] != 0, age9,
+        )
+        return 0
+    if op == _OTPE_OP_APPLY_BGREF:
+        pub_me = _seam_carray(_seam_i2p(ptrs[_OTPE_P_ME]), (9,), np.float64)
+        pub_u_bg = _seam_carray(_seam_i2p(ptrs[_OTPE_P_U_BG]), (9, 6), np.float64)
+        pub_g_bg = _seam_carray(_seam_i2p(ptrs[_OTPE_P_G_BG]), (9, 36), np.float64)
+        pub_edge_b = _seam_carray(_seam_i2p(ptrs[_OTPE_P_EDGE_B]), (3, 9), np.bool_)
+        pub_rhs_bg = _seam_carray(_seam_i2p(ptrs[_OTPE_P_RHS_BG]), (9, 6), np.float64)
+        pub_u_win_bg = _seam_carray(_seam_i2p(ptrs[_OTPE_P_U_WIN_BG]), (9, 6), np.float64)
+        otpe_apply_bgref_njit(
+            otpe, iargs[1] != 0, iargs[2], iargs[3],
+            pub_me, pub_u_bg, pub_g_bg, pub_edge_b[1], pub_edge_b[0], pub_rhs_bg,
+            fargs[0], fargs[1], pub_edge_b[2], pub_u_win_bg,
+        )
+        return int(otpe_consume_pending_bg_reanchor_mask_njit(otpe))
+    if op == _OTPE_OP_RESET_YAW:
+        otpe_reset_yaw_njit(otpe, fargs[0])
+        return 0
+    return -1
+
+
+_OTPE_CFUNC = None
+_OTPE_CFUNC_LOCK = _seam_threading.Lock()
+
+
+def get_otpe_cfunc_addr() -> int:
+    """Lazily compile/load the OTPE @cfunc seam and return its native C address."""
+    global _OTPE_CFUNC
+    from numba.core import config as _nb_config
+    if _nb_config.DISABLE_JIT:
+        return 0
+    cf = _OTPE_CFUNC
+    if cf is None:
+        with _OTPE_CFUNC_LOCK:
+            cf = _OTPE_CFUNC
+            if cf is None:
+                from numba import cfunc as _nb_cfunc
+                cf = _nb_cfunc(_OTPE_SIG_SEAM, nopython=True, cache=True)(_otpe_cfunc_entry)
+                _OTPE_CFUNC = cf
+    return int(cf.address)

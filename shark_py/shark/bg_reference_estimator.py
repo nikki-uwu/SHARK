@@ -6,6 +6,7 @@ from enum import Enum
 from typing import Any, Callable, NamedTuple, Optional
 import numpy as np
 from numba import njit
+from numba.extending import register_jitable
 from shark_py.shark.ik_capture_buffer import resolve_controller_tracker
 from shark_py.shark.ik_math import cyclic_jacobi_symmetric, hmd_yaw_rad_from_mat3, invert_spd_diag_from_cholesky, solve_spd_cholesky, svd_2x2_scatter, vertical_yaw_rad_from_mat3, wrap_rad
 from shark_py.slimevr.human_skeleton import SkeletonConfigOffsets
@@ -107,44 +108,7 @@ class ResetType(Enum):
     START = 0; YAW = 1; MOUNTING = 2; FULL = 3; RECENTER = 4; STRAP_SLIP = 5; MOUNTING_ONLY = 6
     code = property(lambda self: int(self.value))
 
-class CooperativePacer:
-    DEFAULT_BUDGET_NS, DEFAULT_PARK_NS, DEFAULT_CHECK_STRIDE = 350_000, 12_000_000, 64
-    __slots__ = ("enabled", "budgetNs", "parkNs", "checkStride", "_hooks", "_expectedEpoch", "_sliceStartNs", "_checkCounter", "_passActive", "_abortRequested", "slices", "totalWorkNs", "maxSliceNs", "totalParkNs", "yieldCount")
-    def __init__(self, budgetNs: int = DEFAULT_BUDGET_NS, parkNs: int = DEFAULT_PARK_NS, checkStride: int = DEFAULT_CHECK_STRIDE, hooks: Any = None, *, enabled: bool = True) -> None:
-        if int(budgetNs) < 0 or int(checkStride) <= 0: raise ValueError(f"Invalid pacer config: {budgetNs}, {checkStride}")
-        self.enabled, self.budgetNs, self.parkNs, self.checkStride, self._hooks = bool(enabled), int(budgetNs), int(parkNs), int(checkStride), hooks; self.reset()
-    _nano_time = lambda self: int(self._hooks.nanoTime()) if self._hooks is not None else time.perf_counter_ns()
-    _read_epoch = staticmethod(lambda arg, default: default if arg is None else (int(arg.get()) if hasattr(arg, "get") else int(arg)))
-    def reset(self) -> None: self._expectedEpoch = self._sliceStartNs = self._checkCounter = self.slices = self.totalWorkNs = self.maxSliceNs = self.totalParkNs = self.yieldCount = 0; self._passActive = self._abortRequested = False
-    requestAbort, clearAbort = (lambda self: setattr(self, "_abortRequested", True)), (lambda self: setattr(self, "_abortRequested", False))
-    def beginPass(self, epoch: int = 0) -> None: self.reset(); self._expectedEpoch, self._sliceStartNs, self._passActive = int(epoch), self._nano_time(), True
-    def beginSlice(self, epoch: Optional[int] = None) -> None:
-        if epoch is not None: self._expectedEpoch = int(epoch)
-        self._checkCounter, self._sliceStartNs, self._passActive = 0, self._nano_time(), True
-    def shouldAbort(self, arg1: Any = None, arg2: Any = None) -> bool:
-        return True if self._abortRequested else (False if (arg1 is None and arg2 is None) else (self._read_epoch(arg2, self._expectedEpoch) != self._read_epoch(arg1, self._expectedEpoch) if arg2 is not None else self._read_epoch(arg1, self._expectedEpoch) != self._expectedEpoch))
-    def _maybe(self, currentEpoch: Any, stride: bool, force: bool = False) -> bool:
-        if self.shouldAbort(currentEpoch): return True
-        if not self.enabled or self.parkNs <= 0 or (not force and self.budgetNs <= 0): return False
-        if not force:
-            if not self._passActive: self._sliceStartNs, self._passActive, self._checkCounter = self._nano_time(), True, 0; return False
-            if stride:
-                self._checkCounter += 1
-                if self._checkCounter < self.checkStride: return False
-        self._checkCounter = 0; now_ns = self._nano_time(); el = (now_ns - self._sliceStartNs) if (not force or self._passActive) else 0
-        if (not force) and el < self.budgetNs: return False
-        w = max(0, el); self.slices += 1; self.totalWorkNs += w; self.maxSliceNs = max(self.maxSliceNs, w)
-        if self.shouldAbort(currentEpoch): self._passActive = False; return True
-        if self._hooks is not None: self._hooks.parkNanos(int(self.parkNs))
-        else: time.sleep(float(self.parkNs) * 1e-9)
-        after_ns = self._nano_time(); self.totalParkNs += max(0, after_ns - now_ns); self.yieldCount += 1; self._sliceStartNs, self._checkCounter = after_ns, 0
-        self._passActive = not self.shouldAbort(currentEpoch); return not self._passActive
-    maybeYield, maybeYieldNow, yieldNow = (lambda self, currentEpoch=None: self._maybe(currentEpoch, True)), (lambda self, currentEpoch=None: self._maybe(currentEpoch, False)), (lambda self, currentEpoch=None: self._maybe(currentEpoch, False, True))
-    def endPass(self) -> None:
-        if not self._passActive: return
-        w = max(0, self._nano_time() - self._sliceStartNs); self.slices += 1; self.totalWorkNs += w; self.maxSliceNs = max(self.maxSliceNs, w); self._passActive = False; self._checkCounter = 0
-    def dutyCycle(self) -> float: tot = self.totalWorkNs + self.totalParkNs; return (float(self.totalWorkNs) / float(tot)) if tot > 0 else 0.0
-    getDutyCycle, getSlices, getTotalWorkNs, getMaxSliceNs, getTotalParkNs, getYieldCount, isAbortRequested, isPassActive = dutyCycle, (lambda s: s.slices), (lambda s: s.totalWorkNs), (lambda s: s.maxSliceNs), (lambda s: s.totalParkNs), (lambda s: s.yieldCount), (lambda s: s._abortRequested), (lambda s: s._passActive)
+from shark_py.shark.cooperative_pacer import CooperativePacer
 
 class BackgroundReferenceResult:
     _ARR_FIELDS = ("psiBgDeg", "lsPub9x9", "sigmaBgDeg", "obsState", "uBg", "gBg", "rhsBg", "hasRhsBg", "minEigBg", "slipCleanBg", "mBgDeg", "mountFisher", "armCtrlDeffM", "armCtrlSigmaDeg", "uWinBg", "windowStrapClean")
@@ -572,11 +536,13 @@ def _q3_to_mat3(q3, off, out9, doff):
     xx, yy, zz, xy, xz, yz, xw, yw, zw = qx * qx, qy * qy, qz * qz, qx * qy, qx * qz, qy * qz, qx * qw, qy * qw, qz * qw
     out9[doff], out9[doff + 1], out9[doff + 2], out9[doff + 3], out9[doff + 4], out9[doff + 5], out9[doff + 6], out9[doff + 7], out9[doff + 8] = 1.0 - 2.0 * (yy + zz), 2.0 * (xy - zw), 2.0 * (xz + yw), 2.0 * (xy + zw), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - xw), 2.0 * (xz - yw), 2.0 * (yz + xw), 1.0 - 2.0 * (xx + yy)
 @njit(nogil=True, cache=True)
-def _q3_mat_elem(q3, off, el):
+def _q3_mat_elem_impl(q3, off, el):
     qx, qy, qz = np.float64(q3[off]), np.float64(q3[off + 1]), np.float64(q3[off + 2])
     if el == 0 or el == 4 or el == 8: return 1.0 - 2.0 * ((qy * qy + qz * qz) if el == 0 else ((qx * qx + qz * qz) if el == 4 else (qx * qx + qy * qy)))
     qw = math.sqrt(max(0.0, 1.0 - qx * qx - qy * qy - qz * qz))
     return 2.0 * ((qx * qy - qz * qw) if el == 1 else ((qx * qz + qy * qw) if el == 2 else ((qx * qy + qz * qw) if el == 3 else ((qy * qz - qx * qw) if el == 5 else ((qx * qz - qy * qw) if el == 6 else (qy * qz + qx * qw))))))
+@register_jitable
+def _q3_mat_elem(q3, off, el): return _q3_mat_elem_impl(q3, int(off), int(el))
 @njit(nogil=True, cache=True)
 def _q4_ang_deg_xyzw(ax, ay, az, aw, bx, by, bz, bw):
     na, nb = math.sqrt(ax * ax + ay * ay + az * az + aw * aw), math.sqrt(bx * bx + by * by + bz * bz + bw * bw)
@@ -816,7 +782,9 @@ def _interp_strided_yaw(t_arr, t_off, t_str, y_arr, y_off, y_str, n, t_rel):
     t0, t1, th0, th1 = t_arr[t_off + (lo - 1) * t_str], t_arr[t_off + lo * t_str], y_arr[y_off + (lo - 1) * y_str], y_arr[y_off + lo * y_str]
     return wrap_rad(th0 + min(1.0, max(0.0, (t_rel - t0) / max(1e-6, t1 - t0))) * wrap_rad(th1 - th0))
 @njit(nogil=True, cache=True)
-def _interp_grid_yaw_s(grid_tg, grid_v64, m_off, m_len, t_rel, k): return _interp_strided_yaw(grid_tg, m_off, 1, grid_v64, m_off * GRID_VEC64_STRIDE + GV_THSM + k, GRID_VEC64_STRIDE, m_len, t_rel)
+def _interp_grid_yaw_s_impl(grid_tg, grid_v64, m_off, m_len, t_rel, k): return _interp_strided_yaw(grid_tg, m_off, 1, grid_v64, m_off * GRID_VEC64_STRIDE + GV_THSM + k, GRID_VEC64_STRIDE, m_len, t_rel)
+@register_jitable
+def _interp_grid_yaw_s(grid_tg, grid_v64, m_off, m_len, t_rel, k): return _interp_grid_yaw_s_impl(grid_tg, grid_v64, np.int64(m_off), np.int64(m_len), t_rel, np.int64(k))
 @njit(nogil=True, cache=True)
 def _nearest_grid_local(grid_tg, m_off, m_len, t_rel):
     if m_len <= 1: return 0
@@ -1537,7 +1505,7 @@ def _arm_build_wg(shift, sig, p_slip, slip_sig, out, oo):
             for k in range(ARM_HMM_K): v = (1.0 - p_slip) * out[oo + k] + p_slip * gs[k] * iv; out[oo + k] = v; sv += v
             out[oo : oo + ARM_HMM_K] *= 1.0 / max(sv, 1e-300)
 @njit(nogil=True, cache=True)
-def _arm_conv_common(src, so, dst, do, k_n, is_7, k7, kern, ko):
+def _arm_conv_common_impl(src, so, dst, do, k_n, is_7, k7, kern, ko):
     mx = -1e300
     for i in range(k_n):
         v = src[so + i]
@@ -1555,6 +1523,8 @@ def _arm_conv_common(src, so, dst, do, k_n, is_7, k7, kern, ko):
             for j in range(k_n): d = i - j; c += kern[ko + (d + k_n if d < 0 else d)] * p[j]
             dst[do + i] = math.log(max(c, 1e-300))
     _arm_norm_log(dst, do, k_n)
+@register_jitable
+def _arm_conv_common(src, so, dst, do, k_n, is_7, k7, kern, ko): _arm_conv_common_impl(src, int(so), dst, int(do), int(k_n), bool(is_7), k7, kern, int(ko))
 @njit(nogil=True, cache=True)
 def _arm_post_stats(lp, lo, pu, po, k_n, phi, ct, st, lh, fc):
     kmap, mxl, se, sl, cl, sls, mxf = 0, -1e30, 0.0, 0.0, 0.0, 0.0, -1e30
@@ -2244,11 +2214,15 @@ def _mnt_seg_find(ss, se, eps, nsegs, wi):
         if ss[s] <= wi < se[s]: return s
     return -1
 @njit(nogil=True, cache=True)
-def _mnt_interp_yaw(rt, gtg, gv64, ss, se, sgo, sgl, eps, nsegs, wi, sseq, k): s = _mnt_seg_find(ss, se, eps, nsegs, wi); return _interp_grid_yaw_s(gtg, gv64, sgo[s], sgl[s], rt[(sseq + wi) & RING_MASK] - rt[(sseq + ss[s]) & RING_MASK], k) if s >= 0 else 0.0
+def _mnt_interp_yaw_impl(rt, gtg, gv64, ss, se, sgo, sgl, eps, nsegs, wi, sseq, k): s = _mnt_seg_find(ss, se, eps, nsegs, wi); return _interp_grid_yaw_s(gtg, gv64, sgo[s], sgl[s], rt[(sseq + wi) & RING_MASK] - rt[(sseq + ss[s]) & RING_MASK], k) if s >= 0 else 0.0
+@register_jitable
+def _mnt_interp_yaw(rt, gtg, gv64, ss, se, sgo, sgl, eps, nsegs, wi, sseq, k): return _mnt_interp_yaw_impl(rt, gtg, gv64, ss, se, sgo, sgl, np.int64(eps), np.int64(nsegs), np.int64(wi), np.int64(sseq), np.int64(k))
 @njit(nogil=True, cache=True)
-def _mnt_aligned_m3(rt, rq3, gtg, gv64, ss, se, sgo, sgl, eps, nsegs, wi, sseq, k, out9):
+def _mnt_aligned_m3_impl(rt, rq3, gtg, gv64, ss, se, sgo, sgl, eps, nsegs, wi, sseq, k, out9):
     tmp = np.empty(9); _q3_to_mat3(rq3, ((sseq + wi) & RING_MASK) * 27 + k * 3, tmp, 0); th = _mnt_interp_yaw(rt, gtg, gv64, ss, se, sgo, sgl, eps, nsegs, wi, sseq, k); c, s = math.cos(th), math.sin(th)
     for col in range(3): r0, r1, r2 = tmp[col], tmp[3 + col], tmp[6 + col]; out9[col], out9[3 + col], out9[6 + col] = c * r0 + s * r2, r1, -s * r0 + c * r2
+@register_jitable
+def _mnt_aligned_m3(rt, rq3, gtg, gv64, ss, se, sgo, sgl, eps, nsegs, wi, sseq, k, out9): _mnt_aligned_m3_impl(rt, rq3, gtg, gv64, ss, se, sgo, sgl, np.int64(eps), np.int64(nsegs), np.int64(wi), np.int64(sseq), np.int64(k), out9)
 @njit(nogil=True, cache=True)
 def _mnt_obs_sharp3(rt, gtg, gd32, gb, ss, se, sgo, sgl, eps, nsegs, wi, sseq, k):
     s = _mnt_seg_find(ss, se, eps, nsegs, wi)
@@ -5662,4 +5636,171 @@ __all__ = [
     "bgref_set_hmd_stabilizing_njit", "bgref_set_paused_calib_njit",
     "bgref_set_paused_tracking_njit", "bgref_on_unpause_tracking_njit", "bgref_get_sim_time_sec_njit",
     "bgref_set_calibrated_mounting_mode_njit", "bgref_set_frozen_online_strap_njit", "bgref_request_strap_prior_reanchor_njit",
+    "get_bg_ingest_cfunc_addr",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Lazy @cfunc(cache=True) C-ABI seam for BgRef 200 Hz ingest/reset hooks
+# ---------------------------------------------------------------------------
+
+import threading as _seam_threading
+from numba import carray as _seam_carray
+from shark_py.shark.seam_abi import (
+    BG_OP_INGEST_WXYZ as _BG_OP_INGEST_WXYZ,
+    BG_OP_ON_RECENTER as _BG_OP_ON_RECENTER,
+    BG_OP_REQ_REANCHOR as _BG_OP_REQ_REANCHOR,
+    BG_OP_SET_STAB_PAUSE as _BG_OP_SET_STAB_PAUSE,
+    BG_OP_SIM_T as _BG_OP_SIM_T,
+    BG_PTR_TRK_POS as _BG_P_TRK_POS,
+    BG_PTR_TRK_ROT as _BG_P_TRK_ROT,
+    SEAM_MIN_TRK_SLOTS as _BG_MIN_TRK,
+    SEAM_SL_HEAD as _BG_SL_HEAD,
+    SEAM_SL_LH as _BG_SL_LH,
+    SEAM_SL_RH as _BG_SL_RH,
+    SIG_SEAM as _BG_SIG_SEAM,
+    int_to_voidptr as _seam_i2p,
+)
+
+
+def _bg_ingest_cfunc_entry(ptrs, iargs, fargs):
+    bg = BgRefState(
+        _seam_carray(_seam_i2p(ptrs[0]), (16384,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[1]), (442368,), np.float32),
+        _seam_carray(_seam_i2p(ptrs[2]), (442368,), np.float32),
+        _seam_carray(_seam_i2p(ptrs[3]), (49152,), np.float32),
+        _seam_carray(_seam_i2p(ptrs[4]), (49152,), np.float32),
+        _seam_carray(_seam_i2p(ptrs[5]), (98304,), np.float32),
+        _seam_carray(_seam_i2p(ptrs[6]), (16384,), np.int32),
+        _seam_carray(_seam_i2p(ptrs[7]), (16384,), np.int32),
+        _seam_carray(_seam_i2p(ptrs[8]), (3, 70), np.float64),
+        _seam_carray(_seam_i2p(ptrs[9]), (40,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[10]), (5,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[11]), (3, 32), np.int32),
+        _seam_carray(_seam_i2p(ptrs[12]), (32,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[13]), (2, 288), np.float64),
+        _seam_carray(_seam_i2p(ptrs[14]), (400,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[15]), (24,), np.int64),
+        _seam_carray(_seam_i2p(ptrs[16]), (4,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[17]), (40,), np.uint8),
+        _seam_carray(_seam_i2p(ptrs[18]), (9,), np.uint8),
+        _seam_carray(_seam_i2p(ptrs[19]), (9, 4), np.float64),
+        _seam_carray(_seam_i2p(ptrs[20]), (9, 3), np.float64),
+        _seam_carray(_seam_i2p(ptrs[21]), (16384,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[22]), (442368,), np.float32),
+        _seam_carray(_seam_i2p(ptrs[23]), (442368,), np.float32),
+        _seam_carray(_seam_i2p(ptrs[24]), (49152,), np.float32),
+        _seam_carray(_seam_i2p(ptrs[25]), (49152,), np.float32),
+        _seam_carray(_seam_i2p(ptrs[26]), (98304,), np.float32),
+        _seam_carray(_seam_i2p(ptrs[27]), (16384,), np.int32),
+        _seam_carray(_seam_i2p(ptrs[28]), (16384,), np.int32),
+        _seam_carray(_seam_i2p(ptrs[29]), (3, 32), np.int32),
+        _seam_carray(_seam_i2p(ptrs[30]), (32,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[31]), (2, 288), np.float64),
+        _seam_carray(_seam_i2p(ptrs[32]), (15000,), np.uint8),
+        _seam_carray(_seam_i2p(ptrs[33]), (105000,), np.int16),
+        _seam_carray(_seam_i2p(ptrs[34]), (3, 15256), np.float64),
+        _seam_carray(_seam_i2p(ptrs[35]), (90000,), np.float32),
+        _seam_carray(_seam_i2p(ptrs[36]), (90000,), np.float32),
+        _seam_carray(_seam_i2p(ptrs[37]), (22500,), np.float32),
+        _seam_carray(_seam_i2p(ptrs[38]), (610,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[39]), (18300,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[40]), (6100,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[41]), (27450,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[42]), (21960,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[43]), (35380,), np.float32),
+        _seam_carray(_seam_i2p(ptrs[44]), (12200,), np.uint8),
+        _seam_carray(_seam_i2p(ptrs[45]), (7, 8), np.int32),
+        _seam_carray(_seam_i2p(ptrs[46]), (2, 8), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[47]), (3, 8), np.float64),
+        _seam_carray(_seam_i2p(ptrs[48]), (2044,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[49]), (4, 378), np.float64),
+        _seam_carray(_seam_i2p(ptrs[50]), (1101,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[51]), (12,), np.int32),
+        _seam_carray(_seam_i2p(ptrs[52]), (112,), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[53]), (4,), np.float32),
+        _seam_carray(_seam_i2p(ptrs[54]), (347,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[55]), (8,), np.int32),
+        _seam_carray(_seam_i2p(ptrs[56]), (72,), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[57]), (36,), np.int64),
+        _seam_carray(_seam_i2p(ptrs[58]), (16,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[59]), (16,), np.uint8),
+        _seam_carray(_seam_i2p(ptrs[60]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[61]), (9,), np.int32),
+        _seam_carray(_seam_i2p(ptrs[62]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[63]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[64]), (81,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[65]), (9, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[66]), (9, 36), np.float64),
+        _seam_carray(_seam_i2p(ptrs[67]), (9, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[68]), (9, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[69]), (3, 9), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[70]), (2, 7), np.float64),
+        _seam_carray(_seam_i2p(ptrs[71]), (2, 2), np.float32),
+        _seam_carray(_seam_i2p(ptrs[72]), (9,), np.int64),
+        _seam_carray(_seam_i2p(ptrs[73]), (4,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[74]), (8,), np.uint8),
+        _seam_carray(_seam_i2p(ptrs[75]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[76]), (9,), np.int32),
+        _seam_carray(_seam_i2p(ptrs[77]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[78]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[79]), (81,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[80]), (9, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[81]), (9, 36), np.float64),
+        _seam_carray(_seam_i2p(ptrs[82]), (9, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[83]), (9, 6), np.float64),
+        _seam_carray(_seam_i2p(ptrs[84]), (3, 9), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[85]), (2, 7), np.float64),
+        _seam_carray(_seam_i2p(ptrs[86]), (2, 2), np.float32),
+        _seam_carray(_seam_i2p(ptrs[87]), (8,), np.int64),
+        _seam_carray(_seam_i2p(ptrs[88]), (4,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[89]), (8,), np.uint8),
+    )
+    op = iargs[0]
+    if op == _BG_OP_INGEST_WXYZ:
+        bm = iargs[3]
+        trk_pos = _seam_carray(_seam_i2p(ptrs[_BG_P_TRK_POS]), (_BG_MIN_TRK, 3), np.float64)
+        trk_rot = _seam_carray(_seam_i2p(ptrs[_BG_P_TRK_ROT]), (_BG_MIN_TRK, 4), np.float64)
+        bgref_ingest_wxyz_njit(
+            bg, iargs[1], bg.input_quats, bg.input_acc,
+            trk_pos[_BG_SL_HEAD], trk_rot[_BG_SL_HEAD], bg.input_fresh, (bm & 1) != 0,
+            trk_pos[_BG_SL_LH], (bm & 2) != 0, trk_pos[_BG_SL_RH], (bm & 4) != 0,
+            (bm & 8) != 0, (bm & 16) != 0, (bm & 32) != 0, (bm & 64) != 0,
+            iargs[2], (bm & 128) != 0, (bm & 256) != 0,
+        )
+        return 0
+    if op == _BG_OP_ON_RECENTER:
+        bgref_on_recenter_shift_njit(bg)
+        return 0
+    if op == _BG_OP_REQ_REANCHOR:
+        bgref_request_strap_prior_reanchor_njit(bg, iargs[1])
+        return 0
+    if op == _BG_OP_SET_STAB_PAUSE:
+        bgref_set_hmd_stabilizing_njit(bg, iargs[1] != 0)
+        bgref_set_paused_tracking_njit(bg, iargs[2] != 0)
+        return 0
+    if op == _BG_OP_SIM_T:
+        fargs[0] = bgref_get_sim_time_sec_njit(bg, iargs[1])
+        return 0
+    return -1
+
+
+_BG_INGEST_CFUNC = None
+_BG_INGEST_CFUNC_LOCK = _seam_threading.Lock()
+
+
+def get_bg_ingest_cfunc_addr() -> int:
+    """Lazily compile/load the BgRef 200 Hz ingest/reset @cfunc seam."""
+    global _BG_INGEST_CFUNC
+    from numba.core import config as _nb_config
+    if _nb_config.DISABLE_JIT:
+        return 0
+    cf = _BG_INGEST_CFUNC
+    if cf is None:
+        with _BG_INGEST_CFUNC_LOCK:
+            cf = _BG_INGEST_CFUNC
+            if cf is None:
+                from numba import cfunc as _nb_cfunc
+                cf = _nb_cfunc(_BG_SIG_SEAM, nopython=True, cache=True)(_bg_ingest_cfunc_entry)
+                _BG_INGEST_CFUNC = cf
+    return int(cf.address)

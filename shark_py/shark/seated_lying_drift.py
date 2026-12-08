@@ -1478,4 +1478,90 @@ __all__ = [
     "seated_drift_on_unpause_tracking_njit",
     "SeatedDriftTelemetry",
     "SeatedLyingDriftEstimator",
+    "get_sd_cfunc_addr",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Lazy @cfunc(cache=True) C-ABI seam (zero eager compile at import time)
+# ---------------------------------------------------------------------------
+
+import threading as _seam_threading
+from numba import carray as _seam_carray
+from shark_py.shark.seam_abi import (
+    ABI_AHR_B_SD_FRESH as _SD_ABI_B_FRESH,
+    ABI_AHR_SD_ACC as _SD_ABI_ACC,
+    ABI_AHR_SD_CUR as _SD_ABI_CUR,
+    ABI_AHR_SD_DELTA as _SD_ABI_DELTA,
+    ABI_AHR_SD_QW as _SD_ABI_QW,
+    ABI_AHR_SD_QX as _SD_ABI_QX,
+    ABI_AHR_SD_QY as _SD_ABI_QY,
+    ABI_AHR_SD_QZ as _SD_ABI_QZ,
+    ABI_AHR_SD_UPY as _SD_ABI_UPY,
+    ABI_AHR_SD_YAW as _SD_ABI_YAW,
+    SD_OP_STEP as _SD_OP_STEP,
+    SD_PTR_AHR_B9 as _SD_P_B9,
+    SD_PTR_AHR_SCRATCH_SD as _SD_P_SCRATCH_SD,
+    SIG_SEAM as _SD_SIG_SEAM,
+    int_to_voidptr as _seam_i2p,
+)
+
+
+def _sd_cfunc_entry(ptrs, iargs, fargs):
+    sd = SeatedDriftState(
+        _seam_carray(_seam_i2p(ptrs[0]), (9, 4, 25), np.float64),
+        _seam_carray(_seam_i2p(ptrs[1]), (9, 2, 5), np.float64),
+        _seam_carray(_seam_i2p(ptrs[2]), (9, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[3]), (9, 16), np.float64),
+        _seam_carray(_seam_i2p(ptrs[4]), (9, 15), np.int64),
+        _seam_carray(_seam_i2p(ptrs[5]), (9, 18), np.float64),
+        _seam_carray(_seam_i2p(ptrs[6]), (6,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[7]), (9,), np.int64),
+        _seam_carray(_seam_i2p(ptrs[8]), (150,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[9]), (125,), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[10]), (9, 125, 3), np.float64),
+        _seam_carray(_seam_i2p(ptrs[11]), (9, 1500), np.float64),
+        _seam_carray(_seam_i2p(ptrs[12]), (2048,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[13]), (2048,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[14]), (1024,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[15]), (1024,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[16]), (2048,), np.int32),
+        _seam_carray(_seam_i2p(ptrs[17]), (1500,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[18]), (1500,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[19]), (1500,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[20]), (25,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[21]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[22]), (9,), np.uint8),
+    )
+    if iargs[0] == _SD_OP_STEP:
+        sc = _seam_carray(_seam_i2p(ptrs[_SD_P_SCRATCH_SD]), (9, 9), np.float64)
+        b9 = _seam_carray(_seam_i2p(ptrs[_SD_P_B9]), (8, 9), np.bool_)
+        seated_drift_step_njit(
+            sd, fargs[0], iargs[1] != 0, iargs[2] != 0, iargs[3] != 0, iargs[4] != 0, iargs[5],
+            sc[_SD_ABI_QX], sc[_SD_ABI_QY], sc[_SD_ABI_QZ], sc[_SD_ABI_QW],
+            sc[_SD_ABI_ACC], b9[_SD_ABI_B_FRESH], sc[_SD_ABI_YAW], sc[_SD_ABI_UPY],
+            sc[_SD_ABI_CUR], sc[_SD_ABI_DELTA],
+        )
+        return 0
+    return -1
+
+
+_SD_CFUNC = None
+_SD_CFUNC_LOCK = _seam_threading.Lock()
+
+
+def get_sd_cfunc_addr() -> int:
+    """Lazily compile/load the SeatedLyingDrift @cfunc seam and return its native C address."""
+    global _SD_CFUNC
+    from numba.core import config as _nb_config
+    if _nb_config.DISABLE_JIT:
+        return 0
+    cf = _SD_CFUNC
+    if cf is None:
+        with _SD_CFUNC_LOCK:
+            cf = _SD_CFUNC
+            if cf is None:
+                from numba import cfunc as _nb_cfunc
+                cf = _nb_cfunc(_SD_SIG_SEAM, nopython=True, cache=True)(_sd_cfunc_entry)
+                _SD_CFUNC = cf
+    return int(cf.address)

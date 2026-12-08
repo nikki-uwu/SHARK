@@ -4017,4 +4017,220 @@ __all__ = [
     "solve_svf4_factor_graph_njit",
     "woodburyInfoPredict9x9",
     "woodbury_info_predict_9x9",
+    "get_ahr_cfunc_addr",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Lazy @cfunc(cache=True) C-ABI seam (zero eager compile at import time)
+# ---------------------------------------------------------------------------
+
+import threading as _seam_threading
+from numba import carray as _seam_carray
+from shark_py.shark.seam_abi import (
+    AHR_OP_APPLY_DOWNSTREAM as _AHR_OP_APPLY_DOWN,
+    AHR_OP_COMB_TGT_9 as _AHR_OP_COMB_TGT_9,
+    AHR_OP_INGEST_POST as _AHR_OP_INGEST_POST,
+    AHR_OP_INGEST_PRE as _AHR_OP_INGEST_PRE,
+    AHR_OP_ON_RECENTER as _AHR_OP_ON_RECENTER,
+    AHR_OP_STEP_BG_FUSION as _AHR_OP_STEP_BG_FUSION,
+    AHR_PTR_BG_PUB_LSP as _AHR_P_BG_LSP,
+    AHR_PTR_BG_PUB_ME as _AHR_P_BG_ME,
+    AHR_PTR_BG_PUB_OBS as _AHR_P_BG_OBS,
+    AHR_PTR_BG_PUB_SIG as _AHR_P_BG_SIG,
+    AHR_PTR_DYN_YAW_FOR_HDG as _AHR_P_YAW_HDG,
+    AHR_PTR_OTPE_ACOM as _AHR_P_OT_ACOM,
+    AHR_PTR_OTPE_AF as _AHR_P_OT_AF,
+    AHR_PTR_OTPE_AHCOM as _AHR_P_OT_AHCOM,
+    AHR_PTR_OTPE_AHF as _AHR_P_OT_AHF,
+    AHR_PTR_OTPE_KCOM as _AHR_P_OT_KCOM,
+    AHR_PTR_OTPE_KF as _AHR_P_OT_KF,
+    AHR_PTR_OTPE_RADJ as _AHR_P_OT_RADJ,
+    AHR_PTR_SKEL_LROT as _AHR_P_SKEL_LROT,
+    SEAM_N_BONES as _AHR_N_BONES,
+    SIG_SEAM as _AHR_SIG_SEAM,
+    int_to_voidptr as _seam_i2p,
+)
+
+
+def _ahr_cfunc_entry(ptrs, iargs, fargs):
+    ahr = AhrState(
+        _seam_carray(_seam_i2p(ptrs[0]), (600, 36), np.float32),
+        _seam_carray(_seam_i2p(ptrs[1]), (600, 21), np.float32),
+        _seam_carray(_seam_i2p(ptrs[2]), (600,), np.int64),
+        _seam_carray(_seam_i2p(ptrs[3]), (36,), np.float32),
+        _seam_carray(_seam_i2p(ptrs[4]), (3,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[5]), (750, 27), np.float64),
+        _seam_carray(_seam_i2p(ptrs[6]), (750, 81), np.float64),
+        _seam_carray(_seam_i2p(ptrs[7]), (750, 4), np.float64),
+        _seam_carray(_seam_i2p(ptrs[8]), (750, 3), np.float64),
+        _seam_carray(_seam_i2p(ptrs[9]), (750, 3), np.float64),
+        _seam_carray(_seam_i2p(ptrs[10]), (750, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[11]), (750, 3), np.float64),
+        _seam_carray(_seam_i2p(ptrs[12]), (750,), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[13]), (750,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[14]), (750,), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[15]), (750,), np.int32),
+        _seam_carray(_seam_i2p(ptrs[16]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[17]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[18]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[19]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[20]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[21]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[22]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[23]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[24]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[25]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[26]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[27]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[28]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[29]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[30]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[31]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[32]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[33]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[34]), (9,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[35]), (7,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[36]), (7,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[37]), (16,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[38]), (8, 9), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[39]), (2,), np.bool_),
+        _seam_carray(_seam_i2p(ptrs[40]), (6, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[41]), (7, 9, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[42]), (9, 9), np.float64),
+        _seam_carray(_seam_i2p(ptrs[43]), (9, 4), np.float64),
+        _seam_carray(_seam_i2p(ptrs[44]), (9, 4), np.float64),
+        _seam_carray(_seam_i2p(ptrs[45]), (9, 3), np.float64),
+        _seam_carray(_seam_i2p(ptrs[46]), (3, 7), np.float64),
+        _seam_carray(_seam_i2p(ptrs[47]), (21,), np.float64),
+        _seam_carray(_seam_i2p(ptrs[48]), (25,), np.int64),
+        _seam_carray(_seam_i2p(ptrs[49]), (32,), np.uint8),
+    )
+    op = iargs[0]
+    if op == _AHR_OP_INGEST_PRE:
+        bm = iargs[1]
+        rl = _seam_carray(_seam_i2p(ptrs[_AHR_P_OT_RADJ]), (81,), np.float64)
+        return int(ahr_ingest_pre_seated_njit(
+            ahr,
+            (bm & 1) != 0,
+            (bm & 2) != 0,
+            (bm & 4) != 0,
+            (bm & 8) != 0,
+            (bm & 16) != 0,
+            iargs[2],
+            (bm & 32) != 0,
+            (bm & 64) != 0,
+            (bm & 128) != 0,
+            (bm & 256) != 0,
+            rl,
+            iargs[3],
+        ))
+    if op == _AHR_OP_INGEST_POST:
+        fl = iargs[1]
+        bm = iargs[2]
+        rl = _seam_carray(_seam_i2p(ptrs[_AHR_P_OT_RADJ]), (81,), np.float64)
+        a_f = _seam_carray(_seam_i2p(ptrs[_AHR_P_OT_AF]), (27,), np.float64)
+        k_f = _seam_carray(_seam_i2p(ptrs[_AHR_P_OT_KF]), (81,), np.float64)
+        ah_f = _seam_carray(_seam_i2p(ptrs[_AHR_P_OT_AHF]), (3,), np.float64)
+        a_com = _seam_carray(_seam_i2p(ptrs[_AHR_P_OT_ACOM]), (3,), np.float64)
+        k_com = _seam_carray(_seam_i2p(ptrs[_AHR_P_OT_KCOM]), (9,), np.float64)
+        ah_com = _seam_carray(_seam_i2p(ptrs[_AHR_P_OT_AHCOM]), (3,), np.float64)
+        entered = int(ahr_ingest_post_seated_njit(
+            ahr, fl,
+            (bm & 1) != 0, (bm & 2) != 0, (bm & 4) != 0,
+            (bm & 8) != 0, (bm & 16) != 0, (bm & 32) != 0, (bm & 64) != 0,
+            (bm & 128) != 0,
+            a_f, k_f, ah_f, rl,
+            a_com, k_com, ah_com, (bm & 256) != 0,
+            fargs[0], iargs[3], fargs[1], iargs[4], iargs[5], iargs[6],
+        ))
+        if entered != 0:
+            if ahr.u8[AHR_U_ENABLED] == 0 or ahr.u8[AHR_U_PAUSED_CALIB] != 0 or ahr.u8[AHR_U_PAUSED_TRACK] != 0 or ahr.u8[AHR_U_HAS_NET] == 0:
+                sc = -1
+            elif float(ahr.i64[AHR_I_RING5_N]) * SAMPLE_DT_5 < float(MIN_5HZ_FRAMES) * SAMPLE_DT_5:
+                sc = 0
+            elif ahr.f64[AHR_F_LAST_UP_FRAC] < UPRIGHT_FRAC_MIN:
+                sc = 3
+            else:
+                ma = 0.0
+                mt = 0.0
+                for k in range(9):
+                    va = abs(ahr.applied_deg[k])
+                    vt = abs(ahr_comb_tgt_slot_njit(ahr, k))
+                    if va > ma:
+                        ma = va
+                    if vt > mt:
+                        mt = vt
+                sc = 1 if (ma > 0.5 or mt > 0.5) else 2
+            iargs[7] = sc
+        return entered
+    if op == _AHR_OP_STEP_BG_FUSION:
+        yaw_hdg = _seam_carray(_seam_i2p(ptrs[_AHR_P_YAW_HDG]), (9,), np.float64)
+        pub_obs = _seam_carray(_seam_i2p(ptrs[_AHR_P_BG_OBS]), (9,), np.int32)
+        pub_sig = _seam_carray(_seam_i2p(ptrs[_AHR_P_BG_SIG]), (9,), np.float64)
+        pub_me = _seam_carray(_seam_i2p(ptrs[_AHR_P_BG_ME]), (9,), np.float64)
+        pub_lsp = _seam_carray(_seam_i2p(ptrs[_AHR_P_BG_LSP]), (81,), np.float64)
+        ahr_step_bg_fusion_njit(
+            ahr, iargs[1] != 0, iargs[2], iargs[3], iargs[4], fargs[0],
+            yaw_hdg, pub_obs, pub_sig, pub_me, pub_lsp,
+            fargs[1], fargs[2], iargs[5],
+        )
+        return 0
+    if op == _AHR_OP_APPLY_DOWN:
+        bm = iargs[1]
+        lrot = _seam_carray(_seam_i2p(ptrs[_AHR_P_SKEL_LROT]), (_AHR_N_BONES, 4), np.float64)
+        return int(ahr_apply_downstream_njit(
+            ahr, lrot,
+            (bm & (1 << 0)) != 0,
+            (bm & (1 << 1)) != 0,
+            (bm & (1 << 2)) != 0,
+            (bm & (1 << 3)) != 0,
+            (bm & (1 << 4)) != 0,
+            (bm & (1 << 5)) != 0,
+            (bm & (1 << 6)) != 0,
+            (bm & (1 << 7)) != 0,
+            (bm & (1 << 8)) != 0,
+            (bm & (1 << 9)) != 0,
+            (bm & (1 << 10)) != 0,
+            (bm & (1 << 11)) != 0,
+            (bm & (1 << 12)) != 0,
+            (bm & (1 << 13)) != 0,
+            (bm & (1 << 14)) != 0,
+            (bm & (1 << 15)) != 0,
+            (bm & (1 << 16)) != 0,
+            (bm & (1 << 17)) != 0,
+            (bm & (1 << 18)) != 0,
+            (bm & (1 << 19)) != 0,
+            (bm & (1 << 20)) != 0,
+            (bm & (1 << 21)) != 0,
+            (bm & (1 << 22)) != 0,
+        ))
+    if op == _AHR_OP_ON_RECENTER:
+        ahr_on_recenter_shift_njit(ahr)
+        return 0
+    if op == _AHR_OP_COMB_TGT_9:
+        for k in range(9):
+            fargs[k] = ahr_comb_tgt_slot_njit(ahr, k)
+        return 0
+    return -1
+
+
+_AHR_CFUNC = None
+_AHR_CFUNC_LOCK = _seam_threading.Lock()
+
+
+def get_ahr_cfunc_addr() -> int:
+    """Lazily compile/load the AutoHeadingRecovery @cfunc seam and return its native C address."""
+    global _AHR_CFUNC
+    from numba.core import config as _nb_config
+    if _nb_config.DISABLE_JIT:
+        return 0
+    cf = _AHR_CFUNC
+    if cf is None:
+        with _AHR_CFUNC_LOCK:
+            cf = _AHR_CFUNC
+            if cf is None:
+                from numba import cfunc as _nb_cfunc
+                cf = _nb_cfunc(_AHR_SIG_SEAM, nopython=True, cache=True)(_ahr_cfunc_entry)
+                _AHR_CFUNC = cf
+    return int(cf.address)

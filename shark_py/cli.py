@@ -231,6 +231,24 @@ def verify_clean(*, run_lifecycle: bool = True) -> dict[str, Any]:
     return {"passed": all(checks.values()), "files_checked": len(py_files), "checks": checks, "ascii_violations": ascii_bad, "scratch_violations": scratch_bad, "import_error": import_error, "torch_in_sys_modules": torch_loaded, "lifecycle_error": lifecycle_error, "lingering_threads": lingering, "process": proc_stats, "thread_env": {k: os.environ.get(k) for k in _THREAD_ENV_KEYS}, "elapsed_s": round(time.perf_counter() - t0, 4)}
 
 
+def _cmd_build(args: argparse.Namespace) -> int:
+    from .numba_build import run_build
+
+    rep = run_build(
+        targets=str(args.targets),
+        with_calib=bool(args.with_calib),
+        workers=args.workers,
+        free_cores=int(args.free_cores),
+        opt=args.opt,
+        prune_gb=args.prune_gb,
+        check_only=bool(args.check_only),
+        verbose=not bool(args.json),
+    )
+    if args.json:
+        print(json.dumps(rep, indent=2), flush=True)
+    return 0 if rep.get("ok", False) else 1
+
+
 def _cmd_verify_clean(args: argparse.Namespace) -> int:
     rep = verify_clean(run_lifecycle=not bool(args.skip_lifecycle))
     if args.json:
@@ -304,6 +322,16 @@ def build_cli_parser() -> argparse.ArgumentParser:
         ("--max-frames", {"type": int, "default": None}), ("--sessions-dir", {"default": str(proj / "sessions_highrate")}),
         ("--events", {"default": str(proj / "etalon" / "events.csv")}), ("--json-out", {"default": None}),
     ))
+    _add_specs(sub.add_parser("build", help="Pre-compile Numba disk cache in 2 phases (leaf warmup + parallel seams/kernels)."), (
+        ("--targets", {"default": "all", "help": "Target preset (all, replay, bgref, calib) or comma-separated worker names."}),
+        ("--with-calib", {"action": "store_true", "help": "Include calib_map (box_lm_step) target."}),
+        ("--workers", {"type": int, "default": None, "help": "Max Phase-2 parallel workers."}),
+        ("--free-cores", {"type": int, "default": 1, "help": "Physical CPU cores kept free (default: 1)."}),
+        ("--opt", {"choices": ("0", "1", "2", "3"), "default": None, "help": "Override NUMBA_OPT for this build."}),
+        ("--prune-gb", {"type": float, "default": None, "help": "Optional LRU cache cap in GiB after build."}),
+        ("--check-only", {"action": "store_true", "help": "Check replay cache warmth without compiling."}),
+        ("--json", {"action": "store_true", "help": "Emit JSON build report."}),
+    ))
     _add_specs(sub.add_parser("verify-clean", help="Verify ASCII, zero scratch tokens, zero torch, clean lifecycle."), (
         ("--json", {"action": "store_true"}), ("--skip-lifecycle", {"action": "store_true"}),
     ))
@@ -315,7 +343,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_cli_parser()
     arg_list = list(sys.argv[1:] if argv is None else argv)
     ns, extra = parser.parse_known_args(arg_list) if (arg_list and arg_list[0] == "spike-gate") else (parser.parse_args(arg_list), [])
-    handlers = {"replay": _cmd_replay, "equalize": _cmd_equalize, "calib-eval": _cmd_calib_eval, "cmu-sil": _cmd_cmu_sil, "verify-clean": _cmd_verify_clean}
+    handlers = {"build": _cmd_build, "replay": _cmd_replay, "equalize": _cmd_equalize, "calib-eval": _cmd_calib_eval, "cmu-sil": _cmd_cmu_sil, "verify-clean": _cmd_verify_clean}
     try:
         if ns.command == "spike-gate":
             return _cmd_spike_gate(ns, extra)

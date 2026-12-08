@@ -8,6 +8,7 @@ from typing import Any, Callable, NamedTuple, Optional
 
 import numpy as np
 from numba import njit
+from numba.extending import register_jitable
 
 from shark_py.slimevr.math_quat import (
     EulerOrder,
@@ -377,7 +378,7 @@ def stay_aligned_adjust_tick(
 
 
 @njit(nogil=True, cache=True)
-def _tracker_rot4_njit(
+def _tracker_rot4_impl(
     sa: StayAlignedState, trk: TrackerSoA, tpos: int, slot: int, force_sa: bool, out4: np.ndarray
 ) -> None:
     has_sa = sa.has_sa[tpos] != 0
@@ -394,11 +395,23 @@ def _tracker_rot4_njit(
     out4[0], out4[1], out4[2], out4[3] = w, x, y, z
 
 
+@register_jitable
+def _tracker_rot4_njit(
+    sa: StayAlignedState, trk: TrackerSoA, tpos: int, slot: int, force_sa: bool, out4: np.ndarray
+) -> None:
+    _tracker_rot4_impl(sa, trk, np.int64(tpos), np.int64(slot), bool(force_sa), out4)
+
+
 @njit(nogil=True, cache=True)
-def _tyaw_njit(sa: StayAlignedState, trk: TrackerSoA, tpos: int, slot: int) -> float:
+def _tyaw_impl(sa: StayAlignedState, trk: TrackerSoA, tpos: int, slot: int) -> float:
     _tracker_rot4_njit(sa, trk, tpos, slot, True, sa.work_q4)
     q = sa.work_q4
     return _tracker_yaw_yzx(q[0], q[1], q[2], q[3], sa.extra_yaw_rad[tpos], sa.work_m9)
+
+
+@register_jitable
+def _tyaw_njit(sa: StayAlignedState, trk: TrackerSoA, tpos: int, slot: int) -> float:
+    return _tyaw_impl(sa, trk, np.int64(tpos), np.int64(slot))
 
 
 @njit(nogil=True, cache=True)
@@ -461,7 +474,7 @@ def _player_pose_njit(
 
 
 @njit(nogil=True, cache=True)
-def _add_nb_njit(
+def _add_nb_impl(
     sa: StayAlignedState, trk: TrackerSoA, skel, nb_tpos: int, off: float, n_nb: int
 ) -> int:
     if nb_tpos <= 0 or n_nb >= 3:
@@ -471,6 +484,13 @@ def _add_nb_njit(
         sa.pose_params[6 + n_nb] = wrap_rad(_tyaw_njit(sa, trk, nb_tpos, nb_s) + off)
         return n_nb + 1
     return n_nb
+
+
+@register_jitable
+def _add_nb_njit(
+    sa: StayAlignedState, trk: TrackerSoA, skel, nb_tpos: int, off: float, n_nb: int
+) -> int:
+    return _add_nb_impl(sa, trk, skel, np.int64(nb_tpos), float(off), np.int64(n_nb))
 
 
 @njit(nogil=True, cache=True)

@@ -7,6 +7,7 @@ from enum import IntEnum
 
 import numpy as np
 from numba import njit
+from numba.extending import register_jitable
 
 from shark_py.slimevr.math_quat import qfrom_to_s, qmul_s
 
@@ -286,7 +287,7 @@ def fk_constraints_njit(order, start, end, parent, attach, ctype, cparams, lrot,
     return n_corr
 
 @njit(nogil=True, cache=True)
-def set_bone_rot_njit(lrot, roff, bone_i, rw, rx, ry, rz):
+def _set_bone_rot_impl(lrot, roff, bone_i, rw, rx, ry, rz):
     ow, ox, oy, oz = roff[bone_i, 0], roff[bone_i, 1], roff[bone_i, 2], roff[bone_i, 3]
     if ow == 1.0 and ox == 0.0 and oy == 0.0 and oz == 0.0:
         lrot[bone_i, 0], lrot[bone_i, 1], lrot[bone_i, 2], lrot[bone_i, 3] = rw, rx, ry, rz
@@ -294,9 +295,20 @@ def set_bone_rot_njit(lrot, roff, bone_i, rw, rx, ry, rz):
         w, x, y, z = qmul_s(rw, rx, ry, rz, ow, ox, oy, oz)
         lrot[bone_i, 0], lrot[bone_i, 1], lrot[bone_i, 2], lrot[bone_i, 3] = w, x, y, z
 
+
+@register_jitable
+def set_bone_rot_njit(lrot, roff, bone_i, rw, rx, ry, rz):
+    _set_bone_rot_impl(lrot, roff, int(bone_i), rw, rx, ry, rz)
+
+
 @njit(nogil=True, cache=True)
-def set_bone_rot_raw_njit(lrot, bone_i, rw, rx, ry, rz):
+def _set_bone_rot_raw_impl(lrot, bone_i, rw, rx, ry, rz):
     lrot[bone_i, 0], lrot[bone_i, 1], lrot[bone_i, 2], lrot[bone_i, 3] = rw, rx, ry, rz
+
+
+@register_jitable
+def set_bone_rot_raw_njit(lrot, bone_i, rw, rx, ry, rz):
+    _set_bone_rot_raw_impl(lrot, int(bone_i), rw, rx, ry, rz)
 
 @njit(nogil=True, cache=True)
 def set_bones_rot_batch_njit(lrot, roff, idxs, rw, rx, ry, rz):

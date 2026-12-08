@@ -1405,7 +1405,7 @@ def _newest_numba_nbi_mtime_ns() -> int:
 
 
 def _is_numba_cache_cold(force_refresh: bool = False) -> bool:
-    """Return True if shark_py Numba JIT cache is missing or older than shark_py sources."""
+    """Return True if shark_py Numba JIT cache is missing or stale for active transitive hashes."""
     global _NUMBA_COLD_CACHE_TS, _NUMBA_COLD_CACHE_VAL
     now = time.monotonic()
     if not force_refresh:
@@ -1416,23 +1416,36 @@ def _is_numba_cache_cold(force_refresh: bool = False) -> bool:
     if not SHARK_PY_DIR.is_dir():
         cold = False
     else:
-        py_mt = _min_python_replay_mtime_ns()
-        if py_mt <= 0:
-            cold = False
-        else:
-            stamp_ok = False
-            if NUMBA_WARM_STAMP_PATH.is_file():
-                try:
-                    stamp_ns = int(NUMBA_WARM_STAMP_PATH.read_text(encoding="ascii").strip())
-                    if stamp_ns >= py_mt and _has_any_numba_nbi():
-                        stamp_ok = True
-                except (OSError, ValueError):
-                    stamp_ok = False
-            if stamp_ok:
+        used_transitive = False
+        try:
+            proj_s = str(PROJ_ROOT)
+            if proj_s not in sys.path:
+                sys.path.insert(0, proj_s)
+            from shark_py.numba_cache import is_replay_cache_warm
+
+            cold = not is_replay_cache_warm(SHARK_PY_DIR, force_refresh=force_refresh)
+            used_transitive = True
+        except Exception:
+            used_transitive = False
+
+        if not used_transitive:
+            py_mt = _min_python_replay_mtime_ns()
+            if py_mt <= 0:
                 cold = False
             else:
-                newest_nbi = _newest_numba_nbi_mtime_ns()
-                cold = not (newest_nbi > 0 and newest_nbi >= py_mt)
+                stamp_ok = False
+                if NUMBA_WARM_STAMP_PATH.is_file():
+                    try:
+                        stamp_ns = int(NUMBA_WARM_STAMP_PATH.read_text(encoding="ascii").strip())
+                        if stamp_ns >= py_mt and _has_any_numba_nbi():
+                            stamp_ok = True
+                    except (OSError, ValueError):
+                        stamp_ok = False
+                if stamp_ok:
+                    cold = False
+                else:
+                    newest_nbi = _newest_numba_nbi_mtime_ns()
+                    cold = not (newest_nbi > 0 and newest_nbi >= py_mt)
 
     with _NUMBA_COLD_CACHE_LOCK:
         _NUMBA_COLD_CACHE_TS = time.monotonic()
@@ -1441,16 +1454,9 @@ def _is_numba_cache_cold(force_refresh: bool = False) -> bool:
 
 
 def _mark_numba_warm(py_mt_ns: int | None = None) -> None:
-    """Record current shark_py mtime after a successful Python replay or equalize."""
+    """Refresh viewer TTL cache after a successful Python replay or equalize."""
     global _NUMBA_COLD_CACHE_TS, _NUMBA_COLD_CACHE_VAL
-    mt = int(py_mt_ns) if py_mt_ns is not None else _min_python_replay_mtime_ns()
-    try:
-        NUMBA_WARM_STAMP_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = NUMBA_WARM_STAMP_PATH.with_name(f".numba_warm_{os.getpid()}_{uuid.uuid4().hex[:6]}.tmp")
-        tmp.write_text(f"{mt}\n", encoding="ascii")
-        tmp.replace(NUMBA_WARM_STAMP_PATH)
-    except OSError:
-        pass
+    _ = py_mt_ns
     with _NUMBA_COLD_CACHE_LOCK:
         _NUMBA_COLD_CACHE_TS = time.monotonic()
         _NUMBA_COLD_CACHE_VAL = False

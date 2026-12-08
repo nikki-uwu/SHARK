@@ -9,6 +9,7 @@ from typing import Mapping, NamedTuple, Optional, Sequence
 
 import numpy as np
 from numba import njit
+from numba.extending import register_jitable
 
 from shark_py.slimevr.bone import (
     BONE_IS_UPPER_CHEST, LEFT_FINGER_BONES_15, N_BONES, RIGHT_FINGER_BONES_15,
@@ -301,7 +302,7 @@ def extended_pelvis_yaw_roll_njit(
 
 
 @njit(nogil=True, cache=True)
-def _apply_slot_yaw_mount_njit(
+def _apply_slot_yaw_mount_impl(
     w: float, x: float, y: float, z: float,
     slot: int, yaw_slot: int, use_ah_yaw: bool,
     yaw_w7: np.ndarray, yaw_y7: np.ndarray,
@@ -323,11 +324,31 @@ def _apply_slot_yaw_mount_njit(
     return w, x, y, z
 
 
+@register_jitable
+def _apply_slot_yaw_mount_njit(
+    w: float, x: float, y: float, z: float,
+    slot: int, yaw_slot: int, use_ah_yaw: bool,
+    yaw_w7: np.ndarray, yaw_y7: np.ndarray,
+    om_mask: int, om_w7: np.ndarray, om_y7: np.ndarray, damped: bool,
+):
+    return _apply_slot_yaw_mount_impl(
+        w, x, y, z,
+        int(slot), int(yaw_slot), bool(use_ah_yaw),
+        yaw_w7, yaw_y7,
+        int(om_mask), om_w7, om_y7, bool(damped),
+    )
+
+
 @njit(nogil=True, cache=True)
-def _set_off_b(b: int, vx: float, vy: float, vz: float, blen: np.ndarray, roff: np.ndarray) -> None:
+def _set_off_b_impl(b: int, vx: float, vy: float, vz: float, blen: np.ndarray, roff: np.ndarray) -> None:
     length, rw, rx, ry, rz = quat_from_neg_y_to_njit(vx, vy, vz)
     blen[b] = length
     roff[b, 0], roff[b, 1], roff[b, 2], roff[b, 3] = rw, rx, ry, rz
+
+
+@register_jitable
+def _set_off_b(b: int, vx: float, vy: float, vz: float, blen: np.ndarray, roff: np.ndarray) -> None:
+    _set_off_b_impl(int(b), vx, vy, vz, blen, roff)
 
 
 @njit(nogil=True, cache=True)
@@ -380,13 +401,34 @@ def compute_all_node_offsets_njit(
                 _set_off_b(side_base + f_i * 3 + seg, 0.0, -sy, -(sy * 0.5) if f_i == 0 else 0.0, blen, roff)
 
 
+_BASE_TOPO_LINKS = np.array(
+    (
+        (0, 2), (2, 3), (3, 5), (5, 6), (6, 7), (7, 9), (7, 10),
+        (9, 11), (10, 12), (11, 15), (12, 16), (15, 17), (16, 18),
+        (2, 1), (3, 4), (7, 8), (11, 13), (12, 14), (17, 19), (18, 20),
+    ),
+    dtype=np.int32,
+)
+_L_ARM_PRE_LINKS = np.array(((2, 29), (29, 27), (27, 25)), dtype=np.int32)
+_L_ARM_CTRL_LINKS = np.array(((33, 31), (31, 21), (21, 23)), dtype=np.int32)
+_L_ARM_NOCTRL_LINKS = np.array(((25, 21), (25, 23), (21, 31), (31, 33)), dtype=np.int32)
+_R_ARM_PRE_LINKS = np.array(((2, 30), (30, 28), (28, 26)), dtype=np.int32)
+_R_ARM_CTRL_LINKS = np.array(((34, 32), (32, 22), (22, 24)), dtype=np.int32)
+_R_ARM_NOCTRL_LINKS = np.array(((26, 22), (26, 24), (22, 32), (32, 34)), dtype=np.int32)
+
+
 @njit(nogil=True, cache=True)
-def _link_topo(p: int, c: int, parent: np.ndarray, attach: np.ndarray, ch: np.ndarray, cnt: np.ndarray) -> None:
+def _link_topo_impl(p: int, c: int, parent: np.ndarray, attach: np.ndarray, ch: np.ndarray, cnt: np.ndarray) -> None:
     parent[c] = p
     attach[c] = np.int8(1)
     k = cnt[p]
     ch[p, k] = c
     cnt[p] = k + 1
+
+
+@register_jitable
+def _link_topo(p: int, c: int, parent: np.ndarray, attach: np.ndarray, ch: np.ndarray, cnt: np.ndarray) -> None:
+    _link_topo_impl(np.int64(p), np.int64(c), parent, attach, ch, cnt)
 
 
 @njit(nogil=True, cache=True)
@@ -402,66 +444,40 @@ def skel_rebuild_topology_njit(skel: SkeletonState, left_ctrl: bool, right_ctrl:
     cnt = np.zeros(N_BONES, dtype=np.int32)
 
     # BASE_SKELETON_LINKS (exact order from bone.py)
-    _link_topo(0, 2, parent, attach, ch, cnt)
-    _link_topo(2, 3, parent, attach, ch, cnt)
-    _link_topo(3, 5, parent, attach, ch, cnt)
-    _link_topo(5, 6, parent, attach, ch, cnt)
-    _link_topo(6, 7, parent, attach, ch, cnt)
-    _link_topo(7, 9, parent, attach, ch, cnt)
-    _link_topo(7, 10, parent, attach, ch, cnt)
-    _link_topo(9, 11, parent, attach, ch, cnt)
-    _link_topo(10, 12, parent, attach, ch, cnt)
-    _link_topo(11, 15, parent, attach, ch, cnt)
-    _link_topo(12, 16, parent, attach, ch, cnt)
-    _link_topo(15, 17, parent, attach, ch, cnt)
-    _link_topo(16, 18, parent, attach, ch, cnt)
-    _link_topo(2, 1, parent, attach, ch, cnt)
-    _link_topo(3, 4, parent, attach, ch, cnt)
-    _link_topo(7, 8, parent, attach, ch, cnt)
-    _link_topo(11, 13, parent, attach, ch, cnt)
-    _link_topo(12, 14, parent, attach, ch, cnt)
-    _link_topo(17, 19, parent, attach, ch, cnt)
-    _link_topo(18, 20, parent, attach, ch, cnt)
+    for i in range(_BASE_TOPO_LINKS.shape[0]):
+        _link_topo(_BASE_TOPO_LINKS[i, 0], _BASE_TOPO_LINKS[i, 1], parent, attach, ch, cnt)
 
     roots = np.empty(3, dtype=np.int32)
     roots[0] = 0
     n_roots = 1
 
     # Left arm (29, 27, 25, 21, 23, 31, 33, 35)
-    _link_topo(2, 29, parent, attach, ch, cnt)
-    _link_topo(29, 27, parent, attach, ch, cnt)
-    _link_topo(27, 25, parent, attach, ch, cnt)
+    for i in range(_L_ARM_PRE_LINKS.shape[0]):
+        _link_topo(_L_ARM_PRE_LINKS[i, 0], _L_ARM_PRE_LINKS[i, 1], parent, attach, ch, cnt)
     if left_ctrl:
         roots[n_roots] = 33
         n_roots += 1
-        _link_topo(33, 31, parent, attach, ch, cnt)
-        _link_topo(31, 21, parent, attach, ch, cnt)
-        _link_topo(21, 23, parent, attach, ch, cnt)
+        for i in range(_L_ARM_CTRL_LINKS.shape[0]):
+            _link_topo(_L_ARM_CTRL_LINKS[i, 0], _L_ARM_CTRL_LINKS[i, 1], parent, attach, ch, cnt)
     else:
-        _link_topo(25, 21, parent, attach, ch, cnt)
-        _link_topo(25, 23, parent, attach, ch, cnt)
-        _link_topo(21, 31, parent, attach, ch, cnt)
-        _link_topo(31, 33, parent, attach, ch, cnt)
+        for i in range(_L_ARM_NOCTRL_LINKS.shape[0]):
+            _link_topo(_L_ARM_NOCTRL_LINKS[i, 0], _L_ARM_NOCTRL_LINKS[i, 1], parent, attach, ch, cnt)
     for k in range(0, 15, 3):
         _link_topo(31, 35 + k, parent, attach, ch, cnt)
         _link_topo(35 + k, 36 + k, parent, attach, ch, cnt)
         _link_topo(36 + k, 37 + k, parent, attach, ch, cnt)
 
     # Right arm (30, 28, 26, 22, 24, 32, 34, 50)
-    _link_topo(2, 30, parent, attach, ch, cnt)
-    _link_topo(30, 28, parent, attach, ch, cnt)
-    _link_topo(28, 26, parent, attach, ch, cnt)
+    for i in range(_R_ARM_PRE_LINKS.shape[0]):
+        _link_topo(_R_ARM_PRE_LINKS[i, 0], _R_ARM_PRE_LINKS[i, 1], parent, attach, ch, cnt)
     if right_ctrl:
         roots[n_roots] = 34
         n_roots += 1
-        _link_topo(34, 32, parent, attach, ch, cnt)
-        _link_topo(32, 22, parent, attach, ch, cnt)
-        _link_topo(22, 24, parent, attach, ch, cnt)
+        for i in range(_R_ARM_CTRL_LINKS.shape[0]):
+            _link_topo(_R_ARM_CTRL_LINKS[i, 0], _R_ARM_CTRL_LINKS[i, 1], parent, attach, ch, cnt)
     else:
-        _link_topo(26, 22, parent, attach, ch, cnt)
-        _link_topo(26, 24, parent, attach, ch, cnt)
-        _link_topo(22, 32, parent, attach, ch, cnt)
-        _link_topo(32, 34, parent, attach, ch, cnt)
+        for i in range(_R_ARM_NOCTRL_LINKS.shape[0]):
+            _link_topo(_R_ARM_NOCTRL_LINKS[i, 0], _R_ARM_NOCTRL_LINKS[i, 1], parent, attach, ch, cnt)
     for k in range(0, 15, 3):
         _link_topo(32, 50 + k, parent, attach, ch, cnt)
         _link_topo(50 + k, 51 + k, parent, attach, ch, cnt)
@@ -570,7 +586,7 @@ def _first_slot5(a: int, b: int, c: int, d: int, e: int) -> int:
 
 
 @njit(nogil=True, cache=True)
-def _resolve_slot_njit(
+def _resolve_slot_impl(
     trk: TrackerSoA, t_slot: int, slot: int, yslot: int,
     use_ah: bool, yw7: np.ndarray, yy7: np.ndarray,
     k9_damped_mask: int, k9_eff: np.ndarray,
@@ -587,6 +603,21 @@ def _resolve_slot_njit(
             return 1.0, 0.0, 0.0, 0.0
         w, x, y, z = tracker_get_adjusted_rot_s_njit(trk, t_slot)
     return _apply_slot_yaw_mount_njit(w, x, y, z, slot, yslot, use_ah, yw7, yy7, om_mask, om_w7, om_y7, damped)
+
+
+@register_jitable
+def _resolve_slot_njit(
+    trk: TrackerSoA, t_slot: int, slot: int, yslot: int,
+    use_ah: bool, yw7: np.ndarray, yy7: np.ndarray,
+    k9_damped_mask: int, k9_eff: np.ndarray,
+    om_mask: int, om_w7: np.ndarray, om_y7: np.ndarray,
+):
+    return _resolve_slot_impl(
+        trk, int(t_slot), int(slot), int(yslot),
+        bool(use_ah), yw7, yy7,
+        int(k9_damped_mask), k9_eff,
+        int(om_mask), om_w7, om_y7,
+    )
 
 
 @njit(nogil=True, cache=True)
@@ -684,7 +715,7 @@ def _apply_extended_spine_pelvis_njit(
 
 
 @njit(nogil=True, cache=True)
-def _apply_extended_knee_njit(
+def _apply_extended_knee_impl(
     skel: SkeletonState, trk: TrackerSoA,
     ul_b: int, kt_b: int, ul_t: int, ll_t: int, u_s: int, l_s: int,
     use_ah: bool, yw7: np.ndarray, yy7: np.ndarray,
@@ -706,6 +737,23 @@ def _apply_extended_knee_njit(
     q1w, q1x, q1y, q1z = qinterp_r_s(uw, ux, uy, uz, ew, ex, ey, ez, vals[5])
     set_bone_rot_njit(lrot, roff, ul_b, q0w, q0x, q0y, q0z)
     set_bone_rot_njit(lrot, roff, kt_b, q1w, q1x, q1y, q1z)
+
+
+@register_jitable
+def _apply_extended_knee_njit(
+    skel: SkeletonState, trk: TrackerSoA,
+    ul_b: int, kt_b: int, ul_t: int, ll_t: int, u_s: int, l_s: int,
+    use_ah: bool, yw7: np.ndarray, yy7: np.ndarray,
+    k9_damped_mask: int, k9_eff: np.ndarray,
+    om_mask: int, om_w7: np.ndarray, om_y7: np.ndarray, only_rot: bool,
+) -> None:
+    _apply_extended_knee_impl(
+        skel, trk,
+        int(ul_b), int(kt_b), int(ul_t), int(ll_t), int(u_s), int(l_s),
+        bool(use_ah), yw7, yy7,
+        int(k9_damped_mask), k9_eff,
+        int(om_mask), om_w7, om_y7, bool(only_rot),
+    )
 
 
 @njit(nogil=True, cache=True)

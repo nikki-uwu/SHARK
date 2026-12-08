@@ -841,12 +841,13 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-_SKIP_DIR_PARTS = frozenset(("__pycache__", ".pytest_cache", "to_delete"))
+_SKIP_DIR_PARTS = frozenset(("__pycache__", ".pytest_cache", "to_delete", "numba_cache"))
+_SKIP_SUFFIXES = (".pyc", ".pyo", ".nbc", ".nbi")
 
 
 def _should_skip_rel(rel_parts: tuple[str, ...]) -> bool:
     for part in rel_parts:
-        if part in _SKIP_DIR_PARTS or part.endswith(".pyc") or part.endswith(".pyo"):
+        if part in _SKIP_DIR_PARTS or part.endswith(_SKIP_SUFFIXES):
             return True
     return False
 

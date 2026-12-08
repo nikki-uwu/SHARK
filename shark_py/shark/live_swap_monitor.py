@@ -488,7 +488,7 @@ class LiveSwapMonitor:
     @property
     def evalPacer(self) -> Any:
         if self._eval_pacer is None:
-            from .bg_reference_estimator import CooperativePacer
+            from .cooperative_pacer import CooperativePacer
             self._eval_pacer = CooperativePacer(budgetNs=self.DEFAULT_PACE_BUDGET_NS, parkNs=self.DEFAULT_PACE_PARK_NS, checkStride=self.DEFAULT_PACE_CHECK_STRIDE)
         return self._eval_pacer
 
