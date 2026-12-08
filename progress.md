@@ -901,6 +901,25 @@ Eyeball inspection of Contain (`062454` at `414.75 s`) plus a 29-clip corpus sca
   - **Tier 2 Quiet-CPU Soak & Parity:** `PerformanceAndLeakSoakTest` **`3/3 PASS`**: steady `13.307 us/tick` (`+0.01 MB`), active-reset `16.831 us/tick` (`p95 = 22.8`, `p99 = 38.8`, `+0.00 MB`, `0.000000 mm` stretch), BgRef `6,815,510 B <= 6,815,744 B` (`6.50 MiB`), `0 B/tick` ingest, `0 B/slice` solve, `maxSlice = 0.430 ms`, `duty = 2.26%`. Python-vs-Kotlin parity: `001316 Eq@417.3s` (`56,795` f) worst slot `0.000060 deg` (`R_Arm 0.000037 deg`, dip `-2.9776 deg` identical); `085001` (`85,336` f) `R_Arm = 0.000000 deg` exact in BOTH Python & Kotlin, worst slot `0.000235 deg`.
   - **PR Gate & Hunk Re-Review:** `tools/gate_and_pr_check.py --pr-check` **PASS** on both repos (`0` non-ASCII, `0` scratch, `0` API-26, `0` methods `> 8,000 B`, `0` new `Ref$*` boxing); independent `Model: "pro"` Pass-2 Hunk Re-Review: **`APPROVE (0 P0 / 0 P1 / 0 P2)`**.
 
+## 2026-12-08 CET - `shark_py` Numba Build & Incremental Rebuild Optimization (`e606b6b`)
+
+- **Shipped Commit:** `SHARK origin/main @ e606b6b` (`e606b6b4cb26eb921b9c493445945745c2223fa9` - `25` files across `shark_py/` and `tools/`, cleanly merged atop Track 2 `c6c33f1` with zero lost Track 2 logic).
+- **Architecture (Steps 2 + 3 + 4):**
+  - **Step 2 (`shark_py/numba_cache.py`, `shark_py/__init__.py`, `tools/shark_replay_viewer.py`, `tools/sync_to_spark.py`):** Installed a pure-stdlib relocatable transitive content-hash `SharkTransitiveCacheLocator` via `NUMBA_CACHE_LOCATOR_CLASSES` (closing Numba `#8926` silent stale cross-file binaries and `#10821` absolute-path cache misses across isolated `to_delete/<track>/` copies) with `opt`-profile isolation (`opt3_lv1_sv0` vs `opt0..2`), default shared `processing_cache/numba_cache/` storage, and `SHARK_NUMBA_CACHE_DIR` override.
+  - **Step 3 (`@register_jitable` Literal Collapse):** Wrapped `Literal[int]`/`Literal[bool]` hot callees across `bg_reference_estimator.py`, `high_disturbance_filter.py`, `ik_math.py`, `online_mounting.py`, `bone.py`, `human_skeleton.py`, and `stay_aligned.py` so Numba compiles one canonical overload instead of exploding per-literal specializations.
+  - **Step 4 (`shark_py/shark/seam_abi.py`, `shark_py/shark/replay_loop_kernel.py`, `shark_py/shark/cooperative_pacer.py`, `shark_py/numba_build.py`, `shark_py/cli.py`):** Split `step_chunk_njit` into AST-isolated `replay_loop_kernel.py` calling 6 coarse lazy `@cfunc(cache=True)` C-ABI seams (`otpe`, `seated_lying_drift`, `auto_heading_recovery`, `high_disturbance_filter`, `online_mounting`, `bg_reference_estimator`) with `SeamRuntime` GC strong-ref retention and 314-field dtype/shape/contiguity + 91-constant verification; added `python -m shark_py build` strict 2-phase parallel builder (including `_dispatch_reset` and readonly-memmap loader warming).
+- **Measured Before-vs-After Benchmarks (Windows x86_64 9950X3D, Python 3.11.18 / Numba 0.65.1):**
+  - Full clean rebuild from empty cache: `~300-420 s` (1 core) -> **`240.74 s`** (`239.98 s` on main, `python -m shark_py build --free-cores 4`, 10 Phase-2 workers, `0` Windows `.nbi/.nbc` races; `calib_map` included).
+  - `step_chunk_njit.nbc` binary size: `15.35 MiB` -> **`7.44 MiB`** (`-51.5%`); clean disk cache footprint: `2,062` files / `278.47 MiB` -> **`1,262` files / `152.90 MiB`** (`-45.1%`).
+  - Single-file edit incremental rebuild (real code change, `0` `replay_loop_kernel` compiles): `otpe.py` **`56.44 s`** (verified `.slimelv2` output changed), `auto_heading_recovery.py` **`27.31 s`**, `bg_reference_estimator.py` ingest **`27.50 s`** (vs `88-124+ s` full recompile or silent stale binary); revert to prior hash: **`1.09-1.10 s`** (`0` compiles, exact baseline restored).
+  - Relocated isolated copy sharing (`copy2` -> same cache): **`100%` hit (`0` compiles, `1.33 s`)**.
+  - Warm 60-s standalone replay (`023041`, 3T): `2.215 s` -> **`2.166 s`** (`4440.8 fps`, `-2.2%`, zero C-ABI seam runtime penalty).
+- **Main `SHARK` Post-Merge Verification (`e606b6b`):**
+  - `py_compile` (`25/25` files) + `python -m shark_py verify-clean`: **`PASS`** (`64` files, `0` non-ASCII, `0` scratch, `torch_loaded=False`).
+  - Targeted `pytest` (`test_numba_cache_locator.py`, `test_numba_seams.py`, `test_arm_ch1_schur_guard.py`, `test_e2e_parity.py::test_warm_nbc_cache_two_subprocess_load`): **`14 / 14 PASSED`** (`24.21 s`).
+  - Live parity: `023041` 60-s `3T == 1T` byte-identical (`b291fb45...` exact baseline match, **`0` warm compiles**); `001316 Eq@417.3s` Track 2 check: **`R_Arm min = -2.9776 deg`** (exact match to `c6c33f1`).
+
+
 
 
 
