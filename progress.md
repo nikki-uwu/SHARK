@@ -1099,4 +1099,18 @@ Eyeball inspection of Contain (`062454` at `414.75 s`) plus a 29-clip corpus sca
   - **DGX Spark `39/39` Python-vs-Python Gate (`ref_v4_2`):** **`29 IMPROVED / 319 UNCHANGED / 34 TRADE-OFF / 5 REGRESSED`** (all `5` accepted), `KPI-2` **`5 IMP / 0 REG`**, `hold_app` **`10.604 -> 8.982 deg`**, `085001` exact **`0.000000`**, `001619` **`0.000%`**, `141406` **`7/7 BIT_EXACT`**, and `232252` preserved.
   - **Windows Full Suite, CMU SIL & PR Review:** Isolated Windows `--tier full` **`322 + 19 + VERIFY_CLEAN`** PASS, `27/27` CMU `120 Hz` SIL PASS, and two-pass fresh `Model: "pro"` PR review **`APPROVE (0 P0 / 0 P1 / 0 P2)`**.
 
+### 2026-12-09 CET - Combined Kotlin/Java 1-to-1 Port (`SlimeVR-Server alpha/v1 @ 216e31df9`) & Re-Frozen Baselines
+
+- **Scope (`SlimeVR-Server alpha/v1 @ 216e31df9` porting `SHARK e51d2c9` + `072b293` 1-to-1):**
+  - Ported Option A unified calibration (`SHARK e51d2c9`): curved-spine `R4`, deltoid `k_sta` `[0.91, 1.04]`, `M1a` torso `p_c7`, `C1`/`C3`/`C4`/`C5` ingestion/freeze/handoff guards, and `8T` `!hasWaist` arm support.
+  - Ported `B2` `SeatedLyingDriftEstimator` (`SHARK 072b293`): bounded-SVF carryover fix + `schurMarginalizeC0Only` preserving `b_walk` on rollover.
+- **Verification & Independent PR Review:**
+  - **PR Review:** 3-shard fresh `Model: "pro"` PR review **`APPROVE (0 P0 / 0 P1 / 0 P2)`**.
+  - **Tier 3 Clean Gradle & Packaging:** **`929/930`** JUnit PASS (`0` fail, `0` err, `1` optional absent-`001619` skip); `dist\slimevr.jar` (`29,554,415` B, SHA-256 `351acf81...714e`).
+  - **Standalone Tier 2 Soak & Heap Ceiling:** **`15.107 us/tick`** steady / **`15.593 us/tick`** active-reset (`p95 = 18.200 us`, `0.000000 mm` stretch); `BatchHeapLimit128MTest` **`10/10`** stages PASS (`-Xmx128M` + `45 MB` ballast).
+  - **Java Calibration Gate (`--calib-eval --heap-ballast-check`):** **`21/21`** real (`cv_prop_mean = 3.741%`, `clean4 neck = 11.20%`, `upper_arm = 2.089%`), **`15/15`** synth (`max = 0.651 cm`), **`5/5`** `continuous_mount_arms`, `120851 chest_err_55s = 1.225 deg`, `044516 post_est_n_green = 8`, ballast `1.08 < 6.0 MB`.
+  - **CMU SIL & Python-vs-Java Parity:** **`27/27`** CMU `120 Hz` SIL PASS (`100.00%`, `0.000 deg`, `0.000 mm`); **`29/29`** parity pytests PASS.
+  - **DGX Spark `39/39` `ref_v4_2` Java Gate & Re-Frozen Baselines:** **`34 IMPROVED / 316 UNCHANGED / 32 TRADE-OFF`** (`KPI-2` `5 IMPROVED / 0 REGRESSED`, `f_pull_hold_app_deg` corpus max `10.611 -> 9.002 deg` [`-1.609 deg`] across 21 clips, `unexplained_causal_yaw 1213 -> 1210` [`-3`], `c0_live_flip -4`, `c0_step_err -8`, `0` NaN, `0` lockups, `0.000568 mm` live / `0.000000 mm` ref stretch). Re-frozen `etalon/baseline_shark_v1.json` (`3,421,345` B, SHA-256 `7a05fcd1...f7d6`, `387/387 UNCHANGED` self-diff, `has_regression = false`, `max_abs_delta = 0.0`) and `etalon/baseline_shark_v1_calib.json` (`50,060` B, SHA-256 `18958303...2a49`).
+
+
 

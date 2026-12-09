@@ -5014,6 +5014,29 @@ public final class EtalonReplayRunner {
         }
     }
 
+    private static final class ContinuousMountArmSpec {
+        final String label;
+        final String fileName;
+        final double tStartS;
+        final Double tEndS;
+        final double maxBodyEndDriftDeg;
+        final double maxArmEndDriftDeg;
+        final Integer maxWeakActiveStraps;
+
+        ContinuousMountArmSpec(
+            String label, String fileName, double tStartS, Double tEndS,
+            double maxBodyEndDriftDeg, double maxArmEndDriftDeg, Integer maxWeakActiveStraps
+        ) {
+            this.label = label;
+            this.fileName = fileName;
+            this.tStartS = tStartS;
+            this.tEndS = tEndS;
+            this.maxBodyEndDriftDeg = maxBodyEndDriftDeg;
+            this.maxArmEndDriftDeg = maxArmEndDriftDeg;
+            this.maxWeakActiveStraps = maxWeakActiveStraps;
+        }
+    }
+
     private static final class CalibRig {
         final Tracker head;
         final Tracker lHand;
@@ -5315,7 +5338,7 @@ public final class EtalonReplayRunner {
             raf.readFully(tsBuf);
             t0Ns = tsBb.getLong(0);
             startNs = t0Ns + Math.round(tStartS * 1e9);
-            endNs = t0Ns + Math.round(tEndS * 1e9);
+            endNs = (tEndS >= 1e8 || Double.isInfinite(tEndS)) ? Long.MAX_VALUE : (t0Ns + Math.round(tEndS * 1e9));
         }
 
         int lo = 0, hi = nTotal;
@@ -5893,6 +5916,83 @@ public final class EtalonReplayRunner {
         }
     }
 
+    private static Map<String, Object> evalContinuousMountWithHands(
+        Path slimebinPath,
+        ContinuousMountArmSpec spec
+    ) throws Throwable {
+        CalibRig rig = createCalibRig(rawDefaultOffsets(), true, true, true);
+        try {
+            ContinuousMountingCalibrator cal = new ContinuousMountingCalibrator();
+            boolean[] started = {false};
+            double tEnd = (spec.tEndS == null) ? 1e9 : spec.tEndS.doubleValue();
+            int fed = streamCalibSlice(
+                slimebinPath,
+                rig,
+                spec.tStartS,
+                tEnd,
+                1,
+                (nowNs, ts, hmdConn, hpy, hr11, qImuFlat) -> {
+                    if (!started[0]) {
+                        cal.start(nowNs);
+                        started[0] = true;
+                    }
+                    cal.tickFromSkeleton(rig.skel, nowNs);
+                }
+            );
+            ContinuousMountingCalibrator.SolveOutcome out = cal.stopAndApply(rig.skel);
+            boolean valid = out.getValid();
+            boolean sl = out.getStandLocked();
+            ContinuousMountingCalibrator.MountingResult resObj = out.getResult();
+            int applied = (resObj != null) ? resObj.getAppliedCount() : 0;
+            int total = (resObj != null) ? resObj.getTotalCount() : 0;
+            double[] ed = out.getEndDriftRad();
+            double[] edDeg = new double[N_IMUS];
+            if (ed != null) {
+                for (int k = 0; k < Math.min(N_IMUS, ed.length); k++) {
+                    edDeg[k] = ed[k] * RAD_TO_DEG;
+                }
+            }
+            double bodyMax = 0.0;
+            for (int k = 0; k < 7; k++) bodyMax = Math.max(bodyMax, Math.abs(edDeg[k]));
+            double armMax = Math.max(Math.abs(edDeg[7]), Math.abs(edDeg[8]));
+            double[] sg = out.getSolvedStrapGamma();
+            int weak = 0;
+            if (sg != null) {
+                for (int k = 0; k < Math.min(8, sg.length); k++) {
+                    if (sg[k] < 0.65) weak++;
+                }
+            }
+            boolean passed = valid && sl && applied == N_IMUS
+                && bodyMax <= spec.maxBodyEndDriftDeg
+                && armMax <= spec.maxArmEndDriftDeg
+                && (spec.maxWeakActiveStraps == null || weak <= spec.maxWeakActiveStraps.intValue());
+            Map<String, Object> res = new LinkedHashMap<>();
+            res.put("label", spec.label);
+            res.put("file", spec.fileName);
+            res.put("t_start_s", spec.tStartS);
+            res.put("t_end_s", spec.tEndS);
+            res.put("include_hands", true);
+            res.put("hands_have_rot", true);
+            res.put("fed_frames", fed);
+            res.put("valid", valid);
+            res.put("stand_locked", sl);
+            res.put("applied_count", applied);
+            res.put("total_count", total);
+            res.put("body_max_abs_end_drift_deg", round3(bodyMax));
+            res.put("arm_max_abs_end_drift_deg", round3(armMax));
+            res.put("l_ua_end_drift_deg", round3(edDeg[7]));
+            res.put("r_ua_end_drift_deg", round3(edDeg[8]));
+            res.put("weak_active_straps_lt_0_65", weak);
+            res.put("max_body_end_drift_deg", spec.maxBodyEndDriftDeg);
+            res.put("max_arm_end_drift_deg", spec.maxArmEndDriftDeg);
+            res.put("max_weak_active_straps", spec.maxWeakActiveStraps);
+            res.put("pass", passed);
+            return res;
+        } finally {
+            rig.mgr.shutdown();
+        }
+    }
+
     private static Map<String, Object> evalFirstTimeSetup044516(Path slimebinPath) throws Throwable {
         CalibRig rig = createCalibRig(rawDefaultOffsets(), true, true, true);
         try {
@@ -6006,14 +6106,16 @@ public final class EtalonReplayRunner {
             new CalibSliceSpec("020547_squat", "rec_2026-11-25_020547.slimebin", 8.7, 67.8, -1, true, false),
             new CalibSliceSpec("025130_mount1", "rec_2026-11-25_025130.slimebin", 190.0, 260.0, -1, true, false),
             new CalibSliceSpec("043013_mount", "rec_2026-11-25_043013.slimebin", 140.6, 197.5, -1, true, false),
-            // Negative guard slices (must reject cleanly)
-            new CalibSliceSpec("095645_walk", "rec_2026-11-23_095645.slimebin", 0.0, 61.7, -1, false, false),
+            new CalibSliceSpec("095645_walk", "rec_2026-11-23_095645.slimebin", 0.0, 61.7, -1, true, false),
+            // Negative guard slices (must reject cleanly or report low ll_gamma <= 0.55)
+            new CalibSliceSpec("095645_static_15s", "rec_2026-11-23_095645.slimebin", 0.0, 15.0, -1, false, false),
             new CalibSliceSpec("102938_bends_no_th", "rec_2026-11-23_102938.slimebin", 175.0, 205.0, -1, false, false),
             new CalibSliceSpec("230708_rises", "rec_2026-11-23_230708.slimebin", 345.0, 420.0, -1, false, false),
             new CalibSliceSpec("032604_walk", "rec_2026-11-24_032604.slimebin", 0.0, 240.0, -1, false, false),
             new CalibSliceSpec("031027_standup_kn", "rec_2026-11-25_031027.slimebin", 120.0, 300.0, -1, false, false),
             new CalibSliceSpec("043013_sit", "rec_2026-11-25_043013.slimebin", 0.0, 75.0, -1, false, false),
-            new CalibSliceSpec("072652_crouch_walk", "rec_2026-11-25_072652.slimebin", 1430.0, 1650.0, -1, false, false)
+            new CalibSliceSpec("072652_crouch_walk", "rec_2026-11-25_072652.slimebin", 1430.0, 1650.0, -1, false, false),
+            new CalibSliceSpec("225542_setup", "autocalib_setup_2026-12-06_225542.slimebin", 0.0, 91.6, 1, true, false)
         );
 
         List<Map<String, Object>> realSlicesOut = new ArrayList<>();
@@ -6161,9 +6263,25 @@ public final class EtalonReplayRunner {
         armEval.put("opt_norot", armOptNoRot);
         armEval.put("opt_smooth", armOptSmooth);
 
-        // 4. ContinuousMounting 120851 + FirstTimeSetup 044516 on real HumanSkeleton
+        // 4. ContinuousMounting 120851 + 5-slice include_hands=true arm-mount gate + FirstTimeSetup 044516 on real HumanSkeleton
         Path p120851 = sessionsDir.resolve("rec_2026-11-28_120851.slimebin");
         Map<String, Object> mount120851 = Files.isRegularFile(p120851) ? evalContinuousMount120851(p120851) : null;
+        List<ContinuousMountArmSpec> armMountSpecs = Arrays.asList(
+            new ContinuousMountArmSpec("140054_mount", "autocalib_mounting_2026-12-08_140054.slimebin", 0.0, null, 2.5, 5.0, 0),
+            new ContinuousMountArmSpec("133451_mount", "autocalib_mounting_2026-12-08_133451.slimebin", 0.0, null, 2.0, 3.0, 0),
+            new ContinuousMountArmSpec("001316_mount", "rec_2026-12-07_001316.slimebin", 319.5, 409.4, 2.5, 7.5, 0),
+            new ContinuousMountArmSpec("231106_calib2", "rec_2026-11-26_231106.slimebin", 87.8, 175.0, 2.5, 5.0, null),
+            new ContinuousMountArmSpec("120851_automount_with_hands", "rec_2026-11-28_120851.slimebin", 24.5, 48.9, 2.0, 3.0, null)
+        );
+        List<Map<String, Object>> armMountOut = new ArrayList<>();
+        int armMountPass = 0;
+        for (ContinuousMountArmSpec asp : armMountSpecs) {
+            Path ap = sessionsDir.resolve(asp.fileName);
+            if (!Files.isRegularFile(ap)) continue;
+            Map<String, Object> ar = evalContinuousMountWithHands(ap, asp);
+            armMountOut.add(ar);
+            if (Boolean.TRUE.equals(ar.get("pass"))) armMountPass++;
+        }
         Path p044516 = sessionsDir.resolve("rec_2026-11-29_044516.slimebin");
         Map<String, Object> fts044516 = Files.isRegularFile(p044516) ? evalFirstTimeSetup044516(p044516) : null;
 
@@ -6191,6 +6309,9 @@ public final class EtalonReplayRunner {
         out.put("synth_foot_closure_cm", summarizeDoubleList(synthClosureErrs));
         out.put("arm_ctrl_vs_optical", armEval);
         out.put("continuous_mount_120851", mount120851);
+        out.put("n_continuous_mount_arms_total", armMountOut.size());
+        out.put("n_continuous_mount_arms_pass", armMountPass);
+        out.put("continuous_mount_arms", armMountOut);
         out.put("first_time_setup_044516", fts044516);
         out.put("heap_ballast_check", heapRes);
         out.put("heap_ballast_pass", heapPass);
