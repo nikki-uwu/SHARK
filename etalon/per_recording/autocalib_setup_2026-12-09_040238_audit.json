@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "recording": "autocalib_setup_2026-12-09_040238.slimebin",
+  "audit_standard": "CHECKLIST_L5_10",
+  "audit_date": "2026-12-09",
+  "privacy_and_pii": {
+    "recorder_version": "SHARK-HRR-v1",
+    "meta_pii_clean": true,
+    "tracker_pseudonyms": ["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9"],
+    "device_model_allowlist": ["Quest Pro"],
+    "notes": "Zero MACs, IPs, serials, HWIDs, usernames, hostnames, or local paths in .meta.json or _resets.jsonl."
+  },
+  "stream_integrity": {
+    "frames_binary": 16739,
+    "frames_meta": 16739,
+    "dropped_frames": 0,
+    "duration_binary_s": 103.86549,
+    "duration_meta_s": 103.873793,
+    "effective_hz": 161.151,
+    "dt_ms": {
+      "min": 5.0,
+      "p01": 5.009,
+      "med": 6.062,
+      "p99": 8.524,
+      "max": 10.508,
+      "non_monotonic_count": 0
+    },
+    "nan_inf_count": 0,
+    "pause_tracking_bit25_frames": 0,
+    "reset_counter_unique": [0],
+    "reset_events_count": 0
+  },
+  "native_devices_reconciliation": {
+    "HEAD": {
+      "meta_connected": true,
+      "bit12_valid_frames": 16739,
+      "bit_identical_freeze_pairs": 0,
+      "jumps_gt_5cm": 0,
+      "max_step_cm": 1.14
+    },
+    "LEFT_HAND": {
+      "meta_connected": true,
+      "bit13_valid_frames": 16739,
+      "bit_identical_freeze_pairs": 0,
+      "jumps_gt_5cm": 0,
+      "max_step_cm": 1.86
+    },
+    "RIGHT_HAND": {
+      "meta_connected": true,
+      "bit14_valid_frames": 16739,
+      "bit_identical_freeze_pairs": 0,
+      "jumps_gt_5cm": 0,
+      "max_step_cm": 1.911
+    }
+  },
+  "imu_trackers_reconciliation": {
+    "topology": "9T_HID_ICM45686",
+    "filter_type": "none",
+    "filter_amount": 0.0,
+    "connected_frames_per_slot": {
+      "HIP": 16739, "WAIST": 16739, "CHEST": 16739,
+      "L_TH": 16739, "R_TH": 16739, "L_SH": 16739, "R_SH": 16739,
+      "L_UA": 16739, "R_UA": 16739
+    },
+    "stale_gt_50ms_frames_per_slot": {
+      "HIP": 0, "WAIST": 0, "CHEST": 0,
+      "L_TH": 0, "R_TH": 0, "L_SH": 0, "R_SH": 0,
+      "L_UA": 4, "R_UA": 0
+    },
+    "max_age_ms_per_slot": {
+      "HIP": 36.79, "WAIST": 46.95, "CHEST": 16.35,
+      "L_TH": 39.19, "R_TH": 25.43, "L_SH": 27.89, "R_SH": 39.0,
+      "L_UA": 70.59, "R_UA": 18.1
+    },
+    "p99_age_ms_per_slot": {
+      "HIP": 10.03, "WAIST": 10.01, "CHEST": 7.54,
+      "L_TH": 9.78, "R_TH": 8.05, "L_SH": 8.59, "R_SH": 8.3,
+      "L_UA": 10.07, "R_UA": 8.08
+    }
+  },
+  "onboarding_verdict": "PASS_CLEAN_CALIBRATION_CAPTURE",
+  "notes": "Clean 103.87 s 161.15 Hz First-Time Setup capture with 0 drops, 0 NaN/Inf, 0 pause frames, 0 controller freezes, 0 jumps > 5 cm, 9/9 IMUs connected 100%, and 1 minor 70.59 ms (4-frame) stale packet on L_UA. Suitable for etalon/ good_proportions calibration suite."
+}

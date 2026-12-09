@@ -3588,7 +3588,8 @@ def test_ppct_14_smooth_floor_perturbation_sweep_52_of_52_zero_cliff_and_roc() -
             pr = r_by_sh[sh_cm]
             fl_off = float(_ga(pr, "estimated_floor_offset_cm", "estimatedFloorOffsetCm"))
             assert abs((fl_off - off0) - sh_cm) <= 0.25
-            if abs(sh_cm) >= 8.0:
+            # Real 074153 has nonzero baseline off0 (~-3.5 cm); gate ROC on net |fl_off| >= 8.0 cm.
+            if abs(fl_off) >= 8.0:
                 assert bool(_ga(pr, "floor_mismatch_detected", "floorMismatchDetected"))
                 assert abs(float(_ga(pr, "eye_height_cm", "eyeHeightCm")) - eye50) <= 0.25
         for k in range(n_sh - 1):

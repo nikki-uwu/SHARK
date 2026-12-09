@@ -1721,10 +1721,7 @@ class ContinuousMountingCalibrator:
         self._b_flt.fill(0.0)
 
     def _clear_helper_ticks(self) -> None:
-        self._helper.last_sample_ns = 0
-        self._helper.prev_head_tick_ns = 0
-        self._helper._has_last_sample = False
-        self._helper.prev_tick_tracker_ns.fill(0)
+        self._helper.clear_tick_timing()
 
     def setSlotImuFlags(self, isImu: Sequence[bool] | np.ndarray, hasAcceleration: Sequence[bool] | np.ndarray) -> None:
         with self._lock:
@@ -1760,7 +1757,7 @@ class ContinuousMountingCalibrator:
             self._last_out = None
             self._last_canon_out = None
             self._state = State.SETTLING
-            self._start_ns = time.monotonic_ns() if nowNs is None else int(nowNs)
+            self._start_ns = time.perf_counter_ns() if nowNs is None else int(nowNs)
             self._last_elapsed = 0.0
             self._stand_locked = False
             self._hy_stand = 0.0
@@ -1803,20 +1800,22 @@ class ContinuousMountingCalibrator:
         with self._lock:
             if self._state == State.IDLE:
                 return
-            t_ns = time.monotonic_ns() if nowNs is None else int(nowNs)
+            t_ns = time.perf_counter_ns() if nowNs is None else int(nowNs)
             head = skeleton.head_tracker
+            htk = int(head.last_data_tick_ns) if head is not None else 0
             if (
                 skeleton.pause_tracking
                 or head is None
                 or (not head.send_data)
                 or (not head.has_pos)
                 or (not head.has_rot)
+                or (htk > 0 and (t_ns - htk) * 1e-6 > 100.0)
             ):
                 self.onTrackingPausedOrHmdOutage()
                 return
             hp = head.pos
             hq = head.get_adjusted_rot()
-            if (not is_finite_xyz(hp[0], hp[1], hp[2])) or (not is_finite_quat(hq[0], hq[1], hq[2], hq[3], 0.0)):
+            if (not is_finite_xyz(hp[0], hp[1], hp[2])) or (not is_finite_quat(hq[0], hq[1], hq[2], hq[3], 1e-24)):
                 self.onTrackingPausedOrHmdOutage()
                 return
             el = max(0.0, (t_ns - self._start_ns) * 1e-9)
@@ -1830,7 +1829,6 @@ class ContinuousMountingCalibrator:
             self.fillSkeletonTrackers11(skeleton, self._tr_scr)
             h = self._helper
             ticks = [int(tr.last_data_tick_ns) if tr is not None else 0 for tr in self._tr_scr]
-            htk = int(head.last_data_tick_ns)
             if h._has_last_sample:
                 dt_ns = t_ns - h.last_sample_ns
                 if dt_ns < h.min_sample_interval_ns:
@@ -2353,26 +2351,67 @@ class ContinuousMountingCalibrator:
                 self._helper.reset_timing()
                 self._reset_live()
 
-    def _merge_otpe_warm_start(
-        self,
+    @staticmethod
+    def extractOtpePriorContext(
+        est: Any,
+    ) -> Tuple[Optional[List[np.ndarray]], bool, int, Optional[np.ndarray], Optional[np.ndarray]]:
+        """Extract OTPE learned strap priors, valid mask, and prior R_right snapshots."""
+        if est is None:
+            return None, False, 0, None, None
+        ga = lambda a, b, d=None: (getattr(est, a, None) or getattr(est, b, d))
+        ig = ga("is_edge_green", "isEdgeGreen", lambda _: False)
+        ws = bool(ga("warm_started", "warmStarted", False))
+        iw = ga("is_edge_warm_trusted", "isEdgeWarmTrusted", lambda _: ws)
+        cu = ga("copy_edge_u", "copyEdgeU")
+        cp = ga("copy_edge_prior", "copyEdgePrior")
+        u_nom: Optional[List[np.ndarray]] = None
+        lc = 0
+        prior_valid_mask = 0
+        prior_r_right_old: Optional[np.ndarray] = None
+        prior_has_mnt: Optional[np.ndarray] = None
+        if cu is not None and cp is not None:
+            u_nom = []
+            for e in range(TOTAL_EDGE_SLOTS):
+                dst = np.zeros(6, dtype=np.float64)
+                use_l = bool(ig(e)) or bool(iw(e))
+                (cu if use_l else cp)(e, dst)
+                if use_l:
+                    lc += 1
+                    prior_valid_mask |= 1 << e
+                u_nom.append(dst)
+            st_est = getattr(est, "state", None)
+            if st_est is not None and hasattr(st_est, "last_mnt_q4") and hasattr(st_est, "has_mnt"):
+                prior_r_right_old = np.asarray(st_est.last_mnt_q4, dtype=np.float64).copy()
+                prior_has_mnt = np.asarray(st_est.has_mnt, dtype=np.bool_).copy()
+        return u_nom, (lc > 0), prior_valid_mask, prior_r_right_old, prior_has_mnt
+
+    extract_otpe_prior_context = extractOtpePriorContext
+
+    @classmethod
+    def mergeOtpeWarmStartFromOutcome(
+        cls,
         est: Any,
         skeleton: HumanSkeleton,
         out: SolveOutcome,
         warm_start: Optional[Dict[str, np.ndarray]],
         roles_swapped: bool,
+        preserve_cold_warm_start: bool = False,
     ) -> None:
         if est is None or (warm_start is None and out.solvedStrapGamma is None):
             return
         ga = lambda s, c: getattr(est, s, getattr(est, c, None))
         if (fn_nom := ga("set_nominal_priors_from_skeleton", "setNominalPriorsFromSkeleton")) is not None:
             fn_nom(skeleton)
-        keep_mask = self.buildAllowKeepMask(
+        keep_mask = cls.buildAllowKeepMask(
             out.rawSlotForCanonical,
             rolesSwappedToCanonical=roles_swapped,
             accelPolarityQuarantinedMask=out.accelPolarityQuarantinedMask,
         )
         fn_merge = ga("merge_warm_start_per_edge_guarded", "mergeWarmStartPerEdgeGuarded")
         fn_load = ga("load_warm_start_per_edge_guarded", "loadWarmStartDoubleArrays")
+        ig = ga("is_edge_green", "isEdgeGreen")
+        ws_est = bool(getattr(est, "warm_started", getattr(est, "warmStarted", False)))
+        iw = ga("is_edge_warm_trusted", "isEdgeWarmTrusted")
         eff_warm: Optional[Dict[str, np.ndarray]] = dict(warm_start) if warm_start is not None else None
         eff_gam: Optional[np.ndarray] = (
             np.array(out.solvedStrapGamma, dtype=np.float64, copy=True)
@@ -2440,10 +2479,15 @@ class ContinuousMountingCalibrator:
                 elif eff_warm is not None:
                     eff_warm.pop(ed.name, None)
             elif st_e == int(StrapFitCode.COLD_UNOBSERVED):
-                if eff_warm is not None:
-                    eff_warm.pop(ed.name, None)
-                if eff_gam is not None and e < eff_gam.size:
-                    eff_gam[e] = 0.0
+                est_was_trusted = bool(
+                    (ig(e) if ig is not None else False)
+                    or (iw(e) if iw is not None else ws_est)
+                )
+                if (not preserve_cold_warm_start) or (est_was_trusted and can_keep):
+                    if eff_warm is not None:
+                        eff_warm.pop(ed.name, None)
+                    if eff_gam is not None and e < eff_gam.size:
+                        eff_gam[e] = 0.0
 
         if fn_merge is not None and eff_gam is not None:
             try:
@@ -2477,6 +2521,18 @@ class ContinuousMountingCalibrator:
                 if (fn_cap := ga("capture_current_mount_rot_fix", "captureCurrentMountRotFix")) is not None:
                     fn_cap(skeleton)
 
+    merge_otpe_warm_start_from_outcome = mergeOtpeWarmStartFromOutcome
+
+    def _merge_otpe_warm_start(
+        self,
+        est: Any,
+        skeleton: HumanSkeleton,
+        out: SolveOutcome,
+        warm_start: Optional[Dict[str, np.ndarray]],
+        roles_swapped: bool,
+    ) -> None:
+        self.mergeOtpeWarmStartFromOutcome(est, skeleton, out, warm_start, roles_swapped)
+
     def stopAndApply(
         self,
         skeleton: HumanSkeleton,
@@ -2506,31 +2562,9 @@ class ContinuousMountingCalibrator:
                 float(o[int(O.LOWER_LEG)]),
             )
             est = trackerPositionEstimator
-            ga = lambda a, b, d=None: (getattr(est, a, None) or getattr(est, b, d)) if est is not None else d
-            ig = ga("is_edge_green", "isEdgeGreen", lambda _: False)
-            ws = bool(ga("warm_started", "warmStarted", False))
-            iw = ga("is_edge_warm_trusted", "isEdgeWarmTrusted", lambda _: ws)
-            cu = ga("copy_edge_u", "copyEdgeU")
-            cp = ga("copy_edge_prior", "copyEdgePrior")
-            u_nom: Optional[List[np.ndarray]] = None
-            lc = 0
-            prior_valid_mask = 0
-            prior_r_right_old: Optional[np.ndarray] = None
-            prior_has_mnt: Optional[np.ndarray] = None
-            if est is not None and cu is not None and cp is not None:
-                u_nom = []
-                for e in range(TOTAL_EDGE_SLOTS):
-                    dst = np.zeros(6, dtype=np.float64)
-                    use_l = bool(ig(e)) or bool(iw(e))
-                    (cu if use_l else cp)(e, dst)
-                    if use_l:
-                        lc += 1
-                        prior_valid_mask |= 1 << e
-                    u_nom.append(dst)
-                st_est = getattr(est, "state", None)
-                if st_est is not None and hasattr(st_est, "last_mnt_q4") and hasattr(st_est, "has_mnt"):
-                    prior_r_right_old = np.asarray(st_est.last_mnt_q4, dtype=np.float64).copy()
-                    prior_has_mnt = np.asarray(st_est.has_mnt, dtype=np.bool_).copy()
+            u_nom, using_learned_u, prior_valid_mask, prior_r_right_old, prior_has_mnt = (
+                self.extractOtpePriorContext(est)
+            )
 
             bones13_cur = self._build_initial_bones13(
                 headShift=float(o[int(O.HEAD)]),
@@ -2550,7 +2584,7 @@ class ContinuousMountingCalibrator:
             prior_st = self._detect_status_from_bones13(bones13_cur)
             out = self.stopAndSolve(
                 uNomPriors=u_nom,
-                usingLearnedU=(lc > 0),
+                usingLearnedU=using_learned_u,
                 headShift=float(o[int(O.HEAD)]),
                 neckLength=float(o[int(O.NECK)]),
                 shouldersWidth=float(o[int(O.SHOULDERS_WIDTH)]),

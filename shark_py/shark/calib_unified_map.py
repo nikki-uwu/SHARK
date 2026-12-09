@@ -29,7 +29,11 @@ from shark_py.shark.calib_unified_map_kernels import (
     residuals,
     update_frozen_weights,
 )
+from shark_py.shark.analytical_smooth_spine import compute_raw_deltas_rad_njit
 from shark_py.shark.calib_unified_types import (
+    ARM_KSTA_LB,
+    ARM_KSTA_PRIOR_MU,
+    ARM_KSTA_UB,
     BIT_ALL,
     BIT_PRIOR,
     BIT_R1,
@@ -101,6 +105,7 @@ from shark_py.shark.calib_unified_types import (
     is_live_stand_lock,
     rot_y_batch,
     so3_exp_batch,
+    so3_log_batch,
     tridiag_varpro_factor,
 )
 from shark_py.shark.ik_math import (
@@ -371,6 +376,7 @@ class StateLayout:
     idx_floor: int
     idx_psi0: int
     idx_w6t: int
+    idx_arm_ksta: int
     phi_start: int
     dy_start: int
     dxz_start: int
@@ -660,7 +666,13 @@ def build_state_layout(
     n_u_vecs = sum(1 if p_k == SLOT_HMD else 2 for p_k, _ in svf_edges)
     drift_start = u_edges_start + 3 * n_u_vecs
     n_free_knots = (n_knots - 1) if (enable_drift and n_knots > 1) else 0
-    n_params = drift_start + n_drift_slots * n_free_knots
+    cur_extra = drift_start + n_drift_slots * n_free_knots
+    has_any_arm = any(slot_pos[ad.slot] >= 0 and ad.m > 0 for ad in coresets.arms) and slot_pos[SLOT_CHEST] >= 0
+    idx_arm_ksta = -1
+    if has_any_arm:
+        idx_arm_ksta = cur_extra
+        cur_extra += 1
+    n_params = cur_extra
 
     param_mask = np.zeros(n_params, dtype=np.int32)
     if solve_bones:
@@ -681,17 +693,20 @@ def build_state_layout(
         )
     param_mask[idx_floor] = BIT_R236 | BIT_PRIOR
     param_mask[idx_psi0] = BIT_R236 | BIT_R4 | BIT_R5 | BIT_PRIOR
-    param_mask[idx_w6t] = (BIT_R236 if not has_waist else 0) | BIT_PRIOR
+    param_mask[idx_w6t] = ((BIT_R236 | BIT_R4) if not has_waist else 0) | BIT_PRIOR
     param_mask[u_edges_start:drift_start] = BIT_R5 | BIT_PRIOR
 
     is_arm_param = np.zeros(n_params, dtype=np.bool_)
     if solve_bones:
         is_arm_param[9:13] = True
+    if idx_arm_ksta >= 0:
+        param_mask[idx_arm_ksta] = BIT_R4 | BIT_PRIOR
+        is_arm_param[idx_arm_ksta] = True
 
     for i in range(k):
         slot = int(active_arr[i])
         is_arm_slot = slot in (SLOT_L_UA, SLOT_R_UA)
-        if slot == SLOT_CHEST:
+        if slot in (SLOT_CHEST, SLOT_HIP, SLOT_WAIST):
             sm = BIT_R236 | BIT_R4 | BIT_R5 | BIT_PRIOR
         elif is_arm_slot:
             sm = BIT_R4 | BIT_R5 | BIT_PRIOR
@@ -755,6 +770,7 @@ def build_state_layout(
         idx_floor=idx_floor,
         idx_psi0=idx_psi0,
         idx_w6t=idx_w6t,
+        idx_arm_ksta=idx_arm_ksta,
         phi_start=phi_start,
         dy_start=dy_start,
         dxz_start=dxz_start,
@@ -848,6 +864,7 @@ def build_residual_layout(
         + 4 * k
         + (3 * layout.n_u_vecs)
         + ((layout.n_drift_slots * n_free_k) if (layout.enable_drift and n_free_k > 0) else 0)
+        + (1 if layout.idx_arm_ksta >= 0 else 0)
         + n_torso_dy_coh
         + n_leg_dy_coh
         + n_torso_prior
@@ -1048,6 +1065,9 @@ def _build_box_bounds(
             lim = 0.175
         lb[layout.dxz_start + 2 * i : layout.dxz_start + 2 * i + 2] = -lim
         ub[layout.dxz_start + 2 * i : layout.dxz_start + 2 * i + 2] = +lim
+    if layout.idx_arm_ksta >= 0:
+        lb[layout.idx_arm_ksta] = ARM_KSTA_LB
+        ub[layout.idx_arm_ksta] = ARM_KSTA_UB
     lb[layout.u_edges_start : layout.drift_start] = -U_EDGE_BOUND_M
     ub[layout.u_edges_start : layout.drift_start] = +U_EDGE_BOUND_M
     lb[layout.drift_start : p_dim] = -DRIFT_BOUND_RAD
@@ -1378,6 +1398,47 @@ def build_map_problem(
     arm_p_hand = np.concatenate([np.ascontiguousarray(ad.p_hand, dtype=np.float64).reshape(ad.m, 3) for ad in active_arms], axis=0) if tot_arm > 0 else np.zeros((0, 3), dtype=np.float64)
     arm_rt_ch = np.concatenate([np.ascontiguousarray(ad.rt_ch, dtype=np.float64).reshape(ad.m, 3, 3) for ad in active_arms], axis=0) if tot_arm > 0 else np.zeros((0, 3, 3), dtype=np.float64)
     arm_rt_ua = np.concatenate([np.ascontiguousarray(ad.rt_ua, dtype=np.float64).reshape(ad.m, 3, 3) for ad in active_arms], axis=0) if tot_arm > 0 else np.zeros((0, 3, 3), dtype=np.float64)
+    arm_has_hip = np.array([bool(ad.has_rt_hip and ad.rt_hip is not None) for ad in active_arms], dtype=np.bool_)
+    arm_has_wa = np.array([bool(ad.has_rt_wa and ad.rt_wa is not None) for ad in active_arms], dtype=np.bool_)
+    arm_rt_hip = (
+        np.concatenate(
+            [
+                np.ascontiguousarray(ad.rt_hip, dtype=np.float64).reshape(ad.m, 3, 3)
+                if (ad.has_rt_hip and ad.rt_hip is not None)
+                else np.zeros((ad.m, 3, 3), dtype=np.float64)
+                for ad in active_arms
+            ],
+            axis=0,
+        )
+        if tot_arm > 0
+        else np.zeros((0, 3, 3), dtype=np.float64)
+    )
+    arm_rt_wa = (
+        np.concatenate(
+            [
+                np.ascontiguousarray(ad.rt_wa, dtype=np.float64).reshape(ad.m, 3, 3)
+                if (ad.has_rt_wa and ad.rt_wa is not None)
+                else np.zeros((ad.m, 3, 3), dtype=np.float64)
+                for ad in active_arms
+            ],
+            axis=0,
+        )
+        if tot_arm > 0
+        else np.zeros((0, 3, 3), dtype=np.float64)
+    )
+    arm_damper_gain = (
+        np.concatenate(
+            [
+                np.ascontiguousarray(ad.damper_gain, dtype=np.float64).ravel()
+                if (ad.damper_gain is not None and ad.damper_gain.size == ad.m)
+                else np.ones(ad.m, dtype=np.float64)
+                for ad in active_arms
+            ],
+            axis=0,
+        )
+        if tot_arm > 0
+        else np.zeros(0, dtype=np.float64)
+    )
     if tot_arm > 0 and n_free_k > 0:
         arm_b = np.concatenate([b_arms[ai].reshape(active_arms[ai].m, n_free_k) for ai in range(n_arms)], axis=0)
     else:
@@ -1386,6 +1447,21 @@ def build_map_problem(
 
     # Contiguous (..., 3) / (..., 3, 3) views of coreset arrays
     p_hmd_head = np.ascontiguousarray(coresets.p_hmd_head, dtype=np.float64).reshape(m_h, 3) if m_h > 0 else np.zeros((0, 3), dtype=np.float64)
+    has_rt_head = (
+        np.ascontiguousarray(coresets.has_rt_head, dtype=np.bool_)
+        if coresets.has_rt_head is not None
+        else np.zeros(MAX_BODY_SLOTS, dtype=np.bool_)
+    )
+    rt_head = (
+        np.ascontiguousarray(coresets.rt_head, dtype=np.float64).reshape(MAX_BODY_SLOTS, m_h, 3, 3)
+        if (m_h > 0 and coresets.rt_head is not None)
+        else np.zeros((MAX_BODY_SLOTS, m_h, 3, 3), dtype=np.float64)
+    )
+    b_h_2d = (
+        build_spline_basis(coresets.head_t, layout.knot_t, layout.fixed_knot_idx).reshape(m_h, n_free_k)
+        if (m_h > 0 and n_free_k > 0 and coresets.head_t is not None)
+        else np.zeros((m_h, n_free_k), dtype=np.float64)
+    )
     r_hmd_head = np.ascontiguousarray(coresets.r_hmd_head, dtype=np.float64).reshape(m_h, 3, 3) if m_h > 0 else np.zeros((0, 3, 3), dtype=np.float64)
     p_hmd_lower = np.ascontiguousarray(coresets.p_hmd_lower, dtype=np.float64).reshape(m_l, 3) if m_l > 0 else np.zeros((0, 3), dtype=np.float64)
     r_hmd_lower = np.ascontiguousarray(coresets.r_hmd_lower, dtype=np.float64).reshape(m_l, 3, 3) if m_l > 0 else np.zeros((0, 3, 3), dtype=np.float64)
@@ -1424,6 +1500,7 @@ def build_map_problem(
         idx_floor=layout.idx_floor,
         idx_psi0=layout.idx_psi0,
         idx_w6t=layout.idx_w6t,
+        idx_arm_ksta=layout.idx_arm_ksta,
         phi_start=layout.phi_start,
         dy_start=layout.dy_start,
         dxz_start=layout.dxz_start,
@@ -1458,6 +1535,9 @@ def build_map_problem(
         r_hmd_head=r_hmd_head,
         head_ep_offsets=head_ep_offsets,
         head_ep_indices=head_ep_indices,
+        has_rt_head=has_rt_head,
+        rt_head=rt_head,
+        b_h=np.ascontiguousarray(b_h_2d, dtype=np.float64),
         lower_t=np.ascontiguousarray(coresets.lower_t, dtype=np.float64).ravel(),
         sqrt_lower_w=np.ascontiguousarray(sqrt_lower_w, dtype=np.float64),
         sqrt_w_sp_l=np.ascontiguousarray(sqrt_w_sp_l, dtype=np.float64),
@@ -1483,6 +1563,11 @@ def build_map_problem(
         arm_p_hand=np.ascontiguousarray(arm_p_hand, dtype=np.float64),
         arm_rt_ch=np.ascontiguousarray(arm_rt_ch, dtype=np.float64),
         arm_rt_ua=np.ascontiguousarray(arm_rt_ua, dtype=np.float64),
+        arm_has_hip=arm_has_hip,
+        arm_has_wa=arm_has_wa,
+        arm_rt_hip=np.ascontiguousarray(arm_rt_hip, dtype=np.float64),
+        arm_rt_wa=np.ascontiguousarray(arm_rt_wa, dtype=np.float64),
+        arm_damper_gain=np.ascontiguousarray(arm_damper_gain, dtype=np.float64),
         arm_b=np.ascontiguousarray(arm_b, dtype=np.float64),
         arm_sqrt_w=np.ascontiguousarray(arm_sqrt_w, dtype=np.float64),
         inv_sig_arm_dist=inv_sig_arm_dist,
@@ -1550,6 +1635,7 @@ def build_map_problem(
         inv_sig_r6tw=np.full((2, m_l), 1.0 / 0.30, dtype=np.float64),
         sw_ank=np.zeros((2, m_l), dtype=np.float64),
         arm_w_bend=np.zeros(tot_arm, dtype=np.float64),
+        p_c7_head=np.zeros((m_h, 3), dtype=np.float64),
     )
 
     return MapContext(
@@ -1630,6 +1716,8 @@ def make_map_x0(ctx: MapContext, y_floor_init: float) -> np.ndarray:
             lb[layout.u_edges_start : u_end],
             ub[layout.u_edges_start : u_end],
         )
+    if layout.idx_arm_ksta >= 0:
+        x0[layout.idx_arm_ksta] = ARM_KSTA_PRIOR_MU
     return x0
 
 
@@ -1852,11 +1940,52 @@ def compute_arm_bent_elbow_ok(ctx: MapContext, x_opt: np.ndarray) -> bool:
 
         r_ch_w = rot_y_batch(phi_ch - dpsi_ch) @ (dat.arm_rt_ch[s0:s1] @ r_right[i_ch])
         r_ua_w = rot_y_batch(phi_ua - dpsi_ua) @ (dat.arm_rt_ua[s0:s1] @ r_right[i_ua])
-        p_neck = dat.arm_p_hmd[s0:s1] + dat.arm_r_hmd[s0:s1] @ v_neck_local
+        i_hp_a = int(layout.slot_pos[SLOT_HIP])
+        i_wa_a = int(layout.slot_pos[SLOT_WAIST])
+        use_cs = bool(dat.arm_has_hip[a_idx] and i_hp_a >= 0)
+        if use_cs:
+            dpsi_hp = _eval_drift_np(layout, i_hp_a, arm_b_slice, x_opt)
+            r_hp_w = rot_y_batch(float(x_opt[layout.phi_start + i_hp_a]) - dpsi_hp) @ (dat.arm_rt_hip[s0:s1] @ r_right[i_hp_a])
+            if layout.has_waist and bool(dat.arm_has_wa[a_idx]) and i_wa_a >= 0:
+                dpsi_wa = _eval_drift_np(layout, i_wa_a, arm_b_slice, x_opt)
+                r_wa_w = rot_y_batch(float(x_opt[layout.phi_start + i_wa_a]) - dpsi_wa) @ (dat.arm_rt_wa[s0:s1] @ r_right[i_wa_a])
+            else:
+                r_rel = np.einsum("nji,njk->nik", r_hp_w, r_ch_w)
+                r_wa_w = np.einsum("nij,njk->nik", r_hp_w, so3_exp_batch(float(x_opt[layout.idx_w6t]) * so3_log_batch(r_rel)))
+            rh9 = np.empty(9, dtype=np.float64)
+            rsl63 = np.zeros(63, dtype=np.float64)
+            sp4 = np.empty(4, dtype=np.float64)
+            p_neck = np.empty((ma, 3), dtype=np.float64)
+            ucy = np.empty((ma, 3), dtype=np.float64)
+            rh_s = dat.arm_r_hmd[s0:s1]
+            ph_s = dat.arm_p_hmd[s0:s1]
+            dg_s = dat.arm_damper_gain[s0:s1]
+            for m in range(ma):
+                rh9[:] = rh_s[m].ravel()
+                rsl63[0:9] = r_hp_w[m].ravel()
+                rsl63[9:18] = r_wa_w[m].ravel()
+                rsl63[18:27] = r_ch_w[m].ravel()
+                compute_raw_deltas_rad_njit(rh9, rsl63, sp4)
+                dg = float(dg_s[m])
+                dn, dc = float(sp4[0]) * dg, float(sp4[2]) * dg
+                cn, sn, cc, sc = math.cos(dn), math.sin(dn), math.cos(dc), math.sin(dc)
+                p_neck[m] = ph_s[m] + l_head * rh_s[m, :, 2] - l_neck * (rh_s[m, :, 1] * cn + rh_s[m, :, 2] * sn)
+                ucy[m] = r_ch_w[m, :, 1] * cc + r_ch_w[m, :, 2] * sc
+        else:
+            p_neck = dat.arm_p_hmd[s0:s1] + dat.arm_r_hmd[s0:s1] @ v_neck_local
+            ucy = r_ch_w[:, :, 1]
         half_w_sh = 0.5 * float(ad.sign) * w_sh
-        p_sh = p_neck + half_w_sh * r_ch_w[:, :, 0] - d_sh * r_ch_w[:, :, 1]
+        p_sh = p_neck + half_w_sh * r_ch_w[:, :, 0] - d_sh * ucy
 
-        r_ua_y = r_ua_w[:, :, 1]
+        r_ua_y = r_ua_w[:, :, 1].copy()
+        k_sta = float(x_opt[layout.idx_arm_ksta]) if layout.idx_arm_ksta >= 0 else 1.0
+        if abs(k_sta - 1.0) > 1e-6:
+            ct = np.clip(np.sum(r_ua_y * ucy, axis=1), -1.0, 1.0)
+            th_e = np.minimum(3.08, np.arccos(ct) / k_sta)
+            perp = r_ua_y - ct[:, None] * ucy
+            pn = np.sqrt(np.sum(perp * perp, axis=1))
+            ok_p = pn > 1e-9
+            r_ua_y[ok_p] = np.cos(th_e[ok_p])[:, None] * ucy[ok_p] + (np.sin(th_e[ok_p]) / pn[ok_p])[:, None] * perp[ok_p]
         p_hand = dat.arm_p_hand[s0:s1]
         vf = p_hand - (p_sh - l_ua * r_ua_y)
         fa_d = np.maximum(1e-6, np.sqrt(np.sum(vf * vf, axis=1)))

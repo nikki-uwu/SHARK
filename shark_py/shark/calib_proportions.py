@@ -132,6 +132,9 @@ class CalibrationProposal:
     swapCount: int = 0
     defaultApplySwaps: bool = False
     accelPolarityQuarantinedMask: int = 0
+    strapVerifiedMask: int = 0
+    strapShiftedMask: int = 0
+    strapFitReport: Any = None
 
     @property
     def hmd_height_cm(self) -> float: return self.hmdHeightCm
@@ -437,6 +440,7 @@ class PhysicsProportionsCalibrator:
         self.lastProposal: Optional[CalibrationProposal] = None
         self.lastError: Optional[str] = None
         self._pendingMountingOutcome: Any = None
+        self._lastMountOutcomeForMerge: Any = None
         self._lastCanonicalStrapWarmStart: Optional[Dict[str, np.ndarray]] = None
         self._lastCanonicalStrapGamma: Optional[np.ndarray] = None
         self._lastRawSlotForCanonical: np.ndarray = np.arange(self.MAX_SLOTS, dtype=np.int32)
@@ -477,6 +481,7 @@ class PhysicsProportionsCalibrator:
         self.slotHasAccelFlags.fill(True)
         self.slotAllowMountingFlags.fill(True)
         self._pendingMountingOutcome = None
+        self._lastMountOutcomeForMerge = None
         self._lastCanonicalStrapWarmStart = None
         self._lastCanonicalStrapGamma = None
         self._lastRawSlotForCanonical = np.arange(self.MAX_SLOTS, dtype=np.int32)
@@ -499,6 +504,7 @@ class PhysicsProportionsCalibrator:
             self.slotAllowMountingFlags.fill(True)
             self.armsResetModes = [ArmsResetModes.BACK] * self.MAX_SLOTS
             self._pendingMountingOutcome = None
+            self._lastMountOutcomeForMerge = None
             self._lastCanonicalStrapWarmStart = None
             self._lastCanonicalStrapGamma = None
             self._lastRawSlotForCanonical = np.arange(self.MAX_SLOTS, dtype=np.int32)
@@ -507,20 +513,44 @@ class PhysicsProportionsCalibrator:
             self.startNs = 0
             self.captureState = CaptureState.IDLE
 
+    def onTrackingPausedOrHmdOutage(self) -> None:
+        with self._lock:
+            if self.captureState == CaptureState.CAPTURING:
+                self.captureHelper.clear_tick_timing()
+                self.hasLivePrev = False
+
+    on_tracking_paused_or_hmd_outage = onTrackingPausedOrHmdOutage
+
     def captureTickFromSkeleton(self, skeleton: Any, nowNs: Optional[int] = None) -> None:
-        now_ns = time.monotonic_ns() if nowNs is None else int(nowNs)
+        now_ns = time.perf_counter_ns() if nowNs is None else int(nowNs)
         with self._lock:
             if self.captureState != CaptureState.CAPTURING:
                 return
+            if bool(getattr(skeleton, "pause_tracking", False)):
+                self.onTrackingPausedOrHmdOutage()
+                return
             head, t11, req = _skel_11_trackers(skeleton)
+            htk = int(getattr(head, "last_data_tick_ns", 0)) if head is not None else 0
             if (
                 head is None
                 or not (getattr(head, "send_data", False) and getattr(head, "has_pos", False) and getattr(head, "has_rot", False))
-                or any(x is None for x in req)
+                or (htk > 0 and (now_ns - htk) * 1e-6 > 100.0)
             ):
+                self.onTrackingPausedOrHmdOutage()
                 return
-            if hasattr(head, "get_adjusted_rot"):
-                head.get_adjusted_rot()
+            hp = getattr(head, "pos", None)
+            hq = head.get_adjusted_rot() if hasattr(head, "get_adjusted_rot") else getattr(head, "rot", None)
+            if (
+                hp is None
+                or hq is None
+                or (not (math.isfinite(float(hp[0])) and math.isfinite(float(hp[1])) and math.isfinite(float(hp[2]))))
+                or (not (math.isfinite(float(hq[0])) and math.isfinite(float(hq[1])) and math.isfinite(float(hq[2])) and math.isfinite(float(hq[3]))))
+                or (float(hq[0]) * float(hq[0]) + float(hq[1]) * float(hq[1]) + float(hq[2]) * float(hq[2]) + float(hq[3]) * float(hq[3]) <= 1e-24)
+            ):
+                self.onTrackingPausedOrHmdOutage()
+                return
+            if any(x is None for x in req):
+                return
             self.captureHelper.hand_cache.resolve(skeleton, now_ns)
             for _ht in (self.captureHelper.hand_cache.resolved_l, self.captureHelper.hand_cache.resolved_r):
                 if _ht is not None and getattr(_ht, "has_rot", False) and hasattr(_ht, "get_adjusted_rot"):
@@ -757,6 +787,9 @@ class PhysicsProportionsCalibrator:
         uNomPriors: Optional[Sequence[np.ndarray]] = None,
         usingLearnedU: bool = False,
         blindUnassignedMode: bool = False,
+        priorValidMask: int = 0,
+        priorRRightOld: Optional[np.ndarray] = None,
+        priorHasMnt: Optional[np.ndarray] = None,
     ) -> CalibrationProposal:
         with self._lock:
             if self.captureState != CaptureState.CAPTURING:
@@ -794,6 +827,9 @@ class PhysicsProportionsCalibrator:
                 blind_unassigned_mode=bool(blindUnassignedMode),
                 slot_mapping=None,
                 slot_mountable_flags=mount_copy,
+                prior_valid_mask=int(priorValidMask),
+                prior_r_right_old=priorRRightOld,
+                prior_has_mnt=priorHasMnt,
             )
 
     def solveFromCanonicalArrays(
@@ -831,6 +867,9 @@ class PhysicsProportionsCalibrator:
         isImuFlags: Optional[np.ndarray] = None,
         hasAccelerationFlags: Optional[np.ndarray] = None,
         blindUnassignedMode: bool = False,
+        priorValidMask: int = 0,
+        priorRRightOld: Optional[np.ndarray] = None,
+        priorHasMnt: Optional[np.ndarray] = None,
     ) -> CalibrationProposal:
         with self._lock:
             n = int(nFrames)
@@ -897,6 +936,9 @@ class PhysicsProportionsCalibrator:
                 blind_unassigned_mode=bool(blindUnassignedMode),
                 slot_mapping=sm_i32,
                 slot_mountable_flags=imu_b,
+                prior_valid_mask=int(priorValidMask),
+                prior_r_right_old=priorRRightOld,
+                prior_has_mnt=priorHasMnt,
             )
 
     def _solve_from_capture_input(
@@ -915,6 +957,9 @@ class PhysicsProportionsCalibrator:
         blind_unassigned_mode: bool,
         slot_mapping: Optional[np.ndarray],
         slot_mountable_flags: Optional[np.ndarray],
+        prior_valid_mask: int = 0,
+        prior_r_right_old: Optional[np.ndarray] = None,
+        prior_has_mnt: Optional[np.ndarray] = None,
     ) -> CalibrationProposal:
         from shark_py.shark.calib_mounting import (
             ContinuousMountingCalibrator,
@@ -980,7 +1025,23 @@ class PhysicsProportionsCalibrator:
                 hand_offset_y=hand_off_y,
                 hand_offset_z=hand_off_z,
             )
-            res = UnifiedCalibrationSolver.solve(cap_input, solve_cfg)
+            eff_prior_mask = (
+                int(prior_valid_mask)
+                if prior_valid_mask != 0
+                else (
+                    ContinuousMountingCalibrator._compute_prior_valid_mask(u_arr)
+                    if (bool(using_learned_u) and u_arr is not None)
+                    else 0
+                )
+            )
+            res, fit_report = UnifiedCalibrationSolver.solve_with_strap_fit(
+                cap_input,
+                solve_cfg,
+                prior_u_in_bnew=u_arr if eff_prior_mask != 0 else None,
+                prior_valid_mask=eff_prior_mask,
+                prior_r_right_old=prior_r_right_old,
+                prior_has_mnt=prior_has_mnt,
+            )
             cap_input = None  # type: ignore[assignment]
             if not res.solved:
                 solved_cleanly = True
@@ -1134,6 +1195,10 @@ class PhysicsProportionsCalibrator:
                 accelPolarityFaults=pol_diags,
                 rawSlotForCanonical=raw_slot_map,
                 stanceDyRad=np.array(res.stance_dy_rad[: self.NUM_TRACKERS], dtype=np.float64, copy=True),
+                strapFitStatus=np.asarray(fit_report.status_code, dtype=np.int32).copy(),
+                strapVerifiedMask=int(fit_report.verified_mask),
+                strapShiftedMask=int(fit_report.shifted_mask),
+                strapFitReport=fit_report,
             )
 
             bone_gamma_map = {self.BONE_KEYS_13[j]: float(res.bone_gamma[j]) for j in range(NUM_BONES)}
@@ -1210,8 +1275,12 @@ class PhysicsProportionsCalibrator:
                 swapCount=len(sw_cands),
                 defaultApplySwaps=sw_def,
                 accelPolarityQuarantinedMask=int(res.accel_polarity_quarantined_mask),
+                strapVerifiedMask=int(fit_report.verified_mask),
+                strapShiftedMask=int(fit_report.shifted_mask),
+                strapFitReport=fit_report,
             )
             self._pendingMountingOutcome = mount_outcome
+            self._lastMountOutcomeForMerge = mount_outcome
             self._lastCanonicalStrapWarmStart = res.strap_warm_start
             self._lastCanonicalStrapGamma = np.array(res.strap_gamma, dtype=np.float64, copy=True)
             self._lastRawSlotForCanonical = raw_slot_map
@@ -1227,6 +1296,7 @@ class PhysicsProportionsCalibrator:
                 self.lastError = self.lastError or "Proportions calibration failed unexpectedly."
                 self.lastProposal = None
                 self._pendingMountingOutcome = None
+                self._lastMountOutcomeForMerge = None
                 self._lastCanonicalStrapWarmStart = None
                 self._lastCanonicalStrapGamma = None
                 self._lastRawSlotForCanonical = np.arange(self.MAX_SLOTS, dtype=np.int32)
@@ -1297,6 +1367,12 @@ class PhysicsProportionsCalibrator:
             return 0
 
     get_last_accel_polarity_quarantined_mask = getLastAccelPolarityQuarantinedMask
+
+    def getLastMountingOutcomeForMerge(self) -> Any:
+        with self._lock:
+            return self._lastMountOutcomeForMerge
+
+    get_last_mounting_outcome_for_merge = getLastMountingOutcomeForMerge
 
     def applyLastProposal(
         self,
@@ -1422,6 +1498,7 @@ class PhysicsProportionsCalibrator:
             self.lastError = reason
             self.lastProposal = None
             self._pendingMountingOutcome = None
+            self._lastMountOutcomeForMerge = None
             self._lastCanonicalStrapWarmStart = None
             self._lastCanonicalStrapGamma = None
             self._lastRawSlotForCanonical = np.arange(self.MAX_SLOTS, dtype=np.int32)

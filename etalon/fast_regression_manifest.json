@@ -6,7 +6,7 @@
     "n_fast_regression_slices": 11,
     "n_fast_slices_with_ref_npz": 0,
     "total_fast_slice_duration_min": 41.7,
-    "n_calibration_captures": 3,
+    "n_calibration_captures": 4,
     "artifacts_covered": [
       "(a)",
       "(b)",
@@ -327,6 +327,24 @@
       ],
       "expected_behavior": "Cold unmounted First-Time Setup (91.6 s). FTS solves 9/9 mount + 8/8 green straps; ContinuousMount baseline shows mild R_UA=-5.464 deg.",
       "pass_gate": "FTS ok==True, mounting_applied==9, post_est_n_green==8, floor_mismatch_detected==False; ContinuousMount max_arm_end_drift_deg <= 5.0"
+    },
+    {
+      "id": "autocalib_setup_2026-12-09_040238",
+      "file": "sessions_highrate/autocalib_setup_2026-12-09_040238.slimebin",
+      "calibrator": "FirstTimeSetupCalibrator + PhysicsProportionsCalibrator",
+      "include_hands": true,
+      "hands_have_rot": true,
+      "frames": 16739,
+      "duration_s": 103.87,
+      "size_bytes": 12989496,
+      "sha256_prefix": "491385d5cfac",
+      "artifact_ids": [
+        "good_proportions",
+        "curved_spine_r4",
+        "k_sta_deltoid"
+      ],
+      "expected_behavior": "Clean 9T + Quest Pro controller First-Time Setup capture (103.87 s, 0 drops/freezes/resets, zero-floor-offset control with deep floor touches, ski poses, bent-elbow curls, torso hula, walk, and high knee raises).",
+      "pass_gate": "ok==True, mounting_applied==9, arms_solved==True, floor_mismatch_detected==False, arm_rms_cm <= 2.0, 159.6 <= eye_height_cm <= 164.5"
     }
   ]
 }

@@ -324,10 +324,16 @@ def prep_ctrl_pos(
         else:
             run_freeze = 0
         frozen = run_freeze >= 3
+        if run_freeze == 3:
+            fb_lo = u - 2
+            if fb_lo < 0:
+                fb_lo = 0
+            for fb in range(fb_lo, u):
+                valid_u[fb] = False
         jump = False
         if last_good_u >= 0:
             dt_good = t_u[u] - t_u[last_good_u]
-            if 0.0 < dt_good <= 0.30:
+            if dt_good > 0.0:
                 gx = work3_a[u, 0] - work3_a[last_good_u, 0]
                 gy = work3_a[u, 1] - work3_a[last_good_u, 1]
                 gz = work3_a[u, 2] - work3_a[last_good_u, 2]
@@ -389,7 +395,8 @@ def prep_ctrl_pos(
     if pad_samples < 3:
         pad_samples = 3
     for u in range(n_u):
-        if jump_u[u] and (not filt_valid_u[u]):
+        is_edge = u > 0 and (filt_valid_u[u] != filt_valid_u[u - 1])
+        if (jump_u[u] and (not filt_valid_u[u])) or is_edge:
             lo = u - pad_samples
             if lo < 0:
                 lo = 0
@@ -545,6 +552,7 @@ def prep_ctrl_rot(
 @njit(nogil=True, cache=True)
 def bin_and_despike_accel(
     a_raw: np.ndarray,
+    valid_mat: np.ndarray,
     bi: int,
     bin_start: np.ndarray,
     bin_end: np.ndarray,
@@ -569,6 +577,8 @@ def bin_and_despike_accel(
         sx_c = sy_c = sz_c = 0.0
         n_clamped = 0
         for ri in range(b0, b1):
+            if not valid_mat[ri, bi]:
+                continue
             ax = a_raw[ri, bi, 0]
             ay = a_raw[ri, bi, 1]
             az = a_raw[ri, bi, 2]

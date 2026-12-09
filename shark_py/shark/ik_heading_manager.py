@@ -548,16 +548,17 @@ class IkHeadingManager:
         hmd_stab = bool(self.hmd_recenter_guard.is_stabilizing)
         self.auto_heading.on_hmd_stabilizing(hmd_stab)
         self.bg_ref.setHmdStabilizingState(hmd_stab)
+        hd = self.skeleton.head_tracker
+        hmd_live_ok = bool(
+            (not hmd_stab)
+            and hd is not None
+            and hd.send_data
+            and hd.has_pos
+            and hd.has_rot
+            and (hd.last_data_tick_ns <= 0 or (now - hd.last_data_tick_ns) * 1e-6 <= 100.0)
+        )
         if bool(self.mounting.is_active):
-            hd = self.skeleton.head_tracker
-            if (
-                (not hmd_stab)
-                and hd is not None
-                and hd.send_data
-                and hd.has_pos
-                and hd.has_rot
-                and (hd.last_data_tick_ns <= 0 or (now - hd.last_data_tick_ns) * 1e-6 <= 100.0)
-            ):
+            if hmd_live_ok:
                 self.mounting.tick_from_skeleton(self.skeleton, now)
             else:
                 self.mounting.on_tracking_paused_or_hmd_outage()
@@ -622,10 +623,16 @@ class IkHeadingManager:
                         if acq:
                             self._last_swap_ns = now
                             self._dispatch_swap_eval(now * 1e-9, self._floor_level())
-        if self.proportions.captureState == prop_cap and not hmd_stab:
-            self.proportions.capture_tick_from_skeleton(self.skeleton, now)
-        if setup_cap and not hmd_stab:
-            self.first_time_setup.capture_tick_from_skeleton(self.skeleton, now)
+        if self.proportions.captureState == prop_cap:
+            if hmd_live_ok:
+                self.proportions.capture_tick_from_skeleton(self.skeleton, now)
+            else:
+                self.proportions.on_tracking_paused_or_hmd_outage()
+        if setup_cap:
+            if hmd_live_ok:
+                self.first_time_setup.capture_tick_from_skeleton(self.skeleton, now)
+            else:
+                self.first_time_setup.on_tracking_paused_or_hmd_outage()
 
     def _dispatch_swap_eval(self, eval_s: float, floor_y: float) -> None:
         def _task() -> None:
@@ -792,6 +799,8 @@ class IkHeadingManager:
             self.high_disturbance.reset()
             self.accel_polarity.on_pause_tracking()
             self.mounting.on_tracking_paused_or_hmd_outage()
+            self.proportions.on_tracking_paused_or_hmd_outage()
+            self.first_time_setup.on_tracking_paused_or_hmd_outage()
         self.live_swap.set_paused_for_tracking(bool(paused))
         self.auto_heading.set_paused_for_tracking(bool(paused))
         self.bg_ref.set_paused_for_tracking(bool(paused))
@@ -809,6 +818,8 @@ class IkHeadingManager:
         self.live_swap.on_unpause_tracking()
         self.online_mounting.on_recenter_shift()
         self.mounting.on_tracking_paused_or_hmd_outage()
+        self.proportions.on_tracking_paused_or_hmd_outage()
+        self.first_time_setup.on_tracking_paused_or_hmd_outage()
 
     def set_paused_for_auto_bone(self, paused: bool) -> None:
         self._paused_autobone = bool(paused)
@@ -972,9 +983,20 @@ class IkHeadingManager:
             self._start_calib_rec("proportions")
         elif act == "stop":
             self._stop_calib_rec()
-            u_nom, use_l = self._build_otpe_u_nom_priors()
+            from shark_py.shark.calib_mounting import ContinuousMountingCalibrator
+            u_nom, use_l, prior_vmask, prior_r_old, prior_has_mnt = (
+                ContinuousMountingCalibrator.extract_otpe_prior_context(self.otpe)
+            )
             try:
-                self.proportions.stop_and_solve(self.skeleton, yFloorM=0.0, uNomPriors=u_nom, usingLearnedU=use_l)
+                self.proportions.stop_and_solve(
+                    self.skeleton,
+                    yFloorM=0.0,
+                    uNomPriors=u_nom,
+                    usingLearnedU=use_l,
+                    priorValidMask=prior_vmask,
+                    priorRRightOld=prior_r_old,
+                    priorHasMnt=prior_has_mnt,
+                )
             finally:
                 self.set_paused_for_auto_bone(False)
         elif act == "cancel":
@@ -995,7 +1017,14 @@ class IkHeadingManager:
                 self.otpe.set_nominal_priors_from_skeleton(self.skeleton)
                 self.bg_ref.setBoneOffsetsFromSkeleton(self.skeleton)
                 if apply_mounting and had_mount:
-                    if (warm_start is not None and len(warm_start) > 0) or strap_gamma is not None:
+                    mnt_out = self.proportions.get_last_mounting_outcome_for_merge()
+                    if mnt_out is not None:
+                        from shark_py.shark.calib_mounting import ContinuousMountingCalibrator
+                        ContinuousMountingCalibrator.merge_otpe_warm_start_from_outcome(
+                            self.otpe, self.skeleton, mnt_out, warm_start, do_swaps,
+                            preserve_cold_warm_start=True,
+                        )
+                    elif (warm_start is not None and len(warm_start) > 0) or strap_gamma is not None:
                         if strap_gamma is not None:
                             keep_mask = None
                             if raw_slot_map is not None:

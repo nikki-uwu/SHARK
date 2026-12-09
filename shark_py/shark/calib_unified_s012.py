@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 from numba import njit
 
+from shark_py.shark.analytical_smooth_spine import compute_raw_deltas_rad_njit
 from shark_py.shark.blind_tracker_auto_id import SwapCandidate
 from shark_py.shark.calib_unified_s012_kernels import (
     bin_and_despike_accel,
@@ -69,6 +70,7 @@ from shark_py.shark.calib_unified_types import (
     maybe_yield as _maybe_yield,
     quats_to_mats,
     rot_y_batch,
+    so3_exp_batch,
     so3_log_batch,
     tridiag_varpro_eval_cost_xz,
     tridiag_varpro_factor,
@@ -577,6 +579,32 @@ def _build_conn_matrix(cap: CaptureInput, n_raw: int, k_slots: int) -> np.ndarra
     return np.ones((n_raw, k_slots), dtype=np.bool_)
 
 
+def _build_fresh_matrix(
+    cap: CaptureInput,
+    n_raw: int,
+    k_slots: int,
+    conn_mat: np.ndarray,
+) -> np.ndarray:
+    """Build per-frame freshness mask intersected with connectivity, guarding all-False synthetic inputs."""
+    fresh_mat: np.ndarray | None = None
+    if cap.fresh_mask is not None:
+        fm = np.ascontiguousarray(cap.fresh_mask, dtype=np.int64).ravel()[:n_raw]
+        bits = (1 << np.arange(k_slots, dtype=np.int64))[None, :]
+        fresh_mat = np.ascontiguousarray((fm[:, None] & bits) != 0, dtype=np.bool_)
+    elif cap.fresh_per_slot is not None:
+        fp = np.ascontiguousarray(cap.fresh_per_slot, dtype=np.bool_)
+        if fp.ndim == 1:
+            fp = fp[: n_raw * k_slots].reshape((n_raw, k_slots))
+        else:
+            fp = fp[:n_raw, :k_slots]
+        fresh_mat = np.ascontiguousarray(fp, dtype=np.bool_)
+    if fresh_mat is None:
+        return conn_mat
+    if bool(np.any(conn_mat)) and (not bool(np.any(fresh_mat))):
+        return conn_mat
+    return np.ascontiguousarray(conn_mat & fresh_mat, dtype=np.bool_)
+
+
 def _normalize_hand_pos(arr: np.ndarray | None, n_raw: int) -> np.ndarray | None:
     if arr is None:
         return None
@@ -621,6 +649,7 @@ def preprocess_capture(cap: CaptureInput, cfg: SolveConfig) -> PreprocessedCaptu
         q_raw = xyzw_to_wxyz(q_raw)
     a_raw = np.ascontiguousarray(cap.a_raw, dtype=np.float64).ravel()[: n_raw * k_slots * 3].reshape((n_raw, k_slots, 3))
     conn_mat = _build_conn_matrix(cap, n_raw, k_slots)
+    valid_mat = _build_fresh_matrix(cap, n_raw, k_slots, conn_mat)
 
     fs_work = min(50.0, max(20.0, float(cfg.fs_work)))
     dt = 1.0 / fs_work
@@ -641,7 +670,7 @@ def preprocess_capture(cap: CaptureInput, cfg: SolveConfig) -> PreprocessedCaptu
         can_slot = int(slot_mapping[bi]) if (slot_mapping is not None and bi < slot_mapping.size) else bi
         if can_slot < 0 or can_slot >= MAX_BODY_SLOTS or raw_idx_for_slot[can_slot] >= 0:
             continue
-        conn_cnt = int(np.count_nonzero(conn_mat[near_idx, bi]))
+        conn_cnt = int(np.count_nonzero(valid_mat[near_idx, bi]))
         if float(conn_cnt) / float(n_u) > 0.5:
             raw_idx_for_slot[can_slot] = bi
             imu_flag = bool(is_imu_in[bi]) if (is_imu_in is not None and bi < is_imu_in.size) else True
@@ -822,7 +851,7 @@ def preprocess_capture(cap: CaptureInput, cfg: SolveConfig) -> PreprocessedCaptu
         _maybe_yield(cfg.pacer)
         bi = int(raw_idx_for_slot[k_i])
         _prep_slot_quat(
-            q_raw, conn_mat, bi, near_idx, gap_ok, uninit_imu_mask, had_global_uninit, work4_a, ok_u, q_ok_u
+            q_raw, valid_mat, bi, near_idx, gap_ok, uninit_imu_mask, had_global_uninit, work4_a, ok_u, q_ok_u
         )
         zero_phase_filter_chunks(work4_a, n_u, 4, t_u, q_ok_u, tau_s, work4_b)
         _renorm_quats_inplace(work4_b)
@@ -837,7 +866,7 @@ def preprocess_capture(cap: CaptureInput, cfg: SolveConfig) -> PreprocessedCaptu
         alpha_filt[k_i] = copy_trim(work3_c)
 
         if slot_has_accel[k_i]:
-            rms_a = bin_and_despike_accel(a_raw, bi, bin_start, bin_end, ok_u, work3_a)
+            rms_a = bin_and_despike_accel(a_raw, valid_mat, bi, bin_start, bin_end, ok_u, work3_a)
             if rms_a < 0.01:
                 slot_has_accel[k_i] = False
                 a_filt[k_i] = None
@@ -3050,6 +3079,16 @@ def build_chain_coresets(
     head_ep = np.ascontiguousarray(head_ep_all[head_idx], dtype=np.int32)
     p_hmd_head = np.ascontiguousarray(proc.hmd_pos[head_idx], dtype=np.float64)
     r_hmd_head = np.ascontiguousarray(quats_to_mats(proc.hmd_quat[head_idx]).reshape(m_head, 9), dtype=np.float64)
+    head_t = np.ascontiguousarray(proc.t_sec[head_idx], dtype=np.float64)
+    has_rt_head = np.zeros(MAX_BODY_SLOTS, dtype=np.bool_)
+    rt_head = np.zeros((MAX_BODY_SLOTS, m_head, 9), dtype=np.float64)
+    if m_head > 0:
+        for k in (SLOT_HIP, SLOT_WAIST, SLOT_CHEST):
+            if k in active_set and proc.q_filt[k] is not None:
+                rt_head[k] = _mm_tb_batch(
+                    quats_to_mats(proc.q_filt[k][head_idx]), stand.r_raw0[k].reshape(1, 3, 3)
+                ).reshape(m_head, 9)
+                has_rt_head[k] = True
 
     # 3. Independent arm coresets
     arms: list[ArmCoresetData] = []
@@ -3100,6 +3139,24 @@ def build_chain_coresets(
         p_hand_a = np.ascontiguousarray(cp[a_idx], dtype=np.float64)
         rt_ch_a = np.ascontiguousarray(_mm_tb_batch(r_ch_mats[a_idx], r0c[None, :, :]).reshape(ma, 9), dtype=np.float64)
         rt_ua_a = np.ascontiguousarray(_mm_tb_batch(r_ua_m[a_idx], r0u[None, :, :]).reshape(ma, 9), dtype=np.float64)
+        has_rt_hip_a = bool(SLOT_HIP in active_set and proc.q_filt[SLOT_HIP] is not None)
+        rt_hip_a = (
+            np.ascontiguousarray(
+                _mm_tb_batch(quats_to_mats(proc.q_filt[SLOT_HIP][a_idx]), stand.r_raw0[SLOT_HIP].reshape(1, 3, 3)).reshape(ma, 9),
+                dtype=np.float64,
+            )
+            if has_rt_hip_a
+            else None
+        )
+        has_rt_wa_a = bool(SLOT_WAIST in active_set and proc.q_filt[SLOT_WAIST] is not None)
+        rt_wa_a = (
+            np.ascontiguousarray(
+                _mm_tb_batch(quats_to_mats(proc.q_filt[SLOT_WAIST][a_idx]), stand.r_raw0[SLOT_WAIST].reshape(1, 3, 3)).reshape(ma, 9),
+                dtype=np.float64,
+            )
+            if has_rt_wa_a
+            else None
+        )
 
         rot_usable = bool(proc.has_hand_rot_input and proc.ctrl_rot_usable[side_idx] and proc.ctrl_rot[side_idx] is not None)
         r_hand_a: np.ndarray | None = None
@@ -3133,6 +3190,12 @@ def build_chain_coresets(
                 need_reset=nr_a,
                 hand_rot_usable=rot_usable,
                 uses_wrist_pos=False,
+                arm_idx=np.ascontiguousarray(a_idx, dtype=np.int32),
+                has_rt_hip=has_rt_hip_a,
+                rt_hip=rt_hip_a,
+                has_rt_wa=has_rt_wa_a,
+                rt_wa=rt_wa_a,
+                damper_gain=np.ones(ma, dtype=np.float64),
             )
         )
 
@@ -3244,6 +3307,9 @@ def build_chain_coresets(
         tilt_sign_cancelled=tilt_sign_cancelled,
         walk_fwd_samples=walk_fwd_samples,
         robust_psi_body0_for_chest=None,
+        head_t=head_t,
+        has_rt_head=has_rt_head,
+        rt_head=rt_head,
     )
 
 
@@ -3878,6 +3944,14 @@ def compute_knee_flexion_damper_gain(
         idx = int(coresets.lower_idx[m])
         g = float(smooth_damper[idx]) if 0 <= idx < n_full else 1.0
         lower_damper_gain[m] = min(1.0, max(g_min, g)) if math.isfinite(g) else 1.0
+    for ad in coresets.arms:
+        if ad.arm_idx is not None and ad.m > 0:
+            dg_a = np.ones(ad.m, dtype=np.float64)
+            for m in range(ad.m):
+                idx = int(ad.arm_idx[m])
+                g = float(smooth_damper[idx]) if 0 <= idx < n_full else 1.0
+                dg_a[m] = min(1.0, max(g_min, g)) if math.isfinite(g) else 1.0
+            ad.damper_gain = dg_a
     return lower_damper_gain
 
 
@@ -4285,14 +4359,53 @@ def _precompute_arm_shoulder(
     w_sh_n: float,
     ry_ch_l: np.ndarray,
     ry_ch_r: np.ndarray,
+    ad: ArmCoresetData | None = None,
+    s1_init: Stage1AzimuthResult | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     r_ch_a = _mm_batch(_mm_batch(ry_ch_l.reshape(1, 3, 3), rt_ch.reshape(-1, 3, 3)), ry_ch_r.reshape(1, 3, 3))
-    v_neck = _mv_batch(r_hmd.reshape(-1, 3, 3), np.array((0.0, -l_neck_n, l_head_n), dtype=np.float64)[None, :])
-    p_neck = p_hmd + v_neck
+    rh_m = r_hmd.reshape(-1, 3, 3)
+    ma = rh_m.shape[0]
+    if ad is not None and ad.has_rt_hip and ad.rt_hip is not None and s1_init is not None and ma > 0:
+        psi0 = float(s1_init.psi_body0)
+        phi_hp = float(s1_init.phi_init[SLOT_HIP])
+        ry_hp_l, ry_hp_r = np.empty(9, dtype=np.float64), np.empty(9, dtype=np.float64)
+        rot_y_mat3(phi_hp, ry_hp_l, 0)
+        rot_y_mat3(psi0 - phi_hp, ry_hp_r, 0)
+        r_hp_a = _mm_batch(_mm_batch(ry_hp_l.reshape(1, 3, 3), ad.rt_hip.reshape(-1, 3, 3)), ry_hp_r.reshape(1, 3, 3))
+        if ad.has_rt_wa and ad.rt_wa is not None:
+            phi_wa = float(s1_init.phi_init[SLOT_WAIST])
+            ry_wa_l, ry_wa_r = np.empty(9, dtype=np.float64), np.empty(9, dtype=np.float64)
+            rot_y_mat3(phi_wa, ry_wa_l, 0)
+            rot_y_mat3(psi0 - phi_wa, ry_wa_r, 0)
+            r_wa_a = _mm_batch(_mm_batch(ry_wa_l.reshape(1, 3, 3), ad.rt_wa.reshape(-1, 3, 3)), ry_wa_r.reshape(1, 3, 3))
+        else:
+            r_rel = np.einsum("nji,njk->nik", r_hp_a, r_ch_a)
+            r_wa_a = np.einsum("nij,njk->nik", r_hp_a, so3_exp_batch(0.68 * so3_log_batch(r_rel)))
+        dg_arr = ad.damper_gain if (ad.damper_gain is not None and ad.damper_gain.size == ma) else np.ones(ma, dtype=np.float64)
+        rh9 = np.empty(9, dtype=np.float64)
+        rsl63 = np.zeros(63, dtype=np.float64)
+        out4 = np.empty(4, dtype=np.float64)
+        p_neck = np.empty((ma, 3), dtype=np.float64)
+        col1 = np.empty((ma, 3), dtype=np.float64)
+        for m in range(ma):
+            rh9[:] = rh_m[m].ravel()
+            rsl63[0:9] = r_hp_a[m].ravel()
+            rsl63[9:18] = r_wa_a[m].ravel()
+            rsl63[18:27] = r_ch_a[m].ravel()
+            compute_raw_deltas_rad_njit(rh9, rsl63, out4)
+            dg = float(dg_arr[m])
+            dn, dc = float(out4[0]) * dg, float(out4[2]) * dg
+            cn, sn, cc, sc = math.cos(dn), math.sin(dn), math.cos(dc), math.sin(dc)
+            nk_y = rh_m[m, :, 1] * cn + rh_m[m, :, 2] * sn
+            p_neck[m] = p_hmd[m] + l_head_n * rh_m[m, :, 2] - l_neck_n * nk_y
+            col1[m] = r_ch_a[m, :, 1] * cc + r_ch_a[m, :, 2] * sc
+    else:
+        v_neck = _mv_batch(rh_m, np.array((0.0, -l_neck_n, l_head_n), dtype=np.float64)[None, :])
+        p_neck = p_hmd + v_neck
+        col1 = r_ch_a[:, :, 1]
     hw = 0.5 * sign * w_sh_n
     hs = 0.5 * sign
     col0 = r_ch_a[:, :, 0]
-    col1 = r_ch_a[:, :, 1]
     p_sh0 = np.ascontiguousarray(p_neck + hw * col0, dtype=np.float64)
     r_ch_y = np.ascontiguousarray(col1, dtype=np.float64)
     r_ch_x = np.ascontiguousarray(hs * col0, dtype=np.float64)
@@ -4599,7 +4712,8 @@ def resolve_arm_wrist_targets(
         s1_phi_per: list[float] = []
         for ad in group:
             p_sh0, r_ch_y, r_ch_x = _precompute_arm_shoulder(
-                ad.p_hmd, ad.r_hmd, ad.rt_ch, ad.sign, l_neck_n, l_head_n, w_sh_n, ry_ch_l, ry_ch_r
+                ad.p_hmd, ad.r_hmd, ad.rt_ch, ad.sign, l_neck_n, l_head_n, w_sh_n, ry_ch_l, ry_ch_r,
+                ad=ad, s1_init=s1_init,
             )
             p_sh0_per.append(p_sh0)
             r_ch_y_per.append(r_ch_y)

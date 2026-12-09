@@ -49,6 +49,8 @@ from shark_py.shark.calib_unified_types import (
     PRIOR_W_HIP_RATIO,
     PRIOR_W_HIP_SIGMA,
     PRIOR_W_SH_RATIO,
+    ARM_KSTA_PRIOR_MU,
+    ARM_KSTA_PRIOR_SIG,
     PRIOR_W_SH_SIGMA,
     SLOT_CHEST,
     SLOT_HIP,
@@ -110,6 +112,7 @@ class MapLayout(NamedTuple):
     idx_floor: int
     idx_psi0: int
     idx_w6t: int
+    idx_arm_ksta: int
     phi_start: int
     dy_start: int
     dxz_start: int
@@ -146,6 +149,9 @@ class MapData(NamedTuple):
     r_hmd_head: np.ndarray  # (m_h, 3, 3)
     head_ep_offsets: np.ndarray  # (n_ep + 1,) int32
     head_ep_indices: np.ndarray  # (m_h,) int32
+    has_rt_head: np.ndarray  # (11,) bool
+    rt_head: np.ndarray  # (11, m_h, 3, 3)
+    b_h: np.ndarray  # (m_h, n_free_k)
     lower_t: np.ndarray  # (m_l,)
     sqrt_lower_w: np.ndarray  # (m_l,)
     sqrt_w_sp_l: np.ndarray  # (m_l,)
@@ -171,6 +177,11 @@ class MapData(NamedTuple):
     arm_p_hand: np.ndarray  # (tot_arm, 3)
     arm_rt_ch: np.ndarray  # (tot_arm, 3, 3)
     arm_rt_ua: np.ndarray  # (tot_arm, 3, 3)
+    arm_has_hip: np.ndarray  # (n_arms,) bool
+    arm_has_wa: np.ndarray  # (n_arms,) bool
+    arm_rt_hip: np.ndarray  # (tot_arm, 3, 3)
+    arm_rt_wa: np.ndarray  # (tot_arm, 3, 3)
+    arm_damper_gain: np.ndarray  # (tot_arm,)
     arm_b: np.ndarray  # (tot_arm, n_free_k)
     arm_sqrt_w: np.ndarray  # (tot_arm,)
     inv_sig_arm_dist: np.ndarray  # (n_arms,)
@@ -248,6 +259,7 @@ class FrozenWeights(NamedTuple):
     inv_sig_r6tw: np.ndarray  # (2, m_l)
     sw_ank: np.ndarray  # (2, m_l)
     arm_w_bend: np.ndarray  # (tot_arm,)
+    p_c7_head: np.ndarray  # (m_h, 3)
 
 
 # ---------------------------------------------------------------------------
@@ -398,6 +410,53 @@ def update_frozen_weights(
     ry33 = ry9.reshape((3, 3))
 
     if not arms_only:
+        m_h = lay.m_h
+        if m_h > 0:
+            for m in range(m_h):
+                fw.p_c7_head[m, 0] = 0.0
+                fw.p_c7_head[m, 1] = 0.0
+                fw.p_c7_head[m, 2] = 0.0
+            i_ch_h = lay.slot_pos[SLOT_CHEST]
+            if i_ch_h >= 0 and dat.has_rt_head[SLOT_CHEST]:
+                b_h_vec = x_src if lay.solve_bones else pri.bones_fixed_vec
+                l_ch_tot_h = 0.6154 * b_h_vec[2] + b_h_vec[3]
+                l_wa_h = 0.3846 * b_h_vec[2] - b_h_vec[3]
+                l_hip_h = b_h_vec[4]
+                w6t_h = x_src[lay.idx_w6t]
+                r_wh = np.empty((3, m_h, 3, 3), np.float64)
+                dpsi_h = np.empty(m_h, np.float64)
+                for sl_h in range(3):
+                    i_sl_h = lay.slot_pos[sl_h]
+                    if i_sl_h < 0 or (not dat.has_rt_head[sl_h]):
+                        continue
+                    _eval_drift(lay, i_sl_h, dat.b_h, 0, m_h, x_src, dpsi_h)
+                    phi_h = x_src[lay.phi_start + i_sl_h]
+                    rt_sh = dat.rt_head[sl_h]
+                    rr_sh = r_right[i_sl_h]
+                    for m in range(m_h):
+                        _world_rot_into(rt_sh[m], rr_sh, phi_h - dpsi_h[m], m_tmp, ry9, ry33, r_wh[sl_h, m])
+                has_hp_h = lay.slot_pos[SLOT_HIP] >= 0 and dat.has_rt_head[SLOT_HIP]
+                has_wa_h = lay.has_waist and lay.slot_pos[SLOT_WAIST] >= 0 and dat.has_rt_head[SLOT_WAIST]
+                sw9_h = np.empty(9, np.float64)
+                sw33_h = sw9_h.reshape((3, 3))
+                sw3_h = np.empty(3, np.float64)
+                wa_m_h = np.empty((3, 3), np.float64)
+                for m in range(m_h):
+                    cx = l_ch_tot_h * r_wh[SLOT_CHEST, m, 0, 1]
+                    cy = l_ch_tot_h * r_wh[SLOT_CHEST, m, 1, 1]
+                    cz = l_ch_tot_h * r_wh[SLOT_CHEST, m, 2, 1]
+                    if has_hp_h:
+                        if has_wa_h:
+                            wx_h, wy_h, wz_h = r_wh[SLOT_WAIST, m, 0, 1], r_wh[SLOT_WAIST, m, 1, 1], r_wh[SLOT_WAIST, m, 2, 1]
+                        else:
+                            _slerp_mat3_into(r_wh[SLOT_HIP, m], r_wh[SLOT_CHEST, m], w6t_h, wa_m_h, sw9_h, sw33_h, sw3_h)
+                            wx_h, wy_h, wz_h = wa_m_h[0, 1], wa_m_h[1, 1], wa_m_h[2, 1]
+                        cx += l_wa_h * wx_h + l_hip_h * r_wh[SLOT_HIP, m, 0, 1]
+                        cy += l_wa_h * wy_h + l_hip_h * r_wh[SLOT_HIP, m, 1, 1]
+                        cz += l_wa_h * wz_h + l_hip_h * r_wh[SLOT_HIP, m, 2, 1]
+                    fw.p_c7_head[m, 0] = cx
+                    fw.p_c7_head[m, 1] = cy
+                    fw.p_c7_head[m, 2] = cz
         i_hp = lay.slot_pos[SLOT_HIP]
         if (not update_r3_roll) or (not dat.has_rt_lower[SLOT_HIP]) or i_hp < 0 or m_l <= 0:
             for m in range(m_l):
@@ -509,6 +568,19 @@ def update_frozen_weights(
         l_ua = b[11]
         phi_ch = x_src[lay.phi_start + i_ch]
         rr_ch = r_right[i_ch]
+        i_hp_a = lay.slot_pos[SLOT_HIP]
+        i_wa_a = lay.slot_pos[SLOT_WAIST]
+        w6t_a = x_src[lay.idx_w6t]
+        k_sta_w = x_src[lay.idx_arm_ksta] if lay.idx_arm_ksta >= 0 else 1.0
+        r_hp_m = np.empty((3, 3), np.float64)
+        r_wa_m = np.empty((3, 3), np.float64)
+        r_ua_m = np.empty((3, 3), np.float64)
+        rh9_a = np.empty(9, np.float64)
+        rsl63_a = np.zeros(63, np.float64)
+        sp4_a = np.empty(4, np.float64)
+        sw9_a = np.empty(9, np.float64)
+        sw33_a = sw9_a.reshape((3, 3))
+        sw3_a = np.empty(3, np.float64)
         for a_idx in range(lay.n_arms):
             s0 = dat.arm_offsets[a_idx]
             s1 = dat.arm_offsets[a_idx + 1]
@@ -522,27 +594,91 @@ def update_frozen_weights(
             dpsi_ua = np.empty(ma, np.float64)
             _eval_drift(lay, i_ch, dat.arm_b, s0, ma, x_src, dpsi_ch)
             _eval_drift(lay, i_ua, dat.arm_b, s0, ma, x_src, dpsi_ua)
+            use_cs = dat.arm_has_hip[a_idx] and i_hp_a >= 0
+            use_wa_cs = use_cs and lay.has_waist and dat.arm_has_wa[a_idx] and i_wa_a >= 0
+            dpsi_hp = np.empty(ma, np.float64)
+            dpsi_wa = np.empty(ma, np.float64)
+            if use_cs:
+                _eval_drift(lay, i_hp_a, dat.arm_b, s0, ma, x_src, dpsi_hp)
+                phi_hp_a = x_src[lay.phi_start + i_hp_a]
+                rr_hp_a = r_right[i_hp_a]
+                if use_wa_cs:
+                    _eval_drift(lay, i_wa_a, dat.arm_b, s0, ma, x_src, dpsi_wa)
+                    phi_wa_a = x_src[lay.phi_start + i_wa_a]
+                    rr_wa_a = r_right[i_wa_a]
             half_w_sh = 0.5 * dat.arm_signs[a_idx] * w_sh
             for m in range(ma):
                 g_m = s0 + m
                 _world_rot_into(dat.arm_rt_ch[g_m], rr_ch, phi_ch - dpsi_ch[m], m_tmp, ry9, ry33, m_tmp2)
-                vnx, vny, vnz = _mv(dat.arm_r_hmd[g_m], 0.0, -l_neck, l_head)
-                pnx = dat.arm_p_hmd[g_m, 0] + vnx
-                pny = dat.arm_p_hmd[g_m, 1] + vny
-                pnz = dat.arm_p_hmd[g_m, 2] + vnz
-                pshx = pnx + half_w_sh * m_tmp2[0, 0] - d_sh * m_tmp2[0, 1]
-                pshy = pny + half_w_sh * m_tmp2[1, 0] - d_sh * m_tmp2[1, 1]
-                pshz = pnz + half_w_sh * m_tmp2[2, 0] - d_sh * m_tmp2[2, 1]
+                rh_m = dat.arm_r_hmd[g_m]
+                if use_cs:
+                    _world_rot_into(dat.arm_rt_hip[g_m], rr_hp_a, phi_hp_a - dpsi_hp[m], m_tmp, ry9, ry33, r_hp_m)
+                    if use_wa_cs:
+                        _world_rot_into(dat.arm_rt_wa[g_m], rr_wa_a, phi_wa_a - dpsi_wa[m], m_tmp, ry9, ry33, r_wa_m)
+                    else:
+                        _slerp_mat3_into(r_hp_m, m_tmp2, w6t_a, r_wa_m, sw9_a, sw33_a, sw3_a)
+                    for r_i in range(3):
+                        for c_i in range(3):
+                            rh9_a[r_i * 3 + c_i] = rh_m[r_i, c_i]
+                            rsl63_a[r_i * 3 + c_i] = r_hp_m[r_i, c_i]
+                            rsl63_a[9 + r_i * 3 + c_i] = r_wa_m[r_i, c_i]
+                            rsl63_a[18 + r_i * 3 + c_i] = m_tmp2[r_i, c_i]
+                    compute_raw_deltas_rad_njit(rh9_a, rsl63_a, sp4_a)
+                    dg_m = dat.arm_damper_gain[g_m]
+                    dn_m = sp4_a[0] * dg_m
+                    dc_m = sp4_a[2] * dg_m
+                    cn_m = math.cos(dn_m)
+                    sn_m = math.sin(dn_m)
+                    cc_m = math.cos(dc_m)
+                    sc_m = math.sin(dc_m)
+                    nky0 = rh_m[0, 1] * cn_m + rh_m[0, 2] * sn_m
+                    nky1 = rh_m[1, 1] * cn_m + rh_m[1, 2] * sn_m
+                    nky2 = rh_m[2, 1] * cn_m + rh_m[2, 2] * sn_m
+                    pnx = dat.arm_p_hmd[g_m, 0] + l_head * rh_m[0, 2] - l_neck * nky0
+                    pny = dat.arm_p_hmd[g_m, 1] + l_head * rh_m[1, 2] - l_neck * nky1
+                    pnz = dat.arm_p_hmd[g_m, 2] + l_head * rh_m[2, 2] - l_neck * nky2
+                    ucy0 = m_tmp2[0, 1] * cc_m + m_tmp2[0, 2] * sc_m
+                    ucy1 = m_tmp2[1, 1] * cc_m + m_tmp2[1, 2] * sc_m
+                    ucy2 = m_tmp2[2, 1] * cc_m + m_tmp2[2, 2] * sc_m
+                else:
+                    vnx, vny, vnz = _mv(rh_m, 0.0, -l_neck, l_head)
+                    pnx = dat.arm_p_hmd[g_m, 0] + vnx
+                    pny = dat.arm_p_hmd[g_m, 1] + vny
+                    pnz = dat.arm_p_hmd[g_m, 2] + vnz
+                    ucy0, ucy1, ucy2 = m_tmp2[0, 1], m_tmp2[1, 1], m_tmp2[2, 1]
+                pshx = pnx + half_w_sh * m_tmp2[0, 0] - d_sh * ucy0
+                pshy = pny + half_w_sh * m_tmp2[1, 0] - d_sh * ucy1
+                pshz = pnz + half_w_sh * m_tmp2[2, 0] - d_sh * ucy2
 
-                _world_rot_into(dat.arm_rt_ua[g_m], rr_ua, phi_ua - dpsi_ua[m], m_tmp, ry9, ry33, m_tmp2)
-                vfx = dat.arm_p_hand[g_m, 0] - (pshx - l_ua * m_tmp2[0, 1])
-                vfy = dat.arm_p_hand[g_m, 1] - (pshy - l_ua * m_tmp2[1, 1])
-                vfz = dat.arm_p_hand[g_m, 2] - (pshz - l_ua * m_tmp2[2, 1])
+                _world_rot_into(dat.arm_rt_ua[g_m], rr_ua, phi_ua - dpsi_ua[m], m_tmp, ry9, ry33, r_ua_m)
+                uax, uay, uaz = r_ua_m[0, 1], r_ua_m[1, 1], r_ua_m[2, 1]
+                if abs(k_sta_w - 1.0) > 1e-6:
+                    ct = uax * ucy0 + uay * ucy1 + uaz * ucy2
+                    if ct < -1.0:
+                        ct = -1.0
+                    elif ct > 1.0:
+                        ct = 1.0
+                    th_e = math.acos(ct) / k_sta_w
+                    if th_e > 3.08:
+                        th_e = 3.08
+                    px = uax - ct * ucy0
+                    py = uay - ct * ucy1
+                    pz = uaz - ct * ucy2
+                    pn = math.sqrt(px * px + py * py + pz * pz)
+                    if pn > 1e-9:
+                        ce = math.cos(th_e)
+                        se = math.sin(th_e) / pn
+                        uax = ce * ucy0 + se * px
+                        uay = ce * ucy1 + se * py
+                        uaz = ce * ucy2 + se * pz
+                vfx = dat.arm_p_hand[g_m, 0] - (pshx - l_ua * uax)
+                vfy = dat.arm_p_hand[g_m, 1] - (pshy - l_ua * uay)
+                vfz = dat.arm_p_hand[g_m, 2] - (pshz - l_ua * uaz)
                 inv_fa = 1.0 / (math.sqrt(vfx * vfx + vfy * vfy + vfz * vfz) + 1e-9)
                 cos_el = (
-                    (-m_tmp2[0, 1]) * (vfx * inv_fa)
-                    + (-m_tmp2[1, 1]) * (vfy * inv_fa)
-                    + (-m_tmp2[2, 1]) * (vfz * inv_fa)
+                    (-uax) * (vfx * inv_fa)
+                    + (-uay) * (vfy * inv_fa)
+                    + (-uaz) * (vfz * inv_fa)
                 )
                 if cos_el < -1.0:
                     cos_el = -1.0
@@ -561,6 +697,7 @@ def update_frozen_weights(
 def _eval_head(
     lay: MapLayout,
     dat: MapData,
+    fw: FrozenWeights,
     l_head: float,
     l_neck: float,
     use_w: bool,
@@ -571,9 +708,9 @@ def _eval_head(
     p_neck = np.empty((m_h, 3), np.float64)
     for m in range(m_h):
         vx, vy, vz = _mv(dat.r_hmd_head[m], 0.0, -l_neck, l_head)
-        p_neck[m, 0] = dat.p_hmd_head[m, 0] + vx
-        p_neck[m, 1] = dat.p_hmd_head[m, 1] + vy
-        p_neck[m, 2] = dat.p_hmd_head[m, 2] + vz
+        p_neck[m, 0] = dat.p_hmd_head[m, 0] - fw.p_c7_head[m, 0] + vx
+        p_neck[m, 1] = dat.p_hmd_head[m, 1] - fw.p_c7_head[m, 1] + vy
+        p_neck[m, 2] = dat.p_hmd_head[m, 2] - fw.p_c7_head[m, 2] + vz
     inv_sig1 = 1.0 / 0.014
     n_ep = dat.head_ep_offsets.size - 1
     for g in range(n_ep):
@@ -949,8 +1086,21 @@ def _eval_arms(
 
     m_tmp = np.empty((3, 3), np.float64)
     m_tmp2 = np.empty((3, 3), np.float64)
+    r_hp_m = np.empty((3, 3), np.float64)
+    r_wa_m = np.empty((3, 3), np.float64)
+    r_ua_m = np.empty((3, 3), np.float64)
     ry9 = np.empty(9, np.float64)
     ry33 = ry9.reshape((3, 3))
+    rh9_a = np.empty(9, np.float64)
+    rsl63_a = np.zeros(63, np.float64)
+    sp4_a = np.empty(4, np.float64)
+    sw9_a = np.empty(9, np.float64)
+    sw33_a = sw9_a.reshape((3, 3))
+    sw3_a = np.empty(3, np.float64)
+    i_hp_a = lay.slot_pos[SLOT_HIP]
+    i_wa_a = lay.slot_pos[SLOT_WAIST]
+    w6t_a = x[lay.idx_w6t]
+    k_sta = x[lay.idx_arm_ksta] if lay.idx_arm_ksta >= 0 else 1.0
 
     ptr = lay.r4_start
     for a_idx in range(lay.n_arms):
@@ -973,6 +1123,18 @@ def _eval_arms(
         dpsi_ua = np.empty(ma, np.float64)
         _eval_drift(lay, i_ch, dat.arm_b, s0, ma, x, dpsi_ch)
         _eval_drift(lay, i_ua, dat.arm_b, s0, ma, x, dpsi_ua)
+        use_cs = dat.arm_has_hip[a_idx] and i_hp_a >= 0
+        use_wa_cs = use_cs and lay.has_waist and dat.arm_has_wa[a_idx] and i_wa_a >= 0
+        dpsi_hp = np.empty(ma, np.float64)
+        dpsi_wa = np.empty(ma, np.float64)
+        if use_cs:
+            _eval_drift(lay, i_hp_a, dat.arm_b, s0, ma, x, dpsi_hp)
+            phi_hp_a = x[lay.phi_start + i_hp_a]
+            rr_hp_a = r_right[i_hp_a]
+            if use_wa_cs:
+                _eval_drift(lay, i_wa_a, dat.arm_b, s0, ma, x, dpsi_wa)
+                phi_wa_a = x[lay.phi_start + i_wa_a]
+                rr_wa_a = r_right[i_wa_a]
         r4a_off = ptr
         r4b_orth_off = ptr + ma
         r4b_fwd_off = ptr + 2 * ma
@@ -980,18 +1142,70 @@ def _eval_arms(
         for m in range(ma):
             g_m = s0 + m
             _world_rot_into(dat.arm_rt_ch[g_m], rr_ch, phi_ch - dpsi_ch[m], m_tmp, ry9, ry33, m_tmp2)
-            vnx, vny, vnz = _mv(dat.arm_r_hmd[g_m], 0.0, -l_neck, l_head)
-            pnx = dat.arm_p_hmd[g_m, 0] + vnx
-            pny = dat.arm_p_hmd[g_m, 1] + vny
-            pnz = dat.arm_p_hmd[g_m, 2] + vnz
-            pshx = pnx + half_w_sh * m_tmp2[0, 0] - d_sh * m_tmp2[0, 1]
-            pshy = pny + half_w_sh * m_tmp2[1, 0] - d_sh * m_tmp2[1, 1]
-            pshz = pnz + half_w_sh * m_tmp2[2, 0] - d_sh * m_tmp2[2, 1]
+            rh_m = dat.arm_r_hmd[g_m]
+            if use_cs:
+                _world_rot_into(dat.arm_rt_hip[g_m], rr_hp_a, phi_hp_a - dpsi_hp[m], m_tmp, ry9, ry33, r_hp_m)
+                if use_wa_cs:
+                    _world_rot_into(dat.arm_rt_wa[g_m], rr_wa_a, phi_wa_a - dpsi_wa[m], m_tmp, ry9, ry33, r_wa_m)
+                else:
+                    _slerp_mat3_into(r_hp_m, m_tmp2, w6t_a, r_wa_m, sw9_a, sw33_a, sw3_a)
+                for r_i in range(3):
+                    for c_i in range(3):
+                        rh9_a[r_i * 3 + c_i] = rh_m[r_i, c_i]
+                        rsl63_a[r_i * 3 + c_i] = r_hp_m[r_i, c_i]
+                        rsl63_a[9 + r_i * 3 + c_i] = r_wa_m[r_i, c_i]
+                        rsl63_a[18 + r_i * 3 + c_i] = m_tmp2[r_i, c_i]
+                compute_raw_deltas_rad_njit(rh9_a, rsl63_a, sp4_a)
+                dg_m = dat.arm_damper_gain[g_m]
+                dn_m = sp4_a[0] * dg_m
+                dc_m = sp4_a[2] * dg_m
+                cn_m = math.cos(dn_m)
+                sn_m = math.sin(dn_m)
+                cc_m = math.cos(dc_m)
+                sc_m = math.sin(dc_m)
+                nky0 = rh_m[0, 1] * cn_m + rh_m[0, 2] * sn_m
+                nky1 = rh_m[1, 1] * cn_m + rh_m[1, 2] * sn_m
+                nky2 = rh_m[2, 1] * cn_m + rh_m[2, 2] * sn_m
+                pnx = dat.arm_p_hmd[g_m, 0] + l_head * rh_m[0, 2] - l_neck * nky0
+                pny = dat.arm_p_hmd[g_m, 1] + l_head * rh_m[1, 2] - l_neck * nky1
+                pnz = dat.arm_p_hmd[g_m, 2] + l_head * rh_m[2, 2] - l_neck * nky2
+                ucy0 = m_tmp2[0, 1] * cc_m + m_tmp2[0, 2] * sc_m
+                ucy1 = m_tmp2[1, 1] * cc_m + m_tmp2[1, 2] * sc_m
+                ucy2 = m_tmp2[2, 1] * cc_m + m_tmp2[2, 2] * sc_m
+            else:
+                vnx, vny, vnz = _mv(rh_m, 0.0, -l_neck, l_head)
+                pnx = dat.arm_p_hmd[g_m, 0] + vnx
+                pny = dat.arm_p_hmd[g_m, 1] + vny
+                pnz = dat.arm_p_hmd[g_m, 2] + vnz
+                ucy0, ucy1, ucy2 = m_tmp2[0, 1], m_tmp2[1, 1], m_tmp2[2, 1]
+            pshx = pnx + half_w_sh * m_tmp2[0, 0] - d_sh * ucy0
+            pshy = pny + half_w_sh * m_tmp2[1, 0] - d_sh * ucy1
+            pshz = pnz + half_w_sh * m_tmp2[2, 0] - d_sh * ucy2
 
-            _world_rot_into(dat.arm_rt_ua[g_m], rr_ua, phi_ua - dpsi_ua[m], m_tmp, ry9, ry33, m_tmp2)
-            pelx = pshx - l_ua * m_tmp2[0, 1]
-            pely = pshy - l_ua * m_tmp2[1, 1]
-            pelz = pshz - l_ua * m_tmp2[2, 1]
+            _world_rot_into(dat.arm_rt_ua[g_m], rr_ua, phi_ua - dpsi_ua[m], m_tmp, ry9, ry33, r_ua_m)
+            uax, uay, uaz = r_ua_m[0, 1], r_ua_m[1, 1], r_ua_m[2, 1]
+            if abs(k_sta - 1.0) > 1e-6:
+                ct = uax * ucy0 + uay * ucy1 + uaz * ucy2
+                if ct < -1.0:
+                    ct = -1.0
+                elif ct > 1.0:
+                    ct = 1.0
+                th_e = math.acos(ct) / k_sta
+                if th_e > 3.08:
+                    th_e = 3.08
+                px = uax - ct * ucy0
+                py = uay - ct * ucy1
+                pz = uaz - ct * ucy2
+                pn = math.sqrt(px * px + py * py + pz * pz)
+                if pn > 1e-9:
+                    ce = math.cos(th_e)
+                    se = math.sin(th_e) / pn
+                    uax = ce * ucy0 + se * px
+                    uay = ce * ucy1 + se * py
+                    uaz = ce * ucy2 + se * pz
+            pelx = pshx - l_ua * uax
+            pely = pshy - l_ua * uay
+            pelz = pshz - l_ua * uaz
             vfx = dat.arm_p_hand[g_m, 0] - pelx
             vfy = dat.arm_p_hand[g_m, 1] - pely
             vfz = dat.arm_p_hand[g_m, 2] - pelz
@@ -1002,10 +1216,10 @@ def _eval_arms(
             fhy = vfy * inv_fa
             fhz = vfz * inv_fa
             wb = fw.arm_w_bend[g_m]
-            out_res[r4b_orth_off + m] = (m_tmp2[0, 0] * fhx + m_tmp2[1, 0] * fhy + m_tmp2[2, 0] * fhz) * (
+            out_res[r4b_orth_off + m] = (r_ua_m[0, 0] * fhx + r_ua_m[1, 0] * fhy + r_ua_m[2, 0] * fhz) * (
                 wb * inv_sig_orth
             )
-            fwd_dot = (-m_tmp2[0, 2]) * fhx + (-m_tmp2[1, 2]) * fhy + (-m_tmp2[2, 2]) * fhz
+            fwd_dot = (-r_ua_m[0, 2]) * fhx + (-r_ua_m[1, 2]) * fhy + (-r_ua_m[2, 2]) * fhz
             neg_fwd = -fwd_dot if fwd_dot < 0.0 else 0.0
             out_res[r4b_fwd_off + m] = neg_fwd * (wb * inv_sig_fwd)
         ptr += 3 * ma
@@ -1561,6 +1775,9 @@ def _eval_priors(
                         out_res[ptr] = (r_next - r_cur) * inv_q_bi / math.sqrt(dt_mid)
                         ptr += 1
 
+    if lay.idx_arm_ksta >= 0:
+        out_res[ptr] = ((x[lay.idx_arm_ksta] - ARM_KSTA_PRIOR_MU) / ARM_KSTA_PRIOR_SIG) if stage_mode != STAGE_BODY else 0.0
+        ptr += 1
     if stage_mode == STAGE_ARM:
         for idx in range(ptr, lay.n_tot):
             out_res[idx] = 0.0
@@ -1634,7 +1851,7 @@ def residuals(
     r_wl = np.empty((MAX_BODY_SLOTS, lay.m_l, 3, 3), np.float64) if need_r_wl else np.empty((0, 0, 3, 3), np.float64)
 
     if (eff_mask & BIT_R1) != 0 and lay.r1_len > 0:
-        _eval_head(lay, dat, b[0], b[1], use_w, data_w, out_res)
+        _eval_head(lay, dat, fw, b[0], b[1], use_w, data_w, out_res)
     if (eff_mask & BIT_R236) != 0 and lay.r236_len > 0:
         _eval_torso_leg(lay, dat, pri, fw, x, b, r_right, r_wl, use_w, data_w, out_res)
     if (eff_mask & BIT_R4) != 0 and lay.r4_len > 0:

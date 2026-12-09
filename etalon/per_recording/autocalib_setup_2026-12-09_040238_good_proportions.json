@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "suite": "good_proportions",
+  "status": "promoted",
+  "entry": {
+    "label": "040238_ftsetup_9t",
+    "file": "autocalib_setup_2026-12-09_040238.slimebin",
+    "t_start_s": 0.0,
+    "t_end_s": 103.86549,
+    "topology": "9T_with_controllers",
+    "include_hands": true,
+    "expect_ok": true,
+    "clean_group": true,
+    "floor_ground_truth_offset_cm": 0.0,
+    "expect_floor_mismatch": false,
+    "expect_arms_solved": true,
+    "expect_mounting_applied": 9,
+    "expect_swaps": 0,
+    "expect_polarity_faults": 0,
+    "wearer_consensus_eye_cm": [159.6, 164.5],
+    "live_vrconfig_reference_cm": {
+      "head": 11.30, "neck": 6.74, "upper_chest": 18.79, "chest": 18.79,
+      "waist": 19.82, "hip": 3.51, "hips_width": 25.69,
+      "upper_leg": 42.29, "lower_leg": 50.99,
+      "shoulders_width": 32.75, "shoulders_distance": 12.12,
+      "upper_arm": 31.72, "lower_arm": 29.01, "eye_height": 160.93
+    },
+    "forensic_tags": [
+      "head_neck_circles_and_yaw",
+      "ski_pose_x2_asymmetric_4_7deg",
+      "deep_floor_touch_lr",
+      "arm_raises_curls_bent_elbow",
+      "torso_hula",
+      "room_walk",
+      "standing_high_knee_raises",
+      "zero_floor_offset_control"
+    ],
+    "notes": "Clean 9T + Quest Pro controller First-Time Setup capture (zero drops/freezes/resets). Highlights Wave 3 hipLength shrinkage (3.51-3.63 cm), +2.1 cm d_spl spine shift (waist 19.82 vs stock 27.15 cm), and floor_tie +2.83 cm leg absorption."
+  }
+}

@@ -711,7 +711,7 @@ def _warm_calib_map() -> dict[str, Any]:
         solve_bones=False, has_waist=False, enable_drift=False,
         has_leg_l=False, has_leg_r=False, has_foot_l=False, has_foot_r=False,
         has_hip_width_r5=False,
-        idx_floor=13, idx_psi0=14, idx_w6t=15,
+        idx_floor=13, idx_psi0=14, idx_w6t=15, idx_arm_ksta=-1,
         phi_start=16, dy_start=17, dxz_start=18, u_edges_start=20, drift_start=20,
         r1_start=0, r1_len=0, r236_start=0, r236_len=0, r4_start=0, r4_len=0, r5_start=0, r5_len=0,
         active_slots=np.array([0], dtype=np.int32),
@@ -734,6 +734,9 @@ def _warm_calib_map() -> dict[str, Any]:
         r_hmd_head=np.zeros((0, 3, 3), dtype=np.float64),
         head_ep_offsets=np.zeros(1, dtype=np.int32),
         head_ep_indices=np.zeros(0, dtype=np.int32),
+        has_rt_head=np.zeros(11, dtype=np.bool_),
+        rt_head=np.zeros((11, 0, 3, 3), dtype=np.float64),
+        b_h=np.zeros((0, 0), dtype=np.float64),
         lower_t=empty_f,
         sqrt_lower_w=empty_f,
         sqrt_w_sp_l=empty_f,
@@ -759,6 +762,11 @@ def _warm_calib_map() -> dict[str, Any]:
         arm_p_hand=np.zeros((0, 3), dtype=np.float64),
         arm_rt_ch=np.zeros((0, 3, 3), dtype=np.float64),
         arm_rt_ua=np.zeros((0, 3, 3), dtype=np.float64),
+        arm_has_hip=np.zeros(0, dtype=np.bool_),
+        arm_has_wa=np.zeros(0, dtype=np.bool_),
+        arm_rt_hip=np.zeros((0, 3, 3), dtype=np.float64),
+        arm_rt_wa=np.zeros((0, 3, 3), dtype=np.float64),
+        arm_damper_gain=empty_f,
         arm_b=np.zeros((0, 0), dtype=np.float64),
         arm_sqrt_w=empty_f,
         inv_sig_arm_dist=empty_f,
@@ -821,6 +829,7 @@ def _warm_calib_map() -> dict[str, Any]:
         inv_sig_r6tw=np.zeros((2, 0), dtype=np.float64),
         sw_ank=np.zeros((2, 0), dtype=np.float64),
         arm_w_bend=empty_f,
+        p_c7_head=np.zeros((0, 3), dtype=np.float64),
     )
     prob = MapProblem(lay, dat, pri)
     x = np.zeros(p_dim, dtype=np.float64)

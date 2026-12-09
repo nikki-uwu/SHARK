@@ -9,7 +9,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import make_dataclass
+from dataclasses import make_dataclass, replace
 from enum import Enum
 import math
 import threading
@@ -458,18 +458,38 @@ class FirstTimeSetupCalibrator:
         with self._lock:
             self.cancel()
 
+    def onTrackingPausedOrHmdOutage(self) -> None:
+        with self._lock:
+            if self._capture_state == SetupState.CAPTURING:
+                self._capture_helper.clear_tick_timing()
+                self._st_i[0] = 0
+
+    on_tracking_paused_or_hmd_outage = onTrackingPausedOrHmdOutage
+
     def captureTickFromSkeleton(self, skeleton: HumanSkeleton, nowNs: Optional[int] = None) -> None:
         with self._lock:
             if self._capture_state != SetupState.CAPTURING or self._cap_buf is None:
                 return
+            if bool(getattr(skeleton, "pause_tracking", False)):
+                self.onTrackingPausedOrHmdOutage()
+                return
+            now_ns = time.perf_counter_ns() if nowNs is None else int(nowNs)
             head = getattr(skeleton, "head_tracker", getattr(skeleton, "headTracker", None))
-            if head is None or (not getattr(head, "send_data", False)) or (not getattr(head, "has_pos", False)) or (not getattr(head, "has_rot", False)):
+            htk = int(getattr(head, "last_data_tick_ns", 0)) if head is not None else 0
+            if (
+                head is None
+                or (not getattr(head, "send_data", False))
+                or (not getattr(head, "has_pos", False))
+                or (not getattr(head, "has_rot", False))
+                or (htk > 0 and (now_ns - htk) * 1e-6 > 100.0)
+            ):
+                self.onTrackingPausedOrHmdOutage()
                 return
             qh = head.get_adjusted_rot() if hasattr(head, "get_adjusted_rot") else head.rot
             ph = head.pos
             if (not is_finite_xyz(float(ph[0]), float(ph[1]), float(ph[2]))) or (not is_finite_quat(float(qh[0]), float(qh[1]), float(qh[2]), float(qh[3]), 1e-24)):
+                self.onTrackingPausedOrHmdOutage()
                 return
-            now_ns = time.perf_counter_ns() if nowNs is None else int(nowNs)
             self._capture_helper.hand_cache.resolve(skeleton, now_ns)
             for _ht in (self._capture_helper.hand_cache.resolved_l, self._capture_helper.hand_cache.resolved_r):
                 if _ht is not None and getattr(_ht, "has_rot", False) and hasattr(_ht, "get_adjusted_rot"):
@@ -598,11 +618,10 @@ class FirstTimeSetupCalibrator:
                     if has_hip
                     else np.where(self._initial_slots == SLOT_WAIST, SLOT_HIP, self._initial_slots).astype(np.int32)
                 )
-                ws = bool(getattr(trackerPositionEstimator, "warm_started", getattr(trackerPositionEstimator, "warmStarted", False)))
-                iw = getattr(trackerPositionEstimator, "is_edge_warm_trusted", getattr(trackerPositionEstimator, "isEdgeWarmTrusted", None))
-                use_learned = any(
-                    bool(_ocall(trackerPositionEstimator, "is_edge_green", "isEdgeGreen", e)) or (bool(iw(e)) if iw is not None else ws)
-                    for e in range(TOTAL_EDGE_SLOTS)
+                from shark_py.shark.calib_mounting import ContinuousMountingCalibrator
+
+                _u_ctx, use_learned, prior_vmask, prior_r_old, prior_has_mnt = (
+                    ContinuousMountingCalibrator.extract_otpe_prior_context(trackerPositionEstimator)
                 )
                 pcal = PhysicsProportionsCalibrator()
                 prop = self._solve_with_slot_mapping(
@@ -614,6 +633,9 @@ class FirstTimeSetupCalibrator:
                     use_l=use_learned,
                     run_swaps=True,
                     blind_mode=False,
+                    prior_valid_mask=prior_vmask,
+                    prior_r_right_old=prior_r_old,
+                    prior_has_mnt=prior_has_mnt,
                 )
                 swaps = list(prop.swapCandidates)
                 snr_lr = float(prop.swapSnrLr)
@@ -755,7 +777,28 @@ class FirstTimeSetupCalibrator:
                     _ocall(trackerPositionEstimator, "set_nominal_priors_from_skeleton", "setNominalPriorsFromSkeleton", skeleton)
                     if applyMounting and eff_prop.mountingAvailable:
                         eff_gam = getattr(eff_prop, "solvedStrapGamma", None)
-                        if (eff_warm is not None and len(eff_warm) > 0) or eff_gam is not None:
+                        mnt_out = eff_cal.get_last_mounting_outcome_for_merge()
+                        if mnt_out is not None:
+                            from shark_py.shark.calib_mounting import ContinuousMountingCalibrator
+
+                            orig_for_keep = (
+                                self._build_orig_slot_for_canonical(self._pending_initial_canon_slots, target)
+                                if need_re_solve
+                                else self._pending_raw_slot_for_canonical
+                            )
+                            mnt_out_eff = replace(
+                                mnt_out,
+                                rawSlotForCanonical=np.array(orig_for_keep, dtype=np.int32, copy=True),
+                            )
+                            ContinuousMountingCalibrator.merge_otpe_warm_start_from_outcome(
+                                trackerPositionEstimator,
+                                skeleton,
+                                mnt_out_eff,
+                                eff_warm,
+                                roles_swapped_to_can,
+                                preserve_cold_warm_start=True,
+                            )
+                        elif (eff_warm is not None and len(eff_warm) > 0) or eff_gam is not None:
                             q_mask = int(getattr(eff_prop, "accelPolarityQuarantinedMask", 0))
                             from shark_py.shark.calib_mounting import ContinuousMountingCalibrator
 
@@ -1112,6 +1155,9 @@ class FirstTimeSetupCalibrator:
         run_swaps: bool,
         blind_mode: bool = False,
         release_after: bool = False,
+        prior_valid_mask: int = 0,
+        prior_r_right_old: Optional[np.ndarray] = None,
+        prior_has_mnt: Optional[np.ndarray] = None,
     ) -> Any:
         buf = self._cap_buf
         assert buf is not None
@@ -1190,6 +1236,9 @@ class FirstTimeSetupCalibrator:
             isImuFlags=is_imu,
             hasAccelerationFlags=has_acc,
             blindUnassignedMode=blind_mode,
+            priorValidMask=int(prior_valid_mask),
+            priorRRightOld=prior_r_right_old,
+            priorHasMnt=prior_has_mnt,
         )
 
     _UNSET: Any = object()

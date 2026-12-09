@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "recording": "autocalib_setup_2026-12-09_040238.slimebin",
+  "duration_s": 103.86549,
+  "hmd_y_stand_p95_m": 1.648,
+  "stand_anchor_default": {
+    "proc_idx_40hz": 1213,
+    "t_s": 30.325,
+    "y_stand_hmd_m": 1.6153,
+    "asym_deg": 0.63
+  },
+  "segments": [
+    {
+      "id": "S01_initial_quiet_stand",
+      "t0_s": 0.0,
+      "t1_s": 6.0,
+      "action": "quiet_stand",
+      "hmd_y_med_m": 1.62,
+      "hmd_drop_max_m": 0.03,
+      "notes": "Calm upright initial standing, hands at sides (~0.71 m), all body IMUs within 0-2 deg."
+    },
+    {
+      "id": "S02_head_neck_circles",
+      "t0_s": 6.0,
+      "t1_s": 23.0,
+      "action": "head_neck_circles",
+      "hmd_y_range_m": [1.57, 1.66],
+      "hmd_w_max_deg_s": 152.0,
+      "notes": "Sustained head+neck pitch and yaw circles (hPit 26-64 deg, hYaw 19-64 deg) with body still (HIP/WAIST/CHEST 0-5 deg)."
+    },
+    {
+      "id": "S03_head_yaw_spins",
+      "t0_s": 23.0,
+      "t1_s": 31.0,
+      "action": "head_yaw_turns",
+      "hmd_y_med_m": 1.62,
+      "hmd_w_max_deg_s": 242.0,
+      "notes": "Pure horizontal head yaw spins left/right (hPit 1-4 deg, hYaw up to 126 deg/s range) ending in calm pause at t=30.325 s (Stage 1A stand.i0=1213)."
+    },
+    {
+      "id": "S04_ski_pose_1",
+      "t0_s": 31.0,
+      "t1_s": 38.0,
+      "action": "ski_squat",
+      "hmd_y_min_m": 0.93,
+      "hmd_drop_max_m": 0.73,
+      "notes": "Deep Ski Pose #1: HIP 35, WAIST 71, CHEST 73, L_TH 67.5, R_TH 62.7 (L-R pitch -4.8 deg), L_SH 24.6, R_SH 21.8, arms forward (LUA 111, RUA 105)."
+    },
+    {
+      "id": "S05_mid_stand_pause",
+      "t0_s": 38.0,
+      "t1_s": 39.2,
+      "action": "brief_stand",
+      "hmd_y_med_m": 1.64,
+      "hmd_drop_max_m": 0.02,
+      "notes": "Brief upright return between Ski Pose #1 and Ski Pose #2 (CHEST pitched -5.2 deg back)."
+    },
+    {
+      "id": "S06_ski_pose_2",
+      "t0_s": 39.2,
+      "t1_s": 42.2,
+      "action": "ski_squat",
+      "hmd_y_min_m": 0.98,
+      "hmd_drop_max_m": 0.66,
+      "notes": "Deep Ski Pose #2: HIP 36, WAIST 70, CHEST 67, L_TH 64.4, R_TH 59.6 (L-R pitch -4.7 deg), L_SH 22.6, R_SH 21.6."
+    },
+    {
+      "id": "S07_deep_floor_touches",
+      "t0_s": 42.2,
+      "t1_s": 47.0,
+      "action": "deep_bend_floor_touch",
+      "hmd_y_min_m": 0.85,
+      "hmd_drop_max_m": 0.83,
+      "notes": "Deep forward bend touching floor sequentially with right hand (RhY=0.03 m @ 43-44 s) then left hand (LhY=0.07 m @ 45-46 s); CHEST up to 91 deg, WAIST 87 deg, HIP 41 deg."
+    },
+    {
+      "id": "S08_arm_raises_and_overhead",
+      "t0_s": 47.0,
+      "t1_s": 53.0,
+      "action": "arm_raises",
+      "hmd_y_med_m": 1.64,
+      "notes": "Standing front/side arm raises reaching overhead (LhY/RhY up to 1.53 m, LUA 79 deg, RUA 88 deg) with body upright."
+    },
+    {
+      "id": "S09_bicep_curls",
+      "t0_s": 53.0,
+      "t1_s": 59.0,
+      "action": "bicep_curls",
+      "hmd_y_med_m": 1.63,
+      "notes": "Standing bicep curls with upper arms near vertical (LUA 2-6 deg, RUA 7-12 deg) while hands cycle 0.74-1.38 m."
+    },
+    {
+      "id": "S10_bent_elbow_raises",
+      "t0_s": 59.0,
+      "t1_s": 64.0,
+      "action": "bent_elbow_arm_raises",
+      "hmd_y_med_m": 1.63,
+      "notes": "Standing bent-elbow lateral/frontal arm raises (LUA 37-51 deg, RUA 43-62 deg, hands 0.75-1.10 m)."
+    },
+    {
+      "id": "S11_torso_hip_hula",
+      "t0_s": 64.0,
+      "t1_s": 75.5,
+      "action": "hip_torso_circles",
+      "hmd_y_med_m": 1.62,
+      "notes": "Standing hip/waist/chest hula circles and torso sways (HIP 10-15 deg, WAIST 12-19 deg, CHEST 11-15 deg)."
+    },
+    {
+      "id": "S12_room_walk_1",
+      "t0_s": 75.5,
+      "t1_s": 86.0,
+      "action": "upright_walk",
+      "hmd_y_med_m": 1.62,
+      "v_xz_range_m_s": [0.25, 0.58],
+      "notes": "Active upright room walking and turns (L_TH/R_TH 9-30 deg, L_SH/R_SH 13-41 deg)."
+    },
+    {
+      "id": "S13_standing_knee_raises",
+      "t0_s": 86.0,
+      "t1_s": 90.2,
+      "action": "standing_knee_raises",
+      "hmd_y_med_m": 1.60,
+      "notes": "High standing knee raises: right thigh to 99 deg (86-88 s), left thigh to 113 deg (88-90 s, L_SH 43 deg, HIP 13-15 deg)."
+    },
+    {
+      "id": "S14_room_walk_2",
+      "t0_s": 90.2,
+      "t1_s": 96.0,
+      "action": "upright_walk",
+      "hmd_y_med_m": 1.61,
+      "v_xz_range_m_s": [0.29, 0.45],
+      "notes": "Return walking steps back to standing spot."
+    },
+    {
+      "id": "S15_final_quiet_stand",
+      "t0_s": 96.0,
+      "t1_s": 103.865,
+      "action": "quiet_stand_stop",
+      "hmd_y_med_m": 1.63,
+      "notes": "Final quiet standing (98-103.87 s ultra-still, hW 3-6 deg/s) with right hand raised at 102-104 s to stop wizard."
+    }
+  ]
+}

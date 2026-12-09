@@ -321,6 +321,10 @@ DEFAULT_R8_PSEUDO_HUBER_D: float = 3.0
 DEFAULT_SPINE_COPL_SIGMA_RAD: float = 0.065
 DEFAULT_SPINE_PRIOR_NEFF_NORM: bool = True
 DEFAULT_ARM_SIG_DIST_M: float = 0.025
+ARM_KSTA_PRIOR_MU: float = 0.955
+ARM_KSTA_PRIOR_SIG: float = 0.025
+ARM_KSTA_LB: float = 0.91
+ARM_KSTA_UB: float = 1.04
 
 
 def max_physical_drift_rad(dt_sec: float, is_arm: bool) -> float:
@@ -1047,6 +1051,12 @@ class ArmCoresetData:
     need_reset: np.ndarray | None = None  # (m,) bool
     hand_rot_usable: bool = False
     uses_wrist_pos: bool = False
+    arm_idx: np.ndarray | None = None  # (m,) int32 frame indices into proc
+    has_rt_hip: bool = False
+    rt_hip: np.ndarray | None = None  # (m, 9) float64
+    has_rt_wa: bool = False
+    rt_wa: np.ndarray | None = None  # (m, 9) float64
+    damper_gain: np.ndarray | None = None  # (m,) float64
 
 
 @dataclass(slots=True)
@@ -1105,6 +1115,9 @@ class Stage2CoresetResult:
     tilt_sign_cancelled: np.ndarray  # (11,) bool
     walk_fwd_samples: int
     robust_psi_body0_for_chest: float | None = None
+    head_t: np.ndarray | None = None  # (m_head,) float64
+    has_rt_head: np.ndarray | None = None  # (11,) bool
+    rt_head: np.ndarray | None = None  # (11, m_head, 9) float64
 
 
 @dataclass(slots=True)

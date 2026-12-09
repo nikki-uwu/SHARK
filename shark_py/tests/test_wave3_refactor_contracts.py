@@ -845,6 +845,7 @@ def test_pr_fix4_proportions_failed_solve_and_direct_sample_reset(monkeypatch: p
         raise RuntimeError("synthetic solver failure")
 
     monkeypatch.setattr(cp_mod.UnifiedCalibrationSolver, "solve", staticmethod(_boom))
+    monkeypatch.setattr(cp_mod.UnifiedCalibrationSolver, "solve_with_strap_fit", staticmethod(_boom))
     cap_in = t_mod.CaptureInput(
         n_frames=100,
         k_slots=7,

@@ -192,11 +192,14 @@ class IkSkeletonCaptureHelper:
     resolved_hand_r: Any = None
     def __post_init__(self) -> None:
         self.prev_tick_tracker_ns = np.zeros(max(1, self.initial_max_trackers), dtype=np.int64)
-    def reset_timing(self) -> None:
-        self.last_sample_ns, self.prev_head_tick_ns, self._has_last_sample, self.min_sample_interval_ns = 0, 0, False, self.DEFAULT_MIN_SAMPLE_INTERVAL_NS
+    def clear_tick_timing(self) -> None:
+        self.last_sample_ns, self.prev_head_tick_ns, self._has_last_sample = 0, 0, False
         self.prev_tick_tracker_ns.fill(0)
         self.hand_cache.clear()
         self.resolved_hand_l = self.resolved_hand_r = None
+    def reset_timing(self) -> None:
+        self.clear_tick_timing()
+        self.min_sample_interval_ns = self.DEFAULT_MIN_SAMPLE_INTERVAL_NS
     def double_sample_interval(self) -> int:
         self.min_sample_interval_ns = min(self.MAX_SAMPLE_INTERVAL_NS, self.min_sample_interval_ns * 2)
         return self.min_sample_interval_ns
