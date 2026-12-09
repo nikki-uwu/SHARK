@@ -37,6 +37,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 PROJ_ROOT = TOOLS_DIR.parent
 DEFAULT_SERVER_DIR = PROJ_ROOT.parent / "SlimeVR-Server"
 DEFAULT_CACHE_DIR = PROJ_ROOT / "processing_cache" / "electron_linux_cache"
+LICENSE_FILENAMES: tuple[str, ...] = ("LICENSE-MIT", "LICENSE-APACHE")
 
 PORTABLE_MJS = """import { app } from 'electron';
 import { mkdirSync } from 'node:fs';
@@ -785,6 +786,10 @@ EOF
     fi
   fi
 
+  if [ -n "${PRESSURE_VESSEL_RUNTIME:-}" ] && [ -z "${SLIMEVR_SOCKET_DIR:-}" ]; then
+    export SLIMEVR_SOCKET_DIR="$orig_xdg_data/dev.slimevr.SlimeVR"
+  fi
+
   export SLIMEVR_PORTABLE_APPDATA="$ISO_DATA_ROOT"
   export XDG_CONFIG_HOME="$ISO_DATA_ROOT"
   export XDG_DATA_HOME="$ISO_DATA_ROOT"
@@ -847,6 +852,7 @@ for arg in "$@"; do
 done
 
 declare -a ELECTRON_ARGS=(
+  "_"
   "--user-data-dir=$ISO_ELECTRON_DIR"
   "--path" "$PORTABLE_DIR"
 )
@@ -946,7 +952,8 @@ README_LINUX = """SlimeVR Custom Beta (alpha/v1) - Zero-Trace Portable Linux x86
 CachyOS / Arch Linux Notes:
 - SteamVR / WiVRn / Envision / Monado:
   Unix sockets use $XDG_RUNTIME_DIR/SlimeVRDriver, SlimeVRInput, and SlimeVRRpc
-  (or $XDG_DATA_HOME/dev.slimevr.SlimeVR under Steam Pressure Vessel).
+  (or $SLIMEVR_SOCKET_DIR -> original $XDG_DATA_HOME/dev.slimevr.SlimeVR, preserved
+  automatically under Steam Pressure Vessel).
   Keep XDG_RUNTIME_DIR intact so SteamVR / WiVRn feeder connects automatically.
 - Wayland / XWayland:
   Defaults to --ozone-platform-hint=auto. If your compositor has frameless or WebGL quirks, run:
@@ -1188,8 +1195,10 @@ def add_tar_dir(tf: tarfile.TarFile, arcname: str, mtime: int) -> None:
 def build_package(server_dir: Path, out_folder_name: str, zip_prefix: str) -> tuple[Path, Path]:
     dist_dir = server_dir / "dist"
     jar_path = dist_dir / "slimevr.jar"
-    if not jar_path.exists():
-        raise FileNotFoundError(f"Required build artifact not found: {jar_path}")
+    license_paths = [server_dir / name for name in LICENSE_FILENAMES]
+    for req in (jar_path, *license_paths):
+        if not req.exists():
+            raise FileNotFoundError(f"Required build artifact not found: {req}")
 
     short_hash = get_short_hash(server_dir)
     out_dir = dist_dir / out_folder_name
@@ -1205,6 +1214,8 @@ def build_package(server_dir: Path, out_folder_name: str, zip_prefix: str) -> tu
     build_asar_bundle(server_dir, res_dir)
 
     shutil.copy2(jar_path, out_dir / "slimevr.jar")
+    for lic_path in license_paths:
+        shutil.copy2(lic_path, out_dir / lic_path.name)
     write_crlf_ascii(out_dir / "Start_SlimeVR_Beta.cmd", START_CMD)
     write_crlf_ascii(out_dir / "README_FIRST.txt", README_FIRST)
     write_crlf_ascii(res_dir / "launch_beta.ps1", LAUNCH_BETA_PS1)
@@ -1222,7 +1233,7 @@ def build_linux_tarball(server_dir: Path, tar_prefix: str, cache_dir: Path) -> P
     dist_dir = server_dir / "dist"
     jar_path = dist_dir / "slimevr.jar"
     udev_rules = server_dir / "gui" / "electron" / "resources" / "69-slimevr-devices.rules"
-    for req in (jar_path, udev_rules):
+    for req in (jar_path, udev_rules, *(server_dir / name for name in LICENSE_FILENAMES)):
         if not req.exists():
             raise FileNotFoundError(f"Required Linux package artifact not found: {req}")
 
@@ -1260,6 +1271,8 @@ def build_linux_tarball(server_dir: Path, tar_prefix: str, cache_dir: Path) -> P
             put_bytes("Start_SlimeVR_Beta.sh", encode_lf_ascii(START_LINUX_SH), 0o755)
             put_bytes("Start_Server_Headless.sh", encode_lf_ascii(START_HEADLESS_SH), 0o755)
             put_bytes("README_LINUX.txt", encode_lf_ascii(README_LINUX), 0o644)
+            for name in LICENSE_FILENAMES:
+                put_bytes(name, (server_dir / name).read_bytes(), 0o644)
             put_bytes(
                 "69-slimevr-devices.rules",
                 udev_rules.read_text(encoding="utf-8").replace("\r\n", "\n").encode("utf-8"),

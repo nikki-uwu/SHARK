@@ -2668,7 +2668,7 @@ public final class EtalonReplayRunner {
                                         if (j == 0 && !sepWaist) {
                                             frontEndBus.resetSlot(1);
                                         }
-                                        strap.resetEdgesTouchingSlot(j);
+                                        strap.resetEdgesTouchingSlot(j, true);
                                         poseGuard.clearSlotState(j);
                                         Map<String, Object> pt = new LinkedHashMap<>();
                                         pt.put("t_s", round3(tS));
