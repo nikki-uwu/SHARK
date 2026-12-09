@@ -13,15 +13,19 @@ from shark_py.shark.calib_first_time_setup import FirstTimeSetupCalibrator
 from shark_py.shark.calib_mounting import ContinuousMountingCalibrator, MountingResult, SolveOutcome
 from shark_py.shark.calib_proportions import PhysicsProportionsCalibrator
 from shark_py.shark.calib_unified import solve_unified_calibration
+from shark_py.shark.calib_unified_map import StateLayout, _build_box_bounds
 from shark_py.shark.calib_unified_s012 import preprocess_capture
 from shark_py.shark.calib_unified_s012_kernels import prep_ctrl_pos
 from shark_py.shark.calib_unified_types import (
+    ARM_KSTA_LB,
+    ARM_KSTA_UB,
     BONE_LOWER_ARM,
     BONE_SHOULDERS_DISTANCE,
     BONE_SHOULDERS_WIDTH,
     BONE_UPPER_ARM,
     CaptureInput,
     DEFAULT_BONES13_M,
+    MAX_BODY_SLOTS,
     SLOT_L_UA,
     SLOT_R_UA,
     SLOT_WAIST,
@@ -433,3 +437,83 @@ def test_8t_no_waist_with_arms_calib() -> None:
         assert math.isfinite(val) and val > 0.05, f"Non-finite/invalid arm bone[{b_idx}]={val}"
     assert abs(float(res.bone_lengths_m[BONE_UPPER_ARM]) - float(syn.true_bones_13[BONE_UPPER_ARM])) < 0.045
     assert abs(float(res.bone_lengths_m[BONE_LOWER_ARM]) - float(syn.true_bones_13[BONE_LOWER_ARM])) < 0.045
+
+
+def test_ksta_bounds_preserved_when_drift_active() -> None:
+    """_build_box_bounds keeps idx_arm_ksta in [0.91, 1.04] when drift_start is active."""
+    active_slots = np.arange(9, dtype=np.int32)
+    slot_pos = np.full(MAX_BODY_SLOTS, -1, dtype=np.int32)
+    slot_pos[active_slots] = np.arange(9, dtype=np.int32)
+    k = 9
+    svf_edges = ((0, 1), (1, 2), (0, 3), (0, 4), (3, 5), (4, 6))
+    n_u_vecs = 2 * len(svf_edges)
+    knot_t = np.array((0.0, 20.0, 40.0, 60.0), dtype=np.float64)
+    n_knots = int(knot_t.size)
+    n_free_knots = n_knots - 1
+    drift_slot_index = np.arange(k, dtype=np.int32)
+    u_edges_start = 16 + 4 * k
+    drift_start = u_edges_start + 3 * n_u_vecs
+    drift_end = drift_start + k * n_free_knots
+    idx_arm_ksta = drift_end
+    n_params = drift_end + 1
+    empty_i32 = np.zeros(0, dtype=np.int32)
+    layout = StateLayout(
+        active_slots=active_slots,
+        slot_pos=slot_pos,
+        svf_edges=svf_edges,
+        has_waist=True,
+        n_knots=n_knots,
+        knot_t=knot_t,
+        fixed_knot_idx=0,
+        enable_drift=True,
+        solve_bones=True,
+        drift_slot_index=drift_slot_index,
+        n_drift_slots=k,
+        k=k,
+        bones_start=0,
+        bones_end=13,
+        idx_floor=13,
+        idx_psi0=14,
+        idx_w6t=15,
+        idx_arm_ksta=idx_arm_ksta,
+        phi_start=16,
+        dy_start=16 + k,
+        dxz_start=16 + 2 * k,
+        u_edges_start=u_edges_start,
+        n_u_vecs=n_u_vecs,
+        drift_start=drift_start,
+        n_free_knots=n_free_knots,
+        n_params=n_params,
+        param_mask=np.zeros(n_params, dtype=np.int32),
+        svf_edge_p=np.array([e[0] for e in svf_edges], dtype=np.int32),
+        svf_edge_c=np.array([e[1] for e in svf_edges], dtype=np.int32),
+        svf_edge_is_arm=np.zeros(len(svf_edges), dtype=np.bool_),
+        arm_svf_slot_mask=0,
+        has_hmd_arm_svf_edge=False,
+        is_arm_param=np.zeros(n_params, dtype=np.bool_),
+        body_idx=empty_i32,
+        arm_idx=empty_i32,
+        p_b=0,
+        p_a=0,
+        param_to_sub_idx=np.zeros(n_params, dtype=np.int32),
+    )
+    quarantined = np.zeros(MAX_BODY_SLOTS, dtype=np.bool_)
+    for fixed_bones in (False, True):
+        for splice_breaks in (False, True):
+            lb, ub = _build_box_bounds(
+                layout=layout,
+                quarantined=quarantined,
+                fault_detected_mask=0,
+                y_floor_hint=0.0,
+                y_ref_kin=0.0,
+                has_splice_breaks=splice_breaks,
+                fixed_bone_lengths=fixed_bones,
+            )
+            assert lb[idx_arm_ksta] == ARM_KSTA_LB == 0.91, (
+                f"k_sta lb clobbered (fixed={fixed_bones}, splice={splice_breaks}): {lb[idx_arm_ksta]}"
+            )
+            assert ub[idx_arm_ksta] == ARM_KSTA_UB == 1.04, (
+                f"k_sta ub clobbered (fixed={fixed_bones}, splice={splice_breaks}): {ub[idx_arm_ksta]}"
+            )
+            assert np.all(lb[drift_start:drift_end] < 0.0)
+            assert np.all(ub[drift_start:drift_end] > 0.0)

@@ -1065,13 +1065,14 @@ def _build_box_bounds(
             lim = 0.175
         lb[layout.dxz_start + 2 * i : layout.dxz_start + 2 * i + 2] = -lim
         ub[layout.dxz_start + 2 * i : layout.dxz_start + 2 * i + 2] = +lim
+    lb[layout.u_edges_start : layout.drift_start] = -U_EDGE_BOUND_M
+    ub[layout.u_edges_start : layout.drift_start] = +U_EDGE_BOUND_M
+    drift_end = layout.drift_start + layout.n_drift_slots * layout.n_free_knots
+    lb[layout.drift_start : drift_end] = -DRIFT_BOUND_RAD
+    ub[layout.drift_start : drift_end] = +DRIFT_BOUND_RAD
     if layout.idx_arm_ksta >= 0:
         lb[layout.idx_arm_ksta] = ARM_KSTA_LB
         ub[layout.idx_arm_ksta] = ARM_KSTA_UB
-    lb[layout.u_edges_start : layout.drift_start] = -U_EDGE_BOUND_M
-    ub[layout.u_edges_start : layout.drift_start] = +U_EDGE_BOUND_M
-    lb[layout.drift_start : p_dim] = -DRIFT_BOUND_RAD
-    ub[layout.drift_start : p_dim] = +DRIFT_BOUND_RAD
     if (not has_splice_breaks) and layout.enable_drift and layout.n_free_knots > 0:
         free_cols = [j for j in range(layout.n_knots) if j != layout.fixed_knot_idx][: layout.n_free_knots]
         t_fixed = float(layout.knot_t[layout.fixed_knot_idx])
