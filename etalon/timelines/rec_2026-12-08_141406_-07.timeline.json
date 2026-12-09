@@ -1,0 +1,96 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-12-08_141406_-07.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "n_frames": 142330,
+  "duration_s": 877.399,
+  "effective_hz": 162.218,
+  "dropped_frames": 0,
+  "server_version": "ce01ed38",
+  "resets": [
+    {
+      "t_s": 112.102,
+      "rc_old": 0,
+      "rc_new": 1,
+      "type": "yaw",
+      "source": "TapDetection"
+    }
+  ],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "artifact_windows": [
+    {
+      "id": "E959_rc1_post_tap_r_ua_unwind",
+      "t0_s": 112.102,
+      "t1_s": 210.0,
+      "slots": [
+        "R_UA"
+      ],
+      "policy": "score_recovery",
+      "kind": "post_tap_arm_unwind",
+      "notes": "E959: Post-chest-tap R_UA -32.8 deg offset monotonic BgRef unwind."
+    },
+    {
+      "id": "E960_rc1_crossed_hand_dance",
+      "t0_s": 246.0,
+      "t1_s": 305.0,
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "arm_hand_pass",
+      "notes": "E960: RC=1 crossed-hand dance negative control (zero swap or arm poisoning)."
+    },
+    {
+      "id": "tail_controller_setdown_and_steamvr_disconnect",
+      "t0_s": 816.8,
+      "t1_s": 877.399,
+      "slots": "all",
+      "policy": "exclude_clean_curve",
+      "kind": "steamvr_disconnect",
+      "notes": "R-controller set down 3.59 m away (816.8..835.8 s), HMD bit-frozen 32.7 s, and final 24.9 s SteamVR disconnect (852.536..877.399 s, raw native_HMD_y=0)."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "pre_rc1_clean_dancing",
+      "t0_s": 0.0,
+      "t1_s": 112.102,
+      "kind": "clean_dancing_kpi",
+      "slots": "all",
+      "notes": "Clean dancing prior to TapDetection yaw reset R1 at 112.102 s."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S1_pre_rc1_dance",
+      "t0_s": 0.0,
+      "t1_s": 112.102,
+      "label": "clean_dancing_kpi",
+      "notes": "Source 3600..3712.1 s clean dancing."
+    },
+    {
+      "id": "S2_rc1_tap_unwind",
+      "t0_s": 112.102,
+      "t1_s": 210.0,
+      "label": "post_tap_arm_unwind",
+      "notes": "Chest-tap yaw reset baked -32.8 deg into R_UA; BgRef unwinds cleanly in ~90 s."
+    },
+    {
+      "id": "S3_rc1_crossed_dance",
+      "t0_s": 246.0,
+      "t1_s": 305.0,
+      "label": "controller_cross_negative_control",
+      "notes": "Source 3846..3905 s crossed-hand dance sequences; 0 swap/arm poisoning."
+    },
+    {
+      "id": "S4_end_disconnect",
+      "t0_s": 816.8,
+      "t1_s": 877.4,
+      "label": "excluded_setdown_and_disconnect",
+      "notes": "Set-down and final 24.9 s SteamVR exit."
+    }
+  ]
+}

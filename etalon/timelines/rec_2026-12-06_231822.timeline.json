@@ -1,0 +1,143 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-12-06_231822.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "n_frames": 215379,
+  "duration_s": 1320.813,
+  "effective_hz": 163.065,
+  "dropped_frames": 0,
+  "server_version": "37cc03d4",
+  "resets": [
+    {
+      "t_s": 207.371,
+      "rc_old": 0,
+      "rc_new": 1,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 337.435,
+      "rc_old": 1,
+      "rc_new": 2,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 569.469,
+      "rc_old": 2,
+      "rc_new": 3,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 735.64,
+      "rc_old": 3,
+      "rc_new": 4,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 1171.455,
+      "rc_old": 4,
+      "rc_new": 5,
+      "type": "yaw",
+      "source": "TapDetection"
+    }
+  ],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "artifact_windows": [
+    {
+      "id": "E927_q1_post_r2_r_th",
+      "t0_s": 337.4,
+      "t1_s": 566.4,
+      "slots": [
+        "R_TH"
+      ],
+      "policy": "score_recovery",
+      "kind": "post_reset_stance_bake",
+      "notes": "E927: Post-yaw-reset #2 R_TH +8.4 deg stance residual recovery."
+    },
+    {
+      "id": "E928_wide_sidegaze_chest",
+      "t0_s": 1217.8,
+      "t1_s": 1232.6,
+      "slots": [
+        "CHEST"
+      ],
+      "policy": "score_rejection",
+      "kind": "stationary_sideways_gaze",
+      "notes": "E928: Stationary standing with wide 70 deg sideways gaze CHEST rejection."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "rc0_initial_wear",
+      "t0_s": 0.0,
+      "t1_s": 207.371,
+      "kind": "active_wear",
+      "slots": "all",
+      "notes": "Initial active wear span before TapDetection yaw reset R1."
+    },
+    {
+      "id": "rc3_to_rc5_active_wear",
+      "t0_s": 569.469,
+      "t1_s": 1171.455,
+      "kind": "active_wear",
+      "slots": "all",
+      "notes": "Active wear across R3..R5 yaw reset spans."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0_rc0",
+      "t0_s": 0.0,
+      "t1_s": 207.371,
+      "label": "rc0_pre_r1",
+      "notes": "Active wear prior to TapDetection yaw reset R1."
+    },
+    {
+      "id": "S1_rc1",
+      "t0_s": 207.371,
+      "t1_s": 337.435,
+      "label": "rc1_r1_to_r2",
+      "notes": "Span between yaw resets R1 and R2."
+    },
+    {
+      "id": "S2_q1_post_r2_r_th",
+      "t0_s": 337.435,
+      "t1_s": 569.469,
+      "label": "q1_post_reset_stance_bake_diagnostic",
+      "notes": "Post-R2 R_TH +8.4 deg residual diagnostic span until R3."
+    },
+    {
+      "id": "S3_rc3_rc4",
+      "t0_s": 569.469,
+      "t1_s": 1171.455,
+      "label": "rc3_rc4_active_wear",
+      "notes": "Spans across yaw resets R3 (569.469 s) and R4 (735.640 s) until R5."
+    },
+    {
+      "id": "S4_rc5_pre_gaze",
+      "t0_s": 1171.455,
+      "t1_s": 1217.8,
+      "label": "rc5_post_r5",
+      "notes": "Post-R5 span prior to wide sideways-gaze check."
+    },
+    {
+      "id": "S5_wide_sidegaze_chest",
+      "t0_s": 1217.8,
+      "t1_s": 1232.6,
+      "label": "artifact_d_sidegaze_chest",
+      "notes": "Wide 70 deg sideways gaze CHEST pull diagnostic window."
+    },
+    {
+      "id": "S6_rc5_tail",
+      "t0_s": 1232.6,
+      "t1_s": 1320.813,
+      "label": "rc5_tail",
+      "notes": "Final active wear tail to recording end."
+    }
+  ]
+}

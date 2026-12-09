@@ -1,0 +1,123 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-12-07_001316.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "n_frames": 124152,
+  "duration_s": 767.733,
+  "effective_hz": 161.712,
+  "dropped_frames": 0,
+  "server_version": "37cc03d4",
+  "resets": [
+    {
+      "t_s": 234.265,
+      "rc_old": 0,
+      "rc_new": 1,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 409.541,
+      "rc_old": 1,
+      "rc_new": 2,
+      "type": "mounting",
+      "source": "PhysicsProportionsV2"
+    }
+  ],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "artifact_windows": [
+    {
+      "id": "idle_hmd_controller_freeze",
+      "t0_s": 164.735,
+      "t1_s": 218.6,
+      "slots": "all",
+      "policy": "exclude_clean_curve",
+      "kind": "optical_freeze",
+      "notes": "Verified 36.0 s HMD (175.904..211.922 s) and 53.6 s controller (164.735..218.338 s) idle bit-freeze."
+    },
+    {
+      "id": "sync_stop_and_solve_hitch",
+      "t0_s": 401.4,
+      "t1_s": 402.8,
+      "slots": "all",
+      "policy": "exclude_clean_curve",
+      "kind": "frame_gap",
+      "notes": "Single 1,257.97 ms synchronous stopAndSolve() pose-thread hitch at 401.449 s."
+    },
+    {
+      "id": "both_controllers_in_one_hand_swap",
+      "t0_s": 532.486,
+      "t1_s": 571.067,
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "transient_controller_swap",
+      "notes": "Binary-verified ~36-38.6 s both-controllers-in-one-hand swap episode (L-R distance med 10.9 cm); must NOT abort 300 s arm HMM."
+    },
+    {
+      "id": "E932_event_b_bicep_curls",
+      "t0_s": 572.0,
+      "t1_s": 645.0,
+      "slots": [
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "arm_collinear_bicep_curl",
+      "notes": "E932: Collinear -1.5 cm bicep-curl R_UA pull guarded by V_SCH25_SCL cold Ch1 Fisher Schur guard."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "E929_cold_arm_baseline",
+      "t0_s": 0.0,
+      "t1_s": 420.0,
+      "kind": "cold_arm_calibrated_control",
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "notes": "E929: Calibrated-mode cold-arm baseline (svf_node_info[7,8]=0 100%)."
+    },
+    {
+      "id": "calib_fixture_cam_001316_mount",
+      "t0_s": 319.5,
+      "t1_s": 409.4,
+      "kind": "calib_automount",
+      "slots": "all",
+      "notes": "E930: ContinuousAutoMount with include_hands=True fixture (R2 apply at 409.541 s)."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S1_cold_arm_baseline",
+      "t0_s": 0.0,
+      "t1_s": 420.0,
+      "label": "artifact_b_calibrated_mode_control",
+      "notes": "Calibrated mode svf==0 100%, TinyOri onMax=+1.74 deg."
+    },
+    {
+      "id": "S2_automount_arm_drift",
+      "t0_s": 319.5,
+      "t1_s": 409.4,
+      "label": "calibration_fixture_automount",
+      "notes": "001316_mount include_hands=True R8 Student-t(1) runaway (R_UA=-14.28 deg, body_max=1.34 deg)."
+    },
+    {
+      "id": "S2b_both_controllers_one_hand",
+      "t0_s": 532.486,
+      "t1_s": 571.067,
+      "label": "transient_controller_swap",
+      "notes": "Both controllers held in one hand (38.58 s, med L-R dist 10.9 cm)."
+    },
+    {
+      "id": "S3_event_b_bicep_curls",
+      "t0_s": 572.0,
+      "t1_s": 645.0,
+      "label": "artifact_a_event_b_schur_guard",
+      "notes": "Collinear -1.5 cm bicep-curl R_UA pull guarded by V_SCH25_SCL (-9.50 -> -2.98 deg)."
+    }
+  ]
+}

@@ -14,7 +14,7 @@ import json
 import struct
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 from numpy.lib import format as npfmt
@@ -303,6 +303,55 @@ def _normalize_events_simple(events: list[dict[str, Any]] | None) -> list[dict[s
     return list(events)
 
 
+def _infer_user_cache_subdirs(bin_path: Path, root: Path) -> list[Path]:
+    """Return `root/user1` or `root/user2` when `bin_path` belongs to that user corpus."""
+    out: list[Path] = []
+    parts_low = [p.lower() for p in bin_path.parts]
+    name_low = bin_path.name.lower()
+    root_low = root.name.lower()
+    for user_tag in ("user1", "user2"):
+        in_user_dir = ("sessions_users" in parts_low and user_tag in parts_low) or (
+            bin_path.parent.name.lower() == user_tag
+        )
+        has_prefix = name_low.startswith(f"{user_tag}_")
+        if in_user_dir or has_prefix:
+            if root_low != user_tag:
+                cand_dir = root / user_tag
+                if cand_dir.is_dir():
+                    out.append(cand_dir)
+    return out
+
+
+def _collect_search_roots(
+    bin_path: Path,
+    root: Path,
+    extra_cache_dirs: Sequence[Path] | None = None,
+) -> list[Path]:
+    roots: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        try:
+            rp = p.resolve()
+        except OSError:
+            rp = p
+        if rp not in seen:
+            seen.add(rp)
+            roots.append(p)
+
+    _add(root)
+    for sub in _infer_user_cache_subdirs(bin_path, root):
+        _add(sub)
+    if extra_cache_dirs is not None:
+        for extra in extra_cache_dirs:
+            if extra is not None:
+                ep = Path(extra)
+                _add(ep)
+                for sub in _infer_user_cache_subdirs(bin_path, ep):
+                    _add(sub)
+    return roots
+
+
 def find_matching_ref_cache_file(
     bin_path: Path,
     cache_dir: Path,
@@ -315,6 +364,7 @@ def find_matching_ref_cache_file(
     exact_cache_file: Path | None = None,
     allow_flat_fallback: bool = True,
     max_legacy_mtime_diff_ns: int = LEGACY_MTIME_TOLERANCE_NS,
+    extra_cache_dirs: Sequence[Path] | None = None,
 ) -> Path | None:
     """Find a verified current-hash `.ref.npz` even when `mtime_ns` differs across machines."""
     bin_p = Path(bin_path).resolve()
@@ -341,23 +391,24 @@ def find_matching_ref_cache_file(
         candidates.append(exact_cache_file)
         seen.add(exact_cache_file.resolve())
 
-    hash_dir = root / ref_algo_version / expected_hash
     ref_name = bin_p.stem + ".ref.npz"
-    if hash_dir.is_dir():
-        for cand in sorted(hash_dir.glob(f"*/{ref_name}")):
-            if cand.is_file():
-                rc = cand.resolve()
-                if rc not in seen:
-                    candidates.append(cand)
-                    seen.add(rc)
+    for search_root in _collect_search_roots(bin_p, root, extra_cache_dirs=extra_cache_dirs):
+        hash_dir = search_root / ref_algo_version / expected_hash
+        if hash_dir.is_dir():
+            for cand in sorted(hash_dir.glob(f"*/{ref_name}")):
+                if cand.is_file():
+                    rc = cand.resolve()
+                    if rc not in seen:
+                        candidates.append(cand)
+                        seen.add(rc)
 
-    if allow_flat_fallback:
-        flat_cand = root / ref_name
-        if flat_cand.is_file():
-            rc = flat_cand.resolve()
-            if rc not in seen:
-                candidates.append(flat_cand)
-                seen.add(rc)
+        if allow_flat_fallback:
+            flat_cand = search_root / ref_name
+            if flat_cand.is_file():
+                rc = flat_cand.resolve()
+                if rc not in seen:
+                    candidates.append(flat_cand)
+                    seen.add(rc)
 
     if not candidates:
         return None
@@ -464,6 +515,7 @@ def resolve_existing_reference_cache_path(
     detect_strap_shifts: bool = True,
     use_meta_bo_strict: bool = False,
     allow_flat_fallback: bool = True,
+    extra_cache_dirs: Sequence[Path] | None = None,
 ) -> Path | None:
     """Resolve an existing current-hash `.ref.npz`, tolerating cross-machine `mtime_ns` drift."""
     import offline_pose_reconstructor as _opr
@@ -488,5 +540,6 @@ def resolve_existing_reference_cache_path(
         use_meta_bo_strict=use_meta_bo_strict,
         exact_cache_file=exact,
         allow_flat_fallback=allow_flat_fallback,
+        extra_cache_dirs=extra_cache_dirs,
     )
 

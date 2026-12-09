@@ -1,0 +1,1511 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-12-05_062454.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "n_frames": 208599,
+  "duration_s": 1290.665,
+  "effective_hz": 161.621,
+  "dropped_frames": 0,
+  "server_version": "b79e8ba4",
+  "resets": [
+    {
+      "t_s": 416.847,
+      "rc_old": 0,
+      "rc_new": 1,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 644.067,
+      "rc_old": 1,
+      "rc_new": 2,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 894.362,
+      "rc_old": 2,
+      "rc_new": 3,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 983.613,
+      "rc_old": 3,
+      "rc_new": 4,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 1108.189,
+      "rc_old": 4,
+      "rc_new": 5,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 1221.867,
+      "rc_old": 5,
+      "rc_new": 6,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 1270.468,
+      "rc_old": 6,
+      "rc_new": 7,
+      "type": "mounting",
+      "source": "ContinuousAutoMount"
+    }
+  ],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "artifact_windows": [
+    {
+      "id": "E874_r_th_stale",
+      "t0_s": 100.089,
+      "t1_s": 100.16,
+      "slots": [
+        "R_TH"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E874: RIGHT_UPPER_LEG stale burst (peak 122.03 ms, 13 frames)."
+    },
+    {
+      "id": "l_ctrl_bit_repeat_1",
+      "t0_s": 202.51,
+      "t1_s": 204.941,
+      "slots": [
+        "L_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "optical_freeze_g1",
+      "notes": "Left controller repeats identical pose while connected=true."
+    },
+    {
+      "id": "l_ctrl_bit_repeat_2",
+      "t0_s": 405.905,
+      "t1_s": 410.133,
+      "slots": [
+        "L_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "optical_freeze_g1",
+      "notes": "Left controller repeats identical pose while connected=true."
+    },
+    {
+      "id": "E922_post_r2_l_th_recovery",
+      "t0_s": 644.1,
+      "t1_s": 866.1,
+      "slots": [
+        "L_TH"
+      ],
+      "policy": "score_recovery",
+      "kind": "post_reset_stance_bake",
+      "notes": "E922: Post-yaw-reset L_TH stance residual recovery check."
+    },
+    {
+      "id": "E883_hip_stale",
+      "t0_s": 688.089,
+      "t1_s": 688.248,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E883: HIP stale burst (peak 214.88 ms, 27 frames)."
+    },
+    {
+      "id": "E923_l_ua_close_chest_1",
+      "t0_s": 802.7,
+      "t1_s": 894.3,
+      "slots": [
+        "L_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "arm_close_chest_contraction",
+      "notes": "E923: Contain close-to-chest L_UA contraction overshoot guard."
+    },
+    {
+      "id": "E924_l_ua_close_chest_2",
+      "t0_s": 931.2,
+      "t1_s": 983.4,
+      "slots": [
+        "L_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "arm_close_chest_contraction",
+      "notes": "E924: Contain close-to-chest L_UA contraction overshoot guard."
+    },
+    {
+      "id": "E885_r_sh_stale",
+      "t0_s": 954.048,
+      "t1_s": 954.149,
+      "slots": [
+        "R_SH"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E885: RIGHT_LOWER_LEG stale burst (peak 154.70 ms, 18 frames)."
+    },
+    {
+      "id": "E925_l_sh_leg_cross",
+      "t0_s": 1045.2,
+      "t1_s": 1074.2,
+      "slots": [
+        "L_SH"
+      ],
+      "policy": "score_rejection",
+      "kind": "leg_cross",
+      "notes": "E925: Active wide-stance dancing leg-cross L_SH wrong-way pull guard."
+    },
+    {
+      "id": "r_ctrl_bit_repeat",
+      "t0_s": 1062.006,
+      "t1_s": 1065.796,
+      "slots": [
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "optical_freeze_g1",
+      "notes": "Right controller repeats identical pose while connected=true."
+    },
+    {
+      "id": "E891_waist_stale",
+      "t0_s": 1225.007,
+      "t1_s": 1225.163,
+      "slots": [
+        "WAIST"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E891: WAIST stale burst (peak 208.18 ms, 26 frames)."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "E873_opening_dance",
+      "t0_s": 4.0,
+      "t1_s": 50.0,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E873: Opening repeated leg peaks with active controllers."
+    },
+    {
+      "id": "E875_rhythmic_motion",
+      "t0_s": 154.0,
+      "t1_s": 183.0,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E875: Sustained rhythmic leg and controller motion."
+    },
+    {
+      "id": "E876_whole_body_motion",
+      "t0_s": 320.0,
+      "t1_s": 343.0,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E876: Repeated whole-body movement."
+    },
+    {
+      "id": "E880_post_r1_motion",
+      "t0_s": 434.0,
+      "t1_s": 458.0,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E880: Strong repeated whole-body motion after yaw reset 1."
+    },
+    {
+      "id": "E881_deep_bend",
+      "t0_s": 574.8,
+      "t1_s": 589.6,
+      "kind": "kinematics_deep_bend",
+      "slots": "all",
+      "notes": "E881: Deep head-height excursion with bent legs and horizontal shins."
+    },
+    {
+      "id": "E889_late_motion",
+      "t0_s": 1145.0,
+      "t1_s": 1157.0,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E889: Late repeated leg and trunk acceleration."
+    },
+    {
+      "id": "E892_automount",
+      "t0_s": 1244.641,
+      "t1_s": 1270.473,
+      "kind": "calib_automount",
+      "slots": "all",
+      "notes": "E892: ContinuousAutoMount capture ending in mounting reset R7."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0001",
+      "t0_s": 0.0,
+      "t1_s": 55.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "vertical_bounce_candidate",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.34 m/s, leg acceleration 7.61 m/s^2, upper-arm angular speed 124 deg/s. 10.5..11.5 s: Vertical HMD apex with coincident body acceleration. Foot contact is unobserved. 33.9..34.9 s: Vertical HMD apex with coincident body acceleration. Foot contact is unobserved. 49.7..50.7 s: Vertical HMD apex with coincident body acceleration. Foot contact is unobserved. [Known: E873]"
+    },
+    {
+      "id": "S0002",
+      "t0_s": 55.0,
+      "t1_s": 59.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.29 m/s, leg acceleration 4.02 m/s^2, upper-arm angular speed 89 deg/s."
+    },
+    {
+      "id": "S0003",
+      "t0_s": 59.0,
+      "t1_s": 68.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.16 m/s, leg acceleration 2.91 m/s^2, upper-arm angular speed 67 deg/s."
+    },
+    {
+      "id": "S0004",
+      "t0_s": 68.0,
+      "t1_s": 69.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.32 m/s, leg acceleration 2.44 m/s^2, upper-arm angular speed 44 deg/s."
+    },
+    {
+      "id": "S0005",
+      "t0_s": 69.0,
+      "t1_s": 76.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.23 m/s, leg acceleration 2.62 m/s^2, upper-arm angular speed 70 deg/s."
+    },
+    {
+      "id": "S0006",
+      "t0_s": 76.0,
+      "t1_s": 84.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "none",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.24 m/s, leg acceleration 6.85 m/s^2, upper-arm angular speed 112 deg/s."
+    },
+    {
+      "id": "S0007",
+      "t0_s": 84.0,
+      "t1_s": 97.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.26 m/s, leg acceleration 5.72 m/s^2, upper-arm angular speed 77 deg/s."
+    },
+    {
+      "id": "S0008",
+      "t0_s": 97.0,
+      "t1_s": 101.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "none",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.24 m/s, leg acceleration 5.32 m/s^2, upper-arm angular speed 101 deg/s. [Known: E874]"
+    },
+    {
+      "id": "S0009",
+      "t0_s": 101.0,
+      "t1_s": 112.0,
+      "label": "active_leg_motion",
+      "sub_tags": "both_controllers_near_hmd",
+      "notes": "Active leg motion. Mean horizontal head speed 0.33 m/s, leg acceleration 5.34 m/s^2, upper-arm angular speed 89 deg/s. 103.2..107.2 s: Both controllers within 30 cm of the HMD (10 Hz geometry)."
+    },
+    {
+      "id": "S0010",
+      "t0_s": 112.0,
+      "t1_s": 123.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "none",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.35 m/s, leg acceleration 9.08 m/s^2, upper-arm angular speed 120 deg/s."
+    },
+    {
+      "id": "S0011",
+      "t0_s": 123.0,
+      "t1_s": 126.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.26 m/s, leg acceleration 4.31 m/s^2, upper-arm angular speed 118 deg/s."
+    },
+    {
+      "id": "S0012",
+      "t0_s": 126.0,
+      "t1_s": 136.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.17 m/s, leg acceleration 2.26 m/s^2, upper-arm angular speed 87 deg/s."
+    },
+    {
+      "id": "S0013",
+      "t0_s": 136.0,
+      "t1_s": 140.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.16 m/s, leg acceleration 4.75 m/s^2, upper-arm angular speed 79 deg/s."
+    },
+    {
+      "id": "S0014",
+      "t0_s": 140.0,
+      "t1_s": 150.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "none",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.26 m/s, leg acceleration 9.15 m/s^2, upper-arm angular speed 84 deg/s."
+    },
+    {
+      "id": "S0015",
+      "t0_s": 150.0,
+      "t1_s": 154.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.22 m/s, leg acceleration 6.07 m/s^2, upper-arm angular speed 95 deg/s."
+    },
+    {
+      "id": "S0016",
+      "t0_s": 154.0,
+      "t1_s": 183.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "vertical_bounce_candidate",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.24 m/s, leg acceleration 8.13 m/s^2, upper-arm angular speed 108 deg/s. 155.6..156.6 s: Vertical HMD apex with coincident body acceleration. Foot contact is unobserved. [Known: E875]"
+    },
+    {
+      "id": "S0017",
+      "t0_s": 183.0,
+      "t1_s": 197.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.21 m/s, leg acceleration 3.65 m/s^2, upper-arm angular speed 67 deg/s."
+    },
+    {
+      "id": "S0018",
+      "t0_s": 197.0,
+      "t1_s": 205.0,
+      "label": "mixed_motion",
+      "sub_tags": "left_controller_pose_repeat;right_curl_like_candidate",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.09 m/s, leg acceleration 1.46 m/s^2, upper-arm angular speed 45 deg/s. 202.51..204.941 s: Left controller repeats identical position and orientation. Curl-like candidate: Right 198.00..202.95 s, 54 cm grip rise and 7.5 deg upper-arm swing."
+    },
+    {
+      "id": "S0019",
+      "t0_s": 205.0,
+      "t1_s": 232.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "vertical_bounce_candidate;left_controller_pose_repeat",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.35 m/s, leg acceleration 7.22 m/s^2, upper-arm angular speed 117 deg/s. 210.8..211.8 s: Vertical HMD apex with coincident body acceleration. Foot contact is unobserved. 205.501..205.95 s: Left controller repeats identical position and orientation."
+    },
+    {
+      "id": "S0020",
+      "t0_s": 232.0,
+      "t1_s": 249.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.15 m/s, leg acceleration 2.00 m/s^2, upper-arm angular speed 49 deg/s."
+    },
+    {
+      "id": "S0021",
+      "t0_s": 249.0,
+      "t1_s": 256.0,
+      "label": "active_leg_motion",
+      "sub_tags": "paired_controllers_torso_height",
+      "notes": "Active leg motion. Mean horizontal head speed 0.17 m/s, leg acceleration 4.06 m/s^2, upper-arm angular speed 73 deg/s. 249.8..253.8 s: Controllers within 18 cm of one another in the front torso region (10 Hz geometry)."
+    },
+    {
+      "id": "S0022",
+      "t0_s": 256.0,
+      "t1_s": 274.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "none",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.31 m/s, leg acceleration 8.35 m/s^2, upper-arm angular speed 135 deg/s."
+    },
+    {
+      "id": "S0023",
+      "t0_s": 274.0,
+      "t1_s": 279.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.25 m/s, leg acceleration 3.82 m/s^2, upper-arm angular speed 88 deg/s."
+    },
+    {
+      "id": "S0024",
+      "t0_s": 279.0,
+      "t1_s": 283.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.21 m/s, leg acceleration 2.51 m/s^2, upper-arm angular speed 71 deg/s."
+    },
+    {
+      "id": "S0025",
+      "t0_s": 283.0,
+      "t1_s": 295.0,
+      "label": "arm_dominant_motion",
+      "sub_tags": "none",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.16 m/s, leg acceleration 1.13 m/s^2, upper-arm angular speed 55 deg/s."
+    },
+    {
+      "id": "S0026",
+      "t0_s": 295.0,
+      "t1_s": 309.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.19 m/s, leg acceleration 2.30 m/s^2, upper-arm angular speed 81 deg/s."
+    },
+    {
+      "id": "S0027",
+      "t0_s": 309.0,
+      "t1_s": 316.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "none",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.17 m/s, leg acceleration 7.37 m/s^2, upper-arm angular speed 81 deg/s."
+    },
+    {
+      "id": "S0028",
+      "t0_s": 316.0,
+      "t1_s": 320.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.24 m/s, leg acceleration 4.13 m/s^2, upper-arm angular speed 105 deg/s."
+    },
+    {
+      "id": "S0029",
+      "t0_s": 320.0,
+      "t1_s": 343.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "none",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.30 m/s, leg acceleration 8.14 m/s^2, upper-arm angular speed 122 deg/s. [Known: E876]"
+    },
+    {
+      "id": "S0030",
+      "t0_s": 343.0,
+      "t1_s": 347.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.25 m/s, leg acceleration 3.48 m/s^2, upper-arm angular speed 71 deg/s."
+    },
+    {
+      "id": "S0031",
+      "t0_s": 347.0,
+      "t1_s": 355.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "both_controllers_near_hmd;vertical_bounce_candidate",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.25 m/s, leg acceleration 7.67 m/s^2, upper-arm angular speed 90 deg/s. 350.8..353.6 s: Both controllers within 30 cm of the HMD (10 Hz geometry). 354..355 s: Vertical HMD apex with coincident body acceleration. Foot contact is unobserved."
+    },
+    {
+      "id": "S0032",
+      "t0_s": 355.0,
+      "t1_s": 358.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.34 m/s, leg acceleration 7.74 m/s^2, upper-arm angular speed 123 deg/s."
+    },
+    {
+      "id": "S0033",
+      "t0_s": 358.0,
+      "t1_s": 375.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "none",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.37 m/s, leg acceleration 7.69 m/s^2, upper-arm angular speed 121 deg/s."
+    },
+    {
+      "id": "S0034",
+      "t0_s": 375.0,
+      "t1_s": 381.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.29 m/s, leg acceleration 4.35 m/s^2, upper-arm angular speed 91 deg/s."
+    },
+    {
+      "id": "S0035",
+      "t0_s": 381.0,
+      "t1_s": 407.0,
+      "label": "mixed_motion",
+      "sub_tags": "left_controller_pose_repeat",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.12 m/s, leg acceleration 1.38 m/s^2, upper-arm angular speed 50 deg/s. 405.905..408.219 s: Left controller repeats identical position and orientation."
+    },
+    {
+      "id": "S0036",
+      "t0_s": 407.0,
+      "t1_s": 414.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "left_controller_pose_repeat",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.20 m/s, leg acceleration 6.54 m/s^2, upper-arm angular speed 91 deg/s. 405.905..408.219 s: Left controller repeats identical position and orientation. 408.798..410.133 s: Left controller repeats identical position and orientation."
+    },
+    {
+      "id": "S0037",
+      "t0_s": 414.0,
+      "t1_s": 416.849,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.05 m/s, leg acceleration 1.19 m/s^2, upper-arm angular speed 19 deg/s."
+    },
+    {
+      "id": "S0038",
+      "t0_s": 416.849,
+      "t1_s": 424.5,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.03 m/s, leg acceleration 0.98 m/s^2, upper-arm angular speed 15 deg/s. yaw (TapDetection) at 416.8491693 s, rc=1. [Known: E877]"
+    },
+    {
+      "id": "S0039",
+      "t0_s": 424.5,
+      "t1_s": 427.0,
+      "label": "quiet_standing",
+      "sub_tags": "none",
+      "notes": "Low-motion upright interval after the first yaw reset. Mean horizontal head speed 0.01 m/s, leg acceleration 0.38 m/s^2, upper-arm angular speed 5 deg/s. [Known: E878]"
+    },
+    {
+      "id": "S0040",
+      "t0_s": 427.0,
+      "t1_s": 427.8,
+      "label": "arm_dominant_motion",
+      "sub_tags": "none",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.01 m/s, leg acceleration 0.03 m/s^2, upper-arm angular speed 2 deg/s."
+    },
+    {
+      "id": "S0041",
+      "t0_s": 427.8,
+      "t1_s": 432.8,
+      "label": "rapid_head_turns",
+      "sub_tags": "none",
+      "notes": "Head turns and translation with comparatively upright leg axes. Mean horizontal head speed 0.25 m/s, leg acceleration 1.15 m/s^2, upper-arm angular speed 80 deg/s. [Known: E879]"
+    },
+    {
+      "id": "S0042",
+      "t0_s": 432.8,
+      "t1_s": 434.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.19 m/s, leg acceleration 3.81 m/s^2, upper-arm angular speed 101 deg/s."
+    },
+    {
+      "id": "S0043",
+      "t0_s": 434.0,
+      "t1_s": 458.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "none",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.22 m/s, leg acceleration 9.26 m/s^2, upper-arm angular speed 103 deg/s. [Known: E880]"
+    },
+    {
+      "id": "S0044",
+      "t0_s": 458.0,
+      "t1_s": 462.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.20 m/s, leg acceleration 4.70 m/s^2, upper-arm angular speed 114 deg/s."
+    },
+    {
+      "id": "S0045",
+      "t0_s": 462.0,
+      "t1_s": 488.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.20 m/s, leg acceleration 2.25 m/s^2, upper-arm angular speed 60 deg/s."
+    },
+    {
+      "id": "S0046",
+      "t0_s": 488.0,
+      "t1_s": 499.0,
+      "label": "arm_dominant_motion",
+      "sub_tags": "none",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.26 m/s, leg acceleration 1.10 m/s^2, upper-arm angular speed 55 deg/s."
+    },
+    {
+      "id": "S0047",
+      "t0_s": 499.0,
+      "t1_s": 503.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.06 m/s, leg acceleration 0.54 m/s^2, upper-arm angular speed 20 deg/s."
+    },
+    {
+      "id": "S0048",
+      "t0_s": 503.0,
+      "t1_s": 508.0,
+      "label": "arm_dominant_motion",
+      "sub_tags": "none",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.21 m/s, leg acceleration 1.47 m/s^2, upper-arm angular speed 71 deg/s."
+    },
+    {
+      "id": "S0049",
+      "t0_s": 508.0,
+      "t1_s": 532.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.15 m/s, leg acceleration 1.47 m/s^2, upper-arm angular speed 47 deg/s."
+    },
+    {
+      "id": "S0050",
+      "t0_s": 532.0,
+      "t1_s": 538.0,
+      "label": "arm_dominant_motion",
+      "sub_tags": "none",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.10 m/s, leg acceleration 0.65 m/s^2, upper-arm angular speed 70 deg/s."
+    },
+    {
+      "id": "S0051",
+      "t0_s": 538.0,
+      "t1_s": 546.0,
+      "label": "mixed_motion",
+      "sub_tags": "left_curl_like_candidate",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.16 m/s, leg acceleration 2.49 m/s^2, upper-arm angular speed 71 deg/s. Curl-like candidate: Left 539.30..543.50 s, 46 cm grip rise. First of three similar arcs."
+    },
+    {
+      "id": "S0052",
+      "t0_s": 546.0,
+      "t1_s": 550.0,
+      "label": "active_leg_motion",
+      "sub_tags": "left_curl_like_candidate",
+      "notes": "Active leg motion. Mean horizontal head speed 0.23 m/s, leg acceleration 3.21 m/s^2, upper-arm angular speed 113 deg/s. Curl-like candidate: Left 549.15..553.00 s, 46 cm grip rise. Second of three similar arcs."
+    },
+    {
+      "id": "S0053",
+      "t0_s": 550.0,
+      "t1_s": 564.0,
+      "label": "mixed_motion",
+      "sub_tags": "left_curl_like_candidate",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.15 m/s, leg acceleration 2.10 m/s^2, upper-arm angular speed 82 deg/s. Curl-like candidate: Left 549.15..553.00 s, 46 cm grip rise. Second of three similar arcs."
+    },
+    {
+      "id": "S0054",
+      "t0_s": 564.0,
+      "t1_s": 567.0,
+      "label": "arm_dominant_motion",
+      "sub_tags": "left_curl_like_candidate",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.16 m/s, leg acceleration 1.22 m/s^2, upper-arm angular speed 49 deg/s. Curl-like candidate: Left 564.66..568.10 s, 48 cm grip rise. Third of three similar arcs."
+    },
+    {
+      "id": "S0055",
+      "t0_s": 567.0,
+      "t1_s": 574.8,
+      "label": "mixed_motion",
+      "sub_tags": "left_curl_like_candidate",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.22 m/s, leg acceleration 2.18 m/s^2, upper-arm angular speed 94 deg/s. Curl-like candidate: Left 564.66..568.10 s, 48 cm grip rise. Third of three similar arcs."
+    },
+    {
+      "id": "S0056",
+      "t0_s": 574.8,
+      "t1_s": 576.6,
+      "label": "low_bent_leg_transition",
+      "sub_tags": "right_controller_near_waist",
+      "notes": "Head descends as both knees flex. Mean horizontal head speed 0.34 m/s, leg acceleration 1.66 m/s^2, upper-arm angular speed 70 deg/s. 575.911..578.461 s: Right controller within 25 cm of the recorded FK waist. [Known: E881]"
+    },
+    {
+      "id": "S0057",
+      "t0_s": 576.6,
+      "t1_s": 588.4,
+      "label": "low_bent_leg_motion",
+      "sub_tags": "both_controllers_waist_height;right_controller_near_waist",
+      "notes": "Low head height, flexed knees and nearly horizontal shin axes. Mean horizontal head speed 0.33 m/s, leg acceleration 1.62 m/s^2, upper-arm angular speed 72 deg/s. 577.1..579.2 s: Both grips in the modeled waist-height region (10 Hz geometry). 575.911..578.461 s: Right controller within 25 cm of the recorded FK waist. [Known: E881]"
+    },
+    {
+      "id": "S0058",
+      "t0_s": 588.4,
+      "t1_s": 589.6,
+      "label": "low_bent_leg_transition",
+      "sub_tags": "none",
+      "notes": "Head rises and shins return toward vertical. Mean horizontal head speed 0.48 m/s, leg acceleration 3.42 m/s^2, upper-arm angular speed 62 deg/s. [Known: E881]"
+    },
+    {
+      "id": "S0059",
+      "t0_s": 589.6,
+      "t1_s": 600.0,
+      "label": "mixed_motion",
+      "sub_tags": "both_controllers_near_hmd",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.17 m/s, leg acceleration 2.15 m/s^2, upper-arm angular speed 48 deg/s. 594.9..598.7 s: Both controllers within 30 cm of the HMD (10 Hz geometry)."
+    },
+    {
+      "id": "S0060",
+      "t0_s": 600.0,
+      "t1_s": 603.0,
+      "label": "arm_dominant_motion",
+      "sub_tags": "none",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.10 m/s, leg acceleration 1.28 m/s^2, upper-arm angular speed 50 deg/s."
+    },
+    {
+      "id": "S0061",
+      "t0_s": 603.0,
+      "t1_s": 630.52,
+      "label": "mixed_motion",
+      "sub_tags": "left_controller_near_hmd;upper_arms_left_candidate",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.17 m/s, leg acceleration 1.71 m/s^2, upper-arm angular speed 57 deg/s. 626.699..631.761 s: Left controller within 25 cm of the HMD. 610.7..611.6 s: Both upper-arm vectors incline to the modeled left."
+    },
+    {
+      "id": "S0062",
+      "t0_s": 630.52,
+      "t1_s": 631.57,
+      "label": "deep_bend",
+      "sub_tags": "left_controller_near_hmd",
+      "notes": "Brief drop in head height with chest tilt. Mean horizontal head speed 0.35 m/s, leg acceleration 2.71 m/s^2, upper-arm angular speed 84 deg/s. 626.699..631.761 s: Left controller within 25 cm of the HMD."
+    },
+    {
+      "id": "S0063",
+      "t0_s": 631.57,
+      "t1_s": 644.068,
+      "label": "mixed_motion",
+      "sub_tags": "left_controller_near_hmd",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.16 m/s, leg acceleration 1.83 m/s^2, upper-arm angular speed 48 deg/s. 626.699..631.761 s: Left controller within 25 cm of the HMD."
+    },
+    {
+      "id": "S0064",
+      "t0_s": 644.068,
+      "t1_s": 652.0,
+      "label": "mixed_motion",
+      "sub_tags": "left_curl_like_candidate",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.09 m/s, leg acceleration 1.15 m/s^2, upper-arm angular speed 31 deg/s. yaw (TapDetection) at 644.0677436 s, rc=2. Curl-like candidate: Left 644.85..651.50 s, 61 cm grip rise. Rising and falling stroke plane normals differ by 58 deg. [Known: E882]"
+    },
+    {
+      "id": "S0065",
+      "t0_s": 652.0,
+      "t1_s": 655.0,
+      "label": "arm_dominant_motion",
+      "sub_tags": "none",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.13 m/s, leg acceleration 0.73 m/s^2, upper-arm angular speed 37 deg/s."
+    },
+    {
+      "id": "S0066",
+      "t0_s": 655.0,
+      "t1_s": 662.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.14 m/s, leg acceleration 2.91 m/s^2, upper-arm angular speed 58 deg/s."
+    },
+    {
+      "id": "S0067",
+      "t0_s": 662.0,
+      "t1_s": 666.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.17 m/s, leg acceleration 5.10 m/s^2, upper-arm angular speed 57 deg/s."
+    },
+    {
+      "id": "S0068",
+      "t0_s": 666.0,
+      "t1_s": 669.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "none",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.19 m/s, leg acceleration 10.38 m/s^2, upper-arm angular speed 95 deg/s."
+    },
+    {
+      "id": "S0069",
+      "t0_s": 669.0,
+      "t1_s": 675.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.21 m/s, leg acceleration 4.53 m/s^2, upper-arm angular speed 104 deg/s."
+    },
+    {
+      "id": "S0070",
+      "t0_s": 675.0,
+      "t1_s": 687.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.19 m/s, leg acceleration 1.62 m/s^2, upper-arm angular speed 44 deg/s."
+    },
+    {
+      "id": "S0071",
+      "t0_s": 687.0,
+      "t1_s": 690.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.12 m/s, leg acceleration 4.03 m/s^2, upper-arm angular speed 54 deg/s. [Known: E883]"
+    },
+    {
+      "id": "S0072",
+      "t0_s": 690.0,
+      "t1_s": 695.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "right_controller_near_hmd",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.11 m/s, leg acceleration 4.66 m/s^2, upper-arm angular speed 80 deg/s. 690.577..698.404 s: Right controller within 25 cm of the HMD."
+    },
+    {
+      "id": "S0073",
+      "t0_s": 695.0,
+      "t1_s": 727.0,
+      "label": "mixed_motion",
+      "sub_tags": "right_controller_near_hmd",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.11 m/s, leg acceleration 1.90 m/s^2, upper-arm angular speed 52 deg/s. 690.577..698.404 s: Right controller within 25 cm of the HMD."
+    },
+    {
+      "id": "S0074",
+      "t0_s": 727.0,
+      "t1_s": 734.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.19 m/s, leg acceleration 5.07 m/s^2, upper-arm angular speed 83 deg/s."
+    },
+    {
+      "id": "S0075",
+      "t0_s": 734.0,
+      "t1_s": 738.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.25 m/s, leg acceleration 2.61 m/s^2, upper-arm angular speed 91 deg/s."
+    },
+    {
+      "id": "S0076",
+      "t0_s": 738.0,
+      "t1_s": 746.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.18 m/s, leg acceleration 6.54 m/s^2, upper-arm angular speed 78 deg/s."
+    },
+    {
+      "id": "S0077",
+      "t0_s": 746.0,
+      "t1_s": 755.0,
+      "label": "mixed_motion",
+      "sub_tags": "both_controllers_near_hmd;left_curl_like_candidate",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.11 m/s, leg acceleration 1.75 m/s^2, upper-arm angular speed 40 deg/s. 751.7..755.3 s: Both controllers within 30 cm of the HMD (10 Hz geometry). Curl-like candidate: Left 751.00..755.85 s, 73 cm grip rise and 10 deg disagreement between the rise and fall plane normals. Both grips also approach the HMD."
+    },
+    {
+      "id": "S0078",
+      "t0_s": 755.0,
+      "t1_s": 759.0,
+      "label": "arm_dominant_motion",
+      "sub_tags": "both_controllers_near_hmd;left_curl_like_candidate",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.11 m/s, leg acceleration 1.42 m/s^2, upper-arm angular speed 59 deg/s. 751.7..755.3 s: Both controllers within 30 cm of the HMD (10 Hz geometry). Curl-like candidate: Left 751.00..755.85 s, 73 cm grip rise and 10 deg disagreement between the rise and fall plane normals. Both grips also approach the HMD."
+    },
+    {
+      "id": "S0079",
+      "t0_s": 759.0,
+      "t1_s": 784.0,
+      "label": "mixed_motion",
+      "sub_tags": "paired_controllers_torso_height",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.11 m/s, leg acceleration 1.19 m/s^2, upper-arm angular speed 33 deg/s. 772.6..776.8 s: Controllers within 18 cm of one another in the front torso region (10 Hz geometry)."
+    },
+    {
+      "id": "S0080",
+      "t0_s": 784.0,
+      "t1_s": 788.0,
+      "label": "arm_dominant_motion",
+      "sub_tags": "none",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.04 m/s, leg acceleration 0.44 m/s^2, upper-arm angular speed 37 deg/s."
+    },
+    {
+      "id": "S0081",
+      "t0_s": 788.0,
+      "t1_s": 794.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.14 m/s, leg acceleration 2.48 m/s^2, upper-arm angular speed 65 deg/s."
+    },
+    {
+      "id": "S0082",
+      "t0_s": 794.0,
+      "t1_s": 797.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.22 m/s, leg acceleration 3.69 m/s^2, upper-arm angular speed 109 deg/s."
+    },
+    {
+      "id": "S0083",
+      "t0_s": 797.0,
+      "t1_s": 806.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "none",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.20 m/s, leg acceleration 4.96 m/s^2, upper-arm angular speed 87 deg/s."
+    },
+    {
+      "id": "S0084",
+      "t0_s": 806.0,
+      "t1_s": 808.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.12 m/s, leg acceleration 2.75 m/s^2, upper-arm angular speed 114 deg/s."
+    },
+    {
+      "id": "S0085",
+      "t0_s": 808.0,
+      "t1_s": 814.0,
+      "label": "arm_dominant_motion",
+      "sub_tags": "none",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.05 m/s, leg acceleration 0.48 m/s^2, upper-arm angular speed 54 deg/s."
+    },
+    {
+      "id": "S0086",
+      "t0_s": 814.0,
+      "t1_s": 849.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.18 m/s, leg acceleration 2.31 m/s^2, upper-arm angular speed 71 deg/s."
+    },
+    {
+      "id": "S0087",
+      "t0_s": 849.0,
+      "t1_s": 852.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.11 m/s, leg acceleration 2.50 m/s^2, upper-arm angular speed 87 deg/s."
+    },
+    {
+      "id": "S0088",
+      "t0_s": 852.0,
+      "t1_s": 860.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "none",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.29 m/s, leg acceleration 6.16 m/s^2, upper-arm angular speed 86 deg/s."
+    },
+    {
+      "id": "S0089",
+      "t0_s": 860.0,
+      "t1_s": 867.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.25 m/s, leg acceleration 3.29 m/s^2, upper-arm angular speed 70 deg/s."
+    },
+    {
+      "id": "S0090",
+      "t0_s": 867.0,
+      "t1_s": 871.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "none",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.21 m/s, leg acceleration 3.68 m/s^2, upper-arm angular speed 69 deg/s."
+    },
+    {
+      "id": "S0091",
+      "t0_s": 871.0,
+      "t1_s": 877.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.15 m/s, leg acceleration 1.77 m/s^2, upper-arm angular speed 46 deg/s."
+    },
+    {
+      "id": "S0092",
+      "t0_s": 877.0,
+      "t1_s": 881.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.30 m/s, leg acceleration 5.33 m/s^2, upper-arm angular speed 96 deg/s."
+    },
+    {
+      "id": "S0093",
+      "t0_s": 881.0,
+      "t1_s": 890.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "none",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.18 m/s, leg acceleration 4.01 m/s^2, upper-arm angular speed 74 deg/s."
+    },
+    {
+      "id": "S0094",
+      "t0_s": 890.0,
+      "t1_s": 894.365,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.10 m/s, leg acceleration 1.34 m/s^2, upper-arm angular speed 37 deg/s."
+    },
+    {
+      "id": "S0095",
+      "t0_s": 894.365,
+      "t1_s": 904.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.19 m/s, leg acceleration 1.87 m/s^2, upper-arm angular speed 64 deg/s. yaw (TapDetection) at 894.3654907 s, rc=3. [Known: E884]"
+    },
+    {
+      "id": "S0096",
+      "t0_s": 904.0,
+      "t1_s": 925.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "paired_controllers_torso_height",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.21 m/s, leg acceleration 5.52 m/s^2, upper-arm angular speed 101 deg/s. 907.2..911.4 s: Controllers within 18 cm of one another in the front torso region (10 Hz geometry)."
+    },
+    {
+      "id": "S0097",
+      "t0_s": 925.0,
+      "t1_s": 941.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.17 m/s, leg acceleration 2.23 m/s^2, upper-arm angular speed 67 deg/s."
+    },
+    {
+      "id": "S0098",
+      "t0_s": 941.0,
+      "t1_s": 944.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.16 m/s, leg acceleration 4.23 m/s^2, upper-arm angular speed 70 deg/s."
+    },
+    {
+      "id": "S0099",
+      "t0_s": 944.0,
+      "t1_s": 948.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.12 m/s, leg acceleration 1.55 m/s^2, upper-arm angular speed 41 deg/s."
+    },
+    {
+      "id": "S0100",
+      "t0_s": 948.0,
+      "t1_s": 957.0,
+      "label": "arm_dominant_motion",
+      "sub_tags": "none",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.12 m/s, leg acceleration 1.37 m/s^2, upper-arm angular speed 56 deg/s. [Known: E885]"
+    },
+    {
+      "id": "S0101",
+      "t0_s": 957.0,
+      "t1_s": 961.0,
+      "label": "mixed_motion",
+      "sub_tags": "bilateral_curl_like_candidate",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.14 m/s, leg acceleration 2.39 m/s^2, upper-arm angular speed 47 deg/s. Curl-like candidate: Left 958.05..961.15 s and right 957.51..961.51 s. Grips rise 50 and 47 cm. The left trajectory gives the more repeatable plane."
+    },
+    {
+      "id": "S0102",
+      "t0_s": 961.0,
+      "t1_s": 975.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "bilateral_curl_like_candidate",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.21 m/s, leg acceleration 6.24 m/s^2, upper-arm angular speed 91 deg/s. Curl-like candidate: Left 958.05..961.15 s and right 957.51..961.51 s. Grips rise 50 and 47 cm. The left trajectory gives the more repeatable plane. Curl-like candidate: Left 965.80..968.95 s and right 966.65..969.01 s. Grips rise 72 and 69 cm during concurrent torso motion."
+    },
+    {
+      "id": "S0103",
+      "t0_s": 975.0,
+      "t1_s": 979.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.17 m/s, leg acceleration 6.96 m/s^2, upper-arm angular speed 80 deg/s."
+    },
+    {
+      "id": "S0104",
+      "t0_s": 979.0,
+      "t1_s": 983.613,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.07 m/s, leg acceleration 0.81 m/s^2, upper-arm angular speed 26 deg/s."
+    },
+    {
+      "id": "S0105",
+      "t0_s": 983.613,
+      "t1_s": 995.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.11 m/s, leg acceleration 2.02 m/s^2, upper-arm angular speed 57 deg/s. yaw (TapDetection) at 983.612955 s, rc=4. [Known: E886]"
+    },
+    {
+      "id": "S0106",
+      "t0_s": 995.0,
+      "t1_s": 998.0,
+      "label": "active_leg_motion",
+      "sub_tags": "paired_controllers_torso_height",
+      "notes": "Active leg motion. Mean horizontal head speed 0.13 m/s, leg acceleration 4.29 m/s^2, upper-arm angular speed 62 deg/s. 995.4..1000.2 s: Controllers within 18 cm of one another in the front torso region (10 Hz geometry)."
+    },
+    {
+      "id": "S0107",
+      "t0_s": 998.0,
+      "t1_s": 1009.0,
+      "label": "mixed_motion",
+      "sub_tags": "paired_controllers_torso_height",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.08 m/s, leg acceleration 1.91 m/s^2, upper-arm angular speed 53 deg/s. 995.4..1000.2 s: Controllers within 18 cm of one another in the front torso region (10 Hz geometry)."
+    },
+    {
+      "id": "S0108",
+      "t0_s": 1009.0,
+      "t1_s": 1013.0,
+      "label": "arm_dominant_motion",
+      "sub_tags": "left_curl_like_candidate",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.10 m/s, leg acceleration 0.48 m/s^2, upper-arm angular speed 37 deg/s. Curl-like candidate: Left 1010.75..1014.30 s, 52 cm grip rise, 8 deg upper-arm swing, 4 deg torso rotation."
+    },
+    {
+      "id": "S0109",
+      "t0_s": 1013.0,
+      "t1_s": 1045.93,
+      "label": "mixed_motion",
+      "sub_tags": "right_controller_near_hmd;left_curl_like_candidate",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.20 m/s, leg acceleration 1.67 m/s^2, upper-arm angular speed 48 deg/s. 1033.94..1040.82 s: Right controller within 25 cm of the HMD. Curl-like candidate: Left 1010.75..1014.30 s, 52 cm grip rise, 8 deg upper-arm swing, 4 deg torso rotation."
+    },
+    {
+      "id": "S0110",
+      "t0_s": 1045.93,
+      "t1_s": 1046.98,
+      "label": "deep_bend",
+      "sub_tags": "none",
+      "notes": "Head lowers and chest tilts. Mean horizontal head speed 0.27 m/s, leg acceleration 1.30 m/s^2, upper-arm angular speed 51 deg/s."
+    },
+    {
+      "id": "S0111",
+      "t0_s": 1046.98,
+      "t1_s": 1047.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.27 m/s, leg acceleration 4.25 m/s^2, upper-arm angular speed 69 deg/s."
+    },
+    {
+      "id": "S0112",
+      "t0_s": 1047.0,
+      "t1_s": 1055.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.26 m/s, leg acceleration 3.72 m/s^2, upper-arm angular speed 81 deg/s."
+    },
+    {
+      "id": "S0113",
+      "t0_s": 1055.0,
+      "t1_s": 1068.0,
+      "label": "mixed_motion",
+      "sub_tags": "right_controller_pose_repeat",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.14 m/s, leg acceleration 2.14 m/s^2, upper-arm angular speed 81 deg/s. 1062.01..1064.32 s: Right controller repeats identical position and orientation. 1065.04..1065.8 s: Right controller repeats identical position and orientation."
+    },
+    {
+      "id": "S0114",
+      "t0_s": 1068.0,
+      "t1_s": 1073.0,
+      "label": "arm_dominant_motion",
+      "sub_tags": "none",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.11 m/s, leg acceleration 1.03 m/s^2, upper-arm angular speed 72 deg/s."
+    },
+    {
+      "id": "S0115",
+      "t0_s": 1073.0,
+      "t1_s": 1084.07,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.13 m/s, leg acceleration 2.60 m/s^2, upper-arm angular speed 72 deg/s."
+    },
+    {
+      "id": "S0116",
+      "t0_s": 1084.07,
+      "t1_s": 1086.41,
+      "label": "deep_bend",
+      "sub_tags": "none",
+      "notes": "Chest tilts and the head drops. Mean horizontal head speed 0.03 m/s, leg acceleration 0.21 m/s^2, upper-arm angular speed 22 deg/s."
+    },
+    {
+      "id": "S0117",
+      "t0_s": 1086.41,
+      "t1_s": 1094.0,
+      "label": "mixed_motion",
+      "sub_tags": "upper_arms_right_candidate",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.14 m/s, leg acceleration 1.22 m/s^2, upper-arm angular speed 36 deg/s. 1086.7..1092.6 s: Intermittent rightward upper-arm inclination relative to each modeled shoulder."
+    },
+    {
+      "id": "S0118",
+      "t0_s": 1094.0,
+      "t1_s": 1095.24,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.24 m/s, leg acceleration 4.51 m/s^2, upper-arm angular speed 62 deg/s."
+    },
+    {
+      "id": "S0119",
+      "t0_s": 1095.24,
+      "t1_s": 1096.77,
+      "label": "deep_bend",
+      "sub_tags": "none",
+      "notes": "Head lowers during simultaneous trunk tilt and twist. Mean horizontal head speed 0.24 m/s, leg acceleration 4.68 m/s^2, upper-arm angular speed 70 deg/s. [Known: E887]"
+    },
+    {
+      "id": "S0120",
+      "t0_s": 1096.77,
+      "t1_s": 1099.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.28 m/s, leg acceleration 3.73 m/s^2, upper-arm angular speed 152 deg/s."
+    },
+    {
+      "id": "S0121",
+      "t0_s": 1099.0,
+      "t1_s": 1103.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.19 m/s, leg acceleration 1.97 m/s^2, upper-arm angular speed 76 deg/s."
+    },
+    {
+      "id": "S0122",
+      "t0_s": 1103.0,
+      "t1_s": 1108.19,
+      "label": "arm_dominant_motion",
+      "sub_tags": "none",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.15 m/s, leg acceleration 1.59 m/s^2, upper-arm angular speed 36 deg/s."
+    },
+    {
+      "id": "S0123",
+      "t0_s": 1108.19,
+      "t1_s": 1110.0,
+      "label": "arm_dominant_motion",
+      "sub_tags": "none",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.08 m/s, leg acceleration 1.44 m/s^2, upper-arm angular speed 37 deg/s. yaw (TapDetection) at 1108.189666 s, rc=5. [Known: E888]"
+    },
+    {
+      "id": "S0124",
+      "t0_s": 1110.0,
+      "t1_s": 1111.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.24 m/s, leg acceleration 2.20 m/s^2, upper-arm angular speed 68 deg/s."
+    },
+    {
+      "id": "S0125",
+      "t0_s": 1111.0,
+      "t1_s": 1116.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.45 m/s, leg acceleration 3.76 m/s^2, upper-arm angular speed 149 deg/s."
+    },
+    {
+      "id": "S0126",
+      "t0_s": 1116.0,
+      "t1_s": 1120.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.17 m/s, leg acceleration 1.79 m/s^2, upper-arm angular speed 118 deg/s."
+    },
+    {
+      "id": "S0127",
+      "t0_s": 1120.0,
+      "t1_s": 1131.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.13 m/s, leg acceleration 4.22 m/s^2, upper-arm angular speed 81 deg/s."
+    },
+    {
+      "id": "S0128",
+      "t0_s": 1131.0,
+      "t1_s": 1145.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.24 m/s, leg acceleration 2.32 m/s^2, upper-arm angular speed 75 deg/s."
+    },
+    {
+      "id": "S0129",
+      "t0_s": 1145.0,
+      "t1_s": 1157.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "none",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.21 m/s, leg acceleration 5.26 m/s^2, upper-arm angular speed 90 deg/s. [Known: E889]"
+    },
+    {
+      "id": "S0130",
+      "t0_s": 1157.0,
+      "t1_s": 1166.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.18 m/s, leg acceleration 4.25 m/s^2, upper-arm angular speed 102 deg/s."
+    },
+    {
+      "id": "S0131",
+      "t0_s": 1166.0,
+      "t1_s": 1171.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.09 m/s, leg acceleration 1.12 m/s^2, upper-arm angular speed 36 deg/s."
+    },
+    {
+      "id": "S0132",
+      "t0_s": 1171.0,
+      "t1_s": 1177.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.14 m/s, leg acceleration 3.28 m/s^2, upper-arm angular speed 60 deg/s."
+    },
+    {
+      "id": "S0133",
+      "t0_s": 1177.0,
+      "t1_s": 1181.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.10 m/s, leg acceleration 1.26 m/s^2, upper-arm angular speed 63 deg/s."
+    },
+    {
+      "id": "S0134",
+      "t0_s": 1181.0,
+      "t1_s": 1185.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.16 m/s, leg acceleration 4.87 m/s^2, upper-arm angular speed 72 deg/s."
+    },
+    {
+      "id": "S0135",
+      "t0_s": 1185.0,
+      "t1_s": 1199.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.12 m/s, leg acceleration 1.33 m/s^2, upper-arm angular speed 40 deg/s."
+    },
+    {
+      "id": "S0136",
+      "t0_s": 1199.0,
+      "t1_s": 1202.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.27 m/s, leg acceleration 5.46 m/s^2, upper-arm angular speed 85 deg/s."
+    },
+    {
+      "id": "S0137",
+      "t0_s": 1202.0,
+      "t1_s": 1211.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "none",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.22 m/s, leg acceleration 9.96 m/s^2, upper-arm angular speed 109 deg/s."
+    },
+    {
+      "id": "S0138",
+      "t0_s": 1211.0,
+      "t1_s": 1216.0,
+      "label": "active_leg_motion",
+      "sub_tags": "none",
+      "notes": "Active leg motion. Mean horizontal head speed 0.16 m/s, leg acceleration 4.89 m/s^2, upper-arm angular speed 90 deg/s."
+    },
+    {
+      "id": "S0139",
+      "t0_s": 1216.0,
+      "t1_s": 1221.0,
+      "label": "rhythmic_full_body",
+      "sub_tags": "none",
+      "notes": "Repeated leg acceleration peaks with moving controllers. Mean horizontal head speed 0.16 m/s, leg acceleration 5.58 m/s^2, upper-arm angular speed 73 deg/s."
+    },
+    {
+      "id": "S0140",
+      "t0_s": 1221.0,
+      "t1_s": 1221.867,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.04 m/s, leg acceleration 0.27 m/s^2, upper-arm angular speed 20 deg/s."
+    },
+    {
+      "id": "S0141",
+      "t0_s": 1221.867,
+      "t1_s": 1244.641,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.07 m/s, leg acceleration 0.91 m/s^2, upper-arm angular speed 33 deg/s. yaw (TapDetection) at 1221.8674621 s, rc=6. [Known: E890;E891]"
+    },
+    {
+      "id": "S0142",
+      "t0_s": 1244.641,
+      "t1_s": 1245.0,
+      "label": "mixed_motion",
+      "sub_tags": "rigid_pip_off",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.01 m/s, leg acceleration 0.05 m/s^2, upper-arm angular speed 3 deg/s. [Known: E892]"
+    },
+    {
+      "id": "S0143",
+      "t0_s": 1245.0,
+      "t1_s": 1247.8,
+      "label": "quiet_standing",
+      "sub_tags": "rigid_pip_off",
+      "notes": "Low motion near upright reference height. Mean horizontal head speed 0.03 m/s, leg acceleration 0.41 m/s^2, upper-arm angular speed 20 deg/s. [Known: E892]"
+    },
+    {
+      "id": "S0144",
+      "t0_s": 1247.8,
+      "t1_s": 1250.3,
+      "label": "quiet_standing",
+      "sub_tags": "rigid_pip_off",
+      "notes": "Low-motion upright pause during the mounting interval. Mean horizontal head speed 0.02 m/s, leg acceleration 0.06 m/s^2, upper-arm angular speed 4 deg/s. [Known: E892;E893]"
+    },
+    {
+      "id": "S0145",
+      "t0_s": 1250.3,
+      "t1_s": 1252.37,
+      "label": "crouch",
+      "sub_tags": "rigid_pip_off",
+      "notes": "Head descends as both knees flex during the mounting interval. Mean horizontal head speed 0.17 m/s, leg acceleration 0.28 m/s^2, upper-arm angular speed 52 deg/s. [Known: E892;E894]"
+    },
+    {
+      "id": "S0146",
+      "t0_s": 1252.37,
+      "t1_s": 1255.58,
+      "label": "crouch",
+      "sub_tags": "rigid_pip_off",
+      "notes": "Low hold with both thighs tilted and shins near vertical. Mean horizontal head speed 0.02 m/s, leg acceleration 0.20 m/s^2, upper-arm angular speed 6 deg/s. [Known: E892;E894]"
+    },
+    {
+      "id": "S0147",
+      "t0_s": 1255.58,
+      "t1_s": 1257.2,
+      "label": "crouch",
+      "sub_tags": "rigid_pip_off",
+      "notes": "Head rises and both knees extend. Mean horizontal head speed 0.21 m/s, leg acceleration 0.31 m/s^2, upper-arm angular speed 62 deg/s. [Known: E892;E894]"
+    },
+    {
+      "id": "S0148",
+      "t0_s": 1257.2,
+      "t1_s": 1257.8,
+      "label": "mixed_motion",
+      "sub_tags": "rigid_pip_off",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.09 m/s, leg acceleration 0.18 m/s^2, upper-arm angular speed 32 deg/s. [Known: E892]"
+    },
+    {
+      "id": "S0149",
+      "t0_s": 1257.8,
+      "t1_s": 1268.0,
+      "label": "walking",
+      "sub_tags": "rigid_pip_off",
+      "notes": "Upright translation with repeated bilateral knee flexion during the mounting interval. Mean horizontal head speed 0.37 m/s, leg acceleration 2.42 m/s^2, upper-arm angular speed 27 deg/s. [Known: E892;E895]"
+    },
+    {
+      "id": "S0150",
+      "t0_s": 1268.0,
+      "t1_s": 1268.7,
+      "label": "mixed_motion",
+      "sub_tags": "rigid_pip_off",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.07 m/s, leg acceleration 1.13 m/s^2, upper-arm angular speed 7 deg/s. [Known: E892]"
+    },
+    {
+      "id": "S0151",
+      "t0_s": 1268.7,
+      "t1_s": 1270.473,
+      "label": "quiet_standing",
+      "sub_tags": "rigid_pip_off",
+      "notes": "Low-motion upright interval across the mounting reset. Mean horizontal head speed 0.04 m/s, leg acceleration 0.12 m/s^2, upper-arm angular speed 4 deg/s. [Known: E892]"
+    },
+    {
+      "id": "S0152",
+      "t0_s": 1270.473,
+      "t1_s": 1272.0,
+      "label": "quiet_standing",
+      "sub_tags": "none",
+      "notes": "Low-motion upright interval across the mounting reset. Mean horizontal head speed 0.01 m/s, leg acceleration 0.24 m/s^2, upper-arm angular speed 14 deg/s. mounting (ContinuousAutoMount) at 1270.4727084 s, rc=7. [Known: E896]"
+    },
+    {
+      "id": "S0153",
+      "t0_s": 1272.0,
+      "t1_s": 1274.0,
+      "label": "quiet_standing",
+      "sub_tags": "none",
+      "notes": "Low motion near upright reference height. Mean horizontal head speed 0.03 m/s, leg acceleration 0.42 m/s^2, upper-arm angular speed 19 deg/s."
+    },
+    {
+      "id": "S0154",
+      "t0_s": 1274.0,
+      "t1_s": 1282.8,
+      "label": "arm_dominant_motion",
+      "sub_tags": "none",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.03 m/s, leg acceleration 0.22 m/s^2, upper-arm angular speed 41 deg/s."
+    },
+    {
+      "id": "S0155",
+      "t0_s": 1282.8,
+      "t1_s": 1285.9,
+      "label": "rapid_head_turns",
+      "sub_tags": "none",
+      "notes": "Head rotation with little lower-body motion. Mean horizontal head speed 0.20 m/s, leg acceleration 0.10 m/s^2, upper-arm angular speed 52 deg/s. [Known: E897]"
+    },
+    {
+      "id": "S0156",
+      "t0_s": 1285.9,
+      "t1_s": 1286.0,
+      "label": "arm_dominant_motion",
+      "sub_tags": "none",
+      "notes": "Upper-arm or controller motion with lower leg acceleration. Mean horizontal head speed 0.18 m/s, leg acceleration 0.08 m/s^2, upper-arm angular speed 196 deg/s."
+    },
+    {
+      "id": "S0157",
+      "t0_s": 1286.0,
+      "t1_s": 1289.0,
+      "label": "mixed_motion",
+      "sub_tags": "none",
+      "notes": "Mixed head, limb and trunk motion. Mean horizontal head speed 0.05 m/s, leg acceleration 0.04 m/s^2, upper-arm angular speed 34 deg/s."
+    },
+    {
+      "id": "S0158",
+      "t0_s": 1289.0,
+      "t1_s": 1290.665,
+      "label": "quiet_standing",
+      "sub_tags": "none",
+      "notes": "Low-motion upright ending. Mean horizontal head speed 0.03 m/s, leg acceleration 0.02 m/s^2, upper-arm angular speed 4 deg/s."
+    }
+  ]
+}

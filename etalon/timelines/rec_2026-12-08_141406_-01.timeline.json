@@ -1,0 +1,101 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-12-08_141406_-01.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "n_frames": 97596,
+  "duration_s": 599.999,
+  "effective_hz": 162.66,
+  "dropped_frames": 0,
+  "server_version": "ce01ed38",
+  "resets": [],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "artifact_windows": [
+    {
+      "id": "E946_cold_tinyori_arms",
+      "t0_s": 25.0,
+      "t1_s": 420.0,
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "cold_arm_tinyori",
+      "notes": "E946: Cold-start calibrated mode before BgRef arm lock must reject uncorroborated arm pull."
+    },
+    {
+      "id": "E947_hand_pass_cross",
+      "t0_s": 230.2,
+      "t1_s": 272.2,
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "arm_hand_pass",
+      "notes": "E947: Controller R-to-L pass and crossed-arm dance negative control."
+    },
+    {
+      "id": "E948_arm_acquire_midslew",
+      "t0_s": 420.0,
+      "t1_s": 599.999,
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "policy": "score_recovery",
+      "kind": "arm_slew_completion",
+      "notes": "E948: Active dancing arm acquisition must complete without mid-slew freeze."
+    },
+    {
+      "id": "E949_hands_together_face",
+      "t0_s": 501.4,
+      "t1_s": 513.4,
+      "slots": [
+        "CHEST",
+        "L_UA",
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "arm_hand_pass",
+      "notes": "E949: Both controllers held rigidly together near face negative control."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "active_dancing_arm_acquisition",
+      "t0_s": 420.0,
+      "t1_s": 599.999,
+      "kind": "arm_acquisition",
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "notes": "Active dancing arm acquisition window (7..10 min of parent capture)."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S1_cold_tinyori_arms",
+      "t0_s": 0.0,
+      "t1_s": 420.0,
+      "label": "artifact_b_cold_tinyori_arms",
+      "notes": "Uncorroborated TinyOri ozf[7,8] drove L_UA +44.4/+56.1 deg (15 cm) and R_UA -17.9 deg in calibrated mode (svf=0)."
+    },
+    {
+      "id": "S2_hand_pass_cross",
+      "t0_s": 230.2,
+      "t1_s": 272.2,
+      "label": "controller_pass_negative_control",
+      "notes": "R-to-L controller pass + crossed arms; 0 swap/BgRef poisoning."
+    },
+    {
+      "id": "S3_arm_acquire_midslew",
+      "t0_s": 420.0,
+      "t1_s": 599.999,
+      "label": "artifact_c_midslew_freeze_and_p02_starvation",
+      "notes": "BgRef L_UA acquisition; NEW BUG B freezes bg[7] at +21.9 deg when o7==0; overly strict P0-2 starves solves."
+    }
+  ]
+}

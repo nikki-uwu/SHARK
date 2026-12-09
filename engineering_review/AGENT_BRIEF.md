@@ -77,6 +77,7 @@ Use `tools/run_suite.py` for all Python, Gradle, and Spark test runs instead of 
 
 ## 5. Reuse First (Existing `tools/` & Built-In Traces)
 - **Built-in tracing & existing CLIs (check before writing scratch scripts):** `python -m shark_py replay --trace-window t0 t1` / `EtalonReplayRunner --trace-window`, `tools/read_highrate_rec.py` (`load_slimebin`), `tools/ref_cache_lookup.py` (fail-fast `.ref.npz` lookup), `tools/compare_live_vs_reference.py` (`--save-dump`, `--live-bin`, `--top-k`), `tools/run_ref_spike_gate.py --candidate-json <cand.json> --diff-baseline <base.json>`, `tools/RefSeededReplayRunner.java` + `tools/plot_ref_seeded_divergence.py`, `tools/forensic_reconstruct.py --t0 --t1`, `tools/ik_diag_utils.py`, `tools/inspect_window.py`, `tools/gate_and_pr_check.py` (`--pr-check`, `--diff-gate`), and `tools/check_architecture.py` (`--check-codemap`, `--update-codemap`, `--refresh-map`, `--json`).
+- **Continuous Normal + `Eq0` gates, timelines & proportions:** Use `tools/run_ref_spike_gate.py --mode both` (`tools/continuous_curve_eval.py` for full-curve MAE, `> 10 deg` excursions, plateaus, `ARM_STARVATION`, and 3D hand closure), `tools/timeline_labels.py` (`etalon/timelines/*.timeline.json`), and `tools/check_user_proportions.py --verify`.
 - **No accidental reference rebuilds:** Every verification or benchmark script reading `.ref.npz` MUST use `tools/ref_cache_lookup.py` and fail fast on ref misses instead of silently triggering a 30 GB `.ref.npz` rebuild.
 
 ## 6. Governance & Practical Execution Habits

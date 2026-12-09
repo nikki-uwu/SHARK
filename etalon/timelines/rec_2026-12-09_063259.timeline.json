@@ -1,0 +1,319 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-12-09_063259.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "duration_s": 2076.842,
+  "n_frames": 335954,
+  "effective_hz": 161.761,
+  "dropped_frames": 0,
+  "pause_tracking_frames": 0,
+  "server_version": "570e7f8c",
+  "long_pause_justified": false,
+  "hand_modes": [
+    {
+      "id": "mode_optical_hands",
+      "t0_s": 0.0,
+      "t1_s": 1544.74,
+      "mode": "optical_hand_tracking",
+      "notes": "Quest Pro optical hand tracking from start: L/R conn 95.8%/97.1% (18 L / 15 R disconnect runs, longest 22.33s/20.47s at 1024.5-1046.8s), 172/179 pos jumps >8cm, 537/543 rot jumps >25deg, ref_v4_2 d_eh L=38.37cm R=39.58cm, quiet 2nd-diff jitter 0.272/0.275mm (0.989/0.891mm walking)"
+    },
+    {
+      "id": "switch_optical_to_controllers",
+      "t0_s": 1543.25,
+      "t1_s": 1544.75,
+      "switch_exact_t_s": 1544.746,
+      "mode": "switch_optical_to_controllers",
+      "notes": "Exact simultaneous hand-stream switch on frame t=1544.746s as user stands up holding Quest Pro controllers: L_HAND dp=42.1cm dr=52.6deg, R_HAND dp=65.2cm dr=100.1deg; R_hand^T*u_fa Y shifts -0.34->-0.59 (L) / -0.39->-0.52 (R); d_eh drops ~3.3-4.0cm"
+    },
+    {
+      "id": "mode_quest_pro_controllers",
+      "t0_s": 1544.746,
+      "t1_s": 2076.842,
+      "mode": "quest_pro_controllers",
+      "notes": "Quest Pro controllers continuous to end: 100.0%/100.0% connected (0 disconnects), 0 rot jumps >25deg, only 1 transient 13ms L_HAND glitch at 1589.334-1589.347s (90.7cm bounce-back), quiet 2nd-diff jitter 0.044/0.129mm in active sit; includes bit-identical stationary sleep freeze on desk/lap 1877.86-1961.69s (R_HAND max unbroken 65.64s, L_HAND 29.59s + 34.65s, connected=true, age<=7.5ms)"
+    }
+  ],
+  "resets": [
+    {
+      "frame_idx": 335413,
+      "t_s": 2073.477,
+      "rc_old": 0,
+      "rc_new": 1,
+      "type": "yaw",
+      "source": "TapDetection",
+      "seconds_since_prev_reset": 3128,
+      "exact_dyaw_deg": {
+        "HIP": -0.159,
+        "WAIST": 7.068,
+        "CHEST": 0.525,
+        "L_TH": 62.121,
+        "R_TH": 6.441,
+        "L_SH": 45.236,
+        "R_SH": 5.462,
+        "L_UA": -0.813,
+        "R_UA": -20.732
+      }
+    }
+  ],
+  "artifact_windows": [
+    {
+      "id": "optical_hand_slouch_dropout",
+      "t0_s": 1024.5,
+      "t1_s": 1046.8,
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "optical_hand_dropout",
+      "notes": "22 s forward slouch during sit #1 where both optical hands drop tracking (L 22.33 s, R 20.47 s)."
+    },
+    {
+      "id": "optical_tpose_fov_dropout",
+      "t0_s": 1137.8,
+      "t1_s": 1146.0,
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "optical_hand_dropout",
+      "notes": "Optical hands leave headset FOV during standing T-pose."
+    },
+    {
+      "id": "optical_to_controller_switch",
+      "t0_s": 1543.25,
+      "t1_s": 1545.5,
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "policy": "score_recognition",
+      "kind": "hand_mode_switch",
+      "notes": "Exact Quest Pro optical-hand to controller stream switch at t=1544.746 s (d_eh shifts ~3.3-4.0 cm; G6 switchover)."
+    },
+    {
+      "id": "l_hand_transient_glitch",
+      "t0_s": 1589.3,
+      "t1_s": 1589.4,
+      "slots": [
+        "L_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "optical_pos_glitch",
+      "notes": "Transient 13 ms L_HAND position glitch at 1589.334..1589.347 s (90.7 cm bounce-back)."
+    },
+    {
+      "id": "controller_sleep_freeze",
+      "t0_s": 1877.86,
+      "t1_s": 1961.69,
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "optical_freeze_g1",
+      "notes": "Quest Pro controllers resting on desk/lap enter bit-identical sleep freeze while connected=true and age<=7.5 ms (R_HAND max 65.64 s, L_HAND 29.59 s + 34.65 s; G1 freeze guard)."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "stand1_walk_optical",
+      "t0_s": 1125.5,
+      "t1_s": 1189.0,
+      "kind": "post_sit_walk_optical",
+      "slots": "all",
+      "notes": "Post-sit #1 stand-up, room walk, and leg march on optical hand tracking."
+    },
+    {
+      "id": "stand2_walk_controllers",
+      "t0_s": 1628.0,
+      "t1_s": 1706.5,
+      "kind": "heading_walk_controllers",
+      "slots": "all",
+      "notes": "Brisk upright room walk and aligning on Quest Pro controllers."
+    },
+    {
+      "id": "stand3_sustained_walk",
+      "t0_s": 2026.0,
+      "t1_s": 2065.0,
+      "kind": "heading_walk_controllers",
+      "slots": "all",
+      "notes": "Sustained 39 s active upright room walk on Quest Pro controllers."
+    }
+  ],
+  "segments": [
+    {
+      "id": "sit_1_early_upright",
+      "t0_s": 0.0,
+      "t1_s": 330.0,
+      "rc": 0,
+      "hand_mode": "optical",
+      "label": "prolonged_sit_upright_chair",
+      "notes": "Prolonged chair sit #1 (part 1, 5.50 min): hmdY=1.20m, upright/slightly forward chest (+19.5deg), pelvis -9.1deg, uncrossed knees (knLat=+0.21m, ftLat=+0.22m), thighs lthRy=+0.26 rthRy=-0.01; minor leg fidgets 0-30s and 300-330s; optical hand dropouts at 8.4-8.6s, 36.1-37.2s, 123.4-125.2s, 139.9-140.3s, 277.5-278.1s"
+    },
+    {
+      "id": "sit_1_mid_narrow_knees",
+      "t0_s": 330.0,
+      "t1_s": 760.0,
+      "rc": 0,
+      "hand_mode": "optical",
+      "label": "prolonged_sit_asymmetric_narrow_knees",
+      "notes": "Prolonged chair sit #1 (part 2, 7.17 min): hmdY=1.19m, slightly more reclined pelvis (-14.3deg) with chest +19.3deg, left thigh angled down (lthRy=+0.38 vs rthRy=-0.05), knees narrowed (knLat=+0.13m vs ftLat=+0.26m); leg fidget bursts at 330-360s, 500-520s, 600-660s; optical hand dropout 690.6-692.8s"
+    },
+    {
+      "id": "sit_1_late_adducted_and_lean",
+      "t0_s": 760.0,
+      "t1_s": 1125.5,
+      "rc": 0,
+      "hand_mode": "optical",
+      "label": "prolonged_sit_knees_close_and_forward_lean",
+      "notes": "Prolonged chair sit #1 (part 3, 6.09 min): hmdY=1.18m, chest +22.7deg, pelvis -16.2deg, knees closely adducted (knLat=+0.05..+0.07m, ftLat=+0.26m); includes 22s forward slouch/lean 1024.5-1046.8s (hmdY=1.09m, chRy=0.78) where both optical hands lose tracking (L 22.33s, R 20.47s)"
+    },
+    {
+      "id": "stand1_rise_and_walk",
+      "t0_s": 1125.5,
+      "t1_s": 1136.5,
+      "rc": 0,
+      "hand_mode": "optical",
+      "label": "stand_up_and_walk",
+      "notes": "Stand-up transition (1125.5-1127.5s, hmdY 1.19->1.64m) into brisk room walk (vHMD=0.51-0.97m/s, aLeg=2.9-6.6m/s^2) on optical hand tracking"
+    },
+    {
+      "id": "stand1_tpose_and_brief_sit",
+      "t0_s": 1136.5,
+      "t1_s": 1145.5,
+      "rc": 0,
+      "hand_mode": "optical",
+      "label": "tpose_and_brief_sit_touch",
+      "notes": "Standing T-pose / bilateral arm raise (1137.4-1141.5s, elevL=88.4deg elevR=82.6deg, spanMed=1.73m; optical hands drop out of FOV 1137.8-1146.0s) followed by brief 3s sit/crouch touch (1142.0-1145.0s, hmdY=1.18m, thRy=-0.01..0.11) and immediate stand-up"
+    },
+    {
+      "id": "stand1_walk_and_leg_march",
+      "t0_s": 1145.5,
+      "t1_s": 1189.0,
+      "rc": 0,
+      "hand_mode": "optical",
+      "label": "walk_leg_raise_and_walk",
+      "notes": "Active upright walk (1145.5-1161.5s, vHMD=0.50-0.72m/s, aLeg=3.5-5.1m/s^2), stationary standing left-knee high raise/march (1162.0-1168.5s, lthRy=0.31-0.38, lkn=76-94deg, vHMD=0.01-0.05m/s), and continued room walk + brief bend (1168.5-1189.0s, aLeg=3.5-6.1m/s^2)"
+    },
+    {
+      "id": "sit_2_prolonged_optical",
+      "t0_s": 1189.0,
+      "t1_s": 1542.5,
+      "rc": 0,
+      "hand_mode": "optical",
+      "label": "prolonged_sit_upright_chair",
+      "notes": "Sit-down (1189.0-1190.5s) into prolonged chair sit #2 (5.89 min): hmdY=1.18m, chest +21.7deg, pelvis -18.6deg, wide uncrossed knees (knLat=+0.25m, ftLat=+0.24m), minor leg fidgets 1280-1310s and 1460-1490s; multiple optical hand dropouts (1219.2-1228.1s, 1241.5-1246.3s, 1250.2-1259.3s, 1483.5-1485.5s, 1508.9-1514.0s, 1521.0-1524.2s); hands brought together (dLR=3-5cm) 1531-1541s picking up controllers"
+    },
+    {
+      "id": "stand2_switch_optical_to_ctrl",
+      "t0_s": 1542.5,
+      "t1_s": 1545.5,
+      "rc": 0,
+      "hand_mode": "switch_optical_to_controllers",
+      "label": "stand_up_and_controller_switch",
+      "notes": "Stand-up transition (1542.5-1544.5s, hmdY 1.19->1.61m) with exact Quest Pro Optical-Hand -> Controller switch at t=1544.746s (L dp=42.1cm dr=52.6deg, R dp=65.2cm dr=100.1deg)"
+    },
+    {
+      "id": "stand2_align_and_arm_checks",
+      "t0_s": 1545.5,
+      "t1_s": 1628.0,
+      "rc": 0,
+      "hand_mode": "controllers",
+      "label": "standing_align_steps_and_arm_raises",
+      "notes": "Upright standing, small steps, and aligning on controllers (hmdY=1.50-1.66m, vHMD=0.01-0.26m/s); right-arm lateral/overhead raises 1555.9-1570.2s (elevR=101-141deg); 1-frame 13ms L_HAND glitch 1589.334-1589.347s; quiet aligning stance 1608-1620s; brief hop/shake 1622-1626s (aLeg=4.2m/s^2)"
+    },
+    {
+      "id": "stand2_walk_and_align",
+      "t0_s": 1628.0,
+      "t1_s": 1706.5,
+      "rc": 0,
+      "hand_mode": "controllers",
+      "label": "room_walk_and_align",
+      "notes": "Brisk room walk (1628.0-1636.0s, vHMD=0.60-1.10m/s, aLeg=6.9-8.7m/s^2), quiet upright aligning stance (1640-1648s, vHMD=0.02-0.04m/s), intermittent stepping/walks (1658-1666s, 1692-1698s, aLeg=3.2-5.5m/s^2) and brief right-foot tucks (1654-1656s, 1700-1704s, foot_lat=-0.17m)"
+    },
+    {
+      "id": "stand2_overhead_tpose_and_quiet_align",
+      "t0_s": 1706.5,
+      "t1_s": 1766.0,
+      "rc": 0,
+      "hand_mode": "controllers",
+      "label": "overhead_tpose_and_stationary_align",
+      "notes": "Bilateral high-T / overhead arm raise (1706.8-1712.0s, elevL=141.6deg elevR=146.7deg, spanMax=1.67m), brief right-arm raise (1715.7-1716.7s), quiet stance (1718-1726s), and 34s stationary standing align with right foot tucked/crossed behind left (1732-1766s, vHMD=0.01-0.08m/s, rkn=55-66deg, foot_lat=-0.15m)"
+    },
+    {
+      "id": "stand2_walk_to_chair",
+      "t0_s": 1766.0,
+      "t1_s": 1774.5,
+      "rc": 0,
+      "hand_mode": "controllers",
+      "label": "walk_to_chair",
+      "notes": "Active walk back to chair (vHMD=0.20-0.89m/s, aLeg=3.0-7.25m/s^2)"
+    },
+    {
+      "id": "sit_3_controllers_active",
+      "t0_s": 1774.5,
+      "t1_s": 1877.8,
+      "rc": 0,
+      "hand_mode": "controllers",
+      "label": "prolonged_sit_upright_chair_ctrl_active",
+      "notes": "Sit-down (1774.5-1779.0s) into upright chair sit #3 (1.72 min active): hmdY=1.22m, more upright torso (chest +12.4deg, pelvis -8.5deg), uncrossed knees (knLat=+0.20m, ftLat=+0.24m), controllers held with ultra-low jitter (0.044/0.129mm); minor leg fidget 1834-1864s"
+    },
+    {
+      "id": "sit_3_controllers_frozen_sleep",
+      "t0_s": 1877.8,
+      "t1_s": 1961.7,
+      "rc": 0,
+      "hand_mode": "controllers_frozen",
+      "label": "prolonged_sit_controllers_bit_frozen",
+      "notes": "Continued chair sit #3 (1.40 min) with Quest Pro controllers resting motionless at desk/lap height (y=0.81-0.82m) and entering bit-identical freeze while connected=true and age<=7.5ms: R_HAND frozen 1877.89-1884.35s (6.46s), 1888.57-1954.21s (65.64s), 1956.04-1961.69s (5.65s); L_HAND frozen 1888.85-1918.44s (29.59s), 1919.33-1953.99s (34.65s), 1956.03-1961.28s (5.24s)"
+    },
+    {
+      "id": "sit_3_controllers_wake",
+      "t0_s": 1961.7,
+      "t1_s": 1980.0,
+      "rc": 0,
+      "hand_mode": "controllers",
+      "label": "sit_controllers_wake",
+      "notes": "Controllers lifted and active again while seated (y=0.89-0.90m, 0% freeze) before standing up"
+    },
+    {
+      "id": "stand3_rise_walk_and_align",
+      "t0_s": 1980.0,
+      "t1_s": 2026.0,
+      "rc": 0,
+      "hand_mode": "controllers",
+      "label": "stand_up_walk_bend_and_align",
+      "notes": "Stand-up (1980-1982s), brisk walk (1982-1984s, vHMD=0.93m/s, aLeg=7.24m/s^2), brief forward bend (1984-1988s, hmdY=1.35m, chRy=0.71), walk (1988-2000s, aLeg=3.0-5.3m/s^2), and standing align / brief right-foot tuck (2000-2026s, rkn=62-63deg at 2006-2012s)"
+    },
+    {
+      "id": "stand3_sustained_walk",
+      "t0_s": 2026.0,
+      "t1_s": 2065.0,
+      "rc": 0,
+      "hand_mode": "controllers",
+      "label": "sustained_room_walk",
+      "notes": "Sustained active upright room walk (39s, vHMD=0.32-0.68m/s, aLeg=2.5-5.5m/s^2, hmdY=1.56-1.64m, continuous controllers)"
+    },
+    {
+      "id": "stand3_align_and_tap_reset",
+      "t0_s": 2065.0,
+      "t1_s": 2073.477,
+      "rc": 0,
+      "hand_mode": "controllers",
+      "label": "stand_still_and_chest_tap_reset",
+      "notes": "Quiet aligning stance (2065-2070s), chest triple-tap (2070-2072s, maxChAcc=34.73m/s^2), 2s quiet countdown with arms straight down (2072-2073.477s), TapDetection yaw reset at t=2073.477s (frame 335413, 07:07:33)"
+    },
+    {
+      "id": "post_reset_stand",
+      "t0_s": 2073.477,
+      "t1_s": 2076.842,
+      "rc": 1,
+      "hand_mode": "controllers",
+      "label": "post_reset_stand",
+      "notes": "Quiet upright stance immediately after TapDetection yaw reset until recording stop at 07:07:36"
+    }
+  ]
+}

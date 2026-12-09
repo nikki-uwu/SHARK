@@ -68,7 +68,13 @@ from compare_live_vs_reference import (  # noqa: E402
     compute_bone_snr_masks,
     load_live_pose_dump,
     run_live_jar_replay,
+    run_live_python_eq0_replay,
     run_live_python_replay,
+)
+from continuous_curve_eval import (  # noqa: E402
+    build_equalize_seed_from_ref,
+    diff_continuous_curve_reports,
+    format_continuous_diff_table,
 )
 from forensic_reconstruct import RAD2DEG, geodesic_deg, q_to_mat  # noqa: E402
 import offline_pose_reconstructor as _opr  # noqa: E402
@@ -189,6 +195,12 @@ GATE_PHASE2_REF_KEYS = frozenset({
     "imu_adj_rot",
     "imu_connected",
     "imu_age_ms",
+    "L_mount_ref",
+    "psi_seg_rad",
+    "spine_w_sm",
+    "spine_floor_gain",
+    "u_ch_vec",
+    "seg_id",
     "m_ref_deg",
     "u_hat",
     "yaw_drift_deg",
@@ -207,6 +219,27 @@ GATE_PHASE2_REF_KEYS = frozenset({
     "is_sit_chair",
     "is_kneel",
     "is_lying",
+})
+
+_EQ0_SEED_REF_KEYS = frozenset({
+    "slot_present",
+    "t_s",
+    "rc",
+    "yaw_drift_deg",
+    "sigma_yaw_deg",
+    "u_hat",
+    "u_ch_vec",
+    "m_ref_deg",
+    "psi_seg_rad",
+    "is_upright_obs",
+    "native_pos",
+    "seg_id",
+    "spine_w_sm",
+    "spine_floor_gain",
+    "L_mount_ref",
+    "imu_raw_rot",
+    "imu_adj_rot",
+    "imu_connected",
 })
 
 _SHORT_MAP_CAUSE: dict[str, int] = {
@@ -500,7 +533,9 @@ def discover_curated_recordings(
     """
     all_bins = sorted(sessions_dir.glob("rec_*.slimebin"), key=lambda p: p.name)
     if not all_bins:
-        raise FileNotFoundError(f"No rec_*.slimebin captures found in {sessions_dir}")
+        all_bins = sorted(sessions_dir.glob("*.slimebin"), key=lambda p: p.name)
+    if not all_bins:
+        raise FileNotFoundError(f"No .slimebin captures found in {sessions_dir}")
 
     if patterns:
         tokens = [
@@ -2025,7 +2060,10 @@ def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
     """Worker: run live replay (Java JAR or in-process shark_py), selective mmap ref load, compare, and clean up."""
     _install_sigterm_handler()
     engine = "java"
-    if len(task) >= 12:
+    replay_mode = "normal"
+    if len(task) >= 13:
+        bin_str, cache_str, jar_str, events_str, layout, stride, top_k, replay_threads, concurrent_jvms, phase1_ref_nan, tmp_prefix, engine, replay_mode = task[:13]
+    elif len(task) >= 12:
         bin_str, cache_str, jar_str, events_str, layout, stride, top_k, replay_threads, concurrent_jvms, phase1_ref_nan, tmp_prefix, engine = task[:12]
     elif len(task) >= 11:
         bin_str, cache_str, jar_str, events_str, layout, stride, top_k, replay_threads, concurrent_jvms, phase1_ref_nan, tmp_prefix = task[:11]
@@ -2041,6 +2079,7 @@ def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
     if not tmp_prefix:
         tmp_prefix = f"slime_spike_gate_{os.getpid()}_"
     engine = str(engine or "java").lower()
+    replay_mode = str(replay_mode or "normal").lower()
 
     bin_path = Path(bin_str)
     cache_dir = Path(cache_str)
@@ -2051,21 +2090,46 @@ def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
 
     t0 = time.perf_counter()
     # O1b + O2: Run live replay FIRST (zero .ref.npz held in RAM during replay) into E: or /dev/shm.
+    eq0_seed: dict[str, Any] | None = None
+    if replay_mode == "eq0":
+        seed_ref = _load_reference_selective(bin_path, cache_dir, _EQ0_SEED_REF_KEYS, use_mmap=True)
+        if seed_ref is None:
+            raise FileNotFoundError(
+                f"Matching .ref.npz cache missing for eq0 seed: {bin_path} (fail-fast)"
+            )
+        try:
+            eq0_seed = build_equalize_seed_from_ref(
+                seed_ref, slimebin_path=bin_path, t_start_s=0.0, layout=layout,
+            )
+        finally:
+            _close_memmaps(seed_ref)
+            del seed_ref
+
     est_frames = estimate_slimebin_frames(bin_path)
     est_dump_bytes = max(32 * 1024 * 1024, est_frames * 1288 + 65536)
     tmp_parent = _choose_live_pose_tmp_parent(est_dump_bytes, cache_dir)
     tmpdir = Path(tempfile.mkdtemp(prefix=str(tmp_prefix), dir=tmp_parent))
-    tmp_bin = tmpdir / f"{bin_path.stem}_{layout}t_{engine}.slimepose"
+    tmp_bin = tmpdir / f"{bin_path.stem}_{layout}t_{engine}_{replay_mode}.slimepose"
     try:
         if engine == "python":
-            live = run_live_python_replay(
-                bin_path,
-                tmp_bin,
-                layout=layout,
-                stride=stride,
-                gate_mode=True,
-                num_threads=int(replay_threads),
-            )
+            if replay_mode == "eq0":
+                live = run_live_python_eq0_replay(
+                    bin_path,
+                    tmp_bin,
+                    seed_data=eq0_seed,
+                    layout=layout,
+                    gate_mode=True,
+                    num_threads=int(replay_threads),
+                )
+            else:
+                live = run_live_python_replay(
+                    bin_path,
+                    tmp_bin,
+                    layout=layout,
+                    stride=stride,
+                    gate_mode=True,
+                    num_threads=int(replay_threads),
+                )
         else:
             live = run_live_jar_replay(
                 bin_path,
@@ -2095,6 +2159,11 @@ def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
     try:
         ref = _load_reference_selective(bin_path, cache_dir, GATE_PHASE2_REF_KEYS, use_mmap=True)
         if ref is None:
+            resolved_ref = _rcl.resolve_existing_reference_cache_path(bin_path, cache_dir)
+            if resolved_ref is None:
+                raise FileNotFoundError(
+                    f"Matching .ref.npz cache missing in Phase 2 for {bin_path} (fail-fast)"
+                )
             ref = load_or_build_reference(bin_path, cache_dir=cache_dir, force_rebuild=False, verbose=False)
         events = _load_events_for_recording(events_path, ref["rec_id"])
         # Request all anomaly windows so YAW_DEG / SPIKE scans are never silently truncated past top_k = 100.
@@ -2105,6 +2174,7 @@ def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
             top_k=max(top_k, 100000),
             gate_mode=True,
             return_shared=True,
+            mode=replay_mode,
         )
         fctx = build_forensic_ctx(ref, live)
         inv = scan_whole_frame_invariants(
@@ -2197,8 +2267,9 @@ def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
             "recording": bin_path.name,
             "label": short_rec_label(bin_path.name),
             "rec_id": res["rec_id"],
+            "replay_mode": replay_mode,
             "layout": layout,
-            "stride": stride,
+            "stride": int(res["stride"]),
             "n_frames": int(res["n_frames"]),
             "dur_s": round(float(res["dur_s"]), 3),
             "server_version": server_ver,
@@ -2237,6 +2308,7 @@ def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
             "unexplained_lockups": inv["unexplained_lockups"],
             "explained_lockups": inv["explained_lockups"],
             "raw_arm_diagnostics": res["raw_arm_diagnostics"],
+            "continuous_curve": res.get("continuous_curve"),
         }
         if raw_kpis is not None:
             out["raw_kpis"] = raw_kpis
@@ -2947,6 +3019,7 @@ def build_baseline_payload(
             "recording": r["recording"],
             "label": r.get("label", short_rec_label(r["recording"])),
             "rec_id": r.get("rec_id", ""),
+            "replay_mode": r.get("replay_mode", "normal"),
             "n_frames": int(r.get("n_frames", 0)),
             "dur_s": float(r.get("dur_s", 0.0)),
             "server_version": r.get("server_version", "unknown"),
@@ -2954,6 +3027,10 @@ def build_baseline_payload(
         }
         if "raw_kpis" in r:
             entry["raw_kpis"] = r["raw_kpis"]
+        if "raw_arm_diagnostics" in r and r["raw_arm_diagnostics"] is not None:
+            entry["raw_arm_diagnostics"] = r["raw_arm_diagnostics"]
+        if "continuous_curve" in r and r["continuous_curve"] is not None:
+            entry["continuous_curve"] = r["continuous_curve"]
         rec_map[r["recording"]] = entry
 
     return {
@@ -2991,6 +3068,22 @@ def _extract_recordings_kpi_map(payload: dict[str, Any]) -> dict[str, dict[str, 
         else:
             merged = extract_recording_kpis(rec, rec.get("raw_kpis"))
         out[str(rec_name)] = merged
+    return out
+
+
+def _extract_recordings_cc_map(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Extract `{recording_name: continuous_curve_dict}` from a frozen baseline or scan report."""
+    recs_obj = payload.get("recordings")
+    out: dict[str, dict[str, Any]] = {}
+    if isinstance(recs_obj, dict):
+        items = list(recs_obj.items())
+    elif isinstance(recs_obj, list):
+        items = [(str(r.get("recording", f"rec_{i}")), r) for i, r in enumerate(recs_obj) if isinstance(r, dict)]
+    else:
+        return out
+    for rec_name, rec in items:
+        if isinstance(rec, dict) and isinstance(rec.get("continuous_curve"), dict):
+            out[str(rec_name)] = rec["continuous_curve"]
     return out
 
 
@@ -3176,15 +3269,60 @@ def diff_against_baseline(
             }
         )
 
+    # Continuous-curve diff across all common recordings that carry `continuous_curve`.
+    base_cc_map = _extract_recordings_cc_map(baseline_payload)
+    cand_cc_map = _extract_recordings_cc_map(candidate_payload)
+    common_rec_set = set(common_recs)
+    cc_missing_in_cand = sorted((set(base_cc_map.keys()) & common_rec_set) - set(cand_cc_map.keys()))
+    cc_common = sorted(set(base_cc_map.keys()) & set(cand_cc_map.keys()))
+    cc_counts = {"IMPROVED": 0, "UNCHANGED": 0, "TRADE_OFF": 0, "REGRESSED": 0}
+    cc_flags: list[dict[str, Any]] = []
+    cc_per_rec: dict[str, Any] = {}
+    cc_has_regression = False
+    for rec_name in cc_common:
+        cc_diff = diff_continuous_curve_reports(cand_cc_map[rec_name], base_cc_map[rec_name])
+        for k_st in cc_counts:
+            cc_counts[k_st] += int(cc_diff["counts"].get(k_st, 0))
+        if cc_diff["has_regression"]:
+            cc_has_regression = True
+        for fl in cc_diff["flags"]:
+            fl_copy = dict(fl)
+            fl_copy["recording"] = rec_name
+            cc_flags.append(fl_copy)
+        cc_per_rec[rec_name] = {
+            "verdict": cc_diff["verdict"],
+            "has_regression": cc_diff["has_regression"],
+            "counts": cc_diff["counts"],
+            "n_flags": len(cc_diff["flags"]),
+        }
+    if cc_missing_in_cand:
+        cc_has_regression = True
+        for rec_name in cc_missing_in_cand:
+            cc_counts["REGRESSED"] += 1
+            cc_flags.append({
+                "recording": rec_name,
+                "mode": str(base_cc_map[rec_name].get("mode") or "normal"),
+                "slot": "ALL",
+                "status": "REGRESSED",
+                "reason": "missing_continuous_curve_in_candidate",
+            })
+            cc_per_rec[rec_name] = {
+                "verdict": "REGRESSED",
+                "has_regression": True,
+                "counts": {"IMPROVED": 0, "UNCHANGED": 0, "TRADE_OFF": 0, "REGRESSED": 1},
+                "n_flags": 1,
+                "missing_in_candidate": True,
+            }
+
     has_missing_recordings = bool(only_in_base)
-    has_regression = counts["REGRESSED"] > 0 or has_missing_recordings
-    if counts["REGRESSED"] > 0:
+    has_regression = counts["REGRESSED"] > 0 or cc_has_regression or has_missing_recordings
+    if counts["REGRESSED"] > 0 or cc_has_regression:
         overall_verdict = "REGRESSED"
     elif has_missing_recordings:
         overall_verdict = "INCOMPLETE"
-    elif counts["TRADE-OFF"] > 0:
+    elif counts["TRADE-OFF"] > 0 or cc_counts["TRADE_OFF"] > 0:
         overall_verdict = "TRADE-OFF"
-    elif counts["IMPROVED"] > 0:
+    elif counts["IMPROVED"] > 0 or cc_counts["IMPROVED"] > 0:
         overall_verdict = "IMPROVED"
     else:
         overall_verdict = "UNCHANGED"
@@ -3204,6 +3342,14 @@ def diff_against_baseline(
         "missing_kpi_keys_in_candidate": missing_in_cand_keys,
         "counts": counts,
         "rows": rows,
+        "continuous_curve_diff": {
+            "n_recordings_compared": len(cc_common),
+            "missing_in_candidate": cc_missing_in_cand,
+            "counts": cc_counts,
+            "has_regression": cc_has_regression,
+            "flags": cc_flags,
+            "per_recording": cc_per_rec,
+        },
     }
 
 
@@ -3245,6 +3391,76 @@ def format_baseline_diff_table(diff_report: dict[str, Any]) -> str:
         lines.append(
             f"  [Note] New candidate recordings absent from baseline: {len(diff_report['only_in_candidate'])}"
         )
+    cc_diff = diff_report.get("continuous_curve_diff")
+    if isinstance(cc_diff, dict) and (
+        int(cc_diff.get("n_recordings_compared", 0)) > 0 or bool(cc_diff.get("missing_in_candidate"))
+    ):
+        cc_c = cc_diff.get("counts") or {}
+        lines.append("")
+        lines.append(
+            f"[ContinuousCurveDiff] Recs={cc_diff['n_recordings_compared']} | "
+            f"IMPROVED={cc_c.get('IMPROVED', 0)} UNCHANGED={cc_c.get('UNCHANGED', 0)} "
+            f"TRADE_OFF={cc_c.get('TRADE_OFF', 0)} REGRESSED={cc_c.get('REGRESSED', 0)}"
+        )
+        miss_cc = cc_diff.get("missing_in_candidate") or []
+        if miss_cc:
+            miss_cc_lbls = ", ".join(short_rec_label(r) for r in miss_cc[:10])
+            suffix = "..." if len(miss_cc) > 10 else ""
+            lines.append(
+                f"  [FAIL] Missing continuous_curve in candidate ({len(miss_cc)}): "
+                f"{miss_cc_lbls}{suffix}"
+            )
+        lines.append(format_continuous_diff_table(cc_diff.get("flags") or []))
+    return "\n".join(lines)
+
+
+def format_corpus_excursion_summary(records: list[dict[str, Any]], replay_mode: str = "normal") -> str:
+    """Render Corpus Sustained >10 deg Excursion, Dead-Flat & Arm-Starvation Summary."""
+    all_clean: list[tuple[str, dict[str, Any]]] = []
+    n_art = 0
+    starved: list[str] = []
+    dead_flats: list[str] = []
+    for r in records:
+        cc = r.get("continuous_curve")
+        if not isinstance(cc, dict):
+            continue
+        lbl = str(r.get("label") or r.get("recording") or "")
+        for ex in cc.get("excursions_gt10") or []:
+            if ex.get("classification") == "clean":
+                all_clean.append((lbl, ex))
+            else:
+                n_art += 1
+        bg = cc.get("bg_pub_health") or {}
+        for sname in bg.get("arm_starvation_slots") or []:
+            starved.append(f"{lbl}:{sname}(0/{bg.get('solves_completed', 0)})")
+        for sname, evs in (cc.get("post_reset_convergence") or {}).items():
+            for ev in evs or []:
+                if ev.get("dead_flat_plateau"):
+                    dead_flats.append(f"{lbl}:{sname}@rc{ev.get('rc_new')}({ev.get('reset_t_s')}s)")
+
+    all_clean.sort(key=lambda x: (-float(x[1].get("dur_s", 0.0)), -float(x[1].get("peak_abs_deg", 0.0))))
+    n_ge5 = sum(1 for _, e in all_clean if float(e.get("dur_s", 0.0)) >= 5.0)
+    n_ge10 = sum(1 for _, e in all_clean if float(e.get("dur_s", 0.0)) >= 10.0)
+    lines = [
+        f"=== Corpus Sustained >10 deg Excursion Summary (mode={replay_mode}, recs={len(records)}) ===",
+        f"  Clean excursions (>=2s): {len(all_clean)} (>=5s: {n_ge5}, >=10s: {n_ge10}) | "
+        f"Labeled/artifact excursions: {n_art} | "
+        f"Dead-flat plateaus: {len(dead_flats)} | Arm starvation: {len(starved)}",
+    ]
+    if starved:
+        lines.append("  ! ARM_STARVATION: " + ", ".join(starved[:12]))
+    if dead_flats:
+        lines.append("  ! DEAD_FLAT_PLATEAU: " + ", ".join(dead_flats[:12]))
+    if all_clean:
+        lines.append("  Top Clean >10 deg Excursions:")
+        lines.append("  Recording       | Slot  | Window [t0..t1]  | Dur(s) | Tier | Peak  | Mean  | Signed | Class")
+        lines.append("  " + "-" * 90)
+        for lbl, ex in all_clean[:20]:
+            lines.append(
+                f"  {lbl:15s} | {ex['slot']:5s} | [{ex['t0_s']:6.1f}..{ex['t1_s']:6.1f}] | "
+                f"{ex['dur_s']:6.1f} | {ex['tier']:4s} | {ex['peak_abs_deg']:5.1f} | "
+                f"{ex['mean_abs_deg']:5.1f} | {ex['signed_mean_deg']:+6.1f} | {ex['classification']}"
+            )
     return "\n".join(lines)
 
 
@@ -3377,6 +3593,12 @@ def main(argv: list[str] | None = None) -> int:
         choices=("java", "python"),
         help="Replay engine: 'java' (default, EtalonReplayRunner JAR) or 'python' (in-process shark_py, zero Java subprocess).",
     )
+    ap.add_argument(
+        "--mode",
+        default="normal",
+        choices=("normal", "eq0", "both"),
+        help="Replay mode: 'normal' (default), 'eq0' (Equalize @ 0.0 s), or 'both' (normal + eq0).",
+    )
     ap.add_argument("--layout", type=int, default=9, choices=(9, 6), help="Tracker layout (default: 9).")
     ap.add_argument("--stride", type=int, default=1, help="Replay frame stride (default: 1).")
     ap.add_argument(
@@ -3399,31 +3621,74 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--jar", type=Path, default=DEFAULT_JAR, help=f"Compiled slimevr.jar path (default: {DEFAULT_JAR}).")
     ap.add_argument("--json-out", type=Path, default=None, help="Optional output JSON report path.")
     ap.add_argument("--freeze-baseline", type=Path, default=None, help="Write frozen KPI baseline JSON to this path.")
+    ap.add_argument("--freeze-baseline-eq0", type=Path, default=None, help="Write frozen Eq0 KPI baseline JSON to this path.")
     ap.add_argument("--diff-baseline", type=Path, default=None, help="Diff candidate KPIs against frozen baseline JSON.")
+    ap.add_argument("--diff-baseline-eq0", type=Path, default=None, help="Diff Eq0 candidate KPIs against frozen Eq0 baseline JSON.")
     ap.add_argument("--diff-json-out", type=Path, default=None, help="Optional output path for standalone JSON diff table.")
     ap.add_argument("--candidate-json", type=Path, default=None, help="Optional pre-computed candidate report/baseline JSON for offline --diff-baseline.")
     args = ap.parse_args(argv)
 
-    if args.candidate_json is not None and args.diff_baseline is None:
-        print("[RefSpikeGate] ERROR: --candidate-json requires --diff-baseline.", file=sys.stderr)
+    if args.mode in ("eq0", "both") and args.engine != "python" and not args.cache_only and args.candidate_json is None:
+        print("[RefSpikeGate] ERROR: --mode eq0/both requires --engine python.", file=sys.stderr)
         return 2
 
-    # Fast offline diff path when --candidate-json and --diff-baseline are supplied without --cache-only.
+    if args.candidate_json is not None and args.diff_baseline is None and args.diff_baseline_eq0 is None:
+        print(
+            "[RefSpikeGate] ERROR: --candidate-json requires --diff-baseline and/or --diff-baseline-eq0.",
+            file=sys.stderr,
+        )
+        return 2
+
+    # Fast offline diff path when --candidate-json is supplied without --cache-only.
     if args.candidate_json is not None and not args.cache_only:
-        base_payload = json.loads(resolve_input_path(args.diff_baseline).read_text(encoding="utf-8"))
         cand_payload = json.loads(resolve_input_path(args.candidate_json).read_text(encoding="utf-8"))
-        diff_report = diff_against_baseline(base_payload, cand_payload)
-        cand_gate_clean = _payload_gate_clean(cand_payload)
-        diff_report["candidate_gate_clean"] = cand_gate_clean
-        print(format_baseline_diff_table(diff_report))
-        if not cand_gate_clean:
-            print("[RefSpikeGate] FAIL: Candidate JSON failed gate_clean invariants.", file=sys.stderr)
-        diff_out = args.diff_json_out
-        if diff_out is not None:
-            diff_out.parent.mkdir(parents=True, exist_ok=True)
-            diff_out.write_text(json.dumps(diff_report, indent=2) + "\n", encoding="ascii")
-            print(f"[RefSpikeGate] Saved JSON diff -> {diff_out}")
-        return 0 if (cand_gate_clean and not diff_report["has_regression"] and not diff_report["only_in_baseline"]) else 1
+        offline_ok = True
+        both_supplied = args.diff_baseline is not None and args.diff_baseline_eq0 is not None
+
+        if args.diff_baseline is not None:
+            base_payload = json.loads(resolve_input_path(args.diff_baseline).read_text(encoding="utf-8"))
+            diff_report = diff_against_baseline(base_payload, cand_payload)
+            cand_gate_clean = _payload_gate_clean(cand_payload)
+            diff_report["candidate_gate_clean"] = cand_gate_clean
+            print(format_baseline_diff_table(diff_report))
+            if not cand_gate_clean:
+                print("[RefSpikeGate] FAIL: Candidate JSON failed gate_clean invariants.", file=sys.stderr)
+            diff_out = args.diff_json_out
+            if diff_out is not None:
+                diff_out.parent.mkdir(parents=True, exist_ok=True)
+                diff_out.write_text(json.dumps(diff_report, indent=2) + "\n", encoding="ascii")
+                print(f"[RefSpikeGate] Saved JSON diff -> {diff_out}")
+            if not (cand_gate_clean and not diff_report["has_regression"] and not diff_report["only_in_baseline"]):
+                offline_ok = False
+
+        if args.diff_baseline_eq0 is not None:
+            base_eq0 = json.loads(resolve_input_path(args.diff_baseline_eq0).read_text(encoding="utf-8"))
+            if isinstance(base_eq0.get("eq0"), dict):
+                base_eq0 = base_eq0["eq0"]
+            cand_eq0 = cand_payload["eq0"] if isinstance(cand_payload.get("eq0"), dict) else cand_payload
+            diff_report_eq0 = diff_against_baseline(base_eq0, cand_eq0)
+            cand_eq0_gate_clean = _payload_gate_clean(cand_eq0)
+            diff_report_eq0["candidate_gate_clean"] = cand_eq0_gate_clean
+            if both_supplied:
+                print()
+            print(format_baseline_diff_table(diff_report_eq0))
+            if not cand_eq0_gate_clean:
+                print("[RefSpikeGate/eq0] FAIL: Candidate Eq0 JSON failed gate_clean invariants.", file=sys.stderr)
+            diff_out_eq0 = args.diff_json_out
+            if diff_out_eq0 is not None:
+                if both_supplied:
+                    diff_out_eq0 = diff_out_eq0.with_name(diff_out_eq0.stem + "_eq0" + diff_out_eq0.suffix)
+                diff_out_eq0.parent.mkdir(parents=True, exist_ok=True)
+                diff_out_eq0.write_text(json.dumps(diff_report_eq0, indent=2) + "\n", encoding="ascii")
+                print(f"[RefSpikeGate/eq0] Saved JSON diff -> {diff_out_eq0}")
+            if not (
+                cand_eq0_gate_clean
+                and not diff_report_eq0["has_regression"]
+                and not diff_report_eq0["only_in_baseline"]
+            ):
+                offline_ok = False
+
+        return 0 if offline_ok else 1
 
     sessions_dir = resolve_input_path(args.sessions_dir)
     events_path = resolve_input_path(args.events)
@@ -3779,239 +4044,302 @@ def main(argv: list[str] | None = None) -> int:
         f"engine=python(shark_py) replay_threads={scan_res_info['replay_threads']}"
         if args.engine == "python" else f"engine=java jar={jar_path}"
     )
-    print(
-        f"[RefSpikeGate] Phase 2 Live-vs-Reference Scan: layout={args.layout}T stride={args.stride} "
-        f"workers={n_scan_workers} (ram_cap={scan_res_info['ram_cap']}, "
-        f"est_rss={scan_res_info['est_ram_per_worker_gb']}GB, reserve={scan_res_info['reserve_ram_gb']}GB){topo_desc} {engine_src_desc}"
-    )
-    t_scan0 = time.perf_counter()
-    scan_results: list[dict[str, Any]] = []
-
-    def _print_scan_done(sr: dict[str, Any]) -> None:
-        ed, em = sr["err_deg"], sr["err_mm"]
-        print(
-            f"  [Scan DONE] {sr['label']:15s} | {sr['n_frames']:7,d}f {sr['dur_s']:7.1f}s | "
-            f"deg={ed['mean']:.1f}/{ed['p95']:.1f}/{ed['max']:.1f} | "
-            f"mm={em['mean']:.1f}/{em['p95']:.1f}/{em['max']:.1f} | "
-            f"stretch={sr['live_internal_stretch_mm']:.6f}mm | nans={sr['live_nan_count']}+{sr['ref_nan_count']} | "
-            f"anom={sr['n_anom_windows']} | unexpYaw={sr['n_unexplained_causal_yaw_windows']} | "
-            f"unexpFlip={len(sr['unexplained_flips'])} | unexpLock={len(sr['unexplained_lockups'])} | "
-            f"{sr['total_wall_s']:.1f}s"
-        )
-
-    run_tmp_prefix = f"slime_spike_gate_{os.getpid()}_{secrets.token_hex(4)}_"
-
-    def _atexit_sweep() -> None:
-        _sweep_run_tmp_dirs(run_tmp_prefix, cache_dir)
-
-    atexit.register(_atexit_sweep)
-    try:
-        if plan is not None:
-            total_conc = max(1, plan["big_workers"] + plan["lit_workers"])
-            big_ex: ProcessPoolExecutor | None = None
-            lit_ex: ProcessPoolExecutor | None = None
-            aborted = False
-            try:
-                if plan["big_items"]:
-                    big_ex = ProcessPoolExecutor(
-                        max_workers=max(1, plan["big_workers"]),
-                        initializer=_pin_worker_cpus,
-                        initargs=(plan["big_cpus"],),
-                    )
-                if plan["lit_items"]:
-                    lit_ex = ProcessPoolExecutor(
-                        max_workers=max(1, plan["lit_workers"]),
-                        initializer=_pin_worker_cpus,
-                        initargs=(plan["little_cpus"],),
-                    )
-                all_futs: list[Any] = []
-                if big_ex is not None:
-                    for it in plan["big_items"]:
-                        p = it["path"]
-                        task = (
-                            str(p), str(cache_dir), str(jar_path), str(events_path),
-                            args.layout, args.stride, args.top_k,
-                            int(it["replay_threads"]), total_conc,
-                            phase1_ref_nan_by_stem.get(p.stem, 0),
-                            run_tmp_prefix,
-                            args.engine,
-                        )
-                        all_futs.append(big_ex.submit(_spike_worker, task))
-                if lit_ex is not None:
-                    for it in plan["lit_items"]:
-                        p = it["path"]
-                        task = (
-                            str(p), str(cache_dir), str(jar_path), str(events_path),
-                            args.layout, args.stride, args.top_k,
-                            int(it["replay_threads"]), total_conc,
-                            phase1_ref_nan_by_stem.get(p.stem, 0),
-                            run_tmp_prefix,
-                            args.engine,
-                        )
-                        all_futs.append(lit_ex.submit(_spike_worker, task))
-                for fut in as_completed(all_futs):
-                    sr = fut.result()
-                    scan_results.append(sr)
-                    _print_scan_done(sr)
-            except BaseException as exc:
-                aborted = True
-                _abort_executors([big_ex, lit_ex], is_kb_interrupt=isinstance(exc, KeyboardInterrupt))
-                raise
-            finally:
-                if not aborted:
-                    if big_ex is not None:
-                        big_ex.shutdown(wait=True)
-                    if lit_ex is not None:
-                        lit_ex.shutdown(wait=True)
-        else:
-            if args.engine == "python":
-                thread_list = [scan_res_info["replay_threads"]] * len(clip_items)
-            else:
-                thread_list = assign_homogeneous_replay_threads(
-                    clip_items,
-                    workers=n_scan_workers,
-                    cpu_cap=int(scan_res_info["cpu_cap"]),
-                    long_frame_thresh=LONG_CLIP_FRAME_THRESH,
-                    top_k_long=7,
-                )
-            scan_tasks = [
-                (
-                    str(it["path"]), str(cache_dir), str(jar_path), str(events_path),
-                    args.layout, args.stride, args.top_k,
-                    int(t_req), n_scan_workers,
-                    phase1_ref_nan_by_stem.get(it["path"].stem, 0),
-                    run_tmp_prefix,
-                    args.engine,
-                )
-                for it, t_req in zip(clip_items, thread_list)
-            ]
-            pool_kwargs: dict[str, Any] = {
-                "max_workers": n_scan_workers,
-                "initializer": _pin_worker_cpus,
-                "initargs": (phase2_pin_cpus,),
-            }
-            if args.engine == "python":
-                pool_kwargs["max_tasks_per_child"] = 1
-            ex = ProcessPoolExecutor(**pool_kwargs)
-            aborted = False
-            try:
-                futs = [ex.submit(_spike_worker, t) for t in scan_tasks]
-                for fut in as_completed(futs):
-                    sr = fut.result()
-                    scan_results.append(sr)
-                    _print_scan_done(sr)
-            except BaseException as exc:
-                aborted = True
-                _abort_executors([ex], is_kb_interrupt=isinstance(exc, KeyboardInterrupt))
-                raise
-            finally:
-                if not aborted:
-                    ex.shutdown(wait=True)
-    finally:
-        _sweep_run_tmp_dirs(run_tmp_prefix, cache_dir)
-        atexit.unregister(_atexit_sweep)
-        gc.collect()
-    scan_results.sort(key=lambda x: x["recording"])
-    scan_wall_s = time.perf_counter() - t_scan0
-    total_wall_s = time.perf_counter() - t_wall0
-
-    tot_frames = sum(r["n_frames"] for r in scan_results)
-    tot_dur_s = sum(r["dur_s"] for r in scan_results)
-    tot_live_nan = sum(r["live_nan_count"] for r in scan_results)
-    tot_ref_nan = sum(r["ref_nan_count"] for r in scan_results)
-    max_live_stretch = max((r["live_internal_stretch_mm"] for r in scan_results), default=0.0)
-    tot_unexp_flips = sum(len(r["unexplained_flips"]) for r in scan_results)
-    tot_stock_constraint_flips = sum(len(r["stock_constraint_flips"]) for r in scan_results)
-    tot_unexp_lockups = sum(len(r["unexplained_lockups"]) for r in scan_results)
-    tot_anom = sum(r["n_anom_windows"] for r in scan_results)
-    tot_unexplained_top1 = sum(
-        1 for r in scan_results
-        if r["top1_ranked"] is not None and not r["top1_ranked"]["forensic"]["has_known_cause"]
-    )
-    tot_unexplained_spikes = sum(r["n_unexplained_spike_windows"] for r in scan_results)
-    tot_unexplained_causal_yaw = sum(r["n_unexplained_causal_yaw_windows"] for r in scan_results)
-
-    struct_ok = (
-        tot_live_nan == 0
-        and tot_ref_nan == 0
-        and max_live_stretch < STRETCH_GATE_MM
-        and max_ref_stretch < STRETCH_GATE_MM
-    )
-    gate_clean = (
-        struct_ok
-        and tot_unexp_flips == 0
-        and tot_unexp_lockups == 0
-        and tot_unexplained_top1 == 0
-        and tot_unexplained_spikes == 0
-        and tot_unexplained_causal_yaw == 0
-    )
-    verdict = "CLEAN" if gate_clean else "SPIKE-FOUND"
-
-    print()
-    print(format_gate_table(scan_results))
-    print()
-    print(
-        f"[RefSpikeGate] VERDICT={verdict} | {len(scan_results)}/{len(rec_paths)} recs | "
-        f"{tot_frames:,d} frames ({tot_dur_s / 3600.0:.2f} hr) | "
-        f"liveNaN={tot_live_nan} refNaN={tot_ref_nan} | "
-        f"maxLiveStretch={max_live_stretch:.6f}mm maxRefStretch={max_ref_stretch:.6f}mm | "
-        f"ikFlips={tot_unexp_flips} stockConstraintFlips={tot_stock_constraint_flips} "
-        f"unexplainedLockups={tot_unexp_lockups} "
-        f"unexplainedSpikes={tot_unexplained_spikes} unexplainedCausalYaw={tot_unexplained_causal_yaw} "
-        f"unexplainedTop1={tot_unexplained_top1} totalAnom={tot_anom} | "
-        f"cacheWall={cache_wall_s:.2f}s scanWall={scan_wall_s:.2f}s totalWall={total_wall_s:.2f}s"
-    )
 
     slimevr_git = git_info(DEFAULT_SLIMEVR_DIR)
     ik_repo_git = git_info(PROJ_ROOT)
-    corpus_kpis = aggregate_corpus_kpis(scan_results)
+    modes_to_run: list[str] = ["normal", "eq0"] if args.mode == "both" else [str(args.mode)]
 
-    baseline_payload = build_baseline_payload(
-        scan_results=scan_results,
-        mode_name=mode_name,
-        layout=args.layout,
-        stride=args.stride,
-        ref_algo_hash=cur_hash,
-        slimevr_git=slimevr_git,
-        ik_repo_git=ik_repo_git,
-    )
+    def _run_phase2_for_mode(replay_mode: str) -> dict[str, Any]:
+        print(
+            f"[RefSpikeGate] Phase 2 Live-vs-Reference Scan (mode={replay_mode}): layout={args.layout}T stride={args.stride} "
+            f"workers={n_scan_workers} (ram_cap={scan_res_info['ram_cap']}, "
+            f"est_rss={scan_res_info['est_ram_per_worker_gb']}GB, reserve={scan_res_info['reserve_ram_gb']}GB){topo_desc} {engine_src_desc}"
+        )
+        t_scan0 = time.perf_counter()
+        scan_results: list[dict[str, Any]] = []
 
-    if args.freeze_baseline is not None:
-        if struct_ok:
-            args.freeze_baseline.parent.mkdir(parents=True, exist_ok=True)
-            args.freeze_baseline.write_text(
-                json.dumps(baseline_payload, indent=2) + "\n",
-                encoding="ascii",
-            )
-            print(f"[RefSpikeGate] Froze baseline KPI snapshot -> {args.freeze_baseline}")
-        else:
+        def _print_scan_done(sr: dict[str, Any]) -> None:
+            ed, em = sr["err_deg"], sr["err_mm"]
             print(
-                "[RefSpikeGate] ERROR: Refusing to freeze baseline due to structural NaN/stretch failure "
-                f"(liveNaN={tot_live_nan}, refNaN={tot_ref_nan}, "
-                f"maxLiveStretch={max_live_stretch:.6f}mm, maxRefStretch={max_ref_stretch:.6f}mm).",
-                file=sys.stderr,
+                f"  [Scan DONE/{replay_mode}] {sr['label']:15s} | {sr['n_frames']:7,d}f {sr['dur_s']:7.1f}s | "
+                f"deg={ed['mean']:.1f}/{ed['p95']:.1f}/{ed['max']:.1f} | "
+                f"mm={em['mean']:.1f}/{em['p95']:.1f}/{em['max']:.1f} | "
+                f"stretch={sr['live_internal_stretch_mm']:.6f}mm | nans={sr['live_nan_count']}+{sr['ref_nan_count']} | "
+                f"anom={sr['n_anom_windows']} | unexpYaw={sr['n_unexplained_causal_yaw_windows']} | "
+                f"unexpFlip={len(sr['unexplained_flips'])} | unexpLock={len(sr['unexplained_lockups'])} | "
+                f"{sr['total_wall_s']:.1f}s"
             )
 
-    diff_report: dict[str, Any] | None = None
-    if args.diff_baseline is not None:
-        base_path = resolve_input_path(args.diff_baseline)
-        base_payload = json.loads(base_path.read_text(encoding="utf-8"))
-        diff_report = diff_against_baseline(base_payload, baseline_payload)
-        diff_report["candidate_gate_clean"] = gate_clean
+        run_tmp_prefix = f"slime_spike_gate_{replay_mode}_{os.getpid()}_{secrets.token_hex(4)}_"
+
+        def _atexit_sweep() -> None:
+            _sweep_run_tmp_dirs(run_tmp_prefix, cache_dir)
+
+        atexit.register(_atexit_sweep)
+        try:
+            if plan is not None and replay_mode == "normal":
+                total_conc = max(1, plan["big_workers"] + plan["lit_workers"])
+                big_ex: ProcessPoolExecutor | None = None
+                lit_ex: ProcessPoolExecutor | None = None
+                aborted = False
+                try:
+                    if plan["big_items"]:
+                        big_ex = ProcessPoolExecutor(
+                            max_workers=max(1, plan["big_workers"]),
+                            initializer=_pin_worker_cpus,
+                            initargs=(plan["big_cpus"],),
+                        )
+                    if plan["lit_items"]:
+                        lit_ex = ProcessPoolExecutor(
+                            max_workers=max(1, plan["lit_workers"]),
+                            initializer=_pin_worker_cpus,
+                            initargs=(plan["little_cpus"],),
+                        )
+                    all_futs: list[Any] = []
+                    if big_ex is not None:
+                        for it in plan["big_items"]:
+                            p = it["path"]
+                            task = (
+                                str(p), str(cache_dir), str(jar_path), str(events_path),
+                                args.layout, args.stride, args.top_k,
+                                int(it["replay_threads"]), total_conc,
+                                phase1_ref_nan_by_stem.get(p.stem, 0),
+                                run_tmp_prefix,
+                                args.engine,
+                                replay_mode,
+                            )
+                            all_futs.append(big_ex.submit(_spike_worker, task))
+                    if lit_ex is not None:
+                        for it in plan["lit_items"]:
+                            p = it["path"]
+                            task = (
+                                str(p), str(cache_dir), str(jar_path), str(events_path),
+                                args.layout, args.stride, args.top_k,
+                                int(it["replay_threads"]), total_conc,
+                                phase1_ref_nan_by_stem.get(p.stem, 0),
+                                run_tmp_prefix,
+                                args.engine,
+                                replay_mode,
+                            )
+                            all_futs.append(lit_ex.submit(_spike_worker, task))
+                    for fut in as_completed(all_futs):
+                        sr = fut.result()
+                        scan_results.append(sr)
+                        _print_scan_done(sr)
+                except BaseException as exc:
+                    aborted = True
+                    _abort_executors([big_ex, lit_ex], is_kb_interrupt=isinstance(exc, KeyboardInterrupt))
+                    raise
+                finally:
+                    if not aborted:
+                        if big_ex is not None:
+                            big_ex.shutdown(wait=True)
+                        if lit_ex is not None:
+                            lit_ex.shutdown(wait=True)
+            else:
+                if args.engine == "python":
+                    thread_list = [scan_res_info["replay_threads"]] * len(clip_items)
+                else:
+                    thread_list = assign_homogeneous_replay_threads(
+                        clip_items,
+                        workers=n_scan_workers,
+                        cpu_cap=int(scan_res_info["cpu_cap"]),
+                        long_frame_thresh=LONG_CLIP_FRAME_THRESH,
+                        top_k_long=7,
+                    )
+                scan_tasks = [
+                    (
+                        str(it["path"]), str(cache_dir), str(jar_path), str(events_path),
+                        args.layout, args.stride, args.top_k,
+                        int(t_req), n_scan_workers,
+                        phase1_ref_nan_by_stem.get(it["path"].stem, 0),
+                        run_tmp_prefix,
+                        args.engine,
+                        replay_mode,
+                    )
+                    for it, t_req in zip(clip_items, thread_list)
+                ]
+                pool_kwargs: dict[str, Any] = {
+                    "max_workers": n_scan_workers,
+                    "initializer": _pin_worker_cpus,
+                    "initargs": (phase2_pin_cpus,),
+                }
+                if args.engine == "python":
+                    pool_kwargs["max_tasks_per_child"] = 1
+                ex = ProcessPoolExecutor(**pool_kwargs)
+                aborted = False
+                try:
+                    futs = [ex.submit(_spike_worker, t) for t in scan_tasks]
+                    for fut in as_completed(futs):
+                        sr = fut.result()
+                        scan_results.append(sr)
+                        _print_scan_done(sr)
+                except BaseException as exc:
+                    aborted = True
+                    _abort_executors([ex], is_kb_interrupt=isinstance(exc, KeyboardInterrupt))
+                    raise
+                finally:
+                    if not aborted:
+                        ex.shutdown(wait=True)
+        finally:
+            _sweep_run_tmp_dirs(run_tmp_prefix, cache_dir)
+            atexit.unregister(_atexit_sweep)
+            gc.collect()
+        scan_results.sort(key=lambda x: x["recording"])
+        scan_wall_s = time.perf_counter() - t_scan0
+        total_wall_s = time.perf_counter() - t_wall0
+
+        tot_frames = sum(r["n_frames"] for r in scan_results)
+        tot_dur_s = sum(r["dur_s"] for r in scan_results)
+        tot_live_nan = sum(r["live_nan_count"] for r in scan_results)
+        tot_ref_nan = sum(r["ref_nan_count"] for r in scan_results)
+        max_live_stretch = max((r["live_internal_stretch_mm"] for r in scan_results), default=0.0)
+        tot_unexp_flips = sum(len(r["unexplained_flips"]) for r in scan_results)
+        tot_stock_constraint_flips = sum(len(r["stock_constraint_flips"]) for r in scan_results)
+        tot_unexp_lockups = sum(len(r["unexplained_lockups"]) for r in scan_results)
+        tot_anom = sum(r["n_anom_windows"] for r in scan_results)
+        tot_unexplained_top1 = sum(
+            1 for r in scan_results
+            if r["top1_ranked"] is not None and not r["top1_ranked"]["forensic"]["has_known_cause"]
+        )
+        tot_unexplained_spikes = sum(r["n_unexplained_spike_windows"] for r in scan_results)
+        tot_unexplained_causal_yaw = sum(r["n_unexplained_causal_yaw_windows"] for r in scan_results)
+
+        struct_ok = (
+            tot_live_nan == 0
+            and tot_ref_nan == 0
+            and max_live_stretch < STRETCH_GATE_MM
+            and max_ref_stretch < STRETCH_GATE_MM
+        )
+        gate_clean = (
+            struct_ok
+            and tot_unexp_flips == 0
+            and tot_unexp_lockups == 0
+            and tot_unexplained_top1 == 0
+            and tot_unexplained_spikes == 0
+            and tot_unexplained_causal_yaw == 0
+        )
+        verdict = "CLEAN" if gate_clean else "SPIKE-FOUND"
+
         print()
-        print(format_baseline_diff_table(diff_report))
-        if not gate_clean:
-            print(
-                f"[RefSpikeGate] FAIL: Candidate failed gate_clean invariants (verdict={verdict}).",
-                file=sys.stderr,
-            )
-        diff_out = args.diff_json_out
-        if diff_out is None and args.json_out is None:
-            diff_out = cache_dir.parent / "ref_spike_gate_diff.json"
-        if diff_out is not None:
-            diff_out.parent.mkdir(parents=True, exist_ok=True)
-            diff_out.write_text(json.dumps(diff_report, indent=2) + "\n", encoding="ascii")
-            print(f"[RefSpikeGate] Saved JSON diff -> {diff_out}")
+        print(format_gate_table(scan_results))
+        print()
+        print(format_corpus_excursion_summary(scan_results, replay_mode=replay_mode))
+        print()
+        print(
+            f"[RefSpikeGate/{replay_mode}] VERDICT={verdict} | {len(scan_results)}/{len(rec_paths)} recs | "
+            f"{tot_frames:,d} frames ({tot_dur_s / 3600.0:.2f} hr) | "
+            f"liveNaN={tot_live_nan} refNaN={tot_ref_nan} | "
+            f"maxLiveStretch={max_live_stretch:.6f}mm maxRefStretch={max_ref_stretch:.6f}mm | "
+            f"ikFlips={tot_unexp_flips} stockConstraintFlips={tot_stock_constraint_flips} "
+            f"unexplainedLockups={tot_unexp_lockups} "
+            f"unexplainedSpikes={tot_unexplained_spikes} unexplainedCausalYaw={tot_unexplained_causal_yaw} "
+            f"unexplainedTop1={tot_unexplained_top1} totalAnom={tot_anom} | "
+            f"cacheWall={cache_wall_s:.2f}s scanWall={scan_wall_s:.2f}s totalWall={total_wall_s:.2f}s"
+        )
+
+        corpus_kpis = aggregate_corpus_kpis(scan_results)
+        eff_mode_tag = mode_name if replay_mode == "normal" else f"{mode_name}_{replay_mode}"
+        baseline_payload = build_baseline_payload(
+            scan_results=scan_results,
+            mode_name=eff_mode_tag,
+            layout=args.layout,
+            stride=args.stride,
+            ref_algo_hash=cur_hash,
+            slimevr_git=slimevr_git,
+            ik_repo_git=ik_repo_git,
+        )
+
+        freeze_target = (
+            args.freeze_baseline
+            if replay_mode == "normal"
+            else (args.freeze_baseline_eq0 if args.freeze_baseline_eq0 is not None else (args.freeze_baseline if args.mode == "eq0" else None))
+        )
+        if freeze_target is not None:
+            if struct_ok:
+                freeze_target.parent.mkdir(parents=True, exist_ok=True)
+                freeze_target.write_text(
+                    json.dumps(baseline_payload, indent=2) + "\n",
+                    encoding="ascii",
+                )
+                print(f"[RefSpikeGate/{replay_mode}] Froze baseline KPI snapshot -> {freeze_target}")
+            else:
+                print(
+                    f"[RefSpikeGate/{replay_mode}] ERROR: Refusing to freeze baseline due to structural NaN/stretch failure "
+                    f"(liveNaN={tot_live_nan}, refNaN={tot_ref_nan}, "
+                    f"maxLiveStretch={max_live_stretch:.6f}mm, maxRefStretch={max_ref_stretch:.6f}mm).",
+                    file=sys.stderr,
+                )
+
+        diff_target = (
+            args.diff_baseline
+            if replay_mode == "normal"
+            else (args.diff_baseline_eq0 if args.diff_baseline_eq0 is not None else (args.diff_baseline if args.mode == "eq0" else None))
+        )
+        diff_report: dict[str, Any] | None = None
+        if diff_target is not None:
+            base_path = resolve_input_path(diff_target)
+            base_payload = json.loads(base_path.read_text(encoding="utf-8"))
+            diff_report = diff_against_baseline(base_payload, baseline_payload)
+            diff_report["candidate_gate_clean"] = gate_clean
+            print()
+            print(format_baseline_diff_table(diff_report))
+            if not gate_clean:
+                print(
+                    f"[RefSpikeGate/{replay_mode}] FAIL: Candidate failed gate_clean invariants (verdict={verdict}).",
+                    file=sys.stderr,
+                )
+            diff_out = args.diff_json_out
+            if diff_out is not None and replay_mode == "eq0" and args.mode == "both":
+                diff_out = diff_out.with_name(diff_out.stem + "_eq0" + diff_out.suffix)
+            if diff_out is None and args.json_out is None:
+                diff_out = cache_dir.parent / (
+                    "ref_spike_gate_diff.json" if replay_mode == "normal" else "ref_spike_gate_diff_eq0.json"
+                )
+            if diff_out is not None:
+                diff_out.parent.mkdir(parents=True, exist_ok=True)
+                diff_out.write_text(json.dumps(diff_report, indent=2) + "\n", encoding="ascii")
+                print(f"[RefSpikeGate/{replay_mode}] Saved JSON diff -> {diff_out}")
+
+        summary_dict = {
+            "n_recordings": len(scan_results),
+            "total_frames": tot_frames,
+            "total_dur_s": round(tot_dur_s, 3),
+            "total_hours": round(tot_dur_s / 3600.0, 4),
+            "cache_wall_s": round(cache_wall_s, 3),
+            "scan_wall_s": round(scan_wall_s, 3),
+            "total_wall_s": round(total_wall_s, 3),
+            "live_nan_count": tot_live_nan,
+            "ref_nan_count": tot_ref_nan,
+            "max_live_internal_stretch_mm": max_live_stretch,
+            "max_ref_stretch_mm": max_ref_stretch,
+            "unexplained_flips": tot_unexp_flips,
+            "stock_constraint_flips": tot_stock_constraint_flips,
+            "unexplained_lockups": tot_unexp_lockups,
+            "unexplained_spikes": tot_unexplained_spikes,
+            "unexplained_causal_yaw": tot_unexplained_causal_yaw,
+            "unexplained_top1": tot_unexplained_top1,
+            "total_anom_windows": tot_anom,
+        }
+        return {
+            "replay_mode": replay_mode,
+            "mode_tag": eff_mode_tag,
+            "verdict": verdict,
+            "struct_ok": struct_ok,
+            "gate_clean": gate_clean,
+            "summary": summary_dict,
+            "corpus_kpis": corpus_kpis,
+            "scan_results": scan_results,
+            "diff_report": diff_report,
+            "freeze_target": freeze_target,
+        }
+
+    mode_runs: dict[str, dict[str, Any]] = {}
+    for rm in modes_to_run:
+        mode_runs[rm] = _run_phase2_for_mode(rm)
+
+    primary_rm = "normal" if "normal" in mode_runs else modes_to_run[0]
+    prim = mode_runs[primary_rm]
 
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
@@ -4019,59 +4347,49 @@ def main(argv: list[str] | None = None) -> int:
             "schema_version": 2,
             "generated_utc": datetime.now(timezone.utc).isoformat(),
             "engine": args.engine,
-            "mode": mode_name,
+            "replay_mode": args.mode,
+            "mode": prim["mode_tag"],
             "layout": args.layout,
             "stride": args.stride,
             "ref_algo_hash": cur_hash,
-            "verdict": verdict,
+            "verdict": prim["verdict"],
             "slimevr_git": slimevr_git,
             "ik_repo_git": ik_repo_git,
             "resource_guardrails": {
                 "cache": cache_res_info,
                 "scan": scan_res_info,
             },
-            "summary": {
-                "n_recordings": len(scan_results),
-                "total_frames": tot_frames,
-                "total_dur_s": round(tot_dur_s, 3),
-                "total_hours": round(tot_dur_s / 3600.0, 4),
-                "cache_wall_s": round(cache_wall_s, 3),
-                "scan_wall_s": round(scan_wall_s, 3),
-                "total_wall_s": round(total_wall_s, 3),
-                "live_nan_count": tot_live_nan,
-                "ref_nan_count": tot_ref_nan,
-                "max_live_internal_stretch_mm": max_live_stretch,
-                "max_ref_stretch_mm": max_ref_stretch,
-                "unexplained_flips": tot_unexp_flips,
-                "stock_constraint_flips": tot_stock_constraint_flips,
-                "unexplained_lockups": tot_unexp_lockups,
-                "unexplained_spikes": tot_unexplained_spikes,
-                "unexplained_causal_yaw": tot_unexplained_causal_yaw,
-                "unexplained_top1": tot_unexplained_top1,
-                "total_anom_windows": tot_anom,
-            },
-            "corpus_kpis": corpus_kpis,
+            "summary": prim["summary"],
+            "corpus_kpis": prim["corpus_kpis"],
             "cache_records": cache_results,
-            "recordings": scan_results,
+            "recordings": prim["scan_results"],
         }
-        if diff_report is not None:
-            payload["baseline_diff"] = diff_report
+        if prim["diff_report"] is not None:
+            payload["baseline_diff"] = prim["diff_report"]
+        if "eq0" in mode_runs and primary_rm != "eq0":
+            eq = mode_runs["eq0"]
+            payload["eq0"] = {
+                "mode": eq["mode_tag"],
+                "verdict": eq["verdict"],
+                "summary": eq["summary"],
+                "corpus_kpis": eq["corpus_kpis"],
+                "recordings": eq["scan_results"],
+                "baseline_diff": eq["diff_report"],
+            }
         args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="ascii")
         print(f"[RefSpikeGate] Saved JSON report -> {args.json_out}")
 
-    if diff_report is not None:
-        return (
-            0
-            if (
-                gate_clean
-                and not diff_report["has_regression"]
-                and not diff_report["only_in_baseline"]
-            )
-            else 1
-        )
-    if args.freeze_baseline is not None:
-        return 0 if struct_ok else 1
-    return 0 if gate_clean else 1
+    overall_ok = True
+    for rm, mr in mode_runs.items():
+        dr = mr["diff_report"]
+        if dr is not None:
+            ok_m = bool(mr["gate_clean"] and not dr["has_regression"] and not dr["only_in_baseline"])
+        elif mr["freeze_target"] is not None:
+            ok_m = bool(mr["struct_ok"])
+        else:
+            ok_m = bool(mr["gate_clean"])
+        overall_ok = overall_ok and ok_m
+    return 0 if overall_ok else 1
 
 
 if __name__ == "__main__":

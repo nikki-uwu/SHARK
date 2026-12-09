@@ -1,0 +1,174 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-11-30_023041.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "n_frames": 430327,
+  "duration_s": 2679.338,
+  "effective_hz": 160.609,
+  "dropped_frames": 0,
+  "server_version": "c9968505",
+  "resets": [
+    {
+      "t_s": 1150.024,
+      "rc_old": 0,
+      "rc_new": 1,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 2673.314,
+      "rc_old": 1,
+      "rc_new": 2,
+      "type": "yaw",
+      "source": "TapDetection"
+    }
+  ],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "artifact_windows": [
+    {
+      "id": "E911_sidegaze_chest_1",
+      "t0_s": 176.5,
+      "t1_s": 218.2,
+      "slots": [
+        "CHEST"
+      ],
+      "policy": "score_rejection",
+      "kind": "stationary_sideways_gaze",
+      "notes": "E911: Stationary standing sideways gaze (max 30 deg; hipObs=14%) CHEST rejection."
+    },
+    {
+      "id": "E912_sidegaze_chest_2",
+      "t0_s": 536.4,
+      "t1_s": 567.5,
+      "slots": [
+        "CHEST"
+      ],
+      "policy": "score_rejection",
+      "kind": "stationary_sideways_gaze",
+      "notes": "E912: Stationary standing sideways gaze (max 44.3 deg; hipObs=0%) CHEST rejection."
+    },
+    {
+      "id": "E913_sidegaze_chest_3",
+      "t0_s": 658.8,
+      "t1_s": 671.7,
+      "slots": [
+        "CHEST"
+      ],
+      "policy": "score_rejection",
+      "kind": "stationary_sideways_gaze",
+      "notes": "E913: Stationary standing sideways gaze (max 41 deg) CHEST rejection."
+    },
+    {
+      "id": "E914_l_ua_close_chest",
+      "t0_s": 1039.5,
+      "t1_s": 1141.2,
+      "slots": [
+        "L_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "arm_close_chest_contraction",
+      "notes": "E914: Close-to-chest L_UA contraction overshoot guard."
+    },
+    {
+      "id": "E916_q1_post_r1_l_th",
+      "t0_s": 1150.03,
+      "t1_s": 1450.0,
+      "slots": [
+        "L_TH"
+      ],
+      "policy": "score_recovery",
+      "kind": "post_reset_stance_bake",
+      "notes": "E916: Post-R1 L_TH stance residual recovery."
+    },
+    {
+      "id": "E917_sidegaze_chest_4",
+      "t0_s": 1516.4,
+      "t1_s": 1524.4,
+      "slots": [
+        "CHEST"
+      ],
+      "policy": "score_rejection",
+      "kind": "stationary_sideways_gaze",
+      "notes": "E917: Stationary standing sideways gaze (max 33 deg) CHEST rejection."
+    },
+    {
+      "id": "E919_q2_leg_cross_l_sh",
+      "t0_s": 2241.1,
+      "t1_s": 2283.5,
+      "slots": [
+        "L_SH"
+      ],
+      "policy": "score_rejection",
+      "kind": "leg_cross",
+      "notes": "E919: Standing leg-cross #1/#2 uncorroborated L_SH pull rejection."
+    },
+    {
+      "id": "E921_q2_post_kneel_unwind",
+      "t0_s": 2506.0,
+      "t1_s": 2576.0,
+      "slots": [
+        "L_SH"
+      ],
+      "policy": "score_recovery",
+      "kind": "post_kneel_unwind",
+      "notes": "E921: Post-Kneel #2 upright weight shifting L_SH unwind recovery."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "E918_kneel1_hold",
+      "t0_s": 1993.0,
+      "t1_s": 2111.0,
+      "kind": "kneel_hold_control",
+      "slots": "all",
+      "notes": "E918: Kneel #1 PAUSED_POSTURE hold and ZARU negative control."
+    },
+    {
+      "id": "E920_kneel2_hold",
+      "t0_s": 2286.9,
+      "t1_s": 2407.1,
+      "kind": "kneel_hold_control",
+      "slots": "all",
+      "notes": "E920: Kneel #2 PAUSED_POSTURE hold control."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S1_sidegaze_chest_twin",
+      "t0_s": 510.0,
+      "t1_s": 630.0,
+      "label": "artifact_d_sidegaze_chest",
+      "notes": "Exact 134932 twin at 536.4..567.5 s (hipObs=0%, gazeMax=44.3 deg, CHEST wors=+4.4 deg)."
+    },
+    {
+      "id": "S2_close_chest_l_ua",
+      "t0_s": 1039.5,
+      "t1_s": 1141.2,
+      "label": "artifact_a_close_chest",
+      "notes": "L_UA overshoot -28.4 vs -22.0 deg (6.4 deg overshoot)."
+    },
+    {
+      "id": "S3_q1_post_r1_stance_bake",
+      "t0_s": 1150.03,
+      "t1_s": 1450.0,
+      "label": "q1_post_reset_stance_bake_diagnostic",
+      "notes": "Post-R1 L_TH +5.12 deg stance residual + 4.60 deg m_ref baked into calEdgeYaw[2]."
+    },
+    {
+      "id": "S4_kneel1",
+      "t0_s": 1993.0,
+      "t1_s": 2111.0,
+      "label": "safety_kneel_hold",
+      "notes": "Kneel #1 hold + ZARU negative control."
+    },
+    {
+      "id": "S5_q2_legcross_kneel2_unwind",
+      "t0_s": 2230.0,
+      "t1_s": 2576.0,
+      "label": "q2_tinyori_legcross_shin_regression",
+      "notes": "Standing leg-cross #1/#2 (2241..2283.5 s, svf=0) -> TinyOri L_SH +7.78 deg pull -> Kneel #2 freeze (2286.9..2407.1 s) -> stand-up unwind (2506..2576 s)."
+    }
+  ]
+}

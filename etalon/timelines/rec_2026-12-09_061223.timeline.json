@@ -1,0 +1,185 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-12-09_061223.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "duration_s": 201.69,
+  "n_frames": 32712,
+  "effective_hz": 162.185,
+  "dropped_frames": 0,
+  "pause_tracking_frames": 0,
+  "server_version": "570e7f8c",
+  "long_pause_justified": false,
+  "resets": [
+    {
+      "frame_idx": 29384,
+      "t_s": 181.255,
+      "rc_old": 0,
+      "rc_new": 1,
+      "type": "yaw",
+      "source": "TapDetection",
+      "exact_dyaw_deg": {
+        "HIP": -69.58,
+        "WAIST": -67.66,
+        "CHEST": 4.22,
+        "L_TH": -98.6,
+        "R_TH": -9.93,
+        "L_SH": 14.44,
+        "R_SH": -55.55,
+        "L_UA": -25.82,
+        "R_UA": -110.33
+      }
+    }
+  ],
+  "artifact_windows": [
+    {
+      "id": "chest_tap_reset_impulse",
+      "t0_s": 174.0,
+      "t1_s": 181.255,
+      "slots": [
+        "CHEST"
+      ],
+      "policy": "score_rejection",
+      "kind": "tap_reset_impulse",
+      "notes": "Chest triple-tap impulse (max |acc|=42.27 m/s^2) before TapDetection yaw reset at 181.255 s."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "room_walk_1",
+      "t0_s": 4.0,
+      "t1_s": 94.0,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "Active upright room walking (vHMD 0.27..0.65 m/s, aLeg 1.6..4.5 m/s^2)."
+    },
+    {
+      "id": "ski_pose_3x",
+      "t0_s": 124.0,
+      "t1_s": 140.0,
+      "kind": "ski_pose_mount",
+      "slots": "all",
+      "notes": "Three deep squat-bow ski poses with bent elbows."
+    },
+    {
+      "id": "hanging_elbow_bends_5x",
+      "t0_s": 140.0,
+      "t1_s": 154.0,
+      "kind": "arm_ch2_bicep_curls",
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "notes": "Five bilateral standing hanging bicep curls (Ch2-only regime, upper-arm tilt < 22 deg)."
+    },
+    {
+      "id": "tpose_lateral_raises",
+      "t0_s": 154.0,
+      "t1_s": 158.0,
+      "kind": "tpose_reference",
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "notes": "Bilateral straight-arm lateral T-pose raises (tilt 88-89 deg)."
+    },
+    {
+      "id": "post_reset_walk",
+      "t0_s": 184.0,
+      "t1_s": 201.69,
+      "kind": "heading_recovery_walk",
+      "slots": "all",
+      "notes": "Post-reset walk verification (vHMD 0.34..0.59 m/s)."
+    }
+  ],
+  "segments": [
+    {
+      "id": "stand_init",
+      "t0_s": 0.0,
+      "t1_s": 4.0,
+      "rc": 0,
+      "label": "initial_stand_still",
+      "notes": "Post-record quiet stance (hmdY=1.58-1.60m, vHMD=0.03-0.04m/s)"
+    },
+    {
+      "id": "room_walk_1",
+      "t0_s": 4.0,
+      "t1_s": 94.0,
+      "rc": 0,
+      "label": "room_walk_2min",
+      "notes": "Active upright walking (vHMD=0.27-0.65m/s, knees 30-57deg, aLeg=1.6-4.5m/s^2); brief stand pause 18-21s; right arm raise 68-72s (RuaE=96deg)"
+    },
+    {
+      "id": "stand_pause",
+      "t0_s": 94.0,
+      "t1_s": 124.0,
+      "rc": 0,
+      "label": "quiet_stand_and_step",
+      "notes": "Standing still / slight slouch 100-112s (hmdY=1.54-1.62m, vHMD<=0.03m/s), small positioning steps 120-124s"
+    },
+    {
+      "id": "ski_pose_3x",
+      "t0_s": 124.0,
+      "t1_s": 140.0,
+      "rc": 0,
+      "label": "ski_pose_3x",
+      "notes": "3 deep squat-bow ski poses: #1 124-129s (hmdY=0.97m, chRy=0.40, Lkn=67deg, Rkn=88deg), #2 130-135s (hmdY=1.02m, chRy=0.40), #3 136-140s (hmdY=1.10m, chRy=0.45); arms tilted 64-116deg with bent elbows"
+    },
+    {
+      "id": "elbow_bends_5x",
+      "t0_s": 140.0,
+      "t1_s": 154.0,
+      "rc": 0,
+      "label": "hanging_elbow_bends_5x",
+      "notes": "5 bilateral bicep curls standing still; upper arms near-vertical (L_tilt med 6.4 max 15.6deg, R_tilt med 4.8 max 14.7deg < 22deg Ch1 gate; Ch2-only regime)"
+    },
+    {
+      "id": "arm_raises_sides",
+      "t0_s": 154.0,
+      "t1_s": 158.0,
+      "rc": 0,
+      "label": "straight_arm_lateral_raises",
+      "notes": "Bilateral straight-arm T-pose raises to sides (L/R_tilt=88-89deg, d_sh=67.4-74.2cm > d_max=62.3cm; collinear straight elbows)"
+    },
+    {
+      "id": "elbow_raises_2x",
+      "t0_s": 158.0,
+      "t1_s": 162.0,
+      "rc": 0,
+      "label": "hanging_elbow_raises_2x",
+      "notes": "2 more bilateral hanging elbow curls (L_tilt<=11.1deg, R_tilt<=10.2deg; Ch2-only regime)"
+    },
+    {
+      "id": "walk_back",
+      "t0_s": 162.0,
+      "t1_s": 172.0,
+      "rc": 0,
+      "label": "walk_to_reset_spot",
+      "notes": "Active upright walk back (vHMD=0.25-0.54m/s, aLeg=1.6-3.0m/s^2)"
+    },
+    {
+      "id": "stand_and_tap",
+      "t0_s": 172.0,
+      "t1_s": 181.25,
+      "rc": 0,
+      "label": "stand_still_and_chest_tap",
+      "notes": "Right hand raised to tap chest (174-179s, chest max |acc|=42.27m/s^2), hands lowered 179-181.25s for 2s reset countdown"
+    },
+    {
+      "id": "post_reset_stand",
+      "t0_s": 181.26,
+      "t1_s": 184.0,
+      "rc": 1,
+      "label": "post_reset_stand",
+      "notes": "Quiet standing immediately after TapDetection yaw reset"
+    },
+    {
+      "id": "post_reset_walk",
+      "t0_s": 184.0,
+      "t1_s": 201.69,
+      "rc": 1,
+      "label": "post_reset_walk",
+      "notes": "Post-reset walk verification (vHMD=0.34-0.59m/s, aLeg=2.2-3.1m/s^2)"
+    }
+  ]
+}

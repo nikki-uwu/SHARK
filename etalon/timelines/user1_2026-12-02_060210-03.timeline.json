@@ -1,0 +1,756 @@
+{
+  "schema_version": 2,
+  "recording": "user1_2026-12-02_060210-03.slimebin",
+  "user": "user1",
+  "topology": "6T",
+  "duration_s": 446.994839,
+  "n_frames": 82521,
+  "effective_hz": 184.611,
+  "dropped_frames": 0,
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "narration_file": "etalon/narrations/user1_2026-12-02_060210-03_narration.md",
+  "parent_capture": "user1_2026-12-02_060210",
+  "parent_time_range_s": [
+    1200.001,
+    1646.996
+  ],
+  "hardware_profile": {
+    "imuChip": "BNO085",
+    "connection": "WiFi_UDP",
+    "protocolVersionNote": "pre-PR#480 (< 22) extension sensorId=1 Rz180 accel inversion on HIP",
+    "uniqueImuHzRange": [
+      89.4,
+      96.4
+    ],
+    "hostEffectiveHz": 184.611,
+    "zohRepeatPctRange": [
+      47.8,
+      51.6
+    ],
+    "polarityFaults": {
+      "HIP": "Rz180"
+    },
+    "physicalPlacement": {
+      "HIP": "posterior sacrum/waistband (~9-14 cm back), mounted sideways 90 deg (YZX gimbal lock)",
+      "CHEST": "front sternum upright",
+      "L_TH": "front-outer lower thigh (-37.5 deg)",
+      "R_TH": "outer-front lower thigh (+53.6 deg, ~16 deg more lateral than L_TH)",
+      "L_SH": "inner (medial) ankle (+87.4 deg)",
+      "R_SH": "inner (medial) ankle (-86.2 deg)"
+    },
+    "rawDriftRateDpm": {
+      "mean": 1.39,
+      "p90": 3.05,
+      "ratioVsIcm45686": 2.07
+    }
+  },
+  "resets": [
+    {
+      "frame_idx": 31823,
+      "t_s": 172.385,
+      "rc_old": 0,
+      "rc_new": 1,
+      "type": "full",
+      "source": "WebSocketAPI",
+      "segment_id": "S11"
+    },
+    {
+      "frame_idx": 40528,
+      "t_s": 219.606,
+      "rc_old": 1,
+      "rc_new": 2,
+      "type": "full",
+      "source": "WebSocketAPI",
+      "segment_id": "S15"
+    },
+    {
+      "frame_idx": 56233,
+      "t_s": 304.711,
+      "rc_old": 2,
+      "rc_new": 3,
+      "type": "full",
+      "source": "WebSocketAPI",
+      "segment_id": "S21"
+    },
+    {
+      "frame_idx": 57625,
+      "t_s": 312.282,
+      "rc_old": 3,
+      "rc_new": 4,
+      "type": "mounting",
+      "source": "WebSocketAPI",
+      "segment_id": "S21"
+    },
+    {
+      "frame_idx": 70905,
+      "t_s": 384.301,
+      "rc_old": 4,
+      "rc_new": 5,
+      "type": "full",
+      "source": "WebSocketAPI",
+      "segment_id": "S26"
+    }
+  ],
+  "artifact_windows": [
+    {
+      "id": "hip_rz180_polarity_recognition",
+      "t0_s": 0.0,
+      "t1_s": 24.0,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_recognition",
+      "kind": "accel_polarity_rz180",
+      "notes": "Protocol < 22 aux-IMU HIP Rz180 horizontal acceleration inversion; live TrackerAccelPolarityMonitor quarantines HIP at 19.177 s and confirms HIP=Rz180 at 23.219 s."
+    },
+    {
+      "id": "r_th_seated_attachment_shift",
+      "t0_s": 253.3,
+      "t1_s": 263.23,
+      "slots": [
+        "R_TH"
+      ],
+      "policy": "score_rejection",
+      "kind": "seated_attachment_shift",
+      "notes": "Brief chair sit + 148 deg seated right knee raise where offline ref flags R_TH attachment shift centered at 258.26 s."
+    },
+    {
+      "id": "chest_shirt_touch",
+      "t0_s": 294.0,
+      "t1_s": 297.0,
+      "slots": [
+        "CHEST"
+      ],
+      "policy": "score_rejection",
+      "kind": "tracker_poke_handling",
+      "notes": "Sensor-verified isolated chest shirt/tracker touch while standing still (CH pkAcc 9.07..13.16 m/s^2 vs HIP 0.33..0.56 m/s^2)."
+    },
+    {
+      "id": "hip_clothing_pinch",
+      "t0_s": 307.0,
+      "t1_s": 308.5,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "clothing_pinch",
+      "notes": "Posterior waistband HIP tracker catches on clothing during forward bend (lags CHEST by -31..-38 deg then pops +28.4 deg in 0.5 s, pkAcc 5.71 m/s^2)."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "rc0_clean_room_walk",
+      "t0_s": 63.504,
+      "t1_s": 86.502,
+      "kind": "heading_walk",
+      "slots": [
+        "HIP",
+        "CHEST",
+        "L_TH",
+        "R_TH",
+        "L_SH",
+        "R_SH"
+      ],
+      "notes": "Primary rc=0 back-and-forth room walking (5.93 m path, SVF4 active on all 6 trackers)."
+    },
+    {
+      "id": "post_r1_kicks_recovery",
+      "t0_s": 179.801,
+      "t1_s": 201.502,
+      "kind": "heading_recovery_kicks",
+      "slots": [
+        "HIP",
+        "CHEST",
+        "L_TH",
+        "R_TH",
+        "L_SH",
+        "R_SH"
+      ],
+      "notes": "Vigorous bilateral standing knee raises and kicks driving full 6-slot BgRef post-R1 recovery."
+    },
+    {
+      "id": "post_r2_walk_and_kicks",
+      "t0_s": 220.205,
+      "t1_s": 253.505,
+      "kind": "heading_recovery_walk_kicks",
+      "slots": [
+        "HIP",
+        "CHEST",
+        "L_TH",
+        "R_TH",
+        "L_SH",
+        "R_SH"
+      ],
+      "notes": "Side steps, brisk walk, and extended high left knee raises recovering post-R2 offset."
+    },
+    {
+      "id": "post_r4_squats_and_kicks",
+      "t0_s": 315.505,
+      "t1_s": 364.003,
+      "kind": "heading_recovery_post_mount",
+      "slots": [
+        "HIP",
+        "CHEST",
+        "L_TH",
+        "R_TH",
+        "L_SH",
+        "R_SH"
+      ],
+      "notes": "Deep test squats, short walk, and two sets of high left knee raises converging all 6 trackers."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S01",
+      "t0_s": 0.0,
+      "t1_s": 8.003,
+      "label": "Standing leg kicks continuing from part 2",
+      "activity": "knee_raises_kicks",
+      "etalon_category": "leg_kicks_swings",
+      "posture": "standing",
+      "notes": "High leg excitation, but HIP protocol < 22 aux-IMU accel is raw Rz180-inverted prior to live polarity confirmation (23.22 s); AHR warming.",
+      "nikki_action": "Continues standing leg kicks from slice -02 while beginning to turn around.",
+      "ref_obs_yaw_pct": {
+        "HIP": 75.1,
+        "CHEST": 100.0,
+        "L_TH": 25.0,
+        "R_TH": 25.0,
+        "L_SH": 25.0,
+        "R_SH": 25.0
+      }
+    },
+    {
+      "id": "S02",
+      "t0_s": 8.003,
+      "t1_s": 17.503,
+      "label": "Walk and 199-deg turnaround toward chair",
+      "activity": "walking_turns",
+      "etalon_category": "walking",
+      "posture": "standing",
+      "notes": "Strong walking + turning excitation; fastest head turn (272.7 deg/s at 12.74 s); HIP accel still raw Rz180-inverted until 19.18 s quarantine.",
+      "nikki_action": "Walks a few steps and executes a 199-deg turnaround to line up with the chair.",
+      "ref_obs_yaw_pct": {
+        "HIP": 100.0,
+        "CHEST": 99.9,
+        "L_TH": 94.7,
+        "R_TH": 36.8,
+        "L_SH": 94.7,
+        "R_SH": 36.8
+      }
+    },
+    {
+      "id": "S03",
+      "t0_s": 17.503,
+      "t1_s": 45.501,
+      "label": "Active chair sit: sit down (19.2 s), raise knees (27 s), ankle kicks (32 s), knee spread (37.4 s)",
+      "activity": "chair_sit",
+      "etalon_category": "sitting_upright",
+      "posture": "sitting",
+      "notes": "Unobservable PAUSED_POSTURE (seated chair cushion tilts thighs/hips, 0% rigid closure -> live SHARK properly HOLDs). Live TrackerAccelPolarityMonitor quarantines HIP at 19.18 s and confirms HIP=Rz180 at 23.22 s.",
+      "nikki_action": "Sits down at 19.21 s; raises knees closer to torso lifting ankles (~27 s); kicks both ankles (~32 s); raises and spreads knees outward repeatedly (~37.40 s).",
+      "ref_obs_yaw_pct": {
+        "HIP": 4.3,
+        "CHEST": 4.6,
+        "L_TH": 1.8,
+        "R_TH": 1.8,
+        "L_SH": 1.8,
+        "R_SH": 1.8
+      }
+    },
+    {
+      "id": "S04",
+      "t0_s": 45.501,
+      "t1_s": 60.505,
+      "label": "Reclining almost flat in chair with legs stretched out (52 s)",
+      "activity": "lying_reclined",
+      "etalon_category": "reclining_lying",
+      "posture": "reclining",
+      "notes": "Unobservable PAUSED_POSTURE (reclined/lying). Note: reference knee/ankle spacing appears slightly pinched (+14.2/+6.6 cm vs raw +26.1/+23.6 cm) due to meta hipsWidth 22.24 cm (-4 cm narrow) and sparse R_TH mount (+6.9 deg).",
+      "nikki_action": "Reclines almost fully back (~52 s, HMD 0.94 m, chest 63 deg, hip 83 deg) with legs extended forward (knee flex 13-25 deg).",
+      "ref_obs_yaw_pct": {
+        "HIP": 0.0,
+        "CHEST": 0.0,
+        "L_TH": 0.0,
+        "R_TH": 0.0,
+        "L_SH": 0.0,
+        "R_SH": 0.0
+      }
+    },
+    {
+      "id": "S05",
+      "t0_s": 60.505,
+      "t1_s": 63.504,
+      "label": "Stand up from reclined chair",
+      "activity": "chair_sit",
+      "etalon_category": "sitting_upright",
+      "posture": "transition",
+      "notes": "Posture transition out of PAUSED_POSTURE back into upright standing (HMD 1.09 -> 1.55 m).",
+      "nikki_action": "Stands back up cleanly from the chair with arms/elbows held forward (no upper-arm trackers in 6T).",
+      "ref_obs_yaw_pct": {
+        "HIP": 100.0,
+        "CHEST": 100.0,
+        "L_TH": 100.0,
+        "R_TH": 12.3,
+        "L_SH": 100.0,
+        "R_SH": 0.0
+      }
+    },
+    {
+      "id": "S06",
+      "t0_s": 63.504,
+      "t1_s": 86.502,
+      "label": "Continuous back-and-forth room walking (~80 s)",
+      "activity": "walking",
+      "etalon_category": "walking",
+      "posture": "standing",
+      "notes": "Primary rc=0 heading-observable walk (SVF4 active on all 6 trackers; BgRef @ 90.51 s solves all 6 trackers to ~1 deg, though gated out in live 0de59b6 by post-23.22s-wipe E8/E2/E3 minEig < 12). Walk speed mostly 0.26 m/s (sparse >= 0.48 m/s straight-walk leg mount windows).",
+      "nikki_action": "Takes clean back-and-forth walking steps (~6.0 m path, 0.26 m/s mean / 0.56 m/s peak) with hands raised.",
+      "ref_obs_yaw_pct": {
+        "HIP": 99.9,
+        "CHEST": 100.0,
+        "L_TH": 100.0,
+        "R_TH": 100.0,
+        "L_SH": 100.0,
+        "R_SH": 91.3
+      }
+    },
+    {
+      "id": "S07",
+      "t0_s": 86.502,
+      "t1_s": 104.001,
+      "label": "Calm standing UI check looking around",
+      "activity": "standing_active",
+      "etalon_category": "standing_weight_shift",
+      "posture": "standing",
+      "notes": "Unobservable planted-feet standing (legAcc 0.06-0.22 m/s^2); BNO085 raw yaw drift accumulates without translational excitation.",
+      "nikki_action": "Stands still in place looking around and checking VR UI.",
+      "ref_obs_yaw_pct": {
+        "HIP": 45.6,
+        "CHEST": 65.7,
+        "L_TH": 21.9,
+        "R_TH": 4.0,
+        "L_SH": 18.1,
+        "R_SH": 0.0
+      }
+    },
+    {
+      "id": "S08",
+      "t0_s": 104.001,
+      "t1_s": 132.505,
+      "label": "Standing wide head/torso look-arounds and waving hello",
+      "activity": "standing_turns",
+      "etalon_category": "rapid_head_turns",
+      "posture": "standing",
+      "notes": "Unobservable planted-feet pure vertical turning (w || g, legAcc 0.09-0.23 m/s^2, 3 fast head turns 205-209 deg/s); raw BNO085 drifts 4-6 deg across 86.5-152.5 s while live SHARK HOLDs.",
+      "nikki_action": "Stands in place looking around widely, saying hello, and shifting slightly vertically with nothing dynamic on legs.",
+      "ref_obs_yaw_pct": {
+        "HIP": 0.0,
+        "CHEST": 19.3,
+        "L_TH": 0.0,
+        "R_TH": 0.0,
+        "L_SH": 0.0,
+        "R_SH": 0.0
+      }
+    },
+    {
+      "id": "S09",
+      "t0_s": 132.505,
+      "t1_s": 152.504,
+      "label": "Standing weight shifts and quick glances before knee raises",
+      "activity": "standing_active",
+      "etalon_category": "standing_weight_shift",
+      "posture": "standing",
+      "notes": "Low-excitation standing (legAcc 0.23-0.39 m/s^2); two fast glances at 150.19 s (212.6 deg/s) and 152.02 s (191.3 deg/s).",
+      "nikki_action": "Continues calm standing weight shifts and quick glances until 152 s.",
+      "ref_obs_yaw_pct": {
+        "HIP": 25.0,
+        "CHEST": 73.8,
+        "L_TH": 25.0,
+        "R_TH": 23.6,
+        "L_SH": 25.0,
+        "R_SH": 0.0
+      }
+    },
+    {
+      "id": "S10",
+      "t0_s": 152.504,
+      "t1_s": 164.002,
+      "label": "High standing left knee raises (152 s, 157.6 s) and butt shake/twist",
+      "activity": "knee_raises_kicks",
+      "etalon_category": "standing_knee_raise_L",
+      "posture": "standing",
+      "notes": "Strongly excites OTPE E8/E2/E3 (meig jumps from [7,7,3] -> [28,35,22] online), but stationary in-place E8 < 180 severs 6T CHEST->HIP AHR Dijkstra bridge (svf_ni=0 on legs); strongly left-leg asymmetric (L knee 111 deg vs R 28 deg).",
+      "nikki_action": "Raises left knee high (152 s, L_TH 107 deg), crosses/turns left knee toward right side (157.57 s), then shakes/rotates hips/butt left-right (hip yaw span 83.8 deg).",
+      "ref_obs_yaw_pct": {
+        "HIP": 100.0,
+        "CHEST": 100.0,
+        "L_TH": 100.0,
+        "R_TH": 100.0,
+        "L_SH": 100.0,
+        "R_SH": 80.4
+      }
+    },
+    {
+      "id": "S11",
+      "t0_s": 164.002,
+      "t1_s": 172.804,
+      "label": "Standing settle facing front and full reset R1 (172.385 s)",
+      "activity": "standing_active",
+      "etalon_category": "standing_weight_shift",
+      "posture": "standing",
+      "notes": "R1 full reset zeros SHARK applied_yaw and OME (clearing Strip 10 On Mount Latch) and leaves real manual standing offsets in raw R_adj (HIP +7.6, R_TH +10.1, CHEST -6.1, R_SH -7.6 deg in ref_v4_2).",
+      "nikki_action": "Stands still aligning straight forward before triggering WebSocketAPI full reset R1 at 172.385 s.",
+      "ref_obs_yaw_pct": {
+        "HIP": 68.9,
+        "CHEST": 91.9,
+        "L_TH": 68.9,
+        "R_TH": 68.9,
+        "L_SH": 68.7,
+        "R_SH": 68.9
+      }
+    },
+    {
+      "id": "S12",
+      "t0_s": 172.804,
+      "t1_s": 179.801,
+      "label": "Post-R1 front alignment (174.1 s), crouch/bend, and left knee lift (178.6 s)",
+      "activity": "squat_crouch",
+      "etalon_category": "crouch",
+      "posture": "crouching",
+      "notes": "Post-R1 crouch delays BgRef leg lock until dynamic kicks start at 180 s.",
+      "nikki_action": "Looks straight front aligned (174.07 s), drops into a deep look-down crouch/bend (HMD 1.13 m), then begins lifting left knee (178.57 s).",
+      "ref_obs_yaw_pct": {
+        "HIP": 100.0,
+        "CHEST": 100.0,
+        "L_TH": 99.8,
+        "R_TH": 100.0,
+        "L_SH": 99.4,
+        "R_SH": 100.0
+      }
+    },
+    {
+      "id": "S13",
+      "t0_s": 179.801,
+      "t1_s": 188.005,
+      "label": "Vigorous standing right knee raises turned left (181.0 s)",
+      "activity": "knee_raises_kicks",
+      "etalon_category": "standing_knee_raise_R",
+      "posture": "standing",
+      "notes": "High-energy bilateral excitation (legAcc 6.24 m/s^2) driving BgRef @ 195.5 s to solve all 6 trackers cleanly (obs=2, me >= 18).",
+      "nikki_action": "Raises right knee high and rotates toward the left (180.98 s, R_TH 90 deg, R_KNEE 112 deg, hip yaw span 119 deg), continuing vigorous kicks.",
+      "ref_obs_yaw_pct": {
+        "HIP": 100.0,
+        "CHEST": 100.0,
+        "L_TH": 100.0,
+        "R_TH": 100.0,
+        "L_SH": 100.0,
+        "R_SH": 100.0
+      }
+    },
+    {
+      "id": "S14",
+      "t0_s": 188.005,
+      "t1_s": 201.502,
+      "label": "Vigorous left knee raises + ankle kicks (190.0 s) and butt shake (196.3 s)",
+      "activity": "knee_raises_kicks",
+      "etalon_category": "standing_knee_raise_L",
+      "posture": "standing",
+      "notes": "Live BgRef fuses across 195.5-215 s eliminating R1 offset. Historical note: ref_v3_2/v4_1(d5a6) had a false HIP slip at 189.14 s and ref_v4_1(3e94) had a false R_TH slip at 193.64 s; clean ref_v4_2 has 0 slips here.",
+      "nikki_action": "Raises left knee high while kicking ankles (189.98 s, L_KNEE 137 deg) followed by hip/butt shake (196.27 s, hip yaw span 34 deg).",
+      "ref_obs_yaw_pct": {
+        "HIP": 100.0,
+        "CHEST": 100.0,
+        "L_TH": 100.0,
+        "R_TH": 100.0,
+        "L_SH": 100.0,
+        "R_SH": 100.0
+      }
+    },
+    {
+      "id": "S15",
+      "t0_s": 201.502,
+      "t1_s": 220.205,
+      "label": "Calm standing front alignment and full reset R2 (219.606 s)",
+      "activity": "quiet_standing",
+      "etalon_category": "quiet_standing",
+      "posture": "standing",
+      "notes": "Live SHARK finishes R1 convergence cleanly (CHEST -0.4, L_TH +0.4, L_SH +0.1 deg vs ref_v4_2) right before R2 full reset.",
+      "nikki_action": "Settles upright facing front and triggers WebSocketAPI full reset R2 at 219.606 s.",
+      "ref_obs_yaw_pct": {
+        "HIP": 64.6,
+        "CHEST": 96.1,
+        "L_TH": 62.0,
+        "R_TH": 54.1,
+        "L_SH": 62.0,
+        "R_SH": 54.0
+      }
+    },
+    {
+      "id": "S16",
+      "t0_s": 220.205,
+      "t1_s": 231.504,
+      "label": "Side steps (~225 s) into brisk front/back walk (226.4 s) and kicks",
+      "activity": "walking",
+      "etalon_category": "walking",
+      "posture": "standing",
+      "notes": "Strong walking + kick excitation unlocking post-R2 BgRef recovery by 240.5-255.5 s.",
+      "nikki_action": "Takes lateral side steps (~225 s, 0.21-0.68 m/s), then walks forward/backward (226.38 s) transitioning straight into high kicks.",
+      "ref_obs_yaw_pct": {
+        "HIP": 99.9,
+        "CHEST": 100.0,
+        "L_TH": 99.7,
+        "R_TH": 99.4,
+        "L_SH": 99.5,
+        "R_SH": 99.6
+      }
+    },
+    {
+      "id": "S17",
+      "t0_s": 231.504,
+      "t1_s": 253.505,
+      "label": "Extended high left knee raises and left ankle kicks (231.5-253.5 s)",
+      "activity": "knee_raises_kicks",
+      "etalon_category": "standing_knee_raise_L",
+      "posture": "standing",
+      "notes": "High left-leg heading observability; live SHARK cuts post-R2 errors sharply (R_SH recovers -11.4 deg).",
+      "nikki_action": "Repeated high left knee raises (up to 143 deg thigh / 140 deg knee) and left ankle kicks checking left leg alignment, peaking near 254 s (with brief right kick 250-253 s).",
+      "ref_obs_yaw_pct": {
+        "HIP": 100.0,
+        "CHEST": 100.0,
+        "L_TH": 100.0,
+        "R_TH": 100.0,
+        "L_SH": 100.0,
+        "R_SH": 100.0
+      }
+    },
+    {
+      "id": "S18",
+      "t0_s": 253.505,
+      "t1_s": 260.201,
+      "label": "Brief chair sit pause with right knee raise (255.7 s)",
+      "activity": "chair_sit",
+      "etalon_category": "sitting_upright",
+      "posture": "sitting",
+      "notes": "Brief PAUSED_POSTURE sit; offline ref_v4_1/v4_2 flag attachment_change_RIGHT_THIGH centered at 258.26 s (253.3-263.2 s) during high seated R_TH flexion.",
+      "nikki_action": "Briefly sits down on the chair (255.66 s, HMD 1.07 m) and lifts right knee high (R_TH 148 deg, R_KNEE 111 deg) to inspect tracking before standing right back up.",
+      "ref_obs_yaw_pct": {
+        "HIP": 49.8,
+        "CHEST": 57.3,
+        "L_TH": 49.8,
+        "R_TH": 38.2,
+        "L_SH": 49.8,
+        "R_SH": 36.4
+      }
+    },
+    {
+      "id": "S19",
+      "t0_s": 260.201,
+      "t1_s": 276.001,
+      "label": "Second set of high left knee raises and kicks (262.1 s, 274.8 s)",
+      "activity": "knee_raises_kicks",
+      "etalon_category": "standing_knee_raise_L",
+      "posture": "standing",
+      "notes": "High left-leg heading observability; live SHARK holds all 6 trackers within 0.4-3.2 deg by 286 s.",
+      "nikki_action": "Stands back up and kicks left knee/ankle repeatedly (262.05 s, 274.77 s [spoken slip '474.77'], L_TH 143 deg, L_KNEE 135 deg).",
+      "ref_obs_yaw_pct": {
+        "HIP": 100.0,
+        "CHEST": 100.0,
+        "L_TH": 100.0,
+        "R_TH": 12.7,
+        "L_SH": 100.0,
+        "R_SH": 12.7
+      }
+    },
+    {
+      "id": "S20",
+      "t0_s": 276.001,
+      "t1_s": 304.502,
+      "label": "Standing upper-body leans, chest shirt touch (294-297 s), and UI prep",
+      "activity": "standing_active",
+      "etalon_category": "standing_weight_shift",
+      "posture": "standing",
+      "notes": "Sensor-verified isolated chest disturbance at 294.0-297.0 s (CH pkAcc 9.07 -> 13.16 -> 9.13 m/s^2 while HIP stays 0.33-0.56 m/s^2 and HMD stands still at 1.63 m); live OTPE reaches 5/5 EB_GREEN at 300.51 s.",
+      "nikki_action": "Stands looking around and checking UI; touches/adjusts chest t-shirt/tracker (sensor-verified isolated chest impulse 294-297 s, ~300 s in narration).",
+      "ref_obs_yaw_pct": {
+        "HIP": 74.8,
+        "CHEST": 62.9,
+        "L_TH": 16.7,
+        "R_TH": 3.5,
+        "L_SH": 15.5,
+        "R_SH": 3.5
+      }
+    },
+    {
+      "id": "S21",
+      "t0_s": 304.502,
+      "t1_s": 315.505,
+      "label": "Full reset R3 (304.7 s), forward bend + hip pinch (307.5-308.5 s), ski-squat & mounting reset R4 (312.3 s)",
+      "activity": "ski_squat_mount",
+      "etalon_category": "automount_active",
+      "posture": "crouching",
+      "notes": "Sensor-verified posterior waistband hip pinch at 307.0-308.5 s: CHEST pitches to 43.9 deg while HIP lags at 11.5-13.2 deg (-31 to -38 deg), then snaps +28.4 deg in 0.5 s (11.5 -> 39.9 deg, pkAcc 5.71 m/s^2). Live OME triggers Zone 1A (309.25-312.28 s, Strip 10 briefly 1.0) until R4 clears it.",
+      "nikki_action": "Triggers full reset R3 (304.711 s), stands straight (306.42 s), bends forward into ski-squat (307.9-308.7 s) where posterior hip tracker pinches in pants/clothing before snapping free, holds asymmetric ski-squat with left thigh +13 deg higher than right (311.07 s: L_TH 52 vs R_TH 39 deg), and triggers mounting reset R4 (312.282 s).",
+      "ref_obs_yaw_pct": {
+        "HIP": 25.9,
+        "CHEST": 88.3,
+        "L_TH": 5.3,
+        "R_TH": 0.0,
+        "L_SH": 0.0,
+        "R_SH": 0.0
+      }
+    },
+    {
+      "id": "S22",
+      "t0_s": 315.505,
+      "t1_s": 324.004,
+      "label": "Two post-mount deep test squats (~322 s)",
+      "activity": "squat_crouch",
+      "etalon_category": "crouch",
+      "posture": "crouching",
+      "notes": "High vertical/sagittal squat motion immediately after R4 mounting reset.",
+      "nikki_action": "Stands up from R4 and performs two deep vertical squats/sit-ups (~322 s, HMD 1.14 m, chest 63 deg, knees 101/83 deg).",
+      "ref_obs_yaw_pct": {
+        "HIP": 100.0,
+        "CHEST": 100.0,
+        "L_TH": 100.0,
+        "R_TH": 70.4,
+        "L_SH": 59.2,
+        "R_SH": 41.6
+      }
+    },
+    {
+      "id": "S23",
+      "t0_s": 324.004,
+      "t1_s": 340.503,
+      "label": "Short walk (~327 s) and post-mount high left knee raises (set 1)",
+      "activity": "knee_raises_kicks",
+      "etalon_category": "standing_knee_raise_L",
+      "posture": "standing",
+      "notes": "Strong heading observability; BgRef @ 330.5-360.5 s drives all 6 trackers to within 0.1-2.6 deg by 384 s.",
+      "nikki_action": "Walks a little (~327 s) and performs repeated high left knee raises (L_TH 138 deg, L_KNEE 131 deg) checking leg alignment.",
+      "ref_obs_yaw_pct": {
+        "HIP": 100.0,
+        "CHEST": 100.0,
+        "L_TH": 100.0,
+        "R_TH": 100.0,
+        "L_SH": 100.0,
+        "R_SH": 94.8
+      }
+    },
+    {
+      "id": "S24",
+      "t0_s": 340.503,
+      "t1_s": 352.003,
+      "label": "Standing pause looking down checking legs/ankles",
+      "activity": "standing_active",
+      "etalon_category": "rapid_head_turns",
+      "posture": "standing",
+      "notes": "Brief pause with rapid downward head dip.",
+      "nikki_action": "Pauses upright and dips head steeply down (214.7 deg/s at 343.2 s) inspecting virtual legs/ankles.",
+      "ref_obs_yaw_pct": {
+        "HIP": 100.0,
+        "CHEST": 100.0,
+        "L_TH": 61.2,
+        "R_TH": 52.8,
+        "L_SH": 32.2,
+        "R_SH": 7.0
+      }
+    },
+    {
+      "id": "S25",
+      "t0_s": 352.003,
+      "t1_s": 364.003,
+      "label": "Post-mount high left knee raises (set 2) and leg check",
+      "activity": "knee_raises_kicks",
+      "etalon_category": "standing_knee_raise_L",
+      "posture": "standing",
+      "notes": "High left-leg heading observability; live SHARK finishes convergence to HIP -0.2, CHEST -0.1, L_TH -2.1, R_TH +2.6, L_SH -0.9, R_SH -0.7 deg vs ref_v4_2.",
+      "nikki_action": "Performs a second set of high left knee raises (L_TH 136 deg, L_KNEE 142 deg) while looking down to verify alignment.",
+      "ref_obs_yaw_pct": {
+        "HIP": 20.8,
+        "CHEST": 100.0,
+        "L_TH": 4.2,
+        "R_TH": 0.0,
+        "L_SH": 4.2,
+        "R_SH": 0.0
+      }
+    },
+    {
+      "id": "S26",
+      "t0_s": 364.003,
+      "t1_s": 384.803,
+      "label": "Standing UI adjustment, straight stance (384.0 s), and final full reset R5 (384.301 s)",
+      "activity": "standing_active",
+      "etalon_category": "standing_weight_shift",
+      "posture": "standing",
+      "notes": "Sideways HIP tracker sits at stock EulerOrder.YZX gimbal lock (-3.28 deg L_0 yaw holonomy on R5); clean ref_v4_2 transports m_ref algebraically with 0.00 deg cliff (fixing old ref_v4_1 d5a6's -3.18 -> 0.00 deg step).",
+      "nikki_action": "Stands calm facing straight forward (384.03 s) and triggers final WebSocketAPI full reset R5 at 384.301 s.",
+      "ref_obs_yaw_pct": {
+        "HIP": 0.0,
+        "CHEST": 5.1,
+        "L_TH": 0.0,
+        "R_TH": 0.0,
+        "L_SH": 0.0,
+        "R_SH": 0.0
+      }
+    },
+    {
+      "id": "S27",
+      "t0_s": 384.803,
+      "t1_s": 419.503,
+      "label": "Calm standing and talking with arms in front",
+      "activity": "standing_active",
+      "etalon_category": "standing_weight_shift",
+      "posture": "standing",
+      "notes": "Completely unobservable quiet standing (obs_yaw=0.0%, obs_mount=0.0%, legAcc 0.04-0.15 m/s^2); live SHARK properly HOLDs 0.0 deg.",
+      "nikki_action": "Stands calm talking with arms in front / crossed, minimal movement.",
+      "ref_obs_yaw_pct": {
+        "HIP": 0.0,
+        "CHEST": 0.0,
+        "L_TH": 0.0,
+        "R_TH": 0.0,
+        "L_SH": 0.0,
+        "R_SH": 0.0
+      }
+    },
+    {
+      "id": "S28",
+      "t0_s": 419.503,
+      "t1_s": 436.61,
+      "label": "Quiet standing manual proportions reset and 8x '-' height clicks (420.4-424.4 s)",
+      "activity": "quiet_standing",
+      "etalon_category": "quiet_standing",
+      "posture": "standing",
+      "notes": "Unobservable quiet standing (obs_yaw=0.0%, no reset_counter bump).",
+      "nikki_action": "Stands talking while manually resetting proportions (420.35 s) and tapping '-' 8 times (422.35-424.41 s) to scale boneOffsets from 1.830 m down to 1.663 m.",
+      "ref_obs_yaw_pct": {
+        "HIP": 0.0,
+        "CHEST": 0.0,
+        "L_TH": 0.0,
+        "R_TH": 0.0,
+        "L_SH": 0.0,
+        "R_SH": 0.0
+      }
+    },
+    {
+      "id": "S29",
+      "t0_s": 436.61,
+      "t1_s": 446.994839,
+      "label": "Quiet standing with controllers disconnected (436.6-447.0 s)",
+      "activity": "quiet_standing",
+      "etalon_category": "quiet_standing",
+      "posture": "standing",
+      "notes": "Unobservable quiet standing (obs_yaw=0.0%, ctrlConn=0%).",
+      "nikki_action": "Both VR controllers disconnect at 436.60 s while user1 stays standing upright until slice end (strictly before excised 63.5 s HMD outage).",
+      "ref_obs_yaw_pct": {
+        "HIP": 0.0,
+        "CHEST": 0.0,
+        "L_TH": 0.0,
+        "R_TH": 0.0,
+        "L_SH": 0.0,
+        "R_SH": 0.0
+      }
+    }
+  ]
+}

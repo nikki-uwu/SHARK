@@ -33,12 +33,21 @@ PROJ_ROOT = TOOLS_DIR.parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+from continuous_curve_eval import (  # noqa: E402
+    _build_exclude_mask_safe,
+    _load_timeline_safe,
+    build_equalize_seed_from_ref,
+    diff_continuous_time_series,
+    evaluate_continuous_curves,
+    format_continuous_curve_summary,
+)
 from forensic_reconstruct import EDGES, RAD2DEG, geodesic_deg, project_so3, q_to_mat, rot_y_mat, vertical_yaw_rad, wrap_deg, wrap_rad, zp_filtfilt_exact  # noqa: E402
 from offline_pose_reconstructor import (  # noqa: E402
     BONE_NAMES,
     load_or_build_reference,
     so3_log_vec,
 )
+from ref_cache_lookup import resolve_existing_reference_cache_path  # noqa: E402
 from run_etalon_check import (  # noqa: E402
     DEFAULT_CACHE_DIR as DEFAULT_JAVA_CLASS_CACHE,
     DEFAULT_EVENTS,
@@ -428,6 +437,68 @@ def run_live_python_replay(
         f"ETALON_OK engine=python ver={server_ver} frames={int(live['n_frames'])} wall={wall_s:.2f}s"
     )
     live["engine"] = "python"
+    live["mode"] = "normal"
+    return live
+
+
+def run_live_python_eq0_replay(
+    slimebin_path: Path,
+    dump_out_path: Path,
+    ref: dict[str, Any] | None = None,
+    *,
+    seed_data: dict[str, Any] | None = None,
+    seed_json_path: Path | None = None,
+    layout: int | None = None,
+    t_start_s: float = 0.0,
+    gate_mode: bool = False,
+    bg_ref_enabled: bool = True,
+    no_leg_tweaks: bool = False,
+    num_threads: int | None = None,
+) -> dict[str, Any]:
+    """Run in-process `shark_py` Equalize (`run_ref_seeded_replay`) and load `SLIMELV2` dump."""
+    if num_threads not in (None, 1, 3):
+        raise ValueError(f"Python replay supports num_threads=1 or 3, got {num_threads}")
+    if str(PROJ_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJ_ROOT))
+    from shark_py.io.replay_runner import RefSeededReplayConfig, run_ref_seeded_replay
+
+    eff_seed = seed_data
+    if eff_seed is None and seed_json_path is None:
+        if ref is None:
+            raise ValueError("ref, seed_data, or seed_json_path is required for eq0 replay")
+        eff_seed = build_equalize_seed_from_ref(
+            ref,
+            slimebin_path=slimebin_path,
+            t_start_s=float(t_start_s),
+            layout=layout,
+        )
+
+    dump_out_path.parent.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+    cfg_kwargs: dict[str, Any] = {
+        "slimebin_path": slimebin_path,
+        "dump_live_pose_path": dump_out_path,
+        "seed_json_path": seed_json_path,
+        "seed_data": eff_seed,
+        "no_leg_tweaks": bool(no_leg_tweaks),
+        "bg_ref_enabled": bool(bg_ref_enabled),
+        "profile_stages": False,
+    }
+    if num_threads is not None:
+        cfg_kwargs["num_threads"] = int(num_threads)
+    cfg = RefSeededReplayConfig(**cfg_kwargs)
+    report = run_ref_seeded_replay(cfg)
+    wall_s = float(time.perf_counter() - t0)
+    if not dump_out_path.is_file():
+        raise FileNotFoundError(f"Expected python eq0 live pose dump missing: {dump_out_path}")
+    live = load_live_pose_bin(dump_out_path, gate_mode=gate_mode)
+    live["replay_wall_s"] = wall_s
+    server_ver = str(report.get("server_version", "shark_py"))
+    live["runner_stdout"] = (
+        f"ETALON_OK engine=python mode=eq0 ver={server_ver} frames={int(live['n_frames'])} wall={wall_s:.2f}s"
+    )
+    live["engine"] = "python"
+    live["mode"] = "eq0"
     return live
 
 
@@ -2066,6 +2137,7 @@ def compare_live_and_reference(
     top_k: int = 12,
     gate_mode: bool = False,
     return_shared: bool = False,
+    mode: str | None = None,
 ) -> Any:
     """Compute the 6-metric Radar-SNR Live-vs-Reference scorecard and Top-K anomaly windows.
 
@@ -2364,8 +2436,18 @@ def compare_live_and_reference(
     fin_ref_str = ref_stretch_mm[np.isfinite(ref_stretch_mm)]
     fin_bo_delta = live_vs_ref_bo_delta_mm[np.isfinite(live_vs_ref_bo_delta_mm)]
 
+    eff_mode = str(mode if mode is not None else live.get("mode", "normal"))
+    continuous_curve = evaluate_continuous_curves(
+        ref=ref,
+        live=live,
+        recording_name=str(ref.get("rec_id", "")),
+        mode=eff_mode,
+        status_json=live.get("status_json"),
+    )
+
     res = {
         "rec_id": ref["rec_id"],
+        "mode": eff_mode,
         "layout": layout,
         "stride": int(live["stride"]),
         "live_dump_version": int(live.get("version", 1)),
@@ -2391,6 +2473,7 @@ def compare_live_and_reference(
         "top_anomalies": ranked_top,
         "total_anomaly_windows": len(all_windows),
         "raw_arm_diagnostics": raw_arm_diag,
+        "continuous_curve": continuous_curve,
         "kpis": kpis,
     }
     if return_shared:
@@ -2541,6 +2624,11 @@ def format_comparison_report(res: dict[str, Any]) -> str:
             f"  [D] maxStretch={pd['max_stretch_mm']:.6f}mm (internal={pd['live_internal_stretch_mm']:.6f}mm) | "
             f"nans={pd['nans']} | c0_spike_rate={pd['c0_spike_rate']['rate_pct']:.5f}%"
         )
+
+    cc = res.get("continuous_curve")
+    if isinstance(cc, dict):
+        lines.append("")
+        lines.append(format_continuous_curve_summary(cc))
 
     return "\n".join(lines)
 
@@ -2756,11 +2844,29 @@ def main() -> None:
         choices=("java", "python", "diff"),
         help="Replay engine: 'java' (default, EtalonReplayRunner), 'python' (in-process shark_py), or 'diff' (both side-by-side)",
     )
+    ap.add_argument(
+        "--mode",
+        default="normal",
+        choices=("normal", "eq0"),
+        help="Replay mode: 'normal' (default) or 'eq0' (Equalize @ 0.0 s via build_equalize_seed_from_ref)",
+    )
+    ap.add_argument(
+        "--seed-json",
+        type=Path,
+        default=None,
+        help="Optional explicit Equalize seed JSON path (used with --mode eq0)",
+    )
+    ap.add_argument(
+        "--diff-live-bin",
+        type=Path,
+        default=None,
+        help="Optional baseline SLIMELV2/SLIMELV1 dump to run continuous time-series regression diff against",
+    )
     ap.add_argument("--layout", default="auto", choices=("auto", "9", "6"), help="Replay tracker layout (default: auto)")
     ap.add_argument("--stride", type=int, default=1, help="Replay frame stride (default: 1)")
     ap.add_argument("--cache-dir", type=Path, default=None, help="Offline reference cache directory")
     ap.add_argument("--force-ref", action="store_true", help="Force offline reference rebuild")
-    ap.add_argument("--live-dump", "--live-bin", dest="live_dump", type=Path, default=None, help="Existing SLIMELV2/SLIMELV1 binary dump to skip Java replay")
+    ap.add_argument("--live-dump", "--live-bin", dest="live_dump", type=Path, default=None, help="Existing SLIMELV2/SLIMELV1 binary dump to skip replay")
     ap.add_argument("--save-dump", type=Path, default=None, help="Optional path to persist SLIMELV2/SLIMELV1 dump")
     ap.add_argument("--jar", type=Path, default=DEFAULT_JAR, help="Path to compiled slimevr.jar (default: SlimeVR-Server/dist/slimevr.jar)")
     ap.add_argument("--events", type=Path, default=DEFAULT_EVENTS, help="Optional events.csv for window annotation")
@@ -2778,10 +2884,20 @@ def main() -> None:
     args = ap.parse_args()
     if args.replay_threads == 2 and args.engine in ("python", "diff"):
         ap.error("Python replay supports --replay-threads / --num-threads 1 or 3")
+    if (args.mode == "eq0" or args.seed_json is not None) and args.engine != "python" and args.live_dump is None:
+        ap.error("--mode eq0 / --seed-json replay requires --engine python (or --live-dump)")
 
     slime_path = resolve_input_path(Path(args.slimebin))
     if not slime_path.is_file():
         raise FileNotFoundError(f"Recording not found: {slime_path}")
+
+    if not args.force_ref:
+        resolved_ref = resolve_existing_reference_cache_path(slime_path, args.cache_dir)
+        if resolved_ref is None:
+            raise FileNotFoundError(
+                f"Matching .ref.npz cache not found for {slime_path} "
+                "(fail-fast; pass --force-ref to rebuild)"
+            )
 
     ref = load_or_build_reference(
         slime_path,
@@ -2791,6 +2907,8 @@ def main() -> None:
     )
     layout = (6 if ref["mode_6t"] else 9) if args.layout == "auto" else int(args.layout)
     jar_path = resolve_input_path(args.jar) if args.jar != DEFAULT_JAR else DEFAULT_JAR
+    seed_json_path = resolve_input_path(args.seed_json) if args.seed_json is not None else None
+    eff_mode = "eq0" if (args.mode == "eq0" or seed_json_path is not None) else "normal"
 
     def _resolve_tmp_parent() -> Path:
         env_tmp = os.environ.get("SLIMEVR_TMP_DIR", "").strip()
@@ -2815,10 +2933,20 @@ def main() -> None:
         if allow_live_dump and args.live_dump is not None:
             loaded = load_live_pose_bin(resolve_input_path(args.live_dump))
             loaded["engine"] = engine_name
+            loaded["mode"] = eff_mode
             return loaded
         if save_path is not None:
             save_path.parent.mkdir(parents=True, exist_ok=True)
             if engine_name == "python":
+                if eff_mode == "eq0":
+                    return run_live_python_eq0_replay(
+                        slime_path,
+                        save_path,
+                        ref=ref,
+                        seed_json_path=seed_json_path,
+                        layout=layout,
+                        num_threads=args.replay_threads,
+                    )
                 return run_live_python_replay(
                     slime_path,
                     save_path,
@@ -2837,9 +2965,18 @@ def main() -> None:
             )
         tmp_parent = _resolve_tmp_parent()
         with tempfile.TemporaryDirectory(prefix=f"slimevr_live_cmp_{engine_name}_", dir=tmp_parent) as tmpdir:
-            tmp_bin = Path(tmpdir) / f"{slime_path.stem}_{layout}t_{engine_name}.slimepose"
+            tmp_bin = Path(tmpdir) / f"{slime_path.stem}_{layout}t_{engine_name}_{eff_mode}.slimepose"
             try:
                 if engine_name == "python":
+                    if eff_mode == "eq0":
+                        return run_live_python_eq0_replay(
+                            slime_path,
+                            tmp_bin,
+                            ref=ref,
+                            seed_json_path=seed_json_path,
+                            layout=layout,
+                            num_threads=args.replay_threads,
+                        )
                     return run_live_python_replay(
                         slime_path,
                         tmp_bin,
@@ -2875,8 +3012,8 @@ def main() -> None:
         )
         live_java = _obtain_live("java", allow_live_dump=True, save_path=java_save)
         live_py = _obtain_live("python", allow_live_dump=False, save_path=py_save)
-        res_java = compare_live_and_reference(ref, live_java, events=events, top_k=args.top_k)
-        res_py = compare_live_and_reference(ref, live_py, events=events, top_k=args.top_k)
+        res_java = compare_live_and_reference(ref, live_java, events=events, top_k=args.top_k, mode=eff_mode)
+        res_py = compare_live_and_reference(ref, live_py, events=events, top_k=args.top_k, mode=eff_mode)
         diff_obj = compare_python_vs_java(live_java, live_py, res_java, res_py)
 
         print()
@@ -2894,11 +3031,56 @@ def main() -> None:
             print(f"\nSaved diff scorecard JSON: {args.json_out}")
         return
 
-    live = _obtain_live(args.engine, allow_live_dump=(args.engine == "java"), save_path=args.save_dump)
-    res = compare_live_and_reference(ref, live, events=events, top_k=args.top_k)
+    live = _obtain_live(args.engine, allow_live_dump=True, save_path=args.save_dump)
+    res = compare_live_and_reference(ref, live, events=events, top_k=args.top_k, mode=eff_mode)
 
     print()
     print(format_comparison_report(res))
+
+    if args.diff_live_bin is not None:
+        base_live = load_live_pose_bin(resolve_input_path(args.diff_live_bin))
+        idx_c = np.asarray(live["frame_idx"], dtype=np.int64)
+        idx_b = np.asarray(base_live["frame_idx"], dtype=np.int64)
+        common_f, pos_c, pos_b = np.intersect1d(idx_c, idx_b, assume_unique=False, return_indices=True)
+        diff_wins: list[dict[str, Any]] = []
+        if common_f.size >= 2:
+            t_cmp = np.asarray(ref["t_s"][common_f], dtype=np.float64)
+            yd_cmp = np.asarray(ref["yaw_drift_deg"][common_f], dtype=np.float64)
+            ec_mat = wrap_deg(np.asarray(live["applied_yaw_deg"][pos_c], dtype=np.float64) - yd_cmp)
+            eb_mat = wrap_deg(np.asarray(base_live["applied_yaw_deg"][pos_b], dtype=np.float64) - yd_cmp)
+            fresh_cmp = np.asarray(ref["fresh"][common_f], dtype=bool) if _ref_has(ref, "fresh") else np.ones((common_f.size, 9), dtype=bool)
+            bad_g = np.asarray(ref["bad_global"][common_f], dtype=bool) if _ref_has(ref, "bad_global") else np.zeros(common_f.size, dtype=bool)
+            if _ref_has(ref, "pause_tracking"):
+                bad_g = bad_g | np.asarray(ref["pause_tracking"][common_f], dtype=bool)
+            nat_conn = np.asarray(ref["native_connected"][common_f], dtype=bool) if _ref_has(ref, "native_connected") else np.ones((common_f.size, 3), dtype=bool)
+            nat_age = np.asarray(ref["native_age_ms"][common_f], dtype=np.float64) if _ref_has(ref, "native_age_ms") else np.zeros((common_f.size, 3), dtype=np.float64)
+            hmd_stale = (~nat_conn[:, 0]) | (nat_age[:, 0] > 50.0)
+            tl = _load_timeline_safe(slime_path.name)
+            artifact_exclude = _build_exclude_mask_safe(t_cmp, tl, n_slots=9)
+            obs_y = np.asarray(ref["obs_yaw"][common_f], dtype=np.float64) if _ref_has(ref, "obs_yaw") else np.ones((common_f.size, 9), dtype=np.float64)
+            sig_y = np.asarray(ref["sigma_yaw_deg"][common_f], dtype=np.float64) if _ref_has(ref, "sigma_yaw_deg") else np.zeros((common_f.size, 9), dtype=np.float64)
+            slot_pres = np.asarray(ref["slot_present"], dtype=bool)
+            is_6t_cmp = (layout == 6) or bool(ref.get("mode_6t", False))
+            for k in range(9):
+                if not slot_pres[k] or (is_6t_cmp and k in (1, 7, 8)):
+                    continue
+                sig_cap = 15.0 if k >= 7 else 12.0
+                vm = (~bad_g) & (~hmd_stale) & fresh_cmp[:, k] & (~artifact_exclude[:, k]) & (obs_y[:, k] > 0.0) & (sig_y[:, k] <= sig_cap)
+                diff_wins.extend(
+                    diff_continuous_time_series(
+                        t_cmp, ec_mat[:, k], eb_mat[:, k], vm, slot_idx=k, timeline=tl,
+                    )
+                )
+        diff_wins.sort(key=lambda w: (-float(w["dur_s"]), -float(w["peak_delta_deg"])))
+        res["live_diff_windows"] = diff_wins
+        print()
+        print(f"[ContinuousTimeSeriesDiff] vs {Path(args.diff_live_bin).name}: {len(diff_wins)} sustained worsening windows")
+        for w in diff_wins[:20]:
+            print(
+                f"  ! {w['slot']:5s} [{w['t0_s']:7.1f}..{w['t1_s']:7.1f}s] dur={w['dur_s']:5.1f}s "
+                f"mean_d={w['mean_delta_deg']:+5.2f}deg peak_d={w['peak_delta_deg']:+5.2f}deg "
+                f"[{w['classification']}] {','.join(w['triggers'])}"
+            )
 
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)

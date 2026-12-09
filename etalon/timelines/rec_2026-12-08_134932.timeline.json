@@ -1,0 +1,182 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-12-08_134932.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "n_frames": 228072,
+  "duration_s": 1402.727,
+  "effective_hz": 162.592,
+  "dropped_frames": 0,
+  "server_version": "ce01ed38",
+  "resets": [
+    {
+      "t_s": 375.704,
+      "rc_old": 0,
+      "rc_new": 1,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 664.082,
+      "rc_old": 1,
+      "rc_new": 2,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 736.193,
+      "rc_old": 2,
+      "rc_new": 3,
+      "type": "mounting",
+      "source": "ContinuousAutoMount"
+    }
+  ],
+  "pause_tracking_frames": 81872,
+  "long_pause_justified": true,
+  "artifact_windows": [
+    {
+      "id": "post_sit1_release",
+      "t0_s": 266.5,
+      "t1_s": 295.0,
+      "slots": "all",
+      "policy": "score_recovery",
+      "kind": "post_sit_recovery",
+      "notes": "Post-Sit #1 stand-up PAUSED_POSTURE release and torso recovery."
+    },
+    {
+      "id": "post_sit2_release",
+      "t0_s": 592.0,
+      "t1_s": 618.0,
+      "slots": "all",
+      "policy": "score_recovery",
+      "kind": "post_sit_recovery",
+      "notes": "Post-Sit #2 stand-up PAUSED_POSTURE release and torso recovery."
+    },
+    {
+      "id": "rc2_automount_apply_gap",
+      "t0_s": 734.5,
+      "t1_s": 736.5,
+      "slots": "all",
+      "policy": "exclude_clean_curve",
+      "kind": "frame_gap",
+      "notes": "Single 1,184.4 ms pose-thread frame gap (735.012..736.196 s) during ContinuousAutoMount apply/save."
+    },
+    {
+      "id": "rc3_pause_hmd_off_walkaway",
+      "t0_s": 780.11,
+      "t1_s": 1281.261,
+      "slots": "all",
+      "policy": "exclude_clean_curve",
+      "kind": "pause_tracking_gap",
+      "notes": "501.151 s (81,872 frames, 35.9% of capture) with HR_FLAG_PAUSE_TRACKING (bit 25) = 1 while HMD sits on desk (y=0.802 m) and user walks away."
+    },
+    {
+      "id": "recog_pause_bit25_freeze",
+      "t0_s": 780.11,
+      "t1_s": 1281.261,
+      "slots": "all",
+      "policy": "score_recognition",
+      "kind": "pause_tracking",
+      "notes": "Replay runner honors bit 25 pause_tracking with 0 false LiveSwap alerts and 0 K9 spikes."
+    },
+    {
+      "id": "E944_post_unpause_recovery",
+      "t0_s": 1281.261,
+      "t1_s": 1356.0,
+      "slots": "all",
+      "policy": "score_recovery",
+      "kind": "post_pause_recovery",
+      "notes": "E944: Post-unpause recovery after 8.35 min walk-away without warmup/eig stall."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "calib_fixture_cam_134932_140054",
+      "t0_s": 683.0,
+      "t1_s": 736.196,
+      "kind": "calib_automount",
+      "slots": "all",
+      "notes": "E941: Live ContinuousAutoMount fixture concurrent with autocalib_mounting_2026-12-08_140054."
+    },
+    {
+      "id": "E945_controlled_gt_end_sequence",
+      "t0_s": 1357.0,
+      "t1_s": 1399.0,
+      "kind": "kinematics_deep_bend",
+      "slots": "all",
+      "notes": "E945: Controlled stand/ski/tuck/walk/curls/lifts ground-truth sequence."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0a_standing",
+      "t0_s": 0.0,
+      "t1_s": 118.0,
+      "label": "active_standing_with_initial_drift",
+      "notes": "15 min after 133451 mount; pre-existing WA -20, R_TH +30, CH +8.5 deg."
+    },
+    {
+      "id": "S0b_asym_pc_sit1",
+      "t0_s": 118.0,
+      "t1_s": 266.5,
+      "label": "asymmetric_chair_sit_regression",
+      "notes": "Splayed legs tlY=0.41..0.55, trY=0.10..0.14; old BgRef leaked 86.0% UPRIGHT."
+    },
+    {
+      "id": "S0c_standup1_and_walk",
+      "t0_s": 266.5,
+      "t1_s": 375.707,
+      "label": "post_sit_release_and_walk",
+      "notes": "Stand-up at 266.5 s with 10 s PAUSED_POSTURE hold + 8 s slew lag (-12.7 deg CH-HI twist)."
+    },
+    {
+      "id": "S1a_closechest_sidegaze",
+      "t0_s": 375.707,
+      "t1_s": 570.0,
+      "label": "artifact_a_and_d_regression",
+      "notes": "RC=1 close-to-chest R_UA Ch1 pull (-14.7/-22.4 deg) + stationary sideways-glance CHEST wrong-way pull (-2.92 deg, 60 s latch)."
+    },
+    {
+      "id": "S1b_asym_pc_sit2",
+      "t0_s": 570.0,
+      "t1_s": 592.0,
+      "label": "asymmetric_chair_sit_regression",
+      "notes": "Splayed legs tlY=0.43..0.48, trY=0.03..0.05; old BgRef leaked 92.8% UPRIGHT."
+    },
+    {
+      "id": "S1c_standup2_and_walk",
+      "t0_s": 592.0,
+      "t1_s": 664.083,
+      "label": "post_sit_release_and_walk",
+      "notes": "Stand-up at 592.0 s; 10 s PAUSED_POSTURE hold."
+    },
+    {
+      "id": "S2_automount_140054",
+      "t0_s": 664.083,
+      "t1_s": 736.196,
+      "label": "calibration_fixture_automount",
+      "notes": "Live ContinuousAutoMount concurrent with autocalib_mounting_2026-12-08_140054; R8 Student-t(1) baked -30.0/+15.4 deg fake arm drift."
+    },
+    {
+      "id": "S3a_post_automount",
+      "t0_s": 736.196,
+      "t1_s": 780.11,
+      "label": "post_mount_wear_before_pause",
+      "notes": "Torso clean (~1 deg); elbows permanently flared from 140054 mount."
+    },
+    {
+      "id": "S3b_pause_walkaway",
+      "t0_s": 780.11,
+      "t1_s": 1281.261,
+      "label": "excluded_pause_and_hmd_off",
+      "notes": "Bit 25 pause active 501.15 s; HMD on desk y=0.802 m; re-donned 17 s before unpause."
+    },
+    {
+      "id": "S3c_unpause_and_gt",
+      "t0_s": 1281.261,
+      "t1_s": 1402.73,
+      "label": "post_unpause_recovery_and_groundtruth",
+      "notes": "49.2 s CHEST / 59.6 s WAIST post-unpause stall (1281..1356 s) + controlled stand/ski/tuck/walk/curls/lifts ground truth (1357..1399 s)."
+    }
+  ]
+}

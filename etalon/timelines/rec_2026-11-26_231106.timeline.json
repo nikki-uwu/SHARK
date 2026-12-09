@@ -1,0 +1,360 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-11-26_231106.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "duration_s": 757.741,
+  "n_frames": 122950,
+  "effective_hz": 162.257,
+  "dropped_frames": 0,
+  "pause_tracking_frames": 0,
+  "server_version": "3c7003d0",
+  "long_pause_justified": false,
+  "narration_file": "etalon/narrations/rec_2026-11-26_231106_narration.md",
+  "resets": [
+    {
+      "frame_idx": 28329,
+      "t_s": 175.132,
+      "rc_old": 0,
+      "rc_new": 1,
+      "type": "mounting",
+      "source": "PhysicsProportionsV2",
+      "exact_dyaw_deg": {
+        "HIP": -1.6,
+        "WAIST": -3.38,
+        "CHEST": -0.83,
+        "L_TH": -4.27,
+        "R_TH": -0.81,
+        "L_SH": -0.93,
+        "R_SH": -2.73,
+        "L_UA": -7.63,
+        "R_UA": -0.66
+      }
+    },
+    {
+      "frame_idx": 32558,
+      "t_s": 201.201,
+      "rc_old": 1,
+      "rc_new": 2,
+      "type": "yaw",
+      "source": "TapDetection",
+      "exact_dyaw_deg": {
+        "HIP": 59.97,
+        "WAIST": 56.34,
+        "CHEST": 53.61,
+        "L_TH": 63.98,
+        "R_TH": 63.42,
+        "L_SH": 72.72,
+        "R_SH": 65.22,
+        "L_UA": 46.17,
+        "R_UA": 58.22
+      }
+    },
+    {
+      "frame_idx": 33263,
+      "t_s": 205.497,
+      "rc_old": 2,
+      "rc_new": 3,
+      "type": "yaw",
+      "source": "TapDetection",
+      "exact_dyaw_deg": {
+        "HIP": -54.94,
+        "WAIST": -54.11,
+        "CHEST": -50.64,
+        "L_TH": -61.35,
+        "R_TH": -57.38,
+        "L_SH": -66.85,
+        "R_SH": -59.6,
+        "L_UA": -44.81,
+        "R_UA": -53.62
+      }
+    }
+  ],
+  "artifact_windows": [
+    {
+      "id": "R2_sideways_reset",
+      "t0_s": 201.201,
+      "t1_s": 205.497,
+      "slots": "all",
+      "policy": "exclude_clean_curve",
+      "kind": "intentional_sideways_reset",
+      "notes": "Intentional wrong yaw reset R2 while looking sideways (+46..+73 deg offset across all 9 trackers) until proper forward reset R3 at 205.497 s."
+    },
+    {
+      "id": "chest_play_mid",
+      "t0_s": 376.5,
+      "t1_s": 398.5,
+      "slots": [
+        "CHEST"
+      ],
+      "policy": "score_rejection",
+      "kind": "tracker_poke_handling",
+      "notes": "Intentional isolated chest tracker handling while standing still (CH pkAcc 7.76..12.60 m/s^2, WA/HP <= 0.45 m/s^2)."
+    },
+    {
+      "id": "torso_handling_late",
+      "t0_s": 665.0,
+      "t1_s": 698.0,
+      "slots": [
+        "HIP",
+        "WAIST",
+        "CHEST"
+      ],
+      "policy": "exclude_clean_curve",
+      "kind": "torso_tracker_handling",
+      "notes": "Intentional late torso tracker touches (WAIST 665-670 s, CHEST 670-680 s, WAIST 680-685 s, HIP 686-696 s); scoped strictly to torso slots so leg and arm curves remain scored."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "prop_cal2",
+      "t0_s": 62.0,
+      "t1_s": 175.13,
+      "kind": "proportions_calibration",
+      "slots": "all",
+      "notes": "Second full proportions calibration ending with PhysicsProportionsV2 Apply R1 at 175.132 s."
+    },
+    {
+      "id": "tpose_ref",
+      "t0_s": 183.0,
+      "t1_s": 186.5,
+      "kind": "tpose_reference",
+      "slots": "all",
+      "notes": "Post-R1 straight-arm T-pose reference centered at 184.71 s (hand_span=166.4 cm, d_shH=66.4/69.4 cm)."
+    },
+    {
+      "id": "walk_final",
+      "t0_s": 724.0,
+      "t1_s": 757.74,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "Clean final back-and-forth room walk to recording end."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S01_prop_cal1",
+      "t0_s": 0.0,
+      "t1_s": 62.0,
+      "rc": 0,
+      "label": "proportions_calib_attempt1_no_walk",
+      "notes": "First proportions calibration attempt without walking (HMDy=0.80-1.65m, CH max 88.3deg, KN max 88.6deg, UA max 117.5/105.4deg)"
+    },
+    {
+      "id": "S02_prop_cal2",
+      "t0_s": 62.0,
+      "t1_s": 175.13,
+      "rc": 0,
+      "label": "proportions_calib_attempt2_full",
+      "notes": "Second full proportions calibration: head nods, ski poses, hip moves, head again, elbow bends, bicep curls, side raises, arm cone movements, click Apply -> R1 at 175.132s (HMDy=0.93-1.66m, KN max 94.0deg, UA max 99.3/97.3deg; 2 host gaps >50ms at 70.9s [115.7ms] and 167.7s [512.3ms])"
+    },
+    {
+      "id": "S03_post_R1_tpose",
+      "t0_s": 175.13,
+      "t1_s": 187.0,
+      "rc": 1,
+      "label": "post_prop_apply_and_tpose",
+      "notes": "Post-R1 quiet stand and straight-arm T-pose at 184.71s (HMDy=1.60m, UA=73/75deg, hand_span=166.4cm, d_shH=66.4/69.4cm; clean arm-length and 3D azimuth reference)"
+    },
+    {
+      "id": "S04_steps_bend_side",
+      "t0_s": 187.0,
+      "t1_s": 201.2,
+      "rc": 1,
+      "label": "steps_hip_move_and_side_bend",
+      "notes": "Forward steps with hip moves, then deep bend over looking sideways at 194.58s (HMDy=0.71m, CH=118.5deg, HP=50.9deg) followed by chest triple-tap prep for R2 (pkAcc CH=25.2m/s^2)"
+    },
+    {
+      "id": "S05_R2_wrong_yaw",
+      "t0_s": 201.2,
+      "t1_s": 205.5,
+      "rc": 2,
+      "label": "intentional_sideways_yaw_reset",
+      "notes": "Intentional wrong yaw reset R2 while looking sideways (+46..+73deg yaw offset across all 9 trackers), followed by chest triple-tap for proper forward reset R3 at 205.497s (pkAcc CH=27.0m/s^2)"
+    },
+    {
+      "id": "S06_post_R3_walk",
+      "t0_s": 205.5,
+      "t1_s": 217.0,
+      "rc": 3,
+      "label": "post_R3_walk_and_look_around",
+      "notes": "Proper forward yaw reset R3 followed by steps forward/back and looking around (vHMD max 0.78m/s, KN max 56.6deg, UA max 116.8/108.0deg)"
+    },
+    {
+      "id": "S07_couch_sit1",
+      "t0_s": 217.0,
+      "t1_s": 256.0,
+      "rc": 3,
+      "label": "couch_sit_1_bent_elbows",
+      "notes": "Sitting on couch with elbows cleanly bent >=90deg (HMDy min 0.86m, TH max 158.2deg, KN max 115.8deg, elF p90=146/130deg); excluded from arm closure by PAUSED_POSTURE / dead_post"
+    },
+    {
+      "id": "S08_stand_walk_pc_bend",
+      "t0_s": 256.0,
+      "t1_s": 279.0,
+      "rc": 3,
+      "label": "stand_up_walk_pc_and_bend",
+      "notes": "Stand up from couch, walk back and forth to PC, step back, walk and align at 277.76s (HMDy=1.60m, vHMD med/max=0.33/0.80m/s, KN max 58.5deg)"
+    },
+    {
+      "id": "S09_ski1_stand_ski2",
+      "t0_s": 279.0,
+      "t1_s": 293.0,
+      "rc": 3,
+      "label": "ski_pose_1_stand_ski_pose_2",
+      "notes": "Deep ski pose #1 at 281.99s (HMDy=0.96m, CH=68.1deg, KN=93/90deg, UA=81/75deg, elF=135/135deg), stand straight at 285.75s (HMDy=1.60m), ski pose #2 at 289.51s (HMDy=0.92m, CH=73.2deg, KN=91/88deg)"
+    },
+    {
+      "id": "S10_walk_and_stand_still",
+      "t0_s": 293.0,
+      "t1_s": 323.0,
+      "rc": 3,
+      "label": "walk_steps_and_stand_still_front",
+      "notes": "Steps forward/back, return to middle, stand still looking approximately front at 314.89s (HMDy=1.60m, v=0.01m/s, CH=0.4deg, UA=1/2deg), then move toward couch"
+    },
+    {
+      "id": "S11_couch_sit2_leg_switch",
+      "t0_s": 323.0,
+      "t1_s": 370.0,
+      "rc": 3,
+      "label": "couch_sit_2_switching_legs",
+      "notes": "Second couch sit switching/crossing legs with bent elbows (HMDy=0.83-0.94m, TH max 154.9deg, KN max 116.5deg, elF p90=129/118deg)"
+    },
+    {
+      "id": "S12_stand_up_chest_play",
+      "t0_s": 370.0,
+      "t1_s": 400.0,
+      "rc": 3,
+      "label": "stand_up_and_intentional_chest_touch",
+      "notes": "Stand up at 371.76s (HMDy=1.59m), intentionally touch/play with chest tracker at 376.93s and 382.57..398.08s (sensor-verified isolated CH pkAcc=12.60m/s^2 at 376s, 9.29m/s^2 at 383s, 8.51m/s^2 at 385s, 7.76m/s^2 at 397s while standing still HMDy=1.58-1.60m, WA/HP<=0.45m/s^2)"
+    },
+    {
+      "id": "S13_walk_curls_stand",
+      "t0_s": 400.0,
+      "t1_s": 417.5,
+      "rc": 3,
+      "label": "walk_back_forth_elbow_bends_stand",
+      "notes": "Walk back and forth bending elbows, then stand straight at 415.94s (HMDy=1.59m, v=0.03m/s, UA=1/1deg)"
+    },
+    {
+      "id": "S14_deep_ski2",
+      "t0_s": 417.5,
+      "t1_s": 427.0,
+      "rc": 3,
+      "label": "deep_ski_pose_3_mid_session",
+      "notes": "Deep ski pose centered at 421.58s (HMDy=0.96m, CH=72.1deg, KN=92/87deg, UA=90/86deg, elF=136/136deg), then stand up"
+    },
+    {
+      "id": "S15_arm_cones_bends_raises_curls",
+      "t0_s": 427.0,
+      "t1_s": 462.0,
+      "rc": 3,
+      "label": "arm_cones_bicep_curls_side_raises",
+      "notes": "Standing arm cones (429-431s, straight arms tilt=43-50deg), bilateral hanging bicep curls (433-439s & 445-447s, tilt<5deg, flex=83-122deg; d_eff-free flexion compass proves raw L_UA=-23deg / R_UA=+6deg), straight lateral side raises (440-443s, tilt=52-56deg), then relaxed standing arm bends; yields 0 Ch1 bins (straight arms fail bend>=40deg, hanging curls fail tilt>=22deg)"
+    },
+    {
+      "id": "S16_walk_sides_pre_kneel",
+      "t0_s": 462.0,
+      "t1_s": 476.5,
+      "rc": 3,
+      "label": "walk_front_back_middle_sideways",
+      "notes": "Walk forward, backward, return to middle, and side-steps before kneeling (vHMD max 0.94m/s, KN max 48.2deg)"
+    },
+    {
+      "id": "S17_kneeling",
+      "t0_s": 476.5,
+      "t1_s": 491.0,
+      "rc": 3,
+      "label": "kneeling_on_floor",
+      "notes": "First knee hits floor at 477.98s (HMDy=1.12m, KN=106/110deg), stable on both knees at 482.68s (LS/RS=98.1/98.3deg, KN=105/105deg), then transition down to floor lying"
+    },
+    {
+      "id": "S18_lying_and_leg_kicks",
+      "t0_s": 491.0,
+      "t1_s": 530.0,
+      "rc": 3,
+      "label": "floor_lying_and_leg_kicks",
+      "notes": "First stable floor lying at 494.43s (HMDy=0.38m, CH=61.1deg, HP=83.1deg, LS/RS=90deg), leg/ankle kicks begin at 502.42s (RS=174.6deg, R_KN=109deg, ankD=78.1cm)"
+    },
+    {
+      "id": "S19_lying_ankle_taps_kicks",
+      "t0_s": 530.0,
+      "t1_s": 577.0,
+      "rc": 3,
+      "label": "floor_lying_ankle_taps_and_kicks",
+      "notes": "Raise both ankles and tap against each other starting at 534.85s (LS/RS=162.8/163.5deg, KN=101/101deg), continued floor kicks and lying (RH brief 0.23s freeze at 562.79s)"
+    },
+    {
+      "id": "S20_sausage_rolls_and_chest_touch",
+      "t0_s": 577.0,
+      "t1_s": 593.0,
+      "rc": 3,
+      "label": "floor_sausage_rolls_2x_and_chest_touch",
+      "notes": "First sausage roll 578.09..584.67s (HMDy=0.28->0.18m, CH max 94.4deg), second sausage roll 584.67..591.25s with chest floor contact/touch around 587.28s and 591s (UA max 170/177deg, CH max 109.4deg, CH pkAcc=7.69m/s^2)"
+    },
+    {
+      "id": "S21_floor_elbow_lean_and_standup",
+      "t0_s": 593.0,
+      "t1_s": 608.0,
+      "rc": 3,
+      "label": "floor_elbow_lean_and_stand_up",
+      "notes": "Lean over elbows on floor around 595.95s (HMDy=0.43m, elF=105/108deg), push up to full standing by 605.82s (HMDy=1.59m)"
+    },
+    {
+      "id": "S22_stand_still_front",
+      "t0_s": 608.0,
+      "t1_s": 622.0,
+      "rc": 3,
+      "label": "stand_still_looking_front",
+      "notes": "Settle upright and stand still facing front at 618.04s (HMDy=1.59m, v=0.03m/s, CH=5.3deg, UA=0/2deg)"
+    },
+    {
+      "id": "S23_deep_ski3_stand_ski4",
+      "t0_s": 622.0,
+      "t1_s": 639.0,
+      "rc": 3,
+      "label": "deep_ski_pose_4_flare_audit_and_5",
+      "notes": "Deep ski pose at 625.56s (HMDy=0.96m, CH=75.3deg, KN=87/84deg, UA=94/90deg, elF=132/133deg; visual flare audit instant: ref_v4_3 elSpan=58.5cm vs Eq0 SHARK/Stock 40.6cm due to ref_v4_3 yd=-23.4/+15.0deg), stand straight at 630.26s, deeper ski pose at 634.49s (HMDy=0.90m, CH=78.4deg, UA=105/103deg)"
+    },
+    {
+      "id": "S24_walk_mid_pre_touch",
+      "t0_s": 639.0,
+      "t1_s": 666.0,
+      "rc": 3,
+      "label": "walk_back_front_middle",
+      "notes": "Walk backward, forward, return to middle before late tracker handling (vHMD max 0.62m/s, KN max 54.7deg)"
+    },
+    {
+      "id": "S25_torso_touches_ch_wa_hp",
+      "t0_s": 666.0,
+      "t1_s": 698.0,
+      "rc": 3,
+      "label": "torso_tracker_handling_wa_ch_wa_hp",
+      "notes": "Intentional torso tracker touches matching ref_v4_3 handling manifest: sensor-verified WAIST touch 665-670s (pkAcc=13.92m/s^2 at 666s; narrated ~667.86s), CHEST touch 670-680s (pkAcc=7.38/8.41m/s^2), strong WAIST touch 680-685s (pkAcc=30.98m/s^2 at 683s), HIP touch 686-696s (pkAcc=16.97 at 686s, 25.48m/s^2 at 694s; narrated ~692.76s)"
+    },
+    {
+      "id": "S26_stand_still_front2",
+      "t0_s": 698.0,
+      "t1_s": 708.0,
+      "rc": 3,
+      "label": "stand_still_looking_front_2",
+      "notes": "Stand still looking approximately front at 704.51s (HMDy=1.59m, v=0.02m/s, CH=1.8deg, UA=2/2deg)"
+    },
+    {
+      "id": "S27_deep_ski5_and_ski6",
+      "t0_s": 708.0,
+      "t1_s": 724.0,
+      "rc": 3,
+      "label": "deep_ski_pose_6_and_7",
+      "notes": "Deep ski pose at 711.56s (HMDy=0.90m, CH=74.2deg, KN=95/90deg, UA=104/102deg), stand up, final ski pose at 719.08s (HMDy=0.92m, CH=76.0deg, UA=109/109deg)"
+    },
+    {
+      "id": "S28_final_walk_to_end",
+      "t0_s": 724.0,
+      "t1_s": 757.74,
+      "rc": 3,
+      "label": "final_walk_back_front_middle_end",
+      "notes": "Final walk back, forward, back to middle, and stop recording (vHMD max 0.61m/s, KN max 55.9deg)"
+    }
+  ]
+}

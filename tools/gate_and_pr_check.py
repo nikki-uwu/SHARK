@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import traceback
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -250,6 +251,8 @@ def run_pr_check(args: argparse.Namespace) -> int:
 
 
 def _num(v: Any) -> float | None:
+    if isinstance(v, dict) and "value" in v:
+        v = v["value"]
     if isinstance(v, (int, float)) and not isinstance(v, bool):
         f = float(v)
         if f == f and abs(f) != float("inf"):
@@ -257,23 +260,49 @@ def _num(v: Any) -> float | None:
     return None
 
 
+def _normalize_recordings_map(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    recs = doc.get("recordings")
+    out: dict[str, dict[str, Any]] = {}
+    if isinstance(recs, dict):
+        for k, v in recs.items():
+            if isinstance(v, dict):
+                out[str(k)] = v
+    elif isinstance(recs, list):
+        for i, v in enumerate(recs):
+            if isinstance(v, dict):
+                rname = str(v.get("recording") or v.get("rec_id") or f"rec_{i}")
+                out[rname] = v
+    return out
+
+
 def _extract_server_ver(doc: dict[str, Any]) -> str:
     sg = doc.get("slimevr_git")
     if isinstance(sg, dict) and sg.get("short"):
         return str(sg["short"])
-    recs = doc.get("recordings", {}) or {}
-    if isinstance(recs, dict) and recs:
+    recs = _normalize_recordings_map(doc)
+    if recs:
         first = next(iter(recs.values()))
         if isinstance(first, dict) and first.get("server_version"):
             return str(first["server_version"])
     return str(sg or "unknown")
 
 
-def run_diff_gate(cand_path: Path, base_path: Path, top_k: int) -> int:
-    cand = json.loads(cand_path.read_text(encoding="utf-8"))
-    base = json.loads(base_path.read_text(encoding="utf-8"))
+def _eval_single_gate_pair(
+    cand: dict[str, Any],
+    base: dict[str, Any],
+    header_label: str,
+    top_k: int,
+    diff_against_baseline: Any,
+    infer_kpi_spec: Any,
+    metric_worsening: Any,
+    diff_cc_fn: Any,
+) -> bool:
+    """Evaluate one candidate-vs-baseline gate payload pair; return True on FAIL."""
+    cand_ref = str(cand.get("ref_algo_hash") or "").strip()
+    base_ref = str(base.get("ref_algo_hash") or "").strip()
+    ref_hash_mismatch = bool(cand_ref and base_ref and cand_ref != base_ref)
 
-    # Corpus-level KPI deltas
+    # Corpus-level KPI deltas (supports both nested {"value": x} dicts and plain numbers)
     c_corp = cand.get("corpus_kpis", {}) or {}
     b_corp = base.get("corpus_kpis", {}) or {}
     corp_deltas: list[tuple[float, str, float, float, float]] = []
@@ -286,12 +315,13 @@ def run_diff_gate(cand_path: Path, base_path: Path, top_k: int) -> int:
             corp_deltas.append((abs(d), k, bv, cv, d))
     corp_deltas.sort(key=lambda x: -x[0])
 
-    # Per-recording KPI deltas
-    c_recs = cand.get("recordings", {}) or {}
-    b_recs = base.get("recordings", {}) or {}
+    # Per-recording KPI deltas (supports both dict and list "recordings" layouts)
+    c_recs = _normalize_recordings_map(cand)
+    b_recs = _normalize_recordings_map(base)
     common_recs = sorted(set(c_recs.keys()) & set(b_recs.keys()))
     missing_recs = sorted(set(b_recs.keys()) - set(c_recs.keys()))
     rec_deltas: list[tuple[float, str, str, float, float, float]] = []
+    rec_kpi_keys_present: set[str] = set()
     changed_cells = 0
     total_cells = 0
     for rname in common_recs:
@@ -301,6 +331,7 @@ def run_diff_gate(cand_path: Path, base_path: Path, top_k: int) -> int:
             cv, bv = _num(ck[k]), _num(bk[k])
             if cv is None or bv is None:
                 continue
+            rec_kpi_keys_present.add(k)
             total_cells += 1
             d = cv - bv
             if abs(d) > 1e-9:
@@ -308,15 +339,105 @@ def run_diff_gate(cand_path: Path, base_path: Path, top_k: int) -> int:
                 rec_deltas.append((abs(d), rname, k, bv, cv, d))
     rec_deltas.sort(key=lambda x: -x[0])
 
-    print(f"=== Gate JSON Diff: {cand_path.name} vs {base_path.name} ===")
+    # Check continuous-curve regressions and embedded baseline_diff/KPI regressions
+    has_regression = False
+    cc_flags: list[dict[str, Any]] = []
+    cc_compared = 0
+    corp_reg_keys: list[tuple[str, float, float, float, float]] = []
+
+    bdiff = cand.get("baseline_diff")
+    if isinstance(bdiff, dict) and bool(bdiff.get("has_regression", False)):
+        has_regression = True
+
+    # Evaluate corpus_kpis directly when no common recordings exist OR when a corpus
+    # KPI key has no matching per-recording KPI deltas.
+    for _, k, bv, cv, d in corp_deltas:
+        if common_recs and k in rec_kpi_keys_present:
+            continue
+        if infer_kpi_spec is not None and metric_worsening is not None:
+            spec = infer_kpi_spec(k)
+            direction = str(spec.get("direction", "lower"))
+            reg_tol = float(spec.get("reg_tol", 0.0))
+            rel_tol = float(spec.get("rel_tol", 0.0))
+            strict_zero = bool(spec.get("strict_zero", False))
+            hard_max = spec.get("hard_max")
+            worsen = float(metric_worsening(bv, cv, direction))
+            eff_tol = max(reg_tol, rel_tol * abs(bv))
+            breach = worsen > eff_tol + 1e-12
+            if strict_zero and cv > 1e-12 and cv > bv + 1e-12:
+                breach = True
+            if hard_max is not None and cv > float(hard_max) and cv > bv + 1e-12:
+                breach = True
+            if breach:
+                has_regression = True
+                corp_reg_keys.append((k, bv, cv, d, eff_tol))
+        elif d > 1e-9:
+            has_regression = True
+            corp_reg_keys.append((k, bv, cv, d, 0.0))
+
+    if diff_against_baseline is not None:
+        if common_recs:
+            try:
+                full_diff = diff_against_baseline(base, cand)
+            except Exception as exc:
+                print(
+                    f"ERROR: diff_against_baseline raised {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+                traceback.print_exc(file=sys.stderr)
+                has_regression = True
+            else:
+                if bool(full_diff.get("has_regression", False)):
+                    has_regression = True
+                cc_d = full_diff.get("continuous_curve_diff") or {}
+                cc_compared = int(cc_d.get("n_recordings_compared", 0))
+                cc_flags = list(cc_d.get("flags") or [])
+    elif diff_cc_fn is not None:
+        for rname in common_recs:
+            ccc = c_recs[rname].get("continuous_curve")
+            bcc = b_recs[rname].get("continuous_curve")
+            if isinstance(bcc, dict) and not isinstance(ccc, dict):
+                has_regression = True
+                cc_flags.append({
+                    "recording": rname,
+                    "mode": str(bcc.get("mode") or "normal"),
+                    "slot": "ALL",
+                    "status": "REGRESSED",
+                    "reason": "missing_continuous_curve_in_candidate",
+                })
+            elif isinstance(ccc, dict) and isinstance(bcc, dict):
+                cc_compared += 1
+                try:
+                    res_cc = diff_cc_fn(ccc, bcc)
+                except Exception as exc:
+                    print(
+                        f"ERROR: diff_continuous_curve_reports failed on {rname}: {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                    )
+                    traceback.print_exc(file=sys.stderr)
+                    has_regression = True
+                else:
+                    if res_cc.get("has_regression"):
+                        has_regression = True
+                    for fl in res_cc.get("flags") or []:
+                        fl_c = dict(fl)
+                        fl_c["recording"] = rname
+                        cc_flags.append(fl_c)
+
+    if missing_recs:
+        has_regression = True
+
+    print(f"=== Gate JSON Diff: {header_label} ===")
     print(
         f"Recordings: common={len(common_recs)} missing={len(missing_recs)} "
         f"| corpus_kpi_diffs={len(corp_deltas)} | rec_kpi_cells_changed={changed_cells}/{total_cells}"
     )
     print(
-        f"Meta: cand(ver={_extract_server_ver(cand)}, ref={str(cand.get('ref_algo_hash', ''))[:12]}) "
-        f"vs base(ver={_extract_server_ver(base)}, ref={str(base.get('ref_algo_hash', ''))[:12]})"
+        f"Meta: cand(ver={_extract_server_ver(cand)}, ref={cand_ref[:12]}) "
+        f"vs base(ver={_extract_server_ver(base)}, ref={base_ref[:12]})"
     )
+    if ref_hash_mismatch:
+        print(f"ERROR: ref_algo_hash mismatch (cand={cand_ref} vs base={base_ref})")
     if missing_recs:
         print(f"Missing recordings: {', '.join(missing_recs[:10])}")
 
@@ -327,13 +448,85 @@ def run_diff_gate(cand_path: Path, base_path: Path, top_k: int) -> int:
     else:
         print("\nCorpus KPIs: 0.000000 EXACT MATCH")
 
+    if corp_reg_keys:
+        print(f"\nRegressed Corpus KPIs ({len(corp_reg_keys)}):")
+        for k, bv, cv, d, eff_tol in corp_reg_keys[:top_k]:
+            print(f"  [REGRESSED] {k:42s} {bv:9.4f} -> {cv:9.4f} ({d:+9.4f}, tol={eff_tol:.4f})")
+
     if rec_deltas:
         print(f"\nTop {min(top_k, len(rec_deltas))} Per-Recording KPI Deltas:")
         for _, rname, k, bv, cv, d in rec_deltas[:top_k]:
             print(f"  {rname:26s} {k:34s} {bv:8.3f} -> {cv:8.3f} ({d:+8.3f})")
     else:
         print("Per-Recording KPIs: 0.000000 EXACT MATCH")
-    return 0
+
+    if cc_compared > 0 or cc_flags:
+        n_cc_reg = sum(1 for fl in cc_flags if fl.get("status") == "REGRESSED")
+        n_cc_trd = sum(1 for fl in cc_flags if fl.get("status") == "TRADE_OFF")
+        print(
+            f"\nContinuous Curve Diff: recs={cc_compared} | "
+            f"regressed_slots={n_cc_reg} | tradeoff_slots={n_cc_trd}"
+        )
+        for fl in cc_flags[:top_k]:
+            print(
+                f"  [{fl.get('status')}] {fl.get('recording')} ({fl.get('mode')}) "
+                f"{fl.get('slot')}: {fl.get('reason')}"
+            )
+
+    return bool(ref_hash_mismatch or has_regression)
+
+
+def run_diff_gate(cand_path: Path, base_path: Path, top_k: int) -> int:
+    cand = json.loads(cand_path.read_text(encoding="utf-8"))
+    base = json.loads(base_path.read_text(encoding="utf-8"))
+
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+
+    try:
+        from run_ref_spike_gate import (
+            _infer_kpi_spec,
+            _metric_worsening,
+            diff_against_baseline,
+        )
+    except ImportError:
+        _infer_kpi_spec = None  # type: ignore[assignment]
+        _metric_worsening = None  # type: ignore[assignment]
+        diff_against_baseline = None  # type: ignore[assignment]
+
+    try:
+        from continuous_curve_eval import diff_continuous_curve_reports
+    except ImportError:
+        diff_continuous_curve_reports = None  # type: ignore[assignment]
+
+    failed = _eval_single_gate_pair(
+        cand,
+        base,
+        f"{cand_path.name} vs {base_path.name}",
+        top_k,
+        diff_against_baseline,
+        _infer_kpi_spec,
+        _metric_worsening,
+        diff_continuous_curve_reports,
+    )
+
+    if isinstance(cand.get("eq0"), dict) and isinstance(base.get("eq0"), dict):
+        print()
+        eq0_failed = _eval_single_gate_pair(
+            cand["eq0"],
+            base["eq0"],
+            f"{cand_path.name}[eq0] vs {base_path.name}[eq0]",
+            top_k,
+            diff_against_baseline,
+            _infer_kpi_spec,
+            _metric_worsening,
+            diff_continuous_curve_reports,
+        )
+        failed = failed or eq0_failed
+
+    print(f"\nDiff Gate Verdict: {'FAIL' if failed else 'PASS'}")
+    return 1 if failed else 0
 
 
 def main() -> None:

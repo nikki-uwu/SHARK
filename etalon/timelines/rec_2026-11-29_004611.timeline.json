@@ -1,0 +1,2212 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-11-29_004611.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "n_frames": 369146,
+  "duration_s": 2287.53,
+  "effective_hz": 161.373,
+  "dropped_frames": 0,
+  "server_version": "5b1a5f32",
+  "resets": [
+    {
+      "t_s": 5.841,
+      "rc_old": 0,
+      "rc_new": 1,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 793.62,
+      "rc_old": 1,
+      "rc_new": 2,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 797.873,
+      "rc_old": 2,
+      "rc_new": 3,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 1158.073,
+      "rc_old": 3,
+      "rc_new": 4,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 1683.189,
+      "rc_old": 4,
+      "rc_new": 5,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 2187.484,
+      "rc_old": 5,
+      "rc_new": 6,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 2245.639,
+      "rc_old": 6,
+      "rc_new": 7,
+      "type": "yaw",
+      "source": "TapDetection"
+    }
+  ],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "artifact_windows": [
+    {
+      "id": "E720_stale",
+      "t0_s": 26.461,
+      "t1_s": 27.346,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E720: dev_reg: verified disk HIP stale burst 26.541..27.266 s max=778.18 ms (n=120)"
+    },
+    {
+      "id": "E723_stale",
+      "t0_s": 95.098,
+      "t1_s": 95.365,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E723: dev_reg: verified disk HIP stale burst 95.178..95.285 s max=157.90 ms (n=19)"
+    },
+    {
+      "id": "E728_stale",
+      "t0_s": 246.73,
+      "t1_s": 246.992,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E728: dev_reg: verified disk HIP stale burst 246.810..246.912 s max=152.02 ms (n=17)"
+    },
+    {
+      "id": "E729_stale",
+      "t0_s": 258.341,
+      "t1_s": 258.528,
+      "slots": [
+        "L_SH"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E729: dev_reg: verified disk L_SH stale burst 258.421..258.448 s max=84.16 ms (n=5)"
+    },
+    {
+      "id": "E730_stale",
+      "t0_s": 295.017,
+      "t1_s": 295.284,
+      "slots": [
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E730: dev_reg: verified disk R_UA stale burst 295.097..295.204 s max=159.62 ms (n=18; inactive 6T)"
+    },
+    {
+      "id": "E731_stale",
+      "t0_s": 316.301,
+      "t1_s": 316.485,
+      "slots": [
+        "L_TH"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E731: dev_reg: verified disk L_TH stale burst 316.381..316.405 s max=77.68 ms (n=5)"
+    },
+    {
+      "id": "E732_stale",
+      "t0_s": 328.128,
+      "t1_s": 328.372,
+      "slots": [
+        "R_SH"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E732: dev_reg: verified disk R_SH stale burst 328.208..328.292 s max=137.80 ms (n=14)"
+    },
+    {
+      "id": "E735_stale",
+      "t0_s": 451.187,
+      "t1_s": 453.93,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E735: dev_reg: verified disk maximal HIP disconnect/stall 451.389..453.850 s max=2515.97 ms (n=397)"
+    },
+    {
+      "id": "E736_stale",
+      "t0_s": 477.825,
+      "t1_s": 478.977,
+      "slots": [
+        "WAIST"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E736: dev_reg: verified disk WAIST stale cluster 477.905..478.897 s max=325.97 ms (n=128; inactive 6T)"
+    },
+    {
+      "id": "E737_stale",
+      "t0_s": 589.691,
+      "t1_s": 592.287,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E737: dev_reg: verified disk HIP stale cluster 589.771..592.207 s max=333.09 ms (n=80)"
+    },
+    {
+      "id": "E739_stale",
+      "t0_s": 604.961,
+      "t1_s": 611.472,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E739: dev_reg: verified disk multi-second HIP stall cluster 605.041..611.392 s max=1920.15 ms (n=622)"
+    },
+    {
+      "id": "E740_stale",
+      "t0_s": 630.552,
+      "t1_s": 632.649,
+      "slots": [
+        "CHEST"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E740: dev_reg: verified disk HIP+CHEST stale cluster 630.632..632.569 s max=240.49 ms (n=72)"
+    },
+    {
+      "id": "E741_stale",
+      "t0_s": 714.127,
+      "t1_s": 714.417,
+      "slots": [
+        "R_SH"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E741: dev_reg: verified disk R_SH stale burst 714.207..714.337 s max=179.91 ms (n=23)"
+    },
+    {
+      "id": "E742_stale",
+      "t0_s": 775.259,
+      "t1_s": 776.052,
+      "slots": [
+        "R_SH"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E742: dev_reg: verified disk maximal R_SH stale burst 775.339..775.972 s max=687.53 ms (n=102)"
+    },
+    {
+      "id": "E747_stale",
+      "t0_s": 863.451,
+      "t1_s": 864.178,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E747: dev_reg: verified disk HIP stale burst 863.531..864.098 s max=617.86 ms (n=91)"
+    },
+    {
+      "id": "E748_stale",
+      "t0_s": 889.014,
+      "t1_s": 889.294,
+      "slots": [
+        "WAIST"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E748: dev_reg: verified disk WAIST stale burst 889.094..889.214 s max=174.25 ms (n=21; inactive 6T)"
+    },
+    {
+      "id": "E751_stale",
+      "t0_s": 1111.063,
+      "t1_s": 1111.578,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E751: dev_reg: verified disk HIP stale pair 1111.143..1111.498 s max=147.66 ms (n=24)"
+    },
+    {
+      "id": "quest_pro_optical_freeze_34s",
+      "t0_s": 1180.853,
+      "t1_s": 1214.468,
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "optical_freeze_g1",
+      "notes": "Binary-verified 33.6 s Quest Pro L/R controller bit-identical optical freeze while connected=true."
+    },
+    {
+      "id": "E760_stale",
+      "t0_s": 1214.741,
+      "t1_s": 1214.947,
+      "slots": [
+        "R_SH"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E760: dev_reg: verified disk R_SH stale burst 1214.821..1214.867 s max=95.93 ms (n=8)"
+    },
+    {
+      "id": "quest_pro_optical_freeze_6min",
+      "t0_s": 1232.898,
+      "t1_s": 1598.362,
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "optical_freeze_g1",
+      "notes": "Verified 6.1-min (365.46 s, 58,935/59,024 frames) Quest Pro bit-identical controller optical freeze with fresh timestamps (age <= 7 ms) ending in 0.38-0.60 m snap-back; G1/G2 guard benchmark."
+    },
+    {
+      "id": "E763_stale",
+      "t0_s": 1321.882,
+      "t1_s": 1322.066,
+      "slots": [
+        "R_TH"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E763: dev_reg: verified disk R_TH stale burst 1321.962..1321.986 s max=75.99 ms (n=5)"
+    },
+    {
+      "id": "E764_stale",
+      "t0_s": 1443.327,
+      "t1_s": 1443.511,
+      "slots": [
+        "CHEST"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E764: dev_reg: verified disk CHEST stale burst 1443.407..1443.431 s max=77.65 ms (n=5)"
+    },
+    {
+      "id": "E765_post_sit2_recovery",
+      "t0_s": 1600.5,
+      "t1_s": 1630.0,
+      "slots": "all",
+      "policy": "score_recovery",
+      "kind": "post_sit_recovery",
+      "notes": "E765: Post-Sit #2 upright wakeup recovery."
+    },
+    {
+      "id": "E770_stale",
+      "t0_s": 1628.93,
+      "t1_s": 1629.116,
+      "slots": [
+        "WAIST"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E770: dev_reg: verified disk WAIST stale burst 1629.010..1629.036 s max=76.38 ms (n=5; inactive 6T)"
+    },
+    {
+      "id": "E775_stale",
+      "t0_s": 1705.012,
+      "t1_s": 1705.202,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E775: dev_reg: verified disk HIP stale burst 1705.092..1705.122 s max=81.45 ms (n=6)"
+    },
+    {
+      "id": "E777_stale",
+      "t0_s": 1774.674,
+      "t1_s": 1774.854,
+      "slots": [
+        "L_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E777: dev_reg: verified disk L_UA stale burst 1774.754..1774.774 s max=75.23 ms (n=4; inactive 6T)"
+    },
+    {
+      "id": "E785_stale",
+      "t0_s": 1977.304,
+      "t1_s": 1977.487,
+      "slots": [
+        "L_TH"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E785: dev_reg: verified disk L_TH stale burst 1977.384..1977.407 s max=77.37 ms (n=5)"
+    },
+    {
+      "id": "E787_stale",
+      "t0_s": 1985.404,
+      "t1_s": 1985.659,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E787: dev_reg: verified disk HIP stale burst 1985.484..1985.579 s max=145.42 ms (n=16)"
+    },
+    {
+      "id": "E792_stale",
+      "t0_s": 2064.737,
+      "t1_s": 2064.933,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E792: dev_reg: verified disk HIP stale burst 2064.817..2064.853 s max=88.31 ms (n=6)"
+    },
+    {
+      "id": "E797_stale",
+      "t0_s": 2168.259,
+      "t1_s": 2168.461,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E797: dev_reg: verified disk HIP stale burst 2168.339..2168.381 s max=96.26 ms (n=8)"
+    },
+    {
+      "id": "E801_stale",
+      "t0_s": 2243.787,
+      "t1_s": 2243.987,
+      "slots": [
+        "R_SH"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E801: dev_reg: verified disk R_SH stale burst 2243.867..2243.907 s max=91.23 ms (n=7)"
+    },
+    {
+      "id": "E807_hmd_bit_freeze",
+      "t0_s": 2273.2,
+      "t1_s": 2273.45,
+      "slots": "all",
+      "policy": "score_rejection",
+      "kind": "hmd_bit_freeze",
+      "notes": "E807: Quest Pro HMD 0.127 s bit-freeze and 8.80 cm snap."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "E753_walk",
+      "t0_s": 1146.589,
+      "t1_s": 1152.361,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E753: dev_reg: Stand #1 post-sit walk 1146.589..1152.361 s"
+    },
+    {
+      "id": "E756_walk",
+      "t0_s": 1160.737,
+      "t1_s": 1171.594,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E756: dev_reg: Stand #1 WARMING walk 1160.737..1171.594 s"
+    },
+    {
+      "id": "E767_walk",
+      "t0_s": 1607.151,
+      "t1_s": 1617.017,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E767: dev_reg: post-Sit #2 walking & wakeup 1607.151..1617.017 s"
+    },
+    {
+      "id": "E772_walk",
+      "t0_s": 1660.789,
+      "t1_s": 1680.0,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E772: dev_reg: pre-Reset #5 walking 1660.789..1680.000 s"
+    },
+    {
+      "id": "E774_walk",
+      "t0_s": 1686.421,
+      "t1_s": 1771.148,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E774: dev_reg: Stand #2 hops & 8/8 SelfID lock walk 1686.421..1771.148 s"
+    },
+    {
+      "id": "E780_walk",
+      "t0_s": 1807.743,
+      "t1_s": 1880.871,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E780: dev_reg: room stepping & 9.11 m/s2 hop bout 1807.743..1880.871 s"
+    },
+    {
+      "id": "E782_walk",
+      "t0_s": 1949.35,
+      "t1_s": 1975.397,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E782: dev_reg: fast room walking bout 1949.350..1975.397 s"
+    },
+    {
+      "id": "E791_walk",
+      "t0_s": 2028.53,
+      "t1_s": 2082.683,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E791: dev_reg: active walking & 8.94 m/s2 hops 2028.530..2082.683 s"
+    },
+    {
+      "id": "E799_walk",
+      "t0_s": 2189.189,
+      "t1_s": 2241.106,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E799: dev_reg: post-Reset #6 walking 2189.189..2241.106 s"
+    },
+    {
+      "id": "E803_walk",
+      "t0_s": 2247.5,
+      "t1_s": 2270.6,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E803: dev_reg: final forward/back walk & loop 2247.500..2270.600 s"
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0001",
+      "t0_s": 0.0,
+      "t1_s": 0.267,
+      "label": "sitting_upright",
+      "sub_tags": "sit;warming",
+      "notes": "Initial chair sitting upright (y/ys=0.76, th=90/96 d, kn=75/74 d, AutoHeading WARMING) [Known: E717]"
+    },
+    {
+      "id": "S0002",
+      "t0_s": 0.267,
+      "t1_s": 0.732,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit;warming",
+      "notes": "Early seated 230.3 deg/s head turn (48.2 d span, 0.000 deg chest step delta) [Known: E717;E718]"
+    },
+    {
+      "id": "S0003",
+      "t0_s": 0.732,
+      "t1_s": 5.842,
+      "label": "sitting_upright",
+      "sub_tags": "sit;pre_reset;warming",
+      "notes": "Seated talk & CHEST double-tap (33.3 m/s2 @ 5.09 s) into Reset #1 [Known: E717;E719]"
+    },
+    {
+      "id": "S0004",
+      "t0_s": 5.842,
+      "t1_s": 11.703,
+      "label": "sitting_upright",
+      "sub_tags": "sit;reset_yaw;warming",
+      "notes": "Manual TapDetection yaw reset rc=0->1 (5.842 s; 9T zeroMAE 13.74 d) & seated settle [Known: E717;E719]"
+    },
+    {
+      "id": "S0005",
+      "t0_s": 11.703,
+      "t1_s": 12.117,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit;warming",
+      "notes": "Seated 284.5 deg/s rapid head turn during WARMING (0.000 deg chest delta) [Known: E717]"
+    },
+    {
+      "id": "S0006",
+      "t0_s": 12.117,
+      "t1_s": 18.037,
+      "label": "sitting_upright",
+      "sub_tags": "sit;warming",
+      "notes": "Seated talk with knees partially extended (kn=50/63 d) [Known: E717]"
+    },
+    {
+      "id": "S0007",
+      "t0_s": 18.037,
+      "t1_s": 21.245,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit;warming",
+      "notes": "Seated 298.5 / 210.9 deg/s head turns during WARMING (0.000 deg chest delta) [Known: E717]"
+    },
+    {
+      "id": "S0008",
+      "t0_s": 21.245,
+      "t1_s": 24.805,
+      "label": "sitting_upright",
+      "sub_tags": "sit;warming",
+      "notes": "Seated transition flexing knees to 85/83 deg before bilateral arm raise [Known: E717]"
+    },
+    {
+      "id": "S0009",
+      "t0_s": 24.805,
+      "t1_s": 26.461,
+      "label": "arm_circles_or_raises",
+      "sub_tags": "arm_raise;sit",
+      "notes": "Seated bilateral arm raise (L=70.9 d, R=66.8 d) while looking up +42 d [Known: E717]"
+    },
+    {
+      "id": "S0010",
+      "t0_s": 26.461,
+      "t1_s": 27.346,
+      "label": "wifi_dropout",
+      "sub_tags": "hip_stall;sit",
+      "notes": "HIP 778.18 ms Wi-Fi stale burst (120 stale frames) spanning PAUSED_POSTURE entry @ 26.859 s (0.0000 deg slew) [Known: E717;E720;E721]"
+    },
+    {
+      "id": "S0011",
+      "t0_s": 27.346,
+      "t1_s": 28.204,
+      "label": "arm_circles_or_raises",
+      "sub_tags": "arm_raise;sit",
+      "notes": "Lowering arms after seated bilateral raise [Known: E717;E721]"
+    },
+    {
+      "id": "S0012",
+      "t0_s": 28.204,
+      "t1_s": 30.942,
+      "label": "sitting_upright",
+      "sub_tags": "sit;knee_flex",
+      "notes": "Seated right-knee flex tuck (kn=102/103 d) under PAUSED_POSTURE HOLD [Known: E717;E721]"
+    },
+    {
+      "id": "S0013",
+      "t0_s": 30.942,
+      "t1_s": 31.408,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit",
+      "notes": "Seated 235.5 deg/s horizontal head turn (71.3 d span, 0.000 deg chest step delta) [Known: E717;E721]"
+    },
+    {
+      "id": "S0014",
+      "t0_s": 31.408,
+      "t1_s": 40.889,
+      "label": "sitting_upright",
+      "sub_tags": "sit;look_up",
+      "notes": "Seated talk & +32 d look-up glance [Known: E717;E721]"
+    },
+    {
+      "id": "S0015",
+      "t0_s": 40.889,
+      "t1_s": 42.084,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn_peak;sit",
+      "notes": "Session-peak seated 447.6 deg/s rapid head turn (93.1 d span, 0.000 deg chest delta) [Known: E717;E721;E722]"
+    },
+    {
+      "id": "S0016",
+      "t0_s": 42.084,
+      "t1_s": 56.369,
+      "label": "sitting_upright",
+      "sub_tags": "sit;look_down",
+      "notes": "Calm seated talk looking down -17..-21 d (kn=100/103 -> 64/103 d) [Known: E717;E721]"
+    },
+    {
+      "id": "S0017",
+      "t0_s": 56.369,
+      "t1_s": 58.036,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit",
+      "notes": "Seated 234.4 / 284.5 deg/s head turn pair (0.000 deg chest step delta) [Known: E717;E721]"
+    },
+    {
+      "id": "S0018",
+      "t0_s": 58.036,
+      "t1_s": 95.098,
+      "label": "sitting_upright",
+      "sub_tags": "sit;knee_ext",
+      "notes": "Chair sitting with extended right lower leg (kn=80/54 d, sh=12/34 d, -22 d screen gaze) [Known: E717;E721]"
+    },
+    {
+      "id": "S0019",
+      "t0_s": 95.098,
+      "t1_s": 95.365,
+      "label": "wifi_dropout",
+      "sub_tags": "hip_stall;sit",
+      "notes": "HIP 157.90 ms Wi-Fi stale burst (19 stale frames, 0.0000 deg slew) [Known: E717;E721;E723]"
+    },
+    {
+      "id": "S0020",
+      "t0_s": 95.365,
+      "t1_s": 121.984,
+      "label": "sitting_upright",
+      "sub_tags": "sit;knee_tuck",
+      "notes": "Chair sitting flexing knees back under chair (kn=108/106 d) [Known: E717;E721]"
+    },
+    {
+      "id": "S0021",
+      "t0_s": 121.984,
+      "t1_s": 123.673,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit",
+      "notes": "Vigorous 396.3 / 250.7 deg/s wide seated head turns (106.3 d span, 0.000 deg chest delta) [Known: E717;E721;E724]"
+    },
+    {
+      "id": "S0022",
+      "t0_s": 123.673,
+      "t1_s": 153.421,
+      "label": "sitting_upright",
+      "sub_tags": "sit;sideways_gaze",
+      "notes": "Quiet chair sitting gazing -22..-26 d left (kn=108/106 d) [Known: E717;E721]"
+    },
+    {
+      "id": "S0023",
+      "t0_s": 153.421,
+      "t1_s": 153.621,
+      "label": "wifi_dropout",
+      "sub_tags": "rua_stall;sit",
+      "notes": "RIGHT_UPPER_ARM 91.45 ms Wi-Fi stale burst (8 stale frames, 0.0000 deg slew) [Known: E717;E721]"
+    },
+    {
+      "id": "S0024",
+      "t0_s": 153.621,
+      "t1_s": 166.651,
+      "label": "sitting_upright",
+      "sub_tags": "sit;sideways_gaze",
+      "notes": "Chair sitting gazing -24 d left [Known: E717;E721]"
+    },
+    {
+      "id": "S0025",
+      "t0_s": 166.651,
+      "t1_s": 166.867,
+      "label": "wifi_dropout",
+      "sub_tags": "hip_stall;sit",
+      "notes": "HIP 112.16 ms Wi-Fi stale burst (10 stale frames, 0.0000 deg slew) [Known: E717;E721]"
+    },
+    {
+      "id": "S0026",
+      "t0_s": 166.867,
+      "t1_s": 221.595,
+      "label": "sitting_upright",
+      "sub_tags": "sit;knee_swing",
+      "notes": "Chair sitting with knee extension/tuck swings (186..197 s kn 49/77 -> 108 d; HIP 78.44 & L_UA 75.84 ms stalls) [Known: E717;E721;E725]"
+    },
+    {
+      "id": "S0027",
+      "t0_s": 221.595,
+      "t1_s": 225.947,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn_cluster;sit",
+      "notes": "Five-turn rapid seated head-turn cluster (292.6 / 257.8 / 264.5 / 272.9 / 269.7 deg/s, 0.000 deg chest delta) [Known: E717;E721;E726]"
+    },
+    {
+      "id": "S0028",
+      "t0_s": 225.947,
+      "t1_s": 246.73,
+      "label": "sitting_upright",
+      "sub_tags": "sit;knee_swing",
+      "notes": "Chair sitting knee swings (226..237 s kn 50..104 d; HIP 130.47 & 92.32 ms stalls) [Known: E717;E721;E727]"
+    },
+    {
+      "id": "S0029",
+      "t0_s": 246.73,
+      "t1_s": 246.992,
+      "label": "wifi_dropout",
+      "sub_tags": "hip_stall;sit",
+      "notes": "HIP 152.02 ms Wi-Fi stale burst (17 stale frames, 0.0000 deg slew) [Known: E717;E721;E728]"
+    },
+    {
+      "id": "S0030",
+      "t0_s": 246.992,
+      "t1_s": 258.341,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Chair sitting with tucked knees (kn=105/106 d) [Known: E717;E721]"
+    },
+    {
+      "id": "S0031",
+      "t0_s": 258.341,
+      "t1_s": 258.528,
+      "label": "wifi_dropout",
+      "sub_tags": "lsh_stall;sit",
+      "notes": "LEFT_LOWER_LEG 84.16 ms Wi-Fi stale burst (5 stale frames, 0.0000 deg slew) [Known: E717;E721;E729]"
+    },
+    {
+      "id": "S0032",
+      "t0_s": 258.528,
+      "t1_s": 295.017,
+      "label": "sitting_upright",
+      "sub_tags": "sit;knee_ext",
+      "notes": "Chair sitting extending legs forward (kn=65/79 d @ 280 s) [Known: E717;E721]"
+    },
+    {
+      "id": "S0033",
+      "t0_s": 295.017,
+      "t1_s": 295.284,
+      "label": "wifi_dropout",
+      "sub_tags": "rua_stall;sit",
+      "notes": "RIGHT_UPPER_ARM 159.62 ms Wi-Fi stale burst (18 stale frames, 0.0000 deg slew) [Known: E717;E721;E730]"
+    },
+    {
+      "id": "S0034",
+      "t0_s": 295.284,
+      "t1_s": 304.036,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Seated conversation preparing arm gesture [Known: E717;E721]"
+    },
+    {
+      "id": "S0035",
+      "t0_s": 304.036,
+      "t1_s": 307.737,
+      "label": "arm_circles_or_raises",
+      "sub_tags": "arm_raise;sit",
+      "notes": "Seated bilateral arm raise (L=68.0 d, R=68.1 d) [Known: E717;E721]"
+    },
+    {
+      "id": "S0036",
+      "t0_s": 307.737,
+      "t1_s": 316.301,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Seated talk with relaxed knees (kn=64/78 d) [Known: E717;E721]"
+    },
+    {
+      "id": "S0037",
+      "t0_s": 316.301,
+      "t1_s": 316.485,
+      "label": "wifi_dropout",
+      "sub_tags": "lth_stall;sit",
+      "notes": "LEFT_UPPER_LEG 77.68 ms Wi-Fi stale burst (5 stale frames, 0.0000 deg slew) [Known: E717;E721;E731]"
+    },
+    {
+      "id": "S0038",
+      "t0_s": 316.485,
+      "t1_s": 328.128,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Seated talk & arm gestures (46 d) [Known: E717;E721]"
+    },
+    {
+      "id": "S0039",
+      "t0_s": 328.128,
+      "t1_s": 328.372,
+      "label": "wifi_dropout",
+      "sub_tags": "rsh_stall;sit",
+      "notes": "RIGHT_LOWER_LEG 137.80 ms Wi-Fi stale burst (14 stale frames, 0.0000 deg slew) [Known: E717;E721;E732]"
+    },
+    {
+      "id": "S0040",
+      "t0_s": 328.372,
+      "t1_s": 334.616,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Seated talk transitioning into arm raise [Known: E717;E721]"
+    },
+    {
+      "id": "S0041",
+      "t0_s": 334.616,
+      "t1_s": 337.874,
+      "label": "arm_circles_or_raises",
+      "sub_tags": "arm_raise;sit",
+      "notes": "Seated bilateral arm gesture (L=66.5 d, R=55.5 d) [Known: E717;E721]"
+    },
+    {
+      "id": "S0042",
+      "t0_s": 337.874,
+      "t1_s": 344.386,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Calm seated talk [Known: E717;E721]"
+    },
+    {
+      "id": "S0043",
+      "t0_s": 344.386,
+      "t1_s": 345.005,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit",
+      "notes": "Seated 314.0 deg/s horizontal head turn (74.3 d span, 0.000 deg chest delta) [Known: E717;E721;E733]"
+    },
+    {
+      "id": "S0044",
+      "t0_s": 345.005,
+      "t1_s": 379.817,
+      "label": "sitting_upright",
+      "sub_tags": "sit;knee_swing",
+      "notes": "Seated talk with temporary knee flex bounce (371..377 s kn 60->92->60 d) [Known: E717;E721]"
+    },
+    {
+      "id": "S0045",
+      "t0_s": 379.817,
+      "t1_s": 384.489,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit",
+      "notes": "Seated 228.5 / 224.2 deg/s head turn pair (0.000 deg chest delta) [Known: E717;E721]"
+    },
+    {
+      "id": "S0046",
+      "t0_s": 384.489,
+      "t1_s": 420.0,
+      "label": "sitting_upright",
+      "sub_tags": "sit;knee_tuck",
+      "notes": "Flexing knees into tucked chair sit (kn 41/43 -> 100/97 d @ 396..417 s) before slouching [Known: E717;E721]"
+    },
+    {
+      "id": "S0047",
+      "t0_s": 420.0,
+      "t1_s": 451.187,
+      "label": "sitting_slouched_crossed",
+      "sub_tags": "sit;slouch",
+      "notes": "Slouched/reclined chair sit (chT=27..30 d, hpBack +13..+15 d, kn=108/107 d; HIP 93..101 ms bursts) [Known: E717;E721;E734]"
+    },
+    {
+      "id": "S0048",
+      "t0_s": 451.187,
+      "t1_s": 453.93,
+      "label": "wifi_dropout",
+      "sub_tags": "hip_disc;hip_stall_max;sit",
+      "notes": "Session-maximal HIP 0.515 s disconnect [453.335, 453.850] & 2515.97 ms stall (397 stale frames, 0.0000 deg slew) [Known: E717;E721;E734;E735]"
+    },
+    {
+      "id": "S0049",
+      "t0_s": 453.93,
+      "t1_s": 477.825,
+      "label": "sitting_slouched_crossed",
+      "sub_tags": "sit;slouch",
+      "notes": "Sustained slouched chair sit (chT=28..30 d, kn=108/107 d) [Known: E717;E721;E734]"
+    },
+    {
+      "id": "S0050",
+      "t0_s": 477.825,
+      "t1_s": 478.977,
+      "label": "wifi_dropout",
+      "sub_tags": "waist_cluster;sit",
+      "notes": "Clustered WAIST Wi-Fi stalls up to 325.97 ms (128 stale frames across 4 bursts, 0.0000 deg slew) [Known: E717;E721;E734;E736]"
+    },
+    {
+      "id": "S0051",
+      "t0_s": 478.977,
+      "t1_s": 589.691,
+      "label": "sitting_slouched_crossed",
+      "sub_tags": "sit;slouch",
+      "notes": "Long 110.7 s slouched sit (chT=29..31 d, hpBack +14..+16 d, WAIST 120.79/98.10 ms & HIP 185.84 ms stalls) [Known: E717;E721;E734]"
+    },
+    {
+      "id": "S0052",
+      "t0_s": 589.691,
+      "t1_s": 592.287,
+      "label": "wifi_dropout",
+      "sub_tags": "hip_cluster;sit",
+      "notes": "Clustered HIP Wi-Fi stalls (253.91 & 333.09 ms, 80 stale frames, 0.0000 deg slew) [Known: E717;E721;E734;E737]"
+    },
+    {
+      "id": "S0053",
+      "t0_s": 592.287,
+      "t1_s": 604.961,
+      "label": "sitting_slouched_crossed",
+      "sub_tags": "sit;slouch;knee_swing",
+      "notes": "Slouched sit with right-knee extension swing (593..602 s kn 106/106 -> 98/68 d) & WAIST 133.91 ms stall [Known: E717;E721;E734;E738]"
+    },
+    {
+      "id": "S0054",
+      "t0_s": 604.961,
+      "t1_s": 611.472,
+      "label": "wifi_dropout",
+      "sub_tags": "hip_cluster_mega;sit",
+      "notes": "Clustered multi-burst HIP Wi-Fi stalls (1329.34 ms & 1920.15 ms; 622 stale frames across 6 bursts, 0.0000 deg slew) [Known: E717;E721;E734;E739]"
+    },
+    {
+      "id": "S0055",
+      "t0_s": 611.472,
+      "t1_s": 630.552,
+      "label": "sitting_slouched_crossed",
+      "sub_tags": "sit;slouch",
+      "notes": "Deepest slouched chair sit (chT=31..32 d, hpBack +16 d, kn=98/69 d) [Known: E717;E721;E734]"
+    },
+    {
+      "id": "S0056",
+      "t0_s": 630.552,
+      "t1_s": 632.649,
+      "label": "wifi_dropout",
+      "sub_tags": "chest_hip_cluster;sit",
+      "notes": "HIP 240.49 ms & CHEST 206.22 ms clustered Wi-Fi stalls (72 stale frames, 0.0000 deg slew) [Known: E717;E721;E734;E740]"
+    },
+    {
+      "id": "S0057",
+      "t0_s": 632.649,
+      "t1_s": 660.0,
+      "label": "sitting_slouched_crossed",
+      "sub_tags": "sit;slouch;knee_tuck",
+      "notes": "Straightening out of slouch & tucking knees back (kn 98/69 -> 112/106 d) [Known: E717;E721;E734]"
+    },
+    {
+      "id": "S0058",
+      "t0_s": 660.0,
+      "t1_s": 678.05,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Upright/semi-reclined chair sit (chT=19 d, kn=112/106 d) [Known: E717;E721]"
+    },
+    {
+      "id": "S0059",
+      "t0_s": 678.05,
+      "t1_s": 682.535,
+      "label": "arm_circles_or_raises",
+      "sub_tags": "arm_raise;sit",
+      "notes": "Seated left-arm gesture (L=70.9 d) [Known: E717;E721]"
+    },
+    {
+      "id": "S0060",
+      "t0_s": 682.535,
+      "t1_s": 687.142,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Calm chair sitting [Known: E717;E721]"
+    },
+    {
+      "id": "S0061",
+      "t0_s": 687.142,
+      "t1_s": 687.544,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit",
+      "notes": "Seated 273.2 deg/s horizontal head turn (0.000 deg chest delta) [Known: E717;E721]"
+    },
+    {
+      "id": "S0062",
+      "t0_s": 687.544,
+      "t1_s": 714.127,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Calm chair sitting (kn=112/106 d) across L_TH 75.61 ms stall (692.7 s) [Known: E717;E721]"
+    },
+    {
+      "id": "S0063",
+      "t0_s": 714.127,
+      "t1_s": 714.417,
+      "label": "wifi_dropout",
+      "sub_tags": "rsh_stall;sit",
+      "notes": "RIGHT_LOWER_LEG 179.91 ms Wi-Fi stale burst (23 stale frames, 0.0000 deg slew) [Known: E717;E721;E741]"
+    },
+    {
+      "id": "S0064",
+      "t0_s": 714.417,
+      "t1_s": 775.259,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Chair sitting (chT=21..24 d, kn=112/106 d) across R_SH 106.08 ms stall (771.0 s) [Known: E717;E721]"
+    },
+    {
+      "id": "S0065",
+      "t0_s": 775.259,
+      "t1_s": 776.052,
+      "label": "wifi_dropout",
+      "sub_tags": "rsh_stall_max;sit",
+      "notes": "Session-maximal RIGHT_LOWER_LEG 687.53 ms Wi-Fi stall (102 stale frames, 0.0000 deg slew) [Known: E717;E721;E742]"
+    },
+    {
+      "id": "S0066",
+      "t0_s": 776.052,
+      "t1_s": 793.621,
+      "label": "sitting_upright",
+      "sub_tags": "sit;pre_reset",
+      "notes": "Extending legs forward (kn=68/62 d), HIP 101.20 ms stall (782.5 s), & CHEST double-tap (33.0 m/s2) into Reset #2 [Known: E717;E721;E743]"
+    },
+    {
+      "id": "S0067",
+      "t0_s": 793.621,
+      "t1_s": 797.873,
+      "label": "sitting_upright",
+      "sub_tags": "sit;reset_yaw;warming",
+      "notes": "Manual TapDetection yaw reset rc=1->2 (793.621 s; 9T zeroMAE 6.03 d) followed 4.25 s later by 2nd CHEST tap (14.7 m/s2) [Known: E717;E743;E744]"
+    },
+    {
+      "id": "S0068",
+      "t0_s": 797.873,
+      "t1_s": 845.733,
+      "label": "sitting_upright",
+      "sub_tags": "sit;reset_yaw;warming",
+      "notes": "Manual TapDetection yaw reset rc=2->3 (797.873 s; 0.62 d MAE), WARMING -> PAUSED_POSTURE @ 818.893 s, & -25 d screen gaze [Known: E717;E744;E745]"
+    },
+    {
+      "id": "S0069",
+      "t0_s": 845.733,
+      "t1_s": 846.182,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit",
+      "notes": "Seated 245.3 deg/s rapid head turn (0.000 deg chest delta) [Known: E717;E745;E746]"
+    },
+    {
+      "id": "S0070",
+      "t0_s": 846.182,
+      "t1_s": 863.451,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Quiet chair sitting gazing -24..-25 d left [Known: E717;E745]"
+    },
+    {
+      "id": "S0071",
+      "t0_s": 863.451,
+      "t1_s": 864.178,
+      "label": "wifi_dropout",
+      "sub_tags": "hip_stall;sit",
+      "notes": "HIP 617.86 ms Wi-Fi stale burst (91 stale frames, 0.0000 deg slew) [Known: E717;E745;E747]"
+    },
+    {
+      "id": "S0072",
+      "t0_s": 864.178,
+      "t1_s": 889.014,
+      "label": "sitting_upright",
+      "sub_tags": "sit;knee_tuck",
+      "notes": "Chair sitting flexing knees (kn 105/95 -> 114/101 d) [Known: E717;E745]"
+    },
+    {
+      "id": "S0073",
+      "t0_s": 889.014,
+      "t1_s": 889.294,
+      "label": "wifi_dropout",
+      "sub_tags": "waist_stall;sit",
+      "notes": "WAIST 174.25 ms Wi-Fi stale burst (21 stale frames, 0.0000 deg slew) [Known: E717;E745;E748]"
+    },
+    {
+      "id": "S0074",
+      "t0_s": 889.294,
+      "t1_s": 951.549,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Long 62.3 s chair sitting hold (kn=115/98 d, chT=16..18 d) [Known: E717;E745]"
+    },
+    {
+      "id": "S0075",
+      "t0_s": 951.549,
+      "t1_s": 951.967,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit",
+      "notes": "Seated 232.5 deg/s rapid head turn (0.000 deg chest delta) [Known: E717;E745]"
+    },
+    {
+      "id": "S0076",
+      "t0_s": 951.967,
+      "t1_s": 1019.486,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Chair sitting gazing -15..-26 d left (kn=114/97 d) [Known: E717;E745]"
+    },
+    {
+      "id": "S0077",
+      "t0_s": 1019.486,
+      "t1_s": 1028.929,
+      "label": "arm_circles_or_raises",
+      "sub_tags": "arm_raise;sit",
+      "notes": "Seated overhead left & bilateral arm raises (L=109.5/65.4 d, R=53.8/58.4 d) [Known: E717;E745]"
+    },
+    {
+      "id": "S0078",
+      "t0_s": 1028.929,
+      "t1_s": 1029.648,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit",
+      "notes": "Seated 276.1 deg/s rapid head turn (83.3 d span, 0.000 deg chest delta) [Known: E717;E745;E749]"
+    },
+    {
+      "id": "S0079",
+      "t0_s": 1029.648,
+      "t1_s": 1066.447,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Chair sitting (-31 d left screen gaze) across WAIST 77.74 ms stall (1066.1 s) [Known: E717;E745]"
+    },
+    {
+      "id": "S0080",
+      "t0_s": 1066.447,
+      "t1_s": 1072.064,
+      "label": "arm_circles_or_raises",
+      "sub_tags": "arm_raise;sit",
+      "notes": "Seated high bilateral cheer arm raise (L=102.0 d, R=125.1 d) [Known: E717;E745]"
+    },
+    {
+      "id": "S0081",
+      "t0_s": 1072.064,
+      "t1_s": 1097.812,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Chair sitting (kn=104/109 d) [Known: E717;E745]"
+    },
+    {
+      "id": "S0082",
+      "t0_s": 1097.812,
+      "t1_s": 1098.736,
+      "label": "arm_circles_or_raises",
+      "sub_tags": "arm_raise;sit",
+      "notes": "Seated right-arm gesture (R=59.2 d) [Known: E717;E745]"
+    },
+    {
+      "id": "S0083",
+      "t0_s": 1098.736,
+      "t1_s": 1111.063,
+      "label": "sitting_upright",
+      "sub_tags": "sit;knee_swing",
+      "notes": "Seated leg extension swing (kn 107 -> 31 -> 80/58 d) [Known: E717;E745;E750]"
+    },
+    {
+      "id": "S0084",
+      "t0_s": 1111.063,
+      "t1_s": 1111.578,
+      "label": "wifi_dropout",
+      "sub_tags": "hip_stall;sit",
+      "notes": "HIP 147.66 & 101.32 ms Wi-Fi stall pair (24 stale frames, 0.0000 deg slew) [Known: E717;E745;E751]"
+    },
+    {
+      "id": "S0085",
+      "t0_s": 1111.578,
+      "t1_s": 1145.213,
+      "label": "sitting_upright",
+      "sub_tags": "sit;pre_stand",
+      "notes": "Tucking feet (kn=113/108 d) & leaning forward onto feet across WAIST 77.66 ms stall (1144.0 s) [Known: E717;E745]"
+    },
+    {
+      "id": "S0086",
+      "t0_s": 1145.213,
+      "t1_s": 1146.589,
+      "label": "deep_bend",
+      "sub_tags": "sit_to_stand;bend",
+      "notes": "Chair Sit #1 rise forward bend (47.3 deg chest, 43.1 deg spine flex, FloorDamper=1.000) [Known: E717;E752]"
+    },
+    {
+      "id": "S0087",
+      "t0_s": 1146.589,
+      "t1_s": 1152.361,
+      "label": "walking",
+      "sub_tags": "stand1;step",
+      "notes": "Brief Stand #1 walk across playspace (0.79 m/s, 4.37 m/s2 step impulse) [Known: E717;E753]"
+    },
+    {
+      "id": "S0088",
+      "t0_s": 1152.361,
+      "t1_s": 1158.073,
+      "label": "quiet_standing",
+      "sub_tags": "quiet;pre_reset",
+      "notes": "Calm pre-Reset #4 standing hold (0.000 deg D9/D6) & CHEST double-tap (37.1 m/s2) [Known: E717;E754;E755]"
+    },
+    {
+      "id": "S0089",
+      "t0_s": 1158.073,
+      "t1_s": 1160.737,
+      "label": "quiet_standing",
+      "sub_tags": "quiet;reset_yaw;warming",
+      "notes": "Manual TapDetection yaw reset rc=3->4 (1158.073 s; 9T zeroMAE 3.80 d) & initial WARMING settle [Known: E717;E755]"
+    },
+    {
+      "id": "S0090",
+      "t0_s": 1160.737,
+      "t1_s": 1171.594,
+      "label": "walking",
+      "sub_tags": "stand1;warming",
+      "notes": "Brief Stand #1 room walk during WARMING (0.62 m/s) [Known: E717;E756]"
+    },
+    {
+      "id": "S0091",
+      "t0_s": 1171.594,
+      "t1_s": 1174.384,
+      "label": "quiet_standing",
+      "sub_tags": "quiet;sideways_gaze;warming",
+      "notes": "Calm 2.8 s stand gazing -24.1 deg left (knR=26.4 d, 0.000 deg in 9T/6T) [Known: E717;E757]"
+    },
+    {
+      "id": "S0092",
+      "t0_s": 1174.384,
+      "t1_s": 1178.04,
+      "label": "walking",
+      "sub_tags": "stand1;to_chair",
+      "notes": "Walking back to chair for Sit #2 (0.86 m/s) [Known: E717]"
+    },
+    {
+      "id": "S0093",
+      "t0_s": 1178.04,
+      "t1_s": 1179.509,
+      "label": "deep_bend",
+      "sub_tags": "stand_to_sit;bend",
+      "notes": "Forward 34.0 deg descent bend onto chair (33.1 deg spine flex) [Known: E717;E758;E759]"
+    },
+    {
+      "id": "S0094",
+      "t0_s": 1179.509,
+      "t1_s": 1215.404,
+      "label": "sitting_upright",
+      "sub_tags": "sit;look_up",
+      "notes": "Chair Sit #2 onset (PAUSED_POSTURE @ 1180.261 s, kn=109/70 d, +42 d look-up; R_SH 95.93 ms stall @ 1214.8 s) [Known: E717;E759;E760]"
+    },
+    {
+      "id": "S0095",
+      "t0_s": 1215.404,
+      "t1_s": 1216.359,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit",
+      "notes": "Seated 239.4 / 305.1 deg/s head turn pair (0.000 deg chest delta) [Known: E717;E759]"
+    },
+    {
+      "id": "S0096",
+      "t0_s": 1216.359,
+      "t1_s": 1222.714,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Chair sitting #2 talk [Known: E717;E759]"
+    },
+    {
+      "id": "S0097",
+      "t0_s": 1222.714,
+      "t1_s": 1225.635,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit",
+      "notes": "Seated 232.9 / 371.4 deg/s head turns (101.2 d span, 0.000 deg chest delta) [Known: E717;E759;E761]"
+    },
+    {
+      "id": "S0098",
+      "t0_s": 1225.635,
+      "t1_s": 1228.052,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Chair sitting #2 [Known: E717;E759]"
+    },
+    {
+      "id": "S0099",
+      "t0_s": 1228.052,
+      "t1_s": 1228.454,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit",
+      "notes": "Seated 246.2 deg/s rapid head turn (0.000 deg chest delta) [Known: E717;E759]"
+    },
+    {
+      "id": "S0100",
+      "t0_s": 1228.454,
+      "t1_s": 1255.576,
+      "label": "sitting_upright",
+      "sub_tags": "sit;sideways_gaze",
+      "notes": "Quiet chair sitting #2 gazing -34..-37 d left (kn=112/78 d) [Known: E717;E759]"
+    },
+    {
+      "id": "S0101",
+      "t0_s": 1255.576,
+      "t1_s": 1256.935,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit",
+      "notes": "Seated 305.7 / 252.8 deg/s head turn pair (0.000 deg chest delta) [Known: E717;E759]"
+    },
+    {
+      "id": "S0102",
+      "t0_s": 1256.935,
+      "t1_s": 1281.394,
+      "label": "sitting_upright",
+      "sub_tags": "sit;sideways_gaze",
+      "notes": "Chair sitting #2 with 26 d forward reach (1262 s) & -35 d left gaze [Known: E717;E759]"
+    },
+    {
+      "id": "S0103",
+      "t0_s": 1281.394,
+      "t1_s": 1281.802,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit",
+      "notes": "Seated 222.9 deg/s rapid head turn (0.000 deg chest delta) [Known: E717;E759]"
+    },
+    {
+      "id": "S0104",
+      "t0_s": 1281.802,
+      "t1_s": 1305.831,
+      "label": "sitting_upright",
+      "sub_tags": "sit;sideways_gaze",
+      "notes": "Chair sitting #2 gazing -42 d left [Known: E717;E759]"
+    },
+    {
+      "id": "S0105",
+      "t0_s": 1305.831,
+      "t1_s": 1306.44,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit",
+      "notes": "Seated 319.7 deg/s rapid head turn (0.000 deg chest delta) [Known: E717;E759;E762]"
+    },
+    {
+      "id": "S0106",
+      "t0_s": 1306.44,
+      "t1_s": 1320.339,
+      "label": "sitting_upright",
+      "sub_tags": "sit;sideways_gaze",
+      "notes": "Chair sitting #2 gazing -42..-51 d left at VR screen [Known: E717;E759]"
+    },
+    {
+      "id": "S0107",
+      "t0_s": 1320.339,
+      "t1_s": 1320.75,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;sit",
+      "notes": "Seated 258.3 deg/s rapid head turn (0.000 deg chest delta) [Known: E717;E759]"
+    },
+    {
+      "id": "S0108",
+      "t0_s": 1320.75,
+      "t1_s": 1321.882,
+      "label": "sitting_upright",
+      "sub_tags": "sit",
+      "notes": "Calm chair sitting #2 [Known: E717;E759]"
+    },
+    {
+      "id": "S0109",
+      "t0_s": 1321.882,
+      "t1_s": 1322.066,
+      "label": "wifi_dropout",
+      "sub_tags": "rth_stall;sit",
+      "notes": "RIGHT_UPPER_LEG 75.99 ms Wi-Fi stale burst (5 stale frames, 0.0000 deg slew) [Known: E717;E759;E763]"
+    },
+    {
+      "id": "S0110",
+      "t0_s": 1322.066,
+      "t1_s": 1600.673,
+      "label": "sitting_upright",
+      "sub_tags": "sit;look_up;pre_stand",
+      "notes": "Sustained 4.6-min chair sitting #2 (kn=111/79 d, chT=17..22 d, +35..+42 d look-ups, CHEST 78.28/77.65 ms & R_UA 75.64 ms stalls) [Known: E717;E759;E764;E765]"
+    },
+    {
+      "id": "S0111",
+      "t0_s": 1600.673,
+      "t1_s": 1601.929,
+      "label": "deep_bend",
+      "sub_tags": "sit_to_stand;bend",
+      "notes": "Chair Sit #2 rise forward bend (36.0 deg chest, 39.2 deg spine flex, FloorDamper=1.000) [Known: E717;E765;E766]"
+    },
+    {
+      "id": "S0112",
+      "t0_s": 1601.929,
+      "t1_s": 1605.245,
+      "label": "walking",
+      "sub_tags": "post_sit_walk",
+      "notes": "Initial post-Sit #2 walking steps (0.79 m/s) [Known: E717;E765]"
+    },
+    {
+      "id": "S0113",
+      "t0_s": 1605.245,
+      "t1_s": 1607.192,
+      "label": "standing_knee_raise_L",
+      "sub_tags": "knee_raise;paused_posture",
+      "notes": "Standing left-knee raises twice to thL=76.4/68.7 d, knL=92 d during early post-sit pause [Known: E717;E765;E767]"
+    },
+    {
+      "id": "S0114",
+      "t0_s": 1607.192,
+      "t1_s": 1611.567,
+      "label": "walking",
+      "sub_tags": "post_sit_walk;wake",
+      "notes": "Walking across PAUSED_POSTURE -> CORRECTING wakeup @ 1609.984 s (wakeDt=9.48 s) [Known: E717;E765;E767]"
+    },
+    {
+      "id": "S0115",
+      "t0_s": 1611.567,
+      "t1_s": 1612.445,
+      "label": "standing_knee_raise_L",
+      "sub_tags": "knee_raise;walk",
+      "notes": "High left-knee step/raise during walk (thL=104.1 d, knL=93 d) [Known: E717;E765;E767]"
+    },
+    {
+      "id": "S0116",
+      "t0_s": 1612.445,
+      "t1_s": 1616.383,
+      "label": "walking",
+      "sub_tags": "step;hop",
+      "notes": "Post-sit brisk steps with 5.59 m/s2 step/bounce impulse (1613.7..1615.1 s) [Known: E717;E765;E767]"
+    },
+    {
+      "id": "S0117",
+      "t0_s": 1616.383,
+      "t1_s": 1621.751,
+      "label": "deep_bend",
+      "sub_tags": "bend",
+      "notes": "Forward-left standing bend (42.8 deg chest tilt, 32.9 deg spine flex, minY=1.472 m) [Known: E717;E765;E767;E768]"
+    },
+    {
+      "id": "S0118",
+      "t0_s": 1621.751,
+      "t1_s": 1626.917,
+      "label": "walking",
+      "sub_tags": "step",
+      "notes": "Brisk steps out of bend (0.98 m/s) [Known: E717;E765]"
+    },
+    {
+      "id": "S0119",
+      "t0_s": 1626.917,
+      "t1_s": 1628.55,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn",
+      "notes": "Rapid 236.4 / 248.8 deg/s standing head turn pair (0.000 deg chest delta) [Known: E717;E765;E769]"
+    },
+    {
+      "id": "S0120",
+      "t0_s": 1628.55,
+      "t1_s": 1628.93,
+      "label": "standing_weight_shift",
+      "sub_tags": "settle",
+      "notes": "Brief standing settle prior to WAIST stall [Known: E717;E765]"
+    },
+    {
+      "id": "S0121",
+      "t0_s": 1628.93,
+      "t1_s": 1629.116,
+      "label": "wifi_dropout",
+      "sub_tags": "waist_stall",
+      "notes": "WAIST 76.38 ms Wi-Fi stale burst (5 stale frames, 0.0007 deg slew) [Known: E717;E765;E770]"
+    },
+    {
+      "id": "S0122",
+      "t0_s": 1629.116,
+      "t1_s": 1632.587,
+      "label": "walking",
+      "sub_tags": "step",
+      "notes": "Post-sit walking steps (0.79 m/s) [Known: E717;E765]"
+    },
+    {
+      "id": "S0123",
+      "t0_s": 1632.587,
+      "t1_s": 1633.12,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn",
+      "notes": "Rapid 254.6 deg/s standing head turn (0.000 deg chest delta) [Known: E717]"
+    },
+    {
+      "id": "S0124",
+      "t0_s": 1633.12,
+      "t1_s": 1641.059,
+      "label": "walking",
+      "sub_tags": "step",
+      "notes": "Intermittent standing steps (0.60 m/s) [Known: E717]"
+    },
+    {
+      "id": "S0125",
+      "t0_s": 1641.059,
+      "t1_s": 1646.231,
+      "label": "standing_weight_shift",
+      "sub_tags": "correcting;talk",
+      "notes": "Upright talk pause (kn=28/3 d, -21 d left gaze) before turns [Known: E717]"
+    },
+    {
+      "id": "S0126",
+      "t0_s": 1646.231,
+      "t1_s": 1647.1,
+      "label": "walking",
+      "sub_tags": "step",
+      "notes": "Brisk step approaching turn (0.87 m/s) [Known: E717]"
+    },
+    {
+      "id": "S0127",
+      "t0_s": 1647.1,
+      "t1_s": 1649.533,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn",
+      "notes": "Standing 238.2 / 271.2 deg/s head turn pair (0.000 deg chest delta) [Known: E717;E771]"
+    },
+    {
+      "id": "S0128",
+      "t0_s": 1649.533,
+      "t1_s": 1652.04,
+      "label": "walking",
+      "sub_tags": "step",
+      "notes": "Short step into stationary talk & SelfID 6T 5/5 GREEN lock [Known: E717]"
+    },
+    {
+      "id": "S0129",
+      "t0_s": 1652.04,
+      "t1_s": 1654.616,
+      "label": "standing_weight_shift",
+      "sub_tags": "right_knee_flex;self_id_6t_lock",
+      "notes": "Stationary right-knee relaxed stand (knR=28 d) locking 6T 5/5 GREEN @ 1652.43 s [Known: E717]"
+    },
+    {
+      "id": "S0130",
+      "t0_s": 1654.616,
+      "t1_s": 1655.086,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn",
+      "notes": "Rapid 225.5 deg/s standing head turn (0.000 deg chest delta) [Known: E717]"
+    },
+    {
+      "id": "S0131",
+      "t0_s": 1655.086,
+      "t1_s": 1660.789,
+      "label": "standing_weight_shift",
+      "sub_tags": "right_knee_flex;talk",
+      "notes": "Stationary right-knee relaxed stand (-36.5 d gaze) [Known: E717]"
+    },
+    {
+      "id": "S0132",
+      "t0_s": 1660.789,
+      "t1_s": 1680.0,
+      "label": "walking",
+      "sub_tags": "step;talk",
+      "notes": "Intermittent room steps (0.86 m/s) approaching Reset #5 [Known: E717;E772]"
+    },
+    {
+      "id": "S0133",
+      "t0_s": 1680.0,
+      "t1_s": 1684.688,
+      "label": "standing_weight_shift",
+      "sub_tags": "pre_reset;reset_yaw",
+      "notes": "Pre-Reset #5 calm stance, TapDetection rc=4->5 (1683.189 s; 9T MAE 5.40->4.59 d, 0 harmed), & WARMING settle [Known: E717;E773]"
+    },
+    {
+      "id": "S0134",
+      "t0_s": 1684.688,
+      "t1_s": 1686.488,
+      "label": "leg_kicks_swings",
+      "sub_tags": "leg_kick_R;warming",
+      "notes": "Standing straight right-leg forward kick/raise (thR=96.8 d, knR=12..20 d, y=1.71 m) [Known: E717;E774]"
+    },
+    {
+      "id": "S0135",
+      "t0_s": 1686.488,
+      "t1_s": 1696.476,
+      "label": "walking",
+      "sub_tags": "warming;step",
+      "notes": "Post-Reset #5 stepping during WARMING (0.70 m/s) [Known: E717;E774]"
+    },
+    {
+      "id": "S0136",
+      "t0_s": 1696.476,
+      "t1_s": 1696.961,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;warming",
+      "notes": "Rapid 244.2 deg/s standing head turn (0.000 deg chest delta) [Known: E717;E774]"
+    },
+    {
+      "id": "S0137",
+      "t0_s": 1696.961,
+      "t1_s": 1705.012,
+      "label": "walking",
+      "sub_tags": "warming;monitoring",
+      "notes": "Slow stepping into MONITORING @ 1704.205 s (5.06 m/s2 hop @ 1709 s follows) [Known: E717;E774]"
+    },
+    {
+      "id": "S0138",
+      "t0_s": 1705.012,
+      "t1_s": 1705.202,
+      "label": "wifi_dropout",
+      "sub_tags": "hip_stall",
+      "notes": "HIP 81.45 ms Wi-Fi stale burst (6 stale frames, 0.0000 deg slew) [Known: E717;E774;E775]"
+    },
+    {
+      "id": "S0139",
+      "t0_s": 1705.202,
+      "t1_s": 1733.081,
+      "label": "walking",
+      "sub_tags": "step;hop",
+      "notes": "Casual stepping (0.55 m/s) & 5.06 m/s2 mild bounce (CH->L_UA GREEN @ 1727.63 s) [Known: E717;E774]"
+    },
+    {
+      "id": "S0140",
+      "t0_s": 1733.081,
+      "t1_s": 1733.277,
+      "label": "wifi_dropout",
+      "sub_tags": "hip_stall",
+      "notes": "HIP 89.32 ms Wi-Fi stale burst (7 stale frames, 0.0000 deg slew) [Known: E717;E774]"
+    },
+    {
+      "id": "S0141",
+      "t0_s": 1733.277,
+      "t1_s": 1771.148,
+      "label": "walking",
+      "sub_tags": "step;hop;self_id_9t_lock",
+      "notes": "Stepping, 9T 8/8 LOCKED_GREEN @ 1735.64 s, & 8.74 m/s2 hop bout (1757.2..1760.3 s) [Known: E717;E774]"
+    },
+    {
+      "id": "S0142",
+      "t0_s": 1771.148,
+      "t1_s": 1774.674,
+      "label": "quiet_standing",
+      "sub_tags": "quiet;sideways_gaze",
+      "notes": "Calm upright stand gazing -33.5 deg left (0.000 deg in 9T/6T) [Known: E717;E776]"
+    },
+    {
+      "id": "S0143",
+      "t0_s": 1774.674,
+      "t1_s": 1774.854,
+      "label": "wifi_dropout",
+      "sub_tags": "lua_stall",
+      "notes": "LEFT_UPPER_ARM 75.23 ms Wi-Fi stale burst (4 stale frames, 0.0000 deg slew) [Known: E717;E776;E777]"
+    },
+    {
+      "id": "S0144",
+      "t0_s": 1774.854,
+      "t1_s": 1775.701,
+      "label": "quiet_standing",
+      "sub_tags": "quiet;sideways_gaze",
+      "notes": "Calm post-stall stand holding 0.000 deg excursion [Known: E717;E776]"
+    },
+    {
+      "id": "S0145",
+      "t0_s": 1775.701,
+      "t1_s": 1781.647,
+      "label": "walking",
+      "sub_tags": "step",
+      "notes": "Brief repositioning step (0.51 m/s) [Known: E717]"
+    },
+    {
+      "id": "S0146",
+      "t0_s": 1781.647,
+      "t1_s": 1801.464,
+      "label": "quiet_standing",
+      "sub_tags": "quiet;sideways_gaze;right_knee_flex",
+      "notes": "Sustained 19.8 s quiet stand gazing -45.9 d left with relaxed right knee (28 d; 0.000 deg in 9T/6T) [Known: E717;E778]"
+    },
+    {
+      "id": "S0147",
+      "t0_s": 1801.464,
+      "t1_s": 1803.257,
+      "label": "standing_weight_shift",
+      "sub_tags": "shift;sideways_gaze",
+      "notes": "Brief weight shift between quiet holds [Known: E717]"
+    },
+    {
+      "id": "S0148",
+      "t0_s": 1803.257,
+      "t1_s": 1807.743,
+      "label": "quiet_standing",
+      "sub_tags": "quiet;sideways_gaze;right_knee_flex",
+      "notes": "Calm 4.5 s quiet stand gazing -31.8 d left (knR=35 d, 0.000 deg in 9T/6T) [Known: E717;E779]"
+    },
+    {
+      "id": "S0149",
+      "t0_s": 1807.743,
+      "t1_s": 1880.871,
+      "label": "walking",
+      "sub_tags": "step;hop_peak",
+      "notes": "Active intermittent stepping (0.73 m/s) & session-peak 9.11 m/s2 vertical hop bout (1852.3..1859.7 s) [Known: E717;E780]"
+    },
+    {
+      "id": "S0150",
+      "t0_s": 1880.871,
+      "t1_s": 1884.212,
+      "label": "arm_circles_or_raises",
+      "sub_tags": "arm_raise",
+      "notes": "Standing bilateral arm raise (L=69.2 d, R=66.4 d) [Known: E717]"
+    },
+    {
+      "id": "S0151",
+      "t0_s": 1884.212,
+      "t1_s": 1887.187,
+      "label": "walking",
+      "sub_tags": "step",
+      "notes": "Casual stepping [Known: E717]"
+    },
+    {
+      "id": "S0152",
+      "t0_s": 1887.187,
+      "t1_s": 1887.371,
+      "label": "wifi_dropout",
+      "sub_tags": "waist_stall",
+      "notes": "WAIST 76.94 ms Wi-Fi stale burst (5 stale frames, 0.0000 deg slew) [Known: E717]"
+    },
+    {
+      "id": "S0153",
+      "t0_s": 1887.371,
+      "t1_s": 1895.877,
+      "label": "walking",
+      "sub_tags": "step",
+      "notes": "Active stepping (0.76 m/s) [Known: E717]"
+    },
+    {
+      "id": "S0154",
+      "t0_s": 1895.877,
+      "t1_s": 1896.059,
+      "label": "wifi_dropout",
+      "sub_tags": "hip_stall",
+      "notes": "HIP 77.70 ms Wi-Fi stale burst (4 stale frames, 0.0000 deg slew) [Known: E717]"
+    },
+    {
+      "id": "S0155",
+      "t0_s": 1896.059,
+      "t1_s": 1901.5,
+      "label": "standing_weight_shift",
+      "sub_tags": "hop;talk",
+      "notes": "Standing hops (4.72 m/s2) & talk shift [Known: E717]"
+    },
+    {
+      "id": "S0156",
+      "t0_s": 1901.5,
+      "t1_s": 1938.341,
+      "label": "walking",
+      "sub_tags": "step;hop",
+      "notes": "Continued room stepping (0.66 m/s) & mild bounces (4.55 m/s2) [Known: E717]"
+    },
+    {
+      "id": "S0157",
+      "t0_s": 1938.341,
+      "t1_s": 1942.203,
+      "label": "arm_circles_or_raises",
+      "sub_tags": "arm_raise",
+      "notes": "Bilateral arm raise above shoulder level (L=89.4 d, R=79.4 d) [Known: E717]"
+    },
+    {
+      "id": "S0158",
+      "t0_s": 1942.203,
+      "t1_s": 1943.968,
+      "label": "standing_weight_shift",
+      "sub_tags": "settle",
+      "notes": "Post-raise settle step into quiet stand [Known: E717]"
+    },
+    {
+      "id": "S0159",
+      "t0_s": 1943.968,
+      "t1_s": 1946.911,
+      "label": "quiet_standing",
+      "sub_tags": "quiet;sideways_gaze",
+      "notes": "Calm 2.9 s upright stand gazing -30.0 d left (<= 0.004 deg) [Known: E717;E781]"
+    },
+    {
+      "id": "S0160",
+      "t0_s": 1946.911,
+      "t1_s": 1949.35,
+      "label": "arm_circles_or_raises",
+      "sub_tags": "arm_raise",
+      "notes": "Second bilateral standing arm raise (L=82.4 d, R=70.0 d) [Known: E717]"
+    },
+    {
+      "id": "S0161",
+      "t0_s": 1949.35,
+      "t1_s": 1951.807,
+      "label": "walking",
+      "sub_tags": "step_fast",
+      "notes": "Brisk forward step (1.11 m/s) into bend [Known: E717;E782]"
+    },
+    {
+      "id": "S0162",
+      "t0_s": 1951.807,
+      "t1_s": 1953.479,
+      "label": "deep_bend",
+      "sub_tags": "bend",
+      "notes": "Forward standing bend (25.5 deg chest tilt, 11.9 deg spine flex) [Known: E717;E782;E783]"
+    },
+    {
+      "id": "S0163",
+      "t0_s": 1953.479,
+      "t1_s": 1975.397,
+      "label": "walking",
+      "sub_tags": "step_fast",
+      "notes": "Active stepping (0.64..1.39 m/s peak walk @ 1974.5 s) & calm talk pause (1968..1973 s) [Known: E717;E782]"
+    },
+    {
+      "id": "S0164",
+      "t0_s": 1975.397,
+      "t1_s": 1977.304,
+      "label": "deep_bend",
+      "sub_tags": "bend",
+      "notes": "Sustained forward-right bend onset (37.3 deg chest tilt, +32 d lateral) [Known: E717;E784]"
+    },
+    {
+      "id": "S0165",
+      "t0_s": 1977.304,
+      "t1_s": 1977.487,
+      "label": "wifi_dropout",
+      "sub_tags": "lth_stall",
+      "notes": "LEFT_UPPER_LEG 77.37 ms Wi-Fi stale burst (5 stale frames) mid-bend (0.0004 deg slew) [Known: E717;E784;E785]"
+    },
+    {
+      "id": "S0166",
+      "t0_s": 1977.487,
+      "t1_s": 1981.017,
+      "label": "deep_bend",
+      "sub_tags": "bend",
+      "notes": "Recovering upright from forward-right standing bend [Known: E717;E784]"
+    },
+    {
+      "id": "S0167",
+      "t0_s": 1981.017,
+      "t1_s": 1985.404,
+      "label": "quiet_standing",
+      "sub_tags": "quiet",
+      "notes": "Calm upright standing hold (0.000 deg in 9T/6T) prior to HIP stall [Known: E717;E786]"
+    },
+    {
+      "id": "S0168",
+      "t0_s": 1985.404,
+      "t1_s": 1985.659,
+      "label": "wifi_dropout",
+      "sub_tags": "hip_stall",
+      "notes": "HIP 145.42 ms Wi-Fi stale burst (16 stale frames, 0.0000 deg slew) [Known: E717;E786;E787]"
+    },
+    {
+      "id": "S0169",
+      "t0_s": 1985.659,
+      "t1_s": 1986.508,
+      "label": "quiet_standing",
+      "sub_tags": "quiet",
+      "notes": "Post-stall quiet stand holding 0.000 deg excursion [Known: E717;E786]"
+    },
+    {
+      "id": "S0170",
+      "t0_s": 1986.508,
+      "t1_s": 1994.781,
+      "label": "deep_bend",
+      "sub_tags": "bend;paused_posture",
+      "notes": "Deep sustained standing bend (46.1 deg chest, 27.8 d spine flex, PAUSED_POSTURE @ 1989.77 s) [Known: E717;E788]"
+    },
+    {
+      "id": "S0171",
+      "t0_s": 1994.781,
+      "t1_s": 2002.694,
+      "label": "walking",
+      "sub_tags": "step_fast",
+      "notes": "Fast return steps (1.17 m/s) between bends [Known: E717]"
+    },
+    {
+      "id": "S0172",
+      "t0_s": 2002.694,
+      "t1_s": 2008.525,
+      "label": "deep_bend",
+      "sub_tags": "bend;paused_posture",
+      "notes": "Second deep standing bend (42.7 deg chest, 24.3 d spine flex, PAUSED_POSTURE @ 2007.61 s) [Known: E717;E789]"
+    },
+    {
+      "id": "S0173",
+      "t0_s": 2008.525,
+      "t1_s": 2011.472,
+      "label": "walking",
+      "sub_tags": "step_fast",
+      "notes": "Brisk steps out of bend (1.16 m/s) [Known: E717]"
+    },
+    {
+      "id": "S0174",
+      "t0_s": 2011.472,
+      "t1_s": 2015.46,
+      "label": "quiet_standing",
+      "sub_tags": "quiet;sideways_gaze",
+      "notes": "Quiet stand looking -50.8 d left (<= 0.134 deg in D6) [Known: E717]"
+    },
+    {
+      "id": "S0175",
+      "t0_s": 2015.46,
+      "t1_s": 2018.641,
+      "label": "walking",
+      "sub_tags": "step",
+      "notes": "Short repositioning step (0.67 m/s) [Known: E717]"
+    },
+    {
+      "id": "S0176",
+      "t0_s": 2018.641,
+      "t1_s": 2028.53,
+      "label": "quiet_standing",
+      "sub_tags": "quiet;sideways_gaze",
+      "notes": "Sustained 9.9 s quiet stand gazing -53.6 d sideways left (<= 0.088 deg in 9T/6T) [Known: E717;E790]"
+    },
+    {
+      "id": "S0177",
+      "t0_s": 2028.53,
+      "t1_s": 2064.737,
+      "label": "walking",
+      "sub_tags": "step;hop",
+      "notes": "Active walking (1.00 m/s) & 8.94 m/s2 vertical hop bout (2045.3..2048.0 s) [Known: E717;E791]"
+    },
+    {
+      "id": "S0178",
+      "t0_s": 2064.737,
+      "t1_s": 2064.933,
+      "label": "wifi_dropout",
+      "sub_tags": "hip_stall",
+      "notes": "HIP 88.31 ms Wi-Fi stale burst (6 stale frames, <= 0.0015 deg slew) [Known: E717;E791;E792]"
+    },
+    {
+      "id": "S0179",
+      "t0_s": 2064.933,
+      "t1_s": 2082.683,
+      "label": "walking",
+      "sub_tags": "step;hop",
+      "notes": "Stepping & 5.12 m/s2 bounce (2078.4..2080.4 s) into rapid turn [Known: E717;E791]"
+    },
+    {
+      "id": "S0180",
+      "t0_s": 2082.683,
+      "t1_s": 2083.358,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn",
+      "notes": "Sharp 349.9 deg/s standing horizontal head turn (125.9 d span, 0.000 deg chest delta) [Known: E717;E793]"
+    },
+    {
+      "id": "S0181",
+      "t0_s": 2083.358,
+      "t1_s": 2084.677,
+      "label": "standing_weight_shift",
+      "sub_tags": "settle",
+      "notes": "Post-turn upright settle [Known: E717]"
+    },
+    {
+      "id": "S0182",
+      "t0_s": 2084.677,
+      "t1_s": 2088.131,
+      "label": "quiet_standing",
+      "sub_tags": "quiet;correcting",
+      "notes": "Calm quiet stand during CORRECTING gazing -28.5 d left (0.000 deg in 9T/6T) [Known: E717;E794]"
+    },
+    {
+      "id": "S0183",
+      "t0_s": 2088.131,
+      "t1_s": 2109.726,
+      "label": "walking",
+      "sub_tags": "step",
+      "notes": "Room walking (0.70 m/s) [Known: E717]"
+    },
+    {
+      "id": "S0184",
+      "t0_s": 2109.726,
+      "t1_s": 2111.905,
+      "label": "arm_circles_or_raises",
+      "sub_tags": "arm_raise",
+      "notes": "Right-arm raise gesture (R=60.4 d) [Known: E717]"
+    },
+    {
+      "id": "S0185",
+      "t0_s": 2111.905,
+      "t1_s": 2146.921,
+      "label": "walking",
+      "sub_tags": "step",
+      "notes": "Sustained room walking (0.82 m/s) [Known: E717]"
+    },
+    {
+      "id": "S0186",
+      "t0_s": 2146.921,
+      "t1_s": 2147.426,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn",
+      "notes": "Sharp 313.2 deg/s standing head turn (0.000 deg chest delta) [Known: E717;E795]"
+    },
+    {
+      "id": "S0187",
+      "t0_s": 2147.426,
+      "t1_s": 2150.528,
+      "label": "walking",
+      "sub_tags": "step",
+      "notes": "Continued walking (0.65 m/s) [Known: E717]"
+    },
+    {
+      "id": "S0188",
+      "t0_s": 2150.528,
+      "t1_s": 2152.441,
+      "label": "arm_circles_or_raises",
+      "sub_tags": "arm_raise",
+      "notes": "Right-arm gesture while stepping (R=66.6 d) [Known: E717]"
+    },
+    {
+      "id": "S0189",
+      "t0_s": 2152.441,
+      "t1_s": 2157.056,
+      "label": "walking",
+      "sub_tags": "step",
+      "notes": "Walking approaching overhead cheer pose [Known: E717]"
+    },
+    {
+      "id": "S0190",
+      "t0_s": 2157.056,
+      "t1_s": 2159.986,
+      "label": "arm_circles_or_raises",
+      "sub_tags": "arm_raise_overhead",
+      "notes": "Raising both arms overhead (L=142.6 d, R=143.1 d) [Known: E717]"
+    },
+    {
+      "id": "S0191",
+      "t0_s": 2159.986,
+      "t1_s": 2163.393,
+      "label": "deep_bend",
+      "sub_tags": "back_lean;arm_raise_overhead",
+      "notes": "Standing 19.4 deg back lean with overhead arms (142.6/143.1 d, 28.0 deg spine flex) [Known: E717;E796]"
+    },
+    {
+      "id": "S0192",
+      "t0_s": 2163.393,
+      "t1_s": 2168.259,
+      "label": "walking",
+      "sub_tags": "step",
+      "notes": "Walking (0.61 m/s) [Known: E717]"
+    },
+    {
+      "id": "S0193",
+      "t0_s": 2168.259,
+      "t1_s": 2168.461,
+      "label": "wifi_dropout",
+      "sub_tags": "hip_stall",
+      "notes": "HIP 96.26 ms Wi-Fi stale burst (8 stale frames, <= 0.0006 deg slew) [Known: E717;E797]"
+    },
+    {
+      "id": "S0194",
+      "t0_s": 2168.461,
+      "t1_s": 2185.375,
+      "label": "walking",
+      "sub_tags": "step",
+      "notes": "Active room walking approaching Reset #6 (0.58 m/s) [Known: E717]"
+    },
+    {
+      "id": "S0195",
+      "t0_s": 2185.375,
+      "t1_s": 2188.698,
+      "label": "standing_weight_shift",
+      "sub_tags": "pre_reset;reset_yaw",
+      "notes": "Calm pre-Reset #6 stance & TapDetection rc=5->6 (2187.484 s; 9T MAE 5.73->4.49 d, 0 harmed) [Known: E717;E798]"
+    },
+    {
+      "id": "S0196",
+      "t0_s": 2188.698,
+      "t1_s": 2189.189,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;warming",
+      "notes": "Post-Reset #6 229.5 deg/s standing head turn (0.000 deg chest delta) [Known: E717]"
+    },
+    {
+      "id": "S0197",
+      "t0_s": 2189.189,
+      "t1_s": 2198.82,
+      "label": "walking",
+      "sub_tags": "post_reset;warming",
+      "notes": "Post-Reset #6 WARMING room walk (0.60 m/s) [Known: E717;E799]"
+    },
+    {
+      "id": "S0198",
+      "t0_s": 2198.82,
+      "t1_s": 2202.816,
+      "label": "arm_circles_or_raises",
+      "sub_tags": "arm_raise;warming",
+      "notes": "Bilateral asymmetrical arm raise (L=113.3 d, R=60.8 d) while walking [Known: E717;E799]"
+    },
+    {
+      "id": "S0199",
+      "t0_s": 2202.816,
+      "t1_s": 2206.762,
+      "label": "walking",
+      "sub_tags": "warming",
+      "notes": "Walk into MONITORING @ 2208.493 s [Known: E717;E799]"
+    },
+    {
+      "id": "S0200",
+      "t0_s": 2206.762,
+      "t1_s": 2207.207,
+      "label": "rapid_head_turns",
+      "sub_tags": "head_turn;warming",
+      "notes": "Rapid 237.4 deg/s standing head turn (0.000 deg chest delta) [Known: E717;E799]"
+    },
+    {
+      "id": "S0201",
+      "t0_s": 2207.207,
+      "t1_s": 2241.106,
+      "label": "walking",
+      "sub_tags": "step",
+      "notes": "Active room walk prior to final reset sequence (0.77 m/s) [Known: E717;E799]"
+    },
+    {
+      "id": "S0202",
+      "t0_s": 2241.106,
+      "t1_s": 2243.787,
+      "label": "quiet_standing",
+      "sub_tags": "quiet;pre_reset",
+      "notes": "Pre-Reset #7 calm standing hold (0.000 deg in 9T/6T) [Known: E717;E800]"
+    },
+    {
+      "id": "S0203",
+      "t0_s": 2243.787,
+      "t1_s": 2243.987,
+      "label": "wifi_dropout",
+      "sub_tags": "rsh_stall",
+      "notes": "RIGHT_LOWER_LEG 91.23 ms Wi-Fi stale burst (7 stale frames, 0.0000 deg slew) [Known: E717;E800;E801]"
+    },
+    {
+      "id": "S0204",
+      "t0_s": 2243.987,
+      "t1_s": 2247.5,
+      "label": "quiet_standing",
+      "sub_tags": "quiet;reset_yaw;warming",
+      "notes": "TapDetection rc=6->7 (2245.640 s; 9T zeroMAE 1.55 d, CHEST double-tap 19.6 m/s2) & post-reset settle [Known: E717;E800;E802]"
+    },
+    {
+      "id": "S0205",
+      "t0_s": 2247.5,
+      "t1_s": 2251.3,
+      "label": "walking",
+      "sub_tags": "end_walk_fwd_1",
+      "notes": "Final forward walk leg #1 (1.78 m fwd, peak +0.69 m/s) [Known: E717;E803]"
+    },
+    {
+      "id": "S0206",
+      "t0_s": 2251.3,
+      "t1_s": 2256.0,
+      "label": "walking",
+      "sub_tags": "end_walk_bwd_2",
+      "notes": "Final backward return walk leg #2 (2.25 m bwd, peak -0.61 m/s) [Known: E717;E803]"
+    },
+    {
+      "id": "S0207",
+      "t0_s": 2256.0,
+      "t1_s": 2265.0,
+      "label": "walking",
+      "sub_tags": "end_walk_curve_3",
+      "notes": "Curved room walk loop leg #3 (0.75 m/s, 3.78 m/s2) [Known: E717;E803]"
+    },
+    {
+      "id": "S0208",
+      "t0_s": 2265.0,
+      "t1_s": 2270.6,
+      "label": "walking",
+      "sub_tags": "end_walk_fwd_bwd_4",
+      "notes": "Second forward/backward walk leg #4 (1.28 m fwd / 1.32 m bwd, 0.65 m/s) [Known: E717;E803]"
+    },
+    {
+      "id": "S0209",
+      "t0_s": 2270.6,
+      "t1_s": 2272.932,
+      "label": "standing_weight_shift",
+      "sub_tags": "pre_ski;hop",
+      "notes": "Centering into Ski Pose spot with 4.43 m/s2 step settle (2272.0 s) [Known: E717]"
+    },
+    {
+      "id": "S0210",
+      "t0_s": 2272.932,
+      "t1_s": 2273.262,
+      "label": "crouch",
+      "sub_tags": "ski_pose;crouch_entry",
+      "notes": "Final Ski Pose descent entry (64.8 deg chest, FloorDamper arming) [Known: E717;E804;E805;E806;E807]"
+    },
+    {
+      "id": "S0211",
+      "t0_s": 2273.262,
+      "t1_s": 2273.4,
+      "label": "hmd_freeze_glitch",
+      "sub_tags": "hmd_freeze;ski_pose",
+      "notes": "HMD bit-freeze [2273.262, 2273.389] (22 frames, 0.127 s) -> 8.80 cm jump at 2273.394..2273.400 s mid-Ski Pose (0 recenters) [Known: E717;E804;E805;E806;E807]"
+    },
+    {
+      "id": "S0212",
+      "t0_s": 2273.4,
+      "t1_s": 2276.392,
+      "label": "crouch",
+      "sub_tags": "ski_pose;floor_rise;arm_raise",
+      "notes": "Final Ski Pose peak & rise (64.8 deg chest, minY=1.127 m 0.66*stand, kn=79/73 d, arm=90.6/88.4 d, PAUSED_POSTURE @ 2274.996 s, FloorDamper 0.2714->1.000) [Known: E717;E804;E805;E806;E807]"
+    },
+    {
+      "id": "S0213",
+      "t0_s": 2276.392,
+      "t1_s": 2279.624,
+      "label": "standing_weight_shift",
+      "sub_tags": "post_ski_recover",
+      "notes": "Upright recovery out of Ski Pose (FloorDamper -> 1.000 @ 2277.66 s) & gaze shift to -46.9 d left [Known: E717;E806]"
+    },
+    {
+      "id": "S0214",
+      "t0_s": 2279.624,
+      "t1_s": 2287.53,
+      "label": "quiet_standing",
+      "sub_tags": "quiet;sideways_gaze;eof",
+      "notes": "Final calm stand gazing -46.9 d left (knR=26 d, 0.000 deg excursion) until VRChat crash EOF [Known: E717;E808]"
+    }
+  ]
+}

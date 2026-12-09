@@ -38,9 +38,10 @@ from shark_py.shark.auto_heading_recovery import (
     ahr_bump_eq_epoch_njit, ahr_finish_cycle_njit, ahr_finish_cycle_yc_njit, ahr_prepare_cycle_njit,
 )
 from shark_py.shark.bg_reference_estimator import (
-    BG_PI_PUBLISH_AT_NS, BG_PU_VALID,
+    BG_PI_ARM_MASK, BG_PI_PUBLISH_AT_NS, BG_PI_SOLVE_SEQ, BG_PU_VALID,
     BG_SF_SNAP_ARM_PSI_L, BG_SF_SNAP_ARM_PSI_R,
     BG_SU_SNAP_ARM_ANCHORED_L, BG_SU_SNAP_ARM_ANCHORED_R, BG_SU_SNAP_ARM_STATE_VALID,
+    OBS_UNOBSERVABLE,
     bgref_advance_publish_njit, bgref_invalidate_pending_njit,
     bgref_set_frozen_online_strap_njit,
     bgref_snapshot_for_solve_njit, bgref_solve_window_njit, bgref_solve_window_yc_njit,
@@ -691,6 +692,11 @@ def _run_compiled_loop(
     prev_swap_i0 = 0
     cur_swap_active = False
     ever_swap = False
+    last_bg_pub_seq = 0
+    bg_pub_seq_count = 0
+    bg_body_pub_count = 0
+    bg_arm_pub_l = 0
+    bg_arm_pub_r = 0
 
     def _clear_swap_alert() -> None:
         nonlocal cur_swap_active
@@ -893,6 +899,21 @@ def _run_compiled_loop(
                 if bgref_advance_publish_njit(b.bg, now_ns):
                     arm_acquisition.publish(b.bg)
                     mgr.bg_ref._sync_result_from_pub(mgr.bg_ref.liveResult)
+                    pub_seq = int(b.bg.pub_i64[BG_PI_SOLVE_SEQ])
+                    if pub_seq != last_bg_pub_seq:
+                        last_bg_pub_seq = pub_seq
+                        bg_pub_seq_count += 1
+                        body_obs_mask = 0
+                        for _k in range(7):
+                            if int(b.bg.pub_obs[_k]) != OBS_UNOBSERVABLE:
+                                body_obs_mask |= (1 << _k)
+                        if (body_obs_mask & 0x7F) != 0:
+                            bg_body_pub_count += 1
+                        arm_mask = int(b.bg.pub_i64[BG_PI_ARM_MASK])
+                        if (arm_mask & 1) != 0:
+                            bg_arm_pub_l += 1
+                        if (arm_mask & 2) != 0:
+                            bg_arm_pub_r += 1
                 run_i64[RUN_I_BG_HAS_PENDING] = 0
                 prof.toc("bg_ref_join_wait")
 
@@ -1018,6 +1039,12 @@ def _run_compiled_loop(
     return {
         "b": b, "reset_evals": reset_evals, "psi_upd": psi_upd, "ever_swap": ever_swap,
         "rec_trig": rec_trig, "anomalies": anomalies, "slip_ev": slip_ev, "pol_ev": pol_ev,
+        "bg_pub_counts": {
+            "pub_seq_count": int(bg_pub_seq_count),
+            "body_pub": int(bg_body_pub_count),
+            "arm_pub_l": int(bg_arm_pub_l),
+            "arm_pub_r": int(bg_arm_pub_r),
+        },
     }
 
 
@@ -1158,6 +1185,15 @@ def run_etalon_replay(config: EtalonReplayConfig, *, profile: StageProfile | Non
             "max_applied_yaw_deg": _round_n(float(out.out_f64[OUT_F64_MAX_YAW_DEG]), 3),
             "mean_closure_drop_pct": 0.0,
         }
+        bg_json = _build_bg_json(bg_en, config.bg_ref_lag_s, config.bg_ref_latency_s, fin_s.backgroundReference)
+        bg_pc = loop_res["bg_pub_counts"]
+        bg_ref_publish_counts = {
+            "solves_completed": int(bg_json.get("solves_completed", 0)),
+            "pub_seq_count": int(bg_pc["pub_seq_count"]),
+            "body_pub": int(bg_pc["body_pub"]),
+            "arm_pub_l": int(bg_pc["arm_pub_l"]),
+            "arm_pub_r": int(bg_pc["arm_pub_r"]),
+        }
         root: dict[str, Any] = {
             "recording": sb_path.name, "slimebin_path": str(sb_path.resolve()), "server_version": config.server_version,
             "shark_enabled": bool(shark_en),
@@ -1172,7 +1208,8 @@ def run_etalon_replay(config: EtalonReplayConfig, *, profile: StageProfile | Non
             "session_shift": {"shift_detected": bool(_ga(fin_s.sessionShift, "shift_detected", "shiftDetected", default=False)), "ever_detected": bool(out.out_u8[OUT_U8_EVER_SHIFT] != 0)},
             "live_swap": {"active": bool(fin_s.liveSwap.active), "ever_active": bool(out.out_u8[OUT_U8_EVER_SWAP] != 0), "primary_label": fin_s.liveSwap.primaryLabel},
             "leg_tweaks": {"enabled": lt_en, "final_standing_active": bool(skel.leg_tweaks.is_standing_active) if skel.leg_tweaks else False, "final_standing_blend": _round_n(float(skel.leg_tweaks.standing_blend) if skel.leg_tweaks else 0.0, 3)},
-            "background_reference": _build_bg_json(bg_en, config.bg_ref_lag_s, config.bg_ref_latency_s, fin_s.backgroundReference),
+            "background_reference": bg_json,
+            "bg_ref_publish_counts": bg_ref_publish_counts,
             "accel_polarity": {
                 "enabled": bool(mgr.accel_polarity.enabled),
                 "pol_ops": [int(x) for x in loop_res["b"].ap.pol_op.tolist()],
@@ -1186,7 +1223,7 @@ def run_etalon_replay(config: EtalonReplayConfig, *, profile: StageProfile | Non
         sp_path = Path(config.dump_status_json_path) if config.dump_status_json_path else (Path(f"{config.dump_live_pose_path}.status.json") if config.dump_live_pose_path else None)
         if sp_path is not None:
             sp_path.parent.mkdir(parents=True, exist_ok=True)
-            sp_path.write_text(json.dumps({**{k: root[k] for k in ("recording", "layout", "stride", "n_frames_replayed", "duration_s", "server_version", "shark_enabled", "capture_server_version", "summary", "strap_self_id", "online_mounting", "seated_drift", "high_disturbance", "session_shift", "live_swap", "leg_tweaks", "background_reference", "accel_polarity", "resets", "automount_windows")}, "schema_version": 2}, separators=(",", ":"), allow_nan=False), encoding="utf-8")
+            sp_path.write_text(json.dumps({**{k: root[k] for k in ("recording", "layout", "stride", "n_frames_replayed", "duration_s", "server_version", "shark_enabled", "capture_server_version", "summary", "strap_self_id", "online_mounting", "seated_drift", "high_disturbance", "session_shift", "live_swap", "leg_tweaks", "background_reference", "bg_ref_publish_counts", "accel_polarity", "resets", "automount_windows")}, "schema_version": 2}, separators=(",", ":"), allow_nan=False), encoding="utf-8")
         if config.out_json_path is not None:
             op = Path(config.out_json_path); op.parent.mkdir(parents=True, exist_ok=True)
             op.write_text(json.dumps(root, indent=2, allow_nan=False), encoding="utf-8")
@@ -1514,6 +1551,15 @@ def run_ref_seeded_replay(config: RefSeededReplayConfig, *, profile: StageProfil
         prof.stop_wall()
         n_out = int(out.out_i64[OUT_I64_N_REPLAYED])
         t0_err = float(out.out_f64[OUT_F64_T0_MAX_ERR_DEG])
+        bg_json = _build_bg_json(bg_en, config.bg_ref_lag_s, config.bg_ref_latency_s, _cm(mgr.bg_ref, ("get_snapshot", "getSnapshot")))
+        bg_pc = loop_res["bg_pub_counts"]
+        bg_ref_publish_counts = {
+            "solves_completed": int(bg_json.get("solves_completed", 0)),
+            "pub_seq_count": int(bg_pc["pub_seq_count"]),
+            "body_pub": int(bg_pc["body_pub"]),
+            "arm_pub_l": int(bg_pc["arm_pub_l"]),
+            "arm_pub_r": int(bg_pc["arm_pub_r"]),
+        }
         sidecar = {
             "schema_version": 2, "runner": "RefSeededReplayRunner", "recording": sb_path.name,
             "layout": layout, "f_start": f_start, "f_end": f_last, "n_frames_replayed": n_out,
@@ -1521,7 +1567,8 @@ def run_ref_seeded_replay(config: RefSeededReplayConfig, *, profile: StageProfil
             "psi_updates_midclip": int(loop_res["psi_upd"]), "server_version": config.server_version,
             "shark_enabled": bool(shark_en),
             "capture_server_version": str(meta.get("serverVersion", "unknown")) if isinstance(meta, Mapping) else "unknown",
-            "background_reference": _build_bg_json(bg_en, config.bg_ref_lag_s, config.bg_ref_latency_s, _cm(mgr.bg_ref, ("get_snapshot", "getSnapshot"))),
+            "background_reference": bg_json,
+            "bg_ref_publish_counts": bg_ref_publish_counts,
             "accel_polarity": {
                 "enabled": bool(mgr.accel_polarity.enabled),
                 "pol_ops": [int(x) for x in loop_res["b"].ap.pol_op.tolist()],

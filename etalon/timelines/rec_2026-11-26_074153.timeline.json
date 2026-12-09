@@ -1,0 +1,71 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-11-26_074153.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "n_frames": 48872,
+  "duration_s": 301.935,
+  "effective_hz": 161.863,
+  "dropped_frames": 0,
+  "server_version": "ab444368",
+  "resets": [
+    {
+      "t_s": 236.931,
+      "rc_old": 0,
+      "rc_new": 1,
+      "type": "mounting",
+      "source": "PhysicsProportionsV2"
+    }
+  ],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "artifact_windows": [],
+  "ground_truth_windows": [
+    {
+      "id": "074153_calib",
+      "t0_s": 0.0,
+      "t1_s": 211.2,
+      "kind": "proportions_calibration",
+      "slots": "all",
+      "notes": "Verified clean_group proportions calibration slice (baseline_shark_v1_calib.json)."
+    },
+    {
+      "id": "post_r1_walk",
+      "t0_s": 260.0,
+      "t1_s": 301.935,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "Post-proportions-apply upright walk."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S01_proportions_calib",
+      "t0_s": 0.0,
+      "t1_s": 211.2,
+      "label": "proportions_calibration",
+      "notes": "Verified clean_group PhysicsProportionsV2 calibration slice (baseline_shark_v1_calib.json 074153_calib, floor_off=-3.44 cm, mounting=9/9)."
+    },
+    {
+      "id": "S02_pre_apply_stand",
+      "t0_s": 211.2,
+      "t1_s": 236.931,
+      "label": "quiet_standing_pre_apply",
+      "notes": "Quiet upright standing (hmdY 1.54..1.58 m, spd med 0.01 m/s) prior to PhysicsProportionsV2 mounting reset R1 at 236.931 s."
+    },
+    {
+      "id": "S03_post_r1_stand",
+      "t0_s": 236.931,
+      "t1_s": 260.0,
+      "label": "post_reset_stand",
+      "notes": "Post-R1 upright stand settling (hmdY 1.52..1.60 m)."
+    },
+    {
+      "id": "S04_post_r1_walk",
+      "t0_s": 260.0,
+      "t1_s": 301.935,
+      "label": "post_reset_walk",
+      "notes": "Post-R1 upright room walk (spd p95 0.67 m/s) to recording end."
+    }
+  ]
+}
