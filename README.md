@@ -1,7 +1,5 @@
 # SHARK - State-space Heading, Alignment & Rigid Kinematics (`alpha/v1`)
 
-The compiled Python Replay Viewer defaults to three replay threads. On Windows the full `023041` and `065729` recordings took 55.27 s and 55.67 s. One-thread and three-thread output was byte-identical on each. All 28 Spark captures ran in 181.98 s. The remaining frozen-baseline regression is a one-frame difference in a passive warning count. [Verification results](progress.md) and [known differences](BACKLOG.md).
-
 ## References
 
 SHARK is built using publicly available scientific research, open-source projects, and open information on the internet alongside our own original system design and engineering ideas. All shipped runtime dependencies and training weights are open and commercial-safe (zero proprietary or paid code, and zero non-commercial `NC` / `NC-ND` datasets or weights).
@@ -229,3 +227,36 @@ The Java replay tools require JDK 17. Standalone plotting and research tools hav
 - `OnlineStrapSelfID` -> `OnlineTrackerPositionEstimator` (`OnlineTrackerPositionEstimator.kt`, `OnlineTrackerPositionEstimatorTest.kt`).
 - `LivePoseDisagreementGuard` -> `HighDisturbanceTrackerFilter` (`HighDisturbanceTrackerFilter.kt`, `HighDisturbanceTrackerFilterTest.kt`).
 - Historical logs in `progress.md` / `DEVELOPMENT_STORY.md` and backward-compatible YAML/JSON keys (`savedStrapOffsets`, `strapAdaptationEnabled`, `poseDisagreementGuardEnabled`, `strapSelfId`, `poseDisagreementGuard`, `strap_self_id`) retain their original names for existing saved configs and baseline compatibility.
+
+---
+
+## Building & Running Live VR Server (`SlimeVR-Server`, `alpha/v1`) on Linux
+
+Note that this repository (`SHARK`) is the Python research, replay viewer, and verification workbench. To compile and run the live SlimeVR server with SHARK on Linux, build the companion server fork ([nikki-uwu/SlimeVR-Server](https://github.com/nikki-uwu/SlimeVR-Server/tree/alpha/v1), branch `alpha/v1`):
+
+### Prerequisites
+- **Git**
+- **JDK 17** (Temurin / OpenJDK 17 - verify `java -version` shows 17, not 21+)
+- **Node.js 20+** and **pnpm** (`corepack enable` or `npm install -g pnpm`)
+
+### Build & Run
+```bash
+git clone --recursive -b alpha/v1 https://github.com/nikki-uwu/SlimeVR-Server.git
+cd SlimeVR-Server
+
+# 1. Build the server JAR -> server/desktop/build/libs/slimevr.jar
+./gradlew :server:desktop:shadowJar
+
+# 2. Install & build the Electron GUI
+pnpm install
+pnpm run update-solarxr
+pnpm run build
+
+# 3. Launch GUI + server (or package via: cd gui && pnpm run package:build)
+pnpm run gui
+```
+
+### Linux Tips
+- Keep SlimeVR tracker **Filtering = OFF (`none / 0%`)** so SHARK receives phase-locked sensor streams.
+- **NVIDIA + Wayland (drivers >= 580):** If Electron opens a blank window on Wayland, launch with `ELECTRON_OZONE_PLATFORM_HINT=x11 pnpm run gui`.
+- **Headless server only:** `java -Xmx128M -jar server/desktop/build/libs/slimevr.jar run`
