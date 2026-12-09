@@ -1112,5 +1112,20 @@ Eyeball inspection of Contain (`062454` at `414.75 s`) plus a 29-clip corpus sca
   - **CMU SIL & Python-vs-Java Parity:** **`27/27`** CMU `120 Hz` SIL PASS (`100.00%`, `0.000 deg`, `0.000 mm`); **`29/29`** parity pytests PASS.
   - **DGX Spark `39/39` `ref_v4_2` Java Gate & Re-Frozen Baselines:** **`34 IMPROVED / 316 UNCHANGED / 32 TRADE-OFF`** (`KPI-2` `5 IMPROVED / 0 REGRESSED`, `f_pull_hold_app_deg` corpus max `10.611 -> 9.002 deg` [`-1.609 deg`] across 21 clips, `unexplained_causal_yaw 1213 -> 1210` [`-3`], `c0_live_flip -4`, `c0_step_err -8`, `0` NaN, `0` lockups, `0.000568 mm` live / `0.000000 mm` ref stretch). Re-frozen `etalon/baseline_shark_v1.json` (`3,421,345` B, SHA-256 `7a05fcd1...f7d6`, `387/387 UNCHANGED` self-diff, `has_regression = false`, `max_abs_delta = 0.0`) and `etalon/baseline_shark_v1_calib.json` (`50,060` B, SHA-256 `18958303...2a49`).
 
+### 2026-12-09 CET - Offline Reference `ref_v4_3` Continuity Rebuild (`56/56` Spark + Windows Mirror) & Re-Frozen `baseline_shark_v1.json`
+
+- **Scope (`SHARK a71e707` + `467a49f`, `REF_ALGO_VERSION = "ref_v4_3"`, `ref_algo_hash = 224af55e7e3f364e5a3601ec5b0311674c8807acd67fbf05435476c4fcbff812`):**
+  - Upgraded `tools/offline_pose_reconstructor.py` and `tools/offline_attachment.py` to full-3D software-reset continuity in a unified raw-IMU gauge (eliminating per-`rc` `L_native` Pitch/Roll slouch staircases across Full/Yaw/Mounting/Proportions resets while keeping `fit_torso_tilt=False` and per-tracker physical break loosening).
+  - Added canonical per-user proportion profiles in `etalon/user_proportions.json` (`nikki`, `user1`, `user2`, with POSIX cross-OS drive guard in `_identify_recording_user` at `467a49f`), `#4` Empirical-Bayes Hill sparse-walk leg flash shrinkage, `6T` absent-arm `yaw_drift_deg == 0.0` / `m_ref_deg == 0.0` zeroing, and cross-`bo` `KPI-11` `liveMaxStretch` rigidity measurement against live's own median bone lengths in `tools/compare_live_vs_reference.py` / `tools/run_ref_spike_gate.py`.
+- **`56/56` DGX Spark Rebuild & Atomic Windows Mirror (`SHA-256` Verified):**
+  - Rebuilt all `56/56` `sessions_highrate/` `.ref.npz` caches on DGX Spark (`961.4 s` RAM-gated LPT rebuild, `min_MemAvail = 21.51 GB`, `:8002 HTTP 200` untouched): `56/56` verified (`42.522 GiB`, `0` NaN/Inf, `0.000000 mm` max ref stretch, `56/56` `canonical_user:nikki`, `56/56` instant `ref_cache_lookup.py` HITs).
+  - Atomically mirrored all `56/56` `.ref.npz` (`42.522 GiB`) from Spark to Windows (`285.1 s` at `152.7 MB/s`): **`56/56` SHA-256 EXACT MATCH** on Windows disk (`5.3 s`) and **`56/56` instant Windows `ref_cache_lookup.py` HITs** (`1.36 s`).
+- **Re-Frozen `39/39` `etalon/baseline_shark_v1.json` Against `SlimeVR-Server @ 216e31df9` (`dist/slimevr.jar` SHA-256 `351acf81...714e`):**
+  - Full `39/39` Spark continuous 11-KPI gate (`7,496,225` frames / `13.13 hr`, `39/39` instant `ref_v4_3` cache HITs in `2.07 s`, `265.98 s` scan): `0` live/ref NaN, `0` unexplained lockups, `maxLiveStretch = 0.000568 mm < 0.01 mm`, `maxRefStretch = 0.000000 mm`, `unexplainedCausalYaw = 1182`, `unexplainedTop1 = 2`.
+  - Froze `etalon/baseline_shark_v1.json` (`1,905,478` B, SHA-256 `5fd636ae54a0c3c9623df0f63248160ab3be4d5f70fa64717df828349de9d838`).
+  - Live Spark `--diff-baseline etalon/baseline_shark_v1.json` self-diff (`39/39` HITs in `0.35 s`): **`387/387 UNCHANGED`**, `has_regression = false`, `max_abs_delta = 0.0`.
+  - Windows 1-clip Java parity check (`062454`, `208,599` frames, instant HIT `1.62 s`): **`119/119 UNCHANGED`**, `max_abs_delta = 0.0` (byte-exact Windows == Spark parity on `ref_v4_3`).
+
+
 
 
