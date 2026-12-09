@@ -1123,11 +1123,12 @@ def _identify_recording_user(
 
     rel_parts: tuple[str, ...] | None = None
     if is_abs_any:
-        try:
-            rel = p.resolve().relative_to(PROJ_ROOT.resolve())
-            rel_parts = rel.parent.parts
-        except Exception:
-            rel_parts = None
+        if p.is_absolute():
+            try:
+                rel = p.resolve().relative_to(PROJ_ROOT.resolve())
+                rel_parts = rel.parent.parts
+            except Exception:
+                rel_parts = None
     else:
         rel_parts = p.parent.parts
 
