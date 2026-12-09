@@ -9,7 +9,6 @@ import dev.slimevr.tracking.processor.HumanPoseManager;
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets;
 import dev.slimevr.tracking.processor.config.SkeletonConfigToggles;
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine;
-import dev.slimevr.tracking.processor.ik.AutoHeadingOriKotlinNet;
 import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery;
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator;
 import dev.slimevr.tracking.processor.ik.ContinuousMountingCalibrator;
@@ -2614,7 +2613,7 @@ public final class EtalonReplayRunner {
                         //    + OnlineTrackerPositionEstimator + AutoHeadingRecovery + OnlineMounting + BgRef
                         if (!curPause && !stab) {
                             frontEndBus.updateFromSkeleton(skel, nowNs);
-                            postureState.updateFromSkeleton(skel, nowNs, ah.isHmdOffHeadLatest$core(), frontEndBus);
+                            postureState.updateFromSkeleton(skel, nowNs, (Boolean) null, frontEndBus);
                             if (polActive) {
                                 int polChangedMask = polMon.ingestDirect(
                                     nowNs, pHmd3, qHmd4, frontEndBus.getHmdFresh(),

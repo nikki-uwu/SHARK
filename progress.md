@@ -1140,6 +1140,21 @@ Eyeball inspection of Contain (`062454` at `414.75 s`) plus a 29-clip corpus sca
   - Field & targeted gates: **`10/10`** `user1`/`user2`, `085001` **`0.000000/0.000000`**, `001619` **`0.000000e+00`**.
   - 3-shard fresh `Model: "pro"` PR review + hunk re-review: **`APPROVE` (`0 P0 / 0 P1 / 0 P2`)**.
 
+### 2026-12-09 CET - `HG1_8_B` Revert (`e4634c5`), Direct Lego Tier A Kotlin Port (`SlimeVR-Server 802ab0509`) & Re-Frozen `baseline_shark_v1.json`
+
+- **Clean `SHARK` Revert (`e4634c5`):** Reverted `05a6d9b` (`HG1_8_B` super-1g arm HMM diffusion) after a 3-commit bisect on `062454` proved `q_hg1 = 8.0` broke cross-bin HMM smoothing and starved `G8` (`L_Arm` published solves `26/86 -> 0/86`, `R_Arm` flat `-10.6 deg` for `198 s`, `+315 s` bent-elbow calibration delay).
+- **`SlimeVR-Server origin/alpha/v1 @ 802ab0509` (1-to-1 Kotlin Port of `SHARK 9149fd2` Direct Lego Tier A):**
+  - Retired `AutoHeadingOriKotlinNet.kt` and `server/core/src/main/resources/ik/auto_heading_ori_weights.bin` (`-2.513 MiB`), compacted `ringGaze5` (`25 s`), and unified pure-physics `SVF4` + `w_strap` + Polish A `scz` zero-bleed while keeping `AutoHeading-Worker` for off-pose-thread SVF4 solves.
+  - Moved `hmdOffHead` onto acyclic `PostureAndStandingState` (read independently of `ah_on` across `OTPE`, `AnalyticalSmoothSpine`, `OnlineMountingEstimator`, `LegTweaks`), added `ringLock #2` early `lastHmdOffHead` abort before `inCalWindow`, added `OTPE.snapshotEdgeMinEigIfNotSlip` JMM snapshotting, fixed Live Bugs #1/#2, and replaced `O_24` with `4-op R_z` `TrackerAccelPolarityMonitor` (`0.60 s` HMD HPF warmup + `< 1e-20` FTZ).
+  - Staged stamped `SlimeVR-Server/dist/slimevr.jar` (`27,063,161` B / `25.81 MiB`, SHA-256 `2941600f9fee95f5b42057e58a66a829da827b41327b73d9152910d7204050ba`, `GIT_COMMIT_HASH = 802ab050`, `ik/auto_heading_ori_weights.bin` ABSENT, `BackgroundReferenceEstimator.class` PRESENT).
+- **Verification & Tooling Parity:**
+  - Sharded fresh `Model: "pro"` PR review + fresh hunk re-reviews: **`APPROVE` (`0 P0 / 0 P1 / 0 P2`)**.
+  - Tier 3 Gradle + JUnit: **`944/945`** PASS (`0` fail); Tier 2 standalone 50k soak: **`15.193 / 16.684 us/tick`**; `BatchHeapLimit128MTest`: **`2/2`** PASS.
+  - `--calib-eval`: **`21/21`** real + **`15/15`** synth + **`5/5`** ballast (**`1.07 MB < 6.0 MB`**); CMU `120 Hz` SIL: **`27/27`** PASS; 5-clip flagship parity verified.
+  - DGX Spark `39/39` `ref_v4_3` continuous 11-KPI gate (`7,496,225` frames / `13.13 hr`): Java **`200.46 s`** vs Python **`256.61 s`** with **`0/39 > 0.5 deg`** Java == Python parity (max `0.0483 / 0.2448 deg`), `0` NaN, `0` unexplained lockups, `0.000533 mm` live / `0.000000 mm` ref stretch.
+  - Re-froze `etalon/baseline_shark_v1.json` (`1,958,821` B, SHA-256 `cfadec7af6175666cc6963ea71c3202c62f8d88dd9829af79919c560e984bc84`; local self-diff **`387/387 UNCHANGED`**, `max_abs_delta = 0.0`).
+  - Updated `tools/shark_replay_viewer.py` (`DEFAULT_JAR` fix), `tools/sync_to_spark.py`, `tools/EtalonReplayRunner.java`, and `tools/RefSeededReplayRunner.java` for Tier A parity.
+
 
 
 

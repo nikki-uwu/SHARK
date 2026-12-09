@@ -484,17 +484,17 @@ def handle_status(req):
 
     jar_path = ROOT / "dist" / "slimevr.jar"
     if jar_path.is_file():
-        has_weights = False
+        has_shark = False
         try:
             with zipfile.ZipFile(jar_path, "r") as zf:
-                zf.getinfo("ik/auto_heading_ori_weights.bin")
-                has_weights = True
+                zf.getinfo("dev/slimevr/tracking/processor/ik/BackgroundReferenceEstimator.class")
+                has_shark = True
         except Exception:
-            has_weights = False
+            has_shark = False
         w_note = (
-            "embedded TinyOri weights OK"
-            if has_weights
-            else "MISSING ik/auto_heading_ori_weights.bin"
+            "SHARK IK classes OK"
+            if has_shark
+            else "MISSING SHARK IK classes"
         )
         lines.append(
             f"SlimeVR JAR: {jar_path.stat().st_size / (1024 ** 2):.2f} MB ({w_note}, {jar_path})"
@@ -929,10 +929,10 @@ def collect_local_manifest(include_full: bool) -> dict[str, dict[str, Any]]:
         raise FileNotFoundError(f"Missing SlimeVR jar: {DEFAULT_JAR}")
     try:
         with zipfile.ZipFile(DEFAULT_JAR, "r") as zf:
-            zf.getinfo("ik/auto_heading_ori_weights.bin")
+            zf.getinfo("dev/slimevr/tracking/processor/ik/BackgroundReferenceEstimator.class")
     except (OSError, KeyError, zipfile.BadZipFile) as exc:
         raise FileNotFoundError(
-            f"SlimeVR jar is missing embedded ik/auto_heading_ori_weights.bin: {DEFAULT_JAR}"
+            f"SlimeVR jar is missing SHARK IK classes (BackgroundReferenceEstimator.class): {DEFAULT_JAR}"
         ) from exc
     jar_st = DEFAULT_JAR.stat()
     items["dist/slimevr.jar"] = {

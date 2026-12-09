@@ -1249,7 +1249,7 @@ public final class RefSeededReplayRunner {
                     // 2. FrontEndSignalBus + PostureAndStandingState + TrackerAccelPolarityMonitor + Online estimators + BgRef
                     if (!curPause && !stab) {
                         frontEndBus.updateFromSkeleton(skel, nowNs);
-                        postureState.updateFromSkeleton(skel, nowNs, ah.isHmdOffHeadLatest$core(), frontEndBus);
+                        postureState.updateFromSkeleton(skel, nowNs, (Boolean) null, frontEndBus);
                         if (polActive) {
                             int polChangedMask = polMon.ingestDirect(
                                 nowNs, pHmd3, qHmd4, frontEndBus.getHmdFresh(),

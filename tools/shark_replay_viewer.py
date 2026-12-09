@@ -224,7 +224,10 @@ AVATAR_GLB_PATH = AVATAR_DIR / "nikki_momoko.glb"
 AVATAR_INFO_PATH = AVATAR_DIR / "glb_info.json"
 
 DEFAULT_JDK_DIR = Path(r"E:\Development\SlimeVR\SlimeVR-Server\.tooling\jdk\jdk-17.0.21.1+2")
-DEFAULT_JAR = PROJ_ROOT / "dist" / "slimevr.jar"
+DEFAULT_SLIMEVR_DIR = PROJ_ROOT.parent / "SlimeVR-Server"
+_SIBLING_JAR = DEFAULT_SLIMEVR_DIR / "dist" / "slimevr.jar"
+_LOCAL_JAR = PROJ_ROOT / "dist" / "slimevr.jar"
+DEFAULT_JAR = _SIBLING_JAR if _SIBLING_JAR.is_file() else _LOCAL_JAR
 ETALON_RUNNER_JAVA = TOOLS_DIR / "EtalonReplayRunner.java"
 REF_SEEDED_RUNNER_JAVA = TOOLS_DIR / "RefSeededReplayRunner.java"
 OFFLINE_REF_SCRIPT = TOOLS_DIR / "offline_pose_reconstructor.py"
