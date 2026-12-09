@@ -399,6 +399,7 @@ def _blind_changes(x, G, g, tk, layout):
                 continue
             estimates = []
             gains = []
+            gains_const = []
             for fold in (0, 1):
                 train = np.arange(8) % 2 == fold
                 test = ~train
@@ -415,11 +416,25 @@ def _blind_changes(x, G, g, tk, layout):
                         np.einsum("mi,mij,mj->", pred, marginal[ii[test]], pred)
                         - 2 * np.sum(rhs[ii[test]] * pred)
                     )
+                # Also compare step against the constant (no-shift) null hypothesis so
+                # linear-ramp boundary extrapolation on quiet/excited transitions cannot
+                # trigger false splits when a constant strap fits equally well or better.
+                Ac = np.sum(marginal[ii[train]], axis=0)
+                bc = np.sum(rhs[ii[train]], axis=0)
+                ridge = 1.0 / 0.15**2
+                sol_c = np.linalg.solve(Ac + ridge * np.eye(3), bc + ridge * x[i, v])
+                pred_c = np.broadcast_to(sol_c, (int(np.sum(test)), 3))
+                cost_const = (
+                    np.einsum("mi,mij,mj->", pred_c, marginal[ii[test]], pred_c)
+                    - 2 * np.sum(rhs[ii[test]] * pred_c)
+                )
                 estimates.append(2 * sol[3:])
                 gains.append(costs[0] - costs[1])
+                gains_const.append(cost_const - costs[1])
             norms = np.linalg.norm(estimates, axis=1)
-            if min(gains) > 9 and min(norms) > 0.044 and np.dot(*estimates) > 0.80 * np.prod(norms):
-                candidates.append((min(gains), i))
+            min_gain = min(min(gains), min(gains_const))
+            if min_gain > 9 and min(norms) > 0.044 and np.dot(*estimates) > 0.80 * np.prod(norms):
+                candidates.append((min_gain, i))
         keep = []
         for score, i in sorted(candidates, reverse=True):
             if all(abs(tk[i] - tk[j]) >= 40 for j in keep):

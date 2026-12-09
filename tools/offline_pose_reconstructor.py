@@ -34,7 +34,7 @@ from typing import Any
 
 import numpy as np
 from scipy import linalg
-from scipy.interpolate import CubicSpline
+from scipy.interpolate import PchipInterpolator
 from scipy.spatial.transform import Rotation
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -71,7 +71,6 @@ from forensic_reconstruct import (  # noqa: E402
     huber_2d_yaw_align,
     project_so3,
     q_to_mat,
-    reconstruct_span,
     relative_rpy_deg,
     rot_y_mat,
     solve_strap_u,
@@ -90,7 +89,7 @@ from offline_attachment import (
 )
 from offline_knee_attachment import infer_knee_twists
 
-REF_ALGO_VERSION = "ref_v4_1"
+REF_ALGO_VERSION = "ref_v4_2"
 DEFAULT_CACHE_DIR = PROJ_ROOT / "processing_cache" / "ref_cache"
 
 # Full 18-bone/tracker output schema (zero SteamVR)
@@ -209,37 +208,36 @@ DEFAULT_DCS_PARAMS: dict[str, float] = {
 }
 
 
-def _source_hash() -> str:
-    """Compute SHA-256 of REF_ALGO_VERSION + permanent reference pipeline source files for cache versioning."""
+_REF_HASH_SOURCE_FILES: tuple[str, ...] = (
+    "offline_pose_reconstructor.py",
+    "forensic_reconstruct.py",
+    "read_highrate_rec.py",
+    "offline_attachment.py",
+    "offline_knee_attachment.py",
+)
+
+
+def _normalize_source_bytes(raw: bytes) -> bytes:
+    """Normalize CRLF and stray CR line endings to LF for cross-platform hash parity."""
+    if b"\r" not in raw:
+        return raw
+    return raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
+def _source_hash(tools_dir: Path | None = None) -> str:
+    """Compute LF-normalized SHA-256 of REF_ALGO_VERSION + permanent reference pipeline source files."""
+    base_dir = TOOLS_DIR if tools_dir is None else Path(tools_dir)
     h = hashlib.sha256()
     h.update(REF_ALGO_VERSION.encode("ascii"))
     h.update(b"\0")
-    h_algo = hashlib.sha256()
-    h_algo.update(REF_ALGO_VERSION.encode("ascii"))
-    h_algo.update(b"\0")
-    for fname in ("offline_pose_reconstructor.py", "forensic_reconstruct.py", "read_highrate_rec.py", "offline_attachment.py", "offline_knee_attachment.py"):
-        fpath = TOOLS_DIR / fname
+    for fname in _REF_HASH_SOURCE_FILES:
+        fpath = base_dir / fname
         if fpath.is_file():
-            raw = fpath.read_bytes()
+            raw = _normalize_source_bytes(fpath.read_bytes())
             h.update(fname.encode("ascii"))
             h.update(b"\0")
             h.update(raw)
             h.update(b"\0")
-            h_algo.update(fname.encode("ascii"))
-            h_algo.update(b"\0")
-            if fname == "offline_pose_reconstructor.py":
-                norm_lines = [
-                    ln for ln in raw.replace(b"\r\n", b"\n").splitlines(keepends=True)
-                    if not ln.startswith(b"DEFAULT_CACHE_DIR = ")
-                    and b"# [ref-hash-compat]" not in ln
-                ]
-                h_algo.update(b"".join(norm_lines))
-            else:
-                h_algo.update(raw.replace(b"\r\n", b"\n"))
-            h_algo.update(b"\0")
-    # Preserve verified d5a61c7b ref_v4_1 caches across pure DEFAULT_CACHE_DIR relocation (zero algo change). # [ref-hash-compat]
-    if h_algo.hexdigest() == "b3076e2c17b3d4206c29bfed0594ae7848e95228acc69c1302c38970c124c8a0":  # [ref-hash-compat]
-        return "d5a61c7b9620fac56dc9fcd9fa80496621b6576e52fffa8c5467152239051c35"  # [ref-hash-compat]
     return h.hexdigest()
 
 
@@ -350,7 +348,7 @@ def slerp_so3_gaps(t: np.ndarray, R: np.ndarray, valid: np.ndarray) -> np.ndarra
 
 
 def interpolate_stale_vec(t: np.ndarray, V: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    """Interpolate across non-fresh 3D vectors using CubicSpline with edge clamping."""
+    """Interpolate across non-fresh 3D vectors using PchipInterpolator with edge clamping."""
     if np.all(valid):
         return V.copy()
     idx_v = np.where(valid)[0]
@@ -359,9 +357,10 @@ def interpolate_stale_vec(t: np.ndarray, V: np.ndarray, valid: np.ndarray) -> np
     out = V.copy()
     try:
         if len(idx_v) >= 4:
-            cs = CubicSpline(t[idx_v], V[idx_v], axis=0, bc_type="natural", extrapolate=False)
+            cs = PchipInterpolator(t[idx_v], V[idx_v], axis=0, extrapolate=False)
             bad = ~valid
-            vals = np.where(np.isfinite(cs(t[bad])), cs(t[bad]), 0.0)
+            cs_bad = cs(t[bad])
+            vals = np.where(np.isfinite(cs_bad), cs_bad, 0.0)
             edge_l = t[bad] < t[idx_v[0]]
             edge_r = t[bad] > t[idx_v[-1]]
             if np.any(edge_l):
@@ -1532,6 +1531,7 @@ def _build_prep_slice(
     s1: int,
     R_slice: np.ndarray | None = None,
     a_slice: np.ndarray | None = None,
+    include_com: bool = True,
 ) -> dict[str, Any]:
     """Build a prepared span dict compatible with `forensic_reconstruct.reconstruct_span`."""
     t_abs = sess["t_abs"][s0:s1]
@@ -1553,13 +1553,15 @@ def _build_prep_slice(
 
     bo = sess["bo"]
     p_nk = ph + bo["headShift"] * rh[:, :, 2] - bo["neckLength"] * rh[:, :, 1]
-    stack_42 = np.concatenate([a_use.reshape(n, 27), R_use.reshape(n, 81), p_nk], axis=-1)
+    stack_42 = np.concatenate([a_use.reshape(n, 27), R_use.reshape(n, 81), p_nk, ph], axis=-1)
     filt_42 = zp_svf4(stack_42, t, fc_hz=4.2, gap_reset_s=0.15)
     a_f = filt_42[:, :27].reshape(n, 9, 3)
     r_f = filt_42[:, 27:108].reshape(n, 9, 3, 3)
     pnk_f = filt_42[:, 108:111]
+    ph_f = filt_42[:, 111:114]
     k_f = central_d2_nonuniform(r_f, t, gap_reset_s=0.15)
     ah_f = central_d2_nonuniform(pnk_f, t, gap_reset_s=0.15)
+    ah_hmd_f = central_d2_nonuniform(ph_f, t, gap_reset_s=0.15)
 
     tau40 = 1.0 / (2.0 * math.pi * 4.0)
     z_but = 0.7071067811865476
@@ -1568,15 +1570,20 @@ def _build_prep_slice(
     r_zp4 = project_so3(rot_f[:, :81].reshape(n, 9, 3, 3))
     r_hmd_zp4 = project_so3(rot_f[:, 81:90].reshape(n, 3, 3))
 
-    tau09 = 1.0 / (2.0 * math.pi * 0.90)
-    tau025 = 1.0 / (2.0 * math.pi * 0.25)
-    com_in = np.concatenate([pnk_f, a_use[:, 2], R_use[:, 2].reshape(n, 9)], axis=-1)
-    lp09 = zp_filtfilt_exact(com_in, t, tau09, zeta=z_but, gap_reset_s=0.15)
-    lp025 = zp_filtfilt_exact(com_in, t, tau025, zeta=z_but, gap_reset_s=0.15)
-    bp_com = lp09 - lp025
-    ah_com = central_d2_nonuniform(bp_com[:, 0:3], t, gap_reset_s=0.15)
-    a_com_ch = bp_com[:, 3:6]
-    k_com_ch = central_d2_nonuniform(bp_com[:, 6:15].reshape(n, 3, 3), t, gap_reset_s=0.15)
+    if include_com:
+        tau09 = 1.0 / (2.0 * math.pi * 0.90)
+        tau025 = 1.0 / (2.0 * math.pi * 0.25)
+        com_in = np.concatenate([pnk_f, a_use[:, 2], R_use[:, 2].reshape(n, 9)], axis=-1)
+        lp09 = zp_filtfilt_exact(com_in, t, tau09, zeta=z_but, gap_reset_s=0.15)
+        lp025 = zp_filtfilt_exact(com_in, t, tau025, zeta=z_but, gap_reset_s=0.15)
+        bp_com = lp09 - lp025
+        ah_com = central_d2_nonuniform(bp_com[:, 0:3], t, gap_reset_s=0.15)
+        a_com_ch = bp_com[:, 3:6]
+        k_com_ch = central_d2_nonuniform(bp_com[:, 6:15].reshape(n, 3, 3), t, gap_reset_s=0.15)
+    else:
+        ah_com = None
+        a_com_ch = None
+        k_com_ch = None
 
     dq_hmd = geodesic_deg(rh, np.concatenate([rh[0:1], rh[:-1]], axis=0))
     w_hmd = dq_hmd / dt
@@ -1607,6 +1614,7 @@ def _build_prep_slice(
         "r_f": r_f,
         "k_f": k_f,
         "ah_f": ah_f,
+        "ah_hmd_f": ah_hmd_f,
         "ah_com": ah_com,
         "a_com_ch": a_com_ch,
         "k_com_ch": k_com_ch,
@@ -5472,9 +5480,7 @@ def _reconstruct_span_pass2(
     # Exact physical PCB-frame angular acceleration operator K_pcb = d^2/dt^2(Ry(psi) @ r_raw)
     # mapped into Pass 2's refined L_base_p2 bone frame without differentiating L_base_p2(t).
     K_pcb = np.einsum("nkij,nklj->nkil", prep["k_f"], L_0_span)
-    K_com_pcb = np.einsum("nij,nlj->nil", prep["k_com_ch"], L_0_span[:, 2])
     K_p2 = np.einsum("nkij,nkjl->nkil", K_pcb, L_base_p2_span)
-    K_com_p2 = np.einsum("nij,njl->nil", K_com_pcb, L_base_p2_span[:, 2])
 
     w_clean_thr = 0.65
     body_cols = (0, 2, 3, 4, 5, 6) if prep.get("mode_6t", False) else (0, 1, 2, 3, 4, 5, 6)
@@ -5491,17 +5497,20 @@ def _reconstruct_span_pass2(
             u_e = u_dict[e]
             ap[:, e] = prep["a_f"][:, p] + np.einsum("nij,j->ni", K_p2[:, p], u_e[:3])
             ac[:, e] = prep["a_f"][:, c] + np.einsum("nij,j->ni", K_p2[:, c], u_e[3:])
-        ach = prep["a_f"][:, 2] + np.einsum("nij,j->ni", K_p2[:, 2], u_ch_vec)
-        ach_c = prep["a_com_ch"] + np.einsum("nij,j->ni", K_com_p2, u_ch_vec)
-        return ap, ac, ach, ach_c
+        a_rot_ch = np.einsum("nij,j->ni", K_p2[:, 2], u_ch_vec)
+        ach = prep["a_f"][:, 2] + a_rot_ch
+        return ap, ac, ach, a_rot_ch
 
-    def _extract_window_obs(ap_arr, ac_arr, ach_arr, ach_com_arr):
+    ah_hmd_f = prep.get("ah_hmd_f")
+
+    def _extract_window_obs(ap_arr, ac_arr, ach_arr, a_rot_ch_arr):
         d_net = np.zeros((M, 9), dtype=np.float64)
         inf_e = np.zeros((M, 9), dtype=np.float64)
         r_e = np.zeros((M, 9), dtype=np.float64)
         d_ch = np.zeros(M, dtype=np.float64)
         inf_ch = np.zeros(M, dtype=np.float64)
         r_ch = np.zeros(M, dtype=np.float64)
+        ch_rot_scale = np.ones(M, dtype=np.float64)
         up_frac = np.zeros(M, dtype=np.float64)
         sit_frac = np.zeros(M, dtype=np.float64)
         kneel_frac = np.zeros(M, dtype=np.float64)
@@ -5560,30 +5569,34 @@ def _reconstruct_span_pass2(
             calm = (prep["w_hmd"][m_act] <= 180.0) & (w_dcs_p1_span[m_act, 2] >= w_clean_thr)
             m_ch = m_act[calm]
             if len(m_ch) >= 10:
+                # Use full-band 4.2 Hz zp_svf4 HMD->CHEST without double-counting the
+                # [0.25, 0.90] Hz d_com sub-band (whose 2x weighting + solo branch
+                # over-trusted standing head-roll / upper-spine sway). Scale only the
+                # unary HMD->CHEST anchor precision smoothly by dimensionless
+                # rotational-lever dominance so cervical/thoracic flexion error during
+                # rotational sway inflates unary Chest variance without dropping body edges.
                 dch, ich, rch = huber_2d_yaw_align(
                     prep["ah_f"][m_ch, 0], prep["ah_f"][m_ch, 2],
                     ach_arr[m_ch, 0], ach_arr[m_ch, 2],
                     fs_scale=fs_scale,
                 )
-                dcom, icom, rcom = huber_2d_yaw_align(
-                    prep["ah_com"][m_ch, 0], prep["ah_com"][m_ch, 2],
-                    ach_com_arr[m_ch, 0], ach_com_arr[m_ch, 2],
-                    delta=0.15, mag_thresh=0.10, fs_scale=fs_scale,
-                )
-                eff_d, eff_i, eff_r = dch, ich, rch
-                if icom >= 15.0 and rcom >= 0.90:
-                    wl = 2.0 * icom
-                    if ich >= 0.5 * min_edge_info:
-                        diff_deg = abs(float(wrap_deg((dcom - dch) * RAD2DEG)))
-                        if diff_deg <= 12.0:
-                            eff_d = float(wrap_rad(dch + (wl / (ich + wl)) * wrap_rad(dcom - dch)))
-                            eff_i = ich + wl
-                    elif rcom >= 0.94 and icom >= 25.0:
-                        eff_d, eff_i, eff_r = dcom, wl, rcom
-                d_ch[m] = eff_d
-                inf_ch[m] = eff_i
-                r_ch[m] = eff_r
-        return d_net, inf_e, r_e, d_ch, inf_ch, r_ch, up_frac, sit_frac, kneel_frac, lie_frac, win_act
+                ac_f_e = float(np.sqrt(np.mean(prep["a_f"][m_ch, 2, 0] ** 2 + prep["a_f"][m_ch, 2, 2] ** 2)))
+                ku_f_e = float(np.sqrt(np.mean(a_rot_ch_arr[m_ch, 0] ** 2 + a_rot_ch_arr[m_ch, 2] ** 2)))
+                rho_ch = ku_f_e / max(ac_f_e, 1e-4)
+                rho_hd = 0.0
+                if ah_hmd_f is not None:
+                    ah_f_e = float(np.sqrt(np.mean(prep["ah_f"][m_ch, 0] ** 2 + prep["ah_f"][m_ch, 2] ** 2)))
+                    hrot_e = float(np.sqrt(np.mean(
+                        (prep["ah_f"][m_ch, 0] - ah_hmd_f[m_ch, 0]) ** 2
+                        + (prep["ah_f"][m_ch, 2] - ah_hmd_f[m_ch, 2]) ** 2
+                    )))
+                    rho_hd = hrot_e / max(ah_f_e, 1e-4)
+                rho_rot2 = rho_ch * rho_ch + rho_hd * rho_hd
+                ch_rot_scale[m] = 1.0 / (1.0 + (rho_rot2 / 0.45) ** 2)
+                d_ch[m] = dch
+                inf_ch[m] = ich
+                r_ch[m] = rch
+        return d_net, inf_e, r_e, d_ch, inf_ch, r_ch, ch_rot_scale, up_frac, sit_frac, kneel_frac, lie_frac, win_act
 
     q_act_var = (q_active_deg_sqrt_s * DEG2RAD) ** 2
     q_dead_var = (q_dead_deg_sqrt_s * DEG2RAD) ** 2
@@ -5644,16 +5657,21 @@ def _reconstruct_span_pass2(
 
     # Pass 0: Unaligned regularized u_0 on clean frames -> coarse FB yaw alignment
     u_raw_0, u_ch_0, _ = solve_strap_u(prep["a_f"], K_p2, prep["ah_f"], dt, mask_u, th_align_rad=None)
-    ap0, ac0, ach0, ach0_c = _compute_joint_accel(u_raw_0, u_ch_0)
-    d0, ie0, re0, dch0, ich0, rch0, _, _, _, _, wa0 = _extract_window_obs(ap0, ac0, ach0, ach0_c)
+    ap0, ac0, ach0, arot0 = _compute_joint_accel(u_raw_0, u_ch_0)
+    d0, ie0, re0, dch0, ich0, rch0, chsc0, _, _, _, _, wa0 = _extract_window_obs(ap0, ac0, ach0, arot0)
     th0_g = np.zeros((M, 9), dtype=np.float64)
     L0_g = np.zeros((M, 9, 9), dtype=np.float64)
     for m in range(M):
         if wa0[m]:
-            th0_g[m], L0_g[m], _, _ = _solve_spatial_fg(
+            th_m0, L_m0, _, _ = _solve_spatial_fg(
                 d0[m], ie0[m], re0[m], dch0[m], ich0[m], rch0[m],
                 overlap_div=overlap_div, cal_arm_locked=cal_arm_ok, min_edge_info=min_edge_info,
             )
+            if chsc0[m] < 1.0 and L_m0[2, 2] > 0.0:
+                unary_ch0 = float(np.sum(L_m0[2, :]))
+                if unary_ch0 > 0.0:
+                    L_m0[2, 2] -= unary_ch0 * (1.0 - chsc0[m])
+            th0_g[m], L0_g[m] = th_m0, L_m0
     mu_f0, L_f0, _, _, mu_bp0, L_bp0 = _run_fb(_build_q_steps(wa0), th0_g, L0_g, wa0)
     th_pre_g, _ = _fuse_fb_smooth_chain(mu_f0, L_f0, mu_bp0, L_bp0)
     th_pre_full = wrap_rad(np.column_stack([np.interp(t, t_g, np.unwrap(th_pre_g[:, k])) for k in range(9)]))
@@ -5662,11 +5680,11 @@ def _reconstruct_span_pass2(
     u_full, u_ch_full, u_eigs = solve_strap_u(
         prep["a_f"], K_p2, prep["ah_f"], dt, mask_u, th_align_rad=th_pre_full
     )
-    ap_all, ac_all, ac_ch_all, ac_ch_com = _compute_joint_accel(u_full, u_ch_full)
+    ap_all, ac_all, ac_ch_all, arot_ch_all = _compute_joint_accel(u_full, u_ch_full)
     (
-        d_net_g, inf_e_g, r_e_g, d_ch_g, inf_ch_g, r_ch_g,
+        d_net_g, inf_e_g, r_e_g, d_ch_g, inf_ch_g, r_ch_g, ch_rot_scale_g,
         up_frac_g, sit_frac_g, kneel_frac_g, lie_frac_g, win_active,
-    ) = _extract_window_obs(ap_all, ac_all, ac_ch_all, ac_ch_com)
+    ) = _extract_window_obs(ap_all, ac_all, ac_ch_all, arot_ch_all)
 
     theta_loc_g = np.zeros((M, 9), dtype=np.float64)
     L_loc_g = np.zeros((M, 9, 9), dtype=np.float64)
@@ -5680,6 +5698,10 @@ def _reconstruct_span_pass2(
                 cal_arm_locked=cal_arm_ok,
                 min_edge_info=min_edge_info,
             )
+            if ch_rot_scale_g[m] < 1.0 and L_m[2, 2] > 0.0:
+                unary_ch = float(np.sum(L_m[2, :]))
+                if unary_ch > 0.0:
+                    L_m[2, 2] -= unary_ch * (1.0 - ch_rot_scale_g[m])
             theta_loc_g[m] = th_m
             L_loc_g[m] = L_m
             obs_local_node[m] = nok_m
@@ -6276,15 +6298,24 @@ def reconstruct_reference(
     sub_spans: list[dict[str, Any]] = []
     base_strap_shift_events: list[dict[str, Any]] = []
 
+    L_0_pass1 = sess["L_mount"].copy()
+    if mode_6t:
+        L_0_pass1[:, 1] = L_0_pass1[:, 0]
+    for k_arm in (7, 8):
+        if not slot_present[k_arm]:
+            L_0_pass1[:, k_arm] = L_0_pass1[:, 2]
+
     for rcm in sess["rc_segments"]:
         s0, s1 = rcm["s0"], rcm["s1"]
         is_reset_anchor = rcm["reset_type"] in ("mounting", "full", "yaw")
         start_sig_rc = WIDE_RESET_PRIOR_SIGMA_DEG if is_reset_anchor else 120.0
-        prep_rc = _build_prep_slice(sess, s0, s1)
-        rec_rc = reconstruct_span(
+        prep_rc = _build_prep_slice(sess, s0, s1, include_com=False)
+        rec_rc = _reconstruct_span_pass2(
             prep_rc,
+            L_0_pass1[s0:s1],
+            L_0_pass1[s0:s1],
+            np.ones((s1 - s0, 9), dtype=np.float64),
             anchor_start=is_reset_anchor,
-            use_cal_debias=False,
             start_prior_sigma_deg=start_sig_rc,
         )
         # V4.1: Bypass the legacy global 9-tracker Stage 1 _detect_strap_shift_splits
@@ -6429,7 +6460,7 @@ def reconstruct_reference(
             tl_y = r_zp[:, 3, 1, 1]
             tr_y = r_zp[:, 4, 1, 1]
             sh_max = np.maximum(r_zp[:, 5, 1, 1], r_zp[:, 6, 1, 1])
-            ref_sy = float(pst["stand_hmd_y"][0]) if np.any(pst["is_upright_obs"]) else global_stand_hmd_y
+            ref_sy = float(pst["stand_hmd_y"][0]) if np.any(pst["is_upright_obs"] & (~bad_global[s0:s1])) else global_stand_hmd_y
             drop_m = ref_sy - prep_s["ph"][:, 1]
             hmd_rel_g = prep_s["ph"][:, 1] / max(ref_sy, 0.8)
             propped_lie = (
@@ -6445,7 +6476,7 @@ def reconstruct_reference(
             p_sit[s0:s1] = sit_s
             p_kn[s0:s1] = kneel_s
             p_lie[s0:s1] = lie_s
-            if np.any(up_s):
+            if np.any(up_s & (~bad_global[s0:s1])):
                 sh_y = float(pst["stand_hmd_y"][0])
 
             obs_st = rec_s["obs_state"]
@@ -7332,9 +7363,12 @@ _FLOAT64_CACHE_KEYS = frozenset({
 
 
 def _save_reference_npz(cache_file: Path, ref: dict[str, Any], bin_path: Path, strict_bo: bool) -> None:
+    from ref_cache_lookup import compute_input_content_sig
+
     cache_file.parent.mkdir(parents=True, exist_ok=True)
     meta_blob = {k: ref[k] for k in _JSON_META_KEYS}
     meta_blob["input_sig"] = _input_signature(bin_path)
+    meta_blob["input_content_sig"] = compute_input_content_sig(bin_path)
     meta_blob["use_meta_bo_strict"] = bool(strict_bo)
 
     payload: dict[str, Any] = {
@@ -7374,7 +7408,9 @@ def _try_load_reference_npz(cache_file: Path, bin_path: Path, expected_hash: str
                 return None
             if bool(meta_blob.get("use_meta_bo_strict", False)) != bool(strict_bo):
                 return None
-            if meta_blob.get("input_sig") != _input_signature(bin_path):
+            from ref_cache_lookup import ref_meta_matches_input
+
+            if not ref_meta_matches_input(cache_file, meta_blob, bin_path):
                 return None
             ref: dict[str, Any] = {k: meta_blob[k] for k in _JSON_META_KEYS}
             for k in _ARRAY_KEYS:
@@ -7415,11 +7451,21 @@ def load_or_build_reference(
     cur_hash = compute_ref_algo_hash()
 
     if not force_rebuild:
-        cached = _try_load_reference_npz(cache_file, bin_path, cur_hash, use_meta_bo_strict, attachment_events, detect_strap_shifts)
+        from ref_cache_lookup import resolve_existing_reference_cache_path
+
+        resolved = resolve_existing_reference_cache_path(
+            bin_path,
+            cache_dir,
+            attachment_events=attachment_events,
+            detect_strap_shifts=detect_strap_shifts,
+            use_meta_bo_strict=use_meta_bo_strict,
+        )
+        load_target = resolved if resolved is not None else cache_file
+        cached = _try_load_reference_npz(load_target, bin_path, cur_hash, use_meta_bo_strict, attachment_events, detect_strap_shifts)
         if cached is not None:
             if verbose:
                 print(
-                    f"[OfflineRef] Cache HIT ({cache_file.name}, hash={cur_hash[:12]}, "
+                    f"[OfflineRef] Cache HIT ({load_target.name}, hash={cur_hash[:12]}, "
                     f"maxStretch={cached['max_bone_stretch_mm']:.6f} mm)"
                 )
             return cached

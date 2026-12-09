@@ -175,7 +175,7 @@ def _build_synthetic_session(
 
 class TestOfflineRefV32(unittest.TestCase):
     def test_version_and_meta_keys(self) -> None:
-        self.assertEqual(opr.REF_ALGO_VERSION, "ref_v4_1")
+        self.assertEqual(opr.REF_ALGO_VERSION, "ref_v4_2")
         self.assertIn("attachment_diagnostics", opr._JSON_META_KEYS)
         self.assertIn("accel_polarity_faults", opr._JSON_META_KEYS)
         self.assertEqual(len(O24_MATS), 24)

@@ -635,7 +635,7 @@ def test_v41_pass2_outer_feedback_loop_and_inspector_npz_roundtrip():
     ref = off.reconstruct_reference(sess, detect_strap_shifts=False, verbose=False, attachment_events=[])
 
     # Core V4.1 invariants
-    assert ref["ref_algo_version"] == "ref_v4_1"
+    assert ref["ref_algo_version"] == "ref_v4_2"
     assert float(ref["max_bone_stretch_mm"]) < 1e-4
     np.testing.assert_array_equal(ref["obs_mount"][:, 7:9], 0.0)
     assert np.all(np.isfinite(ref["R_meas_aligned"]))
@@ -673,7 +673,7 @@ def test_v41_pass2_outer_feedback_loop_and_inspector_npz_roundtrip():
     # Verify insp_summary_json locked schema
     summ = json.loads(ref["insp_summary_json"])
     assert summ["version"] == 1
-    assert summ["ref_algo_version"] == "ref_v4_1"
+    assert summ["ref_algo_version"] == "ref_v4_2"
     assert summ["has_pass2"] is True
     assert summ["bone_names"] == ["Hip", "Waist", "Chest", "L_Thigh", "R_Thigh", "L_Shin", "R_Shin", "L_Arm", "R_Arm"]
     assert summ["edge_names"] == [

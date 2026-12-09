@@ -1634,9 +1634,12 @@ def classify_posture(prep: dict[str, Any]) -> dict[str, np.ndarray]:
     sh_l_y = r[:, 5, 1, 1]
     sh_r_y = r[:, 6, 1, 1]
 
-    upright_leg = (chest_y > 0.72) & (th_l_y > 0.70) & (th_r_y > 0.70) & (sh_l_y > 0.70) & (sh_r_y > 0.70)
+    ok_g = ~np.asarray(prep.get("bad_global", np.zeros(n, dtype=bool)), dtype=bool)
+    upright_leg = ok_g & (chest_y > 0.72) & (th_l_y > 0.70) & (th_r_y > 0.70) & (sh_l_y > 0.70) & (sh_r_y > 0.70)
     if np.sum(upright_leg) >= 20:
         stand_y = float(np.percentile(ph[upright_leg, 1], 80))
+    elif np.any(ok_g):
+        stand_y = float(np.percentile(ph[ok_g, 1], 95))
     else:
         stand_y = float(np.percentile(ph[:, 1], 95))
     hmd_rel = ph[:, 1] / max(stand_y, 0.8)
