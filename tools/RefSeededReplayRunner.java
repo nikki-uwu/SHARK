@@ -80,6 +80,8 @@ public final class RefSeededReplayRunner {
     private static final int N_IMUS = 9;
     private static final int N_MOUNT_SLOTS = 7;
     private static final int TOTAL_EDGE_SLOTS = 9;
+    private static final int HR_FLAG_PAUSE_TRACKING = 1 << 25;
+    private static final double RAD_TO_DEG = 180.0 / Math.PI;
 
     private static final String[] IMU_NAMES = {
         "HIP", "WAIST", "CHEST",
@@ -411,11 +413,27 @@ public final class RefSeededReplayRunner {
         bb.putFloat(off + 8, p.getZ());
     }
 
+    private static boolean copyActiveOmYawCompRad7(OnlineMountingEstimator onlineMounting, double[] dst7) {
+        boolean any = false;
+        boolean enabled = onlineMounting.getEnabled();
+        for (int k = 0; k < N_MOUNT_SLOTS; k++) {
+            double v = enabled ? (double) onlineMounting.getYawCompRad(k) : 0.0;
+            if (Double.isFinite(v) && Math.abs(v) > 1e-9) {
+                dst7[k] = v;
+                any = true;
+            } else {
+                dst7[k] = 0.0;
+            }
+        }
+        return any;
+    }
+
     private static void seedOnlineFromReference(
         HumanSkeleton skel,
         OnlineTrackerPositionEstimator strap,
         OnlineMountingEstimator onlineMounting,
         AutoHeadingRecovery ah,
+        BackgroundReferenceEstimator bgRef,
         AnalyticalSmoothSpine spine,
         boolean isSixTracker,
         double[] yawDriftDeg,
@@ -529,6 +547,10 @@ public final class RefSeededReplayRunner {
         // 3. AutoHeadingRecovery: exact appliedYawDeg & targetSafeDeg = yaw_drift_deg(f_start),
         //    calibrated standing height, calLocked=true (0.0 baseline post-reset), elapsed past cal window.
         ah.clearBackgroundDelta();
+        ah.setCalibratedMountingMode(true);
+        if (bgRef != null) {
+            bgRef.setCalibratedMountingMode(true);
+        }
         ah.setAppliedYawDegForTest$core(yawDriftDeg);
         ah.setTargetSafeDegForTest$core(yawDriftDeg);
         getField(AutoHeadingRecovery.class, "yStandM").setDouble(ah, standHmdY);
@@ -758,8 +780,13 @@ public final class RefSeededReplayRunner {
         //    fallbackTrackersOverride so BackgroundReferenceEstimator consumes live controllers.
         Map<SkeletonConfigOffsets, Float> offsetsMap = buildOffsetsMap(metaNode);
         boolean hasNativeMeta = metaNode != null && metaNode.has("nativeDevices") && metaNode.get("nativeDevices").isArray();
-        boolean metaLHandConn = hasNativeMeta ? isHandConnectedInMeta(metaNode, "LEFT_HAND", 1) : anyLHandConn;
-        boolean metaRHandConn = hasNativeMeta ? isHandConnectedInMeta(metaNode, "RIGHT_HAND", 2) : anyRHandConn;
+        boolean headDiscInMeta = hasNativeMeta && !isHandConnectedInMeta(metaNode, "HEAD", 0);
+        boolean metaLHandConn = hasNativeMeta
+            ? (isHandConnectedInMeta(metaNode, "LEFT_HAND", 1) || (headDiscInMeta && anyLHandConn))
+            : anyLHandConn;
+        boolean metaRHandConn = hasNativeMeta
+            ? (isHandConnectedInMeta(metaNode, "RIGHT_HAND", 2) || (headDiscInMeta && anyRHandConn))
+            : anyRHandConn;
 
         Tracker headTracker = makeTracker(0, "HEAD", TrackerPosition.HEAD, true, false, true);
         Tracker lHandTracker = anyLHandConn
@@ -864,7 +891,7 @@ public final class RefSeededReplayRunner {
 
         // Seed exact Reference state BEFORE first frame (NO onYawReset wipe!)
         seedOnlineFromReference(
-            skel, strap, onlineMounting, ah, spine, isSixTracker,
+            skel, strap, onlineMounting, ah, bgRef, spine, isSixTracker,
             yawDriftDeg, uHatRef9x6, uMinEig9, uChVec3, mRefDeg9,
             standHmdY, isUprightStart, spineWSm, spineFloorGain
         );
@@ -893,6 +920,10 @@ public final class RefSeededReplayRunner {
         ByteBuffer dumpBb = ByteBuffer.wrap(dumpFrameBuf).order(ByteOrder.LITTLE_ENDIAN);
         double[][] tmpUEdges8 = new double[OnlineTrackerPositionEstimator.NUM_EDGES][6];
         double[] tmpEdgeMinEig9 = new double[TOTAL_EDGE_SLOTS];
+        double[] tmpOtpeGreenMinEig9 = new double[TOTAL_EDGE_SLOTS];
+        double[] tmpOmYcRad7 = new double[N_MOUNT_SLOTS];
+        boolean bgRefHasOmYc = false;
+        boolean curPause = false;
         float[] tmpMountDeg7 = new float[N_MOUNT_SLOTS];
         double[] tmpHdW9 = new double[N_IMUS];
         double[] tmpSvfInfo9 = new double[N_IMUS];
@@ -956,9 +987,6 @@ public final class RefSeededReplayRunner {
                     double tS = (nowNs - t0Ns) * 1e-9;
                     double dtS = (nFramesOut == 1) ? 0.0 : Math.max(0.0, tS - lastTS);
                     lastTS = tS;
-                    if (legTweaksEnabled && dtS > 0.0 && dtS < 0.25) {
-                        skel.getLegTweaks().setStepDtOverrideForTest((float) dtS);
-                    }
 
                     int flags = bb.getInt(base + 16);
                     int rc = bb.getInt(base + 20);
@@ -992,6 +1020,11 @@ public final class RefSeededReplayRunner {
                             poseGuard.reset();
                             spine.reset();
                             onlineMounting.reset();
+                            ah.setOmYawCompRad7(null);
+                            if (bgRefEnabled) {
+                                bgRef.setOmYawCompRad7(-1, null);
+                                bgRefHasOmYc = false;
+                            }
                             swapMon.reset();
                             skel.getLegTweaks().resetBuffer();
                         } else {
@@ -1001,7 +1034,13 @@ public final class RefSeededReplayRunner {
                                 bgRef.onYawReset();
                             }
                             poseGuard.onYawOrRecenterReset();
-                            onlineMounting.onYawReset(!ah.isCalibratedMountingMode());
+                            onlineMounting.onYawReset(true);
+                            boolean hasOmYcRst = copyActiveOmYawCompRad7(onlineMounting, tmpOmYcRad7);
+                            ah.setOmYawCompRad7(hasOmYcRst ? tmpOmYcRad7 : null);
+                            if (bgRefEnabled) {
+                                bgRef.setOmYawCompRad7(bgRef.getCurrentRc(), hasOmYcRst ? tmpOmYcRad7 : null);
+                                bgRefHasOmYc = hasOmYcRst;
+                            }
                             shiftDet.onYawReset();
                             skel.getLegTweaks().resetBuffer();
                         }
@@ -1017,6 +1056,43 @@ public final class RefSeededReplayRunner {
                         }
                         psiUpdatesMidclip++;
                         nextInferS = tS + 3.5;
+                    }
+
+                    boolean recPause = (flags & HR_FLAG_PAUSE_TRACKING) != 0;
+                    if (recPause != curPause) {
+                        if (recPause) {
+                            skel.setPauseTracking(true, "replay");
+                            recenterGuard.reset();
+                            poseGuard.reset();
+                            frontEndBus.resetContinuity();
+                            postureState.onPauseOrRecenter();
+                            polMon.onPauseTracking();
+                            swapMon.setPausedForTracking(true);
+                            ah.setPausedForTrackingState(true);
+                            if (bgRefEnabled) {
+                                bgRef.setPausedForTrackingState(true);
+                            }
+                        } else {
+                            skel.setPauseTracking(false, "replay");
+                            swapMon.onUnpauseTracking();
+                            dtS = 0.0;
+                            nextInferS = tS + 3.5;
+                            nextSwapEvalS = tS + 5.0;
+                        }
+                        curPause = recPause;
+                    }
+                    if (legTweaksEnabled && dtS > 0.0 && dtS < 0.25) {
+                        skel.getLegTweaks().setStepDtOverrideForTest((float) dtS);
+                    }
+
+                    if (!onlineMounting.getEnabled()) {
+                        if (ah.hasOmYawComp()) {
+                            ah.setOmYawCompRad7(null);
+                        }
+                        if (bgRefEnabled && bgRefHasOmYc) {
+                            bgRef.setOmYawCompRad7(-1, null);
+                            bgRefHasOmYc = false;
+                        }
                     }
 
                     // Native devices
@@ -1131,41 +1207,47 @@ public final class RefSeededReplayRunner {
                     }
 
                     // 1. HmdRecenterGuard
-                    boolean wasStab = recenterGuard.isStabilizing();
-                    HmdRecenterGuard.Event recEv = recenterGuard.update(headTracker, rawBodyList, nowNs);
-                    if (recEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
-                        frontEndBus.resetContinuity();
-                        postureState.onPauseOrRecenter();
-                        polMon.onFullReset();
-                        strap.onYawReset(HmdRecenterGuard.RETURN_DEBOUNCE_S);
-                        ah.onPlayspaceYawShift();
-                        if (bgRefEnabled) {
-                            bgRef.onRecenterShift();
+                    boolean stab;
+                    if (!curPause) {
+                        boolean wasStab = recenterGuard.isStabilizing();
+                        HmdRecenterGuard.Event recEv = recenterGuard.update(headTracker, rawBodyList, nowNs);
+                        if (recEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
+                            frontEndBus.resetContinuity();
+                            postureState.onPauseOrRecenter();
+                            polMon.onFullReset();
+                            strap.onYawReset(HmdRecenterGuard.RETURN_DEBOUNCE_S);
+                            ah.onPlayspaceYawShift();
+                            if (bgRefEnabled) {
+                                bgRef.onRecenterShift();
+                            }
+                            shiftDet.onPlayspaceYawShift();
+                            poseGuard.onYawOrRecenterReset();
+                            onlineMounting.onYawOrRecenterPause();
+                        } else if (recEv != HmdRecenterGuard.Event.NONE && !wasStab) {
+                            frontEndBus.resetContinuity();
+                            postureState.onPauseOrRecenter();
+                            polMon.onPauseTracking();
+                            strap.onYawReset(HmdRecenterGuard.RETURN_DEBOUNCE_S);
+                            poseGuard.onYawOrRecenterReset();
+                            onlineMounting.onYawOrRecenterPause();
+                        } else if (recenterGuard.isStabilizing() && !wasStab) {
+                            frontEndBus.resetContinuity();
+                            postureState.onPauseOrRecenter();
+                            polMon.onPauseTracking();
+                            poseGuard.onYawOrRecenterReset();
+                            onlineMounting.onYawOrRecenterPause();
                         }
-                        shiftDet.onPlayspaceYawShift();
-                        poseGuard.onYawOrRecenterReset();
-                        onlineMounting.onYawOrRecenterPause();
-                    } else if (recEv != HmdRecenterGuard.Event.NONE && !wasStab) {
-                        frontEndBus.resetContinuity();
-                        postureState.onPauseOrRecenter();
-                        polMon.onPauseTracking();
-                        strap.onYawReset(HmdRecenterGuard.RETURN_DEBOUNCE_S);
-                        poseGuard.onYawOrRecenterReset();
-                        onlineMounting.onYawOrRecenterPause();
-                    } else if (recenterGuard.isStabilizing() && !wasStab) {
-                        frontEndBus.resetContinuity();
-                        postureState.onPauseOrRecenter();
-                        polMon.onPauseTracking();
-                        poseGuard.onYawOrRecenterReset();
-                        onlineMounting.onYawOrRecenterPause();
+                        stab = recenterGuard.isStabilizing();
+                    } else {
+                        stab = false;
                     }
                     if (bgRefEnabled) {
-                        bgRef.setHmdStabilizingState(recenterGuard.isStabilizing());
-                        bgRef.setPausedForTrackingState(skel.getPauseTracking());
+                        bgRef.setHmdStabilizingState(stab);
+                        bgRef.setPausedForTrackingState(curPause);
                     }
 
                     // 2. FrontEndSignalBus + PostureAndStandingState + TrackerAccelPolarityMonitor + Online estimators + BgRef
-                    if (!recenterGuard.isStabilizing()) {
+                    if (!curPause && !stab) {
                         frontEndBus.updateFromSkeleton(skel, nowNs);
                         postureState.updateFromSkeleton(skel, nowNs, ah.isHmdOffHeadLatest$core(), frontEndBus);
                         if (polActive) {
@@ -1229,6 +1311,7 @@ public final class RefSeededReplayRunner {
                                 ah.onMountingReset(false);
                                 if (bgRefEnabled) {
                                     bgRef.onMountingReset(false);
+                                    bgRefHasOmYc = false;
                                 }
                                 swapMon.reset();
                                 onlineMounting.onYawOrRecenterPause();
@@ -1251,14 +1334,25 @@ public final class RefSeededReplayRunner {
                             if (bgRes.valid) {
                                 strap.applyBackgroundStrapEstimate(bgRes);
                                 if (dtS > 0.0) {
-                                    ah.stepBackgroundHeadingFusion(bgRes, bgRef.getSimTimeSec(nowNs), dtS);
+                                    strap.copyOnlineGreenMinEig9(tmpOtpeGreenMinEig9);
+                                    boolean hasOmYcBg = copyActiveOmYawCompRad7(onlineMounting, tmpOmYcRad7);
+                                    ah.stepBackgroundHeadingFusion(
+                                        bgRes,
+                                        bgRef.getSimTimeSec(nowNs),
+                                        dtS,
+                                        ah.getCurrentRc(),
+                                        tmpOtpeGreenMinEig9,
+                                        hasOmYcBg ? tmpOmYcRad7 : null
+                                    );
                                     onlineMounting.applyBackgroundMountEstimate(bgRes, dtS, true);
                                 }
                             }
                         }
                     }
-                    shiftDet.ingestFromSkeleton(skel, nowNs, recenterGuard);
-                    if (!recenterGuard.isStabilizing()) {
+                    if (!curPause) {
+                        shiftDet.ingestFromSkeleton(skel, nowNs, recenterGuard);
+                    }
+                    if (!curPause && !stab) {
                         swapMon.ingestFromSkeleton(skel, nowNs);
                         if (tS >= nextSwapEvalS) {
                             while (nextSwapEvalS <= tS) nextSwapEvalS += 5.0;
@@ -1268,25 +1362,31 @@ public final class RefSeededReplayRunner {
 
                     // 3. Synchronous 3.5 s worker cadence
                     AutoHeadingRecovery.HeadingSnapshot curAhSnap = ah.getLastSnapshot();
-                    if (tS >= nextInferS) {
+                    if (!curPause && tS >= nextInferS) {
                         while (nextInferS <= tS) nextInferS += 3.5;
+                        boolean hasOmYcInfer = copyActiveOmYawCompRad7(onlineMounting, tmpOmYcRad7);
+                        if (hasOmYcInfer || ah.hasOmYawComp()) {
+                            ah.setOmYawCompRad7(hasOmYcInfer ? tmpOmYcRad7 : null);
+                        }
                         curAhSnap = ah.runInferenceCycleOnce(0L, true);
                     }
 
                     // 4. Full production skeleton + downstream IK pipeline
-                    MH_SKEL_UPDATE_TRANSFORMS.invokeExact(skel);
-                    mgr.applyAutoHeadingDownstream(nowNs);
-                    skel.updateBones();
-                    if (enforceConstraints) {
-                        skel.getHeadBone().updateWithConstraints(false);
-                    }
-                    mgr.applySpineIk(nowNs);
-                    if (enforceConstraints && mgr.didSpineIkModifyBones()) {
-                        skel.getHeadBone().updateWithConstraints(false);
-                    }
-                    MH_SKEL_UPDATE_COMPUTED_TRACKERS.invokeExact(skel);
-                    if (legTweaksEnabled) {
-                        skel.getLegTweaks().tweakLegs();
+                    if (!curPause) {
+                        MH_SKEL_UPDATE_TRANSFORMS.invokeExact(skel);
+                        mgr.applyAutoHeadingDownstream(nowNs);
+                        skel.updateBones();
+                        if (enforceConstraints) {
+                            skel.getHeadBone().updateWithConstraints(false);
+                        }
+                        mgr.applySpineIk(nowNs);
+                        if (enforceConstraints && mgr.didSpineIkModifyBones()) {
+                            skel.getHeadBone().updateWithConstraints(false);
+                        }
+                        MH_SKEL_UPDATE_COMPUTED_TRACKERS.invokeExact(skel);
+                        if (legTweaksEnabled) {
+                            skel.getLegTweaks().tweakLegs();
+                        }
                     }
 
                     double[] curApp = ah.getAppliedYawDegCopy();
@@ -1340,14 +1440,17 @@ public final class RefSeededReplayRunner {
                     }
                     for (int j = 0; j < N_IMUS; j++) {
                         double appDeg = curApp[j];
+                        double tgtDeg = curTgt[j];
                         if (j < N_MOUNT_SLOTS) {
                             float yc = onlineMounting.getYawCompRad(j);
                             if (Math.abs(yc) > 1e-5f) {
-                                appDeg = IkMath.INSTANCE.wrapDeg(appDeg + yc * (180.0 / Math.PI));
+                                double ycDeg = yc * RAD_TO_DEG;
+                                appDeg = IkMath.INSTANCE.wrapDeg(appDeg + ycDeg);
+                                tgtDeg = IkMath.INSTANCE.wrapDeg(tgtDeg + ycDeg);
                             }
                         }
                         dumpBb.putFloat(736 + j * 4, (float) appDeg);
-                        dumpBb.putFloat(772 + j * 4, (float) curTgt[j]);
+                        dumpBb.putFloat(772 + j * 4, (float) tgtDeg);
                     }
                     dumpBb.putInt(808, encodeAhState(curState));
                     int lFlags = 0;

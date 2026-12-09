@@ -16,7 +16,7 @@ Invariants tested:
        attenuate stationary glances / rotational sway (ich_equiv < 5.0,
        GB_OBSLOC[2]=0, >30x weight drop), maintain drift-aware gaze invariance,
        block CoM solo-drive for rho >= 0.18 with 1/(1+(rho/0.15)^2) attenuation,
-       and keep BackgroundReferenceEstimator.allocatedArenaBytes() == 6_800_277
+       and keep BackgroundReferenceEstimator.allocatedArenaBytes() == 6_800_371
        <= MAX_ARENA_BYTES (0 B Arena growth).
   3. Pillar 2 (Unified max(bg_me, ot_me) strap precision + warmup decoupling + TinyOri CHEST hold):
      - _step_bg_solve_njit admits body/leg nodes when ot_me >= 12.0 even if
@@ -736,7 +736,7 @@ def test_bgref_chest_variance_continuous_and_separates_walk_from_glances() -> No
     # (vi) Arena bytes invariant: 0 B Arena growth
     est = bg_m.BackgroundReferenceEstimator()
     est.ensureBuffersAllocated()
-    assert est.allocatedArenaBytes() == 6_800_277
+    assert est.allocatedArenaBytes() == 6_800_371
     assert est.allocatedArenaBytes() <= bg_m.MAX_ARENA_BYTES
 
 

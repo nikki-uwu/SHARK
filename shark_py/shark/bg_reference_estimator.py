@@ -129,7 +129,7 @@ class BackgroundReferenceResult:
     def copyFrom(self, s: BackgroundReferenceResult) -> None:
         self.valid, self.solveSeq, self.rc, self.mountEpoch, self.tPubSec, self.tSolveSec, self.windowEndTSec, self.windowDurSec, self.topologyMode6T, self.hasLeftArm, self.hasRightArm, self.armCtrlActiveMask, self.windowStrapCleanMask = s.valid, s.solveSeq, s.rc, s.mountEpoch, s.tPubSec, s.tSolveSec, s.windowEndTSec, s.windowDurSec, s.topologyMode6T, s.hasLeftArm, s.hasRightArm, s.armCtrlActiveMask, s.windowStrapCleanMask
         for k in self._ARR_FIELDS: np.copyto(getattr(self, k), getattr(s, k))
-    approxBytes = lambda self: NUM_IMUS * 20 + 81 * 8 + NUM_EDGES_TOTAL * (54 * 8 + 11) + MOUNT_SLOTS * 16 + 60
+    approxBytes = lambda self: NUM_IMUS * 20 + 81 * 8 + NUM_EDGES_TOTAL * (54 * 8 + 11) + MOUNT_SLOTS * 16 + 80
 
 @dataclass(slots=True)
 class BackgroundReferenceSnapshot:
@@ -431,7 +431,7 @@ class _Arena:
         self.armPriorValidCh1, self.armCandValidCh1 = self._work_bool[WKB_ARM_PRIOR_V_CH1:WKB_ARM_CAND_V_CH1], self._work_bool[WKB_ARM_CAND_V_CH1:BG_WORK_BOOL_LEN]
         self._arm_out_f32 = z(4, np.float32)
         self.armOutDeff, self.armOutSigmaDeg = self._arm_out_f32[:2], self._arm_out_f32[2:]
-        self._unused_pad = z(14460, np.uint8)
+        self._unused_pad = z(14554, np.uint8)
         self.armOutActiveMask = self.snapMountEpoch = self.snapCausalStandCount = self.snapCalPriorWriteIdx = 0
         self.snapUseWarmStart, self.snapLastExitedTSec, self.snapCausalStandHmdY, self.snapYawPriorValid, self.snapYawPriorRc, self.snapYawPriorTSec, self.snapCalPriorLastSlot = True, -1e9, 1.62, False, -1, 0.0, -1
     exactBytes = lambda self: int(sum(v.nbytes for v in self.__dict__.values() if isinstance(v, np.ndarray) and v.base is None) + 29)

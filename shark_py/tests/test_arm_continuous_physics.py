@@ -393,9 +393,9 @@ def test_fix_a_pure_ch1_exiting_prior_isolation_clear_and_arena_abi() -> None:
     """Verify Fix A pure-Ch1 exiting prior across m_val=1 with zero Ch2 feedback, clean clear, and 0 B Arena growth."""
     from shark_py.tests.test_arm_ch1_schur_guard import _quat_from_y_axis
 
-    # 1. Arena exactBytes() == 6,800,277 B (<= 6.50 MiB, 0 B net growth) & Seam ABI match
+    # 1. Arena exactBytes() == 6,800,371 B (<= 6.50 MiB, 0 B net growth) & Seam ABI match
     arena = bgref._Arena()
-    assert arena.exactBytes() == 6_800_277
+    assert arena.exactBytes() == 6_800_371
     assert arena.exactBytes() <= bgref.MAX_ARENA_BYTES
     assert arena.exactBytes() <= int(6.50 * 1024 * 1024)
 

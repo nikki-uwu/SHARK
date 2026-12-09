@@ -138,10 +138,10 @@ def test_lazy_arena_allocation_and_release() -> None:
         bg.setEnabledState(False)
         assert bg.ingestDirect(*_synth_frame(10_000_000_000)) is False and bg.isBuffersAllocated() is False and bg.allocatedArenaBytes() == 0
         bg.setEnabledState(True)
-        assert bg.ingestDirect(*_synth_frame(10_000_000_000)) is True and bg.isBuffersAllocated() is True and bg.allocatedArenaBytes() == 6_800_277
+        assert bg.ingestDirect(*_synth_frame(10_000_000_000)) is True and bg.isBuffersAllocated() is True and bg.allocatedArenaBytes() == 6_800_371
         assert bg.totalAllocatedBytes() <= m.MAX_ARENA_BYTES and bg.totalAllocatedBytes() <= int(6.50 * 1024 * 1024)
         bg.releaseBuffers(); assert bg.isBuffersAllocated() is False and bg.allocatedArenaBytes() == 0
-        assert bg.ensureBuffersAllocated() is True and bg.allocatedArenaBytes() == 6_800_277
+        assert bg.ensureBuffersAllocated() is True and bg.allocatedArenaBytes() == 6_800_371
         bg.shutdown(); assert bg.isBuffersAllocated() is False and bg.allocatedArenaBytes() == 0
 
 def test_pending_reset_time_slot_and_cold_start_no_alloc() -> None:

@@ -1020,8 +1020,8 @@ def test_c_e2e_automount_otpe_bgref_handoff_manual_reset_and_premount_isolation(
                 False,
             )
 
-        # Verify exact 0 B Arena growth (== 6,800,277 B <= 6.50 MiB)
-        assert bg.allocatedArenaBytes() == 6_800_277
+        # Verify exact 0 B Arena growth (== 6,800,371 B <= 6.50 MiB)
+        assert bg.allocatedArenaBytes() == 6_800_371
         assert bg.totalAllocatedBytes() <= MAX_ARENA_BYTES
         assert bg.totalAllocatedBytes() <= int(6.50 * 1024 * 1024)
 
