@@ -20,7 +20,6 @@ DEG_TO_RAD, RAD_TO_DEG, Z_BUTTER, INV_I16, SQRT_4P5 = math.pi / 180.0, 180.0 / m
 COS_20_DEG, COS_25_DEG, COS_40_DEG, COS_82_DEG = (math.cos(a * DEG_TO_RAD) for a in (20.0, 25.0, 40.0, 82.0))
 HAND_FREEZE_STREAK_STATIC, HAND_FREEZE_STREAK_MOVING, ARM_MIN_CLEAN_SUBSEG, ARM_PACK_STRIDE, ARM_HMM_DT_BIN_S, ARM_HMM_TILT_MIN_DEG, ARM_HMM_D_SPAN_MIN_M, ARM_HMM_D_REACH_MARGIN_M = 25, 10, 25, 12, 8.0, 22.0, 0.08, 0.03
 ARM_HMM_CAUCHY_DELTA_M, ARM_HMM_SIGMA_GEOM_M, ARM_HMM_TAU_CORR_S, ARM_HMM_Q_DEG_RT_S, ARM_HMM_RST_CONT_SIG_DEG, ARM_HMM_RST_P_SLIP, ARM_HMM_RST_SLIP_SIG_DEG, ARM_HMM_RST_PRIOR_SIG_DEG = 0.055, 0.040, 8.0, 0.30, 0.50, 0.005, 45.0, 35.0
-ARM_HMM_HG1_Q_DEG_RT_S, ARM_HMM_HG1_THRESH_G, ARM_HMM_HG1_GRAV_MS2, ARM_HMM_HG1_ACC_CAP_MS2, ARM_HMM_HG1_SIG_WIDE_DEG, ARM_HMM_HG1_SIG_MAX_DEG = 8.0, 1.0, 9.81, 50.0, 1.8, 25.0
 ARM_HMM_GRIP_CTRL_M, ARM_HMM_GRIP_CTRL_SIG_M, ARM_HMM_GRIP_HAND_M, ARM_HMM_GRIP_HAND_SIG_M, ARM_HMM_MAX_HAND_SPD_MS, ARM_HMM_SIG_MIN_DEG, ARM_HMM_SIG_MAX_DEG, ARM_HMM_PUB_SIG_FLOOR_DEG, ARM_HMM_UNIF_SLIP = 0.095, 0.025, 0.015, 0.025, 4.5, 2.5, 45.0, 3.5, 1e-4
 ARM_HMM_LOC_HALF_CELLS, ARM_HMM_FAR_CELLS, ARM_HMM_G8_SLOC_MIN, ARM_HMM_G8_SIG_MAX_DEG, ARM_HMM_G8_MFAR_MIN_NATS = 15, 22, 0.85, 10.0, 3.0
 ARM_CH1_SCHUR_GUARD_MAX, ARM_CH1_SCHUR_GUARD_DPSI_DEG = 0.25, 10.0
@@ -73,8 +72,6 @@ LOCW_ARM_PACKED_SIDE = LOCW_ARM_SUB_CURVE + ARM_DEFF_GRID_MAX
 LOCW_ARM_SNAP_LOGP_CH1 = LOCW_ARM_PACKED_SIDE + 1
 LOCW_ARM_CAND_LOGP_CH1 = LOCW_ARM_SNAP_LOGP_CH1 + 2 * ARM_HMM_K
 LOCW_ARM_SNAP_META_CH1 = LOCW_ARM_CAND_LOGP_CH1 + 2 * ARM_HMM_K
-LOCW_BIN_STEP_HG1 = LOCW_ARM_SNAP_META_CH1 + 6
-LOCW_BIN_PRE_HG1 = LOCW_BIN_STEP_HG1 + ARM_HMM_MAX_BINS
 GRID_LOCW_STRIDE, GRID_LF_STRIDE, GRID_VEC64_STRIDE, GV_THLOC, GV_MUF, GV_THSM, GV_QDIAG, GRID_BYTE_STRIDE, GB_WIN_ACT, GB_OBSLOC, GB_OBSST, GB_HIP_OK = 10, 45, 36, 0, 9, 18, 27, 20, 0, 1, 10, 19
 GRID_DIAG32_STRIDE, GD_MUFP, GD_MUBP, GD_PFD, GD_PBD, GD_SIGSM, GD_LFPD, GD_LBPD, GD_UP_F, GD_SIT_F, GD_KNEEL_F, GD_LIE_F = 58, 0, 9, 18, 27, 27, 36, 45, 54, 55, 56, 57
 COM_ACH_OFF, COM_WHMD_OFF, COM_SPARE_OFF, COM_VNECK_OFF, COM_WCH_OFF, COM_GAZE_OFF, ARM_CH_COL1_OFF, ARM_PHF_OFF, ARM_UARM_OFF, MNT_HY_OFF, MNT_SPD_OFF, MNT_WDIR_OFF, MNT_HRAT_OFF, MNT_BOUTC_OFF, MNT_BOUTZ0_OFF, MNT_BOUTZ1_OFF, MNT_DISTUP_OFF = 22_500, 45_000, 52_500, 67_500, 75_000, 82_500, 22_500, 45_000, 67_500, 45_000, 60_000, 75_000, 15_000, 30_000, 45_000, 60_000, 75_000
@@ -1705,105 +1702,24 @@ def _arm_hmm_1d_core(ll, k7_m, has_rm, rm_m, fk_m, bk_m, has_init, p_init, phi, 
             else: w2[:] = lb + ll[m]
             _arm_norm_log(w2, 0, kb); _arm_conv_common(w2, 0, lbn, 0, kb, not is_r, k7_m[m - 1], bk_m[m - 1] if is_r else dk, 0); lb[:] = lbn
 @njit(nogil=True, cache=True)
-def _arm_hg1_excess_sq_njit(ax: float, ay: float, az: float) -> float:
-    if not (math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az)):
-        return 0.0
-    a_sq = ax * ax + ay * ay + az * az
-    thresh_ms2 = ARM_HMM_HG1_THRESH_G * ARM_HMM_HG1_GRAV_MS2
-    if math.isfinite(a_sq):
-        if a_sq <= thresh_ms2 * thresh_ms2:
-            return 0.0
-        a_mag = min(math.sqrt(a_sq), ARM_HMM_HG1_ACC_CAP_MS2)
-    else:
-        a_mag = ARM_HMM_HG1_ACC_CAP_MS2
-    ex = a_mag / ARM_HMM_HG1_GRAV_MS2 - ARM_HMM_HG1_THRESH_G
-    return (ex * ex) if ex > 0.0 else 0.0
-@njit(nogil=True, cache=True)
-def _arm_conv_wide_sym(src, so, dst, do, k_n, kern, ko, p_buf):
-    mx = -1e300
-    for i in range(k_n):
-        v = src[so + i]
-        if not math.isfinite(v): dst[do : do + k_n] = -math.log(np.float64(k_n)); return
-        if v > mx: mx = v
-    mx, sp = max(mx, -1e30), 0.0
-    for i in range(k_n): v = math.exp(src[so + i] - mx); p_buf[i] = v; sp += v
-    inv_sp = 1.0 / max(sp, 1e-300)
-    for i in range(k_n): p_buf[i] *= inv_sp
-    keep, su = 1.0 - ARM_HMM_UNIF_SLIP, ARM_HMM_UNIF_SLIP / np.float64(k_n)
-    for i in range(k_n):
-        c = 0.0
-        for j in range(k_n): d = i - j; c += kern[ko + (d + k_n if d < 0 else d)] * p_buf[j]
-        dst[do + i] = math.log(max(keep * c + su, 1e-300))
-    _arm_norm_log(dst, do, k_n)
-@njit(nogil=True, cache=True)
-def _arm_hmm_1d_core_var(ll, k7_m, step_kind, fk_m, bk_m, has_init, p_init, phi, ct, st, lp_rst, lh, fc, out_la, out_th, out_sg, out_sl, out_mf):
-    nb, kb = ll.shape; unif, dk, d7, w1, w2, lb, lbn, pu = -math.log(np.float64(kb)), np.empty(1), np.empty(7), np.empty(kb), np.empty(kb), np.zeros(kb), np.empty(kb), np.empty(kb)
-    if has_init: out_la[0] = p_init[:kb] + ll[0]
-    else: out_la[0] = unif + ll[0]
-    _arm_norm_log(out_la[0], 0, kb)
-    for m in range(1, nb):
-        sk = int(step_kind[m - 1])
-        if sk == 2: _arm_conv_common(out_la[m - 1], 0, w1, 0, kb, False, d7, fk_m[m - 1], 0); w1 += lp_rst[:kb]; _arm_norm_log(w1, 0, kb)
-        elif sk == 1: _arm_conv_wide_sym(out_la[m - 1], 0, w1, 0, kb, fk_m[m - 1], 0, pu)
-        else: _arm_conv_common(out_la[m - 1], 0, w1, 0, kb, True, k7_m[m - 1], dk, 0)
-        out_la[m] = w1 + ll[m]; _arm_norm_log(out_la[m], 0, kb)
-    for m in range(nb - 1, -1, -1):
-        w1[:] = out_la[m] + lb; th, sg, sl, mf, lse = _arm_post_stats(w1, 0, pu, 0, kb, phi, ct, st, lh, fc)
-        out_th[m], out_sg[m], out_sl[m], out_mf[m] = th, sg, sl, mf
-        if m > 0:
-            sk = int(step_kind[m - 1])
-            if sk == 2: w2[:] = lb + ll[m] + lp_rst[:kb]
-            else: w2[:] = lb + ll[m]
-            _arm_norm_log(w2, 0, kb)
-            if sk == 2: _arm_conv_common(w2, 0, lbn, 0, kb, False, d7, bk_m[m - 1], 0)
-            elif sk == 1: _arm_conv_wide_sym(w2, 0, lbn, 0, kb, fk_m[m - 1], 0, pu)
-            else: _arm_conv_common(w2, 0, lbn, 0, kb, True, k7_m[m - 1], dk, 0)
-            lb[:] = lbn
-@njit(nogil=True, cache=True)
-def _arm_circular_hmm_1d_njit(gobs, glw, cdhw, cld, st0, src, acv, acrc, act, side, aslot, nb, is_ra, use_ep, spt, t_next, use_ws, snap_off=LOCW_ARM_PRIOR_SNAP, cand_off=LOCW_ARM_PRIOR_CAND, q_hg1=ARM_HMM_HG1_Q_DEG_RT_S):
-    q0_sq, q_rad, slip_s, wa, wb, k7t, dk, p_init, has_init = ARM_HMM_Q_DEG_RT_S * ARM_HMM_Q_DEG_RT_S, ARM_HMM_Q_DEG_RT_S * DEG_TO_RAD, ARM_HMM_RST_SLIP_SIG_DEG * DEG_TO_RAD, HMM_WORK_A_OFF, HMM_WORK_B_OFF, np.empty(7), np.empty(1), np.empty(ARM_HMM_K), False
-    sig_wide_rad, sig_max_rad = ARM_HMM_HG1_SIG_WIDE_DEG * DEG_TO_RAD, ARM_HMM_HG1_SIG_MAX_DEG * DEG_TO_RAD
-    qhg_sq = (q_hg1 * q_hg1) if (math.isfinite(q_hg1) and q_hg1 > 0.0) else 0.0
-    has_hg = qhg_sq > 0.0
+def _arm_circular_hmm_1d_njit(gobs, glw, cdhw, cld, st0, src, acv, acrc, act, side, aslot, nb, is_ra, use_ep, spt, t_next, use_ws, snap_off=LOCW_ARM_PRIOR_SNAP, cand_off=LOCW_ARM_PRIOR_CAND):
+    q_rad, slip_s, wa, wb, k7t, dk, p_init, has_init = ARM_HMM_Q_DEG_RT_S * DEG_TO_RAD, ARM_HMM_RST_SLIP_SIG_DEG * DEG_TO_RAD, HMM_WORK_A_OFF, HMM_WORK_B_OFF, np.empty(7), np.empty(1), np.empty(ARM_HMM_K), False
     if use_ep:
-        dtg = max(0.0, gobs[HMM_BIN_META_OFF + BM_TSESS] - spt)
-        dtg_c = min(300.0, max(dtg, 0.1))
-        q_ex_sq = 0.0
-        if has_hg and dtg > 0.1:
-            pre_dt, pre_hg = glw[LOCW_BIN_PRE_HG1], glw[LOCW_BIN_PRE_HG1 + 1]
-            if math.isfinite(pre_dt) and pre_dt >= 1.0:
-                if math.isfinite(pre_hg) and pre_hg > 0.0:
-                    q_ex_sq = (qhg_sq * pre_hg) / pre_dt
-            elif nb >= 2:
-                hg0 = glw[LOCW_BIN_STEP_HG1]
-                if math.isfinite(hg0) and hg0 > 0.0:
-                    dt0 = max(0.5, gobs[HMM_BIN_META_OFF + HMM_BIN_META_STRIDE + BM_TSESS] - gobs[HMM_BIN_META_OFF + BM_TSESS])
-                    q_ex_sq = (qhg_sq * hg0) / dt0
-        sg = min(sig_max_rad, math.sqrt((q0_sq + q_ex_sq) * dtg_c) * DEG_TO_RAD) if q_ex_sq > 0.0 else (q_rad * math.sqrt(dtg_c))
-        gobs[wb : wb + ARM_HMM_K] = glw[snap_off + side * ARM_HMM_K : snap_off + (side + 1) * ARM_HMM_K]; has_init = True
+        dtg = max(0.0, gobs[HMM_BIN_META_OFF + BM_TSESS] - spt); sg = q_rad * math.sqrt(min(300.0, max(dtg, 0.1))); gobs[wb : wb + ARM_HMM_K] = glw[snap_off + side * ARM_HMM_K : snap_off + (side + 1) * ARM_HMM_K]; has_init = True
         if dtg <= 0.1: p_init[:] = gobs[wb : wb + ARM_HMM_K]
         elif sg <= 2.5 * DEG_TO_RAD: _arm_build_k7(sg, k7t); _arm_conv_common(gobs, wb, p_init, 0, ARM_HMM_K, True, k7t, dk, 0)
         else: _arm_build_wg(0.0, sg, 0.0, slip_s, glw, LOCW_KERN_WORK); _arm_conv_common(gobs, wb, p_init, 0, ARM_HMM_K, False, k7t, glw, LOCW_KERN_WORK)
     elif is_ra: p_init[:] = ARM_HMM_LP_RST; has_init = True
-    nst = max(nb - 1, 1); k7_m, step_kind, fk_m, bk_m = np.empty((nst, 7)), np.zeros(nst, np.int8), np.empty((nst, ARM_HMM_K)), np.empty((nst, ARM_HMM_K))
+    nst = max(nb - 1, 1); k7_m, rm_m, fk_m, bk_m, any_r = np.empty((nst, 7)), np.zeros(nst, np.bool_), np.empty((nst, ARM_HMM_K)), np.empty((nst, ARM_HMM_K)), False
     for m in range(1, nb):
         bmo, pbo = HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE, HMM_BIN_META_OFF + (m - 1) * HMM_BIN_META_STRIDE; cs, ps, dtm = int(math.floor(gobs[bmo + BM_SEG] + 0.5)), int(math.floor(gobs[pbo + BM_SEG] + 0.5)), max(0.1, gobs[bmo + BM_TSESS] - gobs[pbo + BM_TSESS])
-        dt_c = min(300.0, dtm)
-        hg_m = glw[LOCW_BIN_STEP_HG1 + m - 1] if has_hg else 0.0
-        if not (math.isfinite(hg_m) and hg_m > 0.0): hg_m = 0.0
-        sig_m = min(sig_max_rad, math.sqrt(q0_sq * dt_c + qhg_sq * hg_m) * DEG_TO_RAD) if hg_m > 0.0 else (q_rad * math.sqrt(dt_c))
         if cs != ps:
-            step_kind[m - 1] = 2; dhw, ld = cdhw[cs * 9 + aslot], cld[cs * 9 + aslot]; s_use, p_use = (slip_s, 0.0) if ld >= 5.0 else (math.hypot(ARM_HMM_RST_CONT_SIG_DEG * DEG_TO_RAD, sig_m), ARM_HMM_RST_P_SLIP)
+            any_r = rm_m[m - 1] = True; dhw, ld = cdhw[cs * 9 + aslot], cld[cs * 9 + aslot]; s_use, p_use = (slip_s, 0.0) if ld >= 5.0 else (math.hypot(ARM_HMM_RST_CONT_SIG_DEG * DEG_TO_RAD, q_rad * math.sqrt(min(300.0, dtm))), ARM_HMM_RST_P_SLIP)
             _arm_build_wg(-dhw, s_use, p_use, slip_s, fk_m[m - 1], 0); _arm_build_wg(dhw, s_use, p_use, slip_s, bk_m[m - 1], 0)
-        elif sig_m > sig_wide_rad:
-            step_kind[m - 1] = 1
-            _arm_build_wg(0.0, sig_m, 0.0, slip_s, fk_m[m - 1], 0)
-        elif (hg_m == 0.0) and abs(dtm - ARM_HMM_DT_BIN_S) < 0.05:
-            k7_m[m - 1] = ARM_HMM_K7_STEP
-        else:
-            _arm_build_k7(sig_m, k7_m[m - 1])
+        elif abs(dtm - ARM_HMM_DT_BIN_S) < 0.05: k7_m[m - 1] = ARM_HMM_K7_STEP
+        else: _arm_build_k7(q_rad * math.sqrt(min(300.0, dtm)), k7_m[m - 1])
     ll_2d, la_2d, th_o, sg_o, sl_o, mf_o = gobs[HMM_LL_OFF : HMM_LL_OFF + nb * ARM_HMM_K].reshape((nb, ARM_HMM_K)), gobs[HMM_ALPHA_OFF : HMM_ALPHA_OFF + nb * ARM_HMM_K].reshape((nb, ARM_HMM_K)), np.empty(nb), np.empty(nb), np.empty(nb), np.empty(nb)
-    _arm_hmm_1d_core_var(ll_2d, k7_m, step_kind, fk_m, bk_m, has_init, p_init, ARM_HMM_PHI, ARM_HMM_COS, ARM_HMM_SIN, ARM_HMM_LP_RST, ARM_HMM_LOC_HALF_CELLS, ARM_HMM_FAR_CELLS, la_2d, th_o, sg_o, sl_o, mf_o)
+    _arm_hmm_1d_core(ll_2d, k7_m, any_r, rm_m, fk_m, bk_m, has_init, p_init, ARM_HMM_PHI, ARM_HMM_COS, ARM_HMM_SIN, ARM_HMM_LP_RST, ARM_HMM_LOC_HALF_CELLS, ARM_HMM_FAR_CELLS, False, np.empty((1, 1)), la_2d, th_o, sg_o, sl_o, mf_o)
     for m in range(nb): bmo = HMM_BIN_META_OFF + m * HMM_BIN_META_STRIDE; gobs[bmo + BM_THSM], gobs[bmo + BM_SIGLOC], gobs[bmo + BM_SLOC], gobs[bmo + BM_MFAR] = th_o[m], sg_o[m], sl_o[m], mf_o[m]
     if use_ws:
         me = -1
@@ -1815,13 +1731,7 @@ def _arm_circular_hmm_1d_njit(gobs, glw, cdhw, cld, st0, src, acv, acrc, act, si
                 ns = int(math.floor(gobs[HMM_BIN_META_OFF + (me + 1) * HMM_BIN_META_STRIDE + BM_SEG] + 0.5))
                 if ns != es and st0[ns] <= t_next:
                     dhw, ld = cdhw[ns * 9 + aslot], cld[ns * 9 + aslot]
-                    dt_rst = min(300.0, max(0.0, st0[ns] - et))
-                    hg_me = glw[LOCW_BIN_STEP_HG1 + me] if has_hg else 0.0
-                    if not (math.isfinite(hg_me) and hg_me > 0.0): hg_me = 0.0
-                    dt_step_me = max(0.5, gobs[HMM_BIN_META_OFF + (me + 1) * HMM_BIN_META_STRIDE + BM_TSESS] - et)
-                    hg_rst = hg_me * min(1.0, dt_rst / dt_step_me) if (hg_me > 0.0 and dt_rst > 0.0) else 0.0
-                    sig_rst_e = min(sig_max_rad, math.sqrt(q0_sq * dt_rst + qhg_sq * hg_rst) * DEG_TO_RAD) if hg_rst > 0.0 else (q_rad * math.sqrt(dt_rst))
-                    _arm_build_wg(-dhw, slip_s if ld >= 5.0 else math.hypot(ARM_HMM_RST_CONT_SIG_DEG * DEG_TO_RAD, sig_rst_e), 0.0 if ld >= 5.0 else ARM_HMM_RST_P_SLIP, slip_s, glw, LOCW_KERN_WORK)
+                    _arm_build_wg(-dhw, slip_s if ld >= 5.0 else math.hypot(ARM_HMM_RST_CONT_SIG_DEG * DEG_TO_RAD, q_rad * math.sqrt(min(300.0, max(0.0, st0[ns] - et)))), 0.0 if ld >= 5.0 else ARM_HMM_RST_P_SLIP, slip_s, glw, LOCW_KERN_WORK)
                     _arm_conv_common(gobs, wa, gobs, wb, ARM_HMM_K, False, k7t, glw, LOCW_KERN_WORK); gobs[wa : wa + ARM_HMM_K] = gobs[wb : wb + ARM_HMM_K] + ARM_HMM_LP_RST; _arm_norm_log(gobs, wa, ARM_HMM_K); es, et = ns, st0[ns]
             glw[cand_off + side * ARM_HMM_K : cand_off + (side + 1) * ARM_HMM_K] = gobs[wa : wa + ARM_HMM_K]; acv[side], acrc[side], act[side] = True, src[es], et
 @njit(nogil=True, cache=True)
@@ -3909,47 +3819,6 @@ def _arm_pack_and_bins_njit(
             glw[LOCW_BIN_MED_ABS + n_bins] = 0.0
             glw[LOCW_BIN_G45_OK + n_bins] = 0.0
             n_bins += 1
-    glw[LOCW_BIN_STEP_HG1 : LOCW_BIN_PRE_HG1 + 2] = 0.0
-    if n_bins >= 1:
-        slot_bit = 1 << asl
-        t_b0 = gobs[HMM_BIN_META_OFF + BM_TSESS]
-        m_cur = 0
-        for s in range(ch_h, n_segs):
-            if not seg_valid[s]:
-                continue
-            i0 = int(seg_start[s])
-            i1 = int(seg_end[s])
-            for ii in range(i0 + 1, i1):
-                rp = (s_seq + ii - 1) & RING_MASK
-                ri = (s_seq + ii) & RING_MASK
-                t_p = bg.snap_t[rp]
-                t_i = bg.snap_t[ri]
-                dt_m = t_i - t_p
-                if not (dt_m > 1e-4 and dt_m <= GAP_RESET_S):
-                    continue
-                fl_p = int(bg.snap_flags[rp])
-                fl_i = int(bg.snap_flags[ri])
-                if ((fl_p | fl_i) & RFLAG_PAUSE) != 0:
-                    continue
-                if ((fl_p & fl_i) & slot_bit) == 0:
-                    continue
-                ao = ri * 27 + asl * 3
-                hg_inc = _arm_hg1_excess_sq_njit(
-                    np.float64(bg.snap_acc[ao]),
-                    np.float64(bg.snap_acc[ao + 1]),
-                    np.float64(bg.snap_acc[ao + 2]),
-                ) * dt_m
-                t_mid = 0.5 * (t_p + t_i)
-                if not math.isfinite(t_mid):
-                    continue
-                if t_mid < t_b0:
-                    glw[LOCW_BIN_PRE_HG1 + 0] += dt_m
-                    glw[LOCW_BIN_PRE_HG1 + 1] += hg_inc
-                else:
-                    while m_cur + 1 < n_bins and t_mid >= gobs[HMM_BIN_META_OFF + (m_cur + 1) * HMM_BIN_META_STRIDE + BM_TSESS]:
-                        m_cur += 1
-                    if m_cur < n_bins - 1:
-                        glw[LOCW_BIN_STEP_HG1 + m_cur] += hg_inc
     clean_g45 = 0
     for m in range(n_bins):
         g45 = _arm_eval_bin_g45_precheck_njit(bg.snap_t, bg.snap_q3, bg.snap_hp, bg.arena_trk_a, bg.arena_hmd_ahf, gobs, m, s_seq, asl)

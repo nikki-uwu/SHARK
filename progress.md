@@ -1126,18 +1126,6 @@ Eyeball inspection of Contain (`062454` at `414.75 s`) plus a 29-clip corpus sca
   - Live Spark `--diff-baseline etalon/baseline_shark_v1.json` self-diff (`39/39` HITs in `0.35 s`): **`387/387 UNCHANGED`**, `has_regression = false`, `max_abs_delta = 0.0`.
   - Windows 1-clip Java parity check (`062454`, `208,599` frames, instant HIT `1.62 s`): **`119/119 UNCHANGED`**, `max_abs_delta = 0.0` (byte-exact Windows == Spark parity on `ref_v4_3`).
 
-### 2026-12-09 CET - Contain (`062454`) Live `BgRef` Pure `HG1_8_B` Super-1g Arm Diffusion (`shark_py/`)
-
-- **Root Cause & Pure-Physics Fix (`shark_py/shark/bg_reference_estimator.py`, `shark_py/tests/test_arm_hg1_diffusion.py`):**
-  - Natural experiment (`062454` vs `023041`: same `~86k deg` `L_Arm` angular travel, `4.0x` higher linear G-force `a_rms = 5.49` vs `1.37 m/s^2`, `3.3x` higher physical drift `+39.7` vs `+12 deg`) proved high-G VQF gravity-tilt-to-yaw leakage overwhelmed `BgRef`'s static calm diffusion (`q_arm = 0.30 deg/sqrt(s)`), causing `-9..-11.5 deg` exiting-prior lag on `062454`.
-  - Pure `HG1_8_B` (`max(0.0, |a_lin|/g - 1.0)^2`, `q_hg1 = 8.0 deg/sqrt(s)`, `50 m/s^2` cap, wide wrapped-Gaussian convolution above `1.8 deg`, exact Markov bin-size additivity in existing `arena_grid_locw` slots, no L/R `d_eff` cap) adds **`0 B` Arena growth** (`exactBytes = 6,800,371 <= 6,815,744 B`), stays bit-exact on calm `< 1.0 g` motion, passed fresh `Model: "pro"` PR review (`APPROVE 0/0/0`), preserves `085001` exact `0/0` and `001619` `0%` pre-mount bleed, and keeps `003453`/`234953` at zero trade-offs.
-- **Windows Verification & Architecture Gate:**
-  - `check_architecture.py --update-codemap --refresh-map` + `--check-codemap`: **`PASS`** (`0` cycles, `0` seam leaks, `496/496` `CODE_MAP.md` anchors fresh).
-  - `python -m shark_py build --free-cores 1`: **`SHARK_BUILD PASS`** (`11.33 s`, `warm=True`).
-  - Targeted arm pytests (`test_arm_hg1_diffusion.py`, `test_arm_continuous_physics.py`, `test_arm_ch1_schur_guard.py`): **`23 passed`** (`4.66 s`).
-  - `tools/run_suite.py --tier fast --python-only`: **`211 passed, 175 deselected`** (`56.29 s`, `peak_rss = 1.50 GB`, `rc = 0`).
-  - `python -m shark_py verify-clean`: **`VERIFY_CLEAN PASS`** (`84` files, `0` non-ASCII, `0` scratch deps, `torch_loaded=False`, `0` lingering threads/children/zombies).
-
 ### 2026-12-09 CET - Tier A Direct Improvements on Current Structure (`shark_py/`, `tools/`)
 
 - **Summary of Changes & Footprint Reduction (`-942` prod Python LOC: `68,787 -> 67,845 L`):**
