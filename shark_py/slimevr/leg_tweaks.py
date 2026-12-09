@@ -1313,8 +1313,12 @@ class LegTweaks:
         if ((not bool(skel_state.u8[_SKEL_U_HAS_KNEES])) and (not self.always_use_floorclip)) or (not self.enabled):
             return
         ik = getattr(s, "ik_heading_manager", None)
-        ah = getattr(ik, "auto_heading", None) if ik is not None else None
-        hmd_off = bool(ah is not None and getattr(ah, "enabled", False) and ah.is_hmd_off_head_latest())
+        ps = getattr(ik, "posture_state", None) if ik is not None else None
+        if ps is not None and int(getattr(ps, "step_seq", 0)) > 0:
+            hmd_off = bool(getattr(ik, "shark_master_enabled", True)) and bool(getattr(ps, "hmd_off_head", False))
+        else:
+            ah = getattr(ik, "auto_heading", None) if ik is not None else None
+            hmd_off = bool(ah is not None and getattr(ah, "enabled", False) and ah.is_hmd_off_head_latest())
         self.state.u8[LT_U8_HMD_OFF_HEAD] = np.uint8(1 if hmd_off else 0)
 
         # Sync computed_trackers if they are not already zero-copy views over skel_state.comp_pos/comp_rot

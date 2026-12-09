@@ -1392,7 +1392,7 @@ _SHARK_ONLY_PY_FILENAMES: frozenset[str] = frozenset({
     "session_shift_detector.py",
     "tracker_accel_polarity.py",
 })
-_SHARK_ONLY_PY_PREFIXES: tuple[str, ...] = ("tiny_ori",)
+_SHARK_ONLY_PY_PREFIXES: tuple[str, ...] = ()
 
 
 def _iter_python_replay_files(

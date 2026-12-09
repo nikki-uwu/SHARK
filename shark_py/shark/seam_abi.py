@@ -412,9 +412,7 @@ SD_PTR_AHR_B9: int = 24
 SD_PTRS_LEN: int = 25
 
 AHR_STATE_SPEC: tuple[StateFieldSpec, ...] = (
-    ("ring_q5", (600, 36), "float32"),
-    ("ring_v5", (600, 21), "float32"),
-    ("ring5_fidx", (600,), "int64"),
+    ("ring_gaze5", (125, 8), "float32"),
     ("prev_5hz_q", (36,), "float32"),
     ("prev_5hz_hmd", (3,), "float64"),
     ("ring_af", (750, 27), "float64"),
@@ -439,7 +437,6 @@ AHR_STATE_SPEC: tuple[StateFieldSpec, ...] = (
     ("last_step", (9,), "float64"),
     ("cal_edge_yaw", (9,), "float64"),
     ("cal_edge_info", (9,), "float64"),
-    ("ori_obs", (9,), "float64"),
     ("svf_obs", (9,), "float64"),
     ("svf_ni", (9,), "float64"),
     ("svf_tni", (9,), "float64"),
@@ -460,26 +457,26 @@ AHR_STATE_SPEC: tuple[StateFieldSpec, ...] = (
     ("acc9", (9, 3), "float64"),
     ("nat_pq", (3, 7), "float64"),
     ("f64", (25,), "float64"),
-    ("i64", (25,), "int64"),
+    ("i64", (21,), "int64"),
     ("u8", (32,), "uint8"),
 )
-AHR_PTR_OTPE_RADJ: int = 50
-AHR_PTR_OTPE_AF: int = 51
-AHR_PTR_OTPE_KF: int = 52
-AHR_PTR_OTPE_AHF: int = 53
-AHR_PTR_OTPE_ACOM: int = 54
-AHR_PTR_OTPE_KCOM: int = 55
-AHR_PTR_OTPE_AHCOM: int = 56
-AHR_PTR_BG_PUB_OBS: int = 57
-AHR_PTR_BG_PUB_SIG: int = 58
-AHR_PTR_BG_PUB_ME: int = 59
-AHR_PTR_BG_PUB_LSP: int = 60
-AHR_PTR_SKEL_LROT: int = 61
-AHR_PTR_PS_F64: int = 62
-AHR_PTR_PS_I64: int = 63
-AHR_PTR_PS_U8: int = 64
-AHR_PTR_DYN_YAW_FOR_HDG: int = 65
-AHR_PTRS_LEN: int = 66
+AHR_PTR_OTPE_RADJ: int = 47
+AHR_PTR_OTPE_AF: int = 48
+AHR_PTR_OTPE_KF: int = 49
+AHR_PTR_OTPE_AHF: int = 50
+AHR_PTR_OTPE_ACOM: int = 51
+AHR_PTR_OTPE_KCOM: int = 52
+AHR_PTR_OTPE_AHCOM: int = 53
+AHR_PTR_BG_PUB_OBS: int = 54
+AHR_PTR_BG_PUB_SIG: int = 55
+AHR_PTR_BG_PUB_ME: int = 56
+AHR_PTR_BG_PUB_LSP: int = 57
+AHR_PTR_SKEL_LROT: int = 58
+AHR_PTR_PS_F64: int = 59
+AHR_PTR_PS_I64: int = 60
+AHR_PTR_PS_U8: int = 61
+AHR_PTR_DYN_YAW_FOR_HDG: int = 62
+AHR_PTRS_LEN: int = 63
 
 K9_STATE_SPEC: tuple[StateFieldSpec, ...] = (
     ("props12", (12,), "float64"),

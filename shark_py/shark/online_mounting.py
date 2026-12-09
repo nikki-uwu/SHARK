@@ -617,18 +617,18 @@ def om_sync_coupling_njit(
         om.cf[OM_CF_SVF_OK] = 1 if ah_svf_ok else 0
         om.cf[OM_CF_PAUSED_POSTURE] = 1 if ah_paused_posture else 0
         om.cf[OM_CF_SIDEWAYS_GAZE] = 1 if ah_sideways_gaze else 0
-        om.cf[OM_CF_HMD_OFF_HEAD] = 1 if ah_off_head else 0
         for k in range(9):
             om.ah_yaw[k] = np.float64(ah_yaw9[k])
             om.ah_svf[k] = np.float64(ah_svf9[k])
             om.ah_info[k] = np.float64(ah_info9[k])
     else:
-        for i in range(6):
+        for i in range(5):
             om.cf[i] = 0
         for k in range(9):
             om.ah_yaw[k] = 0.0
             om.ah_svf[k] = 0.0
             om.ah_info[k] = 0.0
+    om.cf[OM_CF_HMD_OFF_HEAD] = 1 if ah_off_head else 0
     if k9_on:
         om.cf[OM_CF_K9_ON] = 1
         om.gf[OM_GF_K9_LY] = k9_lying_prob
@@ -1865,7 +1865,13 @@ class OnlineMountingEstimator:
     def clear_background_state(self) -> None:
         om_clear_background_njit(self.state)
 
-    def sync_coupling(self, ah: Optional[Any], df: Optional[Any], otpe: Optional[Any]) -> None:
+    def sync_coupling(
+        self,
+        ah: Optional[Any],
+        df: Optional[Any],
+        otpe: Optional[Any],
+        shared_posture: Optional[Any] = None,
+    ) -> None:
         def _on(o: Any) -> bool:
             return (
                 o is not None
@@ -1874,13 +1880,18 @@ class OnlineMountingEstimator:
             )
 
         eh = float(_call(otpe, "get_expected_eye_height_m", "getExpectedEyeHeightM", default=math.nan)) if otpe is not None else math.nan
+        use_sp = shared_posture is not None and int(getattr(shared_posture, "step_seq", 0)) > 0
         ah_on = _on(ah)
+        ah_oh = (
+            bool(getattr(shared_posture, "hmd_off_head", False))
+            if use_sp
+            else (bool(_call(ah, "is_hmd_off_head_latest", "isHmdOffHeadLatest", default=False)) if ah_on else False)
+        )
         if ah_on:
             ah_cal = bool(_call(ah, "is_cal_locked", "isCalLocked", default=False))
             ah_svf_ok = bool(_call(ah, "is_svf_band_ok", "isSvfBandOk", default=False))
             ah_pp = bool(_call(ah, "is_paused_posture", "isPausedPosture", default=False))
             ah_sg = bool(_call(ah, "is_sideways_gaze", "isSidewaysGaze", default=False))
-            ah_oh = bool(_call(ah, "is_hmd_off_head_latest", "isHmdOffHeadLatest", default=False))
             for dst, s, c in (
                 (self._c_yaw9, "get_online_applied_yaw_deg", "getOnlineAppliedYawDeg"),
                 (self._c_svf9, "get_svf_obs_deg", "getSvfObsDeg"),
@@ -1893,7 +1904,7 @@ class OnlineMountingEstimator:
                 else:
                     dst[:] = 0.0
         else:
-            ah_cal = ah_svf_ok = ah_pp = ah_sg = ah_oh = False
+            ah_cal = ah_svf_ok = ah_pp = ah_sg = False
             self._c_yaw9[:] = 0.0
             self._c_svf9[:] = 0.0
             self._c_info9[:] = 0.0
@@ -2018,7 +2029,7 @@ class OnlineMountingEstimator:
             st.s_ba[3:6] = 0.0
         for s, t in ((2, ch), (3, lth), (4, rth), (5, lsh), (6, rsh)):
             self._pack_slot(s, t, t_ns)
-        self.sync_coupling(autoHeading, disturbanceFilter, trackerPositionEstimator)
+        self.sync_coupling(autoHeading, disturbanceFilter, trackerPositionEstimator, shared_posture=shared_posture)
         use_ps = shared_posture is not None and int(getattr(shared_posture, "step_seq", 0)) > 0
         ps_st = (shared_posture.state if hasattr(shared_posture, "state") else shared_posture) if use_ps else None
         ran = _om_ingest_core_njit(
@@ -2043,9 +2054,10 @@ class OnlineMountingEstimator:
         autoHeading: Optional[Any] = None,
         disturbanceFilter: Optional[Any] = None,
         trackerPositionEstimator: Optional[Any] = None,
+        shared_posture: Optional[Any] = None,
     ) -> None:
         st = self.state
-        self.sync_coupling(autoHeading, disturbanceFilter, trackerPositionEstimator)
+        self.sync_coupling(autoHeading, disturbanceFilter, trackerPositionEstimator, shared_posture=shared_posture)
         st.s_opt[:] = 0
         st.s_acc_t[:] = 1
         st.s_max_age[:] = 50.0
@@ -2056,7 +2068,9 @@ class OnlineMountingEstimator:
                 st.s_bv[i] = bool(bodyValid9[i])
             bv_a = st.s_bv
         now_s = float(nowSec)
-        ran = om_ingest_njit(
+        use_ps = shared_posture is not None and int(getattr(shared_posture, "step_seq", 0)) > 0
+        ps_st = (shared_posture.state if hasattr(shared_posture, "state") else shared_posture) if use_ps else None
+        ran = _om_ingest_core_njit(
             st,
             now_s,
             _f64(hmdPos, st.s_hp, 3),
@@ -2070,6 +2084,9 @@ class OnlineMountingEstimator:
             st.s_opt,
             st.s_acc_t,
             st.s_max_age,
+            use_ps,
+            ps_st.f64 if ps_st is not None else st.gf,
+            ps_st.u8 if ps_st is not None else st.u8,
         )
         if ran:
             self._maybe_persist(now_s)

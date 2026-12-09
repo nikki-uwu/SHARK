@@ -1972,10 +1972,12 @@ def _otpe_step_direct_core_njit(
     ps_f64: np.ndarray,
     ps_i64: np.ndarray,
     ps_u8: np.ndarray,
+    ext_hmd_off_head: bool,
+    ext_e0_disturbed: bool,
 ) -> int:
     """Direct array-fed OTPE step (un-guarded or live-guarded) with rate-adaptive MAX_AGE_MS."""
-    otpe.u8[U_EXT_HMD_OFF_HEAD] = 0
-    otpe.u8[U_EXT_E0_DISTURBED] = 0
+    otpe.u8[U_EXT_HMD_OFF_HEAD] = 1 if ext_hmd_off_head else 0
+    otpe.u8[U_EXT_E0_DISTURBED] = 1 if ext_e0_disturbed else 0
     eff_max_age = rate_adaptive_hard_age_ms(dt)
     if has_max_ages and math.isfinite(hmd_max_age_ms) and hmd_max_age_ms > eff_max_age:
         otpe.f64[F_HMD_MAX_AGE] = hmd_max_age_ms
@@ -2056,6 +2058,7 @@ def otpe_step_direct_njit(
         False, otpe.f64, otpe.i64, otpe.a_f, otpe.k_f, otpe.ah_f, otpe.p_hmd,
         otpe.slot_b[SB_USABLE], otpe.slot_b[SB_FRESH],
         False, otpe.f64, otpe.i64, otpe.u8,
+        False, False,
     )
 
 
@@ -4373,22 +4376,22 @@ class OnlineTrackerPositionEstimator:
             self._upd_hpos[:] = 0.0
             self._upd_hq[:] = (1.0, 0.0, 0.0, 0.0)
 
-        ext_off_h = False
+        use_bus = shared_bus is not None and int(getattr(shared_bus, "step_seq", 0)) > 0
+        bus_st = (shared_bus.state if hasattr(shared_bus, "state") else shared_bus) if use_bus else None
+        use_ps = shared_posture is not None and int(getattr(shared_posture, "step_seq", 0)) > 0
+        ext_off_h = bool(shared_posture.hmd_off_head) if use_ps else False
         ext_e0_d = False
         if (ik := skeleton.ik_heading_manager) is not None:
-            ah = _attr(ik, "auto_heading", "autoHeading")
+            if not use_ps:
+                ah = _attr(ik, "auto_heading", "autoHeading")
+                if ah is not None and (fn := _attr(ah, "is_hmd_off_head_latest", "isHmdOffHeadLatest")) is not None:
+                    ext_off_h = bool(fn())
             hd = _attr(ik, "high_disturbance_filter", "highDisturbanceFilter")
-            if ah is not None and (fn := _attr(ah, "is_hmd_off_head_latest", "isHmdOffHeadLatest")) is not None:
-                ext_off_h = bool(fn())
             if hd is not None and hd.enabled and (not _attr(hd, "paused_for_calibration", "pausedForCalibration", False)):
                 is_d = _attr(hd, "is_slot_disturbed", "isSlotDisturbed")
                 gw = _attr(hd, "get_slot_weight", "getSlotWeight")
                 gl = _attr(hd, "get_lying_prob", "getLyingProb")
                 ext_e0_d = bool(is_d(0) or is_d(1) or gw(0) < 0.95 or gw(1) < 0.95 or gl() >= 0.15)
-
-        use_bus = shared_bus is not None and int(getattr(shared_bus, "step_seq", 0)) > 0
-        bus_st = (shared_bus.state if hasattr(shared_bus, "state") else shared_bus) if use_bus else None
-        use_ps = shared_posture is not None and int(getattr(shared_posture, "step_seq", 0)) > 0
         ps_st = (shared_posture.state if hasattr(shared_posture, "state") else shared_posture) if use_ps else None
         if use_bus or use_ps:
             st = self.state
@@ -4969,6 +4972,7 @@ def _otpe_cfunc_entry(ptrs, iargs, fargs):
             has_ma, hma, ma9,
             use_bus, bus_f64, bus_i64, bus_af, bus_kf, bus_ahf, bus_pneck, bus_susable, bus_sfresh,
             use_ps, ps_f64, ps_i64, ps_u8,
+            iargs[6] != 0, iargs[7] != 0,
         )
         return 0
     if op == _OTPE_OP_APPLY_BGREF:

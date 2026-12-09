@@ -18,14 +18,12 @@ Invariants tested:
        block CoM solo-drive for rho >= 0.18 with 1/(1+(rho/0.15)^2) attenuation,
        and keep BackgroundReferenceEstimator.allocatedArenaBytes() == 6_800_371
        <= MAX_ARENA_BYTES (0 B Arena growth).
-  3. Pillar 2 (Unified max(bg_me, ot_me) strap precision + warmup decoupling + TinyOri CHEST hold):
+  3. Pillar 2 (Unified max(bg_me, ot_me) strap precision + warmup decoupling):
      - _step_bg_solve_njit admits body/leg nodes when ot_me >= 12.0 even if
        bg_me == 0.0, rejects when ot_me == 0.0 (e.g. EB_SLIP), and preserves
        synchronized shin parent-child gating (E2&E4, E3&E5).
      - ahr_step_bg_fusion_njit activates bok when LAST_SVF_BAND_OK == 0 while
        still blocking on LAST_HMD_OFF_HEAD, PAUSED_POSTURE, or sideways gaze.
-     - _compute_ori_fallback_safe(k=2, room_uncorr=True, base_room=0.0) returns
-       hold_yaw while keeping corroborated and non-chest relative behavior intact.
   4. Pillar 3 (Symmetric tau=1.5 s uprightness EMA replacing 30 s boxcar):
      - _upright_ema_ring25_njit crosses 0.45 in <=1.2 s (sit->stand) and <=1.3 s
        (stand->sit), rejects <0.4 s chair fidgets (<0.45), and _push_25hz_frame_njit
@@ -370,7 +368,9 @@ def test_bgref_long_pause_splits_segment_and_decays_grams() -> None:
 
 
 def test_ahr_unpause_preserves_last_hmd_off_head() -> None:
-    """ahr_on_unpause_tracking_njit keeps LAST_HMD_OFF_HEAD=1 until fresh 5 Hz frames confirm on-head."""
+    """ahr_on_unpause_tracking_njit preserves LAST_HMD_OFF_HEAD; PostureState owns 5 Hz off-head confirm."""
+    from shark_py.shark import posture_and_standing as ps_m
+
     ahr = _make_ready_ahr_state()
     ahr.u8[ahr_m.AHR_U_PAUSED_TRACK] = 1
     ahr.u8[ahr_m.AHR_U_LAST_HMD_OFF_HEAD] = 1
@@ -379,43 +379,53 @@ def test_ahr_unpause_preserves_last_hmd_off_head() -> None:
     assert int(ahr.u8[ahr_m.AHR_U_PAUSED_TRACK]) == 0
     assert int(ahr.u8[ahr_m.AHR_U_LAST_HMD_OFF_HEAD]) == 1
 
-    # Feed 24 fresh on-head 5 Hz frames -> still < 25, so LAST_HMD_OFF_HEAD stays preserved at 1
+    def _eye_r81() -> np.ndarray:
+        r = np.zeros(81, dtype=np.float64)
+        for s in range(9):
+            r[s * 9 + 0] = 1.0
+            r[s * 9 + 4] = 1.0
+            r[s * 9 + 8] = 1.0
+        return r
+
+    ps = ps_m.make_posture_state()
+    ps.u8[ps_m.PS_U_HMD_OFF_HEAD] = np.uint8(1)
+    r81 = _eye_r81()
+    a27 = np.zeros(27, dtype=np.float64)
+    ah3 = np.zeros(3, dtype=np.float64)
+
+    # Feed 24 fresh on-head 5 Hz frames -> still < 25, so PS_U_HMD_OFF_HEAD stays preserved at 1
     for i in range(24):
         yaw = 0.04 * i
-        q_hmd = _quat_y_wxyz(yaw)
-        ahr.nat_pq[0, 0] = 0.02 * i
-        ahr.nat_pq[0, 1] = 1.60
-        ahr.nat_pq[0, 2] = 0.0
-        ahr.nat_pq[0, 3], ahr.nat_pq[0, 4], ahr.nat_pq[0, 5], ahr.nat_pq[0, 6] = q_hmd
-        ahr.phys_q9[:, 0] = 1.0
-        ahr.phys_q9[:, 1:] = 0.0
-        ahr_m._push_5hz_commit_njit(ahr, i)
-        assert int(ahr.u8[ahr_m.AHR_U_LAST_HMD_OFF_HEAD]) == 1
+        qw, qx, qy, qz = _quat_y_wxyz(yaw)
+        off_h = ps_m.posture_step_off_head_njit(
+            ps, 0.20, 0.02 * i, 1.60, 0.0, True, qw, qx, qy, qz, True, r81, a27, ah3, False, False
+        )
+        assert off_h is True
+        assert int(ps.u8[ps_m.PS_U_HMD_OFF_HEAD]) == 1
 
     # 25th fresh on-head 5 Hz frame (hd > 0.03 m, hr > 2 deg) confirms HMD on head -> clears to 0
-    yaw = 0.04 * 24
-    q_hmd = _quat_y_wxyz(yaw)
-    ahr.nat_pq[0, 0] = 0.02 * 24
-    ahr.nat_pq[0, 1] = 1.60
-    ahr.nat_pq[0, 2] = 0.0
-    ahr.nat_pq[0, 3], ahr.nat_pq[0, 4], ahr.nat_pq[0, 5], ahr.nat_pq[0, 6] = q_hmd
-    ahr_m._push_5hz_commit_njit(ahr, 24)
-    assert int(ahr.u8[ahr_m.AHR_U_LAST_HMD_OFF_HEAD]) == 0
+    qw, qx, qy, qz = _quat_y_wxyz(0.04 * 24)
+    off_h = ps_m.posture_step_off_head_njit(
+        ps, 0.20, 0.02 * 24, 1.60, 0.0, True, qw, qx, qy, qz, True, r81, a27, ah3, False, False
+    )
+    assert off_h is False
+    assert int(ps.u8[ps_m.PS_U_HMD_OFF_HEAD]) == 0
 
     # Conversely, if HMD stays desk-stationary while body rotates >12 deg across 25 frames, stays 1
-    ahr2 = _make_ready_ahr_state()
-    ahr2.u8[ahr_m.AHR_U_PAUSED_TRACK] = 1
-    ahr2.u8[ahr_m.AHR_U_LAST_HMD_OFF_HEAD] = 1
-    ahr_m.ahr_on_unpause_tracking_njit(ahr2)
+    ps2 = ps_m.make_posture_state()
+    ps2.u8[ps_m.PS_U_HMD_OFF_HEAD] = np.uint8(1)
     for i in range(25):
-        ahr2.nat_pq[0, 0:3] = (0.0, 0.80, 0.0)
-        ahr2.nat_pq[0, 3:7] = (1.0, 0.0, 0.0, 0.0)
-        ahr2.phys_q9[:, 0] = 1.0
-        ahr2.phys_q9[:, 1:] = 0.0
-        qb = _quat_y_wxyz(0.02 * i)  # reaches ~27.5 deg > 12 deg on chest
-        ahr2.phys_q9[2, :] = qb
-        ahr_m._push_5hz_commit_njit(ahr2, i)
-    assert int(ahr2.u8[ahr_m.AHR_U_LAST_HMD_OFF_HEAD]) == 1
+        r81_b = _eye_r81()
+        ang = 0.02 * i  # reaches ~27.5 deg > 12 deg on chest (slot 2)
+        c, s = math.cos(ang), math.sin(ang)
+        r81_b[2 * 9 + 0] = c
+        r81_b[2 * 9 + 2] = s
+        r81_b[2 * 9 + 6] = -s
+        r81_b[2 * 9 + 8] = c
+        ps_m.posture_step_off_head_njit(
+            ps2, 0.20, 0.0, 0.80, 0.0, True, 1.0, 0.0, 0.0, 0.0, True, r81_b, a27, ah3, False, False
+        )
+    assert int(ps2.u8[ps_m.PS_U_HMD_OFF_HEAD]) == 1
 
 
 def test_live_swap_pause_flush_and_gap_guard() -> None:
@@ -741,7 +751,7 @@ def test_bgref_chest_variance_continuous_and_separates_walk_from_glances() -> No
 
 
 # ---------------------------------------------------------------------------
-# Pillar 2: Unified Strap Precision, Warmup Decoupling, TinyOri CHEST Hold
+# Pillar 2: Unified Strap Precision & Warmup Decoupling
 # ---------------------------------------------------------------------------
 
 def test_bgref_unifies_otpe_strap_precision_and_preserves_parent_child_gating() -> None:
@@ -809,7 +819,7 @@ def test_bgref_decoupled_from_tinyori_warmup_yet_respects_safety_gates() -> None
     ot_me = np.full(9, 20.0, dtype=np.float64)
     lsp = np.eye(9, dtype=np.float64).ravel() * 40.0
 
-    # 1. Pre-20 s TinyOri warmup + active walking (RING5_N < 100, LAST_SVF_BAND_OK == 0, rms_acc=0.60 in [0.20, 1.50]) -> bok MUST activate
+    # 1. Pre-20 s warmup + active walking (RING5_N < 100, LAST_SVF_BAND_OK == 0, rms_acc=0.60 in [0.20, 1.50]) -> bok MUST activate
     ahr = _make_ready_ahr_state()
     ahr.i64[ahr_m.AHR_I_RING5_N] = 10
     ahr.u8[ahr_m.AHR_U_LAST_SVF_BAND_OK] = 0
@@ -852,9 +862,10 @@ def test_bgref_decoupled_from_tinyori_warmup_yet_respects_safety_gates() -> None
         ahr_hi, True, 1, 1, 0, 10.0, psi, obs, sig, bg_me, ot_me, lsp, 10.5, 0.02, 1,
     ) is False
 
-    # 4. Warm quiet standing (F_pull(qstand): RING5_N >= MIN_5HZ_FRAMES && LAST_SVF_BAND_OK == 0) -> strict HOLD (bok == False)
+    # 4. Warm quiet standing (F_pull(qstand): HAS_EVAL == 1 && LAST_SVF_BAND_OK == 0) -> strict HOLD (bok == False)
     ahr_qstand = _make_ready_ahr_state()
     ahr_qstand.i64[ahr_m.AHR_I_RING5_N] = ahr_m.MIN_5HZ_FRAMES
+    ahr_qstand.u8[ahr_m.AHR_U_HAS_EVAL] = 1
     ahr_qstand.u8[ahr_m.AHR_U_LAST_SVF_BAND_OK] = 0
     ahr_qstand.f64[ahr_m.AHR_F_LAST_HMD_YAW] = 12.0
     _fill_ring25_motion(ahr_qstand, 20, acc_x=0.60, upright=True)
@@ -904,40 +915,6 @@ def test_bgref_decoupled_from_tinyori_warmup_yet_respects_safety_gates() -> None
         ahr_gaze, True, 1, 1, 0, 10.0, psi, obs, sig, bg_me, ot_me, lsp, 10.5, 0.02, 1,
     ) is False
     assert int(ahr_gaze.u8[ahr_m.AHR_U_BG_GAZE_ACT]) == 1
-
-
-def test_tinyori_uncorroborated_chest_holds_yaw() -> None:
-    """Uncorroborated CHEST (k=2, room_uncorr=True, base_room=0.0) returns hold_yaw while corroborated/non-chest stay intact."""
-    hold_yaw = -5.0
-
-    # Uncorroborated CHEST (k=2, svf_strong_corroborated=False -> base_room == 0.0) MUST hold
-    # Note: ori_zero_firm_k=-14.0 has same sign and larger magnitude than hold_yaw=-5.0 so
-    # anti_unwind is False; only the Pillar-2 k==2 guard holds it at hold_yaw.
-    res_ch_uncorr = ahr_m._compute_ori_fallback_safe(
-        2, hold_yaw, True, False, False, False, False, False,
-        False, 0.0, -14.0, -14.0, True, 0.0, True, False, True, 0.0, 0.0,
-    )
-    assert res_ch_uncorr == pytest.approx(hold_yaw, abs=1e-12)
-
-    # Corroborated CHEST (k=2, svf_strong_corroborated=True, svf_room_med=-10.0 -> base_room != 0.0) stays active
-    res_ch_corr = ahr_m._compute_ori_fallback_safe(
-        2, hold_yaw, True, False, False, False, False, False,
-        True, -10.0, -12.0, -12.0, True, -10.0, True, True, True, 100.0, -11.0,
-    )
-    assert res_ch_corr == pytest.approx(-12.0, abs=1e-9)
-
-    # Non-chest torso slot (k=1, WAIST) with identical uncorroborated inputs still computes relative candidate
-    # (Leg slots 3..6 hold under Track 5 leg TinyOri guard; arms 7..8 hold under Track 3 arm TinyOri guard.)
-    res_waist_rel = ahr_m._compute_ori_fallback_safe(
-        1, hold_yaw, True, False, False, False, False, False,
-        False, 0.0, -14.0, -14.0, True, 0.0, True, False, True, 0.0, 0.0,
-    )
-    assert res_waist_rel == pytest.approx(-14.0, abs=1e-9)
-    res_lth_hold = ahr_m._compute_ori_fallback_safe(
-        3, hold_yaw, True, False, False, False, False, False,
-        False, 0.0, -14.0, -14.0, True, 0.0, True, False, True, 0.0, 0.0,
-    )
-    assert res_lth_hold == pytest.approx(hold_yaw, abs=1e-12)
 
 
 # ---------------------------------------------------------------------------

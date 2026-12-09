@@ -20,19 +20,34 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import sys
+
 import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.signal import butter, sosfiltfilt
 from scipy.spatial.transform import Rotation as R
 
-try:
-    import torch
-    import torch.nn.functional as F
-    _HAS_TORCH = True
-except ImportError:
-    torch = None
-    F = None
-    _HAS_TORCH = False
+# Lazy PyTorch binding: never import torch eagerly on CPU-only callers/tests.
+torch = None
+F = None
+_HAS_TORCH = False
+
+
+def _ensure_torch() -> bool:
+    global torch, F, _HAS_TORCH
+    if _HAS_TORCH and torch is not None:
+        return True
+    if "torch" not in sys.modules:
+        return False
+    try:
+        import torch as _torch
+        import torch.nn.functional as _F
+        torch = _torch
+        F = _F
+        _HAS_TORCH = True
+        return True
+    except ImportError:
+        return False
 
 ROLES = [
     "HIP",
@@ -864,7 +879,7 @@ def load_bvh_kinematics(
 # ---------------------------------------------------------------------------
 
 def _is_torch(x: Any) -> bool:
-    return _HAS_TORCH and isinstance(x, torch.Tensor)
+    return _ensure_torch() and isinstance(x, torch.Tensor)
 
 
 def rigid_body_sensor_accel(
@@ -2018,6 +2033,13 @@ def run_self_test() -> None:
     assert float(np.max(np.abs(a_wob_still))) == 0.0 and float(np.max(np.abs(rv_wob_still))) == 0.0
 
     # 4. PyTorch parity check if torch is available
+    global torch, F, _HAS_TORCH
+    try:
+        import torch as _torch_main
+        import torch.nn.functional as _F_main
+        torch, F, _HAS_TORCH = _torch_main, _F_main, True
+    except ImportError:
+        pass
     if _HAS_TORCH:
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         R_t = torch.as_tensor(kin25["R"], dtype=torch.float32, device=dev)

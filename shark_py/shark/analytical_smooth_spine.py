@@ -942,8 +942,12 @@ class AnalyticalSmoothSpine:
             else:
                 tr.get_adjusted_rot(qb7[idx])
                 ahy7[slot] = (float(fn_y(slot)) if fn_y is not None else 0.0) + (float(fn_yc(slot)) if fn_yc is not None else 0.0)
-        fn_oh = (getattr(ah, "is_hmd_off_head_latest", None) or getattr(ah, "isHmdOffHeadLatest", None)) if ah is not None else None
-        off_head = bool(fn_oh()) if fn_oh is not None else False
+        use_sp = shared_posture is not None and int(getattr(shared_posture, "step_seq", 0)) > 0
+        if use_sp:
+            off_head = bool(getattr(shared_posture, "hmd_off_head", False))
+        else:
+            fn_oh = (getattr(ah, "is_hmd_off_head_latest", None) or getattr(ah, "isHmdOffHeadLatest", None)) if ah is not None else None
+            off_head = bool(fn_oh()) if fn_oh is not None else False
         snap = (getattr(ah, "last_snapshot", None) or getattr(ah, "lastSnapshot", None)) if ah is not None else None
         fb_y = float(getattr(snap, "standing_hmd_y", getattr(snap, "standingHmdY", 0.0)) or 0.0) if snap is not None else 0.0
         arm_mask = (
@@ -961,7 +965,6 @@ class AnalyticalSmoothSpine:
         t_ns = time.monotonic_ns() if now_ns is None else int(now_ns)
         t0 = time.perf_counter_ns()
         enforce_c = bool(skel.toggles[10])
-        use_sp = shared_posture is not None and int(getattr(shared_posture, "step_seq", 0)) > 0
         sp_y = float(shared_posture.y_stand_m) if use_sp else 0.0
         sp_ok = bool(shared_posture.y_stand_valid) if use_sp else False
         modified = bool(spine_update_njit(

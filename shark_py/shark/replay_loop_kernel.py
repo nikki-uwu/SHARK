@@ -76,6 +76,7 @@ from shark_py.shark.analytical_smooth_spine import (
     spine_update_njit as _spine_update_njit,
 )
 from shark_py.shark.front_end_signal_bus import (
+    FEB_I_HMD_USABLE as _FEB_I_HMD_USABLE,
     FEB_I_STEP_SEQ as _FEB_I_SEQ,
     FrontEndBusState,
     front_end_bus_reset_continuity_njit as _feb_reset_cont_njit,
@@ -85,12 +86,13 @@ from shark_py.shark.front_end_signal_bus import (
 from shark_py.shark.posture_and_standing import (
     PS_F_Y_STAND as _PS_F_Y_STAND,
     PS_I_STEP_SEQ as _PS_I_SEQ,
+    PS_U_HMD_OFF_HEAD as _PS_U_OFF_H,
     PS_U_UPRIGHT_AHR as _PS_U_UPRIGHT_AHR,
     PS_U_Y_STAND_VALID as _PS_U_Y_VALID,
     PostureState,
     posture_on_pause_or_recenter_njit as _ps_pause_rec_njit,
     posture_set_expected_eye_h_njit as _ps_set_eye_njit,
-    posture_step_from_r_adj_njit as _ps_step_from_radj_njit,
+    posture_step_from_r_adj_bus_njit as _ps_step_from_radj_bus_njit,
 )
 from shark_py.shark.hmd_recenter_guard import (
     HRG_F64_LAST_DYAW_RAD as _HRG_F_DYAW,
@@ -253,7 +255,6 @@ from shark_py.slimevr.human_skeleton import (
     SkeletonState,
     U_ASSEMBLED_L_CTRL as _SK_U_LCTRL,
     U_ASSEMBLED_R_CTRL as _SK_U_RCTRL,
-    U_HAS_SEPARATE_WAIST as _SK_U_SEP_W,
     U_PAUSE_TRACKING as _SK_U_PAUSE,
     U_PRE_SPINE_SAVED as _SK_U_PRE_SP,
     skel_apply_constraints_njit as _skel_apply_constraints_njit,
@@ -827,7 +828,7 @@ def _step_om_ingest_njit(
     ahr_flags: np.ndarray, now_ns: int, is_6t: bool,
     tick_age12: np.ndarray, tick_fm: int,
     seam_addrs: np.ndarray, seam_ptrs: SeamPtrs,
-    use_ps: bool,
+    use_ps: bool, ps_off_h: bool,
 ) -> None:
     if om.u8[_OM_U_EN] == 0:
         return
@@ -887,13 +888,12 @@ def _step_om_ingest_njit(
     c_svf = False
     c_pp = False
     c_sg = False
-    c_oh = False
+    c_oh = ps_off_h if use_ps else ((ahr_flags[_AHR_U_OFF_H] != 0) if ah_on else False)
     if ah_on:
         c_cal = ahr_flags[_AHR_U_COUP_CAL] != 0
         c_svf = ahr_flags[_AHR_U_COUP_SVF] != 0
         c_pp = ahr_flags[_AHR_U_COUP_PP] != 0
         c_sg = ahr_flags[_AHR_U_COUP_SG] != 0
-        c_oh = ahr_flags[_AHR_U_OFF_H] != 0
     k9_plie = k9.f64[_K9_F_PLIE] if k9_on else 0.0
     bm = (
         (1 if ah_on else 0)
@@ -1846,10 +1846,11 @@ def step_chunk_njit(
                         pol_excl_mask,
                     )
                     _ps_set_eye_njit(ps, _otpe_exp_eye_s(otpe))
-                    _ps_step_from_radj_njit(
+                    _ps_step_from_radj_bus_njit(
                         ps, sdt, ph[0], ph[1], ph[2],
                         True, qh[0], qh[1], qh[2], qh[3],
-                        hmd_fresh_ok, r_adj, sep_w, ahr.u8[_AHR_U_OFF_H] != 0,
+                        hmd_fresh_ok, r_adj, sep_w,
+                        feb.a_f, feb.ah_f, bool(feb.slot_usable[2]), feb.i64[_FEB_I_HMD_USABLE] != 0,
                     )
                     if ap.u8[_AP_U8_ENABLED] != 0:
                         ap_last = int(ap.i64[_AP_I64_LAST_NS])
@@ -1949,12 +1950,23 @@ def step_chunk_njit(
                 seam_ptrs.otpe[_OTPE_P_RADJ] = r_adj.ctypes.data
                 seam_ptrs.otpe[_OTPE_P_AGE9] = age9.ctypes.data
                 seam_ptrs.otpe[_OTPE_P_MAXAGE9] = max_age9.ctypes.data
+                ps_off_h = (ps.u8[_PS_U_OFF_H] != 0) if use_ps else (ahr.u8[_AHR_U_OFF_H] != 0)
+                k9_on_ot = (k9.u8[_K9_U_EN] != 0) and (k9.u8[_K9_U_PCAL] == 0)
+                ext_e0_d = k9_on_ot and (
+                    _k9_is_disturbed_s(k9, 0)
+                    or _k9_is_disturbed_s(k9, 1)
+                    or (k9.weights[0] < 0.95)
+                    or (k9.weights[1] < 0.95)
+                    or (k9.f64[_K9_F_PLIE] >= 0.15)
+                )
                 ia[0] = _OTPE_OP_STEP_DIRECT
                 ia[1] = 1
                 ia[2] = 1
                 ia[3] = 1
                 ia[4] = 1 if use_feb else 0
                 ia[5] = 1 if use_ps else 0
+                ia[6] = 1 if ps_off_h else 0
+                ia[7] = 1 if ext_e0_d else 0
                 fa[0] = sdt
                 fa[1] = ph[0]; fa[2] = ph[1]; fa[3] = ph[2]
                 fa[4] = qh[0]; fa[5] = qh[1]; fa[6] = qh[2]; fa[7] = qh[3]
@@ -1969,7 +1981,7 @@ def step_chunk_njit(
                 run_i64[RUN_I_AH_INGEST_CALLS] += 1
                 _step_om_ingest_njit(
                     om, trk, otpe, k9, skel.u8[_SK_U_PAUSE] != 0, ahr.u8, now_ns, is_6t,
-                    tick_age12, tick_fm, seam_addrs, seam_ptrs, use_ps,
+                    tick_age12, tick_fm, seam_addrs, seam_ptrs, use_ps, ps_off_h,
                 )
                 if bg_en:
                     _step_bg_ingest_njit(
@@ -2102,17 +2114,18 @@ def step_chunk_njit(
         if enforce_c and not pause_trk:
             _skel_apply_constraints_njit(skel, False)
         run_i64[RUN_I_SKEL_CALLS] += 1
+        off_h_u8 = ps.u8[_PS_U_OFF_H] if (ps.i64[_PS_I_SEQ] > 0) else ahr.u8[_AHR_U_OFF_H]
         if shark_en and not pause_trk:
             _step_spine_pose_njit(
                 skel, trk, sp, k9, now_ns, enforce_c, stab or (hrg.u8[_HRG_U_LOST] != 0),
-                ahr.u8[_AHR_U_OFF_H] != 0, ahr.stand_st[0], eff_yaw9, eff_rad7, tick_fm,
+                off_h_u8 != 0, ahr.stand_st[0], eff_yaw9, eff_rad7, tick_fm,
                 ps.i64[_PS_I_SEQ] > 0, ps.f64[_PS_F_Y_STAND], ps.u8[_PS_U_Y_VALID] != 0,
             )
             run_i64[RUN_I_SPINE_CALLS] += 1
         if not pause_trk:
             _skel_update_computed_njit(skel, now_ns)
         if lt_en and not pause_trk:
-            lt.u8[_LT_U_OFF_H] = ahr.u8[_AHR_U_OFF_H] if shark_en else np.uint8(0)
+            lt.u8[_LT_U_OFF_H] = off_h_u8 if shark_en else np.uint8(0)
             _lt_step_njit(lt, skel, trk, 0.0)
         run_i64[RUN_I_COMP_LT_CALLS] += 1
         if shark_en:

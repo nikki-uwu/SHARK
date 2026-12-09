@@ -10,13 +10,17 @@ import pytest
 
 import shark_py
 from shark_py.shark.analytical_smooth_spine import AnalyticalSmoothSpine, Sig28, compute_raw_deltas_rad, compute_raw_deltas_rad_batch
-from shark_py.shark.auto_heading_recovery import AutoHeadingRecovery, OBS_OBSERVED, woodbury_info_predict_9x9
+from shark_py.shark.auto_heading_recovery import (
+    AutoHeadingRecovery,
+    OBS_OBSERVED,
+    arbitrate_svf4_pure_physics_njit,
+    woodbury_info_predict_9x9,
+)
 from shark_py.shark.high_disturbance_filter import DENORMAL_FLUSH_THRESH, HighDisturbanceTrackerFilter, flush_denormal
 from shark_py.shark.hmd_recenter_guard import Event, HmdRecenterGuard
 from shark_py.shark.online_mounting import OnlineMountingEstimator
 from shark_py.shark.otpe import OnlineTrackerPositionEstimator, solve_batch_zp_svf4_warm_start
 from shark_py.shark.seated_lying_drift import SeatedLyingDriftEstimator
-from shark_py.shark.tiny_ori import AutoHeadingOriKotlinNet, InferenceResult, resolve_weights_path
 from shark_py.shark.tracker_accel_polarity import O24_IDENTITY, O24_RZ_180, O24_RZ_270, TrackerAccelPolarityMonitor, apply_o24_vec3
 from shark_py.slimevr.human_skeleton import HumanSkeleton
 from shark_py.slimevr.math_quat import Quaternion, Vector3, qfrom_rotvec_s, qrot_s, qrot_y_s, qto_mat3_s
@@ -27,7 +31,7 @@ _PROJECT_ROOT = _THIS_FILE.parents[2]
 _TRACK_B_FILES = (
     "otpe.py", "auto_heading_recovery.py", "high_disturbance_filter.py", "online_mounting.py",
     "seated_lying_drift.py", "analytical_smooth_spine.py", "hmd_recenter_guard.py",
-    "tracker_accel_polarity.py", "tiny_ori.py",
+    "tracker_accel_polarity.py",
 )
 _IMU_POS9 = (
     TrackerPosition.HIP, TrackerPosition.WAIST, TrackerPosition.CHEST,
@@ -129,14 +133,30 @@ def test_auto_heading_recovery_parity() -> None:
     )
     assert svf.graph_solved and svf.ch_com_ok and np.all(np.isfinite(svf.cor_obs_deg))
 
-    ori = InferenceResult(np.array([5.0, 5.2, 11.5, 8.0, 3.0, 9.0, 4.0, 6.0, 5.5]), np.array([4.5, 4.7, 10.5, 7.2, 2.5, 8.2, 3.2, 5.2, 4.8]), np.ones(9, dtype=bool), np.full(8, 3.0), 3.0, np.ones(9, dtype=bool))
-    fus_ok = AutoHeadingRecovery.fuse_svf4_and_tiny_ori(svf, ori, 0.95, 0.60, 0.65, cal_locked=True)
-    fus_hold = AutoHeadingRecovery.fuse_svf4_and_tiny_ori(svf, ori, 0.20, 0.60, 0.65, cal_locked=True, applied_yaw_deg=[2.5] * 9)
-    assert fus_ok.svf_band_ok and np.all(np.isfinite(fus_ok.fus_safe_deg))
-    assert (not fus_hold.svf_band_ok) and np.allclose(fus_hold.fus_safe_deg, [2.5] * 9)
+    app_z = np.zeros(9, dtype=np.float64)
+    app_h = np.full(9, 2.5, dtype=np.float64)
+    ot_me = np.full(9, 25.0, dtype=np.float64)
+    _, fs_ok, _, band_ok, _ = arbitrate_svf4_pure_physics_njit(
+        np.asarray(svf.cor_obs_deg, dtype=np.float64), np.asarray(svf.mask_obs, dtype=np.bool_),
+        np.asarray(svf.node_info, dtype=np.float64), np.asarray(svf.test_node_info, dtype=np.float64),
+        float(svf.ch_info), float(svf.mean_edge_r), bool(svf.graph_solved),
+        np.asarray(svf.edge_ok, dtype=np.bool_), np.asarray(svf.edge_cal_info, dtype=np.float64),
+        np.asarray(svf.edge_r, dtype=np.float64), bool(svf.ch_com_ok), float(svf.ch_com_r),
+        0.95, 0.60, 0.65, True, False, False, False, app_z, False, ot_me,
+    )
+    _, fs_hold, _, band_hold, _ = arbitrate_svf4_pure_physics_njit(
+        np.asarray(svf.cor_obs_deg, dtype=np.float64), np.asarray(svf.mask_obs, dtype=np.bool_),
+        np.asarray(svf.node_info, dtype=np.float64), np.asarray(svf.test_node_info, dtype=np.float64),
+        float(svf.ch_info), float(svf.mean_edge_r), bool(svf.graph_solved),
+        np.asarray(svf.edge_ok, dtype=np.bool_), np.asarray(svf.edge_cal_info, dtype=np.float64),
+        np.asarray(svf.edge_r, dtype=np.float64), bool(svf.ch_com_ok), float(svf.ch_com_r),
+        0.20, 0.60, 0.65, True, False, False, False, app_h, False, ot_me,
+    )
+    assert band_ok and np.all(np.isfinite(fs_ok))
+    assert (not band_hold) and np.allclose(fs_hold, [2.5] * 9)
 
     otpe = OnlineTrackerPositionEstimator(); otpe.enabled = True
-    ahr = AutoHeadingRecovery(otpe, net=None); ahr.set_enabled(True)
+    ahr = AutoHeadingRecovery(otpe); ahr.set_enabled(True)
     skel, head, body = _make_skeleton(with_arms=True)
     for k in range(12):
         ns = 1_000_000_000 + k * 20_000_000; head.data_tick(ns)
@@ -319,31 +339,7 @@ def test_tracker_accel_polarity_parity() -> None:
     assert mon.get_resolved_op(3) == O24_IDENTITY
 
 
-# 9. TinyOri
-def test_tiny_ori_jar_sha256_parity_and_lazy_torch() -> None:
-    wp = resolve_weights_path()
-    net32, net64, net_cp = AutoHeadingOriKotlinNet.load(wp, np.float32), AutoHeadingOriKotlinNet.load(wp, np.float64), AutoHeadingOriKotlinNet.load_from_classpath()
-    assert np.array_equal(net32._w_raw_f32, net_cp._w_raw_f32) and AutoHeadingOriKotlinNet.EXPECTED_SHA256.startswith("7f73d3c1")
-    raw = zipfile.ZipFile(wp, "r").read("ik/auto_heading_ori_weights.bin") if wp.suffix.lower() in (".jar", ".zip") else wp.read_bytes()
-    bad = bytearray(raw); bad[0] ^= 0xFF
-    with pytest.raises(ValueError):
-        AutoHeadingOriKotlinNet.load_from_stream(io.BytesIO(bad), verify_sha256=True)
-
-    rng = np.random.default_rng(77)
-    q = rng.normal(size=(48, 9, 4)).astype(np.float32); q /= np.linalg.norm(q, axis=-1, keepdims=True)
-    v = rng.normal(size=(48, 3, 7)).astype(np.float32); v[..., 3:7] /= np.linalg.norm(v[..., 3:7], axis=-1, keepdims=True)
-    dm = [False] * 7 + [True, True]
-    r32 = net32.infer(q.reshape(-1), v.reshape(-1), 48, maskHmd=True, imuDropMask=dm, dropWaist=True)
-    r64 = net64.infer(q, v, 48, maskHmd=True, imuDropMask=dm, dropWaist=True)
-    assert float(np.max(np.abs(r32.corObsDeg - r64.corObsDeg))) < 1e-4 and np.array_equal(r32.activeMask, r64.activeMask)
-    assert (not r32.active_mask[1]) and (not r32.active_mask[8])
-    q_nan = q.copy(); q_nan[3, 2, 0] = np.nan
-    b_res = net32.infer_batch(np.stack([q, q_nan]), np.stack([v, v]), mask_hmd=[True, False], drop_waist=[True, False], imu_drop_mask=[dm, [False] * 9])
-    assert float(np.max(np.abs(b_res[0].corObsDeg - r32.corObsDeg))) < 1e-5 and (not np.any(b_res[1].activeMask)) and b_res[1].room_sig_deg == 120.0
-    assert "torch" not in sys.modules
-
-
-# 10. Isolated subprocess RSS leak check + Track B hygiene
+# 9. Isolated subprocess RSS leak check + Track B hygiene
 _RSS_CHILD = r"""
 import gc, json, os, sys
 for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS", "TORCH_NUM_THREADS"): os.environ[k] = "1"
@@ -355,15 +351,12 @@ from shark_py.shark.hmd_recenter_guard import HmdRecenterGuard
 from shark_py.shark.online_mounting import OnlineMountingEstimator
 from shark_py.shark.otpe import OnlineTrackerPositionEstimator
 from shark_py.shark.seated_lying_drift import SeatedLyingDriftEstimator
-from shark_py.shark.tiny_ori import AutoHeadingOriKotlinNet
 from shark_py.shark.tracker_accel_polarity import TrackerAccelPolarityMonitor
 from shark_py.slimevr.human_skeleton import HumanSkeleton
 from shark_py.slimevr.math_quat import Quaternion, Vector3
 from shark_py.slimevr.tracker import Tracker, TrackerPosition, TrackerStatus
 
 proc, rss = psutil.Process(), []
-qw = np.zeros((16, 9, 4), dtype=np.float32); qw[:, :, 3] = 1.0
-vw = np.zeros((16, 3, 7), dtype=np.float32); vw[:, 0, 1] = 1.65; vw[:, :, 6] = 1.0
 pos9 = (TrackerPosition.HIP, TrackerPosition.WAIST, TrackerPosition.CHEST, TrackerPosition.LEFT_UPPER_LEG, TrackerPosition.RIGHT_UPPER_LEG, TrackerPosition.LEFT_LOWER_LEG, TrackerPosition.RIGHT_LOWER_LEG, TrackerPosition.LEFT_UPPER_ARM, TrackerPosition.RIGHT_UPPER_ARM)
 q9_id, q9_w, r9_id, a9, fr9, ag9, z9, o9 = [Quaternion.IDENTITY]*9, np.tile((1.0, 0.0, 0.0, 0.0), (9, 1)), np.tile(np.eye(3).ravel(), (9, 1)), np.zeros((9, 3)), [True]*9, [2.0]*9, np.zeros(9), np.ones(9)
 q7, b36 = [np.array((1.0, 0.0, 0.0, 0.0))]*7, np.tile((0.0, 0.0, 0.0, 1.0), 9)
@@ -372,9 +365,9 @@ for _ in range(5):
     head.pos[:] = (0.0, 1.65, 0.0); head.rot[:] = (1.0, 0.0, 0.0, 0.0)
     body = [Tracker(id=i+1, name=f"t{i}", position=p, status=TrackerStatus.OK, has_rot=True, has_acc=True, is_imu=True, allow_reset=True, send_data=True) for i, p in enumerate(pos9)]
     skel = HumanSkeleton(trackers=[head, *body])
-    spine, guard, pol, net = AnalyticalSmoothSpine(skel), HmdRecenterGuard(), TrackerAccelPolarityMonitor(), AutoHeadingOriKotlinNet.load_from_classpath()
+    spine, guard, pol = AnalyticalSmoothSpine(skel), HmdRecenterGuard(), TrackerAccelPolarityMonitor()
     seated, otpe, om, hdf = SeatedLyingDriftEstimator(stagger_blocks=False), OnlineTrackerPositionEstimator(), OnlineMountingEstimator(), HighDisturbanceTrackerFilter(enabled=True)
-    otpe.enabled = om.enabled = True; ahr = AutoHeadingRecovery(otpe, net); ahr.set_enabled(True); ahr.start_worker()
+    otpe.enabled = om.enabled = True; ahr = AutoHeadingRecovery(otpe); ahr.set_enabled(True); ahr.start_worker()
     cur_a, out_d = np.zeros(9), np.zeros(9)
     for k in range(60):
         ns = 1_000_000_000 + k * 20_000_000; head.data_tick(ns)
@@ -385,10 +378,10 @@ for _ in range(5):
         otpe.step_direct(0.02, a9, r9_id, np.array((0.0, 1.65, 0.0)), ag9); ahr.ingest_pre_heading(skel, ns)
         om.ingest_pre_heading_coupled(k * 0.02, (0.0, 1.65, 0.0), (0.0, 0.0, 0.0, 1.0), True, b36, a9.ravel(), ag9, fr9, False, ahr, hdf, otpe)
         hdf.stepDirect(0.02, Vector3(0.0, 1.65, 0.0), Quaternion.IDENTITY, q9_id, a9, fr9, True, True, True, True, otpe, None, ag9, 0)
-    _ = net.infer(qw.reshape(-1), vw.reshape(-1), 16); _ = otpe.solve_and_check_green(); ahr.stop_worker()
+    _ = otpe.solve_and_check_green(); ahr.stop_worker()
     for obj in (ahr, spine, pol, seated, om, hdf): obj.on_full_reset()
     guard.reset(); otpe.on_full_reset(skel)
-    del hdf, om, ahr, otpe, seated, net, pol, guard, spine, skel, body, head; gc.collect()
+    del hdf, om, ahr, otpe, seated, pol, guard, spine, skel, body, head; gc.collect()
     rss.append(proc.memory_info().rss / (1024.0 * 1024.0))
 print(json.dumps({"rss_mb": rss, "steady_delta_mb": max(rss[1:]) - rss[1], "torch": "torch" in sys.modules, "children": len(proc.children(recursive=True))}))
 """

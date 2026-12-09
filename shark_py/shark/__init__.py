@@ -9,7 +9,7 @@ _SUBMODULES = frozenset((
     "calib_unified_map_kernels", "calib_unified_s012", "calib_unified_s012_kernels", "calib_unified_types",
     "high_disturbance_filter", "hmd_recenter_guard",
     "ik_capture_buffer", "ik_heading_manager", "ik_math", "live_swap_monitor", "online_mounting",
-    "otpe", "seated_lying_drift", "session_shift_detector", "tiny_ori", "tracker_accel_polarity",
+    "otpe", "seated_lying_drift", "session_shift_detector", "tracker_accel_polarity",
 ))
 _MOD_EXPORTS: dict[str, tuple[str, ...]] = {
     "ik_math": (
@@ -52,7 +52,6 @@ _MOD_EXPORTS: dict[str, tuple[str, ...]] = {
     "otpe": ("EdgeDef", "EdgeSnapshot", "EdgeStatusSnapshot", "OnlineTrackerPositionEstimator", "StrapSnapshot"),
     "seated_lying_drift": ("SeatedDriftTelemetry", "SeatedLyingDriftEstimator"),
     "session_shift_detector": ("SessionShiftDetector", "ShiftSnapshot"),
-    "tiny_ori": ("AutoHeadingOriKotlinNet", "InferenceResult", "resolve_weights_path"),
     "tracker_accel_polarity": ("AccelPolaritySlotStatus", "AccelPolaritySnapshot", "TrackerAccelPolarityMonitor"),
 }
 _ALIASES = {"HmdRecenterEvent": ("hmd_recenter_guard", "Event")}

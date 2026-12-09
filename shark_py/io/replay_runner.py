@@ -32,13 +32,10 @@ from shark_py.shark.auto_heading_recovery import (
     AHR_B_CAL_EDGE_LOCKED, AHR_B_SVF_MASK,
     AHR_F_CAL_AC_RMS, AHR_F_CAL_CH_INFO, AHR_F_CAL_CH_YAW, AHR_F_ELAPSED_SINCE_RESET_S,
     AHR_F_LAST_UP_FRAC, AHR_F_PREP_NOW_S, AHR_F_PREP_T_UP, AHR_F_PREP_UP_F, AHR_F_SVF_CH_INFO,
-    AHR_I_CAL_N25_LOCKED, AHR_I_EQ_EPOCH, AHR_I_LAST_5HZ_NS, AHR_I_OPTICAL_6DOF_MASK,
-    AHR_I_PREP_EN25, AHR_I_RECENTER_EPOCH, AHR_I_RESET_EPOCH, AHR_I_RING5_N, AHR_I_RING5_W,
-    AHR_META_DROP_MASK_BITS, AHR_META_EFF_T, AHR_META_EQ_EPOCH, AHR_META_LEN,
-    AHR_META_RECENTER_EPOCH, AHR_META_RESET_EPOCH, AHR_META_WS_CRC64,
+    AHR_I_CAL_N25_LOCKED, AHR_I_OPTICAL_6DOF_MASK, AHR_I_PREP_EN25,
     AHR_U_CAL_CH_LOCKED, AHR_U_CAL_LOCKED, AHR_U_ENABLED, AHR_U_LAST_SVF_BAND_OK, AHR_U_RECENT_POSTURE_HOLD,
-    CAL_WINDOW_MAX_S, MIN_EDGE_INFO, RING_5HZ_CAP,
-    ahr_bump_eq_epoch_njit, ahr_finish_infer_njit, ahr_finish_infer_yc_njit, ahr_prepare_infer_njit,
+    CAL_WINDOW_MAX_S, MIN_EDGE_INFO,
+    ahr_bump_eq_epoch_njit, ahr_finish_cycle_njit, ahr_finish_cycle_yc_njit, ahr_prepare_cycle_njit,
 )
 from shark_py.shark.bg_reference_estimator import (
     BG_PI_PUBLISH_AT_NS, BG_PU_VALID,
@@ -63,7 +60,7 @@ from shark_py.shark.ik_heading_manager import (
     RUN_I_OTPE_CALLS, RUN_I_OUT_IDX, RUN_I_POL_CHANGED_MASK, RUN_I_PREV_NS, RUN_I_PREV_RC, RUN_I_REC_COUNT,
     RUN_I_REC_FRAME_BASE, RUN_I_SKEL_CALLS, RUN_I_SLIP_COUNT, RUN_I_SLIP_EDGE_BASE,
     RUN_I_SPINE_CALLS, RUN_I_TR_COUNT, TRACE_F64_COLS, TRACE_I64_COLS,
-    _compute_ah_state_code_njit, build_pipeline_bundle, build_seam_runtime, build_speculative_5hz_njit,
+    _compute_ah_state_code_njit, build_pipeline_bundle, build_seam_runtime,
 )
 from shark_py.shark.replay_loop_kernel import step_chunk_njit
 from shark_py.shark.ik_math import hmd_yaw_rad, vertical_yaw_rad_from_mat3
@@ -72,10 +69,10 @@ from shark_py.shark.live_swap_monitor import (
 )
 from shark_py.shark.online_mounting import OM_SF_YAW_COMP, OM_SI_OPT, OM_U8_ENABLED
 from shark_py.shark.otpe import (
+    EB_SLIP,
     U_ENABLED as OTPE_U_ENABLED,
     otpe_copy_heading_snapshot_njit, otpe_copy_online_strap_snapshot_njit,
     otpe_get_expected_eye_height_njit, otpe_get_online_strap_version_njit,
-    otpe_is_torso_leg_all_green_njit,
 )
 from shark_py.shark.posture_and_standing import (
     PS_F_Y_STAND, PS_I_Y_STAND_N, PS_U_Y_STAND_VALID,
@@ -251,7 +248,7 @@ class ReplayIkHeadingManager:
         if stab and (int(_ga(self.high_disturbance, "latest_damped_count", "latestDampedCount", default=0)) > 0 or bool(_ga(self.high_disturbance, "is_active", "isActive", default=False))): _cm(self.high_disturbance, ("clear_damped_state", "clearDampedState"))
         _cm(self.auto_heading, ("apply_downstream_with_disturbance_filter", "applyDownstreamWithDisturbanceFilter"), self.skeleton, self.high_disturbance, self.otpe, now_ns, not stab, self.online_mounting)
     def apply_spine_ik(self, now_ns: int) -> None:
-        if self.shark_master_enabled and not self.skeleton.pause_tracking: self.analytical_spine.update(now_ns)
+        if self.shark_master_enabled and not self.skeleton.pause_tracking: self.analytical_spine.update(now_ns, shared_posture=self.posture_state)
     def did_spine_ik_modify_bones(self) -> bool:
         return bool(self.shark_master_enabled and _ga(self.analytical_spine, "did_modify_bones", "did_modify_bones_last_tick", "didModifyBonesLastTick", default=False))
     def post_update_pose(self, _now_ns: int) -> None: pass
@@ -372,85 +369,23 @@ def _dispatch_reset(r_type: str, skel: HumanSkeleton, mgr: ReplayIkHeadingManage
     if skel.leg_tweaks is not None: skel.leg_tweaks.reset_buffer()
 
 
-def _unpack_ori_res(ori: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, np.ndarray]:
-    def _p9(v: Any, dv: float) -> np.ndarray:
-        out = np.full(9, dv, dtype=np.float64)
-        if v is not None:
-            a = np.asarray(v, dtype=np.float64).ravel()
-            n = min(9, a.size)
-            out[:n] = a[:n]
-        return out
-    obs9 = _p9(_ga(ori, "cor_obs_deg", "corObsDeg"), math.nan)
-    zf9 = _p9(_ga(ori, "cor_zfirm_deg", "corZfirmDeg"), math.nan)
-    mzf_r = _ga(ori, "mask_zfirm", "maskZfirm")
-    mzf9 = np.zeros(9, dtype=np.bool_)
-    if mzf_r is not None:
-        a = np.asarray(mzf_r, dtype=np.bool_).ravel()
-        mzf9[: min(9, a.size)] = a[: min(9, a.size)]
-    rsig_r = _ga(ori, "rel_sig_deg", "relSigDeg")
-    rsig8 = np.full(8, 90.0, dtype=np.float64)
-    if rsig_r is not None:
-        a = np.asarray(rsig_r, dtype=np.float64).ravel()
-        rsig8[: min(8, a.size)] = a[: min(8, a.size)]
-    rooms = float(_ga(ori, "room_sig_deg", "roomSigDeg", default=90.0))
-    act_r = _ga(ori, "active_mask", "activeMask")
-    act9 = np.ones(9, dtype=np.bool_)
-    if act_r is not None:
-        a = np.asarray(act_r, dtype=np.bool_).ravel()
-        act9[: min(9, a.size)] = a[: min(9, a.size)]
-    return obs9, zf9, mzf9, rsig8, rooms, act9
-
-
-def _find_next_frame_for_t(nano_time: np.ndarray, t0_ns: int, next_t_s: float, f_lo: int, f_end: int, f_base: int, stride: int) -> int:
-    if f_lo >= f_end:
-        return f_end
-    target_ns = t0_ns + int(math.floor(next_t_s * 1e9))
-    idx = int(np.searchsorted(nano_time, target_ns, side="left"))
-    if idx < f_lo:
-        idx = f_lo
-    if stride > 1:
-        rem = (idx - f_base) % stride
-        if rem != 0:
-            idx += stride - rem
-    while idx < f_end and float(int(nano_time[idx]) - t0_ns) * 1e-9 < next_t_s:
-        idx += stride
-    while idx - stride >= f_lo and float(int(nano_time[idx - stride]) - t0_ns) * 1e-9 >= next_t_s:
-        idx -= stride
-    return idx
-
-
 class _ReplayWorkers:
-    """Deterministic 2-worker pool: Thread-2 (BgRef) + Thread-3 (LiveSwap & TinyOri prefetch)."""
+    """Deterministic 2-worker pool: Thread-2 (BgRef) + Thread-3 (LiveSwap only; TinyOri retired)."""
     def __init__(self, bundle: Any, sb: Any, mgr: ReplayIkHeadingManager, arm_acquisition: ArmAcquisition) -> None:
         self._arm_acquisition = arm_acquisition
         self._b = bundle
         self._sb = sb
         self._mgr = mgr
         self._stop = False
-        # Thread-2: BgRef
         self._bg_cv = threading.Condition()
         self._bg_req = False
         self._bg_busy = False
         self._bg_err: BaseException | None = None
-        # Thread-3: LiveSwap (priority) + TinyOri speculative prefetch
         self._aux_cv = threading.Condition()
         self._sw_job: tuple[int, float, float] | None = None
         self._sw_busy = False
         self._sw_result: bool | None = None
         self._sw_err: BaseException | None = None
-        self._ori_job: tuple[Any, ...] | None = None
-        self._ori_busy = False
-        self._ori_target_f = -1
-        self._ori_key: tuple[int, int, int, int, int, int] | None = None
-        self._ori_res: Any = None
-        self._ori_err: BaseException | None = None
-        self._spec_q5 = np.zeros((RING_5HZ_CAP, 36), dtype=np.float32)
-        self._spec_v5 = np.zeros((RING_5HZ_CAP, 21), dtype=np.float32)
-        self._spec_ws_q = np.zeros(RING_5HZ_CAP * 36, dtype=np.float32)
-        self._spec_ws_v = np.zeros(RING_5HZ_CAP * 21, dtype=np.float32)
-        self.ori_hits = 0
-        self.ori_misses = 0
-
         self._t_bg = threading.Thread(target=self._bg_loop, name="SharkBgRefWorker", daemon=False)
         self._t_aux = threading.Thread(target=self._aux_loop, name="SharkAuxWorker", daemon=False)
         self._t_bg.start()
@@ -482,63 +417,29 @@ class _ReplayWorkers:
                 self._bg_cv.notify_all()
 
     def _aux_loop(self) -> None:
-        model = getattr(self._mgr.auto_heading, "_net_obj", None)
         while True:
             sw_job = None
-            ori_job = None
             with self._aux_cv:
-                while (self._sw_job is None) and (self._ori_job is None) and (not self._stop):
+                while (self._sw_job is None) and (not self._stop):
                     self._aux_cv.wait()
                 if self._stop and self._sw_job is None:
                     return
-                if self._sw_job is not None:
-                    sw_job = self._sw_job
-                    self._sw_job = None
-                    self._sw_busy = True
-                elif self._ori_job is not None:
-                    ori_job = self._ori_job
-                    self._ori_job = None
-                    self._ori_busy = True
-            if sw_job is not None:
-                ni, floor_y, now_s = sw_job
-                active = False
-                err: BaseException | None = None
-                try:
-                    alert = self._mgr.live_swap.evaluate_snapshot_arrays(ni, floor_y, now_s, pace_enabled=False, commit=True)
-                    active = alert is not None
-                except BaseException as exc:
-                    err = exc
-                with self._aux_cv:
-                    self._sw_result = active
-                    self._sw_err = err
-                    self._sw_busy = False
-                    self._aux_cv.notify_all()
-            elif ori_job is not None:
-                f_from, f_to, stride, exp_rc, is_6t, has_lh, has_rh, ring_w, ring_n, l5_ns, dm_bits, rst_ep, rec_ep, eq_ep, dmask, dw = ori_job
-                key = None
-                res = None
-                err = None
-                try:
-                    if model is not None:
-                        eff_t, crc64, aborted = build_speculative_5hz_njit(
-                            self._sb, f_from, f_to, stride, exp_rc, is_6t, has_lh, has_rh,
-                            self._spec_q5, self._spec_v5, ring_w, ring_n, l5_ns,
-                            self._spec_ws_q, self._spec_ws_v,
-                        )
-                        if aborted == 0 and eff_t > 0:
-                            try:
-                                res = model.infer(self._spec_ws_q, self._spec_ws_v, int(eff_t), False, 0, None, dmask, dw)
-                            except TypeError:
-                                res = model.infer(self._spec_ws_q, self._spec_ws_v, int(eff_t), imu_drop_mask=dmask, drop_waist=dw)
-                            key = (int(eff_t), int(dm_bits), int(rst_ep), int(rec_ep), int(eq_ep), int(np.uint64(crc64)))
-                except BaseException as exc:
-                    err = exc
-                with self._aux_cv:
-                    self._ori_key = key
-                    self._ori_res = res
-                    self._ori_err = err
-                    self._ori_busy = False
-                    self._aux_cv.notify_all()
+                sw_job = self._sw_job
+                self._sw_job = None
+                self._sw_busy = True
+            ni, floor_y, now_s = sw_job
+            active = False
+            err: BaseException | None = None
+            try:
+                alert = self._mgr.live_swap.evaluate_snapshot_arrays(ni, floor_y, now_s, pace_enabled=False, commit=True)
+                active = alert is not None
+            except BaseException as exc:
+                err = exc
+            with self._aux_cv:
+                self._sw_result = active
+                self._sw_err = err
+                self._sw_busy = False
+                self._aux_cv.notify_all()
 
     def submit_bg_solve(self) -> None:
         with self._bg_cv:
@@ -574,67 +475,12 @@ class _ReplayWorkers:
             self._sw_job = (int(ni), float(floor_y), float(now_s))
             self._aux_cv.notify_all()
 
-    def cancel_ori_prefetch(self) -> None:
-        with self._aux_cv:
-            self._ori_job = None
-            while self._ori_busy:
-                self._aux_cv.wait()
-            self._ori_target_f = -1
-            self._ori_key = None
-            self._ori_res = None
-            self._ori_err = None
-
-    def submit_ori_prefetch(
-        self, ahr: Any, f_from: int, f_to: int, stride: int, exp_rc: int,
-        is_6t: bool, has_lh: bool, has_rh: bool, dm_bits: int,
-        rst_ep: int, rec_ep: int, eq_ep: int, dmask: np.ndarray | None, dw: bool,
-    ) -> None:
-        with self._aux_cv:
-            if self._ori_busy:
-                return
-            np.copyto(self._spec_q5, ahr.ring_q5)
-            np.copyto(self._spec_v5, ahr.ring_v5)
-            self._ori_target_f = int(f_to)
-            self._ori_key = None
-            self._ori_res = None
-            self._ori_err = None
-            self._ori_job = (
-                int(f_from), int(f_to), int(stride), int(exp_rc), bool(is_6t), bool(has_lh), bool(has_rh),
-                int(ahr.i64[AHR_I_RING5_W]), int(ahr.i64[AHR_I_RING5_N]), int(ahr.i64[AHR_I_LAST_5HZ_NS]),
-                int(dm_bits), int(rst_ep), int(rec_ep), int(eq_ep), dmask, bool(dw),
-            )
-            self._aux_cv.notify_all()
-
-    def consume_ori_prefetch(self, f_idx: int, live_key: tuple[int, int, int, int, int, int]) -> Any:
-        with self._aux_cv:
-            if self._ori_target_f == f_idx:
-                while self._ori_busy or self._ori_job is not None:
-                    self._aux_cv.wait()
-            if self._ori_err is not None:
-                self._ori_err = None
-            if self._ori_target_f == f_idx and self._ori_key == live_key and self._ori_res is not None:
-                res = self._ori_res
-                self._ori_res = None
-                self._ori_key = None
-                self._ori_target_f = -1
-                self.ori_hits += 1
-                return res
-            self._ori_job = None
-            while self._ori_busy:
-                self._aux_cv.wait()
-            self._ori_res = None
-            self._ori_key = None
-            self._ori_target_f = -1
-            self.ori_misses += 1
-            return None
-
     def close(self) -> None:
         with self._bg_cv:
             self._stop = True
             self._bg_cv.notify_all()
         with self._aux_cv:
             self._stop = True
-            self._ori_job = None
             self._aux_cv.notify_all()
         if self._t_bg.is_alive():
             self._t_bg.join()
@@ -830,14 +676,11 @@ def _run_compiled_loop(
     run_i64[RUN_I_AH_STATE_CODE] = int(_compute_ah_state_code_njit(b.ahr))
     run_i64[RUN_I_AH_SVF_BAND_OK] = int(b.ahr.u8[AHR_U_LAST_SVF_BAND_OK])
 
-    ws_q = np.zeros(RING_5HZ_CAP * 36, dtype=np.float32)
-    ws_v = np.zeros(RING_5HZ_CAP * 21, dtype=np.float32)
-    ws_meta = np.zeros(AHR_META_LEN, dtype=np.int64)
     eu6 = np.zeros((9, 6), dtype=np.float64)
     uch3 = np.zeros(3, dtype=np.float64)
+    ot_me9 = np.zeros(9, dtype=np.float64)
     u_online_buf = np.zeros(TOTAL_EDGE_SLOTS * 6, dtype=np.float64)
     last_online_strap_ver = -1
-    model = getattr(mgr.auto_heading, "_net_obj", None)
     t0_ns = int(sb.meta_i64[SB_I64_T0_NS])
     use_rmo = bool(sb.use_rmo[0] != 0)
     rmo_rc = int(sb.rmo_rc[0])
@@ -894,7 +737,6 @@ def _run_compiled_loop(
                 prev_swap_i0 = cur_oi
                 if workers is not None:
                     workers.join_bg()
-                    workers.cancel_ori_prefetch()
                 if bg_en:
                     bgref_invalidate_pending_njit(b.bg)
                 run_i64[RUN_I_BG_HAS_PENDING] = 0
@@ -937,7 +779,6 @@ def _run_compiled_loop(
                 prev_swap_i0 = cur_oi
                 if workers is not None:
                     workers.join_bg()
-                    workers.cancel_ori_prefetch()
                 want_pause = (int(run_i64[RUN_I_CUR_FLAGS]) & HR_FLAG_PAUSE_TRACKING) != 0
                 if want_pause:
                     skel.pause_tracking = True
@@ -966,7 +807,6 @@ def _run_compiled_loop(
             elif evt == EVT_RECENTER_SYNC:
                 if workers is not None:
                     workers.join_bg()
-                    workers.cancel_ori_prefetch()
                 if bg_en:
                     bgref_invalidate_pending_njit(b.bg)
                 run_i64[RUN_I_BG_HAS_PENDING] = 0
@@ -978,7 +818,6 @@ def _run_compiled_loop(
                 prev_swap_i0 = cur_oi
                 if workers is not None:
                     workers.join_bg()
-                    workers.cancel_ori_prefetch()
                 if bg_en:
                     bgref_invalidate_pending_njit(b.bg)
                 run_i64[RUN_I_BG_HAS_PENDING] = 0
@@ -1089,35 +928,21 @@ def _run_compiled_loop(
                     continue
                 prof.tic("ah_inference")
                 eh = float(otpe_get_expected_eye_height_njit(b.otpe))
-                need = int(ahr_prepare_infer_njit(b.ahr, eh, True, ws_q, ws_v, ws_meta))
+                t_inf0 = time.perf_counter_ns()
+                need = int(ahr_prepare_cycle_njit(b.ahr, eh, True))
                 dw = not bool(mgr.auto_heading.has_waist)
                 dl = not bool(mgr.auto_heading.has_left_arm)
                 dr = not bool(mgr.auto_heading.has_right_arm)
-                dmask = np.array([False, False, False, False, False, False, False, dl, dr], dtype=np.bool_) if (dl or dr) else None
                 prev_hold = False
-                if need == 1 and model is not None:
-                    eff_t = int(ws_meta[AHR_META_EFF_T])
-                    live_key = (
-                        eff_t,
-                        int(ws_meta[AHR_META_DROP_MASK_BITS]),
-                        int(ws_meta[AHR_META_RESET_EPOCH]),
-                        int(ws_meta[AHR_META_RECENTER_EPOCH]),
-                        int(ws_meta[AHR_META_EQ_EPOCH]),
-                        int(np.uint64(ws_meta[AHR_META_WS_CRC64])),
-                    )
-                    t_inf0 = time.perf_counter_ns()
-                    ori = workers.consume_ori_prefetch(cur_f, live_key) if workers is not None else None
-                    if ori is None:
-                        try:
-                            ori = model.infer(ws_q, ws_v, eff_t, False, 0, None, dmask, dw)
-                        except TypeError:
-                            ori = model.infer(ws_q, ws_v, eff_t, imu_drop_mask=dmask, drop_waist=dw)
-                    infer_ms = (time.perf_counter_ns() - t_inf0) * 1e-6
+                if need == 1:
                     en25 = int(b.ahr.i64[AHR_I_PREP_EN25])
                     if en25 >= 25:
                         otpe_copy_heading_snapshot_njit(b.otpe, eu6, uch3)
-                    obs9, zf9, mzf9, rsig8, rooms, act9 = _unpack_ori_res(ori)
-                    all_green = bool(otpe_is_torso_leg_all_green_njit(b.otpe))
+                    em_arr = b.otpe.edge_min_eig
+                    eb_arr = b.otpe.edge_b
+                    for _e in range(9):
+                        ot_me9[_e] = 0.0 if bool(eb_arr[EB_SLIP, _e]) else max(0.0, float(em_arr[_e]))
+                    infer_ms = (time.perf_counter_ns() - t_inf0) * 1e-6
                     prev_hold = bool(b.ahr.u8[AHR_U_RECENT_POSTURE_HOLD])
                     om_yc_arr = np.zeros(N_MOUNT_SLOTS, dtype=np.float64)
                     has_om_yc = False
@@ -1129,19 +954,15 @@ def _run_compiled_loop(
                                     om_yc_arr[_k] = _yv
                                     has_om_yc = True
                     if has_om_yc:
-                        should_feed_svf = bool(ahr_finish_infer_yc_njit(
-                            b.ahr, eu6, uch3, all_green,
-                            obs9, zf9, mzf9, rsig8, rooms, act9,
-                            ws_q, ws_v, eff_t, en25,
+                        should_feed_svf = bool(ahr_finish_cycle_yc_njit(
+                            b.ahr, eu6, uch3, ot_me9, en25,
                             float(b.ahr.f64[AHR_F_PREP_UP_F]), float(b.ahr.f64[AHR_F_PREP_T_UP]),
                             float(b.ahr.f64[AHR_F_PREP_NOW_S]), infer_ms,
                             om_yc_arr,
                         ))
                     else:
-                        should_feed_svf = bool(ahr_finish_infer_njit(
-                            b.ahr, eu6, uch3, all_green,
-                            obs9, zf9, mzf9, rsig8, rooms, act9,
-                            ws_q, ws_v, eff_t, en25,
+                        should_feed_svf = bool(ahr_finish_cycle_njit(
+                            b.ahr, eu6, uch3, ot_me9, en25,
                             float(b.ahr.f64[AHR_F_PREP_UP_F]), float(b.ahr.f64[AHR_F_PREP_T_UP]),
                             float(b.ahr.f64[AHR_F_PREP_NOW_S]), infer_ms,
                         ))
@@ -1155,21 +976,10 @@ def _run_compiled_loop(
                     run_i64[RUN_I_AH_STATE_CODE] = int(_compute_ah_state_code_njit(b.ahr))
                     run_i64[RUN_I_AH_SVF_BAND_OK] = int(b.ahr.u8[AHR_U_LAST_SVF_BAND_OK])
                 prof.toc("ah_inference")
-                if workers is not None and model is not None and int(b.ahr.i64[AHR_I_RING5_N]) >= 80:
-                    f_nxt = _find_next_frame_for_t(sb.nano_time, t0_ns, float(run_f64[RUN_F_NEXT_INFER_S]), cur_f + stride, f_end, f_start, stride)
-                    if cur_f + stride <= f_nxt < f_end:
-                        dm_bits = (2 if dw else 0) | (128 if dl else 0) | (256 if dr else 0)
-                        workers.submit_ori_prefetch(
-                            b.ahr, cur_f + stride, f_nxt, stride, int(run_i64[RUN_I_CUR_RC]),
-                            is_6t, bool(skel_has_lh), bool(skel_has_rh), dm_bits,
-                            int(b.ahr.i64[AHR_I_RESET_EPOCH]), int(b.ahr.i64[AHR_I_RECENTER_EPOCH]),
-                            int(b.ahr.i64[AHR_I_EQ_EPOCH]), dmask, dw,
-                        )
 
         # End-of-loop join & final deferred LiveSwap patch
         if workers is not None:
             workers.join_bg()
-            workers.cancel_ori_prefetch()
         _commit_swap_patch(int(run_i64[RUN_I_OUT_IDX]))
         if bg_en:
             if b.bg.pub_u8[BG_PU_VALID] != 0:

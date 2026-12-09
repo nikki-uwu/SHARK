@@ -569,7 +569,6 @@ class IkHeadingManager:
                 self.posture_state.update_from_skeleton(
                     self.skeleton,
                     now,
-                    hmd_off_head=bool(self.auto_heading.is_hmd_off_head_latest()),
                     shared_bus=self.front_end_bus,
                 )
             if any_pre and (not hmd_stab) and unp:
@@ -654,9 +653,13 @@ class IkHeadingManager:
             self._swap_in_flight = False
 
     def _on_accel_polarity_changed(self, mask: int) -> None:
+        pt = self.skeleton.pos_trackers
+        sep_w = (pt[6] is not None and pt[6].send_data) and (pt[5] is not None and pt[5].send_data)
         for j in range(NUM_IMUS):
             if mask & (1 << j):
                 self.front_end_bus.reset_slot(j)
+                if j == 0 and (not sep_w):
+                    self.front_end_bus.reset_slot(1)
                 self.otpe.reset_edges_touching_slot(j, preserve_prior=True)
                 self.high_disturbance.clear_slot_state(j)
         self.otpe.bump_mount_epoch_for_polarity_fix()
@@ -1436,15 +1439,7 @@ class IkHeadingManager:
 from typing import NamedTuple as _NamedTuple
 from numba import njit as _njit
 
-from shark_py.io.slimebin_feeder import (
-    HR_FLAG_HMD_CONN as _HR_HMD_CONN,
-    HR_FLAG_IMU_CONN_BASE as _HR_IMU_BASE,
-    HR_FLAG_L_HAND_CONN as _HR_LH_CONN,
-    HR_FLAG_R_HAND_CONN as _HR_RH_CONN,
-    SlimebinArrays,
-    mul_quat_wxyz3_s as _mul_q3_s,
-    norm_wxyz_f32_s as _norm_q_f32_s,
-)
+from shark_py.io.slimebin_feeder import SlimebinArrays
 from shark_py.slimevr.human_skeleton import SkeletonState
 from shark_py.slimevr.leg_tweaks import (
     LegTweaksState,
@@ -1473,11 +1468,9 @@ from shark_py.shark.auto_heading_recovery import (
     AHR_U_PAUSED_TRACK as _AHR_U_PTRK,
     AhrState,
     MIN_5HZ_FRAMES as _AHR_MIN_5HZ,
-    RING_5HZ_CAP as _AHR_R5_CAP,
     SAMPLE_DT_5 as _AHR_DT5,
     UPRIGHT_FRAC_MIN as _AHR_UP_MIN,
     ahr_comb_tgt_slot_njit as _ahr_comb_tgt_slot_njit,
-    fnv1a64_ws_njit as _fnv1a64_ws_njit,
 )
 from shark_py.shark.bg_reference_estimator import BgRefState
 from shark_py.shark.high_disturbance_filter import K9State
@@ -1614,117 +1607,6 @@ def _compute_ah_state_code_njit(ahr: AhrState) -> int:
     return 1 if (ma > 0.5 or mt > 0.5) else 2
 
 
-@_njit(nogil=True, cache=True)
-def build_speculative_5hz_njit(
-    sb: SlimebinArrays, f_from: int, f_to: int, stride: int, expected_rc: int,
-    is_6t: bool, skel_has_lh: bool, skel_has_rh: bool,
-    ring_q5: np.ndarray, ring_v5: np.ndarray, ring_w: int, ring_n: int, last_5hz_ns: int,
-    out_ws_q: np.ndarray, out_ws_v: np.ndarray,
-) -> tuple[int, np.uint64, int]:
-    """Thread-3 speculative 5 Hz window builder + FNV-1a 64-bit hash (nogil=True)."""
-    hw = not is_6t
-    rmo_en = sb.use_rmo[0] != 0
-    rmo_rc = sb.rmo_rc[0]
-    w = ring_w
-    n = ring_n
-    l5 = last_5hz_ns
-    for f in range(f_from, f_to + 1, stride):
-        rc = int(sb.rc[f])
-        if rc != expected_rc:
-            return 0, np.uint64(0), 1
-        now_ns = int(sb.nano_time[f])
-        if l5 != 0 and (now_ns - l5) < 195_000_000:
-            continue
-        flags = sb.flags[f]
-        hc = (flags & np.uint32(_HR_HMD_CONN)) != np.uint32(0)
-        if not hc:
-            continue
-        ha = np.float64(sb.nat_age[f, 0])
-        if ha > 50.0:
-            continue
-        phx = np.float64(sb.nat_pos[f, 0, 0]); phy = np.float64(sb.nat_pos[f, 0, 1]); phz = np.float64(sb.nat_pos[f, 0, 2])
-        if not math.isfinite(phx + phy + phz):
-            continue
-        qhw, qhx, qhy, qhz = _norm_q_f32_s(sb.nat_rot[f, 0, 0], sb.nat_rot[f, 0, 1], sb.nat_rot[f, 0, 2], sb.nat_rot[f, 0, 3])
-        all_ok = True
-        for s in range(7):
-            if s == 1 and not hw:
-                continue
-            ic = (flags & (np.uint32(1) << np.uint32(_HR_IMU_BASE + s))) != np.uint32(0)
-            if (not ic) or np.float64(sb.imu_age[f, s]) > 50.0:
-                all_ok = False
-                break
-        if not all_ok:
-            continue
-        l5 = now_ns
-        slot = w % _AHR_R5_CAP
-        rmo_now = rmo_en and (rc == rmo_rc)
-        for s in range(9):
-            if s == 1 and not hw:
-                for c in range(4):
-                    ring_q5[slot, 4 + c] = ring_q5[slot, c]
-                continue
-            if (s == 7 or s == 8) and (is_6t or ((flags & (np.uint32(1) << np.uint32(_HR_IMU_BASE + s))) == np.uint32(0))):
-                ring_q5[slot, s * 4] = np.float32(0.0); ring_q5[slot, s * 4 + 1] = np.float32(0.0)
-                ring_q5[slot, s * 4 + 2] = np.float32(0.0); ring_q5[slot, s * 4 + 3] = np.float32(1.0)
-                continue
-            if rmo_now:
-                rw, rx, ry, rz = _norm_q_f32_s(sb.imu_raw_q[f, s, 0], sb.imu_raw_q[f, s, 1], sb.imu_raw_q[f, s, 2], sb.imu_raw_q[f, s, 3])
-                qw, qx, qy, qz = _mul_q3_s(
-                    sb.rmo_l_wxyz[s, 0], sb.rmo_l_wxyz[s, 1], sb.rmo_l_wxyz[s, 2], sb.rmo_l_wxyz[s, 3],
-                    rw, rx, ry, rz,
-                    sb.rmo_r_wxyz[s, 0], sb.rmo_r_wxyz[s, 1], sb.rmo_r_wxyz[s, 2], sb.rmo_r_wxyz[s, 3],
-                )
-            else:
-                qw, qx, qy, qz = _norm_q_f32_s(sb.imu_adj_q[f, s, 0], sb.imu_adj_q[f, s, 1], sb.imu_adj_q[f, s, 2], sb.imu_adj_q[f, s, 3])
-            ring_q5[slot, s * 4] = np.float32(qx); ring_q5[slot, s * 4 + 1] = np.float32(qy)
-            ring_q5[slot, s * 4 + 2] = np.float32(qz); ring_q5[slot, s * 4 + 3] = np.float32(qw)
-        ring_v5[slot, 0] = np.float32(phx); ring_v5[slot, 1] = np.float32(phy); ring_v5[slot, 2] = np.float32(phz)
-        ring_v5[slot, 3] = np.float32(qhx); ring_v5[slot, 4] = np.float32(qhy); ring_v5[slot, 5] = np.float32(qhz); ring_v5[slot, 6] = np.float32(qhw)
-        # Left hand
-        if skel_has_lh and ((flags & np.uint32(_HR_LH_CONN)) != np.uint32(0)) and np.float64(sb.nat_age[f, 1]) <= 50.0:
-            px = np.float64(sb.nat_pos[f, 1, 0]); py = np.float64(sb.nat_pos[f, 1, 1]); pz = np.float64(sb.nat_pos[f, 1, 2])
-            if math.isfinite(px + py + pz):
-                ring_v5[slot, 7] = np.float32(px); ring_v5[slot, 8] = np.float32(py); ring_v5[slot, 9] = np.float32(pz)
-            else:
-                ring_v5[slot, 7] = np.float32(phx); ring_v5[slot, 8] = np.float32(phy); ring_v5[slot, 9] = np.float32(phz)
-            lw, lx, ly, lz = _norm_q_f32_s(sb.nat_rot[f, 1, 0], sb.nat_rot[f, 1, 1], sb.nat_rot[f, 1, 2], sb.nat_rot[f, 1, 3])
-            ring_v5[slot, 10] = np.float32(lx); ring_v5[slot, 11] = np.float32(ly); ring_v5[slot, 12] = np.float32(lz); ring_v5[slot, 13] = np.float32(lw)
-        else:
-            ring_v5[slot, 7] = np.float32(phx); ring_v5[slot, 8] = np.float32(phy); ring_v5[slot, 9] = np.float32(phz)
-            ring_v5[slot, 10] = np.float32(0.0); ring_v5[slot, 11] = np.float32(0.0); ring_v5[slot, 12] = np.float32(0.0); ring_v5[slot, 13] = np.float32(1.0)
-        # Right hand
-        if skel_has_rh and ((flags & np.uint32(_HR_RH_CONN)) != np.uint32(0)) and np.float64(sb.nat_age[f, 2]) <= 50.0:
-            px = np.float64(sb.nat_pos[f, 2, 0]); py = np.float64(sb.nat_pos[f, 2, 1]); pz = np.float64(sb.nat_pos[f, 2, 2])
-            if math.isfinite(px + py + pz):
-                ring_v5[slot, 14] = np.float32(px); ring_v5[slot, 15] = np.float32(py); ring_v5[slot, 16] = np.float32(pz)
-            else:
-                ring_v5[slot, 14] = np.float32(phx); ring_v5[slot, 15] = np.float32(phy); ring_v5[slot, 16] = np.float32(phz)
-            rw, rx, ry, rz = _norm_q_f32_s(sb.nat_rot[f, 2, 0], sb.nat_rot[f, 2, 1], sb.nat_rot[f, 2, 2], sb.nat_rot[f, 2, 3])
-            ring_v5[slot, 17] = np.float32(rx); ring_v5[slot, 18] = np.float32(ry); ring_v5[slot, 19] = np.float32(rz); ring_v5[slot, 20] = np.float32(rw)
-        else:
-            ring_v5[slot, 14] = np.float32(phx); ring_v5[slot, 15] = np.float32(phy); ring_v5[slot, 16] = np.float32(phz)
-            ring_v5[slot, 17] = np.float32(0.0); ring_v5[slot, 18] = np.float32(0.0); ring_v5[slot, 19] = np.float32(0.0); ring_v5[slot, 20] = np.float32(1.0)
-        w += 1
-        if n < _AHR_R5_CAP:
-            n += 1
-    if n < _AHR_MIN_5HZ:
-        return 0, np.uint64(0), 0
-    s0 = (w - n) % _AHR_R5_CAP
-    for i in range(n):
-        r = s0 + i
-        if r >= _AHR_R5_CAP:
-            r -= _AHR_R5_CAP
-        qo = i * 36
-        vo = i * 21
-        for c in range(36):
-            out_ws_q[qo + c] = ring_q5[r, c]
-        for c in range(21):
-            out_ws_v[vo + c] = ring_v5[r, c]
-    crc = _fnv1a64_ws_njit(out_ws_q, out_ws_v, n)
-    return n, crc, 0
-
-
 def step_chunk_njit(
     trk: TrackerSoA, skel: SkeletonState, sa: StayAlignedState, lt: LegTweaksState, otpe: OtpeState,
     sd: SeatedDriftState, ahr: AhrState, k9: K9State, om: OmState, sp: SpineState,
@@ -1777,5 +1659,5 @@ __all__ = [
     "RUN_I_SPINE_CALLS", "RUN_I_TR_COUNT", "RUN_I_TR_EMITTED",
     "RecorderView", "RigidSpineView", "SeatedDriftView", "SessionShiftView", "SetupSummaryView",
     "TRACE_F64_COLS", "TRACE_I64_COLS", "TrackerIdAssignResult", "TrackerVisualView", "UnassignedMappingView",
-    "build_pipeline_bundle", "build_seam_runtime", "build_speculative_5hz_njit", "step_chunk_njit",
+    "build_pipeline_bundle", "build_seam_runtime", "step_chunk_njit",
 ]

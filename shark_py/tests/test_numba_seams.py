@@ -224,7 +224,7 @@ def test_replay_loop_kernel_zero_ast_dependency_on_seamed_modules() -> None:
 
 
 def test_seam_constants_and_state_specs_match_live_modules() -> None:
-    """Invariant: All mirrored constants (91) and all 314 array specs in seam_abi.py match live modules and NamedTuples.
+    """Invariant: All mirrored constants (92) and all 311 array specs in seam_abi.py match live modules and NamedTuples.
     Tier: Tier 1 (pure in-memory schema verification, parallel-safe, zero LLVM compile).
     Budget: 1 thread, < 128 MB RAM.
     """
@@ -253,7 +253,7 @@ def test_seam_constants_and_state_specs_match_live_modules() -> None:
     specs = (
         ("otpe", bundle.otpe, OTPE_STATE_SPEC, 57),
         ("sd", bundle.sd, SD_STATE_SPEC, 23),
-        ("ahr", bundle.ahr, AHR_STATE_SPEC, 50),
+        ("ahr", bundle.ahr, AHR_STATE_SPEC, 47),
         ("k9", bundle.k9, K9_STATE_SPEC, 49),
         ("om", bundle.om, OM_STATE_SPEC, 45),
         ("bg", bundle.bg, BG_STATE_SPEC, 90),
@@ -266,7 +266,7 @@ def test_seam_constants_and_state_specs_match_live_modules() -> None:
         assert ptrs.size == exp_count and len(refs) == exp_count
         assert np.all(ptrs != 0)
         total_fields += exp_count
-    assert total_fields == 314, f"Expected 314 total seamed NamedTuple fields, got {total_fields}"
+    assert total_fields == 311, f"Expected 311 total seamed NamedTuple fields, got {total_fields}"
 
 
 def test_numba_build_target_resolution_and_headroom() -> None:

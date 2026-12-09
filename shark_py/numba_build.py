@@ -3,14 +3,14 @@
 Phase 1 (1 process):
     Warms fast shared leaf modules (``math_quat``, ``ik_math``, ``bone``, ``tracker``,
     ``human_skeleton``, ``hmd_recenter_guard``, ``session_shift_detector``,
-    ``live_swap_monitor``, ``slimebin_feeder``, ``arm_acquisition``, ``tiny_ori``,
+    ``live_swap_monitor``, ``slimebin_feeder``, ``arm_acquisition``,
     and ``analytical_smooth_spine.compute_raw_deltas_rad_njit``) so Phase 2 child
     processes never race on shared leaf ``.nbi``/``.nbc`` files on Windows.
 
 Phase 2 (parallel disjoint child processes with DAG wave for ``replay_loop``):
     Compiles disjoint targets concurrently under single-threaded BLAS/Numba env:
       - ``seam_otpe``        : OTPE @cfunc seam + replay boundary njit helpers
-      - ``seam_ahr``         : AHR @cfunc seam + infer/speculative-5Hz njit helpers
+      - ``seam_ahr``         : AHR @cfunc seam + pure-physics cycle njit helpers
       - ``seam_seated``      : Seated/Lying Drift @cfunc seam + SVF feed helper
       - ``seam_k9``          : High-Disturbance K9 @cfunc seam
       - ``seam_om``          : Online Mounting @cfunc seam
@@ -328,7 +328,6 @@ def _warm_phase1_leaves() -> dict[str, Any]:
         live_swap_monitor as sw_mod,
         posture_and_standing as ps_mod,
         session_shift_detector as sh_mod,
-        tiny_ori as to_mod,
     )
     from shark_py.slimevr import (
         bone as bone_mod,
@@ -416,6 +415,10 @@ def _warm_phase1_leaves() -> dict[str, Any]:
         ps_st, 0.005, 0.0, 1.6, 0.0, True, 1.0, 0.0, 0.0, 0.0, True,
         np.tile(r9, 9), True, False,
     )
+    ps_mod.posture_step_from_r_adj_bus_njit(
+        ps_st, 0.005, 0.0, 1.6, 0.0, True, 1.0, 0.0, 0.0, 0.0, True,
+        np.tile(r9, 9), True, feb_st.a_f, feb_st.ah_f, True, True,
+    )
     ps_mod.posture_on_pause_or_recenter_njit(ps_st)
 
     # 5. hmd_recenter_guard, session_shift_detector, live_swap_monitor
@@ -471,15 +474,6 @@ def _warm_phase1_leaves() -> dict[str, Any]:
     recs_ro.flags.writeable = False
     for rbuf in (recs_rw, recs_ro):
         sf._seg_psi_njit(rbuf["imu"]["raw_rot"], rbuf["imu"]["adj_rot"], 0, 2, 1)
-
-    # 7. tiny_ori leaf kernels (float32, matching live inference)
-    x_to = np.zeros((1, 4, 12, 8), dtype=np.float32)
-    w_to = np.ones(8, dtype=np.float32)
-    b_to = np.zeros(8, dtype=np.float32)
-    to_mod._silu_ip(x_to.copy())
-    to_mod._ln_act(x_to, w_to, b_to, 1e-5, True)
-    to_mod._ln_act(x_to, w_to, b_to, 1e-5, False)
-    to_mod._im2col(x_to, 3, 1, 1)
 
     # 8. arm_acquisition leaf kernels (pure make_bgref_state; zero bgref JIT calls)
     bg_st = bg_mod.make_bgref_state()
@@ -577,33 +571,33 @@ def _warm_seam_ahr() -> dict[str, Any]:
 
     addr = int(ahr.get_ahr_cfunc_addr())
     st = ahr.make_ahr_state()
-    ws_q = np.zeros(ahr.RING_5HZ_CAP * 36, dtype=np.float32)
-    ws_v = np.zeros(ahr.RING_5HZ_CAP * 21, dtype=np.float32)
-    ws_meta = np.zeros(ahr.AHR_META_LEN, dtype=np.int64)
-    ahr.ahr_prepare_infer_njit(st, 1.60, True, ws_q, ws_v, ws_meta)
-    ahr.ahr_finish_infer_njit(
+    ahr.ahr_prepare_cycle_njit(st, 1.60, True)
+    ahr.ahr_finish_cycle_njit(
         st,
         np.zeros((9, 6), dtype=np.float64),
         np.zeros(3, dtype=np.float64),
-        False,
         np.zeros(9, dtype=np.float64),
+        0, 1.0, 0.0, 0.0, 0.0,
+    )
+    ahr.ahr_finish_cycle_yc_njit(
+        st,
+        np.zeros((9, 6), dtype=np.float64),
+        np.zeros(3, dtype=np.float64),
         np.zeros(9, dtype=np.float64),
-        np.zeros(9, dtype=np.bool_),
-        np.full(8, 90.0, dtype=np.float64),
-        90.0,
-        np.ones(9, dtype=np.bool_),
-        ws_q, ws_v, 0, 0, 1.0, 0.0, 0.0, 0.0,
+        0, 1.0, 0.0, 0.0, 0.0,
+        np.zeros(7, dtype=np.float64),
     )
     ahr.ahr_bump_eq_epoch_njit(st)
     ahr.ahr_reset_full_njit(st)
     ahr.ahr_reset_yaw_njit(st)
     ahr.ahr_reset_mounting_njit(st, True)
+    ahr.ahr_set_paused_for_tracking_njit(st, True)
+    ahr.ahr_on_unpause_tracking_njit(st)
+    ahr.ahr_set_calibrated_mounting_mode_njit(st, True)
+    ahr.ahr_on_hmd_stabilizing_njit(st, True)
+    ahr.ahr_on_recenter_shift_njit(st)
+    ahr.ahr_set_paused_for_calibration_njit(st, True)
     ikm._compute_ah_state_code_njit(st)
-    sb = _make_dummy_slimebin_arrays()
-    ikm.build_speculative_5hz_njit(
-        sb, 0, 1, 1, 0, False, False, False,
-        st.ring_q5.copy(), st.ring_v5.copy(), 0, 0, 0, ws_q, ws_v,
-    )
     return {"target": "seam_ahr", "addr": addr, "ok": addr != 0}
 
 
@@ -639,8 +633,11 @@ def _warm_bgref() -> dict[str, Any]:
     bg.bgref_set_frozen_online_strap_njit(st, np.zeros(54, dtype=np.float64), 0)
     bg.bgref_snapshot_for_solve_njit(st, 1_000_000_000, 0.5, -1, -1)
     bg.bgref_solve_window_njit(st)
+    bg.bgref_solve_window_yc_njit(st, np.full(1, -1, dtype=np.int32), np.zeros((1, 7), dtype=np.float64))
     bg.bgref_advance_publish_njit(st, 1_000_000_000)
     bg.bgref_invalidate_pending_njit(st)
+    bg.bgref_set_paused_tracking_njit(st, True)
+    bg.bgref_on_unpause_tracking_njit(st)
     return {"target": "bgref", "addr": addr, "ok": addr != 0}
 
 

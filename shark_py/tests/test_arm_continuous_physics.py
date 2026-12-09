@@ -1,9 +1,9 @@
 """Permanent Tier 1 regression tests for clean continuous arm physics & guards.
 
 Invariants tested:
-    1. NEW P0-A (AutoHeadingRecovery): Cold uncorroborated TinyOri does not drive
-       arm slots k >= 7 when sev[k] == False (both graph-solved and non-graph
-       fallback paths), while corroborated sev[k] == True arm fusion still works.
+    1. Pure-Physics SVF4 Arbiter (AutoHeadingRecovery): arbitrate_svf4_pure_physics_njit
+       strictly holds upper-arm slots k >= 7 (w_strap[7..8] == 0.0) so BgRef 6-DoF
+       circular HMM owns upper arms exclusively (TinyOri retired).
     2. Subsystem 1 Live Slew & Boost (AutoHeadingRecovery): Live al/ar == True
        stores now_sec in TPUB, keeps w_pers == 1.0 (exact 0.500 deg/s floor at
        sig >= 10.0 deg or z <= 2.0), refreshes TPUB on inter-solve ticks, and
@@ -104,89 +104,25 @@ def _make_bg_inputs(
     return psi9, obs9, sig9, me9, lsp81
 
 
-def test_new_p0_a_cold_uncorroborated_tiny_ori_arm_guard() -> None:
-    """Verify NEW P0-A: cold uncorroborated TinyOri never drives k >= 7, while corroborated sev==True still works."""
-    svf_cor = np.zeros(9, dtype=np.float64)
-    svf_mask = np.zeros(9, dtype=np.bool_)
-    svf_ni = np.zeros(9, dtype=np.float64)
-    svf_tni = np.zeros(9, dtype=np.float64)
-    svf_eok = np.zeros(9, dtype=np.bool_)
-    svf_dnet = np.zeros(9, dtype=np.float64)
+def test_pure_physics_arbiter_holds_arms_for_bgref() -> None:
+    """Verify pure-physics SVF4 arbiter strictly holds upper arms (k >= 7) so BgRef 6-DoF HMM owns arms."""
+    svf_cor = np.full(9, 20.0, dtype=np.float64)
+    svf_mask = np.ones(9, dtype=np.bool_)
+    svf_ni = np.full(9, 400.0, dtype=np.float64)
+    svf_tni = np.full(9, 400.0, dtype=np.float64)
+    svf_eok = np.ones(9, dtype=np.bool_)
     svf_ecal = np.full(9, 400.0, dtype=np.float64)
-    svf_etst = np.full(9, 400.0, dtype=np.float64)
     svf_er = np.full(9, 0.96, dtype=np.float64)
-
-    # Strong TinyOri arm predictions (+24 deg L_UA, -28 deg R_UA), zero SVF4 on arms (sev[7]=sev[8]=False)
-    ori_obs = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 24.0, -28.0], dtype=np.float64)
-    ori_zf = ori_obs.copy()
-    ori_mzf = np.array([True] * 9, dtype=np.bool_)
-    ori_rsig = np.full(8, 3.0, dtype=np.float64)
-    ori_act = np.array([True] * 9, dtype=np.bool_)
-    rec_veto = np.zeros(9, dtype=np.bool_)
-    eopp = np.zeros(9, dtype=np.bool_)
-    app_yaw = np.zeros(9, dtype=np.float64)
-
-    # 1. Graph-solved path with active body SVF4 (band=True) but cold arms (sev[7]=sev[8]=False)
-    svf_mask[2] = True
-    svf_ni[2] = 400.0
-    svf_tni[2] = 400.0
-    _, fs_g, ms_g, _ = ahr_mod.fuse_unified_factor_graph_njit(
-        svf_cor, svf_mask, svf_ni, svf_tni,
-        400.0, 400.0, 0.96, True,
-        svf_eok, svf_dnet, svf_ecal, svf_etst, svf_er, False, 0.0,
-        ori_obs, ori_zf, ori_mzf, ori_rsig, 3.0, ori_act,
-        1.0, 0.60, 0.60, True, rec_veto,
-        10.0, eopp, False, False, False, app_yaw, False, True,
-    )
-    assert abs(float(fs_g[7])) < 1e-9 and not bool(ms_g[7])
-    assert abs(float(fs_g[8])) < 1e-9 and not bool(ms_g[8])
-
-    # 2. Graph-solved high-accel out-of-band path (tst_ac > 1.25): relative TinyOri edge must also skip cold k >= 7
-    _, fs_hi, ms_hi, _ = ahr_mod.fuse_unified_factor_graph_njit(
-        svf_cor, svf_mask, svf_ni, svf_tni,
-        400.0, 400.0, 0.96, True,
-        svf_eok, svf_dnet, svf_ecal, svf_etst, svf_er, False, 0.0,
-        ori_obs, ori_zf, ori_mzf, ori_rsig, 3.0, ori_act,
-        1.0, 0.60, 1.80, True, rec_veto,
-        10.0, eopp, False, False, False, app_yaw, False, True,
-    )
-    assert abs(float(fs_hi[7])) < 1e-9 and not bool(ms_hi[7])
-    assert abs(float(fs_hi[8])) < 1e-9 and not bool(ms_hi[8])
-
-    # 3. Non-graph fallback path (svf_graph_solved=False): _compute_ori_fallback_safe holds arm yaw unchanged
+    ot_me = np.full(9, 25.0, dtype=np.float64)
     app_hold = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.5, -4.2], dtype=np.float64)
-    _, fs_ng, _, _ = ahr_mod.fuse_unified_factor_graph_njit(
+    _, fs_g, _, band, w_strap = ahr_mod.arbitrate_svf4_pure_physics_njit(
         svf_cor, svf_mask, svf_ni, svf_tni,
-        400.0, 400.0, 0.96, False,
-        svf_eok, svf_dnet, svf_ecal, svf_etst, svf_er, False, 0.0,
-        ori_obs, ori_zf, ori_mzf, ori_rsig, 3.0, ori_act,
-        1.0, 0.60, 0.60, True, rec_veto,
-        10.0, eopp, False, False, False, app_hold, False, True,
+        400.0, 0.96, True, svf_eok, svf_ecal, svf_er, False, 0.0,
+        1.0, 0.60, 0.60, True, False, False, False, app_hold, False, ot_me,
     )
-    assert abs(float(fs_ng[7]) - 6.5) < 1e-9
-    assert abs(float(fs_ng[8]) - (-4.2)) < 1e-9
-
-    # 4. Corroborated arm (sev[7]=True, sev[8]=True with matching SVF4 + TinyOri): still fuses cleanly!
-    svf_cor_c = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 22.0, -24.0], dtype=np.float64)
-    svf_mask_c = np.array([False, False, True, False, False, False, False, True, True], dtype=np.bool_)
-    svf_ni_c = np.array([0.0, 0.0, 400.0, 0.0, 0.0, 0.0, 0.0, 420.0, 420.0], dtype=np.float64)
-    svf_tni_c = svf_ni_c.copy()
-    svf_eok_c = np.zeros(9, dtype=np.bool_)
-    svf_eok_c[6] = True
-    svf_eok_c[7] = True
-    svf_dnet_c = np.zeros(9, dtype=np.float64)
-    svf_dnet_c[6] = 22.0 * DEG_TO_RAD
-    svf_dnet_c[7] = -24.0 * DEG_TO_RAD
-    _, fs_cor, ms_cor, _ = ahr_mod.fuse_unified_factor_graph_njit(
-        svf_cor_c, svf_mask_c, svf_ni_c, svf_tni_c,
-        400.0, 400.0, 0.96, True,
-        svf_eok_c, svf_dnet_c, svf_ecal, svf_etst, svf_er, False, 0.0,
-        ori_obs, ori_zf, ori_mzf, ori_rsig, 3.0, ori_act,
-        1.0, 0.60, 0.60, True, rec_veto,
-        10.0, eopp, False, False, False, app_yaw, False, True,
-    )
-    assert bool(ms_cor[7]) and float(fs_cor[7]) > 15.0
-    assert bool(ms_cor[8]) and float(fs_cor[8]) < -15.0
+    assert band is True
+    assert float(w_strap[7]) == 0.0 and float(w_strap[8]) == 0.0
+    assert abs(float(fs_g[7]) - 6.5) < 1e-12 and abs(float(fs_g[8]) - (-4.2)) < 1e-12
 
 
 def test_subsystem1_live_unthrottled_slew_and_confidence_boost() -> None:

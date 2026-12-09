@@ -1138,6 +1138,20 @@ Eyeball inspection of Contain (`062454` at `414.75 s`) plus a 29-clip corpus sca
   - `tools/run_suite.py --tier fast --python-only`: **`211 passed, 175 deselected`** (`56.29 s`, `peak_rss = 1.50 GB`, `rc = 0`).
   - `python -m shark_py verify-clean`: **`VERIFY_CLEAN PASS`** (`84` files, `0` non-ASCII, `0` scratch deps, `torch_loaded=False`, `0` lingering threads/children/zombies).
 
+### 2026-12-09 CET - Tier A Direct Improvements on Current Structure (`shark_py/`, `tools/`)
+
+- **Summary of Changes & Footprint Reduction (`-942` prod Python LOC: `68,787 -> 67,845 L`):**
+  - Retired `TinyOri` (`-2.513 MiB`, `3T -> 2T`, `-137.7 KB` AHR `ring_gaze5`, `seam_abi 314 -> 311`) with pure-physics `SVF4` + `w_strap` + `scz` zero-bleed (`-89.7%` frames, `0` events) and zero-alloc `50 Hz` arbiter (`-37.8%` CPU; `232252` `+1.905 deg` remains an honest 3-DOF static waist wall).
+  - Moved `hmd_off_head` onto acyclic `PostureState` read independently of `ah_on` across all live consumers (`OTPE`, `Spine`, `OME`, `LegTweaks`).
+  - Replaced `O_24` with `4-op R_z` live accel-polarity search (`-6.75 KB` polarity RAM; `4/4` `user1` `HIP=Rz180`, `0` FPs).
+  - Added lazy `_ensure_torch()` in `tools/sim_physical_imu.py` eliminating shared-process `no-torch` pollution.
+- **Verification & Review (Exact Parity + 3-Shard Pro `APPROVE`):**
+  - Spark `39/39` continuous 11-KPI diff vs Lego Wave 2 (`252.49 s` warm): **`387/387 UNCHANGED`**, `max_abs_delta = 0.0`.
+  - `--tier full`: **`336/336`** + **`19/19 tier2`** PASS + **`0`** `no-torch` pollution.
+  - `calib-eval`: exact **`21/21`** real + **`15/15`** synth + **`5/5`** ballast PASS; CMU `120 Hz` SIL: **`27/27`** PASS (`0.000 mm`).
+  - Field & targeted gates: **`10/10`** `user1`/`user2`, `085001` **`0.000000/0.000000`**, `001619` **`0.000000e+00`**.
+  - 3-shard fresh `Model: "pro"` PR review + hunk re-review: **`APPROVE` (`0 P0 / 0 P1 / 0 P2`)**.
+
 
 
 

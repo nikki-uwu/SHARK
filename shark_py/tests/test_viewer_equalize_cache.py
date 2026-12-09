@@ -69,8 +69,6 @@ def test_viewer_replay_and_stock_cache_key_scoping(tmp_path: Path) -> None:
         pkg / "shark" / "high_disturbance_filter.py",
         pkg / "shark" / "live_swap_monitor.py",
         pkg / "shark" / "session_shift_detector.py",
-        pkg / "shark" / "tiny_ori.py",
-        pkg / "shark" / "tiny_ori_v2.py",
         pkg / "shark" / "analytical_smooth_spine.py",
     ]
     non_replay_files = [

@@ -21,7 +21,7 @@ _SUBMODULES = frozenset(("cli", "io", "numba_build", "numba_cache", "shark", "sl
 _MOD_EXPORTS: dict[str, tuple[str, ...]] = {
     "cli": ("verify_clean",),
     "io": ("EtalonReplayConfig", "RefSeededReplayConfig", "ReplayIkHeadingManager", "StageProfile", "load_slimebin", "read_slimelv2", "run_batch_replays", "run_calib_eval", "run_etalon_replay", "run_ref_seeded_replay", "write_slimelv2"),
-    "shark": ("AnalyticalSmoothSpine", "AutoHeadingOriKotlinNet", "AutoHeadingRecovery", "BackgroundReferenceEstimator", "BlindTrackerAutoId", "ContinuousMountingCalibrator", "FirstTimeSetupCalibrator", "HighDisturbanceTrackerFilter", "HmdRecenterGuard", "IkCaptureBuffer", "IkDefaults", "IkHeadingConfig", "IkHeadingConfigManager", "IkHeadingManager", "LiveSwapMonitor", "OnlineMountingEstimator", "OnlineTrackerPositionEstimator", "PhysicsProportionsCalibrator", "SeatedLyingDriftEstimator", "SessionShiftDetector", "TrackerAccelPolarityMonitor"),
+    "shark": ("AnalyticalSmoothSpine", "AutoHeadingRecovery", "BackgroundReferenceEstimator", "BlindTrackerAutoId", "ContinuousMountingCalibrator", "FirstTimeSetupCalibrator", "HighDisturbanceTrackerFilter", "HmdRecenterGuard", "IkCaptureBuffer", "IkDefaults", "IkHeadingConfig", "IkHeadingConfigManager", "IkHeadingManager", "LiveSwapMonitor", "OnlineMountingEstimator", "OnlineTrackerPositionEstimator", "PhysicsProportionsCalibrator", "SeatedLyingDriftEstimator", "SessionShiftDetector", "TrackerAccelPolarityMonitor"),
     "slimevr": ("HumanSkeleton", "Quaternion", "Tracker", "Vector3"),
 }
 _EXPORT_MAP = {s: m for m, syms in _MOD_EXPORTS.items() for s in syms}

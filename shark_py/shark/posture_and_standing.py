@@ -51,6 +51,8 @@ PS_F_VEL_ANC_CLK: int = 10
 PS_F_YSTEP_DWELL: int = 11
 PS_F_YSTEP_FROZEN: int = 12
 PS_F_YSTEP_SUM_Y: int = 13
+PS_F_OH_5HZ_ACC: int = 14
+PS_F_OH_25HZ_ACC: int = 15
 PS_F_LEN: int = 16
 
 # i64 (8,) indices
@@ -59,7 +61,14 @@ PS_I_LAST_NS: int = 1
 PS_I_STEP_SEQ: int = 2
 PS_I_YSTEP_CNT: int = 3
 PS_I_YSTEP_MOVES: int = 4
+PS_I_OH_5HZ_W: int = 5
+PS_I_OH_25HZ_W: int = 6
 PS_I_LEN: int = 8
+
+OH_5HZ_CAP: int = 75
+OH_25HZ_CAP: int = 375
+OH_5HZ_DT_S: float = 0.195
+OH_25HZ_DT_S: float = 0.039
 
 # u8 (12,) indices
 PS_U_Y_STAND_VALID: int = 0
@@ -87,6 +96,10 @@ class PostureState(NamedTuple):
     hmd_vanc_pos: np.ndarray   # (3,) float64
     hmd_vanc_q: np.ndarray     # (4,) float64 [w, x, y, z]
     r_scratch: np.ndarray      # (36,) float64
+    oh_5hz_p: np.ndarray       # (75, 3) float64
+    oh_5hz_qh: np.ndarray      # (75, 4) float64
+    oh_5hz_rb: np.ndarray      # (75, 4, 9) float64 [HIP, CHEST, L_TH, R_TH]
+    oh_25hz_a2: np.ndarray     # (375, 2) float64 [||a_f_ch||^2, ||ah_f||^2]
 
 
 @njit(nogil=True, cache=True)
@@ -159,7 +172,12 @@ def posture_on_pause_or_recenter_njit(ps: PostureState) -> None:
     ps.u8[PS_U_HAS_VEL_ANC] = np.uint8(0)
     ps.f64[PS_F_HMD_SPD] = 0.0
     ps.f64[PS_F_HMD_ROT_DPS] = 0.0
+    ps.f64[PS_F_OH_5HZ_ACC] = 0.0
+    ps.f64[PS_F_OH_25HZ_ACC] = 0.0
+    ps.i64[PS_I_OH_5HZ_W] = 0
+    ps.i64[PS_I_OH_25HZ_W] = 0
     ps.u8[PS_U_HMD_LIVE] = np.uint8(0)
+    ps.u8[PS_U_HMD_OFF_HEAD] = np.uint8(0)
     _reset_y_step_candidate_njit(ps)
 
 
@@ -426,6 +444,184 @@ def posture_step_direct_njit(
 
 
 @njit(nogil=True, cache=True)
+def _rot3_ang_deg_s(a: np.ndarray, b: np.ndarray) -> float:
+    tr = (
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+        + a[3] * b[3] + a[4] * b[4] + a[5] * b[5]
+        + a[6] * b[6] + a[7] * b[7] + a[8] * b[8]
+    )
+    c = _clamp(0.5 * (tr - 1.0), -1.0, 1.0)
+    return math.acos(c) * _RAD_TO_DEG
+
+
+@njit(nogil=True, cache=True)
+def posture_step_off_head_njit(
+    ps: PostureState,
+    dt_s: float,
+    phx: float,
+    phy: float,
+    phz: float,
+    has_q: bool,
+    qw: float,
+    qx: float,
+    qy: float,
+    qz: float,
+    hmd_age_ok: bool,
+    r_adj81: np.ndarray,
+    a_f27: np.ndarray,
+    ah_f3: np.ndarray,
+    ch_usable: bool,
+    hmd_usable: bool,
+) -> bool:
+    """Native front-end HMD off-head detector (5 Hz pose + 25 Hz bus SVF4 -> 1 Hz eval)."""
+    f64 = ps.f64
+    i64 = ps.i64
+    u8 = ps.u8
+    if (not math.isfinite(dt_s)) or dt_s < 0.0 or dt_s > 0.5:
+        f64[PS_F_OH_5HZ_ACC] = 0.0
+        f64[PS_F_OH_25HZ_ACC] = 0.0
+        i64[PS_I_OH_5HZ_W] = 0
+        i64[PS_I_OH_25HZ_W] = 0
+        u8[PS_U_HMD_OFF_HEAD] = np.uint8(0)
+        return False
+    dt = _clamp(dt_s, 0.0, 0.5)
+    f64[PS_F_OH_5HZ_ACC] += dt
+    f64[PS_F_OH_25HZ_ACC] += dt
+
+    if ch_usable and hmd_usable:
+        w25 = int(i64[PS_I_OH_25HZ_W])
+        if w25 == 0 or f64[PS_F_OH_25HZ_ACC] >= OH_25HZ_DT_S:
+            cx, cy, cz = a_f27[6], a_f27[7], a_f27[8]
+            hx, hy, hz = ah_f3[0], ah_f3[1], ah_f3[2]
+            if math.isfinite(cx + cy + cz + hx + hy + hz):
+                f64[PS_F_OH_25HZ_ACC] = 0.0
+                sl25 = w25 % OH_25HZ_CAP
+                ps.oh_25hz_a2[sl25, 0] = cx * cx + cy * cy + cz * cz
+                ps.oh_25hz_a2[sl25, 1] = hx * hx + hy * hy + hz * hz
+                i64[PS_I_OH_25HZ_W] = w25 + 1
+
+    qn2 = qw * qw + qx * qx + qy * qy + qz * qz
+    hmd_ok = (
+        hmd_age_ok
+        and has_q
+        and math.isfinite(phx + phy + phz + qw + qx + qy + qz)
+        and math.isfinite(qn2)
+        and qn2 > 1e-12
+    )
+    if hmd_ok:
+        w5 = int(i64[PS_I_OH_5HZ_W])
+        if w5 == 0 or f64[PS_F_OH_5HZ_ACC] >= OH_5HZ_DT_S:
+            r_ok = True
+            for bi in range(4):
+                sl_b = 0 if bi == 0 else (bi + 1)
+                ro = sl_b * 9
+                s2 = 0.0
+                for m in range(9):
+                    v = r_adj81[ro + m]
+                    if not math.isfinite(v):
+                        r_ok = False
+                        break
+                    s2 += v * v
+                if (not r_ok) or s2 < 1.0:
+                    r_ok = False
+                    break
+            if r_ok:
+                f64[PS_F_OH_5HZ_ACC] = 0.0
+                sl5 = w5 % OH_5HZ_CAP
+                ps.oh_5hz_p[sl5, 0] = phx
+                ps.oh_5hz_p[sl5, 1] = phy
+                ps.oh_5hz_p[sl5, 2] = phz
+                invq = 1.0 / math.sqrt(qn2)
+                ps.oh_5hz_qh[sl5, 0] = qw * invq
+                ps.oh_5hz_qh[sl5, 1] = qx * invq
+                ps.oh_5hz_qh[sl5, 2] = qy * invq
+                ps.oh_5hz_qh[sl5, 3] = qz * invq
+                for bi in range(4):
+                    sl_b = 0 if bi == 0 else (bi + 1)
+                    ro = sl_b * 9
+                    for m in range(9):
+                        ps.oh_5hz_rb[sl5, bi, m] = r_adj81[ro + m]
+                w5_next = w5 + 1
+                i64[PS_I_OH_5HZ_W] = w5_next
+                if w5_next >= 25 and (w5_next % 5) == 0:
+                    n5 = w5_next if w5_next < OH_5HZ_CAP else OH_5HZ_CAP
+                    r0 = (w5_next - n5) % OH_5HZ_CAP
+                    px0, py0, pz0 = ps.oh_5hz_p[r0, 0], ps.oh_5hz_p[r0, 1], ps.oh_5hz_p[r0, 2]
+                    qh0w, qh0x, qh0y, qh0z = ps.oh_5hz_qh[r0, 0], ps.oh_5hz_qh[r0, 1], ps.oh_5hz_qh[r0, 2], ps.oh_5hz_qh[r0, 3]
+                    hd = 0.0
+                    hr = 0.0
+                    br = 0.0
+                    for i in range(1, n5):
+                        r = r0 + i
+                        if r >= OH_5HZ_CAP:
+                            r -= OH_5HZ_CAP
+                        dx = ps.oh_5hz_p[r, 0] - px0
+                        dy = ps.oh_5hz_p[r, 1] - py0
+                        dz = ps.oh_5hz_p[r, 2] - pz0
+                        d_h = math.sqrt(dx * dx + dy * dy + dz * dz)
+                        if d_h > hd:
+                            hd = d_h
+                        a_h = qangle_r_s(qh0w, qh0x, qh0y, qh0z, ps.oh_5hz_qh[r, 0], ps.oh_5hz_qh[r, 1], ps.oh_5hz_qh[r, 2], ps.oh_5hz_qh[r, 3]) * _RAD_TO_DEG
+                        if a_h > hr:
+                            hr = a_h
+                        for bi in range(4):
+                            a_b = _rot3_ang_deg_s(ps.oh_5hz_rb[r0, bi], ps.oh_5hz_rb[r, bi])
+                            if a_b > br:
+                                br = a_b
+                    w25_tot = int(i64[PS_I_OH_25HZ_W])
+                    n25 = w25_tot if w25_tot < OH_25HZ_CAP else OH_25HZ_CAP
+                    if n25 >= 25:
+                        s25 = (w25_tot - n25) % OH_25HZ_CAP
+                        sc_sq = 0.0
+                        sa_sq = 0.0
+                        for j in range(n25):
+                            rj = s25 + j
+                            if rj >= OH_25HZ_CAP:
+                                rj -= OH_25HZ_CAP
+                            sc_sq += ps.oh_25hz_a2[rj, 0]
+                            sa_sq += ps.oh_25hz_a2[rj, 1]
+                        c_rms = math.sqrt(sc_sq / float(n25))
+                        a_rms = math.sqrt(sa_sq / float(n25))
+                    else:
+                        c_rms = 0.0
+                        a_rms = 0.0
+                    off_h = (hd < 0.03 and hr < 2.0 and (c_rms >= 0.18 or br > 12.0)) or (n25 >= 25 and c_rms >= 0.25 and a_rms < 0.04)
+                    u8[PS_U_HMD_OFF_HEAD] = np.uint8(1 if off_h else 0)
+    return u8[PS_U_HMD_OFF_HEAD] != 0
+
+
+@njit(nogil=True, cache=True)
+def posture_step_from_r_adj_bus_njit(
+    ps: PostureState,
+    dt_s: float,
+    phx: float,
+    phy: float,
+    phz: float,
+    has_q: bool,
+    qw: float,
+    qx: float,
+    qy: float,
+    qz: float,
+    hmd_age_ok: bool,
+    r_adj81: np.ndarray,
+    has_waist: bool,
+    a_f27: np.ndarray,
+    ah_f3: np.ndarray,
+    ch_usable: bool,
+    hmd_usable: bool,
+) -> None:
+    """Acyclic front-end posture step computing hmd_off_head from FrontEndSignalBus + R_adj."""
+    off_h = posture_step_off_head_njit(
+        ps, dt_s, phx, phy, phz, has_q, qw, qx, qy, qz, hmd_age_ok,
+        r_adj81, a_f27, ah_f3, ch_usable, hmd_usable,
+    )
+    posture_step_from_r_adj_njit(
+        ps, dt_s, phx, phy, phz, has_q, qw, qx, qy, qz, hmd_age_ok,
+        r_adj81, has_waist, off_h,
+    )
+
+
+@njit(nogil=True, cache=True)
 def posture_step_from_r_adj_njit(
     ps: PostureState,
     dt_s: float,
@@ -471,6 +667,10 @@ def make_posture_state() -> PostureState:
         hmd_vanc_pos=np.zeros(3, dtype=np.float64),
         hmd_vanc_q=np.array((1.0, 0.0, 0.0, 0.0), dtype=np.float64),
         r_scratch=np.zeros(36, dtype=np.float64),
+        oh_5hz_p=np.zeros((OH_5HZ_CAP, 3), dtype=np.float64),
+        oh_5hz_qh=np.zeros((OH_5HZ_CAP, 4), dtype=np.float64),
+        oh_5hz_rb=np.zeros((OH_5HZ_CAP, 4, 9), dtype=np.float64),
+        oh_25hz_a2=np.zeros((OH_25HZ_CAP, 2), dtype=np.float64),
     )
     ps.f64[PS_F_EXP_EYE_H] = 1.60
     posture_reset_njit(ps)
@@ -683,6 +883,12 @@ class PostureAndStandingState:
             r_rsh_y = _up_y(r_sh)
             cos_k = _cos_knee()
 
+        if hmd_off_head is None and use_bus_r:
+            off_h = bool(posture_step_off_head_njit(
+                st, dt, phx, phy, phz, has_q, qw, qx, qy, qz, hmd_age_ok,
+                shared_bus.r_adj_latest, shared_bus.a_f, shared_bus.ah_f,
+                bool(shared_bus.slot_usable[2]), bool(shared_bus.hmd_svf_usable),
+            ))
         posture_step_direct_njit(
             st, dt, phx, phy, phz, has_q, qw, qx, qy, qz, hmd_age_ok,
             r_hip_y, r_waist_y, r_ch_y, r_lth_y, r_rth_y, r_lsh_y, r_rsh_y,
@@ -693,6 +899,10 @@ class PostureAndStandingState:
 
 __all__ = [
     "NUM_BODY_SLOTS",
+    "OH_25HZ_CAP",
+    "OH_25HZ_DT_S",
+    "OH_5HZ_CAP",
+    "OH_5HZ_DT_S",
     "PS_F_EXP_EYE_H",
     "PS_F_HMD_H_RATIO",
     "PS_F_HMD_ROT_DPS",
@@ -702,6 +912,8 @@ __all__ = [
     "PS_F_LEN",
     "PS_F_MEAN_COS_KNEE",
     "PS_F_MOVE_CLK",
+    "PS_F_OH_25HZ_ACC",
+    "PS_F_OH_5HZ_ACC",
     "PS_F_P_LYING_ORIENT",
     "PS_F_VEL_ANC_CLK",
     "PS_F_YSTEP_DWELL",
@@ -710,6 +922,8 @@ __all__ = [
     "PS_F_Y_STAND",
     "PS_I_LAST_NS",
     "PS_I_LEN",
+    "PS_I_OH_25HZ_W",
+    "PS_I_OH_5HZ_W",
     "PS_I_STEP_SEQ",
     "PS_I_YSTEP_CNT",
     "PS_I_YSTEP_MOVES",
@@ -742,6 +956,8 @@ __all__ = [
     "posture_set_expected_eye_h_njit",
     "posture_set_hmd_off_head_njit",
     "posture_step_direct_njit",
+    "posture_step_from_r_adj_bus_njit",
     "posture_step_from_r_adj_njit",
+    "posture_step_off_head_njit",
     "smoothstep_s",
 ]
