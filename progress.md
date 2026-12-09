@@ -1155,7 +1155,22 @@ Eyeball inspection of Contain (`062454` at `414.75 s`) plus a 29-clip corpus sca
   - Re-froze `etalon/baseline_shark_v1.json` (`1,958,821` B, SHA-256 `cfadec7af6175666cc6963ea71c3202c62f8d88dd9829af79919c560e984bc84`; local self-diff **`387/387 UNCHANGED`**, `max_abs_delta = 0.0`).
   - Updated `tools/shark_replay_viewer.py` (`DEFAULT_JAR` fix), `tools/sync_to_spark.py`, `tools/EtalonReplayRunner.java`, and `tools/RefSeededReplayRunner.java` for Tier A parity.
 
+### 2026-12-09 CET - `V2_MIRAGE` Unified Arm Fix Ship (`SHARK` + `SlimeVR-Server alpha/v1 @ 35f21d174`)
 
-
-
+- **`SlimeVR-Server origin/alpha/v1 @ 35f21d174` (`35f21d17457d76d80a5df14bf07f128751eab409`):**
+  - 3 files (`BackgroundReferenceEstimator.kt`, `BackgroundReferenceSpatialAndArms.kt`, `ArmBlockSchurAndG8NcTest.kt`), `0 B` Arena growth (`6,800,371 B <= 6,815,744 B`), `0 B/slice` solve alloc, `runArmControllerHmmV31Impl = 5,649 B < 7,000 B`, `0` new `Ref$*` boxes, `q_hg1 = 0.0`, `ARM_CH2_SIG_CAL_MAX_DEG = 8.0` untouched.
+- **`SHARK` (`main`):**
+  - `shark_py/shark/bg_reference_estimator.py`, `shark_py/io/replay_runner.py` (`carry_attachment` `(2, 7, 8)` across `"yaw"` taps), `shark_py/tests/test_arm_block_schur_and_g8_nc.py`, `tools/RefSeededReplayRunner.java` (`carry_attachment` `(2, 7, 8)` parity), `etalon/baseline_shark_v1.json` (`1,906,486 B`, SHA-256 `c95b7b049dad484683f2eda71b259cdeaccfee2eaab4fec7f60e24cf253eb514`), `CODE_MAP.md` (`456/456` fresh), `LESSONS_LEARNED.md` (Sec 26.13).
+- **Verification Summary:**
+  - Windows Python full suite: `335` Pass-1 + `19` Tier-2 + `verify-clean` PASS.
+  - 6-clip + Eq0 Java-vs-Python parity: `062454`/`232252`/`231106`/`023041` arm `|J-P| <= 0.0021 deg`, `085001` exact `0.000000`, `001619` `0.0000%` bleed, `232252` Eq0 `L_UA 400..700 s` `0.5291 == 0.5291 deg` (`0.000000` diff).
+  - Independent `Model: "pro"` PR review: **`APPROVE` (`0 P0 / 0 P1 / 0 P2`)** across `L1..L5`.
+  - Tier-3 Gradle: `spotlessCheck` PASS, **`948/949`** + standalone soak `3/3` = **`951/952`** across `60` suites (`0` fail).
+  - Standalone Tier-2 soak: **`14.621 / 16.469 us/tick`**, `+0.01 / +0.00 MB`, `0.000000 mm` stretch.
+  - `-Xmx128M --calib-eval --heap-ballast-check`: **`21/21`** real (`cv_prop_mean = 3.741%`), **`15/15`** synth (`0.651 cm`), `45 MB` ballast **`0.07 MB < 6.0 MB`**.
+  - CMU `120 Hz` SIL: **`27/27`** PASS (`5.15 s`, `100.00%`, `0.000 deg`, `0.000 mm`).
+  - Spark `39/39` `ref_v4_3` Java Spike Gate (`199.79 s`): **`47 IMPROVED / 328 UNCHANGED / 4 TRADE-OFF / 8 REGRESSED`** (`0` genuine regressions), **`0/39 > 0.5 deg`** Java-vs-Python parity across `1,008` slot pairs (arm max `0.0475 deg`), `0` NaN, `0` lockups, `0.000533 mm` stretch; **`387/387 UNCHANGED`** live Spark self-diff (`max_abs_delta = 0.0`).
+- **Stamped JAR & Portables:**
+  - `dist/slimevr.jar` (`27,066,168 B`, SHA-256 `69d8bfc9dd30ba38b9cec11de41af70dd708130f94f5f14edbb0e298e717f3d0`, `GIT_COMMIT_HASH = 35f21d17`, `GIT_CLEAN = true`), `SlimeVR_Custom_Portable_35f21d17.zip` (`47,636,815 B`, SHA-256 `c6862d40...`), `SlimeVR_Custom_Portable_Linux_x64_35f21d17.tar.gz` (`162,605,398 B`, SHA-256 `795ef316...`), bit-exact JAR match in all 3.
+  - 60 s live GUI perf: minimized `3.90% / 0.00% GPU / 0 rAF`, unfocused `7.49% / 3.29% GPU`, focused `22.98% / 3.71% GPU`, `STRAY_COUNT=0`, `%APPDATA%` `0 B` touched.
 

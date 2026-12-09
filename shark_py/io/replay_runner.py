@@ -1357,12 +1357,13 @@ class RefSeededReplayConfig:
 
 
 def carry_attachment(arrays, recording, seed, f_start):
-    """Transport only the seeded chest-local correction across confirmed yaw taps.
+    """Transport only the seeded chest and upper-arm local corrections across confirmed yaw taps.
 
     From the seed-frame raw sensor, recorded adjusted sensor, and seed's world
     rotation get the seed epoch's recorded local mount. Right-multiply that
-    fixed local correction onto subsequent recorded adjusted chest quaternions.
-    Every recorded yaw reset remains on the left. No post-start segment fitting.
+    fixed local correction onto subsequent recorded adjusted quaternions for
+    chest and upper arms (slots 2, 7, 8). Every recorded yaw reset remains on
+    the left. No post-start segment fitting.
     """
     from scipy.spatial.transform import Rotation
     from shark_py.io.slimebin_feeder import HR_FLAG_IMU_CONN_BASE
@@ -1381,27 +1382,27 @@ def carry_attachment(arrays, recording, seed, f_start):
         if line.strip():
             row = json.loads(line)
             events.setdefault(row.get("resetCounter"), []).append(row.get("type"))
-    j = 2
-    if not arrays.flags[f_start] & (1 << (HR_FLAG_IMU_CONN_BASE+j)):
-        return
-    if not all(np.isfinite(q).all() and np.dot(q,q)>1e-10
-               for q in (arrays.imu_raw_q[f_start,j],arrays.imu_adj_q[f_start,j])):
-        return
-    raw = Rotation.from_quat(arrays.imu_raw_q[f_start, j], scalar_first=True)
-    recorded = Rotation.from_quat(arrays.imu_adj_q[f_start, j], scalar_first=True)
-    world = Rotation.from_quat(arrays.rmo_l_wxyz[j],scalar_first=True)
-    seeded_mount = Rotation.from_quat(arrays.rmo_r_wxyz[j],scalar_first=True)
-    recorded_mount = (world * raw).inv() * recorded
-    correction = recorded_mount.inv() * seeded_mount
     transitions = (np.flatnonzero(np.diff(epochs[f_start:])) + f_start + 1).tolist()
-    for start, end in zip(transitions, transitions[1:] + [len(epochs)]):
-        counter = int(epochs[start])
-        if counter != int(epochs[start-1])+1 or events.get(counter) != ["yaw"]:
-            break
-        q = arrays.imu_adj_q[start:end, j]
-        valid = np.isfinite(q).all(axis=1) & (np.sum(q*q,axis=1)>1e-10)
-        if valid.any():
-            q[valid] = (Rotation.from_quat(q[valid], scalar_first=True) * correction).as_quat(scalar_first=True)
+    for j in (2, 7, 8):
+        if not (arrays.flags[f_start] & (1 << (HR_FLAG_IMU_CONN_BASE + j))):
+            continue
+        if not all(np.isfinite(q).all() and np.dot(q, q) > 1e-10
+                   for q in (arrays.imu_raw_q[f_start, j], arrays.imu_adj_q[f_start, j], arrays.rmo_l_wxyz[j], arrays.rmo_r_wxyz[j])):
+            continue
+        raw = Rotation.from_quat(arrays.imu_raw_q[f_start, j], scalar_first=True)
+        recorded = Rotation.from_quat(arrays.imu_adj_q[f_start, j], scalar_first=True)
+        world = Rotation.from_quat(arrays.rmo_l_wxyz[j], scalar_first=True)
+        seeded_mount = Rotation.from_quat(arrays.rmo_r_wxyz[j], scalar_first=True)
+        recorded_mount = (world * raw).inv() * recorded
+        correction = recorded_mount.inv() * seeded_mount
+        for start, end in zip(transitions, transitions[1:] + [len(epochs)]):
+            counter = int(epochs[start])
+            if counter != int(epochs[start - 1]) + 1 or events.get(counter) != ["yaw"]:
+                break
+            q = arrays.imu_adj_q[start:end, j]
+            valid = np.isfinite(q).all(axis=1) & (np.sum(q * q, axis=1) > 1e-10)
+            if valid.any():
+                q[valid] = (Rotation.from_quat(q[valid], scalar_first=True) * correction).as_quat(scalar_first=True)
 
 
 

@@ -240,6 +240,31 @@ public final class RefSeededReplayRunner {
         return out;
     }
 
+    private static Map<Integer, List<String>> loadResetEventLists(Path slimebinPath, ObjectMapper mapper) throws IOException {
+        String fn = slimebinPath.getFileName().toString();
+        String stem = fn.endsWith(".slimebin") ? fn.substring(0, fn.length() - 9) : fn;
+        Path resetsPath = slimebinPath.resolveSibling(stem + "_resets.jsonl");
+        if (!Files.exists(resetsPath)) return null;
+        Map<Integer, List<String>> map = new HashMap<>();
+        for (String line : Files.readAllLines(resetsPath, StandardCharsets.UTF_8)) {
+            String t = line.trim();
+            if (t.isEmpty()) continue;
+            JsonNode n = mapper.readTree(t);
+            if (n.has("resetCounter") && n.get("resetCounter").isIntegralNumber()) {
+                int rcKey = n.get("resetCounter").asInt();
+                String typeVal = (n.has("type") && !n.get("type").isNull()) ? n.get("type").asText() : null;
+                map.computeIfAbsent(rcKey, k -> new ArrayList<>()).add(typeVal);
+            }
+        }
+        return map;
+    }
+
+    private static boolean isSingleYawEvent(Map<Integer, List<String>> resetEventLists, int rc) {
+        if (resetEventLists == null) return false;
+        List<String> evs = resetEventLists.get(rc);
+        return evs != null && evs.size() == 1 && "yaw".equals(evs.get(0));
+    }
+
     private static Map<Integer, String> loadResetTypes(Path slimebinPath, ObjectMapper mapper) throws IOException {
         Map<Integer, String> map = new HashMap<>();
         String fn = slimebinPath.getFileName().toString();
@@ -368,23 +393,45 @@ public final class RefSeededReplayRunner {
         out[3] = (float) (pw * inv);
     }
 
-    private static double[][] readQuatArrayXyzw(JsonNode node, int nSlots) {
+    private static void mulQuatXyzwD(double[] a, double[] b, double[] out) {
+        double ax = a[0], ay = a[1], az = a[2], aw = a[3];
+        double bx = b[0], by = b[1], bz = b[2], bw = b[3];
+        out[0] = aw * bx + ax * bw + ay * bz - az * by;
+        out[1] = aw * by - ax * bz + ay * bw + az * bx;
+        out[2] = aw * bz + ax * by - ay * bx + az * bw;
+        out[3] = aw * bw - ax * bx - ay * by - az * bz;
+    }
+
+    private static boolean normQuatXyzwD(double x, double y, double z, double w, double[] out) {
+        double n2 = x * x + y * y + z * z + w * w;
+        if (!Double.isFinite(n2) || n2 <= 1e-10) {
+            out[0] = 0.0; out[1] = 0.0; out[2] = 0.0; out[3] = 1.0;
+            return false;
+        }
+        double inv = 1.0 / Math.sqrt(n2);
+        out[0] = x * inv; out[1] = y * inv; out[2] = z * inv; out[3] = w * inv;
+        return true;
+    }
+
+    private static double[][] readQuatArrayXyzw(JsonNode node, int nSlots, boolean[] validOut) {
         double[][] out = new double[nSlots][4];
         for (int j = 0; j < nSlots; j++) {
             out[j][3] = 1.0;
+            if (validOut != null) validOut[j] = false;
             if (node != null && node.isArray() && j < node.size() && node.get(j).isArray() && node.get(j).size() >= 4) {
                 JsonNode qn = node.get(j);
-                double x = qn.get(0).asDouble(0.0);
-                double y = qn.get(1).asDouble(0.0);
-                double z = qn.get(2).asDouble(0.0);
-                double w = qn.get(3).asDouble(1.0);
+                double x = qn.get(0).asDouble(Double.NaN);
+                double y = qn.get(1).asDouble(Double.NaN);
+                double z = qn.get(2).asDouble(Double.NaN);
+                double w = qn.get(3).asDouble(Double.NaN);
                 double n2 = x * x + y * y + z * z + w * w;
-                if (n2 > 1e-12 && Double.isFinite(n2)) {
+                if (n2 > 1e-10 && Double.isFinite(n2)) {
                     double inv = 1.0 / Math.sqrt(n2);
                     out[j][0] = x * inv;
                     out[j][1] = y * inv;
                     out[j][2] = z * inv;
                     out[j][3] = w * inv;
+                    if (validOut != null) validOut[j] = true;
                 }
             }
         }
@@ -623,8 +670,10 @@ public final class RefSeededReplayRunner {
         double spineFloorGain = seedNode.path("spine_floor_gain").asDouble(1.0);
         boolean useRawMountOverride = seedNode.path("use_raw_mount_override").asBoolean(false);
         int rawMountOverrideRc = seedNode.path("raw_mount_override_rc").asInt(seedNode.path("rc_start").asInt(-1));
-        double[][] rawMountLeftXyzw = readQuatArrayXyzw(seedNode.get("raw_mount_left_xyzw"), N_IMUS);
-        double[][] rawMountRightXyzw = readQuatArrayXyzw(seedNode.get("raw_mount_right_xyzw"), N_IMUS);
+        boolean[] rawMountLeftValid = new boolean[N_IMUS];
+        boolean[] rawMountRightValid = new boolean[N_IMUS];
+        double[][] rawMountLeftXyzw = readQuatArrayXyzw(seedNode.get("raw_mount_left_xyzw"), N_IMUS, rawMountLeftValid);
+        double[][] rawMountRightXyzw = readQuatArrayXyzw(seedNode.get("raw_mount_right_xyzw"), N_IMUS, rawMountRightValid);
 
         double[] yawDriftDeg = readDoubleArray(seedNode.get("yaw_drift_deg"), N_IMUS, 0.0);
         double[] uMinEig9 = readDoubleArray(seedNode.get("u_min_eig"), TOTAL_EDGE_SLOTS, 60.0);
@@ -650,6 +699,7 @@ public final class RefSeededReplayRunner {
         Path metaPath = slimebinPath.resolveSibling(stem + ".meta.json");
         JsonNode metaNode = Files.exists(metaPath) ? mapper.readTree(metaPath.toFile()) : null;
         Map<Integer, String> resetTypes = loadResetTypes(slimebinPath, mapper);
+        Map<Integer, List<String>> resetEventLists = loadResetEventLists(slimebinPath, mapper);
 
         // Read t0Ns from frame 0 and prescan [fStart, fLast] for:
         //  1. real VR controller presence (mirrors EtalonReplayRunner instead of trusting meta.json connected:false)
@@ -942,6 +992,18 @@ public final class RefSeededReplayRunner {
             polQWf36[j * 4 + 3] = Math.cos(0.5 * curPsi[j]);
         }
         float[] qScratch = new float[4];
+        // carry_attachment parity with shark_py/io/replay_runner.py: carry seeded chest & upper-arm
+        // local mount corrections (slots 2, 7, 8) across confirmed single-["yaw"] taps after f_start.
+        final int[] carrySlots = new int[]{2, 7, 8};
+        boolean carryArmed = false;
+        boolean carryHalted = false;
+        boolean carryActiveNow = false;
+        boolean[] carrySlotValid = new boolean[N_IMUS];
+        double[][] carryCorrXyzw = new double[N_IMUS][4];
+        double[] carryTmpA = new double[4];
+        double[] carryTmpB = new double[4];
+        double[] carryTmpC = new double[4];
+        double[] carryTmpD = new double[4];
 
         long tWall0 = System.nanoTime();
         int nFramesOut = 0;
@@ -997,7 +1059,41 @@ public final class RefSeededReplayRunner {
                         nextInferS = tS + 3.5;
                         nextBgSolveS = tS + BackgroundReferenceEstimator.STRIDE_S;
                         nextSwapEvalS = tS + 5.0;
+                        if (useRawMountOverride && rawMountOverrideRc == rc && resetEventLists != null) {
+                            carryArmed = true;
+                            for (int cj : carrySlots) {
+                                if ((flags & (1 << (15 + cj))) == 0) continue;
+                                if (!rawMountLeftValid[cj] || !rawMountRightValid[cj]) continue;
+                                int co = base + 120 + cj * 48;
+                                boolean rawOk = normQuatXyzwD(
+                                    bb.getFloat(co + 0), bb.getFloat(co + 4), bb.getFloat(co + 8), bb.getFloat(co + 12),
+                                    carryTmpA
+                                );
+                                boolean adjOk = normQuatXyzwD(
+                                    bb.getFloat(co + 16), bb.getFloat(co + 20), bb.getFloat(co + 24), bb.getFloat(co + 28),
+                                    carryTmpB
+                                );
+                                if (!rawOk || !adjOk) continue;
+                                // recorded_mount = (world * raw)^-1 * recorded; correction = recorded_mount^-1 * seeded_mount
+                                mulQuatXyzwD(rawMountLeftXyzw[cj], carryTmpA, carryTmpC);
+                                carryTmpC[0] = -carryTmpC[0]; carryTmpC[1] = -carryTmpC[1]; carryTmpC[2] = -carryTmpC[2];
+                                mulQuatXyzwD(carryTmpC, carryTmpB, carryTmpD);
+                                carryTmpD[0] = -carryTmpD[0]; carryTmpD[1] = -carryTmpD[1]; carryTmpD[2] = -carryTmpD[2];
+                                mulQuatXyzwD(carryTmpD, rawMountRightXyzw[cj], carryTmpC);
+                                if (normQuatXyzwD(carryTmpC[0], carryTmpC[1], carryTmpC[2], carryTmpC[3], carryCorrXyzw[cj])) {
+                                    carrySlotValid[cj] = true;
+                                }
+                            }
+                        }
                     } else if (rc != prevRc) {
+                        if (carryArmed && !carryHalted) {
+                            if (rc == prevRc + 1 && isSingleYawEvent(resetEventLists, rc)) {
+                                carryActiveNow = true;
+                            } else {
+                                carryHalted = true;
+                                carryActiveNow = false;
+                            }
+                        }
                         String rType = resetTypes.getOrDefault(rc, "yaw");
                         frontEndBus.resetContinuity();
                         postureState.onPauseOrRecenter();
@@ -1192,6 +1288,20 @@ public final class RefSeededReplayRunner {
                             // Reconstruct exact Reference R_meas_0 = Ry(psi_seg) * R_raw * L_mount
                             // for xfer_rc* / batch_mount segments (reverts to imu_adj_rot after any real reset).
                             mulQuatXyzw3Into(rawMountLeftXyzw[j], rnx, rny, rnz, rnw, rawMountRightXyzw[j], qScratch);
+                        } else if (carryActiveNow && carrySlotValid[j]) {
+                            if (normQuatXyzwD(qax, qay, qaz, qaw, carryTmpA)) {
+                                mulQuatXyzwD(carryTmpA, carryCorrXyzw[j], carryTmpB);
+                                if (normQuatXyzwD(carryTmpB[0], carryTmpB[1], carryTmpB[2], carryTmpB[3], carryTmpC)) {
+                                    qScratch[0] = (float) carryTmpC[0];
+                                    qScratch[1] = (float) carryTmpC[1];
+                                    qScratch[2] = (float) carryTmpC[2];
+                                    qScratch[3] = (float) carryTmpC[3];
+                                } else {
+                                    normQuatXyzwInto(qax, qay, qaz, qaw, qScratch);
+                                }
+                            } else {
+                                normQuatXyzwInto(qax, qay, qaz, qaw, qScratch);
+                            }
                         } else {
                             normQuatXyzwInto(qax, qay, qaz, qaw, qScratch);
                         }
