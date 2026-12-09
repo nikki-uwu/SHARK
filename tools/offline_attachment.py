@@ -484,7 +484,18 @@ def _loosen(link, tk, events, layout, loosen_tilt=True):
 
 def _loosen_heading_breaks(link, tk, sess, layout):
     """Loosen room heading continuity ONLY for a specific tracker that actually disconnected/rebooted."""
-    if len(tk) < 2 or len(sess.get("rc_segments", ())) < 2:
+    if len(tk) < 2:
+        return
+    phys_breaks = sess.get("phys_imu_breaks_by_k")
+    if isinstance(phys_breaks, dict):
+        for k, cols in layout.items():
+            for t_cut in phys_breaks.get(k, ()):
+                ids = np.flatnonzero((tk[:-1] <= t_cut) & (tk[1:] >= t_cut))
+                if len(ids) > 0:
+                    j = int(ids[0])
+                    link[j, cols[3]] = 1.0 / (1.0 / link[j, cols[3]] + math.radians(45.0) ** 2)
+        return
+    if len(sess.get("rc_segments", ())) < 2:
         return
     t = sess["t"]
     n = len(t)

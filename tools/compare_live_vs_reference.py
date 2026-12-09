@@ -1975,7 +1975,20 @@ def _compute_kpis(
     # Pillar D: Structural Invariants (KPI-11)
     # ------------------------------------------------------------------
     len_live_eff = len_live if len_live is not None else np.linalg.norm(live_tail[:, :16] - live_head[:, :16], axis=-1)
-    live_internal_stretch_mm = float(np.max(np.ptp(len_live_eff, axis=0)) * 1000.0) if n > 0 else 0.0
+    if n > 0:
+        fin_cols_eff = np.any(np.isfinite(len_live_eff), axis=0)
+        if np.any(fin_cols_eff):
+            live_internal_stretch_mm = float(
+                np.max(
+                    np.nanmax(len_live_eff[:, fin_cols_eff], axis=0)
+                    - np.nanmin(len_live_eff[:, fin_cols_eff], axis=0)
+                )
+                * 1000.0
+            )
+        else:
+            live_internal_stretch_mm = 0.0
+    else:
+        live_internal_stretch_mm = 0.0
     clean_step = good_step[:, None] & (dcs_w_b >= 0.80) & fresh_b & active_bone_mask[None, :]
     n_clean_steps = int(np.sum(clean_step))
     n_c0_live_err10 = int(np.sum(clean_step & (step_rot_err_deg >= 10.0) & (dR_live_step_deg >= 10.0)))
@@ -1983,8 +1996,9 @@ def _compute_kpis(
     c0_spike_rate_pct = round(100.0 * n_c0_live_err10 / n_clean_steps, 5) if n_clean_steps > 0 else 0.0
     dq_dt_deg_s = dR_live_step_deg / dt[:, None]
 
+    fin_ls_kpi = live_stretch_mm[np.isfinite(live_stretch_mm)]
     kpi_pillar_d = {
-        "max_stretch_mm": round(float(np.max(live_stretch_mm)), 6) if live_stretch_mm.size else 0.0,
+        "max_stretch_mm": round(float(np.max(fin_ls_kpi)), 6) if fin_ls_kpi.size else 0.0,
         "live_internal_stretch_mm": round(live_internal_stretch_mm, 6),
         "nans": int(raw_nans),
         "c0_spike_rate": {
@@ -2135,8 +2149,18 @@ def compare_live_and_reference(
     del R_world_diff
 
     # 4. Bone-length stretch (mm) & floor penetration (cm)
+    # Measure true live bone rigidity against live's own per-bone median length so canonical_user
+    # or HMD-fallback reference proportions never false-fail KPI-11 against stale .meta.json lengths.
     len_live = np.linalg.norm(live_tail[:, :16] - live_head[:, :16], axis=-1)
-    live_stretch_mm = np.abs(len_live - ref_lens[None, :16]) * 1000.0
+    live_base_lens = np.full(len_live.shape[1], np.nan, dtype=np.float64)
+    if n > 0:
+        fin_live_cols = np.any(np.isfinite(len_live), axis=0)
+        if np.any(fin_live_cols):
+            live_base_lens[fin_live_cols] = np.nanmedian(len_live[:, fin_live_cols], axis=0)
+        live_stretch_mm = np.abs(len_live - live_base_lens[None, :]) * 1000.0
+    else:
+        live_stretch_mm = np.zeros_like(len_live)
+    live_vs_ref_bo_delta_mm = np.abs(live_base_lens - ref_lens[:16]) * 1000.0 if n > 0 else np.zeros(0, dtype=np.float64)
     len_ref = np.linalg.norm(ref_tail[:, :16] - ref_head[:, :16], axis=-1)
     ref_stretch_mm = np.abs(len_ref - ref_lens[None, :16]) * 1000.0
 
@@ -2338,6 +2362,7 @@ def compare_live_and_reference(
     all_pen_ref = pen_ref_cm[np.isfinite(pen_ref_cm)]
     fin_live_str = live_stretch_mm[np.isfinite(live_stretch_mm)]
     fin_ref_str = ref_stretch_mm[np.isfinite(ref_stretch_mm)]
+    fin_bo_delta = live_vs_ref_bo_delta_mm[np.isfinite(live_vs_ref_bo_delta_mm)]
 
     res = {
         "rec_id": ref["rec_id"],
@@ -2352,6 +2377,8 @@ def compare_live_and_reference(
         "replay_wall_s": live.get("replay_wall_s", 0.0),
         "stretch_and_floor": {
             "live_max_stretch_mm": float(np.max(fin_live_str)) if fin_live_str.size else 0.0,
+            "live_internal_stretch_mm": float(kpis["pillar_d"]["live_internal_stretch_mm"]),
+            "live_vs_ref_bo_delta_mm": float(np.max(fin_bo_delta)) if fin_bo_delta.size else 0.0,
             "ref_max_stretch_mm": float(np.max(fin_ref_str)) if fin_ref_str.size else 0.0,
             "y_floor_m": y_floor_m,
             "live_floor_pen_upright_p95_cm": float(np.percentile(up_pen_live, 95)) if up_pen_live.size else 0.0,
@@ -2580,7 +2607,7 @@ def _extract_kpi_flat_rows(res: dict[str, Any]) -> list[tuple[str, str, float | 
         ("KPI-9", "D_dropout peak pos", _g(pc, "recovery", "D_dropout_freeze", "peak_pos_err_cm"), "cm"),
         ("KPI-9", "T_rec(w) p95", _g(pc, "recovery", "T_rec", "t_unlock_w_s", "p95"), "s"),
         ("KPI-10", "Anom windows total", float(res.get("total_anomaly_windows", 0)), "cnt"),
-        ("KPI-11", "Max stretch (vs ref)", _g(pd, "max_stretch_mm"), "mm"),
+        ("KPI-11", "Max stretch (live dev)", _g(pd, "max_stretch_mm"), "mm"),
         ("KPI-11", "Max stretch (int)", _g(pd, "live_internal_stretch_mm"), "mm"),
         ("KPI-11", "Live NaNs", _g(pd, "nans"), "cnt"),
         ("KPI-11", "C0 spike rate", _g(pd, "c0_spike_rate", "rate_pct"), "%"),

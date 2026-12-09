@@ -1,0 +1,264 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-09",
+  "shark_commit": "3fdd368",
+  "units": "meters",
+  "purpose": "Canonical per-user physical body proportion profiles for offline_pose_reconstructor.py (ref_v4_3) and cross-recording reference evaluation. Every bone key matches DEFAULT_FULL_OFFSETS in tools/offline_pose_reconstructor.py.",
+  "users": {
+    "nikki": {
+      "topology": "9T_with_controllers",
+      "hmd_family": "Quest_Pro",
+      "typical_floor_offset_m": 0.0,
+      "source_pool": [
+        "034031_calib",
+        "074153_calib",
+        "231106_calib",
+        "044516_calib",
+        "001800_setup",
+        "040238_setup",
+        "050129_02_prop"
+      ],
+      "excluded_primary_captures": {
+        "225542_setup": "Dec 6 Guardian floor +5.0 cm too high (LhMin=-5.24 cm, RhMin=-5.13 cm, hmd95=159.41 cm); floor_tie compressed eye height to 156.01 cm.",
+        "225832_setup": "Dec 6 Guardian floor +5.0 cm too high (LhMin=-4.58 cm, RhMin=-5.02 cm, hmd95=160.01 cm); floor_tie compressed eye height to 155.75 cm.",
+        "231106_calib2": "Shallow drop fraction (d50=0.09 vs 0.20, no floor touches) triggered rawFloorOffset=-12.86 cm mismatch and floor_free leg overshoot (eye=171.73 cm, LL=55.19 cm)."
+      },
+      "boneOffsets": {
+        "headShift": 0.1265,
+        "neckLength": 0.0804,
+        "upperChestLength": 0.1896,
+        "chestLength": 0.1896,
+        "chestOffset": 0.0,
+        "waistLength": 0.1952,
+        "hipLength": 0.04,
+        "hipOffset": 0.0,
+        "hipsWidth": 0.2574,
+        "upperLegLength": 0.4145,
+        "lowerLegLength": 0.4949,
+        "footLength": 0.05,
+        "footShift": -0.05,
+        "skeletonOffset": 0.0,
+        "shouldersDistance": 0.1084,
+        "shouldersWidth": 0.3282,
+        "upperArmLength": 0.3143,
+        "lowerArmLength": 0.2844,
+        "handDistanceY": 0.035,
+        "handDistanceZ": 0.13,
+        "elbowOffset": 0.0
+      },
+      "derived_m": {
+        "eyeHeightFromOffsets": 1.6042,
+        "solvedEyeHeightMedian": 1.6006,
+        "estimatedFullHeight": 1.7139,
+        "torsoTotal": 0.5744,
+        "spinePlusHip": 0.6144,
+        "legsTotal": 0.9094,
+        "armsTotal": 0.5987
+      },
+      "bone_provenance": {
+        "solved_high_obs": [
+          "headShift",
+          "neckLength",
+          "upperChestLength",
+          "chestLength",
+          "waistLength",
+          "upperLegLength",
+          "lowerLegLength",
+          "shouldersDistance",
+          "upperArmLength",
+          "lowerArmLength"
+        ],
+        "solved_weak_obs": [
+          "shouldersWidth"
+        ],
+        "unobservable_prior_or_anatomical": [
+          "hipLength",
+          "hipsWidth"
+        ],
+        "unsolved_slimevr_defaults": [
+          "chestOffset",
+          "hipOffset",
+          "footLength",
+          "footShift",
+          "skeletonOffset",
+          "handDistanceY",
+          "handDistanceZ",
+          "elbowOffset"
+        ]
+      },
+      "notes": "Medians of 7 clean zero-floor 9T+controller captures at SHARK @ 3fdd368. hipLength (gamma=0.000) is set to anatomical 0.0400 m with waist+hip conserved (waist 0.1995 -> 0.1952 m) so hip does not collapse into waist. armsTotal=59.87 cm matches Quest Pro optical T-pose span (169.16 cm on 040238)."
+    },
+    "user1": {
+      "topology": "6T_BNO085_HIP_Rz180",
+      "hmd_family": "Quest_2",
+      "typical_floor_offset_m": 0.0,
+      "source_pool": [
+        "u1_054027_01_cal",
+        "u1_060210_01_cal",
+        "u1_063513_01_cal"
+      ],
+      "cross_check_pool": [
+        "u1_051724_01_cal",
+        "u1_051724_02_full",
+        "u1_054027_01_cal",
+        "u1_054027_02_full",
+        "u1_060210_01_cal",
+        "u1_060210_02_mount",
+        "u1_060210_03_pre_r1",
+        "u1_063513_01_cal"
+      ],
+      "excluded_primary_captures": {
+        "u1_051724_01_cal": "Only 5% deep-drop frames (d50=0.05 vs 0.15-0.17) right before HIP<->CHEST swap event; positive rawFloorOffset=+8.68 cm under-solved UL=39.16 cm (eye=159.98 cm)."
+      },
+      "boneOffsets": {
+        "headShift": 0.1147,
+        "neckLength": 0.0954,
+        "upperChestLength": 0.1826,
+        "chestLength": 0.1826,
+        "chestOffset": 0.0,
+        "waistLength": 0.2296,
+        "hipLength": 0.0467,
+        "hipOffset": 0.0,
+        "hipsWidth": 0.2597,
+        "upperLegLength": 0.4304,
+        "lowerLegLength": 0.4769,
+        "footLength": 0.05,
+        "footShift": -0.05,
+        "skeletonOffset": 0.0,
+        "shouldersDistance": 0.08,
+        "shouldersWidth": 0.362,
+        "upperArmLength": 0.3208,
+        "lowerArmLength": 0.2962,
+        "handDistanceY": 0.035,
+        "handDistanceZ": 0.13,
+        "elbowOffset": 0.0
+      },
+      "derived_m": {
+        "eyeHeightFromOffsets": 1.6442,
+        "solvedEyeHeightMedian": 1.6532,
+        "estimatedFullHeight": 1.7566,
+        "torsoTotal": 0.5948,
+        "spinePlusHip": 0.6415,
+        "legsTotal": 0.9073,
+        "armsTotal": 0.617
+      },
+      "bone_provenance": {
+        "solved_high_obs": [
+          "headShift",
+          "neckLength",
+          "upperChestLength",
+          "chestLength",
+          "waistLength",
+          "upperLegLength",
+          "lowerLegLength"
+        ],
+        "unobservable_prior_or_anatomical": [
+          "hipLength",
+          "hipsWidth"
+        ],
+        "unsolved_6t_from_meta": [
+          "shouldersDistance",
+          "shouldersWidth",
+          "upperArmLength",
+          "lowerArmLength"
+        ],
+        "unsolved_slimevr_defaults": [
+          "chestOffset",
+          "hipOffset",
+          "footLength",
+          "footShift",
+          "skeletonOffset",
+          "handDistanceY",
+          "handDistanceZ",
+          "elbowOffset"
+        ]
+      },
+      "notes": "Medians of 3 clean dedicated calibration windows (054027-01, 060210-01, 063513-01) at SHARK @ 3fdd368 with O_24 HIP=Rz180 detected on 14/14 windows and 0/14 false floor mismatches. hipsWidth is unobservable (gamma=0.000): canonical uses anatomical prior 0.2597 m (vs user1 .meta.json 0.2224 m, -3.73 cm narrower AutoBone artifact). hipLength (gamma=0.000) preserves user1 .meta.json 0.0467 m (giving eyeHeightFromOffsets=1.6442 m matching .meta.json 1.6453 m). 6T arm bones (no arm IMUs) preserve user1 .meta.json values."
+    },
+    "user2": {
+      "topology": "6T_BNO085_plus_2T_feet_in_server",
+      "hmd_family": "Steam_Frame",
+      "typical_floor_offset_m": 0.155,
+      "source_pool": [
+        "u2_235908_cal",
+        "u2_003607_pre_sit",
+        "user2_meta_tape_shin"
+      ],
+      "excluded_primary_captures": {
+        "u2_234905_cal": "101 deg chest-flat bends with shallow thighs (52-56 deg) and near-vertical shins under floor-free alpha_fl=0 (LLG=0.00); under-solved eye=134.28 cm, rawFl=+32.53 cm.",
+        "u2_235518_cal": "100 deg chest-flat toe-touches with shallow thighs (52 deg) under floor-free alpha_fl=0 (LLG=0.08); under-solved eye=136.32 cm, rawFl=+29.99 cm.",
+        "u2_001549_cal": "Shallow squats only (thighs 36-42 deg, drop=57 cm) + back-mounted tilted HIP under floor-free alpha_fl=0 (LLG=0.00); under-solved eye=136.44 cm, rawFl=+30.29 cm."
+      },
+      "boneOffsets": {
+        "headShift": 0.1052,
+        "neckLength": 0.082,
+        "upperChestLength": 0.1786,
+        "chestLength": 0.1786,
+        "chestOffset": 0.0,
+        "waistLength": 0.2215,
+        "hipLength": 0.04,
+        "hipOffset": 0.0,
+        "hipsWidth": 0.2377,
+        "upperLegLength": 0.3859,
+        "lowerLegLength": 0.4078,
+        "footLength": 0.05,
+        "footShift": -0.05,
+        "skeletonOffset": 0.0,
+        "shouldersDistance": 0.08,
+        "shouldersWidth": 0.33,
+        "upperArmLength": 0.29,
+        "lowerArmLength": 0.27,
+        "handDistanceY": 0.035,
+        "handDistanceZ": 0.13,
+        "elbowOffset": 0.0
+      },
+      "derived_m": {
+        "eyeHeightFromOffsets": 1.4944,
+        "solvedEyeHeightDeepSquatRange": [
+          1.4682,
+          1.4923
+        ],
+        "physicalFloorConfirmedEyeHeight": 1.5,
+        "estimatedFullHeight": 1.5966,
+        "torsoTotal": 0.5787,
+        "spinePlusHip": 0.6187,
+        "legsTotal": 0.7937,
+        "armsTotal": 0.56
+      },
+      "bone_provenance": {
+        "solved_high_obs": [
+          "headShift",
+          "upperChestLength",
+          "chestLength",
+          "waistLength",
+          "upperLegLength"
+        ],
+        "solved_plus_manual_tape_anchor": [
+          "lowerLegLength",
+          "neckLength"
+        ],
+        "unobservable_prior_or_anatomical": [
+          "hipLength",
+          "hipsWidth"
+        ],
+        "unsolved_6t_from_meta": [
+          "shouldersDistance",
+          "shouldersWidth",
+          "upperArmLength",
+          "lowerArmLength"
+        ],
+        "unsolved_slimevr_defaults": [
+          "chestOffset",
+          "hipOffset",
+          "footLength",
+          "footShift",
+          "skeletonOffset",
+          "handDistanceY",
+          "handDistanceZ",
+          "elbowOffset"
+        ]
+      },
+      "notes": "Steam Frame physical floor is independently confirmed at +15.0..+16.5 cm by toe-touch controller minima (+15.01..+18.30 cm) and kneeling, giving physical eye height ~150.0 cm (hmdSt 165.5 - 15.5 cm). Anchored on clean deep-squat u2_235908_cal + u2_003607_pre_sit UL median (38.59 cm) and manual tape-measured shin (40.78 cm; u2_235908_cal solved 41.97 cm with LLG=0.00). Note: user2 .meta.json had footShift=+0.05 m and hipOffset=-0.04 m from manual sliders; canonical keeps standard -0.05 m footShift and 0.0 hipOffset for offline_pose_reconstructor.py (documented in report)."
+    }
+  }
+}

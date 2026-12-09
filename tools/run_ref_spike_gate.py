@@ -1760,7 +1760,17 @@ def scan_whole_frame_invariants(
                 is_lying = is_lying | np.asarray(ref["propped_lying_mask"], dtype=bool)[idx]
             unobs_slot = (is_sit | is_kneel | is_lying | bad_global_eff)[:, None] | (~fresh) | (obs_y_slot < 0.25)
 
-    live_internal_stretch_mm = float(np.max(np.ptp(len_live, axis=0)) * 1000.0) if n > 0 else 0.0
+    if n > 0:
+        fin_len_cols = np.any(np.isfinite(len_live), axis=0)
+        if np.any(fin_len_cols):
+            live_internal_stretch_mm = float(
+                np.max(np.nanmax(len_live[:, fin_len_cols], axis=0) - np.nanmin(len_live[:, fin_len_cols], axis=0))
+                * 1000.0
+            )
+        else:
+            live_internal_stretch_mm = 0.0
+    else:
+        live_internal_stretch_mm = 0.0
     obs_mask = op_b >= 0.50
     obs_y_mask = oy_b >= 0.50
     body_mask = obs_mask.copy()
@@ -2387,7 +2397,7 @@ KPI_SPECS: dict[str, dict[str, Any]] = {
     "kpi11_nan_count": {"kpi": "KPI-11", "label": "Total NaN/Inf", "unit": "count", "direction": "lower", "reg_tol": 0.0, "imp_tol": 0.5, "agg": "sum", "strict_zero": True},
     "kpi11_live_nan_count": {"kpi": "KPI-11", "label": "Live NaN/Inf", "unit": "count", "direction": "lower", "reg_tol": 0.0, "imp_tol": 0.5, "agg": "sum", "strict_zero": True},
     "kpi11_max_live_stretch_mm": {"kpi": "KPI-11", "label": "Max live stretch", "unit": "mm", "direction": "lower", "reg_tol": 0.001, "imp_tol": 0.0005, "agg": "max", "hard_max": STRETCH_GATE_MM},
-    "kpi11_live_vs_ref_stretch_mm": {"kpi": "KPI-11", "label": "Live vs ref stretch", "unit": "mm", "direction": "lower", "reg_tol": 0.001, "imp_tol": 0.0005, "agg": "max"},
+    "kpi11_live_vs_ref_stretch_mm": {"kpi": "KPI-11", "label": "Live max stretch dev", "unit": "mm", "direction": "lower", "reg_tol": 0.001, "imp_tol": 0.0005, "agg": "max"},
     "kpi11_max_ref_stretch_mm": {"kpi": "KPI-11", "label": "Max ref stretch", "unit": "mm", "direction": "lower", "reg_tol": 0.001, "imp_tol": 0.0005, "agg": "max", "hard_max": STRETCH_GATE_MM},
     "kpi11_c0_step_err_ge_10deg": {"kpi": "KPI-11", "label": "C0 step err >=10deg", "unit": "count", "direction": "lower", "reg_tol": 0.0, "imp_tol": 0.5, "agg": "sum"},
     "kpi11_c0_live_flip_ge_25deg": {"kpi": "KPI-11", "label": "C0 live flip >=25deg", "unit": "count", "direction": "lower", "reg_tol": 0.0, "imp_tol": 0.5, "agg": "sum", "strict_zero": True},

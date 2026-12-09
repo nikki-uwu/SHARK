@@ -89,8 +89,9 @@ from offline_attachment import (
 )
 from offline_knee_attachment import infer_knee_twists
 
-REF_ALGO_VERSION = "ref_v4_2"
+REF_ALGO_VERSION = "ref_v4_3"
 DEFAULT_CACHE_DIR = PROJ_ROOT / "processing_cache" / "ref_cache"
+USER_PROPORTIONS_PATH = PROJ_ROOT / "etalon" / "user_proportions.json"
 
 # Full 18-bone/tracker output schema (zero SteamVR)
 BONE_NAMES: list[str] = [
@@ -238,6 +239,12 @@ def _source_hash(tools_dir: Path | None = None) -> str:
             h.update(b"\0")
             h.update(raw)
             h.update(b"\0")
+    upath = base_dir.parent / "etalon" / "user_proportions.json"
+    if upath.is_file():
+        raw = _normalize_source_bytes(upath.read_bytes())
+        h.update(b"etalon/user_proportions.json\0")
+        h.update(raw)
+        h.update(b"\0")
     return h.hexdigest()
 
 
@@ -376,8 +383,19 @@ def interpolate_stale_vec(t: np.ndarray, V: np.ndarray, valid: np.ndarray) -> np
     return out
 
 
-def solve_world_heading_fix_psi(R_raw: np.ndarray, R_adj: np.ndarray) -> tuple[float, float, np.ndarray]:
+def solve_world_heading_fix_psi(
+    R_raw: np.ndarray,
+    R_adj: np.ndarray,
+    valid_mask: np.ndarray | None = None,
+) -> tuple[float, float, np.ndarray]:
     """Solve psi and local mounting L minimizing sum_t || R_adj(t) - Ry(psi) @ R_raw(t) @ L ||_F^2."""
+    fin = np.all(np.isfinite(R_raw), axis=(-2, -1)) & np.all(np.isfinite(R_adj), axis=(-2, -1))
+    if valid_mask is not None:
+        fin = fin & np.asarray(valid_mask, dtype=bool)
+    if int(np.sum(fin)) < 3:
+        return 0.0, 0.0, np.eye(3, dtype=np.float64)
+    R_raw = R_raw[fin]
+    R_adj = R_adj[fin]
     P_y = np.diag([0.0, 1.0, 0.0])
     P_c = np.diag([1.0, 0.0, 1.0])
     P_s = np.array([[0.0, 0.0, -1.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
@@ -411,14 +429,19 @@ def solve_world_heading_fix_psi(R_raw: np.ndarray, R_adj: np.ndarray) -> tuple[f
     return best_psi, err_deg, L
 
 
-def extract_mount_and_psi(rr: np.ndarray, ra: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def extract_mount_and_psi(
+    rr: np.ndarray,
+    ra: np.ndarray,
+    valid_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract per-IMU (psi_rad[9], L_mount[9,3,3], rmse_deg[9]) from raw & adj rotations."""
     st = max(1, len(rr) // 1600)
     psi = np.zeros(9, dtype=np.float64)
     L_mount = np.zeros((9, 3, 3), dtype=np.float64)
     err = np.zeros(9, dtype=np.float64)
     for k in range(9):
-        psi[k], err[k], L_mount[k] = solve_world_heading_fix_psi(rr[::st, k], ra[::st, k])
+        vm = valid_mask[::st, k] if valid_mask is not None else None
+        psi[k], err[k], L_mount[k] = solve_world_heading_fix_psi(rr[::st, k], ra[::st, k], valid_mask=vm)
     return psi, L_mount, err
 
 
@@ -1044,12 +1067,109 @@ def solve_batch_mount_offline(
 # Proportions Sanity & Session Loader (`load_calibrated_session`)
 # ---------------------------------------------------------------------------
 
+def _load_canonical_user_proportions(path: Path | None = None) -> dict[str, dict[str, float]]:
+    """Load canonical per-user boneOffsets from etalon/user_proportions.json if present."""
+    p = USER_PROPORTIONS_PATH if path is None else Path(path)
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    users = data.get("users")
+    if not isinstance(users, dict):
+        return {}
+    out: dict[str, dict[str, float]] = {}
+    for uid, entry in users.items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("boneOffsets"), dict):
+            continue
+        bo = dict(DEFAULT_FULL_OFFSETS)
+        bm = entry["boneOffsets"]
+        for k in list(bo.keys()):
+            v = bm.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                bo[k] = float(v)
+        out[str(uid).strip().lower()] = bo
+    return out
+
+
+def _identify_recording_user(
+    bin_path: str | Path | None,
+    meta: dict[str, Any] | None,
+    known_users: dict[str, dict[str, float]],
+) -> str | None:
+    """Identify canonical user ID from meta.userId or repo-relative/local path; None for unknown/synthetic."""
+    if not known_users:
+        return None
+    if isinstance(meta, dict):
+        uid = meta.get("userId")
+        if isinstance(uid, str):
+            uid_l = uid.strip().lower()
+            if uid_l in known_users:
+                return uid_l
+    if bin_path is None:
+        return None
+
+    raw_s = str(bin_path).replace("\\", "/")
+    p = Path(bin_path)
+    stem = p.stem.lower()
+
+    # Inspect ONLY repo-relative directory segments (when inside PROJ_ROOT) or the
+    # immediate local parent directory (when outside PROJ_ROOT), never OS ancestor
+    # or home directories such as /home/nikki/, C:/Users/nikki/, or /home/user1/.
+    dir_segs: list[str] = []
+    has_win_drive = len(raw_s) >= 2 and raw_s[1] == ":" and raw_s[0].isalpha()
+    is_abs_any = p.is_absolute() or raw_s.startswith("/") or has_win_drive
+
+    rel_parts: tuple[str, ...] | None = None
+    if is_abs_any:
+        try:
+            rel = p.resolve().relative_to(PROJ_ROOT.resolve())
+            rel_parts = rel.parent.parts
+        except Exception:
+            rel_parts = None
+    else:
+        rel_parts = p.parent.parts
+
+    if rel_parts is not None:
+        dir_segs = [seg.lower() for seg in rel_parts if seg and seg not in (".", "..", "/", "\\")]
+    else:
+        segs_all = [seg.lower() for seg in raw_s.split("/") if seg]
+        if len(segs_all) >= 2:
+            parent_seg = segs_all[-2]
+            grandparent_seg = segs_all[-3] if len(segs_all) >= 3 else ""
+            if grandparent_seg not in ("home", "users") and not (len(parent_seg) == 2 and parent_seg[1] == ":"):
+                dir_segs = [parent_seg]
+
+    def _matches_uid(seg: str, uid: str) -> bool:
+        return seg == uid or seg.startswith(uid + "_") or seg.startswith(uid + "-")
+
+    for uid in ("user1", "user2"):
+        if uid in known_users and (any(_matches_uid(seg, uid) for seg in dir_segs) or stem.startswith(uid + "_")):
+            return uid
+
+    if "nikki" in known_users and (
+        "sessions_highrate" in dir_segs
+        or any(_matches_uid(seg, "nikki") for seg in dir_segs)
+        or stem.startswith("nikki_")
+    ):
+        return "nikki"
+    return None
+
+
 def _resolve_bone_offsets(
     meta: dict[str, Any] | None,
     ph: np.ndarray,
     use_meta_bo_strict: bool = False,
+    bin_path: str | Path | None = None,
 ) -> tuple[dict[str, float], str]:
-    """Load calibrated boneOffsets from meta.json, falling back cleanly if missing/railed."""
+    """Load canonical per-user or calibrated boneOffsets, falling back cleanly if missing/railed."""
+    if not use_meta_bo_strict:
+        known = _load_canonical_user_proportions()
+        uid = _identify_recording_user(bin_path, meta, known)
+        if uid is not None:
+            return dict(known[uid]), f"canonical_user:{uid}"
+
     bo = dict(DEFAULT_FULL_OFFSETS)
     if not isinstance(meta, dict) or not isinstance(meta.get("boneOffsets"), dict):
         stand_h = float(np.percentile(ph[:, 1], 92))
@@ -1063,7 +1183,7 @@ def _resolve_bone_offsets(
     bm = meta["boneOffsets"]
     for k in list(bo.keys()):
         v = bm.get(k)
-        if isinstance(v, (int, float)) and math.isfinite(float(v)):
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
             if k in ("chestOffset", "hipOffset", "footShift", "skeletonOffset", "elbowOffset") or float(v) > 1e-4:
                 bo[k] = float(v)
 
@@ -1187,6 +1307,91 @@ def _check_segment_flexion_polarity(
     return flagged
 
 
+def _align_unit_vec_so3(v_from: np.ndarray, v_to: np.ndarray) -> np.ndarray:
+    """Minimum-angle SO(3) rotation matrix mapping unit vector v_from -> v_to."""
+    a = np.asarray(v_from, dtype=np.float64)
+    b = np.asarray(v_to, dtype=np.float64)
+    na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+    if na < 1e-12 or nb < 1e-12:
+        return np.eye(3, dtype=np.float64)
+    a = a / na
+    b = b / nb
+    c = float(np.clip(np.dot(a, b), -1.0, 1.0))
+    if c > 1.0 - 1e-12:
+        return np.eye(3, dtype=np.float64)
+    v = np.cross(a, b)
+    s = float(np.linalg.norm(v))
+    if s < 1e-12:
+        ref = np.array([1.0, 0.0, 0.0]) if abs(a[0]) < 0.9 else np.array([0.0, 0.0, 1.0])
+        ax = np.cross(a, ref)
+        ax /= max(float(np.linalg.norm(ax)), 1e-12)
+        return 2.0 * np.outer(ax, ax) - np.eye(3, dtype=np.float64)
+    K = np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]], dtype=np.float64)
+    return np.eye(3, dtype=np.float64) + K + (K @ K) * ((1.0 - c) / (s * s))
+
+
+def _robust_median_unit_vec(vecs: list[np.ndarray]) -> np.ndarray:
+    """L1 geometric median (Weiszfeld) on S^2 after deduplicating nearly-identical directions (< 0.05 deg)."""
+    uniq: list[np.ndarray] = []
+    for v in vecs:
+        nrm = float(np.linalg.norm(v))
+        if nrm < 1e-12:
+            continue
+        u = np.asarray(v, dtype=np.float64) / nrm
+        if not any(float(np.dot(u, prev)) > 0.9999996 for prev in uniq):
+            uniq.append(u)
+    if not uniq:
+        return np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    if len(uniq) == 1:
+        return uniq[0]
+    arr = np.stack(uniq, axis=0)
+    mu = np.mean(arr, axis=0)
+    mn = float(np.linalg.norm(mu))
+    mu = (mu / mn) if mn > 1e-12 else arr[0].copy()
+    if len(uniq) == 2:
+        return mu
+    for _ in range(12):
+        d = np.linalg.norm(arr - mu[None, :], axis=1)
+        w = 1.0 / np.maximum(d, 1e-4)
+        mu_new = np.sum(w[:, None] * arr, axis=0)
+        mn = float(np.linalg.norm(mu_new))
+        if mn < 1e-12:
+            break
+        mu_new /= mn
+        if float(np.linalg.norm(mu_new - mu)) < 1e-9:
+            mu = mu_new
+            break
+        mu = mu_new
+    return mu
+
+
+def _detect_physical_imu_breaks(
+    t: np.ndarray,
+    r_raw: np.ndarray,
+    conn: np.ndarray,
+    slot_present: np.ndarray,
+) -> dict[int, list[float]]:
+    """Detect per-tracker sustained physical IMU disconnects (> 1.0 s) with orientation jump (> 15 deg)."""
+    out: dict[int, list[float]] = {}
+    for k in range(9):
+        if not slot_present[k]:
+            continue
+        ok_idx = np.flatnonzero(conn[:, k])
+        if len(ok_idx) < 2:
+            continue
+        dt_k = np.diff(t[ok_idx])
+        gap_mask = (dt_k > 1.0) & (np.diff(ok_idx) > 1)
+        if not np.any(gap_mask):
+            continue
+        for gi in np.flatnonzero(gap_mask):
+            i_pre = int(ok_idx[gi])
+            i_post = int(ok_idx[gi + 1])
+            ang_deg = float(geodesic_deg(r_raw[i_pre, k], r_raw[i_post, k]))
+            if ang_deg > 15.0:
+                out.setdefault(k, []).append(0.5 * (float(t[i_pre]) + float(t[i_post])))
+    return out
+
+
 def load_calibrated_session(
     slimebin_path: str | Path,
     use_meta_bo_strict: bool = False,
@@ -1239,7 +1444,8 @@ def load_calibrated_session(
     rc_jump = np.zeros(n, dtype=bool)
     rc_jump[1:] = rc[1:] != rc[:-1]
 
-    discont = gap_jump | rc_jump | hmd_jump
+    # Software resets (rc_jump) preserve continuous raw IMU kinematics; mask only real gaps/HMD jumps
+    discont = gap_jump | hmd_jump
     bad_global = hmd_frozen | hmd_stale
     pad_fr = max(1, int(round(0.35 * fs_hz)))
     for b_idx in np.where(discont)[0]:
@@ -1251,7 +1457,9 @@ def load_calibrated_session(
     rh = slerp_so3_gaps(t, rh_raw, hmd_ok) if not np.all(hmd_ok) else rh_raw.copy()
     global_stand_hmd_y = float(np.percentile(ph[hmd_ok, 1], 95)) if np.any(hmd_ok) else float(np.percentile(ph[:, 1], 95))
 
-    bo, prop_src = _resolve_bone_offsets(d.get("meta"), ph, use_meta_bo_strict=use_meta_bo_strict)
+    bo, prop_src = _resolve_bone_offsets(
+        d.get("meta"), ph, use_meta_bo_strict=use_meta_bo_strict, bin_path=bin_path
+    )
     expected_body_h = float(np.clip(
         bo["upperLegLength"] + bo["lowerLegLength"] + bo["hipLength"] + bo["waistLength"]
         + bo["chestLength"] + bo["upperChestLength"] + bo["neckLength"] + 0.02,
@@ -1294,9 +1502,13 @@ def load_calibrated_session(
         rr_s = r_raw[sel]
         ra_s = r_adj[sel]
         cn_s = conn[sel]
-        dy_raw_adj = np.max(np.abs(ra_s[:, :, 1, 1] - rr_s[:, :, 1, 1]), axis=0)
+        dy_diff = np.where(cn_s, np.abs(ra_s[:, :, 1, 1] - rr_s[:, :, 1, 1]), np.nan)
+        dy_raw_adj = np.array(
+            [float(np.nanmax(dy_diff[:, k])) if np.any(np.isfinite(dy_diff[:, k])) else 0.0 for k in range(9)],
+            dtype=np.float64,
+        )
         n_nontrivial_mount = int(np.sum(dy_raw_adj[slot_present] > 0.015))
-        psi_s, L_s, err_s = extract_mount_and_psi(rr_s, ra_s)
+        psi_s, L_s, err_s = extract_mount_and_psi(rr_s, ra_s, valid_mask=cn_s)
         up_s = (
             (ra_s[:, 0, 1, 1] > 0.94)
             & (ra_s[:, 2, 1, 1] > 0.94)
@@ -1353,18 +1565,35 @@ def load_calibrated_session(
         bad_set = set(sm_cur.get("bad_mount_slots", ()))
         for k in range(9):
             if slot_present[k]:
-                r_mid = r_raw[sel, k] @ L_ref[k]
+                v_k = (
+                    conn[sel, k]
+                    & np.all(np.isfinite(r_raw[sel, k]), axis=(-2, -1))
+                    & np.all(np.isfinite(r_adj[sel, k]), axis=(-2, -1))
+                )
                 if sm_cur["n_nontrivial_mount"] >= 3:
-                    psi_fit, _, L_extra = solve_world_heading_fix_psi(r_mid, r_adj[sel, k])
-                    if k in bad_set:
-                        # Compensate ~180 deg mount flip absorbed into right-side L_extra so standing yaw & a_w_0 align
-                        psi_xfer[k] = float(wrap_rad(psi_fit + float(vertical_yaw_rad(L_extra))))
+                    if int(np.sum(v_k)) >= 3:
+                        r_mid = r_raw[sel[v_k], k] @ L_ref[k]
+                        psi_fit, _, L_extra = solve_world_heading_fix_psi(r_mid, r_adj[sel[v_k], k])
+                        if k in bad_set:
+                            # Compensate ~180 deg mount flip absorbed into right-side L_extra so standing yaw & a_w_0 align
+                            psi_xfer[k] = float(wrap_rad(psi_fit + float(vertical_yaw_rad(L_extra))))
+                        else:
+                            psi_xfer[k] = psi_fit
                     else:
-                        psi_xfer[k] = psi_fit
+                        psi_xfer[k] = 0.0
                 else:
-                    hy = _hmd_yaw_rad_array(rh[sel])
-                    ky = vertical_yaw_rad(r_mid)
-                    psi_xfer[k] = float(wrap_rad(np.median(wrap_rad(hy - ky))))
+                    v_k_raw = (
+                        conn[sel, k]
+                        & np.all(np.isfinite(r_raw[sel, k]), axis=(-2, -1))
+                        & np.all(np.isfinite(rh[sel]), axis=(-2, -1))
+                    )
+                    if np.any(v_k_raw):
+                        r_mid = r_raw[sel[v_k_raw], k] @ L_ref[k]
+                        hy = _hmd_yaw_rad_array(rh[sel[v_k_raw]])
+                        ky = vertical_yaw_rad(r_mid)
+                        psi_xfer[k] = float(wrap_rad(np.median(wrap_rad(hy - ky))))
+                    else:
+                        psi_xfer[k] = 0.0
         sm_cur["L_mount"] = L_ref.copy()
         sm_cur["psi"] = psi_xfer
         sm_cur["mount_conf"] = slot_present.copy()
@@ -1448,34 +1677,60 @@ def load_calibrated_session(
                 src_tag = "batch_mount_flipfix" if bad_slots else "batch_mount"
                 sm["mount_src"] = f"{src_tag}({int(np.sum(conf_use))}/{int(np.sum(slot_present))})"
 
-    # Build clean gap-interpolated R_meas_0, a_w_0, per-frame L_mount_arr, psi_arr
-    R_meas_0 = np.zeros_like(r_raw)
-    a_w_0 = np.zeros_like(a_raw)
-    L_mount_arr = np.zeros((n, 9, 3, 3), dtype=np.float64)
-    psi_arr = np.zeros((n, 9), dtype=np.float64)
+    # Build per-rc live-gauge arrays for export bookkeeping & frame_aligned checks
+    L_live_arr = np.zeros((n, 9, 3, 3), dtype=np.float64)
+    psi_live_arr = np.zeros((n, 9), dtype=np.float64)
     mount_conf_arr = np.zeros((n, 9), dtype=bool)
-
     for sm in seg_meta:
         s0, s1 = sm["s0"], sm["s1"]
-        ts = t[s0:s1]
-        rr_seg = r_raw[s0:s1].copy()
-        la_seg = a_raw[s0:s1].copy()
-        fr_seg = fresh_raw[s0:s1]
-
-        for k in range(9):
-            if not slot_present[k]:
-                continue
-            if not np.all(fr_seg[:, k]):
-                rr_seg[:, k] = slerp_so3_gaps(ts, rr_seg[:, k], fr_seg[:, k])
-                la_seg[:, k] = interpolate_stale_vec(ts, la_seg[:, k], fr_seg[:, k])
-
-        psi_k = sm["psi"]
-        L_k = sm["L_mount"]
-        R_meas_0[s0:s1] = np.einsum("kij,nkjm,kml->nkil", rot_y_mat(psi_k), rr_seg, L_k)
-        a_w_0[s0:s1] = np.einsum("kij,nkj->nki", rot_y_mat(psi_k), la_seg)
-        L_mount_arr[s0:s1] = L_k[None, :, :, :]
-        psi_arr[s0:s1] = psi_k[None, :]
+        L_live_arr[s0:s1] = sm["L_mount"][None, :, :, :]
+        psi_live_arr[s0:s1] = sm["psi"][None, :]
         mount_conf_arr[s0:s1] = sm["mount_conf"][None, :]
+
+    # Select ONE gravity-upright continuous physical base gauge (psi_base, L_base) across
+    # all software resets (never straight-stick accel tilt fit; excludes unmounted/inverted pre-mounts).
+    if explicit_mount_segs:
+        base_pool = [seg_meta[j] for j in explicit_mount_segs]
+    elif native_prior_segs:
+        base_pool = [seg_meta[j] for j in native_prior_segs]
+    else:
+        best_nconf = max(int(np.sum(s["mount_conf"])) for s in seg_meta)
+        base_pool = [s for s in seg_meta if int(np.sum(s["mount_conf"])) == best_nconf]
+    anchor_sm = max(base_pool, key=lambda s: (int(np.sum(s["mount_conf"])), int(s["up_count"]), s["s1"] - s["s0"]))
+    anchor_mount_src = str(anchor_sm["mount_src"])
+
+    L_base = np.broadcast_to(np.eye(3, dtype=np.float64), (9, 3, 3)).copy()
+    psi_base = np.zeros(9, dtype=np.float64)
+    base_mount_conf = np.zeros(9, dtype=bool)
+    for k in range(9):
+        if not slot_present[k]:
+            continue
+        L_anc = anchor_sm["L_mount"][k]
+        psi_base[k] = float(anchor_sm["psi"][k])
+        base_mount_conf[k] = bool(anchor_sm["mount_conf"][k])
+        u_cands = [sm["L_mount"][k, :, 1] for sm in base_pool if bool(sm["mount_conf"][k])]
+        if len(u_cands) >= 2:
+            u_med = _robust_median_unit_vec(u_cands)
+            R_align = _align_unit_vec_so3(L_anc[:, 1], u_med)
+            L_base[k] = project_so3(R_align @ L_anc)
+        else:
+            L_base[k] = L_anc.copy()
+
+    # Gap-interpolate raw IMU streams once continuously across [0, n) (zero software-reset breaks)
+    rr_clean = r_raw.copy()
+    la_clean = a_raw.copy()
+    for k in range(9):
+        if not slot_present[k]:
+            continue
+        if not np.all(fresh_raw[:, k]):
+            rr_clean[:, k] = slerp_so3_gaps(t, rr_clean[:, k], fresh_raw[:, k])
+            la_clean[:, k] = interpolate_stale_vec(t, la_clean[:, k], fresh_raw[:, k])
+
+    R_meas_0 = np.einsum("kij,nkjm,kml->nkil", rot_y_mat(psi_base), rr_clean, L_base)
+    a_w_0 = np.einsum("kij,nkj->nki", rot_y_mat(psi_base), la_clean)
+    L_mount_arr = np.broadcast_to(L_base[None, :, :, :], (n, 9, 3, 3)).copy()
+    psi_arr = np.broadcast_to(psi_base[None, :], (n, 9)).copy()
+    phys_imu_breaks_by_k = _detect_physical_imu_breaks(t, r_raw, conn, slot_present)
 
     # For reduced topologies (6T/7T), mirror HIP into absent WAIST inside 9x9 graph and copy clean chest/eye for arms
     if mode_6t:
@@ -1514,6 +1769,11 @@ def load_calibrated_session(
         "a_w_0": a_w_0,
         "L_mount": L_mount_arr,
         "psi": psi_arr,
+        "L_live": L_live_arr,
+        "psi_live": psi_live_arr,
+        "anchor_mount_src": anchor_mount_src,
+        "base_mount_conf": base_mount_conf,
+        "phys_imu_breaks_by_k": phys_imu_breaks_by_k,
         "mount_conf": mount_conf_arr,
         "global_stand_hmd_y": global_stand_hmd_y,
         "rc_segments": seg_meta,
@@ -2859,6 +3119,8 @@ def _solve_rts_1d_segment(
     bin_w: np.ndarray,
     q_drift_deg_per_sqrt_s: float = 0.14,
     cauchy_c_deg: float = 5.0,
+    prior_val: float = 0.0,
+    prior_ratio: float = 0.0,
 ) -> np.ndarray | None:
     """1D forward-backward banded RTS smoother with 5-iteration Cauchy IRLS on a single segment."""
     m_len = len(bin_t)
@@ -2868,9 +3130,14 @@ def _solve_rts_1d_segment(
     if not np.any(obs_m):
         return None
     if m_len == 1:
-        return np.array([float(bin_y[0])], dtype=np.float64)
+        y0 = float(bin_y[0])
+        if prior_ratio > 0.0:
+            y0 = (y0 + prior_ratio * prior_val) / (1.0 + prior_ratio)
+        return np.array([y0], dtype=np.float64)
 
     mu0 = _robust_weighted_mean_deg(bin_y[obs_m], bin_w[obs_m], c_scale=cauchy_c_deg)
+    if prior_ratio > 0.0:
+        mu0 = (mu0 + prior_ratio * prior_val) / (1.0 + prior_ratio)
     m_cur = np.full(m_len, mu0, dtype=np.float64)
     q_var_rate = max(1e-6, q_drift_deg_per_sqrt_s ** 2)
     dt_b = np.maximum(np.diff(bin_t), 1e-3)
@@ -2880,10 +3147,11 @@ def _solve_rts_1d_segment(
         w_eff = np.zeros(m_len, dtype=np.float64)
         r = np.where(obs_m, (bin_y - m_cur) / cauchy_c_deg, 0.0)
         w_eff[obs_m] = bin_w[obs_m] / (1.0 + r[obs_m] * r[obs_m])
-        diag = w_eff.copy() + 1e-8
+        w_pr = (w_eff * prior_ratio) if prior_ratio > 0.0 else 0.0
+        diag = w_eff + w_pr + 1e-8
         diag[:-1] += edge_prec
         diag[1:] += edge_prec
-        rhs = np.where(obs_m, w_eff * bin_y, 0.0) + 1e-8 * mu0
+        rhs = np.where(obs_m, w_eff * bin_y, 0.0) + w_pr * prior_val + 1e-8 * mu0
         ab = np.zeros((3, m_len), dtype=np.float64)
         ab[0, 1:] = -edge_prec
         ab[1, :] = diag
@@ -2989,11 +3257,14 @@ def _fit_rts_mount_track(
                 c_mu = float(np.sum(w_mu * np.cos(rad_ok)))
                 mu0_phys = math.degrees(math.atan2(s_mu, c_mu)) if (s_mu * s_mu + c_mu * c_mu) > 1e-18 else 0.0
                 m_iv = mu0_phys + wrap_deg(m_phys_raw - mu0_phys)
+                c_anchor = float(np.median(cum_yaw_50[idx_iv]))
+                prior_val = float(mu0_phys + wrap_deg(-c_anchor - mu0_phys))
             else:
                 m_iv = m_k[idx_iv]
                 ok_iv = (q_iv >= q_flash_min) & np.isfinite(m_iv)
                 if not np.any(ok_iv):
                     continue
+                prior_val = 0.0
 
             span_len = max(1e-3, s_hi - s_lo)
             if is_leg:
@@ -3035,12 +3306,19 @@ def _fit_rts_mount_track(
             if not np.any(has_b):
                 continue
 
+            prior_ratio = 0.0
+            if is_leg:
+                e_bout = float(np.sum(np.minimum(w_sum[has_b], 0.25)))
+                prior_ratio = min((0.40 / max(e_bout, 1e-3)) ** 4, 1e6)
+
             m_bins = _solve_rts_1d_segment(
                 bin_t,
                 bin_y,
                 bin_w,
                 q_drift_deg_per_sqrt_s=q_drift_deg_per_sqrt_s,
                 cauchy_c_deg=cauchy_c_deg,
+                prior_val=prior_val,
+                prior_ratio=prior_ratio,
             )
             if m_bins is None:
                 continue
@@ -3048,7 +3326,7 @@ def _fit_rts_mount_track(
             if cum_yaw_full is None:
                 m_bins = np.clip(m_bins, -max_clamp_deg, max_clamp_deg)
             acc_local = ok_iv & has_b[bidx_all]
-            q_acc_50[idx_iv[acc_local]] = q_iv[acc_local]
+            q_acc_50[idx_iv[acc_local]] = q_iv[acc_local] / (1.0 + prior_ratio)
 
             if np.any(f_mask):
                 iv_vals[j] = np.interp(t_rel[f_mask], bin_t, m_bins)
@@ -5000,6 +5278,7 @@ def _run_arm_hmm_chain_1d(
     l_diff_list: list[float],
     first_is_reset: bool,
     phis: np.ndarray,
+    phys_breaks_by_seg: list[list[float]] | None = None,
 ) -> list[dict[str, np.ndarray]]:
     """Exact log-space 1D circular Forward-Backward HMM smoother on S^1 across a yaw-reset chain."""
     S = len(seg_bins)
@@ -5025,14 +5304,25 @@ def _run_arm_hmm_chain_1d(
         ]
 
     # Pure physical intra-segment gyro random walk (q_arm = 0.30 deg/sqrt(s),
-    # zero motion-inflated diffusion and zero intra-segment slip bloat).
+    # zero motion-inflated diffusion and zero intra-segment slip bloat), loosened
+    # strictly on bin transitions straddling a physical arm IMU disconnect/reboot.
+    k_break_unif = np.full(K, 1.0 / K, dtype=np.float64)
     within = []
-    for sb in seg_bins:
-        dtm = np.diff(sb["t_b"])
-        kernels = [
-            _make_wrapped_gaussian_kernel(K, 0.0, q_rad * math.sqrt(max(float(dtv), 0.1)))
-            for dtv in dtm
-        ]
+    for s_idx, sb in enumerate(seg_bins):
+        t_b = sb["t_b"]
+        dtm = np.diff(t_b)
+        if phys_breaks_by_seg is not None and s_idx < len(phys_breaks_by_seg):
+            br_times = [float(tb) for tb in (phys_breaks_by_seg[s_idx] or [])]
+        else:
+            br_times = [float(tb) for tb in (sb.get("phys_breaks_s") or [])]
+        kernels = []
+        for b_idx, dtv in enumerate(dtm):
+            t_lo = float(t_b[b_idx])
+            t_hi = float(t_b[b_idx + 1])
+            if br_times and any(t_lo <= t_br <= t_hi for t_br in br_times):
+                kernels.append(k_break_unif)
+            else:
+                kernels.append(_make_wrapped_gaussian_kernel(K, 0.0, q_rad * math.sqrt(max(float(dtv), 0.1))))
         within.append(kernels)
     k_rst_fwd: list[np.ndarray] = []
     k_rst_bwd: list[np.ndarray] = []
@@ -5238,11 +5528,18 @@ def _solve_arm_controller_yaw_chains(
                 g_cap_ch = 1.5 if sch_ch >= 0.50 else 1.0
                 g_scale_ch = float(min(g_cap_ch, al_ch / max(mean_al_loc, 1e-6)))
 
+            arm_breaks_glob = sorted(float(tb) for tb in (sess.get("phys_imu_breaks_by_k") or {}).get(arm_k, []))
             seg_bins: list[dict[str, Any]] = []
+            arm_breaks_by_seg: list[list[float]] = []
             total_w = 0.0
             for idx_sp, t_b, ll_loc, w_loc, n_vb, idx_valid, al_loc_sp, w_raw_sp in raw_spans:
                 g = span_geoms[idx_sp]
                 s0 = g["s0"]
+                s1 = g["s1"]
+                t_sp0 = float(t_all[s0])
+                t_sp1 = float(t_all[s1 - 1])
+                sp_br_rel = [tb - t_sp0 for tb in arm_breaks_glob if t_sp0 <= tb <= t_sp1]
+                arm_breaks_by_seg.append(sp_br_rel)
                 al_final = np.minimum(1.0, al_loc_sp * g_scale_ch)
                 rel_scale = np.where(al_loc_sp > 1e-12, al_final / np.maximum(al_loc_sp, 1e-12), 0.0)
                 ll = ll_loc * rel_scale[:, None]
@@ -5250,12 +5547,13 @@ def _solve_arm_controller_yaw_chains(
                 total_w += float(np.sum(w_eff))
                 seg_bins.append({
                     "t_b": t_b,
-                    "t_glob_b": float(t_all[s0]) + t_b,
+                    "t_glob_b": t_sp0 + t_b,
                     "ll": ll,
                     "w_eff": w_eff,
                     "n_vb": n_vb,
                     "idx_valid": idx_valid,
                     "calibration": sub_spans[idx_sp]["mount_src"].startswith("explicit_"),
+                    "phys_breaks_s": sp_br_rel,
                 })
 
             if total_w <= 0.0:
@@ -5278,29 +5576,70 @@ def _solve_arm_controller_yaw_chains(
                     up_diff_deg = math.degrees(math.acos(float(np.clip(np.dot(u_pre, u_post), -1.0, 1.0))))
                     l_diff_arm.append(up_diff_deg)
 
-            sm_res = _run_arm_hmm_chain_1d(seg_bins, delta_hw_arm, l_diff_arm, first_is_reset, phis)
+            sm_res = _run_arm_hmm_chain_1d(
+                seg_bins,
+                delta_hw_arm,
+                l_diff_arm,
+                first_is_reset,
+                phis,
+                phys_breaks_by_seg=arm_breaks_by_seg,
+            )
 
             interp_groups = [[0]]
-            for j in range(1,len(ch_sps)):
-                change = wrap_rad(sm_res[j]["th_sm"][0] - sm_res[j-1]["th_sm"][-1] + delta_hw_arm[j-1])
-                if abs(change) > math.radians(6) or l_diff_arm[j-1] >= 5:
+            for j in range(1, len(ch_sps)):
+                change = wrap_rad(sm_res[j]["th_sm"][0] - sm_res[j - 1]["th_sm"][-1] + delta_hw_arm[j - 1])
+                if abs(change) > math.radians(6) or l_diff_arm[j - 1] >= 5:
                     interp_groups.append([])
                 interp_groups[-1].append(j)
             interpolants = {}
             for group in interp_groups:
-                tg = np.concatenate([seg_bins[j]["t_glob_b"] for j in group])
-                total = np.unwrap(np.concatenate([sm_res[j]["th_sm"] + sess["psi"][sub_spans[ch_sps[j]]["s0"],arm_k] for j in group]))
-                sg = np.concatenate([sm_res[j]["sig_sm"] for j in group])
+                tg_raw = np.concatenate([seg_bins[j]["t_glob_b"] for j in group])
+                tot_wrapped = np.concatenate([
+                    sm_res[j]["th_sm"] + sess["psi"][sub_spans[ch_sps[j]]["s0"], arm_k] for j in group
+                ])
+                sg_raw = np.concatenate([sm_res[j]["sig_sm"] for j in group])
+                valid_cuts: list[tuple[float, int]] = []
+                prev_b = 0
+                for tb in arm_breaks_glob:
+                    if len(tg_raw) < 2 or not (tg_raw[0] < tb < tg_raw[-1]):
+                        continue
+                    b_cut = int(np.searchsorted(tg_raw, tb, side="right"))
+                    if prev_b < b_cut < len(tg_raw):
+                        valid_cuts.append((tb, b_cut))
+                        prev_b = b_cut
+                cut_times = [c[0] for c in valid_cuts]
+                cut_bins = [0] + [c[1] for c in valid_cuts] + [len(tg_raw)]
+                pieces = [
+                    (
+                        tg_raw[cut_bins[pi]:cut_bins[pi + 1]],
+                        np.unwrap(tot_wrapped[cut_bins[pi]:cut_bins[pi + 1]]),
+                        sg_raw[cut_bins[pi]:cut_bins[pi + 1]],
+                    )
+                    for pi in range(len(cut_bins) - 1)
+                ]
                 for j in group:
-                    interpolants[j] = (tg,total,sg)
+                    interpolants[j] = (cut_times, pieces)
             for loc_i, idx_sp in enumerate(ch_sps):
                 sp = sub_spans[idx_sp]
                 s0, s1 = int(sp["s0"]), int(sp["s1"])
                 ts = t_all[s0:s1] - t_all[s0]
                 t_b = sm_res[loc_i]["t_b"]
-                tg,total,sg = interpolants[loc_i]
-                th_full = wrap_rad(np.interp(t_all[s0:s1],tg,total)-sess["psi"][s0:s1,arm_k])
-                sig_full = np.interp(t_all[s0:s1],tg,sg)
+                cut_times, pieces = interpolants[loc_i]
+                t_frm = t_all[s0:s1]
+                if not cut_times:
+                    tg, total, sg = pieces[0]
+                    th_full = wrap_rad(np.interp(t_frm, tg, total) - sess["psi"][s0:s1, arm_k])
+                    sig_full = np.interp(t_frm, tg, sg)
+                else:
+                    tot_interp = np.empty(s1 - s0, dtype=np.float64)
+                    sig_full = np.empty(s1 - s0, dtype=np.float64)
+                    p_idx = np.searchsorted(cut_times, t_frm, side="right")
+                    for pi, (tg_p, tot_p, sg_p) in enumerate(pieces):
+                        m_p = p_idx == pi
+                        if np.any(m_p):
+                            tot_interp[m_p] = np.interp(t_frm[m_p], tg_p, tot_p)
+                            sig_full[m_p] = np.interp(t_frm[m_p], tg_p, sg_p)
+                    th_full = wrap_rad(tot_interp - sess["psi"][s0:s1, arm_k])
 
                 yaw_drift_deg[s0:s1, arm_k] = wrap_deg(th_full * RAD2DEG)
                 sigma_yaw_deg[s0:s1, arm_k] = sig_full
@@ -5454,6 +5793,7 @@ def _reconstruct_span_pass2(
     q_dead_deg_sqrt_s: float = 1.50,
     min_edge_info: float = 35.0,
     start_prior_sigma_deg: np.ndarray | float | None = None,
+    phys_imu_breaks_by_k: dict[int, list[float]] | None = None,
 ) -> dict[str, Any]:
     """Pass 2 Stage 2 9x9 circular S^1 yaw smoother fed by Pass 1's refined torso
     tilts / spun-knee twists (L_base_p2) and Stage 7 clean-frame wobble weights
@@ -5707,6 +6047,16 @@ def _reconstruct_span_pass2(
             obs_local_node[m] = nok_m
 
     Q_base = _build_q_steps(win_active)
+    if phys_imu_breaks_by_k and M > 1:
+        br_var = (45.0 * DEG2RAD) ** 2
+        is_6t_p2 = bool(prep.get("mode_6t", False))
+        for k_br, t_list in phys_imu_breaks_by_k.items():
+            if 0 <= k_br < 9:
+                for t_br in t_list:
+                    idx_br = int(np.clip(np.searchsorted(t_g, t_br) - 1, 0, M - 2))
+                    Q_base[idx_br, k_br, k_br] = max(Q_base[idx_br, k_br, k_br], br_var)
+                    if is_6t_p2 and k_br == 0:
+                        Q_base[idx_br, 1, 1] = max(Q_base[idx_br, 1, 1], br_var)
     mu_f, L_f, mu_fp, L_fp, mu_bp, L_bp = _run_fb(Q_base, theta_loc_g, L_loc_g, win_active)
 
     Q_adapt = Q_base.copy()
@@ -6305,34 +6655,34 @@ def reconstruct_reference(
         if not slot_present[k_arm]:
             L_0_pass1[:, k_arm] = L_0_pass1[:, 2]
 
-    for rcm in sess["rc_segments"]:
-        s0, s1 = rcm["s0"], rcm["s1"]
-        is_reset_anchor = rcm["reset_type"] in ("mounting", "full", "yaw")
-        start_sig_rc = WIDE_RESET_PRIOR_SIGMA_DEG if is_reset_anchor else 120.0
-        prep_rc = _build_prep_slice(sess, s0, s1, include_com=False)
-        rec_rc = _reconstruct_span_pass2(
-            prep_rc,
-            L_0_pass1[s0:s1],
-            L_0_pass1[s0:s1],
-            np.ones((s1 - s0, 9), dtype=np.float64),
-            anchor_start=is_reset_anchor,
-            start_prior_sigma_deg=start_sig_rc,
-        )
-        # V4.1: Bypass the legacy global 9-tracker Stage 1 _detect_strap_shift_splits
-        # guillotine. Real physical strap moves are handled strictly per-tracker in
-        # Stages 3, 5, and 6 so touching one tracker never severs the other 8.
-        sub_spans.append({
-            "s0": s0,
-            "s1": s1,
-            "rc": rcm["rc"],
-            "reset_type": rcm["reset_type"],
-            "mount_src": rcm["mount_src"],
-            "reset_source": rcm.get("reset_source", ""),
-            "geometry_reset": rcm.get("geometry_reset", False),
-            "split_kind": "rc_only",
-            "prep": prep_rc,
-            "rec": rec_rc,
-        })
+    # V4.3: Solve in ONE continuous physical gauge across [0, n) so software resets
+    # (yaw, mounting, full, proportion) never inject filter breaks, blind holes, or
+    # crooked-stance yaw/tilt steps. Per-tracker physical IMU disconnects/reboots are
+    # loosened strictly per tracker via phys_imu_breaks_by_k.
+    phys_imu_breaks_by_k = sess.get("phys_imu_breaks_by_k") or {}
+    prep_full = _build_prep_slice(sess, 0, n, include_com=False)
+    rec_full = _reconstruct_span_pass2(
+        prep_full,
+        L_0_pass1,
+        L_0_pass1,
+        np.ones((n, 9), dtype=np.float64),
+        anchor_start=False,
+        start_prior_sigma_deg=120.0,
+        phys_imu_breaks_by_k=phys_imu_breaks_by_k,
+    )
+    anchor_mount_src = str(sess.get("anchor_mount_src", sess["rc_segments"][0]["mount_src"]))
+    sub_spans.append({
+        "s0": 0,
+        "s1": n,
+        "rc": int(sess["rc"][0]),
+        "reset_type": "start",
+        "mount_src": anchor_mount_src,
+        "reset_source": "",
+        "geometry_reset": False,
+        "split_kind": "continuous",
+        "prep": prep_full,
+        "rec": rec_full,
+    })
 
     # Post-loop contiguity invariant: sub_spans must partition [0, n) with zero gaps or overlaps
     if not sub_spans or int(sub_spans[0]["s0"]) != 0 or int(sub_spans[-1]["s1"]) != n:
@@ -6346,9 +6696,6 @@ def reconstruct_reference(
 
     yaw_reset_chains = _group_yaw_reset_chains(sub_spans)
     t_filt = t.copy()
-    for seg_k in range(1, len(sub_spans)):
-        s_cut = sub_spans[seg_k]["s0"]
-        t_filt[s_cut:] += 1.0
 
     tau4 = 1.0 / (2.0 * math.pi * 4.0)
     z_but = 0.7071067811865476
@@ -6376,7 +6723,6 @@ def reconstruct_reference(
         obs_yaw_out = np.zeros((n, 9), dtype=np.float64)
         obs_strap_out = np.zeros((n, 9), dtype=np.float64)
         seg_id_out = np.zeros(n, dtype=np.int32)
-        seg_bounds: list[dict[str, Any]] = []
         slip_ev: list[dict[str, Any]] = []
         bump_ev: list[dict[str, Any]] = []
 
@@ -6522,19 +6868,25 @@ def reconstruct_reference(
                 ev_copy["t_global_s"] = float(t[s0] + ev["t_s"])
                 bump_ev.append(ev_copy)
 
+        # Preserve per-rc segment_boundaries metadata so downstream live-vs-ref comparators
+        # keep exact frame_aligned classification (excluding xfer_* / batch_mount pre-mount spans).
+        seg_bounds: list[dict[str, Any]] = []
+        u_eigs_ref = spans_in[0]["rec"]["u_eigs"]
+        for rcm_i, rcm in enumerate(sess["rc_segments"]):
+            rs0, rs1 = int(rcm["s0"]), int(rcm["s1"])
             seg_bounds.append({
-                "sub_idx": sub_i,
-                "reset_source": sp.get("reset_source", ""),
-                "geometry_reset": bool(sp.get("geometry_reset", False)),
-                "s0": int(s0),
-                "s1": int(s1),
-                "t0_s": float(t[s0]),
-                "t1_s": float(t[s1 - 1]),
-                "rc": int(sp["rc"]),
-                "reset_type": sp["reset_type"],
-                "split_kind": sp["split_kind"],
-                "mount_src": sp["mount_src"],
-                "u_min_eig": {EDGES[e][3]: round(float(rec_s["u_eigs"][e]), 2) for e in range(9)},
+                "sub_idx": rcm_i,
+                "reset_source": rcm.get("reset_source", ""),
+                "geometry_reset": bool(rcm.get("geometry_reset", False)),
+                "s0": rs0,
+                "s1": rs1,
+                "t0_s": float(t[rs0]),
+                "t1_s": float(t[rs1 - 1]),
+                "rc": int(rcm["rc"]),
+                "reset_type": rcm["reset_type"],
+                "split_kind": "continuous",
+                "mount_src": rcm["mount_src"],
+                "u_min_eig": {EDGES[e][3]: round(float(u_eigs_ref[e]), 2) for e in range(9)},
             })
 
         if mode_6t:
@@ -6544,6 +6896,7 @@ def reconstruct_reference(
             if not slot_present[k_arm]:
                 R_al_out[:, k_arm] = R_al_out[:, 2]
                 aw_al_out[:, k_arm] = aw_al_out[:, 2]
+                yaw_out[:, k_arm] = 0.0
 
         if not np.all(np.isfinite(R_al_out)):
             raise RuntimeError("Non-finite rotation detected in stitched R_aligned")
@@ -6764,18 +7117,14 @@ def reconstruct_reference(
         prep_p2["r_adj"] = R_meas_p2[s0:s1]
         prep_p2["r_zp4"] = r_zp4_p2
 
-        is_reset_anchor = (
-            sp["reset_type"] in ("mounting", "full", "yaw")
-            and sp["split_kind"] != "post_strap_shift"
-        )
-        start_sig_p2 = WIDE_RESET_PRIOR_SIGMA_DEG if is_reset_anchor else 120.0
         rec_p2 = _reconstruct_span_pass2(
             prep_p2,
             L_0_sync[s0:s1],
             L_base_p2[s0:s1],
             w_dcs_1[s0:s1],
-            anchor_start=is_reset_anchor,
-            start_prior_sigma_deg=start_sig_p2,
+            anchor_start=False,
+            start_prior_sigma_deg=120.0,
+            phys_imu_breaks_by_k=phys_imu_breaks_by_k,
         )
         sub_spans_p2.append({
             "s0": s0,
@@ -7080,7 +7429,12 @@ def reconstruct_reference(
 
     for sp in sub_spans:
         s0, s1 = sp["s0"], sp["s1"]
-        mc_seg = sess["mount_conf"][s0:s1].astype(np.float64)
+        bmc = sess.get("base_mount_conf")
+        mc_seg = (
+            np.broadcast_to(bmc[None, :], (s1 - s0, 9)).astype(np.float64)
+            if bmc is not None
+            else sess["mount_conf"][s0:s1].astype(np.float64)
+        )
         msrc = sp["mount_src"]
         base_m = 1.0 if ("explicit" in msrc or "post_mount" in msrc or "native_prior" in msrc) else 0.90
         mount_base_conf[s0:s1] = np.where(mc_seg > 0.5, base_m, 0.15)
@@ -7123,6 +7477,38 @@ def reconstruct_reference(
             f"{'6T' if mode_6t else '9T'}): {len(sub_spans)} sub-spans ({len(strap_shift_events)} strap shifts) | "
             f"maxStretch={max_stretch_mm:.6f} mm | {elapsed_s:.2f} s"
         )
+
+    # Project continuous physical-gauge (theta_phys, m_phys) algebraically onto live's per-rc
+    # (psi_live, L_live) gauge for live-vs-ref KPI comparison & Viewer Equalize seeding,
+    # keeping all 3D physical outputs (R_imu_ref, bone_rot, L_mount_ref, u_hat, Inspector)
+    # 100% continuous across all software resets.
+    psi_live_exp = sess.get("psi_live", sess["psi"])
+    yaw_drift_export = np.zeros_like(yaw_drift_deg)
+    m_ref_export = np.zeros_like(m_ref_deg)
+    pcb_local_export = np.zeros_like(L_mount_ref)
+    for k in range(9):
+        if not slot_present[k]:
+            yaw_drift_export[:, k] = 0.0
+            m_ref_export[:, k] = 0.0
+            pcb_local_export[:, k] = L_mount_ref[:, k]
+            continue
+        d_psi_deg = np.degrees(sess["psi"][:, k] - psi_live_exp[:, k])
+        yaw_drift_export[:, k] = wrap_deg(yaw_drift_deg[:, k] + d_psi_deg)
+        dy_deg = np.zeros(n, dtype=np.float64)
+        for sm in sess["rc_segments"]:
+            rs0, rs1 = int(sm["s0"]), int(sm["s1"])
+            dy_deg[rs0:rs1] = _l_mount_step_yaw_deg(sess["L_mount"][rs0, k], sm["L_mount"][k])
+        if k < 7:
+            m_ref_export[:, k] = wrap_deg(m_ref_deg[:, k] + dy_deg)
+        else:
+            m_ref_export[:, k] = wrap_deg(dy_deg)
+        pcb_local_export[:, k] = np.einsum(
+            "fij,fjk->fik", L_mount_ref[:, k], rot_y_mat(np.radians(m_ref_export[:, k]))
+        )
+    if mode_6t:
+        yaw_drift_export[:, 1] = yaw_drift_export[:, 0]
+        m_ref_export[:, 1] = m_ref_export[:, 0]
+        pcb_local_export[:, 1] = pcb_local_export[:, 0]
 
     return {
         "detect_strap_shifts": bool(detect_strap_shifts),
@@ -7170,14 +7556,14 @@ def reconstruct_reference(
         "post_pos": sess["raw"]["post_pos"],
         "pip_deltas": sess["raw"]["pip_deltas"],
         # Piecewise calibration & IMU outputs
-        "pcb_local_rot": sess["L_mount"],
+        "pcb_local_rot": pcb_local_export,
         "L_mount_ref": L_mount_ref,
         "mount_conf": mount_base_conf,
-        "psi_seg_rad": sess["psi"],
-        "m_ref_deg": m_ref_deg,
+        "psi_seg_rad": psi_live_exp,
+        "m_ref_deg": m_ref_export,
         "u_hat": u_hat_arr,
         "u_ch_vec": u_ch_arr,
-        "yaw_drift_deg": yaw_drift_deg,
+        "yaw_drift_deg": yaw_drift_export,
         "sigma_yaw_deg": sigma_yaw_deg,
         "R_meas_aligned": R_aligned,
         "R_body": R_body,

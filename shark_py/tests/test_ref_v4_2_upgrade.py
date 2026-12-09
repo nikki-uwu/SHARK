@@ -1,9 +1,9 @@
-"""Tier 1 unit tests for the ref_v4_2 offline reference upgrade and CRLF hash parity.
+"""Tier 1 unit tests for the ref_v4_3 offline reference upgrade and CRLF hash parity.
 
 Invariants tested:
   1. `_source_hash()` normalizes LF, CRLF, stray CR, and mixed EOLs to LF before
      SHA-256 for Windows/Spark parity, while still invalidating on code edits.
-  2. `compute_ref_algo_hash()` is deterministic under `REF_ALGO_VERSION == "ref_v4_2"`,
+  2. `compute_ref_algo_hash()` is deterministic under `REF_ALGO_VERSION == "ref_v4_3"`,
      strictly distinct from `ref_v4_1` `3e948006...`, and resolved by `ref_cache_lookup`.
   3. `interpolate_stale_vec()` (`PchipInterpolator`) has zero overshoot and monotone
      bounds across 500 s pause gaps with edge clamping; `classify_posture()` masks
@@ -11,7 +11,7 @@ Invariants tested:
   4. `offline_attachment._blind_changes()` enforces `H0: Constant` (`vsConst > 9`) to
      reject constant straps and quiet/excited ramp-extrapolation traps while still
      catching genuine > 4.4 cm strap shifts.
-  5. All modified and added `ref_v4_2` files are pure ASCII (0 bytes > 127).
+  5. All modified and added `ref_v4_3` files are pure ASCII (0 bytes > 127).
 
 Tier: Tier 1 (pure logic / isolated `tmp_path` I/O, parallel-safe, zero shared state).
 Headroom budget: 1 thread, < 128 MB RAM, < 2 s wall time.
@@ -102,19 +102,25 @@ def test_source_hash_lf_crlf_cr_parity_and_invalidation(tmp_path: Path) -> None:
     (dirs[b"\r\n"] / first).write_bytes((dirs[b"\r\n"] / first).read_bytes().replace(b"VAL = 0", b"VAL = 9"))
     assert opr._source_hash(dirs[b"\r\n"]) != h_lf
 
-    real_lf, real_crlf = tmp_path / "real_lf", tmp_path / "real_crlf"
-    real_lf.mkdir()
-    real_crlf.mkdir()
+    real_lf, real_crlf = tmp_path / "real_lf" / "tools", tmp_path / "real_crlf" / "tools"
+    real_lf.mkdir(parents=True)
+    real_crlf.mkdir(parents=True)
     for fname in opr._REF_HASH_SOURCE_FILES:
         norm = opr._normalize_source_bytes((_TOOLS_DIR / fname).read_bytes())
         (real_lf / fname).write_bytes(norm)
         (real_crlf / fname).write_bytes(norm.replace(b"\n", b"\r\n"))
+    upath = _REPO_ROOT / "etalon" / "user_proportions.json"
+    if upath.is_file():
+        unorm = opr._normalize_source_bytes(upath.read_bytes())
+        for root_dir, payload in ((real_lf.parent, unorm), (real_crlf.parent, unorm.replace(b"\n", b"\r\n"))):
+            (root_dir / "etalon").mkdir(parents=True, exist_ok=True)
+            (root_dir / "etalon" / "user_proportions.json").write_bytes(payload)
     assert opr._source_hash(real_lf) == opr._source_hash(real_crlf) == opr.compute_ref_algo_hash()
 
 
 def test_compute_ref_algo_hash_deterministic_distinct_and_lookup_resolves_v4_2(tmp_path: Path) -> None:
-    """ref_v4_2 hash is deterministic, distinct from 3e948006, and resolved by ref_cache_lookup."""
-    assert opr.REF_ALGO_VERSION == "ref_v4_2"
+    """ref_v4_3 hash is deterministic, distinct from 3e948006, and resolved by ref_cache_lookup."""
+    assert opr.REF_ALGO_VERSION == "ref_v4_3"
     h1 = opr.compute_ref_algo_hash()
     assert h1 == opr.compute_ref_algo_hash() == opr._source_hash()
     assert len(h1) == 64 and all(c in "0123456789abcdef" for c in h1)
@@ -123,15 +129,15 @@ def test_compute_ref_algo_hash_deterministic_distinct_and_lookup_resolves_v4_2(t
     bin_p = _write_slimebin(tmp_path / "rec_2026-12-09_000001.slimebin")
     cache_dir = tmp_path / "ref_cache"
     exp = opr.reference_cache_path(bin_p, cache_dir)
-    assert exp.parent.parent.name == h1 and exp.parent.parent.parent.name == "ref_v4_2"
+    assert exp.parent.parent.name == h1 and exp.parent.parent.parent.name == "ref_v4_3"
 
     legacy = cache_dir / "ref_v4_1" / _LEGACY_V4_1_HASH / "aaaaaaaaaaaaaaaaaaaa" / (bin_p.stem + ".ref.npz")
     _write_ref_npz(legacy, bin_p, algo_ver="ref_v4_1", algo_hash=_LEGACY_V4_1_HASH)
     assert rcl.resolve_existing_reference_cache_path(bin_p, cache_dir) is None
 
-    v42 = cache_dir / "ref_v4_2" / h1 / "bbbbbbbbbbbbbbbbbbbb" / (bin_p.stem + ".ref.npz")
-    _write_ref_npz(v42, bin_p, algo_ver="ref_v4_2", algo_hash=h1)
-    assert rcl.resolve_existing_reference_cache_path(bin_p, cache_dir) == v42
+    v43 = cache_dir / "ref_v4_3" / h1 / "bbbbbbbbbbbbbbbbbbbb" / (bin_p.stem + ".ref.npz")
+    _write_ref_npz(v43, bin_p, algo_ver="ref_v4_3", algo_hash=h1)
+    assert rcl.resolve_existing_reference_cache_path(bin_p, cache_dir) == v43
 
 
 def test_pchip_pause_gap_no_overshoot_monotonicity_and_posture_mask() -> None:
@@ -326,16 +332,19 @@ def test_reconstruct_span_pass2_rho_rot_scales_only_unary_chest_precision() -> N
 
 
 def test_ref_v4_2_modified_and_added_files_pure_ascii() -> None:
-    """Every modified or added ref_v4_2 Python file contains 0 non-ASCII bytes (> 127)."""
+    """Every modified or added ref_v4_3 file contains 0 non-ASCII bytes (> 127)."""
     files = (
         _TOOLS_DIR / "offline_pose_reconstructor.py",
         _TOOLS_DIR / "offline_attachment.py",
+        _TOOLS_DIR / "offline_knee_attachment.py",
+        _TOOLS_DIR / "compare_live_vs_reference.py",
         _TOOLS_DIR / "forensic_reconstruct.py",
         _TOOLS_DIR / "ref_cache_lookup.py",
         _TOOLS_DIR / "test_ref_pause_gap_fix.py",
         _TOOLS_DIR / "test_ref_cache_lookup.py",
         _TOOLS_DIR / "test_offline_ref_v32.py",
         _TOOLS_DIR / "test_offline_attachment.py",
+        _REPO_ROOT / "etalon" / "user_proportions.json",
         Path(__file__).resolve(),
     )
     for path in files:

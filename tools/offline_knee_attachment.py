@@ -199,7 +199,7 @@ def infer_knee_twists(sess, aligned):
         for sp in sess["rc_segments"][1:]:
             a = sp["s0"]
             local = geodesic_deg(sess["L_mount"][a - 1, [thigh, shin]], sess["L_mount"][a, [thigh, shin]])
-            if sp.get("geometry_reset", False) or np.any(local > 5.0):
+            if np.any(local > 5.0):
                 limits.append(a)
         limits.append(len(native_t))
         for lo, hi in zip(limits, limits[1:]):
