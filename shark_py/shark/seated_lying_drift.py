@@ -28,6 +28,10 @@ BIN_TRIGGER_S = 0.039
 MAX_STEP_DT_S = 0.25
 LAM_C0 = 1e-4
 TAU_FORGET_S = 3600.0
+PHI_SVF_SPAN_MAX_MIN = 6.0
+SVF_RW_VAR_DEG2_PER_MIN = 2.25
+SVF_HUBER_DELTA_DEG = 6.0
+YAW_RESET_A_OBS_TRACE_CAP = 15.0
 STFT_DC_MAX_HZ = 0.03
 STFT_POST_MIN_HZ = 0.05
 STFT_POST_MAX_HZ = 0.30
@@ -350,7 +354,7 @@ def _compute_stft_njit(
 
 @njit(nogil=True, cache=True)
 def _eval_shrink(
-    g0: float, g1: float, g2: float, b5: np.ndarray, c9: np.ndarray, ai: np.ndarray, bcnt: int
+    g0: float, g1: float, g2: float, b5: np.ndarray, c9: np.ndarray, ai: np.ndarray
 ) -> float:
     b0, b1, b2 = b5[0], b5[1], b5[2]
     if (b0 == 0.0 and b1 == 0.0 and b2 == 0.0) or not math.isfinite(g0 + g1 + g2 + b0 + b1 + b2):
@@ -361,15 +365,12 @@ def _eval_shrink(
         + g1 * (c9[3] * g0 + c9[4] * g1 + c9[5] * g2)
         + g2 * (c9[6] * g0 + c9[7] * g1 + c9[8] * g2)
     )
-    if bcnt == 0:
-        vp = (
-            g0 * (ai[0] * g0 + ai[1] * g1 + ai[2] * g2)
-            + g1 * (ai[5] * g0 + ai[6] * g1 + ai[7] * g2)
-            + g2 * (ai[10] * g0 + ai[11] * g1 + ai[12] * g2)
-        )
-        vr = vn if vn >= vp else vp
-    else:
-        vr = vn
+    vp = (
+        g0 * (ai[0] * g0 + ai[1] * g1 + ai[2] * g2)
+        + g1 * (ai[5] * g0 + ai[6] * g1 + ai[7] * g2)
+        + g2 * (ai[10] * g0 + ai[11] * g1 + ai[12] * g2)
+    )
+    vr = vn if vn >= vp else vp
     if not math.isfinite(r_raw + vr):
         return 0.0
     db = max(0.60, 1.20 * (math.sqrt(vr) if vr > 0.0 else 0.0))
@@ -535,6 +536,18 @@ def seated_drift_schur_reset_njit(
         si[k, SD_SI_HAS_SVF] = 0
         if marg_walk:
             _schur_marg(k, 3, p_walk, rls, cx)
+            tr_obs = (
+                (rls[k, 0, 0] - a_prior[0])
+                + (rls[k, 0, 6] - a_prior[6])
+                + (rls[k, 0, 12] - a_prior[12])
+            )
+            if math.isfinite(tr_obs) and tr_obs > YAW_RESET_A_OBS_TRACE_CAP:
+                sc = YAW_RESET_A_OBS_TRACE_CAP / tr_obs
+                for r_i in range(3):
+                    cx[k, 0, r_i] *= sc
+                    for c_j in range(3):
+                        idx_ij = r_i * 5 + c_j
+                        rls[k, 0, idx_ij] = a_prior[idx_ij] + sc * (rls[k, 0, idx_ij] - a_prior[idx_ij])
         _solve_rls(k, rls, cx, cov, si, a_prior)
         if zero_app:
             sf[k, SD_SF_APPLIED_DEG] = 0.0
@@ -544,7 +557,7 @@ def seated_drift_schur_reset_njit(
         if upd_est:
             if ((omask >> k) & 1) == 0 and si[k, SD_SI_HAS_GPCB] != 0:
                 sf[k, SD_SF_EST_DRIFT_DPM] = _eval_shrink(
-                    sv[k, 3], sv[k, 4], sv[k, 5], cx[k, 1], cov[k], rls[k, 3], int(si[k, SD_SI_BLK5_ADMIT])
+                    sv[k, 3], sv[k, 4], sv[k, 5], cx[k, 1], cov[k], rls[k, 3]
                 )
             else:
                 sf[k, SD_SF_EST_DRIFT_DPM] = 0.0
@@ -688,7 +701,7 @@ def _finish_blk5(
         _solve_rls(k, rls, cx, cov, si, a_prior)
         if si[k, SD_SI_FRESH_TICK] != 0 and si[k, SD_SI_HAS_GPCB] != 0:
             sf[k, SD_SF_EST_DRIFT_DPM] = _eval_shrink(
-                sv[k, 3], sv[k, 4], sv[k, 5], cx[k, 1], cov[k], rls[k, 3], int(si[k, SD_SI_BLK5_ADMIT])
+                sv[k, 3], sv[k, 4], sv[k, 5], cx[k, 1], cov[k], rls[k, 3]
             )
     si[k, SD_SI_BLK_IDX] = 0
     si[k, SD_SI_BLK_EXP] = BLK_SAMPLES
@@ -882,7 +895,7 @@ def seated_drift_step_njit(
             sv[k, 2] += g2 * dt_min
             if hw_now:
                 sf[k, SD_SF_PHI_WALK] += dt_min
-            rs = _eval_shrink(g0, g1, g2, cx[k, 1], cov[k], rls[k, 3], int(si[k, SD_SI_BLK5_ADMIT]))
+            rs = _eval_shrink(g0, g1, g2, cx[k, 1], cov[k], rls[k, 3])
             sf[k, SD_SF_EST_DRIFT_DPM] = rs
             if (
                 seated
@@ -1097,32 +1110,50 @@ def seated_drift_feed_svf_njit(
             continue
         ik = max(ni, ch_i) if k == 2 else ni
         p0, p1, p2, pw = sv[k, 0], sv[k, 1], sv[k, 2], sf[k, SD_SF_PHI_WALK]
+        phi_norm = math.sqrt(p0 * p0 + p1 * p1 + p2 * p2)
         if (
             (not math.isfinite(ik))
             or ik < min_i
-            or (math.sqrt(p0 * p0 + p1 * p1 + p2 * p2) < 1e-4 and pw < 1e-4)
+            or (phi_norm < 1e-4 and pw < 1e-4)
             or (tot_t - sf[k, SD_SF_LAST_SVF_TIME] < 8.0)
         ):
             continue
+        had_svf = si[k, SD_SI_HAS_SVF] != 0
         op = -cd
-        ys = op if si[k, SD_SI_HAS_SVF] == 0 else sf[k, SD_SF_LAST_SVF_DEG] + wrap_deg(op - sf[k, SD_SF_LAST_SVF_DEG])
+        ys = op if not had_svf else sf[k, SD_SF_LAST_SVF_DEG] + wrap_deg(op - sf[k, SD_SF_LAST_SVF_DEG])
         si[k, SD_SI_HAS_SVF] = 1
         sf[k, SD_SF_LAST_SVF_DEG] = ys
         sf[k, SD_SF_LAST_SVF_TIME] = tot_t
         se = (3.5 if k <= 2 else (5.0 if k <= 6 else 7.0)) * max(1.0, math.sqrt(300.0 / ik))
-        ws = 1.0 / (se * se)
+        var_eff = se * se + SVF_RW_VAR_DEG2_PER_MIN * (phi_norm if phi_norm > 1.0 else 1.0)
+        hub = 1.0
+        if had_svf:
+            x = cx[k, 1]
+            ar = abs(ys - (p0 * x[0] + p1 * x[1] + p2 * x[2] + pw * x[3] + x[4]))
+            if ar > SVF_HUBER_DELTA_DEG:
+                hub = SVF_HUBER_DELTA_DEG / ar
+        ws = hub / var_eff
         h = (p0, p1, p2, pw, 1.0)
         for i in range(5):
             cx[k, 0, i] += ws * ys * h[i]
             for j in range(5):
                 rls[k, 0, i * 5 + j] += ws * h[i] * h[j]
+        if phi_norm >= PHI_SVF_SPAN_MAX_MIN:
+            _schur_marg(k, 4, LAM_C0, rls, cx)
+            sv[k, 0] = 0.0
+            sv[k, 1] = 0.0
+            sv[k, 2] = 0.0
+            sf[k, SD_SF_PHI_WALK] = 0.0
+            w0 = hub / (se * se)
+            rls[k, 0, 24] += w0
+            cx[k, 0, 4] += w0 * ys
         si[k, SD_SI_ANY_OBS] = 1
         si[k, SD_SI_SVF_ANCHOR] += 1
         _solve_rls(k, rls, cx, cov, si, a_prior)
         any_u = True
         if si[k, SD_SI_HAS_GPCB] != 0:
             sf[k, SD_SF_EST_DRIFT_DPM] = _eval_shrink(
-                sv[k, 3], sv[k, 4], sv[k, 5], cx[k, 1], cov[k], rls[k, 3], int(si[k, SD_SI_BLK5_ADMIT])
+                sv[k, 3], sv[k, 4], sv[k, 5], cx[k, 1], cov[k], rls[k, 3]
             )
     if any_u:
         _publish_drift_snapshot(sd)

@@ -1091,3 +1091,12 @@ Eyeball inspection of Contain (`062454` at `414.75 s`) plus a 29-clip corpus sca
   - `python -m shark_py cmu-sil --full`: **`27/27` PASS** (`A=99.89%`, `B=99.66%`, `C=99.64%`, `0.000 mm` stretch, `14.26 s`).
   - `python tools/run_suite.py --tier full --python-only`: **PASS** (`333 passed, 11 skipped` Pass 1 + `19 passed` Pass 2 = **`352 passed, 0 failed`**, `peak_rss = 10.61 GB`, `386.66 s`) + `verify-clean` **PASS** (`81` files, `0` non-ASCII, `0` scratch refs, `torch_loaded=False`, `0` zombies).
 
+### 2026-12-09 CET - `SeatedLyingDriftEstimator` `B2` Bounded-SVF4 & `varPost` Fix (`shark_py/`, Spark Verified on `ref_v4_2`)
+
+- **Scope (`+48 / -17 = +31` net prod LOC in `shark_py/shark/seated_lying_drift.py`, `5` Tier-1 tests in `shark_py/tests/test_seated_drift_bounded_svf.py`, `0` `SlimeVR-Server/` edits):**
+  - Fixed three coupled long-session failure modes in `SeatedLyingDriftEstimator` while keeping `TAU_FORGET_S = 3600 s` and `b_walk` intact: (1) always-on `max(varNoise, varPost)` so unobserved orthogonal `b_perp` axes never collapse `covBNoise = A^-1 A_obs A^-1 -> 0` when `blk5 >= 1` (eliminating `-11.0 deg` fabricated reclined chest pull after yaw reset); (2) random-walk SVF4 anchor variance (`q_rw = 1.5 deg/sqrt(min)`) + Huber (`delta = 6.0 deg`) + bounded `6.0 min` `phi_pcb` rollover with Huber-weighted `c_0` re-anchor (`w0 = hub / (se * se)`), eliminating `O(t^2)` `A_obs` leverage blowup (`94,137` on 2-hr zero-reset wear, `26,834` on `141406_74m`, `1,984` on `031027_48m`); and (3) `math.isfinite(tr_obs)`-guarded `tr(A_obs[:3,:3]) <= 15.0` SPD trace cap on yaw-resetting calls.
+- **Verification & Independent PR Review:**
+  - **DGX Spark `39/39` Python-vs-Python Gate (`ref_v4_2`):** **`29 IMPROVED / 319 UNCHANGED / 34 TRADE-OFF / 5 REGRESSED`** (all `5` accepted), `KPI-2` **`5 IMP / 0 REG`**, `hold_app` **`10.604 -> 8.982 deg`**, `085001` exact **`0.000000`**, `001619` **`0.000%`**, `141406` **`7/7 BIT_EXACT`**, and `232252` preserved.
+  - **Windows Full Suite, CMU SIL & PR Review:** Isolated Windows `--tier full` **`322 + 19 + VERIFY_CLEAN`** PASS, `27/27` CMU `120 Hz` SIL PASS, and two-pass fresh `Model: "pro"` PR review **`APPROVE (0 P0 / 0 P1 / 0 P2)`**.
+
+
