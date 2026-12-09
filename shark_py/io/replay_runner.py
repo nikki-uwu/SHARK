@@ -990,7 +990,7 @@ def _run_compiled_loop(
                         mgr.front_end_bus.reset_slot(j)
                         if j == 0 and (not sep_w):
                             mgr.front_end_bus.reset_slot(1)
-                        mgr.otpe.reset_edges_touching_slot(j)
+                        mgr.otpe.reset_edges_touching_slot(j, preserve_prior=True)
                         mgr.high_disturbance.clear_slot_state(j)
                 mgr.otpe.bump_mount_epoch_for_polarity_fix()
                 mgr.auto_heading.on_mounting_reset(False)

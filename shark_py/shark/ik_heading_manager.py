@@ -650,7 +650,7 @@ class IkHeadingManager:
         for j in range(NUM_IMUS):
             if mask & (1 << j):
                 self.front_end_bus.reset_slot(j)
-                self.otpe.reset_edges_touching_slot(j)
+                self.otpe.reset_edges_touching_slot(j, preserve_prior=True)
                 self.high_disturbance.clear_slot_state(j)
         self.otpe.bump_mount_epoch_for_polarity_fix()
         self.auto_heading.on_mounting_reset(False)

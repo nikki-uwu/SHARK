@@ -48,3 +48,9 @@ Non-blocking refactor backlog retained from the Wave 2 cleanup audit (note: the 
 
 - **`Contain` (`rec_2026-12-05_062454`) Equalized `L_Arm` `-10 deg` offset across resets:** Observed visually by nikki after Equalizing on the integrated 5-track build - `L_Arm` repeatedly pulls toward `-10 deg` across every reset (investigate root cause later; not touched in the Dec 8-9 integration wave).
 - **18.5 s Auto-Mount Choreography UI prompts/wizard copy:** Backend `missingMotionHints` and statistical saved-strap fit verification are already shipped; update GUI setup instructions and animations after live testing.
+
+## Parked Future `ref_v4_3` Offline-Reference Candidate (`tools/offline_pose_reconstructor.py`)
+
+Keep the `55/55` frozen `ref_v4_2` (`e375ddac`) reference caches untouched until the next planned reference rebuild. Two verified low-LOC improvements (`+19` net prod LOC) are parked for `ref_v4_3`:
+- **Continuous Empirical-Bayes Hill zero-prior precision on sparse leg `obs_mount` flashes (`+18` net LOC):** Compute bout-capped leg evidence `e_bout = sum(min(w_sum, 0.25))` and continuous precision ratio `prior_ratio = min((0.40 / max(e_bout, 1e-3))^4, 1e6)` around the dominant-gauge zero-mount anchor in `_fit_rts_mount_track` / `_solve_rts_1d_segment` (with honest `q_acc_50 /= (1.0 + prior_ratio)` and `prior_ratio = 0.0` on torso slots). Isolated verification shrank `user1` `060210-03` `m_ref[R_TH]` `+6.89 -> +0.45 deg` (`obs_mount` `0.034% -> 0.000%`, `R1..R5` `max_m_phys_step = 0.00011 deg`, `0.000000 mm` stretch) while holding `<= 0.264 deg` max leg diff (`0.00000000 deg` torso) across all 5 active-walk flagships (`023041`, `134932`, `001316`, `095834`, `065729`).
+- **1-line `6T` absent-arm `yaw_drift` zeroing (`+1` net LOC):** Zero `yaw_drift[:, 7:9] = 0.0` for absent arms in `_stitch_stage2`, eliminating fake `179.994 -> 0.000000 deg` absent-arm drift (`t=0` `+176.202 -> 0.000 deg`) on `6T` Equalize replays.

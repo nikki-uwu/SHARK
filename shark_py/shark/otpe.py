@@ -367,11 +367,11 @@ def otpe_is_torso_leg_all_green_njit(otpe: OtpeState) -> bool:
     eb = otpe.edge_b
     hw = otpe.u8[U_HAS_WAIST] != 0
     return bool(
-        eb[EB_GREEN, 2]
-        and eb[EB_GREEN, 3]
-        and eb[EB_GREEN, 4]
-        and eb[EB_GREEN, 5]
-        and ((eb[EB_GREEN, 0] and eb[EB_GREEN, 1]) if hw else eb[EB_GREEN, 8])
+        (eb[EB_GREEN, 2] and not eb[EB_VER, 2])
+        and (eb[EB_GREEN, 3] and not eb[EB_VER, 3])
+        and (eb[EB_GREEN, 4] and not eb[EB_VER, 4])
+        and (eb[EB_GREEN, 5] and not eb[EB_VER, 5])
+        and ((eb[EB_GREEN, 0] and not eb[EB_VER, 0] and eb[EB_GREEN, 1] and not eb[EB_VER, 1]) if hw else (eb[EB_GREEN, 8] and not eb[EB_VER, 8]))
     )
 
 
@@ -845,10 +845,19 @@ def _bout_innov(
         math.sqrt(x6[0] * x6[0] + x6[1] * x6[1] + x6[2] * x6[2]),
         math.sqrt(x6[3] * x6[3] + x6[4] * x6[4] + x6[5] * x6[5]),
     )
+    m6[:] = g6
+    m6[0::7] += COLD_LAMBDA
+    rhs6[:] = r6 + COLD_LAMBDA * u_nom
+    rr_bu = 999.0
+    if ik_math.solve_spd_cholesky(6, m6, rhs6, bu6, l6, 1e-12) and np.all(np.isfinite(bu6)):
+        _clamp_anat(e, bu6, bones)
+        rr_bu = math.sqrt(_bout_r2(bs, ch, sh, bu6) / ay2)
     bs[:, :] = 0.0
-    g_e[:] = 0.0
-    r_e[:] = 0.0
-    ef[EF_WDT, e] = 0.0
+    if rr_bu <= VERIFY_MAX_REL_RMS:
+        sc_g = min(1.0, VERIFY_MIN_EIG / max(me, VERIFY_MIN_EIG))
+        g_e[:], r_e[:], ef[EF_WDT, e] = sc_g * g6, sc_g * r6, VERIFY_MIN_EXC_S
+    else:
+        g_e[:], r_e[:], ef[EF_WDT, e] = 0.0, 0.0, 0.0
     return True, rrms, du, me, ch, sh
 
 
@@ -957,19 +966,22 @@ def _relearn(otpe: OtpeState, e: int, ch: float, sh: float) -> None:
     eb[EB_GREEN, e] = False
     eb[EB_WARM, e] = False
     eb[EB_CYAW, e] = True
-    ef[EF_ONEIG, e] = 0.0
-    otpe.edge_min_eig[e] = 0.0
-    ef[EF_WDT, e] = 0.0
-    ef[EF_STAB, e] = 999.0
-    ef[EF_LAM, e] = COLD_LAMBDA
-    otpe.bg_b[e, :] = False
-    otpe.bg_f[e, 54] = 0.0
+    ef[EF_ONEIG, e], otpe.edge_min_eig[e], ef[EF_STAB, e], ef[EF_LAM, e] = 0.0, 0.0, 999.0, COLD_LAMBDA
+    otpe.bg_b[e, :], otpe.bg_f[e, 54] = False, 0.0
     _clear_m4a_state_for_edge_njit(otpe, e)
-    for i in range(6):
-        v = otpe.u_nominal[e, i]
-        otpe.u_prior[e, i] = v
-        otpe.u_online_hat[e, i] = v
-        otpe.u_hat[e, i] = v
+    otpe.u_prior[e, :] = otpe.u_nominal[e, :]
+    otpe.u_online_hat[e, :] = otpe.u_nominal[e, :]
+    otpe.u_hat[e, :] = otpe.u_nominal[e, :]
+    if ef[EF_WDT, e] > 0.0:
+        m6 = otpe.gram[e].copy()
+        m6[0::7] += COLD_LAMBDA
+        s6, l6 = np.empty(6, np.float64), np.empty(36, np.float64)
+        if ik_math.solve_spd_cholesky(6, m6, otpe.rhs[e] + COLD_LAMBDA * otpe.u_nominal[e], s6, l6, 1e-12) and np.all(np.isfinite(s6)):
+            _clamp_anat(e, s6, otpe.bones)
+            otpe.u_online_hat[e, :] = s6
+            otpe.u_hat[e, :] = s6
+        else:
+            otpe.gram[e, :], otpe.rhs[e, :], ef[EF_WDT, e] = 0.0, 0.0, 0.0
     if e == 6 or e == 7:
         ai = e - 6
         for i in range(6):
@@ -1777,17 +1789,13 @@ def _otpe_step_packed_core_njit(
                 ef[EF_VNEXT, e] = scf[F_ELAPSED] + 1.0
                 okb, rr, du, ve, cb, sbv = _bout_innov(e, min_y, bs[e], otpe.u_nominal[e], otpe.u_hat[e], bn, gram[e], rhs[e], ef)
                 if okb:
-                    ef[ey, e] = 0.0
-                    ef[ex, e] = 0.0
+                    ef[ey, e], ef[ex, e], relearned = 0.0, 0.0, False
                     if lck_e:
                         ef[EF_SCLK, e] = scf[F_ELAPSED]
                         if (rr >= SLIP_MIN_REL_RMS_FOR_DU and du > SLIP_MAX_DU_M) or (rr > SLIP_MAX_REL_RMS and du > VERIFY_MAX_DU_M):
                             sbad[e] += 1
                             if sbad[e] >= SLIP_CONSECUTIVE_BOUTS:
-                                eb[EB_SLIP, e] = True
-                                sci[I_LOCKED_GREEN] = 0
-                                sci[I_PERSISTED] = 0
-                                sbad[e] = 0
+                                eb[EB_SLIP, e], sci[I_LOCKED_GREEN], sci[I_PERSISTED], sbad[e], relearned = True, 0, 0, 0, True
                                 _relearn(otpe, e, cb, sbv)
                                 scf[F_NEXT_SOLVE] = scf[F_ELAPSED] + 1.0
                                 _sync_snap_meig(otpe)
@@ -1795,22 +1803,20 @@ def _otpe_step_packed_core_njit(
                         else:
                             sbad[e] = 0
                     else:
-                        ef[EF_VRMS, e] = rr
-                        ef[EF_VDU, e] = du
-                        ef[EF_VEIG, e] = ve
+                        ef[EF_VRMS, e], ef[EF_VDU, e], ef[EF_VEIG, e] = rr, du, ve
                         if du <= VERIFY_MAX_DU_M and rr <= VERIFY_MAX_REL_RMS and not (rr > SLIP_MAX_REL_RMS and du > VERIFY_REL_DU_GATE_M):
-                            eb[EB_VER, e] = False
-                            eb[EB_SLIP, e] = False
-                            eb[EB_VLOCK, e] = True
-                            eb[EB_GREEN, e] = True
+                            eb[EB_VER, e], eb[EB_SLIP, e], eb[EB_VLOCK, e], eb[EB_GREEN, e] = False, False, True, True
                             otpe.edge_min_eig[e] = max(otpe.edge_min_eig[e], _g_eig(e))
                             ef[EF_STAB, e] = 0.0
                             sci[I_ONLINE_STRAP_VER] += 1
                         else:
+                            relearned = True
                             _relearn(otpe, e, cb, sbv)
                         if is_rep:
                             _sync_snap_meig(otpe)
                             ret |= 4
+                    if not relearned:
+                        gram[e, :], rhs[e, :], ef[EF_WDT, e] = 0.0, 0.0, 0.0
             continue
 
         if eb[EB_CYAW, e]:
@@ -3022,7 +3028,7 @@ def otpe_reset_cold_njit(
 
 
 @njit(nogil=True, cache=True)
-def otpe_reset_edges_touching_slot_njit(otpe: OtpeState, slot: int) -> None:
+def otpe_reset_edges_touching_slot_njit(otpe: OtpeState, slot: int, preserve_prior: bool = False) -> None:
     if slot < 0 or slot >= 9:
         return
     otpe.slot_b[SB_INIT, slot] = False
@@ -3033,13 +3039,36 @@ def otpe_reset_edges_touching_slot_njit(otpe: OtpeState, slot: int) -> None:
     otpe.a_f[slot * 3 : slot * 3 + 3] = 0.0
     otpe.k_f[slot * 9 : slot * 9 + 9] = 0.0
     otpe.q_ktk[slot, :] = 0.0
+    eb, ef, had_c = otpe.edge_b, otpe.edge_f, otpe.u8[U_HAS_CLEAN_RESET] != 0
     for e in range(9):
-        if int(EDGE_PARENT[e]) == slot or int(EDGE_CHILD[e]) == slot:
+        if int(EDGE_PARENT[e]) != slot and int(EDGE_CHILD[e]) != slot:
+            continue
+        u_s = otpe.u_prior[e] if (eb[EB_VER, e] or (eb[EB_WARM, e] and not eb[EB_VLOCK, e])) else otpe.u_hat[e]
+        if (
+            preserve_prior
+            and (eb[EB_WARM, e] or (had_c and eb[EB_GREEN, e] and (eb[EB_VLOCK, e] or eb[EB_VER, e]) and ef[EF_ONEIG, e] >= _g_eig(e)))
+            and _valid_geom(e, u_s[0], u_s[1], u_s[2], u_s[3], u_s[4], u_s[5])
+            and _within_nom_njit(otpe.u_nominal, otpe.bones, e, u_s[0], u_s[1], u_s[2], u_s[3], u_s[4], u_s[5])
+        ):
+            otpe.gram[e, :], otpe.rhs[e, :], ef[EF_WDT, e] = 0.0, 0.0, 0.0
+            otpe.bg_b[e, :], otpe.bg_f[e, 54] = False, 0.0
+            _clear_m4a_state_for_edge_njit(otpe, e)
+            _clear_bout_yaw_njit(otpe, e)
+            if e == 6 or e == 7:
+                otpe.arm_gr[e - 6, :] = 0.0
+            otpe.u_prior[e, :], otpe.u_online_hat[e, :], otpe.u_hat[e, :] = u_s, u_s, u_s
+            ef[EF_LAM, e], ef[EF_STAB, e] = WARM_LAMBDA, 0.0
+            eb[EB_GREEN, e], eb[EB_VER, e], eb[EB_VLOCK, e], eb[EB_SLIP, e] = True, True, False, False
+            me_val = max(ef[EF_ONEIG, e], _g_eig(e))
+            ef[EF_ONEIG, e], otpe.edge_min_eig[e] = me_val, me_val
+        else:
             _reset_edge_njit(otpe, e)
     if slot == 2:
-        otpe.gram_ch[:] = 0.0
-        otpe.rhs_ch[:] = 0.0
-        otpe.u_ch_hat[:] = otpe.u_ch_prior[:]
+        otpe.gram_ch[:], otpe.rhs_ch[:] = 0.0, 0.0
+        c0, c1, c2 = otpe.u_ch_hat[0], otpe.u_ch_hat[1], otpe.u_ch_hat[2]
+        cn = math.sqrt(c0 * c0 + c1 * c1 + c2 * c2)
+        if not (preserve_prior and otpe.u8[U_WARM_STARTED] != 0 and math.isfinite(cn) and cn <= MAX_LEVER_M and c1 >= 0.05):
+            otpe.u_ch_hat[:] = otpe.u_ch_prior[:]
         otpe.i64[I_COM_INIT] = 0
         otpe.i64[I_COM_VALID] = 0
         otpe.f64[F_COM_STALE] = 0.0
@@ -4255,8 +4284,8 @@ class OnlineTrackerPositionEstimator:
             )
         self.last_snapshot = self._build_snapshot()
 
-    def reset_edges_touching_slot(self, slot: int) -> None:
-        otpe_reset_edges_touching_slot_njit(self.state, int(slot))
+    def reset_edges_touching_slot(self, slot: int, preserve_prior: bool = False) -> None:
+        otpe_reset_edges_touching_slot_njit(self.state, int(slot), bool(preserve_prior))
         self.last_snapshot = self._build_snapshot()
 
     def bump_mount_epoch_for_polarity_fix(self) -> None:

@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 NUM_IMUS, NUM_EDGES, EDGE_HIP_CHEST_DIRECT, TOTAL_EDGE_SLOTS = 9, 8, 8, 9
 OBS_UNOBSERVABLE, OBS_BRIDGED, OBS_OBSERVED = 0, 1, 2
 GREEN_MIN_EIG_BG = 12.0
+BG_STRAP_ME_LO = 3.0
 _UNSET = object()
 
 RING_5HZ_CAP, MIN_5HZ_FRAMES, SAMPLE_DT_5 = 600, 100, 0.2
@@ -2887,21 +2888,18 @@ def _step_bg_solve_njit(psi, obs, sig, me, ot_me, lsp, sni, tpub: float, now: fl
         if bok and ev > 1e-6:
             aeig = True
     tem = max(eff_me[0], max(eff_me[1], eff_me[8]))
+    w_strap = np.ones(9, dtype=np.float64)
     any_a = False
     for k in range(9):
         if (opt & (1 << k)) != 0:
             ok = False
         elif k < 7:
-            sr = (not aeig) or (
-                tem >= GREEN_MIN_EIG_BG
-                if k <= 2
-                else (
-                    (eff_me[k - 1] >= GREEN_MIN_EIG_BG)
-                    if k <= 4
-                    else (eff_me[k - 3] >= GREEN_MIN_EIG_BG and eff_me[k - 1] >= GREEN_MIN_EIG_BG)
-                )
-            )
-            ok = bok and (k != 1 or hw) and sr and math.isfinite(psi[k]) and (obs[k] == OBS_OBSERVED or (obs[k] == OBS_BRIDGED and math.isfinite(sig[k]) and sig[k] <= 12.0))
+            if aeig:
+                node_me = tem if k <= 2 else (eff_me[k - 1] if k <= 4 else min(eff_me[k - 3], eff_me[k - 1]))
+                w_strap[k] = _smoothstep_njit(BG_STRAP_ME_LO, GREEN_MIN_EIG_BG, node_me)
+            wk = w_strap[k]
+            obs_ok = (obs[k] == OBS_OBSERVED) or (wk >= 1.0 and obs[k] == OBS_BRIDGED and math.isfinite(sig[k]) and sig[k] <= 12.0)
+            ok = bok and (k != 1 or hw) and (wk > 1e-6) and math.isfinite(psi[k]) and obs_ok
         else:
             ok = al if k == 7 else ar
         bga[k] = ok
@@ -2915,9 +2913,10 @@ def _step_bg_solve_njit(psi, obs, sig, me, ot_me, lsp, sni, tpub: float, now: fl
     for k in range(9):
         lr = BG_L_FLOOR + 0.15 * max(0.0, _f0(sni[k]))
         ld[k] = (0.0 if bga[k] else BG_L_FLOOR) if k >= 7 else ((BG_L_CAP * lr) / (BG_L_CAP + lr))
+        sk = math.sqrt(w_strap[k]) if bga[k] else 0.0
         for j in range(9):
             if bga[k] and bga[j] and (k == j or (k < 7 and j < 7)) and math.isfinite(lsp2[k, j] + lsp2[j, k]):
-                lsm2[k, j] = 0.5 * (lsp2[k, j] + lsp2[j, k])
+                lsm2[k, j] = sk * math.sqrt(w_strap[j]) * 0.5 * (lsp2[k, j] + lsp2[j, k])
     dts = max(0.0, now - tpub) if math.isfinite(tpub) else 0.0
     if dts <= 1e-9:
         lpr2[:, :] = lsm2
@@ -2962,7 +2961,7 @@ def _step_bg_solve_njit(psi, obs, sig, me, ot_me, lsp, sni, tpub: float, now: fl
         if bga[k] and math.isfinite(sol[k]):
             rdt, okv, ca = _wd(sol[k] * RAD_TO_DEG), _f0(on[k]), _f0(adeg[k])
             if k < 7 and abs(ca) > 1.5 and abs(_wd(okv + rdt)) < 0.15:
-                bgt[k] = _f0(bg[k]) if (obs[k] != OBS_OBSERVED or (not math.isfinite(sig[k])) or sig[k] > 4.0) else _wd((0.15 if ca >= 0.0 else -0.15) - okv)
+                bgt[k] = _f0(bg[k]) if (w_strap[k] < 1.0 or obs[k] != OBS_OBSERVED or (not math.isfinite(sig[k])) or sig[k] > 4.0) else _wd((0.15 if ca >= 0.0 else -0.15) - okv)
             else:
                 bgt[k] = rdt
     return 1
