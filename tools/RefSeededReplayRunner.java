@@ -1320,7 +1320,7 @@ public final class RefSeededReplayRunner {
                     boolean stab;
                     if (!curPause) {
                         boolean wasStab = recenterGuard.isStabilizing();
-                        HmdRecenterGuard.Event recEv = recenterGuard.update(headTracker, rawBodyList, nowNs);
+                        HmdRecenterGuard.Event recEv = recenterGuard.update(headTracker, rawBodyList, nowNs, lHandTracker, rHandTracker);
                         if (recEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
                             frontEndBus.resetContinuity();
                             postureState.onPauseOrRecenter();

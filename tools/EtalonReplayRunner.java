@@ -1393,6 +1393,10 @@ public final class EtalonReplayRunner {
                     TrackerPosition.LEFT_UPPER_ARM, TrackerPosition.RIGHT_UPPER_ARM
                 };
                 Tracker headTracker = makeTracker(0, "BG_HEAD", TrackerPosition.HEAD, true, false, true);
+                Tracker bgLHandTracker = hasLHand
+                    ? makeTracker(10, "BG_LEFT_HAND", TrackerPosition.LEFT_HAND, true, false, false) : null;
+                Tracker bgRHandTracker = hasRHand
+                    ? makeTracker(11, "BG_RIGHT_HAND", TrackerPosition.RIGHT_HAND, true, false, false) : null;
                 Tracker[] imuRaw = new Tracker[N_IMUS];
                 List<Tracker> rawBodyList = new ArrayList<>();
                 for (int j = 0; j < N_IMUS; j++) {
@@ -1519,32 +1523,40 @@ public final class EtalonReplayRunner {
                             bgQHmd4[0] = (double) hnx; bgQHmd4[1] = (double) hny; bgQHmd4[2] = (double) hnz; bgQHmd4[3] = (double) hnw;
 
                             boolean lHandOk = false;
-                            if (hasLHand) {
+                            if (bgLHandTracker != null) {
                                 boolean lc = (flags & (1 << 13)) != 0;
+                                float lpx = bb.getFloat(base + 56), lpy = bb.getFloat(base + 60), lpz = bb.getFloat(base + 64);
                                 float lAge = bb.getFloat(base + 84);
+                                normQuatXyzwInto(bb.getFloat(base + 68), bb.getFloat(base + 72), bb.getFloat(base + 76), bb.getFloat(base + 80), qScratch);
+                                setTrackerPose(bgLHandTracker, lpx, lpy, lpz,
+                                    qScratch[3], qScratch[0], qScratch[1], qScratch[2], lc, lAge, nowNs);
                                 long lTick = lc
                                     ? (lAge >= 0f ? nowNs - Math.round(lAge * 1_000_000.0) : 0L)
                                     : Math.max(1L, nowNs - 1_000_000_000L);
                                 double lAgeFromTick = (lTick > 0L) ? Math.max(0.0, (nowNs - lTick) * 1e-6) : 0.0;
                                 if (lc && lAgeFromTick <= 50.0) {
-                                    bgPLHand3[0] = (double) bb.getFloat(base + 56);
-                                    bgPLHand3[1] = (double) bb.getFloat(base + 60);
-                                    bgPLHand3[2] = (double) bb.getFloat(base + 64);
+                                    bgPLHand3[0] = (double) lpx;
+                                    bgPLHand3[1] = (double) lpy;
+                                    bgPLHand3[2] = (double) lpz;
                                     lHandOk = true;
                                 }
                             }
                             boolean rHandOk = false;
-                            if (hasRHand) {
+                            if (bgRHandTracker != null) {
                                 boolean rcHand = (flags & (1 << 14)) != 0;
+                                float rpx = bb.getFloat(base + 88), rpy = bb.getFloat(base + 92), rpz = bb.getFloat(base + 96);
                                 float rAge = bb.getFloat(base + 116);
+                                normQuatXyzwInto(bb.getFloat(base + 100), bb.getFloat(base + 104), bb.getFloat(base + 108), bb.getFloat(base + 112), qScratch);
+                                setTrackerPose(bgRHandTracker, rpx, rpy, rpz,
+                                    qScratch[3], qScratch[0], qScratch[1], qScratch[2], rcHand, rAge, nowNs);
                                 long rTick = rcHand
                                     ? (rAge >= 0f ? nowNs - Math.round(rAge * 1_000_000.0) : 0L)
                                     : Math.max(1L, nowNs - 1_000_000_000L);
                                 double rAgeFromTick = (rTick > 0L) ? Math.max(0.0, (nowNs - rTick) * 1e-6) : 0.0;
                                 if (rcHand && rAgeFromTick <= 50.0) {
-                                    bgPRHand3[0] = (double) bb.getFloat(base + 88);
-                                    bgPRHand3[1] = (double) bb.getFloat(base + 92);
-                                    bgPRHand3[2] = (double) bb.getFloat(base + 96);
+                                    bgPRHand3[0] = (double) rpx;
+                                    bgPRHand3[1] = (double) rpy;
+                                    bgPRHand3[2] = (double) rpz;
                                     rHandOk = true;
                                 }
                             }
@@ -1594,7 +1606,7 @@ public final class EtalonReplayRunner {
 
                             boolean stab;
                             if (!curPause) {
-                                HmdRecenterGuard.Event recEv = recenterGuard.update(headTracker, rawBodyList, nowNs);
+                                HmdRecenterGuard.Event recEv = recenterGuard.update(headTracker, rawBodyList, nowNs, bgLHandTracker, bgRHandTracker);
                                 if (recEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
                                     bgRef.onRecenterShift();
                                 }
@@ -2556,7 +2568,7 @@ public final class EtalonReplayRunner {
                         HmdRecenterGuard.Event recEv = HmdRecenterGuard.Event.NONE;
                         if (!curPause) {
                             boolean wasStab = recenterGuard.isStabilizing();
-                            recEv = recenterGuard.update(headTracker, rawBodyList, nowNs);
+                            recEv = recenterGuard.update(headTracker, rawBodyList, nowNs, lHandTracker, rHandTracker);
                             if (recEv == HmdRecenterGuard.Event.HMD_LOST) hmdLostEvents++;
                             else if (recEv == HmdRecenterGuard.Event.STALL_HOLD) stallHoldEvents++;
                             else if (recEv == HmdRecenterGuard.Event.GLITCH_HOLD) glitchHoldEvents++;

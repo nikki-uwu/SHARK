@@ -294,9 +294,18 @@ def test_hmd_recenter_guard_parity() -> None:
         for tr in body: tr.data_tick(t_ns)
         assert guard.update(head, body, t_ns) == Event.NONE
 
-    # Recenter shift (75 deg yaw jump while body is still)
+    # Recenter shift (75 deg yaw jump while body is still; settles over 90 ms confirmation window)
     t_ns += 10_000_000; head.raw_rot[:] = qrot_y_s(math.radians(75.0)); head.rot[:] = head.raw_rot; head.pos[:] = (0.002, 1.65, 0.0); head.data_tick(t_ns)
-    assert guard.update(head, body, t_ns) == Event.RECENTER_SHIFT and guard.recenter_count == 1 and abs(guard.total_shift_deg) > 70.0
+    assert guard.update(head, body, t_ns) == Event.STALL_HOLD and guard.is_stabilizing and guard.recenter_count == 0
+    committed = Event.NONE
+    for k in range(10):
+        t_ns += 10_000_000; head.pos[:] = (0.002 + 0.0002 * (k % 3), 1.65, 0.0); head.data_tick(t_ns)
+        for tr in body: tr.data_tick(t_ns)
+        ev = guard.update(head, body, t_ns)
+        if ev == Event.RECENTER_SHIFT:
+            committed = ev
+            break
+    assert committed == Event.RECENTER_SHIFT and guard.recenter_count == 1 and abs(guard.total_shift_deg) > 70.0
 
     # Host stall (> 0.5 s gap)
     t_ns += 700_000_000; head.pos[:] = (0.003, 1.65, 0.0); head.data_tick(t_ns)

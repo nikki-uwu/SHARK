@@ -664,7 +664,26 @@ def _step_hrg_njit(
             n_cur += 1
     p_now = trk.pos[_SL_HEAD] if hmd_ok else hrg.zero3
     q_now = trk.rot[_SL_HEAD] if hmd_ok else hrg.tmp_q
-    rec_ev = int(_hrg_update_njit(hrg, hmd_ok, p_now, q_now, False, hrg.zero3, s_ids2, s_q4_2, n_cur, now_ns))
+    ctrl_mask = 0
+    if ((trk.flags[_SL_LH] & np.uint8(_TF_SEND)) != 0) and trk.age_ms[_SL_LH] <= 50.0:
+        hrg.ctrl_pos[0, 0] = trk.pos[_SL_LH, 0]
+        hrg.ctrl_pos[0, 1] = trk.pos[_SL_LH, 1]
+        hrg.ctrl_pos[0, 2] = trk.pos[_SL_LH, 2]
+        hrg.ctrl_rot[0, 0] = trk.rot[_SL_LH, 0]
+        hrg.ctrl_rot[0, 1] = trk.rot[_SL_LH, 1]
+        hrg.ctrl_rot[0, 2] = trk.rot[_SL_LH, 2]
+        hrg.ctrl_rot[0, 3] = trk.rot[_SL_LH, 3]
+        ctrl_mask |= 1
+    if ((trk.flags[_SL_RH] & np.uint8(_TF_SEND)) != 0) and trk.age_ms[_SL_RH] <= 50.0:
+        hrg.ctrl_pos[1, 0] = trk.pos[_SL_RH, 0]
+        hrg.ctrl_pos[1, 1] = trk.pos[_SL_RH, 1]
+        hrg.ctrl_pos[1, 2] = trk.pos[_SL_RH, 2]
+        hrg.ctrl_rot[1, 0] = trk.rot[_SL_RH, 0]
+        hrg.ctrl_rot[1, 1] = trk.rot[_SL_RH, 1]
+        hrg.ctrl_rot[1, 2] = trk.rot[_SL_RH, 2]
+        hrg.ctrl_rot[1, 3] = trk.rot[_SL_RH, 3]
+        ctrl_mask |= 2
+    rec_ev = int(_hrg_update_njit(hrg, hmd_ok, p_now, q_now, False, hrg.zero3, s_ids2, s_q4_2, n_cur, now_ns, ctrl_mask))
     if rec_ev == 2:
         out.out_i64[_OI_HMD_LOST] += 1
     elif rec_ev == 3:

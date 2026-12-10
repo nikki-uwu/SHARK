@@ -427,7 +427,7 @@ def _warm_phase1_leaves() -> dict[str, Any]:
         hrg_st, True, np.array([0.0, 1.6, 0.0], dtype=np.float64),
         np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
         False, np.zeros(3, dtype=np.float64),
-        np.zeros(9, dtype=np.int32), np.zeros((9, 4), dtype=np.float64), 0, 1_000_000_000,
+        np.zeros(9, dtype=np.int32), np.zeros((9, 4), dtype=np.float64), 0, 1_000_000_000, 0,
     )
     sh_st = sh_mod.make_shift_detector_state()
     sh_mod.shift_reset_session_njit(sh_st)

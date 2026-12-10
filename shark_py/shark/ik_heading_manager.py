@@ -252,6 +252,10 @@ class IkHeadingManager:
         self._mount_gen = self._strap_gen = self._calib_start_ns = self._last_snap_ns = self._prev_pre_ns = self._ema_dt_ns = self._tick_samples = self._last_swap_ns = 0
         self._otpe_online_u_buf, self._last_synced_online_strap_ver = np.zeros(TOTAL_EDGE_SLOTS * 6, dtype=np.float64), -1
         self._active_calib: Optional[str] = None; self._hmd_guard_clean = True
+        self._hrg_cached_l_hand: Any = None
+        self._hrg_cached_r_hand: Any = None
+        self._hrg_last_fallback_ref: Any = None
+        self._hrg_last_ctrl_resolve_ns: int = 0
         self._paused_autobone = self._paused_mount = self._last_calib_paused = self._swap_dismissed = self._swap_in_flight = self._shutdown_called = False
         self._prop_rec = self._mount_rec = self._setup_rec = _EMPTY_REC
         self._id_lock, self._swap_lock, self._exec_lock = threading.RLock(), threading.Lock(), threading.Lock()
@@ -515,7 +519,39 @@ class IkHeadingManager:
         if any_pre:
             self._hmd_guard_clean = False
             was_stab = bool(self.hmd_recenter_guard.is_stabilizing)
-            ev = self.hmd_recenter_guard.update(self.skeleton.head_tracker, self._fill_body_trackers(), now)
+            lh_trk = getattr(self.skeleton, "l_hand_tracker", None)
+            rh_trk = getattr(self.skeleton, "r_hand_tracker", None)
+            if self._hrg_cached_l_hand is not None and not bool(getattr(self._hrg_cached_l_hand, "send_data", False)):
+                self._hrg_cached_l_hand = None
+            if self._hrg_cached_r_hand is not None and not bool(getattr(self._hrg_cached_r_hand, "send_data", False)):
+                self._hrg_cached_r_hand = None
+            fb_ref = getattr(self.skeleton, "fallback_trackers_override", None)
+            need_resolve = (lh_trk is None or rh_trk is None) and (
+                fb_ref is not self._hrg_last_fallback_ref
+                or self._hrg_last_ctrl_resolve_ns == 0
+                or now < self._hrg_last_ctrl_resolve_ns
+                or (now - self._hrg_last_ctrl_resolve_ns) >= 1_000_000_000
+            )
+            if need_resolve:
+                self._hrg_last_fallback_ref = fb_ref
+                self._hrg_last_ctrl_resolve_ns = now
+                all_ref = getattr(self.skeleton, "all_trackers", None)
+                if fb_ref is not None or all_ref is not None:
+                    resolved_l = resolve_controller_tracker(self.skeleton, True, exclude=rh_trk) if lh_trk is None else None
+                    self._hrg_cached_l_hand = resolved_l
+                    excl_r = lh_trk if lh_trk is not None else resolved_l
+                    resolved_r = resolve_controller_tracker(self.skeleton, False, exclude=excl_r) if rh_trk is None else None
+                    self._hrg_cached_r_hand = resolved_r
+                else:
+                    self._hrg_cached_l_hand = None
+                    self._hrg_cached_r_hand = None
+            if lh_trk is None:
+                lh_trk = self._hrg_cached_l_hand
+            if rh_trk is None:
+                rh_trk = self._hrg_cached_r_hand
+            if lh_trk is not None and lh_trk is rh_trk:
+                rh_trk = None
+            ev = self.hmd_recenter_guard.update(self.skeleton.head_tracker, self._fill_body_trackers(), now, lh_trk, rh_trk)
             if ev == ev_enum.RECENTER_SHIFT:
                 self.on_recenter_shift(ret_deb)
             elif ev != ev_enum.NONE and not was_stab:
