@@ -1,0 +1,582 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-12-03_085001.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "n_frames": 85336,
+  "duration_s": 529.407,
+  "effective_hz": 161.19,
+  "dropped_frames": 0,
+  "server_version": "0b6adc1a",
+  "resets": [
+    {
+      "t_s": 8.272,
+      "rc_old": 0,
+      "rc_new": 1,
+      "type": "yaw",
+      "source": "TapDetection"
+    }
+  ],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "artifact_windows": [
+    {
+      "id": "E852_r_ua_stale",
+      "t0_s": 196.6,
+      "t1_s": 197.2,
+      "slots": [
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E852: R_UA 583.33 ms HID stale burst during calm stand."
+    },
+    {
+      "id": "E855_r_ua_stale",
+      "t0_s": 262.1,
+      "t1_s": 262.7,
+      "slots": [
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E855: R_UA 391.08 ms HID stale burst during calm stand."
+    },
+    {
+      "id": "E856_r_ua_hip_stale",
+      "t0_s": 414.7,
+      "t1_s": 415.0,
+      "slots": [
+        "R_UA",
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E856: Concurrent R_UA (155.25 ms) and HIP (151.80 ms) HID stale bursts."
+    },
+    {
+      "id": "E859_waist_stale",
+      "t0_s": 477.7,
+      "t1_s": 479.5,
+      "slots": [
+        "WAIST"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E859: WAIST dual HID stale burst (165.55 ms + 276.45 ms)."
+    },
+    {
+      "id": "E861_l_hand_freeze",
+      "t0_s": 497.25,
+      "t1_s": 497.9,
+      "slots": [
+        "L_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "optical_freeze_g1",
+      "notes": "E861: Quest Pro LEFT_HAND 0.536 s optical freeze (88 identical frames, 20.11 cm recovery jump)."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "E846_walk_1",
+      "t0_s": 10.0,
+      "t1_s": 32.0,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E846: Post-reset upright room walk #1."
+    },
+    {
+      "id": "E847_walk_2",
+      "t0_s": 62.0,
+      "t1_s": 74.7,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E847: Brisk upright room walk #2."
+    },
+    {
+      "id": "E849_walk_3",
+      "t0_s": 136.0,
+      "t1_s": 156.0,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E849: Sustained upright room walk #3."
+    },
+    {
+      "id": "E853_walk_4",
+      "t0_s": 230.0,
+      "t1_s": 246.0,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E853: Sustained upright room walk #4."
+    },
+    {
+      "id": "E857_elbow_hold_check",
+      "t0_s": 444.0,
+      "t1_s": 529.407,
+      "kind": "arm_hold_guard_b",
+      "slots": [
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "notes": "E857/E858/E860/E862: Calm upright R chest-hold Guard B zero-pull fixture."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0001",
+      "t0_s": 0.0,
+      "t1_s": 4.0,
+      "label": "standing_weight_shift",
+      "notes": "Initial upright standing and positioning steps with both controllers held near chest (HMD y=1.01*stand, speed 0.13 m/s, torso/leg accel 0.80/2.22 m/s^2, chest-hold L/R 75/100%)."
+    },
+    {
+      "id": "S0002",
+      "t0_s": 4.0,
+      "t1_s": 10.0,
+      "label": "quiet_standing",
+      "notes": "Upright stand with right hand raised to chest for TapDetection yaw reset (HMD y=1.02*stand, speed 0.03 m/s, torso/leg accel 0.21/0.16 m/s^2, chest-hold L/R 0/96%). [Known: E845] Reset in span: yaw (TapDetection) at 8.27 s (rc=0->1, R_UA step 7.48 deg, CHEST 2.80 deg)."
+    },
+    {
+      "id": "S0003",
+      "t0_s": 10.0,
+      "t1_s": 32.0,
+      "label": "walking",
+      "notes": "Post-reset upright room walk #1 (arms down -> L chest-hold -> R/both chest-hold) (HMD speed 0.26 m/s (max 0.61), path 5.75 m, peak head yaw 71 deg/s, knee flex L/R 64/53 deg, chest-hold L/R 48/24%). [Known: E846] Includes R_UA 166.7 ms HID stale burst at 23.49..23.60 s."
+    },
+    {
+      "id": "S0004",
+      "t0_s": 32.0,
+      "t1_s": 36.0,
+      "label": "arm_circles_or_raises",
+      "notes": "Standing right arm raise / high reach (L_HAND lowered) (L/R UA max tilt 5/69 deg, hand Y max L/R 1.11/1.51 m, HMD speed 0.06 m/s). Early high/cross-chest R_UA posture feeding BgRef arm-HMM history."
+    },
+    {
+      "id": "S0005",
+      "t0_s": 36.0,
+      "t1_s": 50.0,
+      "label": "standing_weight_shift",
+      "notes": "Contrapposto standing weight shifts with right controller held near chest (right knee bent ~62 deg, L_HAND down) (HMD y=0.99*stand, speed 0.06 m/s, torso/leg accel 0.15/0.37 m/s^2, chest-hold L/R 0/99%)."
+    },
+    {
+      "id": "S0006",
+      "t0_s": 50.0,
+      "t1_s": 58.0,
+      "label": "walking",
+      "notes": "Upright room walk with right-hand then both-hands chest-hold (HMD speed 0.23 m/s (max 0.48), path 1.84 m, peak head yaw 49 deg/s, knee flex L/R 56/46 deg, chest-hold L/R 52/100%)."
+    },
+    {
+      "id": "S0007",
+      "t0_s": 58.0,
+      "t1_s": 62.0,
+      "label": "arm_circles_or_raises",
+      "notes": "Standing right arm raise / high reach (L_HAND lowered) (L/R UA max tilt 7/71 deg, hand Y max L/R 1.02/1.52 m, HMD speed 0.10 m/s). Early cross-chest R_UA posture feeding BgRef arm-HMM history."
+    },
+    {
+      "id": "S0008",
+      "t0_s": 62.0,
+      "t1_s": 74.7,
+      "label": "walking",
+      "notes": "Brisk upright room walk #2 with mid-walk head turn and chest-held controllers (HMD speed 0.38 m/s (max 0.79), path 4.80 m, peak head yaw 93 deg/s, knee flex L/R 47/52 deg, chest-hold L/R 47/78%). [Known: E847]"
+    },
+    {
+      "id": "S0009",
+      "t0_s": 74.7,
+      "t1_s": 78.0,
+      "label": "arm_circles_or_raises",
+      "notes": "Bilateral extended-arm forward/outward reach (optical mounting ground-truth check window) (L/R UA max tilt 67/73 deg, hand Y max L/R 1.35/1.40 m, HMD speed 0.13 m/s). dShC ~0.70..0.71 m; raw mounting error L_UA -7.8 deg, R_UA +5.3 deg."
+    },
+    {
+      "id": "S0010",
+      "t0_s": 78.0,
+      "t1_s": 92.0,
+      "label": "standing_weight_shift",
+      "notes": "Standing calm pause, weight shift, brief bilateral arm raise (84..86 s), and chest-hold settle (HMD y=1.00*stand, speed 0.06 m/s, torso/leg accel 0.16/0.15 m/s^2, chest-hold L/R 38/34%)."
+    },
+    {
+      "id": "S0011",
+      "t0_s": 92.0,
+      "t1_s": 100.0,
+      "label": "walking",
+      "notes": "Upright room walk with both-hands -> arms-down -> right-hand chest-hold (HMD speed 0.25 m/s (max 0.52), path 2.03 m, peak head yaw 20 deg/s, knee flex L/R 64/54 deg, chest-hold L/R 36/59%)."
+    },
+    {
+      "id": "S0012",
+      "t0_s": 100.0,
+      "t1_s": 114.0,
+      "label": "quiet_standing",
+      "notes": "Calm upright quiet standing with right-hand and both-hands (104..108 s) chest-hold (HMD y=0.99*stand, speed 0.03 m/s, torso/leg accel 0.02/0.04 m/s^2, chest-hold L/R 25/100%). [Known: E848]"
+    },
+    {
+      "id": "S0013",
+      "t0_s": 114.0,
+      "t1_s": 116.0,
+      "label": "walking",
+      "notes": "Short upright repositioning walk with right-hand chest-hold (HMD speed 0.19 m/s (max 0.31), path 0.37 m, peak head yaw 49 deg/s, knee flex L/R 49/31 deg, chest-hold L/R 0/100%)."
+    },
+    {
+      "id": "S0014",
+      "t0_s": 116.0,
+      "t1_s": 128.0,
+      "label": "quiet_standing",
+      "notes": "Calm upright standing (118..126 s quiet core) with right-hand chest-hold and brief weight shifts (HMD y=0.99*stand, speed 0.04 m/s, torso/leg accel 0.03/0.09 m/s^2, chest-hold L/R 0/100%). Includes R_UA 100.9 ms HID stale burst at 124.03..124.07 s."
+    },
+    {
+      "id": "S0015",
+      "t0_s": 128.0,
+      "t1_s": 130.0,
+      "label": "walking",
+      "notes": "Short upright walk with both hands held near chest (HMD speed 0.27 m/s (max 0.43), path 0.51 m, peak head yaw 45 deg/s, knee flex L/R 15/37 deg, chest-hold L/R 91/100%)."
+    },
+    {
+      "id": "S0016",
+      "t0_s": 130.0,
+      "t1_s": 136.0,
+      "label": "quiet_standing",
+      "notes": "Brief standing settle and calm upright stand with right-hand chest-hold (HMD y=0.98*stand, speed 0.03 m/s, torso/leg accel 0.02/0.00 m/s^2, chest-hold L/R 44/100%)."
+    },
+    {
+      "id": "S0017",
+      "t0_s": 136.0,
+      "t1_s": 156.0,
+      "label": "walking",
+      "notes": "Sustained upright room walk #3 transitioning from right-hand to both-hands chest-hold (HMD speed 0.27 m/s (max 0.59), path 5.42 m, peak head yaw 42 deg/s, knee flex L/R 63/49 deg, chest-hold L/R 57/85%). [Known: E849] Includes HIP 92.4 ms HID stale burst at 150.06..150.11 s."
+    },
+    {
+      "id": "S0018",
+      "t0_s": 156.0,
+      "t1_s": 166.0,
+      "label": "standing_weight_shift",
+      "notes": "Standing talking and gentle weight shifts transitioning from both-hands to right-hand chest-hold (HMD y=1.00*stand, speed 0.05 m/s, torso/leg accel 0.57/1.37 m/s^2, chest-hold L/R 64/90%)."
+    },
+    {
+      "id": "S0019",
+      "t0_s": 166.0,
+      "t1_s": 178.0,
+      "label": "walking",
+      "notes": "Upright room walk with right-hand chest-hold (HMD speed 0.19 m/s (max 0.37), path 2.30 m, peak head yaw 52 deg/s, knee flex L/R 52/58 deg, chest-hold L/R 0/100%)."
+    },
+    {
+      "id": "S0020",
+      "t0_s": 178.0,
+      "t1_s": 182.0,
+      "label": "rapid_head_turns",
+      "notes": "Rapid head turns during slow walk-to-stand transition with right-hand chest-hold (peak head yaw 217 deg/s, HMD speed 0.17 m/s, torso accel 0.27 m/s^2, R chest-hold 100%). [Known: E850]"
+    },
+    {
+      "id": "S0021",
+      "t0_s": 182.0,
+      "t1_s": 186.0,
+      "label": "walking",
+      "notes": "Short upright room walk with right-hand chest-hold (HMD speed 0.22 m/s (max 0.54), path 0.87 m, peak head yaw 20 deg/s, knee flex L/R 46/49 deg, chest-hold L/R 0/67%)."
+    },
+    {
+      "id": "S0022",
+      "t0_s": 186.0,
+      "t1_s": 196.6,
+      "label": "quiet_standing",
+      "notes": "Extended calm upright quiet standing with right-hand chest-hold (part 1) (HMD y=0.97*stand, speed 0.03 m/s, torso/leg accel 0.00/0.00 m/s^2, chest-hold L/R 0/100%). [Known: E851]"
+    },
+    {
+      "id": "S0023",
+      "t0_s": 196.6,
+      "t1_s": 197.2,
+      "label": "wifi_dropout",
+      "notes": "Severe R_UA HID stale stall (583.33 ms, 85 frames) during calm standing with right-hand chest-hold (HMD y=0.97*stand, speed 0.01 m/s, R chest-hold 100%). [Known: E851; E852] Exact stale span 196.637..197.166 s."
+    },
+    {
+      "id": "S0024",
+      "t0_s": 197.2,
+      "t1_s": 200.0,
+      "label": "quiet_standing",
+      "notes": "Extended calm upright quiet standing with right-hand chest-hold (part 2) (HMD y=0.97*stand, speed 0.04 m/s, torso/leg accel 0.00/0.05 m/s^2, chest-hold L/R 0/100%). [Known: E851]"
+    },
+    {
+      "id": "S0025",
+      "t0_s": 200.0,
+      "t1_s": 210.0,
+      "label": "standing_weight_shift",
+      "notes": "Standing weight shifts and brisk pivot step (session peak HMD speed 0.84 m/s at 207.4 s) (HMD y=0.98*stand, speed 0.13 m/s, torso/leg accel 0.28/0.38 m/s^2, chest-hold L/R 0/90%)."
+    },
+    {
+      "id": "S0026",
+      "t0_s": 210.0,
+      "t1_s": 230.0,
+      "label": "standing_weight_shift",
+      "notes": "Alternating calm upright stands (210..216, 218..220, 226..228 s) and contrapposto left-knee weight shifts (HMD y=0.99*stand, speed 0.04 m/s, torso/leg accel 0.11/0.16 m/s^2, chest-hold L/R 0/25%)."
+    },
+    {
+      "id": "S0027",
+      "t0_s": 230.0,
+      "t1_s": 246.0,
+      "label": "walking",
+      "notes": "Sustained upright room walk #4 (arms lowered 230..234 s -> both-hands chest-hold 234..246 s) (HMD speed 0.27 m/s (max 0.56), path 4.35 m, peak head yaw 47 deg/s, knee flex L/R 58/47 deg, chest-hold L/R 67/73%). [Known: E853]"
+    },
+    {
+      "id": "S0028",
+      "t0_s": 246.0,
+      "t1_s": 262.1,
+      "label": "quiet_standing",
+      "notes": "Extended calm upright quiet standing with right-hand chest-hold (part 1) (HMD y=0.98*stand, speed 0.04 m/s, torso/leg accel 0.02/0.00 m/s^2, chest-hold L/R 0/100%). [Known: E854]"
+    },
+    {
+      "id": "S0029",
+      "t0_s": 262.1,
+      "t1_s": 262.7,
+      "label": "wifi_dropout",
+      "notes": "Severe R_UA HID stale stall (391.08 ms 54f + 107.36 ms 10f) during calm standing (HMD y=0.97*stand, speed 0.05 m/s, R chest-hold 100%). [Known: E854; E855] Exact stale spans 262.127..262.462 s and 262.592..262.648 s."
+    },
+    {
+      "id": "S0030",
+      "t0_s": 262.7,
+      "t1_s": 264.0,
+      "label": "quiet_standing",
+      "notes": "Extended calm upright quiet standing with right-hand chest-hold (part 2) (HMD y=0.98*stand, speed 0.01 m/s, torso/leg accel 0.02/0.00 m/s^2, chest-hold L/R 0/100%). [Known: E854]"
+    },
+    {
+      "id": "S0031",
+      "t0_s": 264.0,
+      "t1_s": 284.0,
+      "label": "standing_weight_shift",
+      "notes": "Standing weight shifts (brief calm stand 274..278 s) transitioning from right-hand to both-hands chest-hold (HMD y=0.98*stand, speed 0.06 m/s, torso/leg accel 0.17/0.18 m/s^2, chest-hold L/R 27/88%)."
+    },
+    {
+      "id": "S0032",
+      "t0_s": 284.0,
+      "t1_s": 290.0,
+      "label": "walking",
+      "notes": "Upright room walk with both hands held near chest (HMD speed 0.31 m/s (max 0.57), path 1.89 m, peak head yaw 60 deg/s, knee flex L/R 47/55 deg, chest-hold L/R 98/100%)."
+    },
+    {
+      "id": "S0033",
+      "t0_s": 290.0,
+      "t1_s": 310.0,
+      "label": "standing_weight_shift",
+      "notes": "Standing talking/weight shifts (290..306 s) and calm stand (306..310 s) lowering arms (HMD y=0.98*stand, speed 0.06 m/s, torso/leg accel 0.24/0.29 m/s^2, chest-hold L/R 0/84%)."
+    },
+    {
+      "id": "S0034",
+      "t0_s": 310.0,
+      "t1_s": 316.0,
+      "label": "walking",
+      "notes": "Upright room walk transitioning from arms-down to both-hands chest-hold (HMD speed 0.28 m/s (max 0.45), path 1.70 m, peak head yaw 16 deg/s, knee flex L/R 58/49 deg, chest-hold L/R 69/70%)."
+    },
+    {
+      "id": "S0035",
+      "t0_s": 316.0,
+      "t1_s": 320.0,
+      "label": "quiet_standing",
+      "notes": "Brief standing settle and calm upright stand with right-hand chest-hold (HMD y=0.99*stand, speed 0.08 m/s, torso/leg accel 0.14/0.09 m/s^2, chest-hold L/R 22/100%)."
+    },
+    {
+      "id": "S0036",
+      "t0_s": 320.0,
+      "t1_s": 324.0,
+      "label": "arm_circles_or_raises",
+      "notes": "Bilateral overhead headset adjustment / arm raise (session peak arm tilt & hand height) (L/R UA max tilt 102/110 deg, hand Y max L/R 1.78/1.79 m, HMD speed 0.11 m/s). L_UA/R_UA peak 102.3/109.9 deg, hands 1.78/1.79 m at 322.8..323.1 s."
+    },
+    {
+      "id": "S0037",
+      "t0_s": 324.0,
+      "t1_s": 332.0,
+      "label": "standing_weight_shift",
+      "notes": "Standing weight shifts with relaxed/lowered arms (HMD y=0.98*stand, speed 0.09 m/s, torso/leg accel 0.43/0.79 m/s^2, chest-hold L/R 8/2%)."
+    },
+    {
+      "id": "S0038",
+      "t0_s": 332.0,
+      "t1_s": 336.0,
+      "label": "walking",
+      "notes": "Short upright walk with head turn (HMD speed 0.16 m/s (max 0.35), path 0.68 m, peak head yaw 127 deg/s, knee flex L/R 12/55 deg, chest-hold L/R 0/16%)."
+    },
+    {
+      "id": "S0039",
+      "t0_s": 336.0,
+      "t1_s": 362.0,
+      "label": "standing_weight_shift",
+      "notes": "Extended contrapposto standing (right knee ~60..65 deg) with both-hands (340..346 s) and right-hand (346..356 s) cross-chest holds (HMD y=0.97*stand, speed 0.07 m/s, torso/leg accel 0.36/0.56 m/s^2, chest-hold L/R 24/64%). Cross-chest bins at 343..351 s contribute positive R_UA bias in BgRef."
+    },
+    {
+      "id": "S0040",
+      "t0_s": 362.0,
+      "t1_s": 370.0,
+      "label": "walking",
+      "notes": "Short upright room walk and reposition with right-hand chest-hold (HMD speed 0.13 m/s (max 0.53), path 0.97 m, peak head yaw 25 deg/s, knee flex L/R 56/49 deg, chest-hold L/R 0/95%)."
+    },
+    {
+      "id": "S0041",
+      "t0_s": 370.0,
+      "t1_s": 374.0,
+      "label": "arm_circles_or_raises",
+      "notes": "Standing bilateral arm gesture / mid-height raise (L/R UA max tilt 47/56 deg, hand Y max L/R 1.48/1.47 m, HMD speed 0.08 m/s)."
+    },
+    {
+      "id": "S0042",
+      "t0_s": 374.0,
+      "t1_s": 394.0,
+      "label": "standing_weight_shift",
+      "notes": "Standing talking with right-hand (374..382 s) then both-hands (382..390 s) chest-hold (min HMD_Y 1.493 m at 388.7 s) (HMD y=0.97*stand, speed 0.07 m/s, torso/leg accel 0.47/0.64 m/s^2, chest-hold L/R 38/94%)."
+    },
+    {
+      "id": "S0043",
+      "t0_s": 394.0,
+      "t1_s": 400.0,
+      "label": "walking",
+      "notes": "Upright room walk with both hands held near chest (HMD speed 0.18 m/s (max 0.45), path 1.08 m, peak head yaw 26 deg/s, knee flex L/R 40/59 deg, chest-hold L/R 64/100%)."
+    },
+    {
+      "id": "S0044",
+      "t0_s": 400.0,
+      "t1_s": 404.0,
+      "label": "quiet_standing",
+      "notes": "Calm upright quiet standing with both hands held near chest (HMD y=0.99*stand, speed 0.03 m/s, torso/leg accel 0.08/0.17 m/s^2, chest-hold L/R 100/100%)."
+    },
+    {
+      "id": "S0045",
+      "t0_s": 404.0,
+      "t1_s": 410.0,
+      "label": "arm_circles_or_raises",
+      "notes": "Bilateral high arm raise / headset adjustment (hands ~1.64 m, L/R UA tilt ~66 deg) (L/R UA max tilt 70/70 deg, hand Y max L/R 1.65/1.65 m, HMD speed 0.03 m/s)."
+    },
+    {
+      "id": "S0046",
+      "t0_s": 410.0,
+      "t1_s": 412.0,
+      "label": "walking",
+      "notes": "Short upright repositioning step with right-hand chest-hold (HMD speed 0.16 m/s (max 0.26), path 0.31 m, peak head yaw 12 deg/s, knee flex L/R 49/63 deg, chest-hold L/R 10/92%)."
+    },
+    {
+      "id": "S0047",
+      "t0_s": 412.0,
+      "t1_s": 414.7,
+      "label": "quiet_standing",
+      "notes": "Calm upright quiet standing with right-hand chest-hold (part 1) (HMD y=0.98*stand, speed 0.02 m/s, torso/leg accel 0.05/0.30 m/s^2, chest-hold L/R 0/100%)."
+    },
+    {
+      "id": "S0048",
+      "t0_s": 414.7,
+      "t1_s": 415.0,
+      "label": "wifi_dropout",
+      "notes": "Concurrent R_UA (155.25 ms, 31f) and HIP (151.80 ms, 17f) HID stale stall during calm standing (HMD y=0.98*stand, speed 0.03 m/s, R chest-hold 100%). [Known: E856] Exact stale span 414.709..414.952 s."
+    },
+    {
+      "id": "S0049",
+      "t0_s": 415.0,
+      "t1_s": 418.0,
+      "label": "quiet_standing",
+      "notes": "Calm upright quiet standing with right-hand chest-hold (part 2) (HMD y=0.98*stand, speed 0.01 m/s, torso/leg accel 0.00/0.04 m/s^2, chest-hold L/R 0/100%)."
+    },
+    {
+      "id": "S0050",
+      "t0_s": 418.0,
+      "t1_s": 440.0,
+      "label": "standing_weight_shift",
+      "notes": "Contrapposto standing with sustained both-hands chest-hold (422..436 s) before lowering arms (HMD y=0.97*stand, speed 0.06 m/s, torso/leg accel 0.36/0.56 m/s^2, chest-hold L/R 62/74%). t=422.4 s and t=430.3 s bins drop BgRef G8 sig_loc from 10.4 to 9.4 deg."
+    },
+    {
+      "id": "S0051",
+      "t0_s": 440.0,
+      "t1_s": 444.0,
+      "label": "walking",
+      "notes": "Short upright walk and settle into right-hand chest-hold (HMD speed 0.15 m/s (max 0.45), path 0.61 m, peak head yaw 9 deg/s, knee flex L/R 51/53 deg, chest-hold L/R 0/36%)."
+    },
+    {
+      "id": "S0052",
+      "t0_s": 444.0,
+      "t1_s": 456.0,
+      "label": "quiet_standing",
+      "notes": "Calm upright quiet standing with right-hand chest-hold across BgRef SOLVE #15 elbow-pull onset (450.51 s) (HMD y=0.99*stand, speed 0.02 m/s, torso/leg accel 0.00/0.00 m/s^2, chest-hold L/R 0/100%). [Known: E857] False R_UA +11.12 deg target published at 450.508 s vs ref_v3_2 +0.19 deg; +0.5 deg/s outward slew begins."
+    },
+    {
+      "id": "S0053",
+      "t0_s": 456.0,
+      "t1_s": 470.0,
+      "label": "standing_weight_shift",
+      "notes": "Standing weight shifts and two brief steps (458..460, 468..470 s) with arms lowered while R_UA slews +3 -> +10 deg (HMD y=0.99*stand, speed 0.11 m/s, torso/leg accel 0.19/0.18 m/s^2, chest-hold L/R 0/10%)."
+    },
+    {
+      "id": "S0054",
+      "t0_s": 470.0,
+      "t1_s": 477.7,
+      "label": "quiet_standing",
+      "notes": "Calm upright quiet standing with right-hand chest-hold approaching R_UA +11.11 deg plateau (HMD y=0.97*stand, speed 0.03 m/s, torso/leg accel 0.10/0.00 m/s^2, chest-hold L/R 0/82%). [Known: E858]"
+    },
+    {
+      "id": "S0055",
+      "t0_s": 477.7,
+      "t1_s": 479.5,
+      "label": "wifi_dropout",
+      "notes": "WAIST dual HID stale stall (165.55 ms 18f + 276.45 ms 36f) during R_UA +11.11 deg plateau standing (HMD y=0.96*stand, speed 0.00 m/s, R chest-hold 100%). [Known: E858; E859] Exact stale spans 477.755..477.862 s and 479.223..479.447 s."
+    },
+    {
+      "id": "S0056",
+      "t0_s": 479.5,
+      "t1_s": 480.0,
+      "label": "quiet_standing",
+      "notes": "Calm upright quiet standing at R_UA +11.11 deg plateau tail (HMD y=0.96*stand, speed 0.01 m/s, torso/leg accel 0.08/0.00 m/s^2, chest-hold L/R 0/100%). [Known: E858]"
+    },
+    {
+      "id": "S0057",
+      "t0_s": 480.0,
+      "t1_s": 488.0,
+      "label": "walking",
+      "notes": "Upright room walk with both-hands chest-hold during BgRef bg_seq=16 (+10.37 deg R_UA bias plateau) (HMD speed 0.24 m/s (max 0.61), path 1.93 m, peak head yaw 22 deg/s, knee flex L/R 58/39 deg, chest-hold L/R 59/100%). [Known: E860] +1.05..+1.33 cm outward FK elbow shift in 482..488 s vs ref_v3_2 +0.07 deg."
+    },
+    {
+      "id": "S0058",
+      "t0_s": 488.0,
+      "t1_s": 497.25,
+      "label": "standing_weight_shift",
+      "notes": "Standing talking with right-hand chest-hold during R_UA +10.37 deg bias plateau (HMD y=0.98*stand, speed 0.04 m/s, torso/leg accel 0.24/0.34 m/s^2, chest-hold L/R 0/73%)."
+    },
+    {
+      "id": "S0059",
+      "t0_s": 497.25,
+      "t1_s": 497.9,
+      "label": "hmd_freeze_glitch",
+      "notes": "Quest Pro LEFT_HAND 0.536 s optical freeze (88 bit-identical frames, 20.11 cm / 5.27 deg recovery jump) (HMD y=0.97*stand, speed 0.08 m/s, R chest-hold 100%). [Known: E861] Exact freeze 497.286..497.822 s; HEAD 0 freezes; filtered cleanly by G1."
+    },
+    {
+      "id": "S0060",
+      "t0_s": 497.9,
+      "t1_s": 500.0,
+      "label": "walking",
+      "notes": "Short upright walk with both hands held near chest (HMD speed 0.18 m/s (max 0.31), path 0.38 m, peak head yaw 25 deg/s, knee flex L/R 13/24 deg, chest-hold L/R 63/100%)."
+    },
+    {
+      "id": "S0061",
+      "t0_s": 500.0,
+      "t1_s": 508.0,
+      "label": "standing_weight_shift",
+      "notes": "Standing weight shifts transitioning from both-hands -> left-hand -> arms lowered (HMD y=0.98*stand, speed 0.05 m/s, torso/leg accel 0.27/0.41 m/s^2, chest-hold L/R 58/22%)."
+    },
+    {
+      "id": "S0062",
+      "t0_s": 508.0,
+      "t1_s": 514.0,
+      "label": "quiet_standing",
+      "notes": "Calm upright quiet standing with arms lowered across BgRef bg_seq=17 (+8.24 deg R_UA plateau) (HMD y=0.97*stand, speed 0.02 m/s, torso/leg accel 0.02/0.02 m/s^2, chest-hold L/R 0/0%)."
+    },
+    {
+      "id": "S0063",
+      "t0_s": 514.0,
+      "t1_s": 516.0,
+      "label": "walking",
+      "notes": "Short upright repositioning step before closing chest-hold (HMD speed 0.17 m/s (max 0.32), path 0.33 m, peak head yaw 63 deg/s, knee flex L/R 53/28 deg, chest-hold L/R 16/24%)."
+    },
+    {
+      "id": "S0064",
+      "t0_s": 516.0,
+      "t1_s": 526.0,
+      "label": "standing_weight_shift",
+      "notes": "Closing standing both-hands chest-hold during BgRef bg_seq=17 (+8.24 deg R_UA bias vs ref_v3_2 +0.07 deg) (HMD y=0.97*stand, speed 0.06 m/s, torso/leg accel 0.52/0.79 m/s^2, chest-hold L/R 86/87%). [Known: E862]"
+    },
+    {
+      "id": "S0065",
+      "t0_s": 526.0,
+      "t1_s": 529.407,
+      "label": "quiet_standing",
+      "notes": "Closing calm upright quiet stand with right-hand chest-hold to EOF (Stop Recording) (HMD y=0.96*stand, speed 0.02 m/s, torso/leg accel 0.02/0.05 m/s^2, chest-hold L/R 0/100%). [Known: E862]"
+    }
+  ]
+}

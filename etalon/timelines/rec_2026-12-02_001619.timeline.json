@@ -1,0 +1,453 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-12-02_001619.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "n_frames": 54048,
+  "duration_s": 336.803,
+  "effective_hz": 160.47,
+  "dropped_frames": 0,
+  "server_version": "5f7581c4",
+  "resets": [
+    {
+      "t_s": 186.048,
+      "rc_old": 0,
+      "rc_new": 1,
+      "type": "mounting",
+      "source": "ContinuousAutoMount"
+    }
+  ],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "artifact_windows": [
+    {
+      "id": "E826_bend1_r_th_touch",
+      "t0_s": 106.501,
+      "t1_s": 111.0,
+      "slots": [
+        "R_TH"
+      ],
+      "policy": "score_rejection",
+      "kind": "strap_touch",
+      "notes": "E826: Bend #1 forward bend with brief R_TH strap touch (<= 2 deg net shift, no spin)."
+    },
+    {
+      "id": "E828_r_th_intentional_spin_excl",
+      "t0_s": 119.742,
+      "t1_s": 150.25,
+      "slots": [
+        "R_TH"
+      ],
+      "policy": "exclude_clean_curve",
+      "kind": "intentional_strap_spin",
+      "notes": "E828: Intentional R_TH 103.5 deg spin, 22.1 s spun walk (-79 deg plateau), and put-back (9.06% of recording on R_TH only)."
+    },
+    {
+      "id": "E828_r_th_shift_recog",
+      "t0_s": 119.742,
+      "t1_s": 185.952,
+      "slots": [
+        "R_TH"
+      ],
+      "policy": "score_recognition",
+      "kind": "session_shift",
+      "notes": "E828: SessionShiftDetector positive recall window (fires at 127.284 s, latches until rc=1 mounting reset at 186.048 s)."
+    },
+    {
+      "id": "E830_hip_stale",
+      "t0_s": 166.95,
+      "t1_s": 167.05,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E830: HIP 91.66 ms stale burst during ContinuousAutoMount Squat A."
+    },
+    {
+      "id": "E835_r_ua_stale",
+      "t0_s": 235.05,
+      "t1_s": 235.15,
+      "slots": [
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E835: R_UA 92.77 ms stale burst."
+    },
+    {
+      "id": "E839_waist_stale",
+      "t0_s": 298.3,
+      "t1_s": 298.4,
+      "slots": [
+        "WAIST"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E839: WAIST 77.74 ms stale burst during FinalWalk."
+    },
+    {
+      "id": "E843_hip_stale",
+      "t0_s": 331.15,
+      "t1_s": 331.25,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "E843: HIP 96.01 ms stale burst during Squat B stand-up."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "E823_prespin_walk",
+      "t0_s": 18.361,
+      "t1_s": 28.476,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E823: Clean pre-spin room walk."
+    },
+    {
+      "id": "E829_automount",
+      "t0_s": 159.111,
+      "t1_s": 186.048,
+      "kind": "calib_automount",
+      "slots": "all",
+      "notes": "E829: ContinuousAutoMount StandLock + Squat A + shuttle walk fixture."
+    },
+    {
+      "id": "E837_high_knees",
+      "t0_s": 247.526,
+      "t1_s": 260.449,
+      "kind": "recovery_knee_raise",
+      "slots": "all",
+      "notes": "E837: 5x standing right-leg lifts / high knees."
+    },
+    {
+      "id": "E838_final_walk",
+      "t0_s": 288.276,
+      "t1_s": 320.284,
+      "kind": "heading_walk",
+      "slots": "all",
+      "notes": "E838: Post-mount FinalWalk 6 shuttle legs."
+    },
+    {
+      "id": "E842_squat_b",
+      "t0_s": 326.843,
+      "t1_s": 331.476,
+      "kind": "kinematics_deep_bend",
+      "slots": "all",
+      "notes": "E842: Squat B deep ski-squat flexion."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0001",
+      "t0_s": 0.0,
+      "t1_s": 4.8,
+      "label": "quiet_standing",
+      "notes": "Initial quiet stand S1 (HMD_Y 1.55..1.60 m, hands at UI height 1.18 m, R_TH-HIP (-4.03,+0.48,-2.84) deg) [Known: E822]"
+    },
+    {
+      "id": "S0002",
+      "t0_s": 4.8,
+      "t1_s": 7.224,
+      "label": "standing_weight_shift",
+      "notes": "Right-leg forward prop stance (weight on left leg, R_TH tilt 24 deg, RF_Y 0.01 m, hipY -14 deg)"
+    },
+    {
+      "id": "S0003",
+      "t0_s": 7.224,
+      "t1_s": 10.599,
+      "label": "rapid_head_turns",
+      "notes": "Head sweeps left +80 deg then right -41 deg with small 0.26 m weight-shift step"
+    },
+    {
+      "id": "S0004",
+      "t0_s": 10.599,
+      "t1_s": 12.861,
+      "label": "walking",
+      "notes": "Short forward step (disp 0.39 m, v_max 0.40 m/s, brief hand dip to 0.73 m)"
+    },
+    {
+      "id": "S0005",
+      "t0_s": 12.861,
+      "t1_s": 16.5,
+      "label": "arm_circles_or_raises",
+      "notes": "Standing sway, right arm raise (RH_Y 1.48 m at 13.0..14.6 s), and prep step (path 0.8 m)"
+    },
+    {
+      "id": "S0006",
+      "t0_s": 16.5,
+      "t1_s": 18.361,
+      "label": "standing_weight_shift",
+      "notes": "130 deg right body pivot (hipY -8 -> -140 deg while head holds -14..-23 deg, LF_Y 11.6 cm, both hands 1.44 m)"
+    },
+    {
+      "id": "S0007",
+      "t0_s": 18.361,
+      "t1_s": 28.476,
+      "label": "walking",
+      "notes": "Multi-leg pre-spin room walk and turns (path 3.20 m, v_max 0.58 m/s, 4 fwd/bwd legs) [Known: E823]"
+    },
+    {
+      "id": "S0008",
+      "t0_s": 28.476,
+      "t1_s": 30.698,
+      "label": "quiet_standing",
+      "notes": "Brief upright quiet stand (hmdY -46 deg, LH lowered 0.71 m, RH 1.24 m)"
+    },
+    {
+      "id": "S0009",
+      "t0_s": 30.698,
+      "t1_s": 34.308,
+      "label": "walking",
+      "notes": "Short walk forward/right (path 1.27 m, v_max 0.57 m/s, hmdY -38 deg)"
+    },
+    {
+      "id": "S0010",
+      "t0_s": 34.308,
+      "t1_s": 43.991,
+      "label": "standing_weight_shift",
+      "notes": "In-place hip sways and weight shifts (stationary feet, hipY -22..+21 deg, R_TH tilt 7..23 deg)"
+    },
+    {
+      "id": "S0011",
+      "t0_s": 43.991,
+      "t1_s": 46.219,
+      "label": "walking",
+      "notes": "Short positioning step (path 0.63 m, v_max 0.52 m/s, LH lowers to 0.72 m)"
+    },
+    {
+      "id": "S0012",
+      "t0_s": 46.219,
+      "t1_s": 52.749,
+      "label": "quiet_standing",
+      "notes": "Pre-spin calm upright quiet stand (vXZ 0.01..0.02 m/s, hmdY -36 deg, hipY -11 deg) [Known: E824]"
+    },
+    {
+      "id": "S0013",
+      "t0_s": 52.749,
+      "t1_s": 64.792,
+      "label": "arm_circles_or_raises",
+      "notes": "Bwd step (52.75..54.02 s), dual arm raise (54.73..57.49 s, 1.44 m), brief pause, and lateral steps/hip twists"
+    },
+    {
+      "id": "S0014",
+      "t0_s": 64.792,
+      "t1_s": 99.157,
+      "label": "standing_weight_shift",
+      "notes": "Long contrapposto stand (34.4 s, right knee bent forward R_TH 25..28 deg, both feet planted, UI/mirror gaze shifts)"
+    },
+    {
+      "id": "S0015",
+      "t0_s": 99.157,
+      "t1_s": 102.212,
+      "label": "standing_weight_shift",
+      "notes": "Step upright and recenter (path 0.47 m, straightens right leg, glances right -84 deg then forward)"
+    },
+    {
+      "id": "S0016",
+      "t0_s": 102.212,
+      "t1_s": 106.501,
+      "label": "quiet_standing",
+      "notes": "Pre-bend quiet stand S2 (HMD_Y 1.602 m, chest tilt 1 deg, R_TH-HIP (-3.14,-0.10,-1.43) deg) [Known: E825]"
+    },
+    {
+      "id": "S0017",
+      "t0_s": 106.501,
+      "t1_s": 111.0,
+      "label": "hand_poke_or_wiggle",
+      "notes": "Bend #1 pre-spin R_TH strap touch check (max chest 58.3 deg, R_CTRL 6.7 cm on R_TH, wRTH 245 deg/s, 11.8 deg wiggle, <= 2 deg net shift, no spin) [Known: E826]"
+    },
+    {
+      "id": "S0018",
+      "t0_s": 111.0,
+      "t1_s": 118.082,
+      "label": "walking",
+      "notes": "Pre-spin short upright walk loop (path 3.0 m, v_max 0.68 m/s) between Bend #1 and Bend #2 [Known: E827;E828]"
+    },
+    {
+      "id": "S0019",
+      "t0_s": 118.082,
+      "t1_s": 122.013,
+      "label": "hand_poke_or_wiggle",
+      "notes": "Bend #2 Event 1A: Reach and intentional R_TH spin RIGHT (onset 119.742 s, peak 103.54 deg geo / -101.18 deg twist at 120.807 s, settles -76..-78 deg) [Known: E828]"
+    },
+    {
+      "id": "S0020",
+      "t0_s": 122.013,
+      "t1_s": 144.084,
+      "label": "walking",
+      "notes": "Walking with spun R_TH (-79.0 deg twist plateau, 7 shuttle legs, 9.1 m path, v_max 0.74 m/s; SessionShiftDetector fires at 127.284 s with 65.43 deg loc_hinge) [Known: E828]"
+    },
+    {
+      "id": "S0021",
+      "t0_s": 144.084,
+      "t1_s": 151.15,
+      "label": "hand_poke_or_wiggle",
+      "notes": "Bend #3 Event 1B: Reach, rapid R_TH put-back (145.797 s, wRTH 676 deg/s, +42.69 deg overshoot), fine strap adjustment (146.6..150.3 s, RC->RTH 4.2 cm), upright clear 151.043 s [Known: E828]"
+    },
+    {
+      "id": "S0022",
+      "t0_s": 151.15,
+      "t1_s": 156.0,
+      "label": "walking",
+      "notes": "Post-put-back upright straight walk (path 2.1 m, v_max 0.71 m/s; rigid R_TH with +10 deg residual roll; SessionShiftDetector still latched) [Known: E828]"
+    },
+    {
+      "id": "S0023",
+      "t0_s": 156.0,
+      "t1_s": 159.111,
+      "label": "quiet_standing",
+      "notes": "Pre-CAM UI turn and stand looking right (hmdY -24.7 deg, RH_Y 1.20 m, R_TH own roll +7.09 deg; shift flag latched)"
+    },
+    {
+      "id": "S0024",
+      "t0_s": 159.111,
+      "t1_s": 164.908,
+      "label": "automount_active",
+      "notes": "CAM Phase 1: Settling and StandLock S3 (rigid_pip=0, HMD_Y 1.616 m, hmdY -0.35 deg, locks 162.21..162.74 s, R_TH roll +10.20 deg vs S1) [Known: E829]"
+    },
+    {
+      "id": "S0025",
+      "t0_s": 164.908,
+      "t1_s": 171.384,
+      "label": "automount_active",
+      "notes": "CAM Phase 2: Squat A ski squat (rigid_pip=0, core 165.497..170.794 s, min HMD_Y 0.973 m at 169.296 s, max chest 67.6 deg, HIP 91.66 ms burst) [Known: E829;E830]"
+    },
+    {
+      "id": "S0026",
+      "t0_s": 171.384,
+      "t1_s": 174.579,
+      "label": "automount_active",
+      "notes": "CAM Phase 3: Post-squat stand S4 with head turned right (hmdY -3.7..-5.5 deg; primary source of CAM Bug #1 worldYawStandRad=-2.955 deg) [Known: E829]"
+    },
+    {
+      "id": "S0027",
+      "t0_s": 174.579,
+      "t1_s": 182.684,
+      "label": "automount_active",
+      "notes": "CAM Phase 4: Straight shuttle walk fwd 1.33 m + bwd 1.93 m (walkFwd=543, head turns right to -12 deg after 181.9 s) [Known: E829]"
+    },
+    {
+      "id": "S0028",
+      "t0_s": 182.684,
+      "t1_s": 186.048,
+      "label": "automount_active",
+      "notes": "CAM Phase 5: Short step right toward UI and stand looking right (-20.5 deg, RH_Y 1.17 m) up to rc 0->1 apply at 186.048 s [Known: E829]"
+    },
+    {
+      "id": "S0029",
+      "t0_s": 186.048,
+      "t1_s": 193.5,
+      "label": "walking",
+      "notes": "ContinuousAutoMount apply at 186.048 s (rc 0->1, rigid_pip 0->1, R_TH roll re-zeroed +7.14->-0.83 deg, shift cleared) followed by post-apply turn back and test steps [Known: E831]"
+    },
+    {
+      "id": "S0030",
+      "t0_s": 193.5,
+      "t1_s": 199.073,
+      "label": "quiet_standing",
+      "notes": "First clean post-mount upright straight stand S6 (rc=1, HMD_Y 1.621 m, hmdY +0.5..+1.0 deg, R_TH-HIP (-1.57,+0.56,-1.08) deg, raw q_adj -3.5..-6.3 deg right) [Known: E833]"
+    },
+    {
+      "id": "S0031",
+      "t0_s": 199.073,
+      "t1_s": 210.104,
+      "label": "rapid_head_turns",
+      "notes": "Post-mount dual arm raises (1.41..1.49 m at 199.1..204.4 s) and wide head sweeps (+78/+80 -> -33 deg, 5.14 deg snap at 208.002 s) [Known: E834]"
+    },
+    {
+      "id": "S0032",
+      "t0_s": 210.104,
+      "t1_s": 220.729,
+      "label": "quiet_standing",
+      "notes": "Slow in-place weight shifts (210.1..214.4 s, disp 0.07 m) settling into calm quiet stand (214.5..220.7 s, hmdY -15 deg)"
+    },
+    {
+      "id": "S0033",
+      "t0_s": 220.729,
+      "t1_s": 231.91,
+      "label": "standing_weight_shift",
+      "notes": "Short fwd step (0.32 m), brief arm raise (1.37 m at 223.8..225.5 s), and standing hip twists (hipY +14/-25 deg)"
+    },
+    {
+      "id": "S0034",
+      "t0_s": 231.91,
+      "t1_s": 239.63,
+      "label": "standing_weight_shift",
+      "notes": "Sidestep left, right-leg-forward contrapposto stand #1 (R_TH tilt 27 deg, R_UA 92.77 ms burst at 235.1 s), and sidestep right [Known: E835]"
+    },
+    {
+      "id": "S0035",
+      "t0_s": 239.63,
+      "t1_s": 247.526,
+      "label": "quiet_standing",
+      "notes": "Post-mount calm upright quiet stand looking right (vXZ 0.01..0.02 m/s, hmdY -31 deg, hipY -16 deg) [Known: E836]"
+    },
+    {
+      "id": "S0036",
+      "t0_s": 247.526,
+      "t1_s": 260.449,
+      "label": "standing_knee_raise_R",
+      "notes": "5 repeated right-leg lifts in place: 3 low lifts (10..12 cm) + 2 high-knee raises (RF_Y 29.1/27.2 cm at 253.65/255.70 s, R_TH 46.9 deg, R_SH 51.3 deg) [Known: E837]"
+    },
+    {
+      "id": "S0037",
+      "t0_s": 260.449,
+      "t1_s": 271.576,
+      "label": "standing_weight_shift",
+      "notes": "Standing hip-twist checks (upright HMD_Y 1.58..1.65 m, hmdY -14..-38 deg, hipY -30..-48 deg)"
+    },
+    {
+      "id": "S0038",
+      "t0_s": 271.576,
+      "t1_s": 282.618,
+      "label": "standing_weight_shift",
+      "notes": "Step back (0.33 m), right-leg-forward contrapposto stand #2 (273.0..281.8 s, R_TH tilt 28 deg), and step upright"
+    },
+    {
+      "id": "S0039",
+      "t0_s": 282.618,
+      "t1_s": 288.276,
+      "label": "arm_circles_or_raises",
+      "notes": "Pre-FinalWalk quiet stand S8 (HMD_Y 1.622 m, hmdY -1 deg) with right-hand raise to 1.42 m (282.8..286.9 s) then arms down"
+    },
+    {
+      "id": "S0040",
+      "t0_s": 288.276,
+      "t1_s": 320.284,
+      "label": "walking",
+      "notes": "FinalWalk: 6 straight shuttle legs (path 15.02 m, v_max 0.80 m/s, WAIST 77.74 ms burst at 298.33 s, left glance +82 deg at 308 s, recenter step) [Known: E838;E839]"
+    },
+    {
+      "id": "S0041",
+      "t0_s": 320.284,
+      "t1_s": 324.282,
+      "label": "quiet_standing",
+      "notes": "Pre-Squat B calm upright quiet stand S9 (HMD_Y 1.612 m, hmdY -1 deg, hands down, R_TH-HIP (-3.52,+0.61,-2.07) deg) [Known: E840]"
+    },
+    {
+      "id": "S0042",
+      "t0_s": 324.282,
+      "t1_s": 326.223,
+      "label": "arm_circles_or_raises",
+      "notes": "Symmetrical overhead dual arm raise (both controllers to max Y=1.661 m, HMD_Y 1.598 m) lowering into Squat B"
+    },
+    {
+      "id": "S0043",
+      "t0_s": 326.223,
+      "t1_s": 332.159,
+      "label": "crouch",
+      "notes": "Squat B manual ski squat (core 326.843..331.476 s, min HMD_Y 0.977 m at 329.858 s, max chest 69.1 deg, HIP 96.01 ms burst, rc=1, NO reset fired) [Known: E841;E842;E843]"
+    },
+    {
+      "id": "S0044",
+      "t0_s": 332.159,
+      "t1_s": 336.803,
+      "label": "quiet_standing",
+      "notes": "Closing upright stand (332.16..333.50 s), turn right (-52 deg) + 0.40 m step toward UI, Stop Recording at 336.803 s [Known: E844]"
+    }
+  ]
+}
