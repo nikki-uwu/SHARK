@@ -1065,6 +1065,12 @@ Eyeball inspection of Contain (`062454` at `414.75 s`) plus a 29-clip corpus sca
   - Targeted 5-file ref pytest (`test_ref_v4_2_upgrade.py`, `test_ref_pause_gap_fix.py`, `test_ref_cache_lookup.py`, `test_offline_ref_v32.py`, `test_offline_attachment.py`): **`42/42 PASS`** on Windows (`21.51 s`) and **`42/42 PASS`** on DGX Spark (`12.30 s`).
   - `shark_py build --check-only` `WARM 8/8 [HIT]` on Windows; Spark `verify-clean` **PASS** (`85` files, `0` non-ASCII, `0` scratch refs, `torch_loaded = False`, `0` lingering threads/children/zombies); `tools/check_architecture.py --check-codemap --server-root ..\SlimeVR-Server` **PASS** (`0` cycles, `6/6` seams, Kotlin C2 PASS, `496/496` fresh anchors); pure ASCII (`0` bytes > 127) across all changed/added files.
 
+### 2026-12-09 CET - SlimeVR GUI Cross-Platform Visibility, WebGL Lifecycle & Idle CPU Polish (`SlimeVR-Server @ 37b6177db`)
+
+- **Scope (`SlimeVR-Server origin/alpha/v1 @ 37b6177db`, `17` files strictly under `gui/`, `+838 / -225`):**
+  - Added unified `gui/src/utils/window-visibility.ts` + Electron main/preload IPC (`gui/electron/main/index.ts`, `gui/electron/preload/index.ts`, `interface.d.ts`, `shared.ts`) combining `document.hidden` with native minimize/hide/restore/show/focus events so Linux Wayland and tiling X11 compositors pause feeds cleanly even when `document.hidden` never fires, while keeping visible-unfocused VR overlays live.
+  - Hardened WebGL lifecycle and idle-CPU allocations across `IMUVisualizerWidget.tsx` (`disposeMaterial` / `disposeObject3D` cleanup + reusable scratch vectors) and `SkeletonVisualizerWidget.tsx` / `skeletonHelper.ts` (pre-sync camera view registration and clean teardown), and wired unified visibility gating into `smart-tracking.ts`, `Toolbar.tsx`, `Sidebar.tsx`, `SmartTrackingBar.tsx`, `StayAlignedInfo.tsx`, `TrackerCard.tsx`, and hooks (`app.ts`, `reset.ts`, `tracker.ts`).
+
 ### 2026-12-09 CET - Option B Live `6T`/`9T` Physics Fixes (`+28` Net Prod LOC in `shark_py/`, Spark Verified on `ref_v4_2`)
 
 - **Scope & Net Production LOC (`+82 / -54 = +28` net prod LOC, `0` `seam_abi.py` edits, `0 B` `_Arena` growth, `0` `offline_pose_reconstructor.py` edits):**
@@ -1077,6 +1083,15 @@ Eyeball inspection of Contain (`062454` at `414.75 s`) plus a 29-clip corpus sca
   - **Full `39/39` `9T` Corpus (`ref_v4_2`, Python-vs-Python vs `280fd61`):** **`70 IMPROVED / 285 UNCHANGED / 23 TRADE-OFF / 9 REGRESSED`** (up from `59 IMPROVED` before `EB_VER` + bout-seed; all 9 regressed rows paired with larger mean/p95 wins, e.g. `141406_-05 L_TH->L_SH` mean `6.44 -> 4.40 cm`, `141406_-04` slip FPs `2 -> 1`, `141406_-06` `E_strap` p95 `14.10 -> 12.23 cm`).
   - **All 8 Flagship `9T` Guards:** `023041` (`mu 1.4042 -> 1.3901`, improved), `085001` (`0.000000 / 0.000000` `cal=F/T`, exact 0), `001316` (`2.7085 -> 2.7122`, within `0.01 deg`), `095834` (`mu -0.7736 -> -0.7689`, improved), `095645` (bit-exact), `065729` (bit-exact), `230708` (`mu -4.2715 -> -4.2546`, improved), `001619` (`full_7t 3.828 -> 3.811`, `0.000` bleed).
   - **Rejected `NO-GO` Prototypes (Not Shipped):** Fix 3 (`full` reset `meig >= 40` pre-lock) and Fix 4 (`6T` `E8` non-upright bootstrap) were tested and rejected as `NO-GO`.
+
+### 2026-12-09 CET - Option B Kotlin Port, Packager Hardening & Re-Frozen `ref_v4_2` Baseline (`SlimeVR-Server @ 61bd51c90`, `SHARK d7981a1`, `eff0d19`)
+
+- **Option B 1-to-1 Kotlin Port (`SlimeVR-Server origin/alpha/v1 @ 61bd51c90`, `5` files, `+844 / -94`):**
+  - Ported `SHARK 7be0b84` smooth `BgRef` strap-confidence fusion (`AutoHeadingRecovery.kt`) and polarity verify-instead-of-wipe (`OnlineTrackerPositionEstimator.kt`, `IkHeadingManager.kt`), adding `4` unit tests in `OptionBSmoothBgAndPolarityVerifyTest.kt` and expanding `BackgroundReferenceEstimatorTest.kt` (`29` tests).
+- **Java Replay Runner Parity & Packager Polish (`SHARK d7981a1`):**
+  - Wired polarity `preservePrior = true` (`strap.resetEdgesTouchingSlot(j, true)`) in `tools/EtalonReplayRunner.java` and `tools/RefSeededReplayRunner.java`, updated `tools/build_portable_zip.py` to preserve `SLIMEVR_SOCKET_DIR` under Linux Steam Pressure Vessel and bundle `LICENSE-MIT` / `LICENSE-APACHE` into Windows and Linux portables, and refreshed `CODE_MAP.md`.
+- **Re-Frozen `39/39` `ref_v4_2` Baseline (`SHARK eff0d19`):**
+  - Re-froze `etalon/baseline_shark_v1.json` (`3,180,521 B`, SHA-256 `77e1bee59545a424...0693403c`) across all `39/39` captures on `ref_v4_2` (`e375ddac418fa262...`) against `SlimeVR-Server @ 61bd51c90` (`dist/slimevr.jar` SHA-256 `8ab2b82ef9b7ce2e...3601470`).
 
 ### 2026-12-09 CET - Option A Calibration Physics & Hardening (`shark_py/`) + `040238` Etalon Promotion (Pre-Review)
 
@@ -1188,4 +1203,12 @@ Eyeball inspection of Contain (`062454` at `414.75 s`) plus a 29-clip corpus sca
   - `Eq0` cuts clean `>= 10 s` `> 10 deg` excursions **`533 -> 151`** (`29,896.0 -> 6,857.4 s`, `5/53 -> 26/53` zero-`10s` captures; `141406_-01..-06` drop `105 -> 0`), reduces dead-flat plateaus `21 -> 16`, and tightens 3D hand-closure median excess MAE (`+0.535/+0.355 -> +0.228/+0.111 cm`). Etalon `Eq0` body slots (`HIP..R_SH`) sit at `0.98..1.82 deg` median MAE (`90.5%` of remaining Etalon `>= 10 s` excursion time is on upper arms); previously `98.43%`-masked `Contain 062454` is fully visible and healthy (`0.94..2.35 deg` body MAE, `52/86` `L_UA` / `60/86` `R_UA` publishes, `hc = -0.400 / -0.304 cm`).
   - Surfaced `8` concrete timestamped `Eq0` bug leads for future physics tracks (`230708` arm starvation `hc=+5.52/+3.82 cm`, `231822` `L_UA`/`R_UA` plateaus, `072652` post-lie `L_UA` `+39 deg` mirror/gauge split, `001316` `L_UA 0/51` starvation + `R_UA` plateau, `user2 001549`/`000218`/`235908` `6T` shins `8.76/5.91 deg` MAE, `user1 060210-02/-03` high-obs coherent drift & `R_TH` plateau, `141406_-07` `rc=1` arm plateaus, `095645` `Eq0` `WAIST` seed check).
 - **Continuous Baselines (`ref_v4_3`, `39/39` Normal + `Eq0`) & Final Verification:** `etalon/baseline_shark_v1.json` (Normal, `3,219,807 B`, SHA-256 `da621cb637801be1be44f9995b92b003603b7a3becb3ba4c111225ddf8263642`) and `etalon/baseline_shark_v1_eq0.json` (`Equalize @ 0.0 s`, `2,897,158 B`, SHA-256 `587f22ebed768ea0a6f95890c7f247361da2370189cea660a987f1942b44814e`) cover `39/39` Etalon captures on `ref_v4_3` with embedded `continuous_curve`, `raw_arm_diagnostics`, `hand_closure_3d`, and `bg_pub_health`; `--tier full --python-only` verified `382 passed, 11 skipped, 0 failed`.
+
+### 2026-12-10 CET - Legacy `HANDOFF.md` Removal (`84ae15b`), `41/41` Continuous Baselines & `SIGNAL_DEBUG_PROTOCOL.md` (`8860b0e`)
+
+- **Legacy Handoff Cleanup (`SHARK 84ae15b`):** Removed obsolete `HANDOFF.md` (`-185` lines), leaving `README.md`, `DEVELOPMENT_STORY.md`, `LESSONS_LEARNED.md`, `progress.md`, and `engineering_review/` as the permanent documentation set.
+- **`001619` & `085001` Promotion to `41/41` Normal + `Eq0` Baselines (`SHARK 8860b0e`):**
+  - Promoted `rec_2026-12-02_001619` (`54,048` frames, `336.8 s`; `44` timeline segments, `7` artifact windows, `5` ground-truth windows) and `rec_2026-12-03_085001` (`85,336` frames, `529.4 s`; `65` timeline segments, `5` artifact windows, `5` ground-truth windows) into `etalon/timelines/` (`16` timelines total), `etalon/events.csv` (`+41 -> 951` rows), `etalon/events_extended.csv` (`1,459` rows), `etalon/timeline_all.csv` (`3,789` rows), and `etalon/per_recording/`.
+  - Re-froze `41/41` (`7,635,609` frames, `13.3671 hr`, `ref_v4_3` `224af55e7e3f364e...`) continuous baselines on `SlimeVR-Server @ 35f21d174`: `etalon/baseline_shark_v1.json` (Normal, `3,357,475 B`, `387` KPIs, SHA-256 `f2e5b8011de7f5b0...5ce0ddbb`) and `etalon/baseline_shark_v1_eq0.json` (`Equalize @ 0.0 s`, `3,024,964 B`, `386` KPIs, SHA-256 `9fd6e0589579f197...0b100073`).
+- **Signal-First Debug Governance (`SHARK 8860b0e`):** Added permanent `engineering_review/SIGNAL_DEBUG_PROTOCOL.md` (6-step history/reuse -> raw-signal/proportions/ref -> isolating replays -> 5-bucket classification -> continuous physics fix -> report & KB sync) and wired it into the mandatory 7-file boot handbook across `engineering_review/AGENT_BRIEF.md`, `engineering_review/CHECKLIST.md`, and `engineering_review/REVIEWER_PLAYBOOK.md`.
 

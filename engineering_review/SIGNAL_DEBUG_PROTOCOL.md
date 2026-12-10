@@ -6,7 +6,7 @@
 
 2. **Cut variables in strict physical order (before blaming live tracking):**
    - **Raw data & artifacts:** Check raw signals, metadata, dropouts, physical touches, and intentional bad resets first. Verify what is a real artifact vs normal motion, and save/clean any narration into timeline labels.
-   - **Proportions:** Confirm canonical per-user proportions are already saved and consistent; if this is a new real user, verify consistency across their captures and store their canonical profile.
+   - **Proportions:** Confirm canonical per-user proportions are already saved and consistent. Verified (`2026-12-10`) profiles for `nikki`, `user1`, and `user2` live in `etalon/user_proportions.json` (trust as verified unless the user says otherwise; LF-byte-hashed by `ref_v4_3`, so do NOT edit casually), backed by the labeled segment ledger in `etalon/user_proportions_segments.json` and full report in `results/research/CANONICAL_USER_PROPORTIONS_REPORT_20261210.md`; for a new real user, follow Section 3 of that report (`tools/check_user_proportions.py`) to verify consistency and store their canonical profile.
    - **Reference & mounting continuity:** Inspect the offline reference first (mounting rotation, local strap offset, full-3D continuity across software resets) so a reference artifact is never blamed on live tracking.
 
 3. **Run the isolating experiments (in isolated Python first, unless told otherwise):**
