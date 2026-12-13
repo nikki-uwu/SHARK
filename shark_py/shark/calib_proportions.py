@@ -809,9 +809,6 @@ class PhysicsProportionsCalibrator:
         priorValidMask: int = 0,
         priorRRightOld: Optional[np.ndarray] = None,
         priorHasMnt: Optional[np.ndarray] = None,
-        priorPolarityO24Idx: Optional[np.ndarray] = None,
-        priorPolarityQuarantined: Optional[np.ndarray] = None,
-        polarityBindingSnapshot: Optional[PolarityBindingSnapshot] = None,
     ) -> CalibrationProposal:
         with self._lock:
             if self.captureState != CaptureState.CAPTURING:
