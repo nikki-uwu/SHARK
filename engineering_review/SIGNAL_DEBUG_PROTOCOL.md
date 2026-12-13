@@ -16,6 +16,11 @@
 
 4. **Classify before touching code:**
    - Label the root cause honestly as **Noise**, **Bad Data / Artifact**, **Unobservable Physical Limit** (must hold cleanly), **Bad Test / Masked Metric**, or **Real Physics Bug**. Only a real physics bug justifies editing production math.
+   - **Architectural Root-Cause Placement (Layer-Boundary Triage):** Before designing any fix, decide which architectural block owns the mechanism instead of patching the symptom where it appeared:
+     - *Broken invariance inside a math/filter block* -> fix the underlying equation or coordinate representation directly so the failure disappears everywhere.
+     - *Genuine physical boundary / observability limit* -> add an explicit physical gate in the decision/gating layer (for example, holding a bed-pressed tracker while letting free trackers recover).
+     - *Sensor/transport interface contract* -> enforce freshness, units, or validity cleanly at the input boundary without bloating upstream server internals unless physically required.
+     - *New capability / separate task* -> record it as a separate design item rather than folding ad-hoc branches into an unrelated bug fix.
 
 5. **Fix physics, never patch - and verify continuously:**
    - Prototype in an isolated copy using continuous physics/control logic (no threshold hacks, timers, one-clip tuning, or unnecessary code bloat). Prefer simplifying or replacing cliffs over stacking flags, and sweep sibling modules for the same bug class.
