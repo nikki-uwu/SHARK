@@ -26,6 +26,18 @@ Invariants verified:
   8. Role-swap polarity slot remapping in `IkHeadingManager`: `apply_swaps=True` seeds canonical
      post-swap slot while `apply_swaps=False` seeds raw pre-swap slot; unevaluated slots preserve
      existing confirmed live polarity.
+  9. Repeat calibration survival (`134508` full -> 35 s / 48 s across Auto-Mount, Proportions,
+     First-Time Setup): inconclusive short recaptures keep confirmed `HIP = Rz180` live and apply
+     it exactly 1x in batch Stages 1B/1C/3/4 without corrupting straps.
+  10. Affirmative identity recovery & prior quarantine survival: energetic clean identity captures
+      retire prior `Rz180` and prior confirmed reflection quarantine; weak inconclusive captures
+      preserve prior reflection quarantine both in batch and live.
+  11. Confirmed reflection quarantine survives manual role reassignment (`HIP <-> CHEST`) alongside
+      confirmed non-`R_z` `op=12`, while transient untrusted Stage-1 candidates reset cleanly.
+  12. Same-object `reset_accel_polarity()` increments `accel_polarity_hw_gen`, invalidates bound
+      monitor state with changed-mask bit set, and blocks stale pre-reset calibration handoff.
+  13. Master `sharkEnabled == False` bypass clears live and momentarily `TIMED_OUT` tracker
+      polarity, blocks seeding across all 3 calibrators, and keeps vanilla raw acceleration.
 
 Execution Tier & Headroom Contract:
   - Tier: Tier 1 (parallel-safe, zero shared mutable global state, pure ASCII, zero scratch/temp
@@ -91,11 +103,12 @@ from shark_py.shark.tracker_accel_polarity import (
     AP_SI_TRUSTED,
     O24_RZ_180,
     STAGE_CONFIRMED,
+    STAGE_MONITORING,
     STAGE_UNRESOLVABLE,
     TrackerAccelPolarityMonitor,
     apply_o24_vec3,
 )
-from shark_py.slimevr.tracker import TrackerStatus
+from shark_py.slimevr.tracker import TrackerPosition, TrackerStatus
 from shark_py.tests import _wave3_fixtures as fx
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -792,5 +805,509 @@ def test_role_swap_polarity_slot_remapping_applied_vs_kept(apply_swaps: bool, tm
         )
         assert int(phys_hip_tracker.accel_polarity_op) == 4
         assert int(mgr.accel_polarity.state.si[expected_flipped_slot, AP_SI_RESOLVED_OP]) == 4
+    finally:
+        mgr.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 9. WP1: Repeat-Calibration Rz180 Survival on Real 134508 (35 s & 48 s)
+# ---------------------------------------------------------------------------
+
+
+def _add_rank3_lateral_excitation(syn: fx.Wave3SyntheticCapture) -> fx.Wave3CaptureData:
+    """Add smooth windowed 3D lateral side-step so all 3 axes are excited (rank-3)."""
+    t_s = syn.capture.t_sec
+    env = np.clip(np.sin(math.pi * np.clip((t_s - 6.0) / 14.0, 0.0, 1.0)), 0.0, 1.0) ** 2
+    dx_lat = 0.20 * env * np.sin(2.0 * math.pi * 0.55 * t_s)
+    ax_lat = np.gradient(np.gradient(dx_lat, t_s), t_s)
+    hmd_pos_3d = syn.capture.hmd_pos.copy()
+    hmd_pos_3d[:, 0] += dx_lat
+    a_raw_3d = syn.capture.a_raw.copy()
+    for k_slot in range(9):
+        ry = fx.rot_y_mats(np.array([-float(syn.true_phi_world_rad[k_slot])]))[0]
+        a_raw_3d[:, k_slot, :] += np.outer(ax_lat, ry[:, 0])
+    return dataclasses.replace(syn.capture, hmd_pos=hmd_pos_3d, a_raw=a_raw_3d)
+
+
+def test_full_to_short_134508_recalibration_preserves_rz180_all_three_calibrators(tmp_path: Path) -> None:
+    """Tier 1 (parallel-safe, 1 core / <1 GB): 134508 full -> 35s/48s preserves HIP=Rz180 1x in batch & live."""
+    p134 = _resolve_134508_path()
+    if p134 is None:
+        pytest.skip("user1_2026-12-12_134508.slimebin is required for repeat-calibration survival test")
+
+    cap_full = fx.load_real_capture_slice(p134, 0.0, 1000.0, k_slots=9, use_cache=False)
+    t0_full = float(cap_full.t_sec[0])
+    cfg_fixed = _default_cfg(fixed_bone_lengths=True)
+
+    # Batch-level 1x application control on 35 s and 48 s prefixes:
+    # Prior Rz180 must survive inconclusive recapture (evaluated_mask bit 0 == 0, o24 == Rz180, quar == 0)
+    # and match a manually pre-corrected Rz180 stream (proving exact 1x application inside batch solve).
+    rz180_mat = ik_math.OCTAHEDRAL_O24_MATS[ik_math.O24_IDX_RZ180].reshape(3, 3)
+    prior_arr = np.zeros(9, dtype=np.int32)
+    prior_arr[SLOT_HIP] = ik_math.O24_IDX_RZ180
+    for pref_s in (35.0, 48.0):
+        cap_p = fx.load_real_capture_slice(p134, 0.0, pref_s, k_slots=9, use_cache=False)
+        cin_prior = cap_p.to_capture_input(CaptureInput)
+        cin_prior.prior_polarity_o24_idx = prior_arr
+        res_prior = solve_unified_calibration(cin_prior, cfg_fixed)
+        assert res_prior.solved, f"134508 {pref_s}s prior solve failed"
+        assert int(res_prior.accel_polarity_o24_idx[SLOT_HIP]) == ik_math.O24_IDX_RZ180
+        assert int(res_prior.accel_polarity_quarantined_mask) == 0
+        assert (int(res_prior.accel_polarity_fault_mask) & (1 << SLOT_HIP)) != 0
+        assert (int(res_prior.accel_polarity_evaluated_mask) & (1 << SLOT_HIP)) == 0
+        assert res_prior.strap_warm_start is not None and "HIP->L_TH" in res_prior.strap_warm_start
+
+        cap_corr = _apply_sensor_frame_mat3(cap_p, SLOT_HIP, rz180_mat)
+        res_ctrl = solve_unified_calibration(cap_corr.to_capture_input(CaptureInput), cfg_fixed)
+        assert res_ctrl.solved and res_ctrl.strap_warm_start is not None and "HIP->L_TH" in res_ctrl.strap_warm_start
+        assert np.allclose(
+            res_prior.strap_warm_start["HIP->L_TH"],
+            res_ctrl.strap_warm_start["HIP->L_TH"],
+            atol=1e-3,
+        ), f"134508 {pref_s}s batch HIP->L_TH diverged from 1x-corrected control"
+
+    # End-to-end live manager: full 134508 Auto-Mount -> short repeat (35 s, 48 s) across all 3 calibrators.
+    for pref_s in (35.0, 48.0):
+        idx_cut = int(np.searchsorted(cap_full.t_sec, t0_full + pref_s, side="right"))
+        for mode in ("mount", "proportions", "setup"):
+            rig = create_calib_rig(raw_default_offsets(), include_hands=False, hands_have_rot=False, assigned_imus=True)
+            for unused_s in SLOTS_6T_UNUSED:
+                if rig.imus[unused_s] is not None:
+                    rig.imus[unused_s].set_status(TrackerStatus.DISCONNECTED)
+            mgr = IkHeadingManager(rig.skel, configPath=tmp_path / f"rep_{mode}_{int(pref_s)}.yml", startBackgroundWorker=False)
+            try:
+                # Step 1: Full 134508 Auto-Mount confirms HIP = Rz180.
+                mgr.handle_mounting_action("start")
+                base_ns = time.perf_counter_ns() + 2_000_000_000
+                for i in range(0, cap_full.n_frames, 2):
+                    ns = int(base_ns + (float(cap_full.t_sec[i]) - t0_full) * 1e9)
+                    _feed_rig_frame(rig, cap_full, i, ns)
+                    mgr.mounting.tickFromSkeleton(rig.skel, nowNs=ns)
+                mgr.handle_mounting_action("stop")
+                hip = rig.imus[SLOT_HIP]
+                assert hip is not None
+                assert int(hip.accel_polarity_op) == O24_RZ_180
+                assert bool(hip.accel_polarity_trusted) is True
+                assert int(mgr.accel_polarity.get_resolved_op(SLOT_HIP)) == O24_RZ_180
+                assert int(mgr.accel_polarity.get_stage(SLOT_HIP)) == STAGE_CONFIRMED
+
+                # Step 2: Short inconclusive repeat on exact same rig + Tracker objects.
+                if mode == "mount":
+                    mgr.handle_mounting_action("start")
+                elif mode == "proportions":
+                    mgr.handle_proportions_action("start")
+                else:
+                    mgr.handle_first_time_setup_action("start")
+
+                rep_base_ns = base_ns + 200_000_000_000
+                for i in range(0, idx_cut, 2):
+                    ns = int(rep_base_ns + (float(cap_full.t_sec[i]) - t0_full) * 1e9)
+                    _feed_rig_frame(rig, cap_full, i, ns)
+                    if mode == "mount":
+                        mgr.mounting.tickFromSkeleton(rig.skel, nowNs=ns)
+                    elif mode == "proportions":
+                        mgr.proportions.captureTickFromSkeleton(rig.skel, nowNs=ns)
+                    else:
+                        mgr.first_time_setup.captureTickFromSkeleton(rig.skel, nowNs=ns)
+
+                if mode == "mount":
+                    mgr.handle_mounting_action("stop")
+                    assert mgr.mounting._last_out is not None and mgr.mounting._last_out.valid is True
+                    assert int(mgr.mounting._last_out.accelPolarityQuarantinedMask) == 0
+                elif mode == "proportions":
+                    mgr.handle_proportions_action("stop")
+                    assert mgr.proportions.lastProposal is not None and mgr.proportions.lastProposal.ok is True
+                    assert int(mgr.proportions.get_last_accel_polarity_quarantined_mask()) == 0
+                    mgr.handle_proportions_action("apply", apply_mounting=False, apply_swaps=False)
+                else:
+                    s_stop = mgr.handle_first_time_setup_action("stop")
+                    assert s_stop.firstTimeSetup.summary is not None and s_stop.firstTimeSetup.summary.ok is True
+                    mgr.handle_first_time_setup_action("apply", apply_mounting=False, apply_swaps=False)
+
+                assert int(hip.accel_polarity_op) == O24_RZ_180, f"{mode}/{pref_s}s: lost HIP op"
+                assert bool(hip.accel_polarity_trusted) is True
+                assert int(mgr.accel_polarity.get_resolved_op(SLOT_HIP)) == O24_RZ_180
+                assert int(mgr.accel_polarity.get_stage(SLOT_HIP)) == STAGE_CONFIRMED
+                assert bool(mgr.accel_polarity.is_slot_trusted(SLOT_HIP)) is True
+
+                # Step 3: Post-repeat live pre_update_pose frames keep Rz180 100% intact.
+                post_base_ns = rep_base_ns + int(pref_s * 1e9) + 50_000_000
+                for i in range(idx_cut, cap_full.n_frames, 4):
+                    ns = int(post_base_ns + (float(cap_full.t_sec[i]) - (t0_full + pref_s)) * 1e9)
+                    _feed_rig_frame(rig, cap_full, i, ns)
+                    mgr.pre_update_pose(now_ns=ns)
+                    assert int(hip.accel_polarity_op) == O24_RZ_180
+                    assert int(mgr.accel_polarity.get_resolved_op(SLOT_HIP)) == O24_RZ_180
+            finally:
+                mgr.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 10. WP1: Positive Identity Recovery & Quarantined Inconclusive Recapture
+# ---------------------------------------------------------------------------
+
+
+def test_positive_identity_recovery_and_quarantined_inconclusive_recapture(tmp_path: Path) -> None:
+    """Tier 1 (parallel-safe, 1 core / <1 GB): clean 3D identity retires prior op/quarantine; weak keeps quarantine."""
+    syn = fx.generate_ucst_synthetic_capture(
+        seed=901,
+        dur_sec=24.0,
+        fs_hz=50.0,
+        mount_mode="haar",
+        include_controllers=False,
+    )
+    cap_3d = _add_rank3_lateral_excitation(syn)
+    t0 = float(cap_3d.t_sec[0])
+
+    # Cases A (prior Rz180), B (prior confirmed reflection quarantine), D (healthy control)
+    for case_name in ("retire_rz180", "retire_confirmed_quar", "healthy_control"):
+        rig = create_calib_rig(raw_default_offsets(), include_hands=False, hands_have_rot=False, assigned_imus=True)
+        mgr = IkHeadingManager(rig.skel, configPath=tmp_path / f"idrec_{case_name}.yml", startBackgroundWorker=False)
+        try:
+            hip = rig.imus[SLOT_HIP]
+            assert hip is not None
+            if case_name == "retire_rz180":
+                mgr.accel_polarity.seed_calibrated_polarity(SLOT_HIP, hip, O24_RZ_180, quarantined=False)
+                assert int(hip.accel_polarity_op) == O24_RZ_180
+            elif case_name == "retire_confirmed_quar":
+                mgr.accel_polarity.seed_calibrated_polarity(SLOT_HIP, hip, 0, quarantined=True)
+                assert bool(hip.accel_polarity_confirmed_quarantine) is True
+                assert bool(hip.accel_polarity_trusted) is False
+
+            mgr.handle_mounting_action("start")
+            base_ns = time.perf_counter_ns() + 2_000_000_000
+            for i in range(cap_3d.n_frames):
+                ns = int(base_ns + (float(cap_3d.t_sec[i]) - t0) * 1e9)
+                _feed_rig_frame(rig, cap_3d, i, ns, active_slots=tuple(range(9)))
+                mgr.mounting.tickFromSkeleton(rig.skel, nowNs=ns)
+            mgr.handle_mounting_action("stop")
+            out = mgr.mounting._last_out
+            assert out is not None and out.valid is True
+            assert (int(out.accelPolarityEvaluatedMask) & (1 << SLOT_HIP)) != 0, f"{case_name}: HIP not decided"
+            assert int(out.accelPolarityO24Idx[SLOT_HIP]) == ik_math.O24_IDX_IDENTITY
+            assert int(out.accelPolarityQuarantinedMask) == 0
+            assert int(hip.accel_polarity_op) == 0
+            assert bool(hip.accel_polarity_trusted) is True
+            assert bool(hip.accel_polarity_confirmed_quarantine) is False
+            assert int(mgr.accel_polarity.get_resolved_op(SLOT_HIP)) == 0
+            assert int(mgr.accel_polarity.get_stage(SLOT_HIP)) == STAGE_MONITORING
+        finally:
+            mgr.shutdown()
+
+    # Case C: Prior confirmed reflection quarantine + weak/inconclusive capture -> stays quarantined in batch & live.
+    syn_weak = fx.generate_ucst_synthetic_capture(
+        seed=902,
+        dur_sec=16.0,
+        fs_hz=50.0,
+        mount_mode="haar",
+        include_controllers=False,
+    )
+    a_weak = syn_weak.capture.a_raw.copy()
+    a_weak[:, SLOT_HIP, :] *= 0.05  # Below rms_a=0.16 Stage 0B score floor (inconclusive), above 0.01 preprocess floor
+    cap_weak = dataclasses.replace(syn_weak.capture, a_raw=a_weak)
+    t0_w = float(cap_weak.t_sec[0])
+
+    # Batch-level check (role verification off so HIP stays at canonical slot 0 for exact strap exclusion check).
+    cin_q = cap_weak.to_capture_input(CaptureInput)
+    prior_q = np.zeros(9, dtype=np.bool_)
+    prior_q[SLOT_HIP] = True
+    cin_q.prior_polarity_quarantined = prior_q
+    cfg_q = SolveConfig(
+        fixed_bone_lengths=True,
+        initial_bone_lengths_m=fx.UCST_DEFAULT_INIT_BONES_13,
+        enable_role_verification=False,
+    )
+    res_q = solve_unified_calibration(cin_q, cfg_q)
+    assert res_q.solved
+    assert (int(res_q.accel_polarity_quarantined_mask) & (1 << SLOT_HIP)) != 0
+    assert (int(res_q.accel_polarity_evaluated_mask) & (1 << SLOT_HIP)) == 0
+    assert (int(res_q.accel_polarity_fault_mask) & (1 << SLOT_HIP)) != 0
+    assert res_q.strap_warm_start is not None
+    for forbidden in ("HIP->WAIST", "HIP->L_TH", "HIP->R_TH", "HIP->CHEST"):
+        assert forbidden not in res_q.strap_warm_start
+    for healthy in ("L_TH->L_SH", "R_TH->R_SH"):
+        assert healthy in res_q.strap_warm_start
+
+    # End-to-end live Auto-Mount preserves confirmed reflection quarantine on physical HIP.
+    rig_q = create_calib_rig(raw_default_offsets(), include_hands=False, hands_have_rot=False, assigned_imus=True)
+    mgr_q = IkHeadingManager(rig_q.skel, configPath=tmp_path / "idrec_keep_quar.yml", startBackgroundWorker=False)
+    try:
+        hip_q = rig_q.imus[SLOT_HIP]
+        assert hip_q is not None
+        mgr_q.accel_polarity.seed_calibrated_polarity(SLOT_HIP, hip_q, 0, quarantined=True)
+        mgr_q.handle_mounting_action("start")
+        base_ns = time.perf_counter_ns() + 2_000_000_000
+        for i in range(cap_weak.n_frames):
+            ns = int(base_ns + (float(cap_weak.t_sec[i]) - t0_w) * 1e9)
+            _feed_rig_frame(rig_q, cap_weak, i, ns, active_slots=tuple(range(9)))
+            mgr_q.mounting.tickFromSkeleton(rig_q.skel, nowNs=ns)
+        mgr_q.handle_mounting_action("stop")
+        out_q = mgr_q.mounting._last_out
+        assert out_q is not None and out_q.valid is True
+        can_hip_matches = np.where(out_q.rawSlotForCanonical == SLOT_HIP)[0]
+        assert can_hip_matches.size == 1
+        can_hip = int(can_hip_matches[0])
+        assert (int(out_q.accelPolarityQuarantinedMask) & (1 << can_hip)) != 0
+        assert (int(out_q.accelPolarityEvaluatedMask) & (1 << can_hip)) == 0
+        assert int(hip_q.accel_polarity_op) == 0
+        assert bool(hip_q.accel_polarity_trusted) is False
+        assert bool(hip_q.accel_polarity_confirmed_quarantine) is True
+        assert int(mgr_q.accel_polarity.get_stage(SLOT_HIP)) == STAGE_UNRESOLVABLE
+        assert bool(mgr_q.accel_polarity.is_slot_trusted(SLOT_HIP)) is False
+    finally:
+        mgr_q.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 11. WP1: Confirmed Reflection Quarantine Survives Manual Reassignment
+# ---------------------------------------------------------------------------
+
+
+def test_confirmed_reflection_quarantine_survives_manual_rebind_transient_resets() -> None:
+    """Tier 1 (parallel-safe, 1 core / <1 GB): confirmed quarantine follows manual role swap; transient resets."""
+    rig = create_calib_rig(raw_default_offsets(), include_hands=False, hands_have_rot=False, assigned_imus=True)
+    mon = TrackerAccelPolarityMonitor()
+    hip = rig.imus[SLOT_HIP]
+    chest = rig.imus[SLOT_CHEST]
+    lth = rig.imus[SLOT_L_TH]
+    rth = rig.imus[SLOT_R_TH]
+    assert hip is not None and chest is not None and lth is not None and rth is not None
+
+    # Seed confirmed reflection quarantine on HIP and confirmed non-R_z op=12 on CHEST.
+    mon.seed_calibrated_polarity(SLOT_HIP, hip, 0, quarantined=True)
+    mon.seed_calibrated_polarity(SLOT_CHEST, chest, 12, quarantined=False)
+    assert bool(hip.accel_polarity_confirmed_quarantine) is True
+    assert bool(hip.accel_polarity_trusted) is False
+    assert int(mon.get_stage(SLOT_HIP)) == STAGE_UNRESOLVABLE
+    assert int(chest.accel_polarity_op) == 12
+    assert bool(chest.accel_polarity_confirmed_quarantine) is False
+
+    # on_mounting_reset preserves both.
+    mon.on_mounting_reset()
+    assert int(mon.get_stage(SLOT_HIP)) == STAGE_UNRESOLVABLE
+    assert bool(mon.is_slot_trusted(SLOT_HIP)) is False
+    assert int(mon.get_resolved_op(SLOT_CHEST)) == 12
+    assert int(mon.get_stage(SLOT_CHEST)) == STAGE_CONFIRMED
+
+    # Transient unconfirmed Stage-1 candidate on L_TH (op=0, trusted=False, confirmed_quar=False).
+    lth.accel_polarity_op = 0
+    lth.accel_polarity_trusted = False
+    lth.accel_polarity_confirmed_quarantine = False
+
+    # Manually swap HIP <-> CHEST and L_TH <-> R_TH on skeleton, then tick monitor.
+    hip.position = TrackerPosition.CHEST
+    chest.position = TrackerPosition.HIP
+    lth.position = TrackerPosition.RIGHT_UPPER_LEG
+    rth.position = TrackerPosition.LEFT_UPPER_LEG
+    all_tr = [rig.head] + [t for t in rig.imus if t is not None]
+    rig.skel.set_trackers(all_tr)
+    chg = mon.update_from_skeleton(rig.skel, 1_000_000_000)
+
+    assert (chg & (1 << SLOT_HIP)) != 0
+    assert (chg & (1 << SLOT_CHEST)) != 0
+    # Former HIP (now in CHEST slot 2) preserves confirmed reflection quarantine.
+    assert int(hip.accel_polarity_op) == 0
+    assert bool(hip.accel_polarity_trusted) is False
+    assert bool(hip.accel_polarity_confirmed_quarantine) is True
+    assert int(mon.get_resolved_op(SLOT_CHEST)) == 0
+    assert int(mon.get_stage(SLOT_CHEST)) == STAGE_UNRESOLVABLE
+    assert bool(mon.is_slot_trusted(SLOT_CHEST)) is False
+    # Former CHEST (now in HIP slot 0) preserves confirmed op=12.
+    assert int(chest.accel_polarity_op) == 12
+    assert bool(chest.accel_polarity_trusted) is True
+    assert bool(chest.accel_polarity_confirmed_quarantine) is False
+    assert int(mon.get_resolved_op(SLOT_HIP)) == 12
+    assert int(mon.get_stage(SLOT_HIP)) == STAGE_CONFIRMED
+    assert bool(mon.is_slot_trusted(SLOT_HIP)) is True
+    # Former transient untrusted L_TH (now in R_TH slot 4) resets cleanly to MONITORING.
+    assert int(lth.accel_polarity_op) == 0
+    assert bool(lth.accel_polarity_trusted) is True
+    assert bool(lth.accel_polarity_confirmed_quarantine) is False
+    assert int(mon.get_resolved_op(SLOT_R_TH)) == 0
+    assert int(mon.get_stage(SLOT_R_TH)) == STAGE_MONITORING
+    assert bool(mon.is_slot_trusted(SLOT_R_TH)) is True
+
+
+# ---------------------------------------------------------------------------
+# 12. WP1: Same-Object reset_accel_polarity() hw_gen & Stale Handoff Guard
+# ---------------------------------------------------------------------------
+
+
+def test_same_object_reset_accel_polarity_invalidates_monitor_and_stale_handoff(tmp_path: Path) -> None:
+    """Tier 1 (parallel-safe, 1 core / <1 GB): hw_gen invalidates bound monitor & blocks stale pre-reset apply."""
+    rig = create_calib_rig(raw_default_offsets(), include_hands=False, hands_have_rot=False, assigned_imus=True)
+    mon = TrackerAccelPolarityMonitor()
+    hip = rig.imus[SLOT_HIP]
+    chest = rig.imus[SLOT_CHEST]
+    assert hip is not None and chest is not None
+
+    mon.seed_calibrated_polarity(SLOT_CHEST, chest, 12, quarantined=False)
+    mon.seed_calibrated_polarity(SLOT_HIP, hip, 0, quarantined=True)
+    g0_ch = chest.accel_polarity_hw_gen
+    g0_hip = hip.accel_polarity_hw_gen
+
+    # Same-object hardware reset (no object replacement or protocol change).
+    chest.reset_accel_polarity()
+    hip.reset_accel_polarity()
+    assert chest.accel_polarity_hw_gen == g0_ch + 1
+    assert hip.accel_polarity_hw_gen == g0_hip + 1
+    assert bool(hip.accel_polarity_confirmed_quarantine) is False
+
+    chg = mon.update_from_skeleton(rig.skel, 1_000_000_000)
+    assert (chg & (1 << SLOT_CHEST)) != 0
+    assert (chg & (1 << SLOT_HIP)) != 0
+    for slot_i, tr in ((SLOT_CHEST, chest), (SLOT_HIP, hip)):
+        assert int(tr.accel_polarity_op) == 0
+        assert bool(tr.accel_polarity_trusted) is True
+        assert bool(tr.accel_polarity_confirmed_quarantine) is False
+        assert int(mon.get_resolved_op(slot_i)) == 0
+        assert int(mon.get_stage(slot_i)) == STAGE_MONITORING
+        assert bool(mon.is_slot_trusted(slot_i)) is True
+
+    # Stale handoff rejection on Proportions and First-Time Setup:
+    # solve with Rz180, bump hw_gen via reset_accel_polarity() before apply, verify stale op is NOT seeded.
+    syn = fx.generate_ucst_synthetic_capture(
+        seed=913,
+        dur_sec=22.0,
+        fs_hz=50.0,
+        mount_mode="haar",
+        include_controllers=False,
+        polarity_inject={SLOT_HIP: ik_math.O24_IDX_RZ180},
+    )
+    cap = syn.capture
+    t0 = float(cap.t_sec[0])
+    for mode in ("proportions", "setup"):
+        rig_s = create_calib_rig(raw_default_offsets(), include_hands=False, hands_have_rot=False, assigned_imus=True)
+        mgr_s = IkHeadingManager(rig_s.skel, configPath=tmp_path / f"stale_{mode}.yml", startBackgroundWorker=False)
+        try:
+            hip_s = rig_s.imus[SLOT_HIP]
+            assert hip_s is not None
+            if mode == "proportions":
+                mgr_s.handle_proportions_action("start")
+            else:
+                mgr_s.handle_first_time_setup_action("start")
+
+            base_ns = time.perf_counter_ns() + 2_000_000_000
+            for i in range(cap.n_frames):
+                ns = int(base_ns + (float(cap.t_sec[i]) - t0) * 1e9)
+                _feed_rig_frame(rig_s, cap, i, ns, active_slots=tuple(range(9)))
+                if mode == "proportions":
+                    mgr_s.proportions.captureTickFromSkeleton(rig_s.skel, nowNs=ns)
+                else:
+                    mgr_s.first_time_setup.captureTickFromSkeleton(rig_s.skel, nowNs=ns)
+
+            if mode == "proportions":
+                mgr_s.handle_proportions_action("stop")
+                assert mgr_s.proportions.lastProposal is not None and mgr_s.proportions.lastProposal.ok is True
+            else:
+                s_stop = mgr_s.handle_first_time_setup_action("stop")
+                assert s_stop.firstTimeSetup.summary is not None and s_stop.firstTimeSetup.summary.ok is True
+
+            # Hardware reset happens between solve and apply.
+            hip_s.reset_accel_polarity()
+            if mode == "proportions":
+                mgr_s.handle_proportions_action("apply", apply_mounting=True, apply_swaps=False)
+            else:
+                mgr_s.handle_first_time_setup_action("apply", apply_mounting=True, apply_swaps=False)
+
+            assert int(hip_s.accel_polarity_op) == 0, f"{mode}: stale Rz180 leaked after hw_gen reset"
+            assert bool(hip_s.accel_polarity_trusted) is True
+            assert int(mgr_s.accel_polarity.get_resolved_op(SLOT_HIP)) == 0
+            assert int(mgr_s.accel_polarity.get_stage(SLOT_HIP)) == STAGE_MONITORING
+        finally:
+            mgr_s.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 13. WP1: Master sharkEnabled == False Bypass Isolation
+# ---------------------------------------------------------------------------
+
+
+def test_master_shark_bypass_blocks_live_polarity_seeding_and_keeps_vanilla_accel(tmp_path: Path) -> None:
+    """Tier 1 (parallel-safe, 1 core / <1 GB): master bypass clears polarity, blocks seeding & keeps vanilla accel."""
+    syn = fx.generate_ucst_synthetic_capture(
+        seed=921,
+        dur_sec=22.0,
+        fs_hz=50.0,
+        mount_mode="haar",
+        include_controllers=False,
+        polarity_inject={SLOT_HIP: ik_math.O24_IDX_RZ180},
+    )
+    cap = syn.capture
+    t0 = float(cap.t_sec[0])
+
+    rig = create_calib_rig(raw_default_offsets(), include_hands=False, hands_have_rot=False, assigned_imus=True)
+    mgr = IkHeadingManager(rig.skel, configPath=tmp_path / "bypass.yml", startBackgroundWorker=False)
+    try:
+        hip = rig.imus[SLOT_HIP]
+        lsh = rig.imus[SLOT_L_SH]
+        assert hip is not None and lsh is not None
+        mgr.accel_polarity.seed_calibrated_polarity(SLOT_HIP, hip, O24_RZ_180, quarantined=False)
+        # Also verify momentarily TIMED_OUT tracker is cleared on bypass OFF.
+        lsh.accel_polarity_op = 4
+        lsh.accel_polarity_confirmed_quarantine = True
+        lsh.set_status(TrackerStatus.TIMED_OUT)
+
+        # Confirm active Rz180 transforms get_reference_adjusted_accel when enabled.
+        _feed_rig_frame(rig, cap, 200, 1_000_000_000, active_slots=tuple(range(9)))
+        hip.set_acc(1.5, 0.2, -0.8)
+        a_pol = np.zeros(3, dtype=np.float64)
+        a_raw = np.zeros(3, dtype=np.float64)
+        hip.get_reference_adjusted_accel(a_pol, apply_polarity=True)
+        hip.get_reference_adjusted_accel(a_raw, apply_polarity=False)
+        assert not np.allclose(a_pol, a_raw, atol=1e-4)
+
+        # Disable Master SHARK bypass.
+        mgr.update_config_patch(sharkEnabled=False)
+        assert int(hip.accel_polarity_op) == 0
+        assert bool(hip.accel_polarity_trusted) is True
+        assert bool(hip.accel_polarity_confirmed_quarantine) is False
+        assert int(lsh.accel_polarity_op) == 0
+        assert bool(lsh.accel_polarity_confirmed_quarantine) is False
+        assert int(mgr.accel_polarity.get_resolved_op(SLOT_HIP)) == 0
+        assert int(mgr.accel_polarity.get_stage(SLOT_HIP)) == STAGE_MONITORING
+        hip.get_reference_adjusted_accel(a_pol, apply_polarity=True)
+        hip.get_reference_adjusted_accel(a_raw, apply_polarity=False)
+        assert np.allclose(a_pol, a_raw, atol=1e-12)
+
+        # Restore L_SH OK status and run all 3 calibrators while sharkEnabled == False.
+        lsh.set_status(TrackerStatus.OK)
+        for mode in ("mount", "proportions", "setup"):
+            if mode == "mount":
+                mgr.handle_mounting_action("start")
+            elif mode == "proportions":
+                mgr.handle_proportions_action("start")
+            else:
+                mgr.handle_first_time_setup_action("start")
+
+            base_ns = time.perf_counter_ns() + 2_000_000_000
+            for i in range(cap.n_frames):
+                ns = int(base_ns + (float(cap.t_sec[i]) - t0) * 1e9)
+                _feed_rig_frame(rig, cap, i, ns, active_slots=tuple(range(9)))
+                if mode == "mount":
+                    mgr.mounting.tickFromSkeleton(rig.skel, nowNs=ns)
+                elif mode == "proportions":
+                    mgr.proportions.captureTickFromSkeleton(rig.skel, nowNs=ns)
+                else:
+                    mgr.first_time_setup.captureTickFromSkeleton(rig.skel, nowNs=ns)
+
+            if mode == "mount":
+                mgr.handle_mounting_action("stop")
+            elif mode == "proportions":
+                mgr.handle_proportions_action("stop")
+                mgr.handle_proportions_action("apply", apply_mounting=True, apply_swaps=False)
+            else:
+                mgr.handle_first_time_setup_action("stop")
+                mgr.handle_first_time_setup_action("apply", apply_mounting=True, apply_swaps=False)
+
+            assert int(hip.accel_polarity_op) == 0, f"{mode}: bypass leaked accel_polarity_op"
+            assert bool(hip.accel_polarity_trusted) is True
+            assert bool(hip.accel_polarity_confirmed_quarantine) is False
+            assert int(mgr.accel_polarity.get_resolved_op(SLOT_HIP)) == 0
+            assert int(mgr.accel_polarity.get_stage(SLOT_HIP)) == STAGE_MONITORING
+            hip.set_acc(1.5, 0.2, -0.8)
+            hip.get_reference_adjusted_accel(a_pol, apply_polarity=True)
+            hip.get_reference_adjusted_accel(a_raw, apply_polarity=False)
+            assert np.allclose(a_pol, a_raw, atol=1e-12), f"{mode}: bypass mutated vanilla accel"
     finally:
         mgr.shutdown()

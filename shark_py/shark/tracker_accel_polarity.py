@@ -1064,7 +1064,17 @@ def accel_polarity_set_head_neck_njit(ap: AccelPolarityState, hs: float, nl: flo
 
 
 @njit(nogil=True, cache=True)
-def accel_polarity_rebind_slot_njit(ap: AccelPolarityState, j: int, is_none: bool, p_chg: bool, tr_op: int, tr_trusted: bool) -> int:
+def accel_polarity_rebind_slot_njit(
+    ap: AccelPolarityState,
+    j: int,
+    is_none: bool,
+    p_chg: bool,
+    tr_op: int,
+    tr_trusted: bool,
+    tr_confirmed_quar: bool = False,
+) -> int:
+    prev_op = int(ap.si[j, AP_SI_RESOLVED_OP])
+    prev_trusted = ap.si[j, AP_SI_TRUSTED] != 0
     _clear_s1(j, ap.si, ap.sf, ap.p1c, ap.p1f)
     ap.si[j, AP_SI_SVF0_INIT] = 0
     ap.si[j, AP_SI_SVFW_INIT] = 0
@@ -1085,19 +1095,29 @@ def accel_polarity_rebind_slot_njit(ap: AccelPolarityState, j: int, is_none: boo
         ap.si[j, AP_SI_CANDIDATE_OP] = 0
         ap.si[j, AP_SI_STAGE] = STAGE_MONITORING
         ap.si[j, AP_SI_TRUSTED] = 1
+        if prev_op != 0 or (not prev_trusted):
+            sync_bit = 1 << j
     else:
         op = tr_op if 0 <= tr_op < O24_COUNT else 0
-        if op == 0 and (not tr_trusted):
+        if tr_confirmed_quar:
+            ap.si[j, AP_SI_RESOLVED_OP] = 0
+            ap.si[j, AP_SI_CANDIDATE_OP] = 0
+            ap.si[j, AP_SI_STAGE] = STAGE_UNRESOLVABLE
+            ap.si[j, AP_SI_TRUSTED] = 0
+        elif op == 0 and (not tr_trusted):
             ap.si[j, AP_SI_RESOLVED_OP] = 0
             ap.si[j, AP_SI_CANDIDATE_OP] = 0
             ap.si[j, AP_SI_STAGE] = STAGE_MONITORING
             ap.si[j, AP_SI_TRUSTED] = 1
-            sync_bit = 1 << j
         else:
             ap.si[j, AP_SI_RESOLVED_OP] = op
             ap.si[j, AP_SI_CANDIDATE_OP] = op
-            ap.si[j, AP_SI_TRUSTED] = 1 if tr_trusted else 0
+            ap.si[j, AP_SI_TRUSTED] = 1 if (op != 0 or tr_trusted) else 0
             ap.si[j, AP_SI_STAGE] = STAGE_CONFIRMED if op != 0 else STAGE_MONITORING
+        new_op = int(ap.si[j, AP_SI_RESOLVED_OP])
+        new_trusted = ap.si[j, AP_SI_TRUSTED] != 0
+        if prev_op != new_op or prev_trusted != new_trusted:
+            sync_bit = 1 << j
     _sync_s2(ap.i64, ap.f64, ap.si, ap.sf, ap.s2f, ap.pol_op, ap.stage, ap.i64[AP_I64_ACTIVE_S2_SLOT] == j)
     return sync_bit
 
@@ -1131,7 +1151,7 @@ def accel_polarity_seed_slot_njit(ap: AccelPolarityState, j: int, ik_defaults_op
 class TrackerAccelPolarityMonitor:
     """Thin facade owning AccelPolarityState and delegating HMD SVF4 strictly to FrontEndSignalBus."""
 
-    __slots__ = ("state", "_bound", "_fallback_bus", "_fb_last_ns")
+    __slots__ = ("state", "_bound", "_bound_hw_gen", "_fallback_bus", "_fb_last_ns")
     NUM_SLOTS = NUM_IMUS
     STAGE_MONITORING = STAGE_MONITORING
     STAGE_QUARANTINED = STAGE_QUARANTINED
@@ -1141,6 +1161,7 @@ class TrackerAccelPolarityMonitor:
     def __init__(self, enabled: bool = True) -> None:
         self.state: AccelPolarityState = make_accel_polarity_state(enabled=enabled)
         self._bound: list[Optional[Tracker]] = [None] * 9
+        self._bound_hw_gen: list[int] = [-1] * 9
         self._fallback_bus: Optional[FrontEndSignalBus] = None
         self._fb_last_ns: int = 0
 
@@ -1245,6 +1266,7 @@ class TrackerAccelPolarityMonitor:
 
     def reset(self) -> None:
         self._bound[:] = [None] * 9
+        self._bound_hw_gen[:] = [-1] * 9
         self._reset_fallback_bus()
         accel_polarity_reset_njit(self.state)
 
@@ -1258,15 +1280,18 @@ class TrackerAccelPolarityMonitor:
         j = int(slot)
         if not (0 <= j < 9):
             return
-        op = 0 if quarantined else (int(ik_defaults_op) if 0 <= int(ik_defaults_op) < O24_COUNT else 0)
-        trusted = not bool(quarantined)
-        accel_polarity_seed_slot_njit(self.state, j, op, bool(quarantined))
+        q_flag = bool(quarantined)
+        op = 0 if q_flag else (int(ik_defaults_op) if 0 <= int(ik_defaults_op) < O24_COUNT else 0)
+        trusted = not q_flag
+        accel_polarity_seed_slot_njit(self.state, j, op, q_flag)
         if tracker is not None:
             self._bound[j] = tracker
+            self._bound_hw_gen[j] = int(tracker.accel_polarity_hw_gen)
             pv = getattr(getattr(tracker, "device", None), "protocolVersion", -1)
             self.state.bound_proto[j] = pv if (isinstance(pv, int) and not isinstance(pv, bool)) else -1
             tracker.accel_polarity_op = op
             tracker.accel_polarity_trusted = trusted
+            tracker.accel_polarity_confirmed_quarantine = q_flag
 
     seedCalibratedPolarity = seed_calibrated_polarity
 
@@ -1358,19 +1383,32 @@ class TrackerAccelPolarityMonitor:
             pv = getattr(getattr(tr, "device", None), "protocolVersion", -1) if tr is not None else -1
             pv = pv if (isinstance(pv, int) and not isinstance(pv, bool)) else -1
             prev_pv = int(ap.bound_proto[j])
+            hw_gen = int(tr.accel_polarity_hw_gen) if tr is not None else -1
+            same_obj = (tr is self._bound[j]) and (tr is not None)
             rebind = tr is not self._bound[j]
-            p_chg = (tr is self._bound[j]) and (tr is not None) and pv > 0 and prev_pv > 0 and prev_pv != pv
-            if rebind or p_chg:
-                self._bound[j] = tr
-                ap.bound_proto[j] = pv
-                if p_chg and tr is not None:
+            p_chg = same_obj and pv > 0 and prev_pv > 0 and prev_pv != pv
+            hw_chg = same_obj and self._bound_hw_gen[j] != hw_gen
+            if rebind or p_chg or hw_chg:
+                if p_chg and (not hw_chg) and tr is not None:
                     tr.reset_accel_polarity()
+                    hw_gen = int(tr.accel_polarity_hw_gen)
+                self._bound[j] = tr
+                self._bound_hw_gen[j] = hw_gen
+                ap.bound_proto[j] = pv
                 op = int(tr.accel_polarity_op) if tr is not None else 0
                 ok = bool(tr.accel_polarity_trusted) if tr is not None else True
-                sb = int(accel_polarity_rebind_slot_njit(ap, j, tr is None, p_chg, op, ok))
+                c_quar = bool(tr.accel_polarity_confirmed_quarantine) if tr is not None else False
+                reset_chg = p_chg or hw_chg
+                sb = int(accel_polarity_rebind_slot_njit(ap, j, tr is None, reset_chg, op, ok, c_quar))
                 if sb != 0:
                     sync_m |= sb
-                    if (not p_chg) and tr is not None and op == 0 and (not ok):
+                if (not reset_chg) and tr is not None:
+                    if c_quar:
+                        tr.accel_polarity_op = 0
+                        tr.accel_polarity_trusted = False
+                    elif op == 0 and (not ok):
+                        tr.accel_polarity_trusted = True
+                    elif op != 0 and (not ok):
                         tr.accel_polarity_trusted = True
             elif tr is not None and prev_pv <= 0 and pv > 0:
                 ap.bound_proto[j] = pv
@@ -1390,11 +1428,16 @@ class TrackerAccelPolarityMonitor:
             fb = self._get_fallback_bus()
             fb.update_from_skeleton(skeleton, t_ns)
             bus_st = fb.state
-        tot = sync_m | int(accel_polarity_step_with_bus_njit(ap, t_ns, bus_st, qr, as_, fresh_m, conn_m, qwf, True, wf_m))
+        step_m = int(accel_polarity_step_with_bus_njit(ap, t_ns, bus_st, qr, as_, fresh_m, conn_m, qwf, True, wf_m))
+        tot = sync_m | step_m
         for j, tr in enumerate(live):
             if tr is not None and (tot & (1 << j)) != 0:
                 tr.accel_polarity_op = int(ap.pol_op[j])
                 tr.accel_polarity_trusted = bool(ap.si[j, AP_SI_TRUSTED])
+                if (step_m & (1 << j)) != 0:
+                    st_j = int(ap.stage[j])
+                    if st_j == STAGE_CONFIRMED or st_j == STAGE_MONITORING:
+                        tr.accel_polarity_confirmed_quarantine = False
         return tot
 
     ingest_from_skeleton = update_from_skeleton

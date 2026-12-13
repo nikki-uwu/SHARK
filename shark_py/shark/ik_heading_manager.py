@@ -356,6 +356,21 @@ class IkHeadingManager:
                 out.append(t)
         return out
 
+    def _reset_all_known_trackers_accel_polarity(self, restore_stay_aligned: bool = False) -> None:
+        seen: set[int] = set()
+        for t in self.skeleton.pos_trackers:
+            if t is None or id(t) in seen:
+                continue
+            seen.add(id(t))
+            if (
+                int(t.accel_polarity_op) != 0
+                or (not bool(t.accel_polarity_trusted))
+                or bool(t.accel_polarity_confirmed_quarantine)
+            ):
+                t.reset_accel_polarity()
+            if restore_stay_aligned and t.stay_aligned is not None:
+                t.stay_aligned.hide_correction = False
+
     def is_shark_mounting_calibrated(self) -> bool:
         return bool(self.shark_mounting_calibrated)
 
@@ -418,10 +433,7 @@ class IkHeadingManager:
             self.analytical_spine.reset()
             self.hmd_recenter_guard.reset()
             self.accel_polarity.reset()
-            for t in self._fill_body_trackers():
-                t.reset_accel_polarity()
-                if t.stay_aligned is not None:
-                    t.stay_aligned.hide_correction = False
+            self._reset_all_known_trackers_accel_polarity(restore_stay_aligned=True)
 
     def should_pause_stock_stay_aligned(self) -> bool:
         return bool(self.shark_master_enabled and self.auto_heading.is_operational(self.skeleton))
@@ -970,8 +982,7 @@ class IkHeadingManager:
         self.accel_polarity.reset()
         self.mounting.clear_last_result()
         self._last_synced_online_strap_ver = -1
-        for t in self._fill_body_trackers():
-            t.reset_accel_polarity()
+        self._reset_all_known_trackers_accel_polarity(restore_stay_aligned=False)
         return self.force_refresh_snapshot()
 
     def _start_calib_rec(self, kind: str) -> None:
@@ -1030,8 +1041,9 @@ class IkHeadingManager:
         evaluated_mask: int,
         raw_slot_for_canonical: Optional[np.ndarray],
         roles_swapped: bool,
+        binding_snapshot: Optional[Any] = None,
     ) -> int:
-        if o24_idx is None or int(evaluated_mask) == 0:
+        if (not self.shark_master_enabled) or o24_idx is None or int(evaluated_mask) == 0:
             return 0
         from shark_py.shark.calib_mounting import ContinuousMountingCalibrator
 
@@ -1056,17 +1068,35 @@ class IkHeadingManager:
             tr = skel_tr[target_slot]
             if tr is None or (not IkDefaults.is_physical_imu_with_accel(tr)):
                 continue
+            raw_idx = int(raw_map[c]) if (raw_map is not None and c < raw_map.size) else c
+            if binding_snapshot is not None and 0 <= raw_idx < len(binding_snapshot.trackers):
+                snap_tr = binding_snapshot.trackers[raw_idx]
+                if snap_tr is not None:
+                    cur_pv = getattr(getattr(tr, "device", None), "protocolVersion", -1)
+                    cur_pv = cur_pv if (isinstance(cur_pv, int) and not isinstance(cur_pv, bool)) else -1
+                    if (
+                        snap_tr is not tr
+                        or int(tr.accel_polarity_hw_gen) != int(binding_snapshot.hw_gen[raw_idx])
+                        or cur_pv != int(binding_snapshot.proto_ver[raw_idx])
+                    ):
+                        continue
             quar_c = (quar_i & bit) != 0
             ik_def_op = 0 if quar_c else ik_math_o24_to_ik_defaults_o24(int(o24_arr[c]))
             prev_op = int(tr.accel_polarity_op)
             prev_trusted = bool(tr.accel_polarity_trusted)
+            prev_cquar = bool(tr.accel_polarity_confirmed_quarantine)
             if target_slot < NUM_IMUS:
                 self.accel_polarity.seed_calibrated_polarity(target_slot, tr, ik_def_op, quarantined=quar_c)
-                if int(tr.accel_polarity_op) != prev_op or bool(tr.accel_polarity_trusted) != prev_trusted:
+                if (
+                    int(tr.accel_polarity_op) != prev_op
+                    or bool(tr.accel_polarity_trusted) != prev_trusted
+                    or bool(tr.accel_polarity_confirmed_quarantine) != prev_cquar
+                ):
                     changed_mask |= 1 << target_slot
             else:
                 tr.accel_polarity_op = ik_def_op
                 tr.accel_polarity_trusted = not quar_c
+                tr.accel_polarity_confirmed_quarantine = quar_c
         return changed_mask
 
     def handle_proportions_action(self, action: str, apply_mounting: bool = True, apply_swaps: bool = False) -> IkStatusSnapshot:
@@ -1108,6 +1138,7 @@ class IkHeadingManager:
             q_mask = int(self.proportions.get_last_accel_polarity_quarantined_mask() or 0)
             o24_idx = self.proportions.get_last_accel_polarity_o24_idx()
             eval_mask = int(self.proportions.get_last_accel_polarity_evaluated_mask() or 0)
+            pol_snap = self.proportions.get_last_polarity_binding_snapshot()
             had_mount = bool(prop.mountingAvailable) if prop is not None else False
             pre_slots = tuple(self.skeleton.imu_trackers) if do_swaps else None
             if self.proportions.apply_last_proposal(self.skeleton, applyMounting=apply_mounting, applySwaps=do_swaps):
@@ -1139,7 +1170,7 @@ class IkHeadingManager:
                             self.otpe.load_warm_start_per_edge_guarded(warm_start)
                             self.otpe.capture_current_mount_rot_fix(self.skeleton)
                     self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=True, shark_calibrated=True)
-                    self._seed_calibrated_accel_polarity(o24_idx, q_mask, eval_mask, raw_slot_map, did_swap)
+                    self._seed_calibrated_accel_polarity(o24_idx, q_mask, eval_mask, raw_slot_map, did_swap, pol_snap)
                     self.session_shift.mark_calibrated_this_session()
                 elif did_swap:
                     if pre_slots is not None:
@@ -1148,10 +1179,10 @@ class IkHeadingManager:
                             if pre_slots[k] is not post_slots[k]:
                                 self.otpe.reset_edges_touching_slot(k)
                     self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=True, shark_calibrated=False)
-                    self._seed_calibrated_accel_polarity(o24_idx, q_mask, eval_mask, raw_slot_map, True)
+                    self._seed_calibrated_accel_polarity(o24_idx, q_mask, eval_mask, raw_slot_map, True, pol_snap)
                 else:
                     self.analytical_spine.reset()
-                    pol_changed_mask = self._seed_calibrated_accel_polarity(o24_idx, q_mask, eval_mask, raw_slot_map, False)
+                    pol_changed_mask = self._seed_calibrated_accel_polarity(o24_idx, q_mask, eval_mask, raw_slot_map, False, pol_snap)
                     if pol_changed_mask != 0:
                         self._on_accel_polarity_changed(pol_changed_mask)
         elif act == "dismiss":
@@ -1179,6 +1210,7 @@ class IkHeadingManager:
                         int(getattr(res, "accelPolarityEvaluatedMask", 0)),
                         getattr(res, "rawSlotForCanonical", None),
                         bool(self.mounting.last_apply_did_swap),
+                        getattr(res, "polarityBindingSnapshot", None),
                     )
                     self.session_shift.mark_calibrated_this_session()
                     ok = True
@@ -1197,6 +1229,7 @@ class IkHeadingManager:
                     int(getattr(res, "accelPolarityEvaluatedMask", 0)),
                     getattr(res, "rawSlotForCanonical", None),
                     True,
+                    getattr(res, "polarityBindingSnapshot", None),
                 )
                 self.session_shift.mark_calibrated_this_session()
         elif act == "cancel":

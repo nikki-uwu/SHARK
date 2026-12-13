@@ -38,9 +38,13 @@ from shark_py.shark.calib_unified_types import (
     AccelPolarityDiagnostic,
     CaptureInput,
     DEFAULT_PROPORTIONS_HEIGHT_M,
+    PolarityBindingSnapshot,
     ProportionsStatus,
     SolveConfig,
     is_physical_body_imu_base as _is_physical_body_imu_base,
+    make_empty_polarity_snapshot,
+    record_polarity_snapshot_slot,
+    revalidate_polarity_snapshot_in_place,
 )
 from shark_py.shark.ik_capture_buffer import IkCaptureBuffer, IkSkeletonCaptureHelper
 from shark_py.shark.ik_math import solve_spd_cholesky
@@ -138,6 +142,7 @@ class CalibrationProposal:
     accelPolarityO24Idx: Optional[np.ndarray] = None
     accelPolarityFaultMask: int = 0
     accelPolarityEvaluatedMask: int = 0
+    polarityBindingSnapshot: Optional[PolarityBindingSnapshot] = None
 
     @property
     def hmd_height_cm(self) -> float: return self.hmdHeightCm
@@ -447,6 +452,7 @@ class PhysicsProportionsCalibrator:
         self._lastCanonicalStrapWarmStart: Optional[Dict[str, np.ndarray]] = None
         self._lastCanonicalStrapGamma: Optional[np.ndarray] = None
         self._lastRawSlotForCanonical: np.ndarray = np.arange(self.MAX_SLOTS, dtype=np.int32)
+        self._polSnap: PolarityBindingSnapshot = make_empty_polarity_snapshot(self.MAX_SLOTS)
         self.lastAppliedRolesSwapped: bool = False
         self.last_applied_roles_swapped: bool = False
 
@@ -490,6 +496,7 @@ class PhysicsProportionsCalibrator:
         self._lastCanonicalStrapWarmStart = None
         self._lastCanonicalStrapGamma = None
         self._lastRawSlotForCanonical = np.arange(self.MAX_SLOTS, dtype=np.int32)
+        self._polSnap = make_empty_polarity_snapshot(self.MAX_SLOTS)
         self.lastProposal = None
         self.lastError = None
         self.startNs = 0
@@ -513,6 +520,7 @@ class PhysicsProportionsCalibrator:
             self._lastCanonicalStrapWarmStart = None
             self._lastCanonicalStrapGamma = None
             self._lastRawSlotForCanonical = np.arange(self.MAX_SLOTS, dtype=np.int32)
+            self._polSnap = make_empty_polarity_snapshot(self.MAX_SLOTS)
             self.lastProposal = None
             self.lastError = None
             self.startNs = 0
@@ -586,6 +594,8 @@ class PhysicsProportionsCalibrator:
                         self.slotIsImuFlags[k] = is_imu_s
                         self.slotHasAccelFlags[k] = has_acc_s
                         self.slotAllowMountingFlags[k] = bool(getattr(tr, "allow_mounting", True)) and (not is_opt)
+                        if has_acc_s:
+                            record_polarity_snapshot_slot(self._polSnap, k, tr)
                     if k < self.NUM_TRACKERS:
                         qto_mat3_s(*qr_row[k, :4], self._cur_m[k], 0)
                 elif k < self.NUM_TRACKERS:
@@ -724,6 +734,8 @@ class PhysicsProportionsCalibrator:
         arms_copy: np.ndarray,
         imu_flags_copy: np.ndarray,
         has_acc_flags_copy: np.ndarray,
+        prior_o24_copy: Optional[np.ndarray] = None,
+        prior_quar_copy: Optional[np.ndarray] = None,
     ) -> Optional[CaptureInput]:
         b = self.capBuf
         n = int(b.count)
@@ -783,6 +795,8 @@ class PhysicsProportionsCalibrator:
             is_imu=imu_flags_copy,
             has_acceleration=has_acc_flags_copy,
             quat_order="wxyz",
+            prior_polarity_o24_idx=prior_o24_copy,
+            prior_polarity_quarantined=prior_quar_copy,
         )
 
     def stopAndSolve(
@@ -795,6 +809,9 @@ class PhysicsProportionsCalibrator:
         priorValidMask: int = 0,
         priorRRightOld: Optional[np.ndarray] = None,
         priorHasMnt: Optional[np.ndarray] = None,
+        priorPolarityO24Idx: Optional[np.ndarray] = None,
+        priorPolarityQuarantined: Optional[np.ndarray] = None,
+        polarityBindingSnapshot: Optional[PolarityBindingSnapshot] = None,
     ) -> CalibrationProposal:
         with self._lock:
             if self.captureState != CaptureState.CAPTURING:
@@ -813,8 +830,16 @@ class PhysicsProportionsCalibrator:
             mount_copy = imu_copy & self.slotAllowMountingFlags
             head_cnt = int(self.liveHeadTurnFrames)
             squat_cnt = int(self.liveSquatBendFrames)
+            pol_snap = self._polSnap
+            cur_t11 = _skel_11_trackers(hpm)[1] if hasattr(hpm, "pos_trackers") else None
+            revalidate_polarity_snapshot_in_place(pol_snap, cur_t11)
+            has_snap = any(t is not None for t in pol_snap.trackers)
+            prior_o24_copy = pol_snap.prior_o24_ik_math.copy() if has_snap else None
+            prior_quar_copy = pol_snap.prior_confirmed_quar.copy() if has_snap else None
+            snap_out = pol_snap if has_snap else None
+            self._polSnap = make_empty_polarity_snapshot(self.MAX_SLOTS)
 
-            cap_in = self._detach_capture_input(arms_copy, imu_copy, acc_copy)
+            cap_in = self._detach_capture_input(arms_copy, imu_copy, acc_copy, prior_o24_copy, prior_quar_copy)
             if cap_in is None:
                 return self._fail_solve(f"Not enough frames captured ({n_frames}). Record at least 1 second of motion.")
 
@@ -835,6 +860,7 @@ class PhysicsProportionsCalibrator:
                 prior_valid_mask=int(priorValidMask),
                 prior_r_right_old=priorRRightOld,
                 prior_has_mnt=priorHasMnt,
+                polarity_binding_snapshot=snap_out,
             )
 
     def solveFromCanonicalArrays(
@@ -875,6 +901,9 @@ class PhysicsProportionsCalibrator:
         priorValidMask: int = 0,
         priorRRightOld: Optional[np.ndarray] = None,
         priorHasMnt: Optional[np.ndarray] = None,
+        priorPolarityO24Idx: Optional[np.ndarray] = None,
+        priorPolarityQuarantined: Optional[np.ndarray] = None,
+        polarityBindingSnapshot: Optional[PolarityBindingSnapshot] = None,
     ) -> CalibrationProposal:
         with self._lock:
             n = int(nFrames)
@@ -926,6 +955,8 @@ class PhysicsProportionsCalibrator:
                 is_imu=imu_b,
                 has_acceleration=acc_b,
                 quat_order="wxyz",
+                prior_polarity_o24_idx=None if priorPolarityO24Idx is None else np.asarray(priorPolarityO24Idx, dtype=np.int32),
+                prior_polarity_quarantined=None if priorPolarityQuarantined is None else np.asarray(priorPolarityQuarantined, dtype=np.bool_),
             )
             return self._solve_from_capture_input(
                 n_frames=n,
@@ -944,6 +975,7 @@ class PhysicsProportionsCalibrator:
                 prior_valid_mask=int(priorValidMask),
                 prior_r_right_old=priorRRightOld,
                 prior_has_mnt=priorHasMnt,
+                polarity_binding_snapshot=polarityBindingSnapshot,
             )
 
     def _solve_from_capture_input(
@@ -965,6 +997,7 @@ class PhysicsProportionsCalibrator:
         prior_valid_mask: int = 0,
         prior_r_right_old: Optional[np.ndarray] = None,
         prior_has_mnt: Optional[np.ndarray] = None,
+        polarity_binding_snapshot: Optional[PolarityBindingSnapshot] = None,
     ) -> CalibrationProposal:
         from shark_py.shark.calib_mounting import (
             ContinuousMountingCalibrator,
@@ -1207,6 +1240,7 @@ class PhysicsProportionsCalibrator:
                 accelPolarityO24Idx=np.array(res.accel_polarity_o24_idx[: self.MAX_SLOTS], dtype=np.int32, copy=True),
                 accelPolarityFaultMask=int(getattr(res, "accel_polarity_fault_mask", 0)),
                 accelPolarityEvaluatedMask=int(getattr(res, "accel_polarity_evaluated_mask", 0)),
+                polarityBindingSnapshot=polarity_binding_snapshot,
             )
 
             bone_gamma_map = {self.BONE_KEYS_13[j]: float(res.bone_gamma[j]) for j in range(NUM_BONES)}
@@ -1289,6 +1323,7 @@ class PhysicsProportionsCalibrator:
                 accelPolarityO24Idx=np.array(res.accel_polarity_o24_idx[: self.MAX_SLOTS], dtype=np.int32, copy=True),
                 accelPolarityFaultMask=int(getattr(res, "accel_polarity_fault_mask", 0)),
                 accelPolarityEvaluatedMask=int(getattr(res, "accel_polarity_evaluated_mask", 0)),
+                polarityBindingSnapshot=polarity_binding_snapshot,
             )
             self._pendingMountingOutcome = mount_outcome
             self._lastMountOutcomeForMerge = mount_outcome
@@ -1411,6 +1446,18 @@ class PhysicsProportionsCalibrator:
             return 0
 
     get_last_accel_polarity_evaluated_mask = getLastAccelPolarityEvaluatedMask
+
+    def getLastPolarityBindingSnapshot(self) -> Optional[PolarityBindingSnapshot]:
+        with self._lock:
+            if self._pendingMountingOutcome is not None:
+                snap = getattr(self._pendingMountingOutcome, "polarityBindingSnapshot", None)
+                if snap is not None:
+                    return snap
+            if self.lastProposal is not None:
+                return getattr(self.lastProposal, "polarityBindingSnapshot", None)
+            return None
+
+    get_last_polarity_binding_snapshot = getLastPolarityBindingSnapshot
 
     def getLastMountingOutcomeForMerge(self) -> Any:
         with self._lock:

@@ -22,7 +22,13 @@ from numba import njit
 from shark_py.shark.blind_tracker_auto_id import defaultApplySwapsForCandidates
 from shark_py.shark.calib_unified_types import MAX_BODY_SLOTS, TOTAL_EDGE_SLOTS
 from shark_py.shark.ik_capture_buffer import IkCaptureBuffer, IkSkeletonCaptureHelper
-from shark_py.shark.calib_unified_types import is_physical_body_imu_base as _is_physical_body_imu_base
+from shark_py.shark.calib_unified_types import (
+    PolarityBindingSnapshot,
+    is_physical_body_imu_base as _is_physical_body_imu_base,
+    make_empty_polarity_snapshot,
+    revalidate_polarity_snapshot_in_place,
+    snapshot_prior_polarity,
+)
 from shark_py.shark.ik_math import RAD_TO_DEG, is_finite_quat, is_finite_xyz
 from shark_py.slimevr.human_skeleton import HumanSkeleton, SkeletonConfigOffsets
 from shark_py.slimevr.math_quat import qto_mat3_s
@@ -342,9 +348,10 @@ class FirstTimeSetupCalibrator:
         self._pending_arms_mode: ArmsResetModes = ArmsResetModes.BACK
         self._last_summary: Optional[SetupSummaryView] = None
         self._last_error: Optional[str] = None
-        self._last_applied_polarity: Optional[tuple[np.ndarray, int, int, np.ndarray, bool]] = None
+        self._polarity_snapshot: Optional[PolarityBindingSnapshot] = None
+        self._last_applied_polarity: Optional[tuple[np.ndarray, int, int, np.ndarray, bool, Optional[PolarityBindingSnapshot]]] = None
 
-    def get_last_applied_polarity_handoff(self) -> Optional[tuple[np.ndarray, int, int, np.ndarray, bool]]:
+    def get_last_applied_polarity_handoff(self) -> Optional[tuple[np.ndarray, int, int, np.ndarray, bool, Optional[PolarityBindingSnapshot]]]:
         with self._lock:
             return self._last_applied_polarity
 
@@ -366,6 +373,7 @@ class FirstTimeSetupCalibrator:
         self._pending_initial_canon_slots = np.empty(0, dtype=np.int32)
         self._pending_predicted_slots = np.empty(0, dtype=np.int32)
         self._pending_raw_slot_for_canonical = np.empty(0, dtype=np.int32)
+        self._polarity_snapshot = None
         self._snapshot_pool = []
 
     def _scan_physical_imus(
@@ -424,6 +432,7 @@ class FirstTimeSetupCalibrator:
             self._k_total = len(trs)
             self._captured_trackers = trs
             self._initial_slots = np.asarray(sls, dtype=np.int32)
+            self._polarity_snapshot = snapshot_prior_polarity(trs)
             self._snapshot_pool = pool
             pt = getattr(skeleton, "pos_trackers", None)
             arm_m = next((getattr(tr, "arms_reset_mode", None) for tr in ((pt[15], pt[16]) if pt is not None else ()) if tr is not None), None)
@@ -794,12 +803,24 @@ class FirstTimeSetupCalibrator:
                     rolesSwappedToCanonical=roles_swapped_to_can,
                 ):
                     if eff_o24 is not None:
+                        handoff_snap: Optional[PolarityBindingSnapshot] = None
+                        if self._polarity_snapshot is not None:
+                            handoff_snap = make_empty_polarity_snapshot(MAX_BODY_SLOTS)
+                            for bi in range(min(len(self._polarity_snapshot.trackers), target.size)):
+                                dst_s = int(target[bi])
+                                if 0 <= dst_s < MAX_BODY_SLOTS:
+                                    handoff_snap.trackers[dst_s] = self._polarity_snapshot.trackers[bi]
+                                    handoff_snap.hw_gen[dst_s] = self._polarity_snapshot.hw_gen[bi]
+                                    handoff_snap.proto_ver[dst_s] = self._polarity_snapshot.proto_ver[bi]
+                                    handoff_snap.prior_o24_ik_math[dst_s] = self._polarity_snapshot.prior_o24_ik_math[bi]
+                                    handoff_snap.prior_confirmed_quar[dst_s] = self._polarity_snapshot.prior_confirmed_quar[bi]
                         self._last_applied_polarity = (
                             np.array(eff_o24, dtype=np.int32, copy=True),
                             eff_q_mask,
                             eff_eval_mask,
                             eff_raw_map,
                             bool(roles_swapped_to_can),
+                            handoff_snap,
                         )
                     _ocall(trackerPositionEstimator, "set_nominal_priors_from_skeleton", "setNominalPriorsFromSkeleton", skeleton)
                     if applyMounting and eff_prop.mountingAvailable:
@@ -1228,6 +1249,13 @@ class FirstTimeSetupCalibrator:
         if release_after:
             self._release_frames()
 
+        prior_o24: Optional[np.ndarray] = None
+        prior_quar: Optional[np.ndarray] = None
+        if self._polarity_snapshot is not None:
+            revalidate_polarity_snapshot_in_place(self._polarity_snapshot, self._captured_trackers)
+            prior_o24 = self._polarity_snapshot.prior_o24_ik_math.copy()
+            prior_quar = self._polarity_snapshot.prior_confirmed_quar.copy()
+
         return pcal.solveFromCanonicalArrays(
             nFrames=n,
             tSec=t_s,
@@ -1265,6 +1293,9 @@ class FirstTimeSetupCalibrator:
             priorValidMask=int(prior_valid_mask),
             priorRRightOld=prior_r_right_old,
             priorHasMnt=prior_has_mnt,
+            priorPolarityO24Idx=prior_o24,
+            priorPolarityQuarantined=prior_quar,
+            polarityBindingSnapshot=self._polarity_snapshot,
         )
 
     _UNSET: Any = object()

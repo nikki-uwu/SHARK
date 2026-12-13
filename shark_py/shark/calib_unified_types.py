@@ -68,6 +68,8 @@ import numpy as np
 from numba import njit
 
 from shark_py.shark.ik_math import (
+    O24_COUNT,
+    ik_defaults_o24_to_ik_math_o24,
     mat3_mul,
     mat3_mul_trans_a,
     mat3_mul_trans_b,
@@ -794,6 +796,107 @@ class StandAnchorInput:
 
 
 @dataclass(slots=True)
+class PolarityBindingSnapshot:
+    """Frozen physical-tracker & hardware-generation snapshot for calibration handoff."""
+
+    trackers: list[Any]
+    hw_gen: np.ndarray  # (K,) int64
+    proto_ver: np.ndarray  # (K,) int32
+    prior_o24_ik_math: np.ndarray  # (K,) int32 (ik_math O_24 ordering)
+    prior_confirmed_quar: np.ndarray  # (K,) bool
+
+
+def tracker_protocol_version(tr: Any) -> int:
+    if tr is None:
+        return -1
+    pv = getattr(getattr(tr, "device", None), "protocolVersion", -1)
+    return pv if (isinstance(pv, int) and not isinstance(pv, bool)) else -1
+
+
+def _is_physical_imu_accel_tracker(tr: Any) -> bool:
+    if tr is None:
+        return False
+    return (
+        bool(getattr(tr, "is_imu", False))
+        and bool(getattr(tr, "has_acc", False))
+        and (not bool(getattr(tr, "is_external_6dof", False)))
+        and (not bool(getattr(tr, "is_internal", False)))
+        and (not bool(getattr(tr, "is_hmd", False)))
+        and (not bool(getattr(tr, "is_computed", False)))
+    )
+
+
+def make_empty_polarity_snapshot(k_slots: int) -> PolarityBindingSnapshot:
+    k = max(0, int(k_slots))
+    return PolarityBindingSnapshot(
+        trackers=[None] * k,
+        hw_gen=np.full(k, -1, dtype=np.int64),
+        proto_ver=np.full(k, -1, dtype=np.int32),
+        prior_o24_ik_math=np.zeros(k, dtype=np.int32),
+        prior_confirmed_quar=np.zeros(k, dtype=np.bool_),
+    )
+
+
+def record_polarity_snapshot_slot(snap: PolarityBindingSnapshot, bi: int, tr: Any) -> None:
+    if bi < 0 or bi >= len(snap.trackers):
+        return
+    if tr is None or (not _is_physical_imu_accel_tracker(tr)):
+        return
+    prev_tr = snap.trackers[bi]
+    if prev_tr is None:
+        g0 = int(getattr(tr, "accel_polarity_hw_gen", 0))
+        pv = tracker_protocol_version(tr)
+        quar = bool(getattr(tr, "accel_polarity_confirmed_quarantine", False))
+        trusted = bool(getattr(tr, "accel_polarity_trusted", True))
+        raw_op = int(getattr(tr, "accel_polarity_op", 0))
+        op_m = ik_defaults_o24_to_ik_math_o24(raw_op) if ((not quar) and trusted and 1 <= raw_op < O24_COUNT) else 0
+        g1 = int(getattr(tr, "accel_polarity_hw_gen", 0))
+        if g1 != g0:
+            g0 = g1
+            pv = tracker_protocol_version(tr)
+            quar = False
+            op_m = 0
+        snap.trackers[bi] = tr
+        snap.hw_gen[bi] = g0
+        snap.proto_ver[bi] = pv
+        snap.prior_o24_ik_math[bi] = op_m
+        snap.prior_confirmed_quar[bi] = quar
+    elif (
+        prev_tr is not tr
+        or int(getattr(tr, "accel_polarity_hw_gen", 0)) != int(snap.hw_gen[bi])
+        or tracker_protocol_version(tr) != int(snap.proto_ver[bi])
+    ):
+        snap.prior_o24_ik_math[bi] = 0
+        snap.prior_confirmed_quar[bi] = False
+
+
+def snapshot_prior_polarity(trackers: Any) -> PolarityBindingSnapshot:
+    tr_list = list(trackers)
+    snap = make_empty_polarity_snapshot(len(tr_list))
+    for bi, tr in enumerate(tr_list):
+        record_polarity_snapshot_slot(snap, bi, tr)
+    return snap
+
+
+def revalidate_polarity_snapshot_in_place(
+    snap: PolarityBindingSnapshot,
+    current_trackers: Any = None,
+) -> None:
+    cur_list = None if current_trackers is None else list(current_trackers)
+    for bi, snap_tr in enumerate(snap.trackers):
+        if snap_tr is None:
+            continue
+        cur_tr = snap_tr if (cur_list is None or bi >= len(cur_list)) else cur_list[bi]
+        if (
+            cur_tr is not snap_tr
+            or int(getattr(cur_tr, "accel_polarity_hw_gen", 0)) != int(snap.hw_gen[bi])
+            or tracker_protocol_version(cur_tr) != int(snap.proto_ver[bi])
+        ):
+            snap.prior_o24_ik_math[bi] = 0
+            snap.prior_confirmed_quar[bi] = False
+
+
+@dataclass(slots=True)
 class CaptureInput:
     """Raw calibration capture input passed into UnifiedCalibrationSolver.
 
@@ -831,6 +934,8 @@ class CaptureInput:
     tracker_world_pos: np.ndarray | None = None  # (n_frames, k_slots, 3) float64
     has_tracker_world_pos: np.ndarray | None = None  # (k_slots,) bool
     quat_order: str = "wxyz"
+    prior_polarity_o24_idx: np.ndarray | None = None  # (k_slots,) int32 (ik_math O_24 ordering)
+    prior_polarity_quarantined: np.ndarray | None = None  # (k_slots,) bool
 
 
 @dataclass(slots=True)
@@ -981,6 +1086,12 @@ class PreprocessedCapture:
     )
     splice_break_times: np.ndarray = field(
         default_factory=lambda: np.empty(0, dtype=np.float64)
+    )
+    prior_polarity_o24_idx: np.ndarray = field(
+        default_factory=lambda: np.zeros(MAX_BODY_SLOTS, dtype=np.int32)
+    )
+    prior_polarity_quarantined: np.ndarray = field(
+        default_factory=lambda: np.zeros(MAX_BODY_SLOTS, dtype=np.bool_)
     )
 
     def release(self) -> None:

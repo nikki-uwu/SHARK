@@ -59,6 +59,7 @@ F3_USES_SLEEP: int = 1 << 2
 F3_HAS_RST_APPLIED: int = 1 << 3
 F3_MAG_ENABLED: int = 1 << 4
 F3_PRESENT: int = 1 << 5
+F3_POL_CONFIRMED_QUAR: int = 1 << 6
 
 # Proper octahedral rotation group O_24 (IkDefaults.kt L56-123)
 O24_COUNT: int = 24
@@ -921,7 +922,7 @@ def _set_flag_bit(arr: np.ndarray, slot: int, bit: int, val: bool) -> None:
 class Tracker:
     """Thin slot-backed facade over TrackerSoA delegating hot math to @njit(nogil=True) kernels."""
     __slots__ = (
-        "_soa", "_slot", "name", "stay_aligned",
+        "_soa", "_slot", "name", "stay_aligned", "_pol_hw_gen",
         "_v_rot", "_v_phys_rot", "_v_raw_rot", "_v_acc", "_v_pos", "_v_vel",
         "_v_mount_fix", "_v_tpose_fix", "_v_yaw_fix", "_v_gyro_fix",
         "_v_constraint_fix", "_v_world_fix", "_v_attach_fix", "_v_left_fix",
@@ -955,6 +956,7 @@ class Tracker:
         reset_counter: int = 0,
         accel_polarity_op: int = 0,
         accel_polarity_trusted: bool = True,
+        accel_polarity_confirmed_quarantine: bool = False,
         arms_reset_mode: ArmsResetModes = ArmsResetModes.BACK,
         reset_hmd_pitch: bool = False,
         data_type: TrackerDataType = TrackerDataType.ROTATION,
@@ -969,6 +971,7 @@ class Tracker:
     ) -> None:
         self.name: str = str(name)
         self.stay_aligned: Optional[object] = stay_aligned
+        self._pol_hw_gen: int = 0
         self._soa: TrackerSoA = make_tracker_soa(1) if soa is None else soa
         self._slot: int = int(slot)
         self._refresh_views()
@@ -1007,6 +1010,7 @@ class Tracker:
             | (F3_USES_SLEEP if uses_sleep else 0)
             | (F3_HAS_RST_APPLIED if has_reset_applied else 0)
             | F3_PRESENT
+            | (F3_POL_CONFIRMED_QUAR if accel_polarity_confirmed_quarantine else 0)
         )
         soa_ref = self._soa
         soa_ref.tid[s] = int(id)
@@ -1258,6 +1262,12 @@ class Tracker:
     @mag_enabled.setter
     def mag_enabled(self, v: bool) -> None: _set_flag_bit(self._soa.flags3, self._slot, F3_MAG_ENABLED, bool(v))
     @property
+    def accel_polarity_confirmed_quarantine(self) -> bool: return (int(self._soa.flags3[self._slot]) & F3_POL_CONFIRMED_QUAR) != 0
+    @accel_polarity_confirmed_quarantine.setter
+    def accel_polarity_confirmed_quarantine(self, v: bool) -> None: _set_flag_bit(self._soa.flags3, self._slot, F3_POL_CONFIRMED_QUAR, bool(v))
+    @property
+    def accel_polarity_hw_gen(self) -> int: return int(self._pol_hw_gen)
+    @property
     def sa_yaw_rad(self) -> float: return float(self._soa.sa_yaw_rad[self._slot])
     @sa_yaw_rad.setter
     def sa_yaw_rad(self, v: float) -> None: self._soa.sa_yaw_rad[self._slot] = float(v)
@@ -1437,6 +1447,8 @@ class Tracker:
     def reset_accel_polarity(self) -> None:
         self._soa.pol_op[self._slot] = np.int8(0)
         _set_flag_bit(self._soa.flags, self._slot, F_POL_OK, True)
+        _set_flag_bit(self._soa.flags3, self._slot, F3_POL_CONFIRMED_QUAR, False)
+        self._pol_hw_gen += 1
 
 
 def get_tracker_for_skeleton(trackers: Iterable[Tracker], position: TrackerPosition) -> Optional[Tracker]:

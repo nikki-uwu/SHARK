@@ -890,6 +890,23 @@ def preprocess_capture(cap: CaptureInput, cfg: SolveConfig) -> PreprocessedCaptu
             if 0 <= bi < am_arr.size:
                 arms_modes_out[k_i] = int(am_arr[bi])
 
+    prior_pol_o24 = np.zeros(MAX_BODY_SLOTS, dtype=np.int32)
+    prior_pol_quar = np.zeros(MAX_BODY_SLOTS, dtype=np.bool_)
+    prior_o24_in = None if cap.prior_polarity_o24_idx is None else np.asarray(cap.prior_polarity_o24_idx, dtype=np.int32).ravel()
+    prior_quar_in = None if cap.prior_polarity_quarantined is None else np.asarray(cap.prior_polarity_quarantined, dtype=np.bool_).ravel()
+    if prior_o24_in is not None or prior_quar_in is not None:
+        for k in active_slots:
+            k_i = int(k)
+            if not (slot_is_imu[k_i] and slot_has_accel[k_i]):
+                continue
+            bi = int(raw_idx_for_slot[k_i])
+            if bi < 0:
+                continue
+            q_flag = bool(prior_quar_in[bi]) if (prior_quar_in is not None and bi < prior_quar_in.size) else False
+            prior_pol_quar[k_i] = q_flag
+            raw_op = 0 if q_flag else (int(prior_o24_in[bi]) if (prior_o24_in is not None and bi < prior_o24_in.size) else 0)
+            prior_pol_o24[k_i] = raw_op if 1 <= raw_op < O24_COUNT else 0
+
     return PreprocessedCapture(
         fs=fs_work,
         dt=dt,
@@ -921,6 +938,8 @@ def preprocess_capture(cap: CaptureInput, cfg: SolveConfig) -> PreprocessedCaptu
         tracker_pos_opt=tracker_pos_opt,
         arms_reset_modes=arms_modes_out,
         splice_break_times=splice_break_times,
+        prior_polarity_o24_idx=prior_pol_o24,
+        prior_polarity_quarantined=prior_pol_quar,
     )
 
 
@@ -1282,6 +1301,30 @@ def _o24_prescreen(ac_all: np.ndarray, ar: np.ndarray) -> np.ndarray:
     return _seq_sum_axis(dx * dx + dy * dy + dz * dz, axis=1) * (1.0 / float(ar.shape[0]))
 
 
+def _apply_o24_to_slot_stream_in_place(
+    proc: PreprocessedCapture,
+    k: int,
+    o24_op: int,
+    a_sel_k: np.ndarray | None = None,
+    r_sel_k: np.ndarray | None = None,
+    sel: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Apply proper O_24 op in-place to proc.a_filt[k] (R * M_o * R^T * a_full) once."""
+    a_full = proc.a_filt[k]
+    q_full = proc.q_filt[k]
+    if a_full is None or q_full is None:
+        return None
+    r_full = quats_to_mats(q_full)
+    a_pcb_full = _mtv_batch(r_full, a_full)
+    a_rot_full = _mv_batch(_O24_MATS_3X3[o24_op][None, :, :], a_pcb_full)
+    a_full[:, :] = _mv_batch(r_full, a_rot_full)
+    if a_sel_k is not None and r_sel_k is not None and sel is not None:
+        a_sel_k[:, :] = a_full[sel, :]
+        apk, _ = _o24_pcb_and_rms(r_sel_k, a_sel_k)
+        return apk
+    return None
+
+
 def detect_and_handle_accel_polarity(
     proc: PreprocessedCapture,
     mode: str = "auto",
@@ -1290,21 +1333,57 @@ def detect_and_handle_accel_polarity(
     """Stage 0B: O_24 accel polarity verification via iterative sparse peeling (UCS:2257-2561)."""
     o24_idx = np.zeros(MAX_BODY_SLOTS, dtype=np.int32)
     quarantined = np.zeros(MAX_BODY_SLOTS, dtype=np.bool_)
+    decided_identity = np.zeros(MAX_BODY_SLOTS, dtype=np.bool_)
     faults: list[AccelPolarityFault] = []
     imu_accel_slots = [
         int(k)
         for k in proc.active_slots
         if proc.slot_is_imu[int(k)] and proc.slot_has_accel[int(k)] and proc.a_filt[int(k)] is not None
     ]
-    if mode == "off" or len(imu_accel_slots) < 2:
-        return Stage0PolarityResult(o24_idx, faults, quarantined, 0)
+    if mode == "off":
+        return Stage0PolarityResult(o24_idx, faults, quarantined, 0, 0)
+
+    unresolved = list(imu_accel_slots)
+    fault_mask = 0
+    evaluated_mask = 0
+
+    def _finalize_unpeeled_slots_and_surviving_priors() -> None:
+        nonlocal fault_mask, evaluated_mask
+        for k in unresolved:
+            if decided_identity[k]:
+                o24_idx[k] = O24_IDX_IDENTITY
+                quarantined[k] = False
+                evaluated_mask |= 1 << k
+            else:
+                prior_quar = bool(proc.prior_polarity_quarantined[k])
+                p_op = int(proc.prior_polarity_o24_idx[k])
+                if prior_quar:
+                    o24_idx[k] = O24_IDX_IDENTITY
+                    quarantined[k] = True
+                    fault_mask |= 1 << k
+                elif 1 <= p_op < O24_COUNT:
+                    o24_idx[k] = p_op
+                    fault_mask |= 1 << k
+                    if mode == "auto":
+                        _apply_o24_to_slot_stream_in_place(proc, k, p_op)
+                        quarantined[k] = False
+                    else:
+                        quarantined[k] = True
+                else:
+                    o24_idx[k] = O24_IDX_IDENTITY
+                    quarantined[k] = False
+
+    if len(imu_accel_slots) < 2:
+        _finalize_unpeeled_slots_and_surviving_priors()
+        return Stage0PolarityResult(o24_idx, faults, quarantined, fault_mask, evaluated_mask)
 
     a_stack = np.stack([proc.a_filt[k] for k in imu_accel_slots], axis=0)
     exc = _o24_exc_scores(a_stack, proc.hmd_acc)
     sel = select_excited_indices(exc, thresh=0.35, min_count=30, max_count=220, fallback_top=120)
     m = int(sel.size)
     if m < 10:
-        return Stage0PolarityResult(o24_idx, faults, quarantined, 0)
+        _finalize_unpeeled_slots_and_surviving_priors()
+        return Stage0PolarityResult(o24_idx, faults, quarantined, fault_mask, evaluated_mask)
 
     r_hmd_sel = np.empty((m, 9), dtype=np.float64)
     k_hmd_sel = np.empty((m, 9), dtype=np.float64)
@@ -1328,12 +1407,9 @@ def detect_and_handle_accel_polarity(
         a_sel[k] = ak
         a_pcb_sel[k] = apk
 
-    unresolved = list(imu_accel_slots)
     valid_refs = set(imu_accel_slots)
     princ180 = (O24_IDX_RX180, O24_IDX_RY180, O24_IDX_RZ180)
     imp_core = (O24_IDX_IDENTITY, O24_IDX_RX180, O24_IDX_RY180, O24_IDX_RZ180)
-    fault_mask = 0
-    evaluated_mask = 0
 
     def _vert_corr(ay1: np.ndarray, ay2: np.ndarray) -> float:
         d1 = float(np.dot(ay1, ay1))
@@ -1341,7 +1417,7 @@ def detect_and_handle_accel_polarity(
         return float(np.dot(ay1, ay2)) / math.sqrt(d1 * d2) if (d1 > 1e-12 and d2 > 1e-12) else 0.0
 
     def score_slot(k: int) -> tuple[int, int, list[tuple[float, float, float]], int] | None:
-        nonlocal evaluated_mask
+        decided_identity[k] = False
         if rms_a[k] < 0.16:
             return None
         rk = r_sel[k]
@@ -1349,6 +1425,9 @@ def detect_and_handle_accel_polarity(
         kk = k_sel[k]
         ak = a_sel[k]
         assert rk is not None and apk is not None and kk is not None and ak is not None
+        prior_op = int(proc.prior_polarity_o24_idx[k])
+        prior_quar = bool(proc.prior_polarity_quarantined[k])
+        has_prior_op = (1 <= prior_op < O24_COUNT) and (not prior_quar)
         var_k = float(np.sum(ak * ak)) / float(m) + 1e-6
         ac_all = _o24_transform_all(rk, apk)
         neg_ac_all = -ac_all
@@ -1366,6 +1445,9 @@ def detect_and_handle_accel_polarity(
         votes_by_o: dict[int, list[tuple[float, float, float]]] = {}
         strong_id_agree = 0
         max_strong_id_r2 = 0.0
+        aff_id_agree = 0
+        max_aff_id_r2 = 0.0
+        total_fault_votes = 0
         ref_eval_count = 0
         for ri in range(len(ref_as)):
             _maybe_yield(pacer)
@@ -1389,12 +1471,18 @@ def detect_and_handle_accel_polarity(
                 if p_op not in seen:
                     seen.add(p_op)
                     top_cands.append(p_op)
+            if has_prior_op and prior_op not in seen:
+                seen.add(prior_op)
+                top_cands.append(prior_op)
             best_o = O24_IDX_IDENTITY
             best_e = e_i
+            e_prior = 1e30
             for o in top_cands:
                 if o == O24_IDX_IDENTITY:
                     continue
                 e_o, _, _, _ = pair_accel_fit_fast(ac_all[o], kk, ar, kr, m, n_yaw=12, ridge=0.05, u_cap=0.45)
+                if has_prior_op and o == prior_op:
+                    e_prior = e_o
                 if e_o < best_e:
                     best_e = e_o
                     best_o = o
@@ -1443,14 +1531,29 @@ def detect_and_handle_accel_polarity(
 
             if imp_beats_proper:
                 votes_by_o.setdefault(-(best_imp_o + 1), []).append((ratio_imp, r2_imp, vc_imp))
+                total_fault_votes += 1
             elif best_o != O24_IDX_IDENTITY and ratio < 0.55 and r2_b > 0.25:
                 votes_by_o.setdefault(best_o, []).append((ratio, r2_b, vc_proper))
+                total_fault_votes += 1
             elif r2_i_both > 0.65 and ratio >= 0.80:
                 strong_id_agree += 1
                 if r2_i_both > max_strong_id_r2:
                     max_strong_id_r2 = r2_i_both
-        if ref_eval_count > 0:
-            evaluated_mask |= 1 << k
+                if ratio_imp >= 0.80:
+                    prior_beaten = True
+                    if has_prior_op and not (e_i < 0.55 * e_prior):
+                        prior_beaten = False
+                    if prior_quar and not (e_i < 0.70 * best_imp_e):
+                        prior_beaten = False
+                    if prior_beaten:
+                        aff_id_agree += 1
+                        if r2_i_both > max_aff_id_r2:
+                            max_aff_id_r2 = r2_i_both
+
+        decided_identity[k] = (
+            (aff_id_agree >= 2 and aff_id_agree > total_fault_votes)
+            or (ref_eval_count == 1 and aff_id_agree == 1 and total_fault_votes == 0 and max_aff_id_r2 >= 0.75)
+        )
 
         if not votes_by_o:
             return None
@@ -1497,6 +1600,7 @@ def detect_and_handle_accel_polarity(
         mean_vert = sum(v[2] for v in vlist) / float(len(vlist))
         unresolved.remove(k)
         fault_mask |= 1 << k
+        evaluated_mask |= 1 << k
 
         if best_o < 0:
             # Improper det = -1 reflection cannot be fixed by SO(3): quarantine strictly
@@ -1528,22 +1632,12 @@ def detect_and_handle_accel_polarity(
         )
 
         if mode == "auto" and max_r2 >= 0.42:
-            a_full = proc.a_filt[k]
-            q_full = proc.q_filt[k]
-            assert a_full is not None and q_full is not None
-            r_full = quats_to_mats(q_full)
-            a_pcb_full = _mtv_batch(r_full, a_full)
-            a_rot_full = _mv_batch(_O24_MATS_3X3[best_o][None, :, :], a_pcb_full)
-            a_full[:, :] = _mv_batch(r_full, a_rot_full)
-            ak = a_sel[k]
-            rk = r_sel[k]
-            assert ak is not None and rk is not None
-            ak[:, :] = a_full[sel, :]
-            a_pcb_sel[k], _ = _o24_pcb_and_rms(rk, ak)
+            a_pcb_sel[k] = _apply_o24_to_slot_stream_in_place(proc, k, best_o, a_sel[k], r_sel[k], sel)
         else:
             valid_refs.discard(k)
             quarantined[k] = True
 
+    _finalize_unpeeled_slots_and_surviving_priors()
     return Stage0PolarityResult(o24_idx, faults, quarantined, fault_mask, evaluated_mask)
 
 
@@ -2631,6 +2725,8 @@ def apply_role_permutation_in_place(
     orig_has_acc = proc.slot_has_accel.copy()
     orig_raw_idx = proc.raw_idx_for_slot.copy()
     orig_arms_modes = proc.arms_reset_modes.copy()
+    orig_prior_o24 = proc.prior_polarity_o24_idx.copy()
+    orig_prior_quar = proc.prior_polarity_quarantined.copy()
     orig_r0 = stand.r_raw0.copy()
     orig_quar = pol.quarantined_for_solver.copy()
     orig_o24 = pol.o24_idx.copy()
@@ -2653,6 +2749,8 @@ def apply_role_permutation_in_place(
         proc.slot_has_accel[ci] = orig_has_acc[r]
         proc.raw_idx_for_slot[ci] = orig_raw_idx[r]
         proc.arms_reset_modes[ci] = orig_arms_modes[r]
+        proc.prior_polarity_o24_idx[ci] = orig_prior_o24[r]
+        proc.prior_polarity_quarantined[ci] = orig_prior_quar[r]
         stand.r_raw0[ci] = orig_r0[r]
         pol.quarantined_for_solver[ci] = orig_quar[r]
         pol.o24_idx[ci] = orig_o24[r]

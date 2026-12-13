@@ -54,6 +54,7 @@ from shark_py.shark.calib_unified_types import (
     TOTAL_EDGE_SLOTS,
     AccelPolarityDiagnostic,
     CaptureInput,
+    PolarityBindingSnapshot,
     ProportionsStatus,
     SolveConfig,
     SolveResult,
@@ -62,7 +63,10 @@ from shark_py.shark.calib_unified_types import (
     StrapPriorFitReport,
     build_fallback_result,
     is_physical_body_imu_base as _is_physical_body_imu_base,
+    make_empty_polarity_snapshot,
     max_physical_drift_rad,
+    record_polarity_snapshot_slot,
+    revalidate_polarity_snapshot_in_place,
 )
 from shark_py.shark.otpe import ALL_EDGES, EDGE_CHILD, EDGE_PARENT, _valid_geom
 from shark_py.shark.ik_capture_buffer import IkCaptureBuffer, IkSkeletonCaptureHelper
@@ -421,6 +425,7 @@ class SolveOutcome:
     accelPolarityO24Idx: Optional[np.ndarray] = None
     accelPolarityFaultMask: int = 0
     accelPolarityEvaluatedMask: int = 0
+    polarityBindingSnapshot: Optional[PolarityBindingSnapshot] = None
 
     @property
     def stand_locked(self) -> bool: return self.standLocked
@@ -454,6 +459,8 @@ class SolveOutcome:
     def accel_polarity_fault_mask(self) -> int: return self.accelPolarityFaultMask
     @property
     def accel_polarity_evaluated_mask(self) -> int: return self.accelPolarityEvaluatedMask
+    @property
+    def polarity_binding_snapshot(self) -> Optional[PolarityBindingSnapshot]: return self.polarityBindingSnapshot
     @property
     def mount_sigma_deg(self) -> Optional[np.ndarray]: return self.mountSigmaDeg
     @property
@@ -1191,6 +1198,7 @@ class ContinuousMountingCalibrator:
         has_splice_breaks: bool = False,
         strap_fit_report: Optional[StrapPriorFitReport] = None,
         torso_yaw_travel_deg: float = 0.0,
+        polarity_binding_snapshot: Optional[PolarityBindingSnapshot] = None,
     ) -> SolveOutcome:
         if not res.solved:
             return cls._invalid_outcome(
@@ -1463,6 +1471,7 @@ class ContinuousMountingCalibrator:
             accelPolarityO24Idx=np.array(res.accel_polarity_o24_idx[: cls.MAX_SLOTS], dtype=np.int32, copy=True),
             accelPolarityFaultMask=int(getattr(res, "accel_polarity_fault_mask", 0)),
             accelPolarityEvaluatedMask=int(getattr(res, "accel_polarity_evaluated_mask", 0)),
+            polarityBindingSnapshot=polarity_binding_snapshot,
         )
 
     @staticmethod
@@ -1698,6 +1707,7 @@ class ContinuousMountingCalibrator:
         self._last_out: Optional[SolveOutcome] = None
         self._last_canon_out: Optional[SolveOutcome] = None
         self._last_apply_did_swap: bool = False
+        self._pol_snap: PolarityBindingSnapshot = make_empty_polarity_snapshot(self.MAX_SLOTS)
 
     state = property(lambda self: self._state)
     lastResult = property(lambda self: self._last_res)
@@ -1799,6 +1809,7 @@ class ContinuousMountingCalibrator:
             self._slot_is_imu.fill(True)
             self._slot_has_acc.fill(True)
             self._slot_allow_mount.fill(True)
+            self._pol_snap = make_empty_polarity_snapshot(self.MAX_SLOTS)
             self._cached_hand_off_y = 0.035
             self._cached_hand_off_z = 0.13
             self._helper.reset_timing()
@@ -1815,6 +1826,7 @@ class ContinuousMountingCalibrator:
             self._slot_is_imu.fill(True)
             self._slot_has_acc.fill(True)
             self._slot_allow_mount.fill(True)
+            self._pol_snap = make_empty_polarity_snapshot(self.MAX_SLOTS)
             self._helper.reset_timing()
             self._reset_live()
 
@@ -1899,6 +1911,7 @@ class ContinuousMountingCalibrator:
                         fmask |= 1 << k
                     q11[k] = tr.raw_rot
                     if has_acc_s:
+                        record_polarity_snapshot_slot(self._pol_snap, k, tr)
                         tr.get_reference_adjusted_accel(a11[k], apply_polarity=False)
 
             def _pack_hand(ht: Any, attr: str) -> tuple[int, np.ndarray, np.ndarray]:
@@ -2191,6 +2204,8 @@ class ContinuousMountingCalibrator:
         arms_copy: np.ndarray,
         imu_copy: np.ndarray,
         acc_copy: np.ndarray,
+        prior_o24_copy: Optional[np.ndarray] = None,
+        prior_quar_copy: Optional[np.ndarray] = None,
     ) -> Optional[CaptureInput]:
         b = self._cap
         n = int(b.count)
@@ -2234,6 +2249,8 @@ class ContinuousMountingCalibrator:
             is_imu=imu_copy,
             has_acceleration=acc_copy,
             quat_order="wxyz",
+            prior_polarity_o24_idx=prior_o24_copy,
+            prior_polarity_quarantined=prior_quar_copy,
         )
 
     def stopAndSolve(
@@ -2257,6 +2274,7 @@ class ContinuousMountingCalibrator:
         priorValidMask: int = 0,
         priorRRightOld: Optional[np.ndarray] = None,
         priorHasMnt: Optional[np.ndarray] = None,
+        currentTrackers: Optional[Sequence[Optional[Tracker]]] = None,
     ) -> SolveOutcome:
         with self._lock:
             if self._state == State.IDLE:
@@ -2277,8 +2295,15 @@ class ContinuousMountingCalibrator:
             mountable_copy = imu_copy & self._slot_allow_mount
             hand_off_y = self._cached_hand_off_y
             hand_off_z = self._cached_hand_off_z
+            pol_snap = self._pol_snap
+            revalidate_polarity_snapshot_in_place(pol_snap, currentTrackers)
+            has_snap = any(t is not None for t in pol_snap.trackers)
+            prior_o24_copy = pol_snap.prior_o24_ik_math.copy() if has_snap else None
+            prior_quar_copy = pol_snap.prior_confirmed_quar.copy() if has_snap else None
+            snap_out = pol_snap if has_snap else None
+            self._pol_snap = make_empty_polarity_snapshot(self.MAX_SLOTS)
 
-            cap_in = self._detach_capture_input(arms_copy, imu_copy, acc_copy)
+            cap_in = self._detach_capture_input(arms_copy, imu_copy, acc_copy, prior_o24_copy, prior_quar_copy)
             self._state = State.IDLE
             self._stand_locked = False
             self._last_elapsed = 0.0
@@ -2368,6 +2393,7 @@ class ContinuousMountingCalibrator:
                     has_splice_breaks=has_splice,
                     strap_fit_report=fit_report,
                     torso_yaw_travel_deg=torso_trav,
+                    polarity_binding_snapshot=snap_out,
                 )
                 self._last_res = out.result
                 self._last_out = out
@@ -2614,6 +2640,8 @@ class ContinuousMountingCalibrator:
                 hipsWidth=float(o[int(O.HIPS_WIDTH)]),
             )
             prior_st = self._detect_status_from_bones13(bones13_cur)
+            cur_t11: List[Optional[Tracker]] = [None] * self.MAX_SLOTS
+            self.fillSkeletonTrackers11(skeleton, cur_t11)
             out = self.stopAndSolve(
                 uNomPriors=u_nom,
                 usingLearnedU=using_learned_u,
@@ -2634,6 +2662,7 @@ class ContinuousMountingCalibrator:
                 priorValidMask=prior_valid_mask,
                 priorRRightOld=prior_r_right_old,
                 priorHasMnt=prior_has_mnt,
+                currentTrackers=cur_t11,
             )
             if not out.valid:
                 return out
