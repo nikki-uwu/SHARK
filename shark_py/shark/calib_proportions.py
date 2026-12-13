@@ -831,7 +831,8 @@ class PhysicsProportionsCalibrator:
             head_cnt = int(self.liveHeadTurnFrames)
             squat_cnt = int(self.liveSquatBendFrames)
             pol_snap = self._polSnap
-            cur_t11 = _skel_11_trackers(hpm)[1] if hasattr(hpm, "pos_trackers") else None
+            skel_ref = getattr(hpm, "skeleton", hpm)
+            cur_t11 = _skel_11_trackers(skel_ref)[1] if hasattr(skel_ref, "pos_trackers") else None
             revalidate_polarity_snapshot_in_place(pol_snap, cur_t11)
             has_snap = any(t is not None for t in pol_snap.trackers)
             prior_o24_copy = pol_snap.prior_o24_ik_math.copy() if has_snap else None

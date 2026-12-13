@@ -14,6 +14,9 @@ Tested invariants:
     build_state_layout and ContinuousMountingCalibrator.clampEndDriftRad (calm < 720 deg stays
     locked at 0.0; high-spin >= 720 deg unlocks regularized arm drift bounded by
     max_physical_drift_rad).
+  - Fix D2a (P3): Auto-Mount fixes k_sta = 1.0 (idx_arm_ksta == -1) while Proportions retains
+    free k_sta (idx_arm_ksta >= 0), and deep-squat R4 arm weighting follows exact smoothstep
+    sqrt_w_arms across chest tilts 0..75 deg.
 
 Tier: Tier 1 (parallel-safe, zero shared mutable state).
 Headroom budget: <= 1 CPU core, < 256 MB RAM.
@@ -535,13 +538,20 @@ def test_fix_b_req_bent_unsaturated_and_saturated_cap_parity() -> None:
     ctx_sat_low, x_sat_low = _make_arm_bent_ctx(160, 160, 6, 5)  # total=320, bent=11
     assert compute_arm_bent_elbow_ok(ctx_sat_low, x_sat_low) is False
 
+    # Saturated 1-arm capture: total=160 (160 + 0) -> cap_bent = 8 -> req_bent = min(8, max(8, 16)) = 8
+    ctx_one_pass, x_one_pass = _make_arm_bent_ctx(160, 0, 8, 0)  # total=160, bent=8
+    assert compute_arm_bent_elbow_ok(ctx_one_pass, x_one_pass) is True
+
+    ctx_one_fail, x_one_fail = _make_arm_bent_ctx(160, 0, 7, 0)  # total=160, bent=7
+    assert compute_arm_bent_elbow_ok(ctx_one_fail, x_one_fail) is False
+
 
 # ---------------------------------------------------------------------------
 # Fix C (P2): Torso cumulative world-Y travel gated < 60 s arm end-drift
 # ---------------------------------------------------------------------------
 
 
-def _make_minimal_layout_inputs():
+def _make_minimal_layout_inputs(ch_tilt_deg_per_ball: tuple[float, ...] | None = None):
     active = np.array(
         [SLOT_HIP, SLOT_WAIST, SLOT_CHEST, SLOT_L_TH, SLOT_R_TH, SLOT_L_SH, SLOT_R_SH, SLOT_L_UA, SLOT_R_UA],
         dtype=np.int32,
@@ -558,23 +568,29 @@ def _make_minimal_layout_inputs():
         psi_hmd0=0.0,
         r_raw0=np.tile(np.eye(3, dtype=np.float64).ravel(), (MAX_BODY_SLOTS, 1)),
     )
+    m = len(ch_tilt_deg_per_ball) if ch_tilt_deg_per_ball is not None else 20
+    rt_ch = np.zeros((m, 9), dtype=np.float64)
+    for i in range(m):
+        tilt_rad = (float(ch_tilt_deg_per_ball[i]) if ch_tilt_deg_per_ball is not None else 0.0) * DEG_TO_RAD
+        c, s = math.cos(tilt_rad), math.sin(tilt_rad)
+        rt_ch[i] = (1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c)
     arm_l = ArmCoresetData(
         side=0,
         sign=-1.0,
         slot=SLOT_L_UA,
-        m=20,
-        t_sec=np.linspace(0.0, 40.0, 20),
-        w=np.ones(20),
-        p_hmd=np.zeros((20, 3)),
-        r_hmd=np.tile(np.eye(3).ravel(), (20, 1)),
-        p_hand=np.zeros((20, 3)),
-        rt_ch=np.tile(np.eye(3).ravel(), (20, 1)),
-        rt_ua=np.tile(np.eye(3).ravel(), (20, 1)),
+        m=m,
+        t_sec=np.linspace(0.0, 40.0, m),
+        w=np.ones(m),
+        p_hmd=np.zeros((m, 3)),
+        r_hmd=np.tile(np.eye(3).ravel(), (m, 1)),
+        p_hand=np.zeros((m, 3)),
+        rt_ch=rt_ch,
+        rt_ua=np.tile(np.eye(3).ravel(), (m, 1)),
         has_rt_hip=False,
         rt_hip=None,
         has_rt_wa=False,
         rt_wa=None,
-        damper_gain=np.ones(20),
+        damper_gain=np.ones(m),
         uses_wrist_pos=False,
     )
     coresets = Stage2CoresetResult(
@@ -618,7 +634,7 @@ def _make_minimal_layout_inputs():
         walk_fwd_samples=0,
         squat_bend_frames=0,
         head_turn_frames=0,
-        total_arm_frames=20,
+        total_arm_frames=m,
         tilt_sign_cancelled=False,
     )
     cfg = SolveConfig(fixed_bone_lengths=True, initial_bone_lengths_m=DEFAULT_BONES13_M.copy())
@@ -660,3 +676,53 @@ def test_fix_c_short_capture_calm_locked_vs_high_spin_unlocked() -> None:
         d8 = 8.0 * DEG_TO_RAD
         assert abs(ContinuousMountingCalibrator.clampEndDriftRad(d8, SLOT_L_UA, 42.0, False, trav) - d8) < 1e-12
         assert abs(ContinuousMountingCalibrator.clampEndDriftRad(40.0 * DEG_TO_RAD, SLOT_R_UA, 42.0, False, trav) - lim_42) < 1e-12
+
+
+def test_fix_d2a_auto_mount_ksta_parity_and_deep_squat_r4_weighting() -> None:
+    """Fix D2a: Auto-Mount fixes k_sta=1.0 (idx_arm_ksta==-1), Proportions retains free k_sta (>=0),
+    and deep-squat R4 weighting follows exact smoothstep across chest tilts 0/20/30/45/60/75 deg."""
+    tilts = (0.0, 20.0, 30.0, 45.0, 60.0, 75.0)
+    _, is_imu, has_acc, quar, stand, coresets, _ = _make_minimal_layout_inputs(tilts)
+    active = np.array([SLOT_HIP, SLOT_CHEST, SLOT_L_UA], dtype=np.int32)
+    empty_breaks = np.empty(0, dtype=np.float64)
+
+    cfg_mount = SolveConfig(fixed_bone_lengths=True, initial_bone_lengths_m=DEFAULT_BONES13_M.copy())
+    cfg_prop = SolveConfig(fixed_bone_lengths=False, initial_bone_lengths_m=DEFAULT_BONES13_M.copy())
+
+    lay_mount = build_state_layout(
+        active, is_imu, has_acc, quar, 40.0, 0.0, 40.0, empty_breaks, stand, coresets, cfg_mount,
+    )
+    lay_prop = build_state_layout(
+        active, is_imu, has_acc, quar, 40.0, 0.0, 40.0, empty_breaks, stand, coresets, cfg_prop,
+    )
+    assert lay_mount.idx_arm_ksta == -1, "Auto-Mount must fix k_sta = 1.0 (idx_arm_ksta = -1)"
+    assert lay_prop.idx_arm_ksta >= 0, "Proportions must retain free k_sta parameter"
+
+    s1_init = Stage1AzimuthResult(
+        psi_body0=0.0,
+        phi_init=np.zeros(MAX_BODY_SLOTS, dtype=np.float64),
+        dy_init=np.zeros(MAX_BODY_SLOTS, dtype=np.float64),
+        lower_damper_gain=np.empty(0, dtype=np.float64),
+    )
+    ctx = build_map_problem(
+        active_slots=active,
+        slot_is_imu=is_imu,
+        slot_has_accel=has_acc,
+        quarantined=quar,
+        quarantined_mask=0,
+        dur_sec=40.0,
+        t_start_sec=0.0,
+        t_end_sec=40.0,
+        splice_break_times=empty_breaks,
+        stand=stand,
+        coresets=coresets,
+        s1_init=s1_init,
+        config=cfg_mount,
+    )
+    sw = ctx.sqrt_w_arms[0]
+    assert abs(float(sw[0]) - 1.0) < 1e-12  # 0 deg
+    assert abs(float(sw[1]) - 1.0) < 1e-12  # 20 deg
+    assert abs(float(sw[2]) - 1.0) < 1e-12  # 30 deg
+    assert abs(float(sw[3]) - math.sqrt(0.60)) < 1e-9  # 45 deg -> u=0.5 -> s=0.5 -> w_sq=0.60
+    assert abs(float(sw[4]) - math.sqrt(0.20)) < 1e-12  # 60 deg -> w_sq=0.20
+    assert abs(float(sw[5]) - math.sqrt(0.20)) < 1e-12  # 75 deg -> w_sq=0.20
