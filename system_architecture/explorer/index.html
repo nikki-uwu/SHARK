@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SHARK alpha/v2 Interactive Physics Explorer</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="SHARK Explorer Navigation">
+      <div class="sidebar-header">
+        <div class="brand-row">
+          <h1 class="brand-title">SHARK Explorer</h1>
+          <span class="brand-tag">alpha/v2</span>
+        </div>
+        <p class="brand-sub">ebd6b198b | ref_v4_3 | offline</p>
+      </div>
+
+      <nav id="module-nav" class="module-nav" aria-label="Physics Modules"></nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-footer-title">Architecture Docs</div>
+        <div class="sidebar-links">
+          <a class="sidebar-link" href="../README.md"><span>System Architecture</span><span>-&gt;</span></a>
+          <a class="sidebar-link" href="../HUMAN_PHYSICS_GUIDE.md"><span>Human Physics Guide</span><span>-&gt;</span></a>
+        </div>
+        <div class="sidebar-note">Pure local HTML/JS | 0 CDN | 0 fetch</div>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <header class="toolbar card">
+        <div class="toolbar-top">
+          <div class="toolbar-title-group">
+            <div class="toolbar-meta">
+              <span id="mod-num-pill" class="mod-num-pill">MOD 01</span>
+              <span id="mod-badge" class="cat-badge">Architecture</span>
+            </div>
+            <h2 id="mod-title" class="mod-title">Loading SHARK Explorer...</h2>
+            <p id="mod-subtitle" class="mod-subtitle">Interactive physics visualizations backed by real SHARK alpha/v2 captures.</p>
+          </div>
+
+          <div class="toolbar-actions">
+            <div class="seg-group" id="mode-toggle" role="group" aria-label="Data Mode">
+              <button type="button" class="seg-btn" data-mode="real">Real Capture</button>
+              <button type="button" class="seg-btn" data-mode="sandbox">Interactive Sandbox</button>
+            </div>
+
+            <div class="transport-group">
+              <button type="button" id="btn-play" class="btn btn-primary" aria-label="Play or Pause">Pause</button>
+              <button type="button" id="btn-reset" class="btn btn-ghost" aria-label="Reset Module">Reset</button>
+            </div>
+
+            <div class="seg-group seg-compact" id="speed-toggle" role="group" aria-label="Playback Speed">
+              <button type="button" class="seg-btn" data-speed="0.5">0.5x</button>
+              <button type="button" class="seg-btn is-active" data-speed="1">1x</button>
+              <button type="button" class="seg-btn" data-speed="2">2x</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="toolbar-timeline">
+          <span id="time-readout" class="time-readout">0.00 s / 10.00 s</span>
+          <div class="scrubber-wrap">
+            <div class="scrubber-track">
+              <div id="scrubber-fill" class="scrubber-fill"></div>
+            </div>
+            <input type="range" id="timeline-scrubber" class="scrubber-input" min="0" max="1000" step="1" value="0" aria-label="Timeline Scrubber">
+          </div>
+          <span id="mode-status-pill" class="status-pill">REAL CAPTURE</span>
+        </div>
+      </header>
+
+      <section class="stage-card card" aria-label="Interactive Physics Canvas">
+        <div id="stage-wrap" class="stage-wrap">
+          <canvas id="stage-canvas"></canvas>
+        </div>
+      </section>
+
+      <section id="controls-bar" class="controls-bar card" aria-label="Module Controls"></section>
+
+      <section class="info-grid">
+        <div class="info-col info-col-left">
+          <article id="dynamic-card" class="card dynamic-card is-hidden" aria-live="polite"></article>
+
+          <article id="explainer-card" class="card info-card">
+            <div class="info-section">
+              <h3 class="section-heading">Plain-Physics Explanation</h3>
+              <div id="explainer-physics" class="prose"></div>
+            </div>
+            <div class="info-section">
+              <h3 class="section-heading">What to Watch</h3>
+              <ul id="explainer-watch" class="watch-list"></ul>
+            </div>
+          </article>
+        </div>
+
+        <div class="info-col info-col-right">
+          <article id="metrics-card" class="card info-card">
+            <div class="section-heading-row">
+              <h3 class="section-heading">Verified Telemetry &amp; Constants</h3>
+              <span class="code-tag">ebd6b198b</span>
+            </div>
+            <div id="metrics-grid" class="metrics-grid"></div>
+          </article>
+
+          <article id="provenance-card" class="card info-card">
+            <h3 class="section-heading">Code Truth &amp; Provenance</h3>
+            <div id="code-refs" class="code-refs"></div>
+            <div id="doc-links" class="doc-links"></div>
+          </article>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="./data/real_signals.js"></script>
+  <script src="./js/core.js"></script>
+  <script src="./js/demos_01_03.js"></script>
+  <script src="./js/demos_04_06.js"></script>
+  <script src="./js/demos_07_09.js"></script>
+  <script src="./js/demos_10_11.js"></script>
+</body>
+</html>
