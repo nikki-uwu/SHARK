@@ -40,7 +40,7 @@ import pytest
 
 from shark_py.shark.calib_mounting import ContinuousMountingCalibrator
 from shark_py.shark.calib_unified import UnifiedCalibrationSolver
-from shark_py.shark.calib_unified_map import build_state_layout
+from shark_py.shark.calib_unified_map import build_map_problem, build_state_layout, compute_arm_bent_elbow_ok
 from shark_py.shark.calib_unified_types import (
     DEFAULT_BONES13_M,
     MAX_BODY_SLOTS,
@@ -60,6 +60,7 @@ from shark_py.shark.calib_unified_types import (
     ProportionsStatus,
     SolveConfig,
     Stage1AnchorResult,
+    Stage1AzimuthResult,
     Stage2CoresetResult,
     max_physical_drift_rad,
 )
@@ -429,6 +430,110 @@ def test_fix_b_high_spin_plus_curls_passes_while_straight_and_shallow_reject() -
     res_shallow = UnifiedCalibrationSolver.solve(cap_shallow, cfg)
     assert res_shallow.solved
     assert res_shallow.arms_solved is False, "Shallow-bend-only (<=50 deg) must reject armsSolved"
+
+
+def _make_arm_bent_ctx(n_left: int, n_right: int, bent_left: int, bent_right: int):
+    """Build a minimal MapContext with exact arm ball counts and bent-elbow (110 deg) counts."""
+    active, is_imu, has_acc, quar, stand, coresets, cfg = _make_minimal_layout_inputs()
+    b = DEFAULT_BONES13_M
+    l_head, l_neck = float(b[0]), float(b[1])
+    w_sh, d_sh, l_ua, l_la = float(b[9]), float(b[10]), float(b[11]), float(b[12])
+    p_hmd0 = np.array((0.0, 1.60, 0.0), dtype=np.float64)
+    p_neck = p_hmd0 + np.array((0.0, -l_neck, l_head), dtype=np.float64)
+
+    arms: list[ArmCoresetData] = []
+    specs = ((0, -1.0, SLOT_L_UA, n_left, bent_left), (1, 1.0, SLOT_R_UA, n_right, bent_right))
+    for side, sign, slot, ma, nb in specs:
+        if ma <= 0:
+            continue
+        p_sh = p_neck + np.array((0.5 * sign * w_sh, -d_sh, 0.0), dtype=np.float64)
+        rt_ua = np.zeros((ma, 9), dtype=np.float64)
+        p_hand = np.zeros((ma, 3), dtype=np.float64)
+        pitches = np.linspace(-35.0, 35.0, ma, dtype=np.float64) * DEG_TO_RAD
+        for i in range(ma):
+            cp, sp = math.cos(float(pitches[i])), math.sin(float(pitches[i]))
+            # Rotation about X: col0=(1,0,0), col1=(0,cp,sp), col2=(0,-sp,cp)
+            rt_ua[i] = (1.0, 0.0, 0.0, 0.0, cp, -sp, 0.0, sp, cp)
+            ry = np.array((0.0, cp, sp), dtype=np.float64)
+            rz = np.array((0.0, -sp, cp), dtype=np.float64)
+            flex = (110.0 * DEG_TO_RAD) if i < nb else 0.0
+            vf = l_la * (-math.cos(flex) * ry + math.sin(flex) * rz)
+            p_hand[i] = p_sh - l_ua * ry + vf
+        arms.append(
+            ArmCoresetData(
+                side=side,
+                sign=sign,
+                slot=slot,
+                m=ma,
+                t_sec=np.linspace(0.0, 20.0, ma),
+                w=np.ones(ma),
+                p_hmd=np.tile(p_hmd0, (ma, 1)),
+                r_hmd=np.tile(np.eye(3).ravel(), (ma, 1)),
+                p_hand=p_hand,
+                rt_ch=np.tile(np.eye(3).ravel(), (ma, 1)),
+                rt_ua=rt_ua,
+                has_rt_hip=False,
+                rt_hip=None,
+                has_rt_wa=False,
+                rt_wa=None,
+                damper_gain=np.ones(ma),
+                uses_wrist_pos=False,
+            )
+        )
+    coresets.arms = arms
+    coresets.total_arm_frames = n_left + n_right
+    s1_init = Stage1AzimuthResult(
+        psi_body0=0.0,
+        phi_init=np.zeros(MAX_BODY_SLOTS, dtype=np.float64),
+        dy_init=np.zeros(MAX_BODY_SLOTS, dtype=np.float64),
+        lower_damper_gain=np.empty(0, dtype=np.float64),
+    )
+    ctx = build_map_problem(
+        active_slots=active,
+        slot_is_imu=is_imu,
+        slot_has_accel=has_acc,
+        quarantined=quar,
+        quarantined_mask=0,
+        dur_sec=20.0,
+        t_start_sec=0.0,
+        t_end_sec=20.0,
+        splice_break_times=np.empty(0, dtype=np.float64),
+        stand=stand,
+        coresets=coresets,
+        s1_init=s1_init,
+        config=cfg,
+    )
+    x_opt = np.zeros(ctx.layout.n_params, dtype=np.float64)
+    x_opt[:13] = ctx.problem.priors.fixed_bones_ref
+    return ctx, x_opt
+
+
+def test_fix_b_req_bent_unsaturated_and_saturated_cap_parity() -> None:
+    """Fix B req_bent = min(cap_bent, max(8, ceil(0.10 * total))) passes unsaturated
+    total=93, bent=11 (req=10) and saturated total=320, bent=12 (cap=12) while rejecting
+    bent=0 and bent=7 cleanly."""
+    # Unsaturated 2-arm capture: total=93 (47 + 46) -> req_bent = min(12, max(8, 10)) = 10
+    ctx_pass, x_pass = _make_arm_bent_ctx(47, 46, 6, 5)  # total=93, bent=11
+    assert compute_arm_bent_elbow_ok(ctx_pass, x_pass) is True
+
+    ctx_edge_pass, x_edge_pass = _make_arm_bent_ctx(47, 46, 5, 5)  # total=93, bent=10
+    assert compute_arm_bent_elbow_ok(ctx_edge_pass, x_edge_pass) is True
+
+    ctx_edge_fail, x_edge_fail = _make_arm_bent_ctx(47, 46, 5, 4)  # total=93, bent=9
+    assert compute_arm_bent_elbow_ok(ctx_edge_fail, x_edge_fail) is False
+
+    ctx_zero, x_zero = _make_arm_bent_ctx(47, 46, 0, 0)  # total=93, bent=0
+    assert compute_arm_bent_elbow_ok(ctx_zero, x_zero) is False
+
+    ctx_low, x_low = _make_arm_bent_ctx(47, 46, 4, 3)  # total=93, bent=7
+    assert compute_arm_bent_elbow_ok(ctx_low, x_low) is False
+
+    # Saturated 2-arm capture: total=320 (160 + 160) -> req_bent = min(12, max(8, 32)) = 12
+    ctx_sat, x_sat = _make_arm_bent_ctx(160, 160, 6, 6)  # total=320, bent=12
+    assert compute_arm_bent_elbow_ok(ctx_sat, x_sat) is True
+
+    ctx_sat_low, x_sat_low = _make_arm_bent_ctx(160, 160, 6, 5)  # total=320, bent=11
+    assert compute_arm_bent_elbow_ok(ctx_sat_low, x_sat_low) is False
 
 
 # ---------------------------------------------------------------------------

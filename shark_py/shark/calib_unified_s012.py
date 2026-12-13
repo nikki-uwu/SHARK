@@ -4838,7 +4838,9 @@ def _wrist_irls_gn(
     else:
         rms_in_cm = math.sqrt(_seq_sum_1d(res_arr ** 2) * inv_m)
     sv_ok_cond = cond if (sv1 >= 12.0 and cond <= 12.0) else (1000.0 + cond)
-    req_bent = 12 if n_g >= 2 else 6
+    floor_bent = 8 if n_g >= 2 else 6
+    cap_bent = 12 if n_g >= 2 else 6
+    req_bent = min(cap_bent, max(floor_bent, int(math.ceil(0.10 * m_obs))))
     return lua, lla, rms_in_cm, sv_ok_cond, bent_cnt >= req_bent
 
 

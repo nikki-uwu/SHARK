@@ -2045,7 +2045,8 @@ def compute_arm_bent_elbow_ok(ctx: MapContext, x_opt: np.ndarray) -> bool:
     sv0 = math.sqrt(max(0.0, 0.5 * (tr + disc)))
     sv1 = math.sqrt(max(0.0, 0.5 * (tr - disc)))
     cond = (sv0 / sv1) if sv1 > 1e-6 else 999.0
-    req_bent = 12 if n_active_arms >= 2 else 8
+    cap_bent = 12 if n_active_arms >= 2 else 8
+    req_bent = min(cap_bent, max(8, int(math.ceil(0.10 * total_arm_balls))))
     return bool(bent_count >= req_bent and sv1 >= 12.0 and cond <= 12.0)
 
 
