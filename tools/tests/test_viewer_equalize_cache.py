@@ -1,13 +1,10 @@
-"""Tier 1 tests for Viewer Equalize cache-key scoping, shared Ref seed cache, and subsampled memmap parity.
+"""Tier 1 tests for Viewer shared Ref seed cache and subsampled memmap parity.
 
 Invariant:
-  1. Non-replay files (numba_cache.py, cli.py, calib_*.py, tests/) never bust
-     SHARK or Stock Viewer replay caches; SHARK-only estimators never bust Stock
-     (shark_enabled=False) Viewer caches; shared SlimeVR/IO/loop files bust both.
-  2. Concurrent Equalize + Stock seed extraction loads .ref.npz at most once per
+  1. Concurrent Equalize + Stock seed extraction loads .ref.npz at most once per
      (path, size, mtime, t_start, duration_s), returns mutation-isolated seed
      dicts and read-only ref_yaw_all, and invalidates on file change.
-  3. Direct subsampled memmap reads of SLIMELV2/SLIMELV1 dumps match full
+  2. Direct subsampled memmap reads of SLIMELV2/SLIMELV1 dumps match full
      load_live_pose_bin bit-for-bit across all Stock and Online Viewer bundle
      arrays and close OS file handles cleanly on Windows.
 Tier:
@@ -34,103 +31,6 @@ if str(_TOOLS_DIR) not in sys.path:
 
 import compare_live_vs_reference as _clvr  # noqa: E402
 import shark_replay_viewer as _srv  # noqa: E402
-
-
-def _touch_file(path: Path, mtime_ns: int, text: str = "x = 1\n") -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="ascii")
-    os.utime(path, ns=(mtime_ns, mtime_ns))
-    return path
-
-
-def test_viewer_replay_and_stock_cache_key_scoping(tmp_path: Path) -> None:
-    """Invariant: Non-replay edits bust neither SHARK nor Stock; SHARK-only edits bust SHARK but NOT Stock; shared SlimeVR/IO/loop edits bust both.
-    Tier: Tier 1 (parallel-safe, isolated tmp_path, < 0.1 s).
-    Budget: 1 thread, < 16 MB RAM.
-    """
-    pkg = tmp_path / "shark_py"
-    base_ns = 1_700_000_000_000_000_000
-
-    # Baseline tree with shared, SHARK-only, and non-replay files.
-    shared_files = [
-        pkg / "slimevr" / "human_skeleton.py",
-        pkg / "slimevr" / "leg_tweaks.py",
-        pkg / "io" / "replay_runner.py",
-        pkg / "shark" / "replay_loop_kernel.py",
-        pkg / "shark" / "hmd_recenter_guard.py",
-    ]
-    shark_only_files = [
-        pkg / "shark" / "auto_heading_recovery.py",
-        pkg / "shark" / "bg_reference_estimator.py",
-        pkg / "shark" / "online_mounting.py",
-        pkg / "shark" / "online_tracker_position.py",
-        pkg / "shark" / "otpe.py",
-        pkg / "shark" / "seated_lying_drift.py",
-        pkg / "shark" / "high_disturbance_filter.py",
-        pkg / "shark" / "live_swap_monitor.py",
-        pkg / "shark" / "session_shift_detector.py",
-        pkg / "shark" / "analytical_smooth_spine.py",
-    ]
-    non_replay_files = [
-        pkg / "__init__.py",
-        pkg / "numba_cache.py",
-        pkg / "numba_build.py",
-        pkg / "cli.py",
-        pkg / "io" / "calib_eval.py",
-        pkg / "shark" / "calib_mounting.py",
-        pkg / "shark" / "calib_proportions.py",
-        pkg / "shark" / "ik_capture_buffer.py",
-        pkg / "tests" / "test_dummy.py",
-    ]
-    for p in shared_files + shark_only_files + non_replay_files:
-        _touch_file(p, base_ns)
-
-    assert _srv._min_python_replay_mtime_ns(pkg) == base_ns
-    assert _srv._min_python_stock_replay_mtime_ns(pkg) == base_ns
-
-    # 1. Editing ANY non-replay file must NOT bust SHARK or Stock.
-    t1 = base_ns + 10_000_000_000
-    for p in non_replay_files:
-        _touch_file(p, t1, "x = 2\n")
-    assert _srv._min_python_replay_mtime_ns(pkg) == base_ns
-    assert _srv._min_python_stock_replay_mtime_ns(pkg) == base_ns
-
-    # 2. Editing ANY SHARK-only estimator must bust SHARK, NEVER Stock.
-    t2 = base_ns + 20_000_000_000
-    for p in shark_only_files:
-        _touch_file(p, t2, "x = 3\n")
-    assert _srv._min_python_replay_mtime_ns(pkg) == t2
-    assert _srv._min_python_stock_replay_mtime_ns(pkg) == base_ns
-
-    # 3. Editing a shared SlimeVR/IO/loop/HRG file must bust BOTH SHARK and Stock.
-    t3 = base_ns + 30_000_000_000
-    _touch_file(pkg / "slimevr" / "human_skeleton.py", t3, "x = 4\n")
-    assert _srv._min_python_replay_mtime_ns(pkg) == t3
-    assert _srv._min_python_stock_replay_mtime_ns(pkg) == t3
-
-    t4 = base_ns + 40_000_000_000
-    _touch_file(pkg / "shark" / "hmd_recenter_guard.py", t4, "x = 5\n")
-    assert _srv._min_python_replay_mtime_ns(pkg) == t4
-    assert _srv._min_python_stock_replay_mtime_ns(pkg) == t4
-
-    # 4. Sanity-check real shark_py tree partitioning.
-    real_shark_files = set(_srv._iter_python_replay_files(_REPO_ROOT / "shark_py", stock_only=False))
-    real_stock_files = set(_srv._iter_python_replay_files(_REPO_ROOT / "shark_py", stock_only=True))
-    assert real_stock_files < real_shark_files
-    real_shark_names = {p.name for p in real_shark_files}
-    real_stock_names = {p.name for p in real_stock_files}
-    assert "numba_cache.py" not in real_shark_names
-    assert "cli.py" not in real_shark_names
-    assert not any(n.startswith("calib_") for n in real_shark_names)
-    assert "auto_heading_recovery.py" in real_shark_names
-    assert "auto_heading_recovery.py" not in real_stock_names
-    assert "bg_reference_estimator.py" not in real_stock_names
-    assert "otpe.py" not in real_stock_names
-    assert "hmd_recenter_guard.py" in real_shark_names
-    assert "hmd_recenter_guard.py" in real_stock_names
-    assert "human_skeleton.py" in real_stock_names
-    assert "replay_runner.py" in real_stock_names
-    assert "replay_loop_kernel.py" in real_stock_names
 
 
 def _write_synthetic_ref_npz(path: Path, n: int = 200, *, yaw_offset: float = 0.0) -> None:

@@ -1,8 +1,10 @@
 """Cross-platform per-user proportions consistency verifier for SHARK.
 
 Reads canonical per-user bone profiles and good-proportions source_pool lists
-directly from ``etalon/user_proportions.json``, runs ``UnifiedCalibrationSolver``
-in parallel across each selected user's capture pool, and verifies:
+directly from ``etalon/user_proportions.json``, runs the production Kotlin
+``UnifiedCalibrationSolver`` inside ``SlimeVR-Server/dist/slimevr.jar`` via
+``tools/EtalonReplayRunner.java --calib-windows`` in parallel across each
+selected user's capture pool, and verifies:
   1. Per-bone cross-capture repeatability (median, std, CV%, max_abs_dev_cm vs
      canonical etalon profile) on observable bones (eyeHeight, headShift,
      neckLength, torsoTotal, upperLegLength, lowerLegLength, plus
@@ -18,9 +20,8 @@ Cross-platform & Spark-safe:
   - Gracefully skips optional ``sessions_users/`` captures when absent on disk
     (reporting explicit SKIPPED_MISSING_OPTIONAL_DATA status) while requiring
     core ``sessions_highrate/`` captures to be present and pass.
-  - Honors hardware headroom caps (>= 1 physical core free, >= 8 GB RAM free,
-    all *_NUM_THREADS=1, NUMBA_CACHE_DIR left unset) and collects parallel
-    ProcessPoolExecutor results deterministically by index.
+  - Honors hardware headroom caps (>= 1 physical core free, all *_NUM_THREADS=1)
+    and collects parallel solver results deterministically by index.
 
 CLI examples:
   python tools/check_user_proportions.py --verify --user all
@@ -31,16 +32,15 @@ from __future__ import annotations
 
 import argparse
 import copy
-import gc
-import inspect
 import json
 import math
-import multiprocessing
 import os
 import platform
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -49,7 +49,6 @@ _THREAD_ENV_KEYS: tuple[str, ...] = (
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
     "MKL_NUM_THREADS",
-    "NUMBA_NUM_THREADS",
     "TORCH_NUM_THREADS",
     "NUMEXPR_NUM_THREADS",
     "VECLIB_MAXIMUM_THREADS",
@@ -63,35 +62,36 @@ def _pin_single_thread_env() -> None:
 
 _pin_single_thread_env()
 
-REPO_ROOT: Path = Path(__file__).resolve().parents[1]
+TOOLS_DIR: Path = Path(__file__).resolve().parent
+REPO_ROOT: Path = TOOLS_DIR.parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from run_etalon_check import ensure_java_runner_compiled  # noqa: E402
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 ETALON_PROPORTIONS_PATH: Path = REPO_ROOT / "etalon" / "user_proportions.json"
+RUNNER_JAVA_PATH: Path = REPO_ROOT / "tools" / "EtalonReplayRunner.java"
 
 import numpy as np  # noqa: E402
 
-from shark_py.io.calib_eval import default_worker_count, raw_default_offsets  # noqa: E402
-from shark_py.io.slimebin_feeder import (  # noqa: E402
-    HR_FLAG_HMD_CONN,
-    HR_FLAG_IMU_CONN_BASE,
-    HR_FLAG_L_HAND_CONN,
-    HR_FLAG_PAUSE_TRACKING,
-    HR_FLAG_R_HAND_CONN,
-    load_slimebin,
+EYE_TO_FULL_RATIO: float = 0.936
+MAX_BODY_SLOTS: int = 11
+NUM_BONES: int = 13
+SLOT_NAMES: tuple[str, ...] = (
+    "HIP",
+    "WAIST",
+    "CHEST",
+    "L_TH",
+    "R_TH",
+    "L_SH",
+    "R_SH",
+    "L_UA",
+    "R_UA",
+    "L_FT",
+    "R_FT",
 )
-from shark_py.shark.calib_unified import UnifiedCalibrationSolver  # noqa: E402
-from shark_py.shark.calib_unified_types import (  # noqa: E402
-    EYE_TO_FULL_RATIO,
-    MAX_BODY_SLOTS,
-    NUM_BONES,
-    SLOT_NAMES,
-    CaptureInput,
-    ProportionsStatus,
-    SolveConfig,
-    compute_stand_canonical_mount,
-)
-from shark_py.slimevr.human_skeleton import SkeletonConfigOffsets  # noqa: E402
 
 BONE_KEYS_13: tuple[str, ...] = (
     "headShift",
@@ -109,31 +109,21 @@ BONE_KEYS_13: tuple[str, ...] = (
     "lowerArmLength",
 )
 
-_BONE_OFFSETS_ORDER_13: tuple[SkeletonConfigOffsets, ...] = (
-    SkeletonConfigOffsets.HEAD,
-    SkeletonConfigOffsets.NECK,
-    SkeletonConfigOffsets.UPPER_CHEST,
-    SkeletonConfigOffsets.CHEST,
-    SkeletonConfigOffsets.WAIST,
-    SkeletonConfigOffsets.HIP,
-    SkeletonConfigOffsets.UPPER_LEG,
-    SkeletonConfigOffsets.LOWER_LEG,
-    SkeletonConfigOffsets.HIPS_WIDTH,
-    SkeletonConfigOffsets.SHOULDERS_WIDTH,
-    SkeletonConfigOffsets.SHOULDERS_DISTANCE,
-    SkeletonConfigOffsets.UPPER_ARM,
-    SkeletonConfigOffsets.LOWER_ARM,
+RAW_DEFAULT_BONES_13: np.ndarray = np.array(
+    [0.10, 0.10, 0.16, 0.16, 0.20, 0.04, 0.42, 0.50, 0.26, 0.35, 0.08, 0.26, 0.26],
+    dtype=np.float64,
 )
+RAW_DEFAULT_BONES_13.setflags(write=False)
 
 
-def _build_raw_default_bones_13() -> np.ndarray:
-    offsets = raw_default_offsets()
-    arr = np.array([float(offsets[k]) for k in _BONE_OFFSETS_ORDER_13], dtype=np.float64)
-    arr.setflags(write=False)
-    return arr
-
-
-RAW_DEFAULT_BONES_13: np.ndarray = _build_raw_default_bones_13()
+def default_worker_count() -> int:
+    """Return physical-core-safe worker count leaving >= 1 physical core free."""
+    ncpu = os.cpu_count() or 2
+    if sys.platform.startswith("linux") and platform.machine().lower() in ("aarch64", "arm64") and ncpu == 20:
+        return 18
+    if ncpu >= 4:
+        return max(1, min(12, ncpu - 2))
+    return max(1, ncpu - 1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,36 +330,101 @@ def _r(val: float, digits: int = 3) -> float:
     return 0.0 if out == 0.0 else out
 
 
-def _worker_init() -> None:
-    _pin_single_thread_env()
-    if (
-        sys.platform.startswith("linux")
-        and platform.machine().lower() in ("aarch64", "arm64")
-        and (os.cpu_count() or 0) == 20
-        and hasattr(os, "sched_setaffinity")
+def _jdk_bins_in_home(jdk_home: Path) -> tuple[Path, Path] | None:
+    suffix = ".exe" if os.name == "nt" else ""
+    javac = jdk_home / "bin" / f"javac{suffix}"
+    java = jdk_home / "bin" / f"java{suffix}"
+    if javac.is_file() and java.is_file():
+        return javac, java
+    return None
+
+
+def find_jdk_tools(repo_root: Path | None = None) -> tuple[Path, Path]:
+    """Locate JDK 17 javac/java in .tooling/jdk(17), JAVA_HOME, or PATH."""
+    root = REPO_ROOT if repo_root is None else Path(repo_root)
+    slimevr_dir = root.parent / "SlimeVR-Server"
+
+    for tooling_jdk in (
+        slimevr_dir / ".tooling" / "jdk",
+        root / ".tooling" / "jdk17",
+        root / ".tooling" / "jdk",
     ):
-        try:
-            os.sched_setaffinity(0, set(range(20)) - {0, 10})
-        except Exception:
-            pass
+        if tooling_jdk.is_dir():
+            direct = _jdk_bins_in_home(tooling_jdk)
+            if direct is not None:
+                return direct
+            for child in sorted(tooling_jdk.iterdir(), reverse=True):
+                if child.is_dir():
+                    found = _jdk_bins_in_home(child)
+                    if found is not None:
+                        return found
+
+    java_home = os.environ.get("JAVA_HOME", "").strip()
+    if java_home:
+        found = _jdk_bins_in_home(Path(java_home))
+        if found is not None:
+            return found
+
+    javac_w = shutil.which("javac")
+    java_w = shutil.which("java")
+    if javac_w and java_w:
+        return Path(javac_w), Path(java_w)
+
+    if os.name == "nt":
+        for base_str in (
+            r"C:\Program Files\Eclipse Adoptium",
+            r"C:\Program Files\Java",
+            r"C:\Program Files\Microsoft",
+        ):
+            base = Path(base_str)
+            if base.is_dir():
+                for child in sorted(base.iterdir(), reverse=True):
+                    if child.is_dir():
+                        found = _jdk_bins_in_home(child)
+                        if found is not None:
+                            return found
+
+    raise FileNotFoundError("JDK 17 (javac/java) not found; set JAVA_HOME or install under SlimeVR-Server/.tooling/jdk")
 
 
-def _norm_xyzw_to_wxyz(q_xyzw: np.ndarray) -> np.ndarray:
-    """Convert SLIMEHR1 [x, y, z, w] quaternion array to normalized [w, x, y, z] float64."""
-    qf = np.asarray(q_xyzw, dtype=np.float64)
-    n2 = np.sum(qf * qf, axis=-1, keepdims=True)
-    good = np.all(np.isfinite(qf), axis=-1, keepdims=True) & (n2 > 1e-12)
-    inv = np.where(good, 1.0 / np.sqrt(np.where(good, n2, 1.0)), 0.0)
-    qn = qf * inv
-    out = np.empty_like(qn)
-    out[..., 0] = qn[..., 3]
-    out[..., 1] = qn[..., 0]
-    out[..., 2] = qn[..., 1]
-    out[..., 3] = qn[..., 2]
-    bad = ~good[..., 0]
-    if np.any(bad):
-        out[bad] = (1.0, 0.0, 0.0, 0.0)
-    return np.ascontiguousarray(out, dtype=np.float64)
+def resolve_slimevr_jar(repo_root: Path | None = None, jar_override: Path | None = None) -> Path:
+    """Resolve compiled SlimeVR-Server/dist/slimevr.jar cross-platform."""
+    if jar_override is not None:
+        p = Path(jar_override)
+        if p.is_file():
+            return p
+        raise FileNotFoundError(f"slimevr.jar not found at {p}")
+
+    env_jar = os.environ.get("SLIMEVR_JAR", "").strip()
+    if env_jar and Path(env_jar).is_file():
+        return Path(env_jar)
+
+    root = REPO_ROOT if repo_root is None else Path(repo_root)
+    for cand in (
+        root.parent / "SlimeVR-Server" / "dist" / "slimevr.jar",
+        root / "dist" / "slimevr.jar",
+    ):
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError(
+        f"slimevr.jar not found under {root.parent / 'SlimeVR-Server' / 'dist'} or {root / 'dist'}"
+    )
+
+
+def ensure_etalon_runner_compiled(
+    runner_java: Path,
+    jar_path: Path,
+    class_cache_dir: Path,
+    javac_path: Path,
+) -> bool:
+    """Compile EtalonReplayRunner.java into class_cache_dir when source or JAR changes."""
+    return ensure_java_runner_compiled(
+        runner_java,
+        "EtalonReplayRunner",
+        jar_path,
+        class_cache_dir,
+        javac_path,
+    )
 
 
 def load_etalon_proportions(path: Path | None = None) -> dict[str, Any]:
@@ -383,11 +438,9 @@ def resolve_session_roots(repo_root: Path | None = None) -> tuple[Path | None, P
     root = REPO_ROOT if repo_root is None else Path(repo_root)
 
     sessions_dir: Path | None = None
-    for env_key in ("SHARK_SESSIONS_DIR", "SHARK_PY_RECORDINGS_DIR"):
-        raw = os.environ.get(env_key, "").strip()
-        if raw and Path(raw).is_dir():
-            sessions_dir = Path(raw)
-            break
+    raw = os.environ.get("SHARK_SESSIONS_DIR", "").strip()
+    if raw and Path(raw).is_dir():
+        sessions_dir = Path(raw)
     if sessions_dir is None:
         cand = root / "sessions_highrate"
         if cand.is_dir():
@@ -466,192 +519,76 @@ def resolve_user_pool_jobs(
     return jobs, skipped_optional, missing_required, manual_anchors
 
 
-def load_slimebin_capture_input(
-    slimebin_path: str | Path,
-    t0_s: float,
-    t1_s: float,
+def _solve_jobs_via_java(
+    jobs: Sequence[Mapping[str, Any]],
     *,
-    stride: int = 1,
-) -> CaptureInput:
-    """Load a SLIMEHR1 (.slimebin) time slice into UnifiedCalibrationSolver CaptureInput."""
-    eff_stride = max(1, int(stride))
-    with load_slimebin(slimebin_path, use_memmap=True, run_prescan=False) as rec:
-        n_total = rec.n_frames
-        if n_total <= 0:
-            raise ValueError(f"Empty SLIMEHR1 recording: {slimebin_path}")
+    max_workers: int,
+    repo_root: Path | None = None,
+    jar_path: Path | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Run Kotlin UnifiedCalibrationSolver in parallel via EtalonReplayRunner --calib-windows."""
+    root = REPO_ROOT if repo_root is None else Path(repo_root)
+    jar = resolve_slimevr_jar(root, jar_override=jar_path)
+    javac_bin, java_bin = find_jdk_tools(root)
+    runner_java = root / "tools" / "EtalonReplayRunner.java"
+    if not runner_java.is_file():
+        runner_java = RUNNER_JAVA_PATH
 
-        na = rec.records["nano_time"]
-        t0_ns = int(na[0])
-        i0 = 0 if t0_s <= 0.0 else int(np.searchsorted(na, t0_ns + int(t0_s * 1e9), side="left"))
-        i0 = max(0, min(i0, n_total - 1))
-        if not math.isfinite(t1_s):
-            i1 = n_total
-        else:
-            i1 = int(np.searchsorted(na, t0_ns + int(t1_s * 1e9), side="left"))
-            i1 = max(i0 + 1, min(i1, n_total))
+    class_cache_dir = root / "processing_cache" / "java_class_cache" / "etalon"
+    ensure_etalon_runner_compiled(runner_java, jar, class_cache_dir, javac_bin)
 
-        sel = rec.records[i0:i1:eff_stride]
-        n = int(sel.shape[0])
-        if n == 0:
-            raise ValueError(f"Empty slice [{t0_s}, {t1_s}] in {slimebin_path}")
-
-        raw_flags = np.asarray(sel["flags"], dtype=np.uint32)
-        raw_hmd_pos = np.asarray(sel["native"]["pos"][:, 0, :], dtype=np.float64)
-        raw_hmd_age = np.asarray(sel["native"]["age_ms"][:, 0], dtype=np.float64)
-        valid_frame = (
-            ((raw_flags & np.uint32(HR_FLAG_PAUSE_TRACKING)) == 0)
-            & ((raw_flags & np.uint32(HR_FLAG_HMD_CONN)) != 0)
-            & np.isfinite(raw_hmd_age)
-            & (raw_hmd_age <= 100.0)
-            & np.all(np.isfinite(raw_hmd_pos), axis=1)
-        )
-        if not np.all(valid_frame):
-            sel = sel[valid_frame]
-        n = int(sel.shape[0])
-        if n == 0:
-            raise ValueError(f"Empty valid slice [{t0_s}, {t1_s}] after HMD/pause filtering in {slimebin_path}")
-
-        t_abs = (np.asarray(sel["nano_time"], dtype=np.int64) - t0_ns).astype(np.float64) * 1e-9
-        t_sec = np.ascontiguousarray(t_abs - float(t0_s), dtype=np.float64)
-        flags = np.ascontiguousarray(sel["flags"], dtype=np.uint32)
-
-        hmd_pos = np.ascontiguousarray(sel["native"]["pos"][:, 0, :], dtype=np.float64)
-        hmd_rot = _norm_xyzw_to_wxyz(sel["native"]["rot"][:, 0, :])
-
-        has_l = np.ascontiguousarray((flags & np.uint32(HR_FLAG_L_HAND_CONN)) != 0, dtype=np.bool_)
-        has_r = np.ascontiguousarray((flags & np.uint32(HR_FLAG_R_HAND_CONN)) != 0, dtype=np.bool_)
-        hand_pos_l = np.ascontiguousarray(sel["native"]["pos"][:, 1, :], dtype=np.float64)
-        hand_pos_r = np.ascontiguousarray(sel["native"]["pos"][:, 2, :], dtype=np.float64)
-        hand_pos_l[~has_l] = 0.0
-        hand_pos_r[~has_r] = 0.0
-        hand_rot_l = _norm_xyzw_to_wxyz(sel["native"]["rot"][:, 1, :])
-        hand_rot_r = _norm_xyzw_to_wxyz(sel["native"]["rot"][:, 2, :])
-
-        k_slots = MAX_BODY_SLOTS
-        q_raw = np.zeros((n, k_slots, 4), dtype=np.float64)
-        q_raw[..., 0] = 1.0
-        q_raw[:, :9, :] = _norm_xyzw_to_wxyz(sel["imu"]["raw_rot"])
-
-        a_raw = np.zeros((n, k_slots, 3), dtype=np.float64)
-        a_raw[:, :9, :] = np.asarray(sel["imu"]["lin_acc"], dtype=np.float64)
-        bad_a = ~np.isfinite(a_raw)
-        if np.any(bad_a):
-            a_raw[bad_a] = 0.0
-
-        ages = np.asarray(sel["imu"]["age_ms"], dtype=np.float64)
-        conn_ps = np.zeros((n, k_slots), dtype=np.bool_)
-        fresh_ps = np.zeros((n, k_slots), dtype=np.bool_)
-        for j in range(9):
-            cj = (flags & np.uint32(1 << (HR_FLAG_IMU_CONN_BASE + j))) != 0
-            conn_ps[:, j] = cj
-            fresh_ps[:, j] = cj & (ages[:, j] > -0.5) & (ages[:, j] <= 100.0)
-
-        bits = (1 << np.arange(k_slots, dtype=np.int32))[None, :]
-        conn_mask = np.ascontiguousarray(np.sum(conn_ps.astype(np.int32) * bits, axis=1), dtype=np.int32)
-        fresh_mask = np.ascontiguousarray(np.sum(fresh_ps.astype(np.int32) * bits, axis=1), dtype=np.int32)
-
-    any_l = bool(np.any(has_l))
-    any_r = bool(np.any(has_r))
-    return CaptureInput(
-        n_frames=n,
-        k_slots=k_slots,
-        t_sec=t_sec,
-        hmd_pos=hmd_pos,
-        hmd_rot=hmd_rot,
-        conn_mask=conn_mask,
-        fresh_mask=fresh_mask,
-        conn_per_slot=None,
-        fresh_per_slot=None,
-        q_raw=q_raw,
-        a_raw=a_raw,
-        has_hand_l=has_l if any_l else None,
-        hand_pos_l=hand_pos_l if any_l else None,
-        has_hand_rot_l=has_l.copy() if any_l else None,
-        hand_rot_l=hand_rot_l if any_l else None,
-        hand_need_reset_l=np.ones(n, dtype=np.bool_) if any_l else None,
-        has_hand_r=has_r if any_r else None,
-        hand_pos_r=hand_pos_r if any_r else None,
-        has_hand_rot_r=has_r.copy() if any_r else None,
-        hand_rot_r=hand_rot_r if any_r else None,
-        hand_need_reset_r=np.ones(n, dtype=np.bool_) if any_r else None,
-        slot_mapping=np.arange(k_slots, dtype=np.int32),
-        is_imu=np.ones(k_slots, dtype=np.bool_),
-        has_acceleration=np.ones(k_slots, dtype=np.bool_),
-        quat_order="wxyz",
-    )
-
-
-def _solve_one_job(job: Mapping[str, Any]) -> dict[str, Any]:
-    """Run UnifiedCalibrationSolver (cold RAW_DEFAULT) on one capture window."""
-    t_wall0 = time.perf_counter()
-    path = Path(str(job["path"]))
-    t0 = float(job["t0"])
-    t1 = float(job["t1"])
-
-    cap = load_slimebin_capture_input(path, t0, t1, stride=1)
-    cfg = SolveConfig(
-        fixed_bone_lengths=False,
-        initial_bone_lengths_m=RAW_DEFAULT_BONES_13.copy(),
-        prior_status=ProportionsStatus.RAW_DEFAULT,
-        y_floor_hint_m=0.0,
-        enable_o24_polarity_check=True,
-        enable_role_verification=True,
-        enable_drift_splines=True,
-        compute_strap_warm_start=True,
-    )
-    res = UnifiedCalibrationSolver.solve(cap, cfg)
-    elapsed_s = time.perf_counter() - t_wall0
-
-    bones_cm = {BONE_KEYS_13[i]: _r(float(res.bone_lengths_m[i]) * 100.0, 3) for i in range(NUM_BONES)}
-    bones_cm["torsoTotal"] = _r(
-        bones_cm["upperChestLength"] + bones_cm["chestLength"] + bones_cm["waistLength"],
-        3,
-    )
-    bones_cm["spinePlusHip"] = _r(bones_cm["torsoTotal"] + bones_cm["hipLength"], 3)
-    bones_cm["legsTotal"] = _r(bones_cm["upperLegLength"] + bones_cm["lowerLegLength"], 3)
-    bones_cm["armsTotal"] = _r(bones_cm["upperArmLength"] + bones_cm["lowerArmLength"], 3)
-    bones_cm["eyeHeight"] = _r(float(res.eye_height_m) * 100.0, 3)
-
-    gamma_map = {BONE_KEYS_13[i]: _r(float(res.bone_gamma[i]), 3) for i in range(NUM_BONES)}
-    sigma_cm = {BONE_KEYS_13[i]: _r(float(res.bone_sigma_m[i]) * 100.0, 3) for i in range(NUM_BONES)}
-
-    pol_faults = [
-        {
-            "slot": SLOT_NAMES[int(f.slot)] if 0 <= int(f.slot) < len(SLOT_NAMES) else str(int(f.slot)),
-            "label": str(f.label),
-            "votes": int(f.votes),
-            "r2": _r(float(f.r2), 3),
+    tmp_parent = root / "processing_cache" / "calib_windows_tmp"
+    tmp_parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="cup_", dir=str(tmp_parent)) as td:
+        td_path = Path(td)
+        manifest_path = td_path / "manifest.json"
+        out_path = td_path / "out.json"
+        manifest = {
+            "max_workers": int(max_workers),
+            "windows": [
+                {
+                    "user": str(j["user"]),
+                    "label": str(j["label"]),
+                    "path": str(j["path"]),
+                    "t0": float(j["t0"]),
+                    "t1": float(j["t1"]),
+                    "stride": 1,
+                    "include_hands": True,
+                    "y_floor_hint_m": 0.0,
+                }
+                for j in jobs
+            ],
         }
-        for f in res.accel_polarity_faults
-    ]
+        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=True) + "\n", encoding="ascii")
 
-    return {
-        "user": str(job["user"]),
-        "label": str(job["label"]),
-        "file": path.name,
-        "t0": t0,
-        "t1": t1,
-        "n_frames": int(cap.n_frames),
-        "elapsed_s": _r(elapsed_s, 3),
-        "solved": bool(res.solved),
-        "message": str(res.message),
-        "bones_cm": bones_cm,
-        "bone_gamma": gamma_map,
-        "bone_sigma_cm": sigma_cm,
-        "eye_height_cm": _r(float(res.eye_height_m) * 100.0, 3),
-        "full_height_cm": _r(float(res.estimated_full_height_m) * 100.0, 3),
-        "hmd_stand_y_cm": _r(float(res.hmd_stand_y_m) * 100.0, 3),
-        "raw_floor_offset_cm": _r(float(res.raw_floor_offset_m) * 100.0, 3),
-        "y_floor_cm": _r(float(res.y_floor_m) * 100.0, 3),
-        "z_floor": _r(float(res.z_floor), 3),
-        "floor_mismatch_detected": bool(res.floor_mismatch_detected),
-        "floor_branch": str(res.floor_branch),
-        "arms_solved": bool(res.arms_solved),
-        "arm_rms_cm": _r(float(res.arm_rms_cm), 3),
-        "chi2_per_dof": _r(float(res.chi2_per_dof), 4),
-        "polarity_faults": pol_faults,
-        "swap_candidates": [str(s) for s in res.swap_candidates],
-    }
+        cp = f"{class_cache_dir}{os.pathsep}{jar}"
+        cmd: list[str] = [
+            str(java_bin),
+            "-Xmx2G",
+            "-cp",
+            cp,
+            "EtalonReplayRunner",
+            "--calib-windows",
+            str(manifest_path),
+            "--out",
+            str(out_path),
+        ]
+        if (
+            sys.platform.startswith("linux")
+            and platform.machine().lower() in ("aarch64", "arm64")
+            and (os.cpu_count() or 0) == 20
+            and shutil.which("taskset")
+        ):
+            cmd = ["taskset", "-c", "1-9,11-19"] + cmd
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.returncode != 0 or not out_path.is_file():
+            raise RuntimeError(
+                f"EtalonReplayRunner --calib-windows failed (rc={proc.returncode}):\n"
+                f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+        payload = json.loads(out_path.read_text(encoding="utf-8"))
+        return list(payload.get("results", [])), str(payload.get("server_version", "unknown"))
 
 
 def _canonical_bone_cm(profile: Mapping[str, Any], key: str) -> float:
@@ -1001,23 +938,16 @@ def build_draft_proportions(
     return draft
 
 
-def _warm_jit_once() -> None:
-    """Warm lightweight Numba helpers once in parent process before spawning workers."""
-    r0 = np.eye(3, dtype=np.float64).ravel()
-    out_sb = np.empty(9, dtype=np.float64)
-    out_st = np.empty(9, dtype=np.float64)
-    compute_stand_canonical_mount(r0, 0.1, -0.2, 0.05, 0.01, -0.01, out_sb, out_st)
-
-
 def run_proportions_check(
     *,
     users: Sequence[str] = ("nikki", "user1", "user2"),
     etalon_path: Path | None = None,
     repo_root: Path | None = None,
     max_workers: int | None = None,
+    jar_path: Path | None = None,
     quiet: bool = False,
 ) -> dict[str, Any]:
-    """Run parallel multi-user proportions consistency verification."""
+    """Run parallel multi-user proportions consistency verification via Java EtalonReplayRunner."""
     t_wall0 = time.perf_counter()
     etalon = load_etalon_proportions(etalon_path)
     sessions_dir, users_dir = resolve_session_roots(repo_root)
@@ -1050,7 +980,7 @@ def run_proportions_check(
 
     if not quiet:
         print(
-            f"check_user_proportions: users={','.join(selected_users)} "
+            f"check_user_proportions: engine=java users={','.join(selected_users)} "
             f"jobs={len(all_jobs)} workers={eff_workers} "
             f"sessions_highrate={'OK' if sessions_dir else 'MISSING'} "
             f"sessions_users={'OK' if users_dir else 'ABSENT (optional)'}",
@@ -1058,23 +988,14 @@ def run_proportions_check(
         )
 
     raw_results: list[dict[str, Any]] = []
+    server_version = "unknown"
     if all_jobs:
-        _warm_jit_once()
-        if eff_workers > 1 and len(all_jobs) > 1:
-            pool_kw: dict[str, Any] = {
-                "max_workers": eff_workers,
-                "mp_context": multiprocessing.get_context("spawn"),
-                "initializer": _worker_init,
-            }
-            if "max_tasks_per_child" in inspect.signature(ProcessPoolExecutor).parameters:
-                pool_kw["max_tasks_per_child"] = 2
-            with ProcessPoolExecutor(**pool_kw) as ex:
-                futs = [ex.submit(_solve_one_job, job) for job in all_jobs]
-                raw_results = [f.result() for f in futs]
-            gc.collect()
-        else:
-            _worker_init()
-            raw_results = [_solve_one_job(job) for job in all_jobs]
+        raw_results, server_version = _solve_jobs_via_java(
+            all_jobs,
+            max_workers=eff_workers,
+            repo_root=repo_root,
+            jar_path=jar_path,
+        )
 
     by_user: dict[str, list[dict[str, Any]]] = {u: [] for u in selected_users}
     for r in raw_results:
@@ -1100,6 +1021,8 @@ def run_proportions_check(
     wall_s = time.perf_counter() - t_wall0
     return {
         "schema_version": 1,
+        "engine": "java",
+        "server_version": server_version,
         "etalon_path": str((ETALON_PROPORTIONS_PATH if etalon_path is None else Path(etalon_path)).name),
         "sessions_highrate_present": sessions_dir is not None,
         "sessions_users_present": users_dir is not None,
@@ -1204,6 +1127,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional override path to user_proportions.json.",
     )
     parser.add_argument(
+        "--jar",
+        type=str,
+        default=None,
+        help="Optional override path to compiled slimevr.jar.",
+    )
+    parser.add_argument(
         "--quiet",
         action="store_true",
         help="Suppress progress banner (still prints summary table).",
@@ -1212,10 +1141,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     users = ("nikki", "user1", "user2") if args.user == "all" else (args.user,)
     etalon_p = Path(args.etalon) if args.etalon else None
+    jar_p = Path(args.jar) if args.jar else None
     report = run_proportions_check(
         users=users,
         etalon_path=etalon_p,
         max_workers=args.max_workers,
+        jar_path=jar_p,
         quiet=bool(args.quiet),
     )
 

@@ -6,6 +6,7 @@ import argparse
 from contextlib import contextmanager
 import ctypes
 import fnmatch
+import importlib.util
 import os
 import platform
 import shlex
@@ -26,23 +27,29 @@ THREAD_CAPS = {
     "OMP_NUM_THREADS": "1",
     "OPENBLAS_NUM_THREADS": "1",
     "MKL_NUM_THREADS": "1",
-    "NUMBA_NUM_THREADS": "1",
     "TORCH_NUM_THREADS": "1",
     "VECLIB_MAXIMUM_THREADS": "1",
+    "BLIS_NUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
 }
 DEFAULT_SPARK_DIR = "/home/nikki/Inverse Kinematic Heading Recovery"
 SPARK_TASKSET_CPUS = "1-9,11-19"  # 18 cores (reserves cores 0 and 10 for :8002 + OS)
 SPARK_TASKSET_CORE_COUNT = 18
+SPARK_SSH_OPTS = [
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=10",
+    "-o", "ServerAliveInterval=15",
+    "-o", "ServerAliveCountMax=3",
+]
 PYTEST_WORKER_GB = 4.0
-BUILD_WORKER_GB = 5.0
 MIN_FREE_RAM_GB = 8.0
 WIN_PYTEST_CEILING = 8
-WIN_BUILD_CEILING = 6
 ARM_PYTEST_CEILING = 10
-ARM_BUILD_CEILING = 8
 SPIKE_GATE_ARGS = [
     "tools/run_ref_spike_gate.py", "--all", "--layout", "9",
-    "--engine", "python", "--max-speed", "--diff-baseline", "etalon/baseline_shark_v1.json",
+    "--engine", "java", "--mode", "both", "--max-speed",
+    "--diff-baseline", "etalon/baseline_shark_v2.json",
+    "--diff-baseline-eq0", "etalon/baseline_shark_v2_eq0.json",
 ]
 _PRINT_LOCK = threading.Lock()
 
@@ -55,7 +62,7 @@ def log(msg: str, *, err: bool = False) -> None:
 def find_repo_root() -> Path:
     here = Path(__file__).resolve()
     for p in here.parents:
-        if (p / "shark_py").is_dir():
+        if (p / "tools").is_dir() and (p / "etalon").is_dir():
             return p
     return here.parents[1]
 
@@ -89,8 +96,6 @@ def compute_workers(
     free_cores: int,
     worker_gb: float = PYTEST_WORKER_GB,
     min_free_ram_gb: float = MIN_FREE_RAM_GB,
-    *,
-    kind: str = "pytest",
 ) -> tuple[int, dict[str, object]]:
     logical = os.cpu_count() or 2
     effective = logical
@@ -117,14 +122,14 @@ def compute_workers(
             already_reserved = max(already_reserved, logical - effective_spark_cores)
         need_extra_free = max(0, req_free - already_reserved)
         core_cap = max(1, effective_spark_cores - need_extra_free)
-        ceiling = ARM_BUILD_CEILING if kind == "build" else ARM_PYTEST_CEILING
+        ceiling = ARM_PYTEST_CEILING
     else:
         phys = logical if is_arm else max(1, logical // 2)
         eff_phys = effective if is_arm else max(1, effective // 2)
         already_reserved = max(0, phys - eff_phys)
         need_extra_free = max(0, req_free - already_reserved)
         core_cap = max(1, eff_phys - need_extra_free)
-        ceiling = WIN_BUILD_CEILING if kind == "build" else WIN_PYTEST_CEILING
+        ceiling = WIN_PYTEST_CEILING
 
     workers = max(1, min(ceiling, core_cap, ram_cap))
     return workers, {
@@ -143,13 +148,26 @@ def compute_workers(
 
 
 def resolve_python(repo_root: Path) -> str:
-    if override := os.environ.get("SHARK_PY_PYTHON", "").strip():
+    if override := os.environ.get("SHARK_PYTHON", "").strip():
         return override
     if os.name == "nt":
-        conda_py = Path.home() / "anaconda3" / "envs" / "shark_py" / "python.exe"
+        conda_py = Path.home() / "anaconda3" / "python.exe"
         return str(conda_py) if conda_py.is_file() else sys.executable
     venv_py = repo_root / ".venv" / "bin" / "python"
     return str(venv_py) if venv_py.is_file() else sys.executable
+
+
+def _has_xdist(py: str) -> bool:
+    try:
+        if Path(py).resolve() == Path(sys.executable).resolve():
+            return importlib.util.find_spec("xdist") is not None
+    except OSError:
+        pass
+    proc = subprocess.run(
+        [py, "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('xdist') else 1)"],
+        capture_output=True,
+    )
+    return proc.returncode == 0
 
 
 def resolve_gradle(repo_root: Path) -> tuple[Path, Path, Path, Path]:
@@ -206,16 +224,9 @@ def route_gradle_test_filters(server_dir: Path, gtests: list[str]) -> tuple[list
     return core_filters, desktop_filters
 
 
-def build_env(java_home: Path | None = None, *, warn_stripped: bool = False) -> dict[str, str]:
+def build_env(java_home: Path | None = None) -> dict[str, str]:
     env = os.environ.copy()
     env.update(THREAD_CAPS)
-    if env.pop("NUMBA_DISABLE_CACHE", None) is not None and warn_stripped:
-        log("[guard] Unset NUMBA_DISABLE_CACHE (always use SharkTransitiveCacheLocator compiled cache).")
-    numba_opt = env.get("NUMBA_OPT")
-    if numba_opt is not None and numba_opt != "3":
-        env.pop("NUMBA_OPT", None)
-        if warn_stripped:
-            log(f"[guard] Unset inherited NUMBA_OPT={numba_opt!r} (only exact NUMBA_OPT=3 / default allowed in any tier).")
     if java_home is not None and java_home.is_dir():
         env["JAVA_HOME"] = str(java_home)
     return env
@@ -339,48 +350,82 @@ def _local_linux_flock(repo_root: Path, wait_lock: bool, dry_run: bool) -> Itera
             pass
 
 
-def run_local_python(args: argparse.Namespace, repo_root: Path, workers: int, build_workers: int, is_arm: bool) -> int:
-    py, env, targets = resolve_python(repo_root), build_env(warn_stripped=True), list(args.py_target or [])
-    if args.tier == "fast":
-        py_files = [t.split("::", 1)[0] for t in targets if t.split("::", 1)[0].endswith(".py")]
-        compile_cmd = [py, "-m", "py_compile", *py_files] if py_files else [py, "-m", "compileall", "-q", "shark_py"]
-        rc = run_step("Python syntax compile", compile_cmd, cwd=repo_root, env=env, dry_run=args.dry_run)
-        if rc != 0:
-            return rc
-        pytest_cmd = (
-            [py, "-m", "pytest", "-n", "0", "--durations=10", *targets]
-            if targets
-            else [py, "-m", "pytest", "-n", "0", "--durations=10", "-m", "not slow and not tier2"]
-        )
-        return run_step("Python fast pytest (single-process)", wrap_arm_taskset(pytest_cmd, is_arm), cwd=repo_root, env=env, dry_run=args.dry_run)
+def _check_tools_pure_ascii(repo_root: Path, dry_run: bool) -> int:
+    log("[step] Python pure-ASCII hygiene check (tools/ + pyproject.toml)")
+    if dry_run:
+        return 0
+    targets = [p for p in sorted((repo_root / "tools").rglob("*.py")) if "__pycache__" not in p.parts]
+    pyproject = repo_root / "pyproject.toml"
+    if pyproject.is_file():
+        targets.append(pyproject)
+    hits: list[str] = []
+    for p in targets:
+        raw = p.read_bytes()
+        if any(b > 127 for b in raw):
+            rel = p.relative_to(repo_root).as_posix()
+            for ln_no, ln_bytes in enumerate(raw.splitlines(), 1):
+                if any(b > 127 for b in ln_bytes):
+                    hits.append(f"{rel}:{ln_no}")
+                    if len(hits) >= 20:
+                        break
+    if hits:
+        log(f"[FAIL] Pure-ASCII check found non-ASCII bytes ({len(hits)}+ lines): {', '.join(hits[:10])}", err=True)
+        return 1
+    log(f"  Pure-ASCII: PASS ({len(targets)} files, 0 bytes > 127)")
+    return 0
 
-    # Pre-build changed Numba modules once before spawning parallel xdist workers
-    # so workers never race on cold compiles or duplicate 5-7 GB LLVM IR in RAM.
-    build_cmd = [py, "-m", "shark_py", "build", "--free-cores", str(int(args.free_cores)), "--workers", str(build_workers)]
-    rc0 = run_step("Python Numba pre-build (incremental)", wrap_arm_taskset(build_cmd, is_arm), cwd=repo_root, env=env, dry_run=args.dry_run)
-    if rc0 != 0:
-        return rc0
+
+def run_local_python(args: argparse.Namespace, repo_root: Path, workers: int, is_arm: bool) -> int:
+    py, env, targets = resolve_python(repo_root), build_env(), list(args.py_target or [])
+    has_xdist = _has_xdist(py)
+    serial_xdist = ["-n", "0"] if has_xdist else []
+
+    py_files = [t.split("::", 1)[0] for t in targets if t.split("::", 1)[0].endswith(".py")]
+    compile_cmd = [py, "-m", "py_compile", *py_files] if py_files else [py, "-m", "compileall", "-q", "tools"]
+    rc = run_step("Python syntax compile (tools/)", compile_cmd, cwd=repo_root, env=env, dry_run=args.dry_run)
+    if rc != 0:
+        return rc
+
+    if args.tier == "fast":
+        pytest_cmd = (
+            [py, "-m", "pytest", *serial_xdist, "--durations=10", *targets]
+            if targets
+            else [py, "-m", "pytest", *serial_xdist, "--durations=10", "-m", "not slow and not tier2"]
+        )
+        rc_fast = run_step(
+            "Python fast pytest (single-process)",
+            wrap_arm_taskset(pytest_cmd, is_arm),
+            cwd=repo_root,
+            env=env,
+            dry_run=args.dry_run,
+        )
+        if rc_fast != 0:
+            return rc_fast
+        return 0 if targets else _check_tools_pure_ascii(repo_root, args.dry_run)
 
     allow_tgt = (0, 5) if targets else (0,)
     single_file_target = (len(targets) == 1) and not (repo_root / targets[0].split("::", 1)[0]).is_dir()
-    if single_file_target:
-        p1 = [py, "-m", "pytest", "-n", "0", "--durations=10", "-m", "not tier2", *targets]
-        p1_label = "Python Pass 1 (single-file target, -n 0, non-tier2)"
+    if single_file_target or not has_xdist or workers <= 1:
+        if not has_xdist and not single_file_target and workers > 1:
+            log("[note] pytest-xdist not installed; running Python Pass 1 serially.")
+        p1 = [py, "-m", "pytest", *serial_xdist, "--durations=10", "-m", "not tier2", *targets]
+        p1_label = "Python Pass 1 (serial, non-tier2)"
     else:
         p1 = [py, "-m", "pytest", "-n", str(workers), "--dist", "loadgroup", "--durations=10", "-m", "not tier2", *targets]
         p1_label = "Python Pass 1 (parallel loadgroup, non-tier2)"
     rc1 = run_step(p1_label, wrap_arm_taskset(p1, is_arm), cwd=repo_root, env=env, dry_run=args.dry_run, allow_exit_codes=allow_tgt)
     if rc1 not in allow_tgt:
         return rc1
-    p2 = [py, "-m", "pytest", "-n", "0", "--durations=10", "-m", "tier2", *targets]
-    rc2 = run_step("Python Pass 2 (serial tier2)", wrap_arm_taskset(p2, is_arm), cwd=repo_root, env=env, dry_run=args.dry_run, allow_exit_codes=allow_tgt)
-    if rc2 not in allow_tgt:
+
+    p2 = [py, "-m", "pytest", *serial_xdist, "--durations=10", "-m", "tier2", *targets]
+    rc2 = run_step("Python Pass 2 (serial tier2)", wrap_arm_taskset(p2, is_arm), cwd=repo_root, env=env, dry_run=args.dry_run, allow_exit_codes=(0, 5))
+    if rc2 not in (0, 5):
         return rc2
     if targets and not args.dry_run and rc1 == 5 and rc2 == 5:
         log("[FAIL] No pytest items collected across Pass 1 and Pass 2 for --py-target.", err=True)
         return 5
     if not targets:
-        return run_step("Python verify-clean", [py, "-m", "shark_py", "verify-clean"], cwd=repo_root, env=env, dry_run=args.dry_run)
+        return _check_tools_pure_ascii(repo_root, args.dry_run)
     return 0
 
 
@@ -435,7 +480,6 @@ def build_spark_remote_script(remote_dir: str, inner_cmds: list[str], wait_lock:
     body = "set -e; export SHARK_SUITE_LOCK_HELD=1; " + " && ".join(inner_cmds)
     return (
         f"set -e; mkdir -p {q_dir}/to_delete; cd {q_dir}; "
-        f"unset NUMBA_DISABLE_CACHE; [ \"${{NUMBA_OPT-3}}\" = \"3\" ] || unset NUMBA_OPT; "
         f"export {exports}; "
         f"read load1 _ < /proc/loadavg; echo \"[spark] 1-min loadavg=$load1 lock={lock_path}\"; "
         f"flock {flock_flag}{q_lock} taskset -c {SPARK_TASKSET_CPUS} bash -c {shlex.quote(body)} "
@@ -460,12 +504,18 @@ def run_spark_ssh(args: argparse.Namespace, repo_root: Path, run_py_suite: bool,
         inner_cmds.append(" ".join(sub))
     if run_spike_gate:
         inner_cmds.append(f"{rem_py} " + " ".join(shlex.quote(a) for a in SPIKE_GATE_ARGS))
-    parts = ([f"tier={args.tier} python"] if run_py_suite else []) + (["28/28 spike gate"] if run_spike_gate else [])
+    parts = ([f"tier={args.tier} python"] if run_py_suite else []) + (["42/42 continuous spike gate"] if run_spike_gate else [])
     script = build_spark_remote_script(remote_dir, inner_cmds, wait_lock=args.wait)
-    return run_step(f"Spark SSH ({' + '.join(parts)})", ["ssh", spark_host, script], cwd=repo_root, env=build_env(), dry_run=args.dry_run)
+    return run_step(
+        f"Spark SSH ({' + '.join(parts)})",
+        ["ssh", *SPARK_SSH_OPTS, spark_host, script],
+        cwd=repo_root,
+        env=build_env(),
+        dry_run=args.dry_run,
+    )
 
 
-def run_both_parallel(args: argparse.Namespace, repo_root: Path, workers: int, build_workers: int, is_arm: bool) -> int:
+def run_both_parallel(args: argparse.Namespace, repo_root: Path, workers: int, is_arm: bool) -> int:
     """Coordinate concurrent Windows + Spark lanes without running spike gate outside release."""
     if args.tier == "fast":
         log("[FAIL] --host both is not supported with --tier fast; use --host win or --host spark.", err=True)
@@ -477,27 +527,49 @@ def run_both_parallel(args: argparse.Namespace, repo_root: Path, workers: int, b
     results = {"win": 0, "spark": 0}
     if args.tier == "release":
         def _win_lane() -> None:
-            rc = run_local_python(args, repo_root, workers, build_workers, is_arm)
-            if rc != 0:
-                results["win"] = rc
-                return
-            if not args.python_only:
-                results["win"] = run_local_gradle(args, repo_root)
+            try:
+                rc = run_local_python(args, repo_root, workers, is_arm)
+                if rc != 0:
+                    results["win"] = rc
+                    return
+                if not args.python_only:
+                    results["win"] = run_local_gradle(args, repo_root)
+            except Exception as exc:
+                log(f"[FAIL] Windows lane raised unexpected exception: {exc}", err=True)
+                results["win"] = 1
 
         def _spark_lane() -> None:
-            results["spark"] = run_spark_ssh(args, repo_root, run_py_suite=False, run_spike_gate=True)
+            try:
+                if args.python_only:
+                    results["spark"] = run_spark_ssh(args, repo_root, run_py_suite=True, run_spike_gate=False)
+                else:
+                    results["spark"] = run_spark_ssh(args, repo_root, run_py_suite=False, run_spike_gate=True)
+            except Exception as exc:
+                log(f"[FAIL] Spark lane raised unexpected exception: {exc}", err=True)
+                results["spark"] = 1
 
-        log("[parallel] Running Windows release lane concurrently with Spark 28/28 spike gate")
+        if args.python_only:
+            log("[parallel] Running Windows Python release lane concurrently with Spark Python --tier full")
+        else:
+            log("[parallel] Running Windows release lane concurrently with Spark 42/42 continuous spike gate")
     else:
-        # --tier full --host both: overlap Windows Gradle + Spark Python --tier full (never 28/28 spike gate).
+        # --tier full --host both: overlap Windows Gradle + Spark Python --tier full (never spike gate).
         def _win_lane() -> None:
-            if args.python_only:
-                results["win"] = run_local_python(args, repo_root, workers, build_workers, is_arm)
-            else:
-                results["win"] = run_local_gradle(args, repo_root)
+            try:
+                if args.python_only:
+                    results["win"] = run_local_python(args, repo_root, workers, is_arm)
+                else:
+                    results["win"] = run_local_gradle(args, repo_root)
+            except Exception as exc:
+                log(f"[FAIL] Windows lane raised unexpected exception: {exc}", err=True)
+                results["win"] = 1
 
         def _spark_lane() -> None:
-            results["spark"] = run_spark_ssh(args, repo_root, run_py_suite=True, run_spike_gate=False)
+            try:
+                results["spark"] = run_spark_ssh(args, repo_root, run_py_suite=True, run_spike_gate=False)
+            except Exception as exc:
+                log(f"[FAIL] Spark lane raised unexpected exception: {exc}", err=True)
+                results["spark"] = 1
 
         win_desc = "Windows Python" if args.python_only else "Windows Gradle"
         log(f"[parallel] Running {win_desc} concurrently with Spark Python --tier full")
@@ -507,7 +579,10 @@ def run_both_parallel(args: argparse.Namespace, repo_root: Path, workers: int, b
         _spark_lane()
     else:
         t_win, t_spark = threading.Thread(target=_win_lane), threading.Thread(target=_spark_lane)
-        t_win.start(); t_spark.start(); t_win.join(); t_spark.join()
+        t_win.start()
+        t_spark.start()
+        t_win.join()
+        t_spark.join()
     log(f"[parallel] Done: win_rc={results['win']} spark_rc={results['spark']}")
     return results["win"] if results["win"] != 0 else results["spark"]
 
@@ -536,19 +611,17 @@ def main(argv: list[str] | None = None) -> int:
     repo_root, on_win = find_repo_root(), (os.name == "nt")
     spark_set = bool(os.environ.get("SPARK_HOST", "").strip())
     eff_host = (
-        ("both" if (args.tier == "release" and spark_set and not args.gradle_only) else "win")
+        ("both" if (args.tier == "release" and spark_set and not args.gradle_only and not args.python_only) else "win")
         if (args.host == "auto" and on_win)
         else ("spark" if args.host == "auto" else args.host)
     )
-    workers, hw = compute_workers(args.free_cores, worker_gb=PYTEST_WORKER_GB, kind="pytest")
-    build_workers, bhw = compute_workers(args.free_cores, worker_gb=BUILD_WORKER_GB, kind="build")
+    workers, hw = compute_workers(args.free_cores, worker_gb=PYTEST_WORKER_GB)
     server_dir, jdk_dir, _, _ = resolve_gradle(repo_root)
     log(f"[plan] tier={args.tier} host={args.host} -> effective={eff_host} repo={repo_root}")
     log(
         f"[hw]   arch={hw['arch']} logical={hw['logical']} effective={hw['effective']} phys={hw['phys']} "
         f"free_ram_gb={hw['free_ram_gb']} free_cores={args.free_cores} "
-        f"-> pytest_workers={workers} (cap {hw['ceiling']}, {PYTEST_WORKER_GB:.1f} GB/w, floor {MIN_FREE_RAM_GB:.1f} GB) "
-        f"build_workers={build_workers} (cap {bhw['ceiling']}, {BUILD_WORKER_GB:.1f} GB/w)"
+        f"-> pytest_workers={workers} (cap {hw['ceiling']}, {PYTEST_WORKER_GB:.1f} GB/w, floor {MIN_FREE_RAM_GB:.1f} GB)"
     )
     log("[env]  " + " ".join(f"{k}={v}" for k, v in THREAD_CAPS.items()))
     if on_win:
@@ -561,11 +634,11 @@ def main(argv: list[str] | None = None) -> int:
         if on_win:
             if eff_host == "win":
                 if not args.gradle_only:
-                    rc = run_local_python(args, repo_root, workers, build_workers, bool(hw["is_arm"]))
+                    rc = run_local_python(args, repo_root, workers, bool(hw["is_arm"]))
                 if rc == 0 and not args.python_only:
                     rc = run_local_gradle(args, repo_root)
             elif eff_host == "both":
-                rc = run_both_parallel(args, repo_root, workers, build_workers, bool(hw["is_arm"]))
+                rc = run_both_parallel(args, repo_root, workers, bool(hw["is_arm"]))
             else:
                 if args.gradle_only:
                     log("[FAIL] Gradle tests run on Windows only (not Spark).", err=True)
@@ -573,7 +646,12 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     if not args.python_only:
                         log("[note] Gradle runs on Windows only; skipping Gradle on --host spark.")
-                    rc = run_spark_ssh(args, repo_root, run_py_suite=True, run_spike_gate=(args.tier == "release"))
+                    rc = run_spark_ssh(
+                        args,
+                        repo_root,
+                        run_py_suite=True,
+                        run_spike_gate=(args.tier == "release" and not args.python_only),
+                    )
         else:
             if eff_host != "spark":
                 log(f"[FAIL] On Linux/Spark, --host must be 'spark' or 'auto' (got {args.host!r}).", err=True)
@@ -586,11 +664,11 @@ def main(argv: list[str] | None = None) -> int:
                     if lock_rc != 0:
                         rc = lock_rc
                     else:
-                        rc = run_local_python(args, repo_root, workers, build_workers, bool(hw["is_arm"]))
-                        if rc == 0 and args.tier == "release":
+                        rc = run_local_python(args, repo_root, workers, bool(hw["is_arm"]))
+                        if rc == 0 and args.tier == "release" and not args.python_only:
                             py = resolve_python(repo_root)
                             rc = run_step(
-                                "Spark local 28/28 spike gate",
+                                "Spark local 42/42 continuous spike gate",
                                 wrap_arm_taskset([py, *SPIKE_GATE_ARGS], bool(hw["is_arm"])),
                                 cwd=repo_root,
                                 env=build_env(),

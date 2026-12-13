@@ -1,23 +1,30 @@
-# Python 3.11.15 dependencies for Inverse Kinematic Heading Recovery tools/
+# Python 3.11+ dependencies for SHARK tools/ (Java-only alpha/v2 workbench)
+#
+# Standalone Java-only workbench (JDK 17 required for replay runners).
 #
 # Recreate clean environment:
 #   python -m venv .venv
 #   .venv\Scripts\python.exe -m pip install -r tools\requirements.txt
+
+# Core replay, offline reference (ref_v4_3), CMU SIL & verification gates
+numpy>=2.0.0
+scipy>=1.14.0
+psutil>=6.0.0
+pytest>=8.0.0
+
+# Live Electron GUI performance gate (tools/check_gui_perf.py)
+aiohttp>=3.10.0
+
+# Plotting, verification dashboards & showcase GIF rendering
+matplotlib>=3.9.0
+PyYAML>=6.0.0
+pillow>=11.0.0
+pandas>=2.2.0
+
+# Optional parallel pytest execution (tools/run_suite.py auto-detects xdist):
+# pytest-xdist>=3.6.0
 #
-# Note on PyTorch CUDA (RTX 5090 local venv uses torch==2.11.0+cu128):
-#   pip install -r tools\requirements.txt --extra-index-url https://download.pytorch.org/whl/cu128
-
-# Core replay & binary telemetry reader (read_highrate_rec.py, run_replay_check.py)
-numpy==2.4.6
-
-# Retraining & rotation/signal processing (train_auto_heading_cmu_only.py)
-scipy==1.17.1
-torch==2.11.0
-
-# Optional analysis, plotting & IMU verification utilities (matching verified local venv)
-PyYAML==6.0.4
-pandas==3.1.1
-matplotlib==3.11.2
-pillow==13.0.0
-qmt==0.2.4
-vqf==2.1.2
+# Optional legacy CMU training / IMU analysis utilities (not required for replay/gates/viewer):
+# torch>=2.5.0
+# qmt>=0.2.4
+# vqf>=2.1.2

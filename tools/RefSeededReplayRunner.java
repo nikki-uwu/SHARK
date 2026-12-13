@@ -8,12 +8,12 @@ import dev.slimevr.tracking.processor.HumanPoseManager;
 import dev.slimevr.tracking.processor.config.SkeletonConfigOffsets;
 import dev.slimevr.tracking.processor.config.SkeletonConfigToggles;
 import dev.slimevr.tracking.processor.ik.AnalyticalSmoothSpine;
-import dev.slimevr.tracking.processor.ik.AutoHeadingRecovery;
 import dev.slimevr.tracking.processor.ik.BackgroundReferenceEstimator;
 import dev.slimevr.tracking.processor.ik.FrontEndSignalBus;
-import dev.slimevr.tracking.processor.ik.HighDisturbanceTrackerFilter;
+import dev.slimevr.tracking.processor.ik.HeadingActuator;
 import dev.slimevr.tracking.processor.ik.HmdRecenterGuard;
 import dev.slimevr.tracking.processor.ik.IkDefaults;
+import dev.slimevr.tracking.processor.ik.IkHeadingConfig;
 import dev.slimevr.tracking.processor.ik.IkHeadingManager;
 import dev.slimevr.tracking.processor.ik.IkMath;
 import dev.slimevr.tracking.processor.ik.LiveSwapMonitor;
@@ -22,7 +22,9 @@ import dev.slimevr.tracking.processor.ik.OnlineTrackerPositionEstimator;
 import dev.slimevr.tracking.processor.ik.PostureAndStandingState;
 import dev.slimevr.tracking.processor.ik.SeatedLyingDriftEstimator;
 import dev.slimevr.tracking.processor.ik.SessionShiftDetector;
+import dev.slimevr.tracking.processor.ik.SharedRawPoseRing;
 import dev.slimevr.tracking.processor.ik.TrackerAccelPolarityMonitor;
+import dev.slimevr.tracking.processor.ik.YawGaugeLedger;
 import dev.slimevr.tracking.processor.skeleton.HumanSkeleton;
 import dev.slimevr.tracking.trackers.Tracker;
 import dev.slimevr.tracking.trackers.TrackerPosition;
@@ -61,7 +63,7 @@ import java.util.Map;
  *
  * Jumps directly to {@code f_start} in a {@code .slimebin}, seeds the production
  * {@link OnlineTrackerPositionEstimator}, {@link OnlineMountingEstimator},
- * {@link AutoHeadingRecovery}, and {@link SeatedLyingDriftEstimator} from the exact
+ * {@link HeadingActuator}, and {@link SeatedLyingDriftEstimator} from the exact
  * offline Reference state extracted at {@code f_start}, steps the real production
  * {@link HumanSkeleton} + {@link IkHeadingManager} stack forward to {@code f_end},
  * and dumps {@code SLIMELV2} (1288 B/frame).
@@ -328,6 +330,22 @@ public final class RefSeededReplayRunner {
         return t;
     }
 
+    // HighRateRecorder stamps the frame before reading each tracker. Small negative
+    // ages are real receipts during that read. -1 ms is the missing-data sentinel.
+    private static double observedAgeMs(float ageMs) {
+        return Float.isFinite(ageMs) && ageMs > -1f ? Math.max(0.0, ageMs) : 1e9;
+    }
+
+    private static long receiptNs(Tracker t, boolean connected, long nowNs, float ageMs) {
+        if (!connected || observedAgeMs(ageMs) >= 1e9) return Math.max(1L, nowNs - 1_000_000_000L);
+        long stamp = nowNs - Math.round(ageMs * 1_000_000.0);
+        // Repeated polls encode one receipt using two differently rounded float ages.
+        // One ULP covers their combined error. Never renew a repeated packet.
+        long prev = (long) VH_TRACKER_LAST_TICK.getVolatile(t);
+        long toleranceNs = (long) Math.ceil(Math.ulp(ageMs) * 1_000_000.0);
+        return prev > 0L && Math.abs(stamp - prev) <= toleranceNs ? prev : stamp;
+    }
+
     private static void setTrackerPose(
         Tracker t, float px, float py, float pz,
         float qw, float qx, float qy, float qz,
@@ -336,9 +354,7 @@ public final class RefSeededReplayRunner {
         t.setStatus(connected ? TrackerStatus.OK : TrackerStatus.DISCONNECTED);
         MH_TRACKER_SET_POS.invokeExact(t, px, py, pz);
         MH_TRACKER_SET_ROT.invokeExact(t, qw, qx, qy, qz);
-        long tick = connected
-            ? (ageMs >= 0f ? nowNs - Math.round(ageMs * 1_000_000.0) : 0L)
-            : Math.max(1L, nowNs - 1_000_000_000L);
+        long tick = receiptNs(t, connected, nowNs, ageMs);
         VH_TRACKER_LAST_TICK.setVolatile(t, tick);
     }
 
@@ -350,9 +366,7 @@ public final class RefSeededReplayRunner {
         t.setStatus(connected ? TrackerStatus.OK : TrackerStatus.DISCONNECTED);
         MH_TRACKER_SET_ROT.invokeExact(t, qw, qx, qy, qz);
         MH_TRACKER_SET_ACC.invokeExact(t, ax, ay, az);
-        long tick = connected
-            ? ((ageMs >= 0f) ? (nowNs - Math.round(ageMs * 1_000_000.0)) : 0L)
-            : Math.max(1L, nowNs - 1_000_000_000L);
+        long tick = receiptNs(t, connected, nowNs, ageMs);
         VH_TRACKER_LAST_TICK.setVolatile(t, tick);
     }
 
@@ -460,26 +474,11 @@ public final class RefSeededReplayRunner {
         bb.putFloat(off + 8, p.getZ());
     }
 
-    private static boolean copyActiveOmYawCompRad7(OnlineMountingEstimator onlineMounting, double[] dst7) {
-        boolean any = false;
-        boolean enabled = onlineMounting.getEnabled();
-        for (int k = 0; k < N_MOUNT_SLOTS; k++) {
-            double v = enabled ? (double) onlineMounting.getYawCompRad(k) : 0.0;
-            if (Double.isFinite(v) && Math.abs(v) > 1e-9) {
-                dst7[k] = v;
-                any = true;
-            } else {
-                dst7[k] = 0.0;
-            }
-        }
-        return any;
-    }
-
     private static void seedOnlineFromReference(
         HumanSkeleton skel,
         OnlineTrackerPositionEstimator strap,
         OnlineMountingEstimator onlineMounting,
-        AutoHeadingRecovery ah,
+        HeadingActuator ah,
         BackgroundReferenceEstimator bgRef,
         AnalyticalSmoothSpine spine,
         boolean isSixTracker,
@@ -497,132 +496,30 @@ public final class RefSeededReplayRunner {
         strap.setNominalPriorsFromSkeleton(skel);
         if (isSixTracker) {
             strap.setActiveTopology(false, false, false);
-            ah.setActiveTopologyForTest$core(false, false, false);
         }
 
-        OnlineTrackerPositionEstimator.EdgeDef[] defs = OnlineTrackerPositionEstimator.Companion.getALL_EDGES();
-        Map<String, double[]> warmMap = new LinkedHashMap<>();
-        for (int e = 0; e < TOTAL_EDGE_SLOTS; e++) {
-            if (strap.isEdgeSolved(e)) {
-                warmMap.put(defs[e].getName(), uHatRef9x6[e].clone());
-            }
-        }
-        strap.loadWarmStartDoubleArrays(warmMap);
+        strap.seedConvergedStrapsForReplay(uHatRef9x6, uMinEig9, uChVec3);
 
-        double[][] gram = (double[][]) getField(OnlineTrackerPositionEstimator.class, "gram").get(strap);
-        double[][] rhs = (double[][]) getField(OnlineTrackerPositionEstimator.class, "rhs").get(strap);
-        double[][] uPrior = (double[][]) getField(OnlineTrackerPositionEstimator.class, "uPrior").get(strap);
-        double[][] uHat = (double[][]) getField(OnlineTrackerPositionEstimator.class, "uHat").get(strap);
-        double[][] uOnlineHat = (double[][]) getField(OnlineTrackerPositionEstimator.class, "uOnlineHat").get(strap);
-        double[][] uHeadingArmHat = (double[][]) getField(OnlineTrackerPositionEstimator.class, "uHeadingArmHat").get(strap);
-        double[][] uHeadingArmOnlineHat = (double[][]) getField(OnlineTrackerPositionEstimator.class, "uHeadingArmOnlineHat").get(strap);
-        double[] edgeLambda = (double[]) getField(OnlineTrackerPositionEstimator.class, "edgeLambda").get(strap);
-        boolean[] edgeGreen = (boolean[]) getField(OnlineTrackerPositionEstimator.class, "edgeGreen").get(strap);
-        double[] edgeMinEig = (double[]) getField(OnlineTrackerPositionEstimator.class, "edgeMinEig").get(strap);
-        double[] edgeOnlineMinEig = (double[]) getField(OnlineTrackerPositionEstimator.class, "edgeOnlineMinEig").get(strap);
-        double[] edgeStabCm = (double[]) getField(OnlineTrackerPositionEstimator.class, "edgeStabCm").get(strap);
-        boolean[] edgeVerifying = (boolean[]) getField(OnlineTrackerPositionEstimator.class, "edgeVerifying").get(strap);
-        boolean[] edgeVerifiedLock = (boolean[]) getField(OnlineTrackerPositionEstimator.class, "edgeVerifiedLock").get(strap);
-        boolean[] edgeWarmTrusted = (boolean[]) getField(OnlineTrackerPositionEstimator.class, "edgeWarmTrusted").get(strap);
-        boolean[] edgeSuspectedSlip = (boolean[]) getField(OnlineTrackerPositionEstimator.class, "edgeSuspectedSlip").get(strap);
-
-        strap.clearBackgroundState();
-        for (int e = 0; e < TOTAL_EDGE_SLOTS; e++) {
-            if (!strap.isEdgeSolved(e)) continue;
-            double eig = Math.max(45.0, Math.min(200.0, uMinEig9[e]));
-            Arrays.fill(gram[e], 0.0);
-            for (int i = 0; i < 6; i++) {
-                uPrior[e][i] = uHatRef9x6[e][i];
-                uHat[e][i] = uHatRef9x6[e][i];
-                uOnlineHat[e][i] = uHatRef9x6[e][i];
-                gram[e][i * 6 + i] = eig;
-                rhs[e][i] = eig * uHatRef9x6[e][i];
-            }
-            if (e == 6 || e == 7) {
-                System.arraycopy(uHatRef9x6[e], 0, uHeadingArmHat[e - 6], 0, 6);
-                System.arraycopy(uHatRef9x6[e], 0, uHeadingArmOnlineHat[e - 6], 0, 6);
-            }
-            edgeLambda[e] = OnlineTrackerPositionEstimator.WARM_LAMBDA;
-            edgeMinEig[e] = eig;
-            edgeOnlineMinEig[e] = eig;
-            edgeStabCm[e] = 0.0;
-            edgeGreen[e] = true;
-            edgeVerifiedLock[e] = true;
-            edgeWarmTrusted[e] = true;
-            edgeVerifying[e] = false;
-            edgeSuspectedSlip[e] = false;
-        }
-
-        double[] gramCh = (double[]) getField(OnlineTrackerPositionEstimator.class, "gramCh").get(strap);
-        double[] rhsCh = (double[]) getField(OnlineTrackerPositionEstimator.class, "rhsCh").get(strap);
-        double[] uChPrior = (double[]) getField(OnlineTrackerPositionEstimator.class, "uChPrior").get(strap);
-        double[] uChHat = (double[]) getField(OnlineTrackerPositionEstimator.class, "uChHat").get(strap);
-        Arrays.fill(gramCh, 0.0);
-        for (int i = 0; i < 3; i++) {
-            uChPrior[i] = uChVec3[i];
-            uChHat[i] = uChVec3[i];
-            gramCh[i * 3 + i] = 60.0;
-            rhsCh[i] = 60.0 * uChVec3[i];
-        }
-
-        getField(OnlineTrackerPositionEstimator.class, "sessionLockedGreen").setBoolean(strap, true);
-        getField(OnlineTrackerPositionEstimator.class, "persistedAllGreen").setBoolean(strap, true);
-        getField(OnlineTrackerPositionEstimator.class, "warmStarted").setBoolean(strap, true);
-        getField(OnlineTrackerPositionEstimator.class, "hasCleanReset").setBoolean(strap, true);
-        getField(OnlineTrackerPositionEstimator.class, "yStandRef").setDouble(strap, standHmdY);
-        getField(OnlineTrackerPositionEstimator.class, "yStandRefSamples").setInt(strap, 100);
-
-        Method pubSnap = OnlineTrackerPositionEstimator.class.getDeclaredMethod("publishHeadingSnapshot");
-        pubSnap.setAccessible(true);
-        pubSnap.invoke(strap);
-        Method bldSnap = OnlineTrackerPositionEstimator.class.getDeclaredMethod("buildSnapshot");
-        bldSnap.setAccessible(true);
-        Object strapSnap = bldSnap.invoke(strap);
-        getField(OnlineTrackerPositionEstimator.class, "lastSnapshot").set(strap, strapSnap);
-
-        // 2. OnlineMountingEstimator: slots 0..6 in deg (same sign & units as m_ref_deg) + standing HMD height
-        onlineMounting.clearBackgroundState();
+        // 2. OnlineMountingEstimator: slots 0..6 in deg (same sign & units as m_ref_deg)
         List<Double> mList7 = new ArrayList<>(N_MOUNT_SLOTS);
         for (int k = 0; k < N_MOUNT_SLOTS; k++) {
             mList7.add(mRefDeg9[k]);
         }
         onlineMounting.loadSavedOffsetsDeg(mList7);
-        getField(OnlineMountingEstimator.class, "yStandEma").setDouble(onlineMounting, standHmdY);
-        getField(OnlineMountingEstimator.class, "hasStandY").setBoolean(onlineMounting, true);
-        getField(OnlineMountingEstimator.class, "standInitSamples").setInt(onlineMounting, 100);
 
-        // 3. AutoHeadingRecovery: exact appliedYawDeg & targetSafeDeg = yaw_drift_deg(f_start),
-        //    calibrated standing height, calLocked=true (0.0 baseline post-reset), elapsed past cal window.
+        // 3. HeadingActuator: exact appliedYawDeg & targetYawDeg = yaw_drift_deg(f_start),
+        //    calLocked=true (0.0 baseline post-reset), elapsed past cal window.
         ah.clearBackgroundDelta();
         ah.setCalibratedMountingMode(true);
         if (bgRef != null) {
             bgRef.setCalibratedMountingMode(true);
         }
-        ah.setAppliedYawDegForTest$core(yawDriftDeg);
-        ah.setTargetSafeDegForTest$core(yawDriftDeg);
-        getField(AutoHeadingRecovery.class, "yStandM").setDouble(ah, standHmdY);
-        getField(AutoHeadingRecovery.class, "yStandSamples").setInt(ah, 100);
-        getField(AutoHeadingRecovery.class, "elapsedSinceResetS").setDouble(ah, AutoHeadingRecovery.CAL_WINDOW_MAX_S + 10.0);
-        getField(AutoHeadingRecovery.class, "calLocked").setBoolean(ah, true);
-        getField(AutoHeadingRecovery.class, "calChLocked").setBoolean(ah, true);
-        getField(AutoHeadingRecovery.class, "calChYaw").setDouble(ah, 0.0);
-        getField(AutoHeadingRecovery.class, "calChInfo").setDouble(ah, 1000.0);
-        getField(AutoHeadingRecovery.class, "calAcRms").setDouble(ah, 0.50);
-        getField(AutoHeadingRecovery.class, "calN25Locked").setInt(ah, 700);
-        double[] calEdgeYaw = (double[]) getField(AutoHeadingRecovery.class, "calEdgeYaw").get(ah);
-        double[] calEdgeInfo = (double[]) getField(AutoHeadingRecovery.class, "calEdgeInfo").get(ah);
-        boolean[] calEdgeLocked = (boolean[]) getField(AutoHeadingRecovery.class, "calEdgeLocked").get(ah);
-        Arrays.fill(calEdgeYaw, 0.0);
-        Arrays.fill(calEdgeInfo, 1000.0);
-        Arrays.fill(calEdgeLocked, true);
-        getField(AutoHeadingRecovery.class, "lastUprightFrac").setDouble(ah, isUprightStart ? 1.0 : 0.0);
+        ah.seedRefEqualizeState(yawDriftDeg, isUprightStart, HeadingActuator.CAL_WINDOW_MAX_S + 10.0);
         ah.refreshSnapshot();
 
         // 4. AnalyticalSmoothSpine & PostureAndStandingState: seed standing HMD height + steady-state 1st-order EMA state at t_0
         //    so Frame 0 starts warm without cold-start lag or crouched standingHmdY corruption.
         if (Double.isFinite(standHmdY) && standHmdY > 0.25) {
-            getField(AnalyticalSmoothSpine.class, "standingHmdY").setFloat(spine, (float) standHmdY);
-            getField(AnalyticalSmoothSpine.class, "standingHmdYSamples").setInt(spine, 40);
             PostureAndStandingState ps = skel.getIkHeadingManager().getPostureState();
             getField(PostureAndStandingState.class, "yStandM").setDouble(ps, standHmdY);
             getField(PostureAndStandingState.class, "yStandSamples").setInt(ps, 100);
@@ -642,6 +539,7 @@ public final class RefSeededReplayRunner {
         Path seedJsonPath = null;
         Path dumpPosePath = null;
         boolean legTweaksEnabled = true;
+        boolean sharkOff = false;
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -649,12 +547,13 @@ public final class RefSeededReplayRunner {
                 case "--seed-json" -> seedJsonPath = Paths.get(args[++i]);
                 case "--dump-live-pose" -> dumpPosePath = Paths.get(args[++i]);
                 case "--no-leg-tweaks" -> legTweaksEnabled = false;
+                case "--shark-off" -> sharkOff = true;
                 default -> throw new IllegalArgumentException("Unknown argument: " + args[i]);
             }
         }
         if (slimebinPath == null || seedJsonPath == null || dumpPosePath == null) {
             throw new IllegalArgumentException(
-                "Usage: RefSeededReplayRunner --slimebin <path> --seed-json <path> --dump-live-pose <path>"
+                "Usage: RefSeededReplayRunner --slimebin <path> --seed-json <path> --dump-live-pose <path> [--no-leg-tweaks] [--shark-off]"
             );
         }
 
@@ -899,27 +798,29 @@ public final class RefSeededReplayRunner {
 
         IkHeadingManager mgr = skel.getIkHeadingManager();
         FrontEndSignalBus frontEndBus = mgr.getFrontEndBus();
+        SharedRawPoseRing sharedRing = mgr.getSharedRawPoseRing();
         PostureAndStandingState postureState = mgr.getPostureState();
         TrackerAccelPolarityMonitor polMon = mgr.getTrackerAccelPolarityMonitor();
         HmdRecenterGuard recenterGuard = mgr.getHmdRecenterGuard();
         OnlineTrackerPositionEstimator strap = mgr.getTrackerPositionEstimator();
-        AutoHeadingRecovery ah = mgr.getAutoHeading();
-        HighDisturbanceTrackerFilter poseGuard = mgr.getHighDisturbanceFilter();
+        SeatedLyingDriftEstimator seatedDrift = mgr.getSeatedLyingDrift();
+        HeadingActuator ah = mgr.getAutoHeading();
         AnalyticalSmoothSpine spine = mgr.getAnalyticalSpine();
+        YawGaugeLedger yawGaugeLedger = mgr.getYawGaugeLedger();
         OnlineMountingEstimator onlineMounting = mgr.getOnlineMounting();
         SessionShiftDetector shiftDet = mgr.getSessionShiftDetector();
         LiveSwapMonitor swapMon = mgr.getLiveSwapMonitor();
         BackgroundReferenceEstimator bgRef = mgr.getBackgroundReferenceEstimator();
 
-        boolean sharkEnabled = (cfgNode == null) || cfgNode.path("sharkEnabled").asBoolean(true);
+        boolean sharkEnabled = !sharkOff && ((cfgNode == null) || cfgNode.path("sharkEnabled").asBoolean(true));
         boolean polMonEnabled = sharkEnabled && !"false".equalsIgnoreCase(System.getProperty("probe.polMon", "true"));
         double headShiftM = (double) hpm.getOffset(SkeletonConfigOffsets.HEAD);
         double neckLengthM = (double) hpm.getOffset(SkeletonConfigOffsets.NECK);
         frontEndBus.reset();
         frontEndBus.setHeadNeckOffsets(headShiftM, neckLengthM);
+        sharedRing.onFullOrMountingReset();
         postureState.setExpectedEyeHeightM(PostureAndStandingState.expectedEyeHeightFromSkeleton(skel));
         postureState.reset();
-        polMon.setHeadNeckOffsets(headShiftM, neckLengthM);
         polMon.setEnabled(polMonEnabled);
         polMon.reset();
         for (int j = 0; j < N_IMUS; j++) {
@@ -927,7 +828,7 @@ public final class RefSeededReplayRunner {
             imuSkel[j].setAccelPolarityTrusted(true);
         }
 
-        boolean bgRefEnabled = !"false".equalsIgnoreCase(System.getProperty("probe.bgRef", "true"));
+        boolean bgRefEnabled = !sharkOff && !"false".equalsIgnoreCase(System.getProperty("probe.bgRef", "true"));
         double bgRefLagS = parseDoubleProp("probe.bgRefLagS", BackgroundReferenceEstimator.LAG_NOMINAL_S);
         double bgRefLatencyS = parseDoubleProp("probe.bgRefLatencyS", BackgroundReferenceEstimator.DEFAULT_REPLAY_LATENCY_S);
         bgRef.setEnabledState(bgRefEnabled);
@@ -936,15 +837,24 @@ public final class RefSeededReplayRunner {
         // Zero any pre-t0 buffers/priors while keeping currentRc=0 & currentMountEpoch=0 aligned with seeded modules
         bgRef.releaseBuffers();
 
-        boolean rigidPipEnabled = (cfgNode == null) || cfgNode.path("rigidPipEnabled").asBoolean(true);
+        boolean rigidPipEnabled = !sharkOff && ((cfgNode == null) || cfgNode.path("rigidPipEnabled").asBoolean(true));
         spine.setEnabled(rigidPipEnabled);
 
-        // Seed exact Reference state BEFORE first frame (NO onYawReset wipe!)
-        seedOnlineFromReference(
-            skel, strap, onlineMounting, ah, bgRef, spine, isSixTracker,
-            yawDriftDeg, uHatRef9x6, uMinEig9, uChVec3, mRefDeg9,
-            standHmdY, isUprightStart, spineWSm, spineFloorGain
-        );
+        if (!sharkOff) {
+            // Seed exact Reference state BEFORE first frame (NO onYawReset wipe!)
+            seedOnlineFromReference(
+                skel, strap, onlineMounting, ah, bgRef, spine, isSixTracker,
+                yawDriftDeg, uHatRef9x6, uMinEig9, uChVec3, mRefDeg9,
+                standHmdY, isUprightStart, spineWSm, spineFloorGain
+            );
+        } else {
+            if (isSixTracker) {
+                strap.setActiveTopology(false, false, false);
+            }
+            IkHeadingConfig offCfg = new IkHeadingConfig();
+            offCfg.setSharkEnabled(false);
+            mgr.applyConfigToModules(offCfg);
+        }
 
         Bone[] dumpBones = new Bone[]{
             skel.getHeadBone(), skel.getNeckBone(), skel.getUpperChestBone(), skel.getChestBone(),
@@ -970,15 +880,12 @@ public final class RefSeededReplayRunner {
         ByteBuffer dumpBb = ByteBuffer.wrap(dumpFrameBuf).order(ByteOrder.LITTLE_ENDIAN);
         double[][] tmpUEdges8 = new double[OnlineTrackerPositionEstimator.NUM_EDGES][6];
         double[] tmpEdgeMinEig9 = new double[TOTAL_EDGE_SLOTS];
-        double[] tmpOtpeGreenMinEig9 = new double[TOTAL_EDGE_SLOTS];
-        double[] tmpOmYcRad7 = new double[N_MOUNT_SLOTS];
+        double[] curAppBuf9 = new double[N_IMUS];
+        double[] curTgtBuf9 = new double[N_IMUS];
         boolean bgRefHasOmYc = false;
         boolean curPause = false;
         float[] tmpMountDeg7 = new float[N_MOUNT_SLOTS];
-        double[] tmpHdW9 = new double[N_IMUS];
         double[] tmpSvfInfo9 = new double[N_IMUS];
-        double[] pHmd3 = new double[3];
-        double[] qHmd4 = new double[]{0.0, 0.0, 0.0, 1.0};
         double[] polQRaw36 = new double[N_IMUS * 4];
         double[] polASens27 = new double[N_IMUS * 3];
         double[] polQWf36 = new double[N_IMUS * 4];
@@ -992,8 +899,8 @@ public final class RefSeededReplayRunner {
             polQWf36[j * 4 + 3] = Math.cos(0.5 * curPsi[j]);
         }
         float[] qScratch = new float[4];
-        // carry_attachment parity with shark_py/io/replay_runner.py: carry seeded chest & upper-arm
-        // local mount corrections (slots 2, 7, 8) across confirmed single-["yaw"] taps after f_start.
+        // carry_attachment: carry seeded chest & upper-arm local mount corrections
+        // (slots 2, 7, 8) across confirmed single-["yaw"] taps after f_start.
         final int[] carrySlots = new int[]{2, 7, 8};
         boolean carryArmed = false;
         boolean carryHalted = false;
@@ -1005,6 +912,43 @@ public final class RefSeededReplayRunner {
         double[] carryTmpC = new double[4];
         double[] carryTmpD = new double[4];
 
+        // Stock Equalize (--shark-off): bake initial Ref yaw (+yawDriftDeg left) and local mount
+        // (-mRefDeg9 right, slots 0..6) onto the starting segment rc0 only, then let raw drift run.
+        int stockRc0 = Integer.MIN_VALUE;
+        double[] stockAppliedYawDeg = new double[N_IMUS];
+        double[] stockZero9 = new double[N_IMUS];
+        double[] stockYawSinHalf = new double[N_IMUS];
+        double[] stockYawCosHalf = new double[N_IMUS];
+        double[] stockMountSinHalf = new double[N_IMUS];
+        double[] stockMountCosHalf = new double[N_IMUS];
+        boolean[] stockHasYaw = new boolean[N_IMUS];
+        boolean[] stockHasMount = new boolean[N_IMUS];
+        if (sharkOff) {
+            for (int j = 0; j < N_IMUS; j++) {
+                stockAppliedYawDeg[j] = yawDriftDeg[j];
+                double yr = Math.toRadians(yawDriftDeg[j]);
+                if (Math.abs(yr) > 1e-7) {
+                    stockHasYaw[j] = true;
+                    stockYawSinHalf[j] = Math.sin(0.5 * yr);
+                    stockYawCosHalf[j] = Math.cos(0.5 * yr);
+                } else {
+                    stockYawCosHalf[j] = 1.0;
+                }
+                if (j < N_MOUNT_SLOTS) {
+                    double mr = Math.toRadians(-mRefDeg9[j]);
+                    if (Math.abs(mr) > 1e-7) {
+                        stockHasMount[j] = true;
+                        stockMountSinHalf[j] = Math.sin(0.5 * mr);
+                        stockMountCosHalf[j] = Math.cos(0.5 * mr);
+                    } else {
+                        stockMountCosHalf[j] = 1.0;
+                    }
+                } else {
+                    stockMountCosHalf[j] = 1.0;
+                }
+            }
+        }
+
         long tWall0 = System.nanoTime();
         int nFramesOut = 0;
         int prevRc = -1;
@@ -1013,6 +957,11 @@ public final class RefSeededReplayRunner {
         double nextInferS = 0.0;
         double nextBgSolveS = 0.0;
         double nextSwapEvalS = 0.0;
+        long lastBgPubSeq = 0L;
+        int bgPubSeqCount = 0;
+        int bgBodyPubCount = 0;
+        int bgArmPubL = 0;
+        int bgArmPubR = 0;
         double firstFrameMaxErr = Double.NaN;
 
         try (
@@ -1056,10 +1005,11 @@ public final class RefSeededReplayRunner {
 
                     if (nFramesOut == 1) {
                         prevRc = rc;
+                        stockRc0 = rc;
                         nextInferS = tS + 3.5;
                         nextBgSolveS = tS + BackgroundReferenceEstimator.STRIDE_S;
                         nextSwapEvalS = tS + 5.0;
-                        if (useRawMountOverride && rawMountOverrideRc == rc && resetEventLists != null) {
+                        if (!sharkOff && useRawMountOverride && rawMountOverrideRc == rc && resetEventLists != null) {
                             carryArmed = true;
                             for (int cj : carrySlots) {
                                 if ((flags & (1 << (15 + cj))) == 0) continue;
@@ -1085,6 +1035,25 @@ public final class RefSeededReplayRunner {
                                 }
                             }
                         }
+                        if (sharkOff && useRawMountOverride && rawMountOverrideRc == rc) {
+                            // Bake initial Ref yaw (+yawDriftDeg left) and mount (-mRefDeg9 right) into rc0 override
+                            for (int j = 0; j < N_IMUS; j++) {
+                                if (stockHasYaw[j]) {
+                                    double[] ly = new double[]{0.0, stockYawSinHalf[j], 0.0, stockYawCosHalf[j]};
+                                    mulQuatXyzwD(ly, rawMountLeftXyzw[j], carryTmpC);
+                                    if (normQuatXyzwD(carryTmpC[0], carryTmpC[1], carryTmpC[2], carryTmpC[3], carryTmpD)) {
+                                        System.arraycopy(carryTmpD, 0, rawMountLeftXyzw[j], 0, 4);
+                                    }
+                                }
+                                if (stockHasMount[j]) {
+                                    double[] rm = new double[]{0.0, stockMountSinHalf[j], 0.0, stockMountCosHalf[j]};
+                                    mulQuatXyzwD(rawMountRightXyzw[j], rm, carryTmpC);
+                                    if (normQuatXyzwD(carryTmpC[0], carryTmpC[1], carryTmpC[2], carryTmpC[3], carryTmpD)) {
+                                        System.arraycopy(carryTmpD, 0, rawMountRightXyzw[j], 0, 4);
+                                    }
+                                }
+                            }
+                        }
                     } else if (rc != prevRc) {
                         if (carryArmed && !carryHalted) {
                             if (rc == prevRc + 1 && isSingleYawEvent(resetEventLists, rc)) {
@@ -1094,51 +1063,54 @@ public final class RefSeededReplayRunner {
                                 carryActiveNow = false;
                             }
                         }
-                        String rType = resetTypes.getOrDefault(rc, "yaw");
-                        frontEndBus.resetContinuity();
-                        postureState.onPauseOrRecenter();
-                        polMon.onFullReset();
-                        if ("full".equalsIgnoreCase(rType) || "mounting".equalsIgnoreCase(rType)) {
-                            strap.onMountingOrFullReset(skel);
-                            if ("full".equalsIgnoreCase(rType)) {
-                                ah.onFullReset();
-                                if (bgRefEnabled) {
-                                    bgRef.onFullReset();
-                                }
-                                shiftDet.onFullReset();
-                            } else {
-                                ah.onMountingReset();
-                                if (bgRefEnabled) {
-                                    bgRef.onMountingReset();
-                                }
-                                shiftDet.onMountingReset();
-                            }
-                            poseGuard.reset();
-                            spine.reset();
-                            onlineMounting.reset();
-                            ah.setOmYawCompRad7(null);
-                            if (bgRefEnabled) {
-                                bgRef.setOmYawCompRad7(-1, null);
-                                bgRefHasOmYc = false;
-                            }
-                            swapMon.reset();
+                        if (sharkOff) {
+                            Arrays.fill(stockAppliedYawDeg, 0.0);
                             skel.getLegTweaks().resetBuffer();
                         } else {
-                            strap.onYawReset(OnlineTrackerPositionEstimator.RESET_WARMUP_S);
-                            ah.onYawReset();
-                            if (bgRefEnabled) {
-                                bgRef.onYawReset();
+                            String rType = resetTypes.getOrDefault(rc, "yaw");
+                            frontEndBus.resetContinuity();
+                            postureState.onPauseOrRecenter();
+                            polMon.onFullReset();
+                            if ("full".equalsIgnoreCase(rType) || "mounting".equalsIgnoreCase(rType)) {
+                                sharedRing.onFullOrMountingReset();
+                                strap.onMountingOrFullReset(skel);
+                                if ("full".equalsIgnoreCase(rType)) {
+                                    ah.onFullReset();
+                                    if (bgRefEnabled) {
+                                        bgRef.onFullReset();
+                                    }
+                                    shiftDet.onFullReset();
+                                } else {
+                                    ah.onMountingReset();
+                                    if (bgRefEnabled) {
+                                        bgRef.onMountingReset();
+                                    }
+                                    shiftDet.onMountingReset();
+                                }
+                                spine.reset();
+                                onlineMounting.reset();
+                                if (bgRefEnabled) {
+                                    bgRef.setOmYawCompRad7(-1, null);
+                                    bgRefHasOmYc = false;
+                                }
+                                swapMon.reset();
+                                skel.getLegTweaks().resetBuffer();
+                            } else {
+                                sharedRing.onYawResetOrRecenter();
+                                strap.onYawReset(OnlineTrackerPositionEstimator.RESET_WARMUP_S);
+                                ah.onYawReset();
+                                if (bgRefEnabled) {
+                                    bgRef.onYawReset();
+                                }
+                                onlineMounting.onYawReset(true);
+                                boolean hasOmYcRst = yawGaugeLedger.getHasNonZeroComp();
+                                if (bgRefEnabled) {
+                                    bgRef.setOmYawCompFromLedger(bgRef.getCurrentRc(), yawGaugeLedger);
+                                    bgRefHasOmYc = hasOmYcRst;
+                                }
+                                shiftDet.onYawReset();
+                                skel.getLegTweaks().resetBuffer();
                             }
-                            poseGuard.onYawOrRecenterReset();
-                            onlineMounting.onYawReset(true);
-                            boolean hasOmYcRst = copyActiveOmYawCompRad7(onlineMounting, tmpOmYcRad7);
-                            ah.setOmYawCompRad7(hasOmYcRst ? tmpOmYcRad7 : null);
-                            if (bgRefEnabled) {
-                                bgRef.setOmYawCompRad7(bgRef.getCurrentRc(), hasOmYcRst ? tmpOmYcRad7 : null);
-                                bgRefHasOmYc = hasOmYcRst;
-                            }
-                            shiftDet.onYawReset();
-                            skel.getLegTweaks().resetBuffer();
                         }
                         prevRc = rc;
                         curPsi = resolvePostResetPsi(rc, binSegPsi, binSegPsiValid, seedPsiByRc);
@@ -1156,20 +1128,28 @@ public final class RefSeededReplayRunner {
 
                     boolean recPause = (flags & HR_FLAG_PAUSE_TRACKING) != 0;
                     if (recPause != curPause) {
-                        if (recPause) {
+                        if (sharkOff) {
+                            skel.setPauseTracking(recPause, "replay");
+                            if (!recPause) {
+                                dtS = 0.0;
+                            }
+                        } else if (recPause) {
                             skel.setPauseTracking(true, "replay");
                             recenterGuard.reset();
-                            poseGuard.reset();
                             frontEndBus.resetContinuity();
+                            sharedRing.onPauseOrUnpause();
                             postureState.onPauseOrRecenter();
                             polMon.onPauseTracking();
+                            shiftDet.onResetOrPause();
                             swapMon.setPausedForTracking(true);
-                            ah.setPausedForTrackingState(true);
+                            ah.onPauseTrackingChanged(true);
                             if (bgRefEnabled) {
                                 bgRef.setPausedForTrackingState(true);
                             }
                         } else {
                             skel.setPauseTracking(false, "replay");
+                            sharedRing.onPauseOrUnpause();
+                            shiftDet.onUnpauseTracking();
                             swapMon.onUnpauseTracking();
                             dtS = 0.0;
                             nextInferS = tS + 3.5;
@@ -1182,8 +1162,8 @@ public final class RefSeededReplayRunner {
                     }
 
                     if (!onlineMounting.getEnabled()) {
-                        if (ah.hasOmYawComp()) {
-                            ah.setOmYawCompRad7(null);
+                        if (yawGaugeLedger.getHasNonZeroComp()) {
+                            yawGaugeLedger.onFullOrMountingReset(false, false);
                         }
                         if (bgRefEnabled && bgRefHasOmYc) {
                             bgRef.setOmYawCompRad7(-1, null);
@@ -1195,11 +1175,9 @@ public final class RefSeededReplayRunner {
                     float hpx = bb.getFloat(base + 24), hpy = bb.getFloat(base + 28), hpz = bb.getFloat(base + 32);
                     float hqx = bb.getFloat(base + 36), hqy = bb.getFloat(base + 40), hqz = bb.getFloat(base + 44), hqw = bb.getFloat(base + 48);
                     float hAge = bb.getFloat(base + 52);
-                    pHmd3[0] = hpx; pHmd3[1] = hpy; pHmd3[2] = hpz;
 
                     normQuatXyzwInto(hqx, hqy, hqz, hqw, qScratch);
                     float hnx = qScratch[0], hny = qScratch[1], hnz = qScratch[2], hnw = qScratch[3];
-                    qHmd4[0] = hnx; qHmd4[1] = hny; qHmd4[2] = hnz; qHmd4[3] = hnw;
                     setTrackerPose(headTracker, hpx, hpy, hpz, hnw, hnx, hny, hnz, hmdConn, hAge, nowNs);
 
                     if (lHandTracker != null) {
@@ -1254,7 +1232,7 @@ public final class RefSeededReplayRunner {
                         }
 
                         boolean activeImu = !isSixTracker || (j != 1 && j != 7 && j != 8);
-                        double ageVal = iConn ? (iAge >= 0f ? (double) iAge : 0.0) : 1e9;
+                        double ageVal = iConn ? observedAgeMs(iAge) : 1e9;
                         if (activeImu && iConn) {
                             polConnMask |= (1 << j);
                             if (qRawValid && aRawValid && ageVal <= IkDefaults.hardPacketAgeMs(imuSkel[j])) {
@@ -1272,7 +1250,7 @@ public final class RefSeededReplayRunner {
                             awy = ay;
                             awz = -sp * ax + cp * az;
                         } else {
-                            IkDefaults.applyO24Into(
+                            IkDefaults.applyRzInto(
                                 polOp,
                                 polASens27[aOffPol + 0], polASens27[aOffPol + 1], polASens27[aOffPol + 2],
                                 polCand3, 0
@@ -1304,6 +1282,26 @@ public final class RefSeededReplayRunner {
                             }
                         } else {
                             normQuatXyzwInto(qax, qay, qaz, qaw, qScratch);
+                            if (sharkOff && rc == stockRc0 && (stockHasYaw[j] || stockHasMount[j])) {
+                                double qw = qScratch[3], qx = qScratch[0], qy = qScratch[1], qz = qScratch[2];
+                                if (stockHasYaw[j]) {
+                                    double cw = stockYawCosHalf[j], cy = stockYawSinHalf[j];
+                                    double nw = cw * qw - cy * qy;
+                                    double nx = cw * qx + cy * qz;
+                                    double ny = cw * qy + cy * qw;
+                                    double nz = cw * qz - cy * qx;
+                                    qw = nw; qx = nx; qy = ny; qz = nz;
+                                }
+                                if (stockHasMount[j]) {
+                                    double mw = stockMountCosHalf[j], my = stockMountSinHalf[j];
+                                    double nw = qw * mw - qy * my;
+                                    double nx = qx * mw - qz * my;
+                                    double ny = qy * mw + qw * my;
+                                    double nz = qz * mw + qx * my;
+                                    qw = nw; qx = nx; qy = ny; qz = nz;
+                                }
+                                normQuatXyzwInto((float) qx, (float) qy, (float) qz, (float) qw, qScratch);
+                            }
                         }
                         float anx = qScratch[0], any = qScratch[1], anz = qScratch[2], anw = qScratch[3];
 
@@ -1318,33 +1316,33 @@ public final class RefSeededReplayRunner {
 
                     // 1. HmdRecenterGuard
                     boolean stab;
-                    if (!curPause) {
+                    if (!sharkOff && !curPause) {
                         boolean wasStab = recenterGuard.isStabilizing();
                         HmdRecenterGuard.Event recEv = recenterGuard.update(headTracker, rawBodyList, nowNs, lHandTracker, rHandTracker);
                         if (recEv == HmdRecenterGuard.Event.RECENTER_SHIFT) {
                             frontEndBus.resetContinuity();
+                            sharedRing.onYawResetOrRecenter();
                             postureState.onPauseOrRecenter();
                             polMon.onFullReset();
                             strap.onYawReset(HmdRecenterGuard.RETURN_DEBOUNCE_S);
-                            ah.onPlayspaceYawShift();
+                            ah.onHmdRecenterShift();
                             if (bgRefEnabled) {
                                 bgRef.onRecenterShift();
                             }
                             shiftDet.onPlayspaceYawShift();
-                            poseGuard.onYawOrRecenterReset();
                             onlineMounting.onYawOrRecenterPause();
                         } else if (recEv != HmdRecenterGuard.Event.NONE && !wasStab) {
                             frontEndBus.resetContinuity();
+                            sharedRing.onPauseOrUnpause();
                             postureState.onPauseOrRecenter();
                             polMon.onPauseTracking();
                             strap.onYawReset(HmdRecenterGuard.RETURN_DEBOUNCE_S);
-                            poseGuard.onYawOrRecenterReset();
                             onlineMounting.onYawOrRecenterPause();
                         } else if (recenterGuard.isStabilizing() && !wasStab) {
                             frontEndBus.resetContinuity();
+                            sharedRing.onPauseOrUnpause();
                             postureState.onPauseOrRecenter();
                             polMon.onPauseTracking();
-                            poseGuard.onYawOrRecenterReset();
                             onlineMounting.onYawOrRecenterPause();
                         }
                         stab = recenterGuard.isStabilizing();
@@ -1357,12 +1355,14 @@ public final class RefSeededReplayRunner {
                     }
 
                     // 2. FrontEndSignalBus + PostureAndStandingState + TrackerAccelPolarityMonitor + Online estimators + BgRef
-                    if (!curPause && !stab) {
+                    if (!sharkOff && !curPause && !stab) {
                         frontEndBus.updateFromSkeleton(skel, nowNs);
-                        postureState.updateFromSkeleton(skel, nowNs, (Boolean) null, frontEndBus);
+                        mgr.onSensorBindingsChanged(frontEndBus.getSlotChangedMask());
+                        sharedRing.ingestFromSkeleton(skel, nowNs);
+                        postureState.updateFromSkeleton(skel, nowNs, frontEndBus, sharedRing);
                         if (polActive) {
                             int polChangedMask = polMon.ingestDirect(
-                                nowNs, pHmd3, qHmd4, frontEndBus.getHmdFresh(),
+                                nowNs,
                                 polQRaw36, polASens27, polFreshMask, polConnMask,
                                 polQWf36, polConnMask, frontEndBus
                             );
@@ -1387,7 +1387,7 @@ public final class RefSeededReplayRunner {
                                     } else {
                                         int aOffPol = j * 3;
                                         int qOffPol = j * 4;
-                                        IkDefaults.applyO24Into(
+                                        IkDefaults.applyRzInto(
                                             newOp,
                                             polASens27[aOffPol + 0], polASens27[aOffPol + 1], polASens27[aOffPol + 2],
                                             polCand3, 0
@@ -1406,13 +1406,12 @@ public final class RefSeededReplayRunner {
                                         frontEndBus.resetSlot(1);
                                     }
                                     strap.resetEdgesTouchingSlot(j, true);
-                                    poseGuard.clearSlotState(j);
                                     Map<String, Object> pt = new LinkedHashMap<>();
                                     pt.put("t_s", round3(tS));
                                     pt.put("slot", j);
                                     pt.put("name", IMU_NAMES[j]);
                                     pt.put("op", newOp);
-                                    pt.put("label", IkDefaults.o24Label(newOp));
+                                    pt.put("label", IkDefaults.rzLabel(newOp));
                                     pt.put("stage", polMon.getStage(j));
                                     pt.put("trusted", newTrusted);
                                     polTransitions.add(pt);
@@ -1423,15 +1422,23 @@ public final class RefSeededReplayRunner {
                                     bgRef.onMountingReset(false);
                                     bgRefHasOmYc = false;
                                 }
+                                sharedRing.onPolarityChanged();
+                                int polQMask = 0;
+                                for (int j = 0; j < N_IMUS; j++) {
+                                    if (!polMon.isSlotTrusted(j)) polQMask |= (1 << j);
+                                }
+                                swapMon.setQuarantinedSlotMask(polQMask);
                                 swapMon.reset();
                                 onlineMounting.onYawOrRecenterPause();
                             }
                         }
                         strap.updateFromSkeleton(skel, nowNs, frontEndBus, postureState);
-                        ah.ingestPreHeadingFromSkeleton(skel, nowNs, postureState);
-                        onlineMounting.ingestFromSkeleton(skel, nowNs, ah, poseGuard, strap, postureState);
+                        ah.ingestPreHeadingFromSkeleton(skel, nowNs, frontEndBus, postureState);
+                        onlineMounting.stepFromBus(nowNs, frontEndBus, postureState, ah);
 
+                        BackgroundReferenceEstimator.BackgroundReferenceResult bgRes = null;
                         if (bgRefEnabled) {
+                            mgr.beforeBackgroundIngest();
                             bgRef.ingestFromSkeleton(skel, nowNs, strap.getHasCleanReset(), false);
                             if (tS >= nextBgSolveS) {
                                 while (nextBgSolveS <= tS) {
@@ -1440,30 +1447,36 @@ public final class RefSeededReplayRunner {
                                 bgRef.solveWindowSyncForReplay(nowNs, bgRefLatencyS);
                             }
                             bgRef.advanceReplayPublish(nowNs);
-                            BackgroundReferenceEstimator.BackgroundReferenceResult bgRes = bgRef.getLatestResult();
+                            bgRes = bgRef.getLatestResult();
                             if (bgRes.valid) {
-                                strap.applyBackgroundStrapEstimate(bgRes);
-                                if (dtS > 0.0) {
-                                    strap.copyOnlineGreenMinEig9(tmpOtpeGreenMinEig9);
-                                    boolean hasOmYcBg = copyActiveOmYawCompRad7(onlineMounting, tmpOmYcRad7);
-                                    ah.stepBackgroundHeadingFusion(
-                                        bgRes,
-                                        bgRef.getSimTimeSec(nowNs),
-                                        dtS,
-                                        ah.getCurrentRc(),
-                                        tmpOtpeGreenMinEig9,
-                                        hasOmYcBg ? tmpOmYcRad7 : null
-                                    );
-                                    onlineMounting.applyBackgroundMountEstimate(bgRes, dtS, true);
+                                if (bgRes.solveSeq != lastBgPubSeq) {
+                                    lastBgPubSeq = bgRes.solveSeq;
+                                    bgPubSeqCount++;
+                                    int bodyObsMask = 0;
+                                    for (int bk = 0; bk < 7; bk++) {
+                                        if (bgRes.obsState[bk] != BackgroundReferenceEstimator.OBS_UNOBSERVABLE) {
+                                            bodyObsMask |= (1 << bk);
+                                        }
+                                    }
+                                    if ((bodyObsMask & 0x7F) != 0) bgBodyPubCount++;
+                                    if ((bgRes.armCtrlActiveMask & 1) != 0) bgArmPubL++;
+                                    if ((bgRes.armCtrlActiveMask & 2) != 0) bgArmPubR++;
                                 }
+                                mgr.acceptBackgroundResult(bgRes);
+                            } else {
+                                bgRes = null;
                             }
                         }
+                        ah.stepHeading(bgRes, bgRef.getSimTimeSec(nowNs), dtS);
                     }
-                    if (!curPause) {
-                        shiftDet.ingestFromSkeleton(skel, nowNs, recenterGuard);
+                    if (!sharkOff && !curPause) {
+                        if (!stab) {
+                            shiftDet.stepFromSharedRing(sharedRing, postureState, nowNs);
+                        } else {
+                            shiftDet.onResetOrPause();
+                        }
                     }
-                    if (!curPause && !stab) {
-                        swapMon.ingestFromSkeleton(skel, nowNs);
+                    if (!sharkOff && !curPause && !stab) {
                         if (tS >= nextSwapEvalS) {
                             while (nextSwapEvalS <= tS) nextSwapEvalS += 5.0;
                             mgr.evaluateLiveAlertsNow(nowNs);
@@ -1471,27 +1484,28 @@ public final class RefSeededReplayRunner {
                     }
 
                     // 3. Synchronous 3.5 s worker cadence
-                    AutoHeadingRecovery.HeadingSnapshot curAhSnap = ah.getLastSnapshot();
-                    if (!curPause && tS >= nextInferS) {
+                    HeadingActuator.HeadingSnapshot curAhSnap = ah.getLastSnapshot();
+                    if (!sharkOff && !curPause && tS >= nextInferS) {
                         while (nextInferS <= tS) nextInferS += 3.5;
-                        boolean hasOmYcInfer = copyActiveOmYawCompRad7(onlineMounting, tmpOmYcRad7);
-                        if (hasOmYcInfer || ah.hasOmYawComp()) {
-                            ah.setOmYawCompRad7(hasOmYcInfer ? tmpOmYcRad7 : null);
-                        }
-                        curAhSnap = ah.runInferenceCycleOnce(0L, true);
+                        ah.runFastObserverCycleOnce(true);
+                        curAhSnap = ah.refreshSnapshot();
                     }
 
                     // 4. Full production skeleton + downstream IK pipeline
                     if (!curPause) {
                         MH_SKEL_UPDATE_TRANSFORMS.invokeExact(skel);
-                        mgr.applyAutoHeadingDownstream(nowNs);
+                        if (!sharkOff) {
+                            mgr.applyAutoHeadingDownstream(nowNs);
+                        }
                         skel.updateBones();
                         if (enforceConstraints) {
                             skel.getHeadBone().updateWithConstraints(false);
                         }
-                        mgr.applySpineIk(nowNs);
-                        if (enforceConstraints && mgr.didSpineIkModifyBones()) {
-                            skel.getHeadBone().updateWithConstraints(false);
+                        if (!sharkOff) {
+                            mgr.applySpineIk(nowNs);
+                            if (enforceConstraints && mgr.didSpineIkModifyBones()) {
+                                skel.getHeadBone().updateWithConstraints(false);
+                            }
                         }
                         MH_SKEL_UPDATE_COMPUTED_TRACKERS.invokeExact(skel);
                         if (legTweaksEnabled) {
@@ -1499,8 +1513,17 @@ public final class RefSeededReplayRunner {
                         }
                     }
 
-                    double[] curApp = ah.getAppliedYawDegCopy();
-                    double[] curTgt = ah.getCombinedTargetYawDegCopy();
+                    double[] curApp;
+                    double[] curTgt;
+                    if (sharkOff) {
+                        curApp = stockAppliedYawDeg;
+                        curTgt = stockZero9;
+                    } else {
+                        ah.getAppliedYawDegCopy(curAppBuf9);
+                        ah.getTargetYawDegCopy(curTgtBuf9);
+                        curApp = curAppBuf9;
+                        curTgt = curTgtBuf9;
+                    }
                     String curState = curAhSnap.getState();
                     if (nFramesOut == 1) {
                         double maxE = 0.0;
@@ -1510,7 +1533,7 @@ public final class RefSeededReplayRunner {
                         firstFrameMaxErr = maxE;
                     }
 
-                    SeatedLyingDriftEstimator.SeatedDriftTelemetry seatedTel = ah.getLatestSeatedDriftTelemetry();
+                    SeatedLyingDriftEstimator.SeatedDriftTelemetry seatedTel = seatedDrift.getLatestTelemetry();
                     boolean shiftDetectedNow = shiftDet.snapshot().getShiftDetected();
                     boolean swapActiveNow = (swapMon.getActiveAlert() != null);
                     float curFloorGain = spine.getCurrentFloorTransitionGain();
@@ -1551,7 +1574,7 @@ public final class RefSeededReplayRunner {
                     for (int j = 0; j < N_IMUS; j++) {
                         double appDeg = curApp[j];
                         double tgtDeg = curTgt[j];
-                        if (j < N_MOUNT_SLOTS) {
+                        if (!sharkOff && j < N_MOUNT_SLOTS) {
                             float yc = onlineMounting.getYawCompRad(j);
                             if (Math.abs(yc) > 1e-5f) {
                                 double ycDeg = yc * RAD_TO_DEG;
@@ -1577,7 +1600,6 @@ public final class RefSeededReplayRunner {
                     if (recenterGuard.isHmdLost()) lFlags |= (1 << 24);
                     if (seatedTel != null && seatedTel.getSeatedPostureActive()) lFlags |= (1 << 25);
                     if (onlineMounting.getEnabled() && onlineMounting.maxOffsetDeg() > 0.05) lFlags |= (1 << 26);
-                    if (poseGuard.isActive()) lFlags |= (1 << 27);
                     if (shiftDetectedNow) lFlags |= (1 << 28);
                     if (swapActiveNow) lFlags |= (1 << 29);
                     dumpBb.putInt(812, lFlags);
@@ -1611,9 +1633,8 @@ public final class RefSeededReplayRunner {
                         dumpBb.putFloat(1080 + k * 4, (sApp != null && k < sApp.length) ? (float) sApp[k] : 0f);
                         dumpBb.putFloat(1116 + k * 4, (sEst != null && k < sEst.length) ? (float) sEst[k] : 0f);
                     }
-                    poseGuard.copyWeights(tmpHdW9);
                     for (int k = 0; k < N_IMUS; k++) {
-                        dumpBb.putFloat(1152 + k * 4, (float) tmpHdW9[k]);
+                        dumpBb.putFloat(1152 + k * 4, 1.0f);
                     }
                     for (int k = 0; k < N_IMUS; k++) {
                         tmpSvfInfo9[k] = ah.getSvfNodeInfo(k);
@@ -1648,6 +1669,13 @@ public final class RefSeededReplayRunner {
         bgRefObj.put("green_strap_edges", bgSnap.getGreenStrapEdges());
         bgRefObj.put("mount_observed_slots", bgSnap.getMountObservedSlots());
 
+        Map<String, Object> bgPubCountsObj = new LinkedHashMap<>();
+        bgPubCountsObj.put("solves_completed", bgSnap.getSolvesCompleted());
+        bgPubCountsObj.put("pub_seq_count", bgPubSeqCount);
+        bgPubCountsObj.put("body_pub", bgBodyPubCount);
+        bgPubCountsObj.put("arm_pub_l", bgArmPubL);
+        bgPubCountsObj.put("arm_pub_r", bgArmPubR);
+
         int[] polResolvedOps = new int[N_IMUS];
         int[] polStages = new int[N_IMUS];
         for (int j = 0; j < N_IMUS; j++) {
@@ -1675,8 +1703,10 @@ public final class RefSeededReplayRunner {
         statusSidecar.put("raw_mount_override_rc", rawMountOverrideRc);
         statusSidecar.put("psi_updates_midclip", psiUpdatesMidclip);
         statusSidecar.put("server_version", jarGitHash);
+        statusSidecar.put("shark_enabled", !sharkOff);
         statusSidecar.put("capture_server_version", captureVer);
         statusSidecar.put("background_reference", bgRefObj);
+        statusSidecar.put("bg_ref_publish_counts", bgPubCountsObj);
         statusSidecar.put("accel_polarity", polObj);
         ObjectMapper sm = new ObjectMapper().configure(SerializationFeature.INDENT_OUTPUT, false);
         Files.write(dumpStatusPath, sm.writeValueAsBytes(statusSidecar));

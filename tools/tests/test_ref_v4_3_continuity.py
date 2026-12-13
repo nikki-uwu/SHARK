@@ -550,7 +550,7 @@ def _make_minimal_compare_pair(
         "stride": 1,
         "version": 2,
         "has_v2": False,
-        "engine": "python",
+        "engine": "java",
         "t_s": t_s.copy(),
         "head_pos": live_head,
         "tail_pos": live_tail,

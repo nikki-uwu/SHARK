@@ -10,7 +10,7 @@ repeated engineering chores:
 
 Usage:
     python tools/gate_and_pr_check.py --pr-check --repo . --base HEAD
-    python tools/gate_and_pr_check.py --diff-gate cand.json etalon/baseline_shark_v1.json --top-k 10
+    python tools/gate_and_pr_check.py --diff-gate cand.json etalon/baseline_shark_v2.json --top-k 10
 """
 from __future__ import annotations
 
@@ -144,18 +144,27 @@ def _check_junit_xml(junit_dir: Path) -> dict[str, Any]:
     }
 
 
-def _find_javap() -> str | None:
+def _find_javap(repo: Path | None = None) -> str | None:
     jh = os.environ.get("JAVA_HOME", "").strip()
     if jh:
         for name in ("javap.exe", "javap"):
             cand = Path(jh) / "bin" / name
             if cand.is_file():
                 return str(cand)
+    if repo is not None:
+        for base in (repo, repo.parent / "SlimeVR-Server"):
+            jdk_dir = base / ".tooling" / "jdk"
+            if jdk_dir.is_dir():
+                for d in sorted(jdk_dir.iterdir(), reverse=True):
+                    for name in ("javap.exe", "javap"):
+                        cand = d / "bin" / name
+                        if cand.is_file():
+                            return str(cand)
     return shutil.which("javap")
 
 
-def _check_javap(classes_dir: Path, class_filter: str | None, max_bytes: int) -> dict[str, Any]:
-    javap = _find_javap()
+def _check_javap(classes_dir: Path, class_filter: str | None, max_bytes: int, repo: Path | None = None) -> dict[str, Any]:
+    javap = _find_javap(repo)
     if not javap:
         return {"ok": False, "error": "javap not found (set JAVA_HOME or PATH)"}
     class_files = sorted(classes_dir.rglob("*.class"))
@@ -164,10 +173,23 @@ def _check_javap(classes_dir: Path, class_filter: str | None, max_bytes: int) ->
         class_files = [c for c in class_files if pat.search(c.name)]
     huge: list[str] = []
     boxing: list[str] = []
+    javap_errors: list[str] = []
     scanned = 0
+    if not class_files:
+        filt_msg = f" matching {class_filter!r}" if class_filter else ""
+        javap_errors.append(f"No .class files found under {classes_dir}{filt_msg}")
     for cf in class_files:
-        proc = subprocess.run([javap, "-c", "-p", str(cf)], capture_output=True, text=True)
+        proc = subprocess.run(
+            [javap, "-c", "-p", str(cf)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         if proc.returncode != 0:
+            err_lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+            first_err = err_lines[0] if err_lines else "no stderr"
+            javap_errors.append(f"{cf.name}: javap exited rc={proc.returncode} ({first_err})")
             continue
         scanned += 1
         cur_method = "<init>"
@@ -194,11 +216,14 @@ def _check_javap(classes_dir: Path, class_filter: str | None, max_bytes: int) ->
             huge.append(f"{cf.stem}.{cur_method} ({max_off} B)")
         if cur_box > 0:
             boxing.append(f"{cf.stem}.{cur_method} ({cur_box} box ops)")
+    if class_files and scanned == 0 and not javap_errors:
+        javap_errors.append(f"javap scanned 0/{len(class_files)} class files")
     return {
         "scanned_classes": scanned,
         "huge_methods": huge,
         "boxing_methods": boxing[:30],
-        "ok": len(huge) == 0,
+        "javap_errors": javap_errors,
+        "ok": (len(huge) == 0) and (len(javap_errors) == 0) and (scanned > 0),
     }
 
 
@@ -231,7 +256,7 @@ def run_pr_check(args: argparse.Namespace) -> int:
         ok = ok and jr["ok"]
 
     if args.classes_dir:
-        jp = _check_javap(Path(args.classes_dir), args.class_filter, args.max_method_bytes)
+        jp = _check_javap(Path(args.classes_dir), args.class_filter, args.max_method_bytes, repo=repo)
         if "error" in jp:
             print(f"  javap Audit     : FAIL ({jp['error']})")
             ok = False
@@ -242,6 +267,8 @@ def run_pr_check(args: argparse.Namespace) -> int:
             )
             for h in jp["huge_methods"][:10]:
                 print(f"    ! HUGE: {h}")
+            for je in (jp.get("javap_errors") or ())[:10]:
+                print(f"    ! ERR : {je}")
             for b in jp["boxing_methods"][:10]:
                 print(f"    ~ BOX : {b}")
             ok = ok and jp["ok"]

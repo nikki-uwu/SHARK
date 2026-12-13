@@ -1,4 +1,4 @@
-# SHARK - State-space Heading, Alignment & Rigid Kinematics (`alpha/v1`)
+# SHARK - State-space Heading, Alignment & Rigid Kinematics (`alpha/v2`)
 
 ## References
 
@@ -38,9 +38,12 @@ If you try it and it helps your tracking, I'm super happy. If you have suggestio
 
 ## Instructions & Technical Overview
 
-Companion server fork: [nikki-uwu/SlimeVR-Server (`alpha/v1`)](https://github.com/nikki-uwu/SlimeVR-Server/tree/alpha/v1)
+Companion server fork: [nikki-uwu/SlimeVR-Server (`alpha/v2`)](https://github.com/nikki-uwu/SlimeVR-Server/tree/alpha/v2) (release tag `v21.1.2-shark-alpha-v2` @ `ebd6b198b`; frozen `alpha/v1` fallback at `496bcd9ca` / `v21.1.2-shark-alpha-v1`, with immutable `SHARK` `v1` bookmarks `v21.1.2-shark-alpha-v1 @ f7d8b2b` and `alpha-v1-final @ f78ad51`).
 
-Custom physics-based heading recovery, `50 Hz / 5-min / 5-15 s-lag` flat-load **Background Reference Estimator** (`BackgroundReferenceEstimator`, cooperative `CooperativePacer` `0.35 ms / 12 ms` micro-slicing with direct-clock `maybeYieldNow` on Windows EcoQoS / Linux `SCHED_IDLE`, live per-arm 6-DoF VR controller circular-HMM heading recovery `ref_v3_1` with 8-layer `G1..G8` guards & `0/1/2`x`0/1/2` per-arm independence, calibration-pause `rstTSec` stamping & `MOUNTING_ONLY` / cold-start `START` isolation, lazy `6.4979 <= 6.50 MiB` total footprint, `0 B/tick` ingest `0.609 us`, `0 B/slice` solve), shared zero-alloc internal FP64 `IkMath` (`cyclicJacobiSymmetric`, `projectToSo3InPlace`, `ZpFilterScratch`; `0` new `:server:core` deps), `0.000000 mm` rigid 3D Cosserat smooth spine IK (`M2c`, skipping redundant 2nd `headBone.updateWithConstraints(false)` when idle, idempotent downstream `upperChest`-derived shoulder/arm sync and zero-alloc pre-Pass-1 spine/lower-body/arm save/restore ensuring exact single-pass `Constraint.kt` equivalence), coupled seated and lying 3D PCB yaw-drift pre-compensation (`SeatedLyingDriftEstimator`), opt-in causal `0 ms` `K9_Final` V2 multi-body `SO(3)` disturbance-observer Kalman filter (`HighDisturbanceTrackerFilter`, conservative default OFF in `IkHeadingConfig.poseDisagreementGuardEnabled = false` with `1e-20` subnormal FTZ and zero-snap display residual), coupled causal online mounting adaptation (`OnlineMountingEstimator`), online yaw-aligned 3D tracker position estimator (`OnlineTrackerPositionEstimator` with anatomical cold strap priors, `zpSVF4` warm-start, co-moving torso SNR + causal quiet BCLS noise debiasing, pre-lock `0.25x` non-upright `E0` bootstrap, and `(mountRotFix * tposeDownFix).unit()` `TPOSE_DOWN` `uHat` transport), Wave 2 Protocol P0 hardware normalization rails (unfiltered `Tracker.getPhysicsRotation()` + `StampedLock` seqlocks, heartbeat no-spoof & rate-adaptive `50 Hz` packet age, `500-950 Hz` wall-clock HMD freeze/recenter guards, `6T` hemisphere-safe blending & `!status.sendData` isolation, `TrackerAccelPolarityMonitor`, `8T` physical foot alignment + per-slot `StayAligned`, and mixed optical 6-DoF isolation), unified `200 Hz` First-Time Setup onboarding (`FirstTimeSetupCalibrator`, `BlindTrackerAutoId`, cooperatively paced `EvalWorkspace`-pooled `LiveSwapMonitor` on `BACKGROUND_SMOOTHER`, `FirstTimeSetupPage.tsx`), active-motion + Phase-2 upright forward-walk `loc_hinge` strap-shift detector (`SessionShiftDetector` + `PreviewAlerts`), `LegTweaks` seated knee overshoot guard (`isNonStandingPosture()`) and lowest-foot floor-jump recovery (`Cases A/B/C` + zero-alloc `Double` `quatAngDeg` table guard), true 3D skin preview offsets (`IkHeadingManager.makeVisual()`), continuous auto mounting reset (`160-200 Hz` zero-phase `filtfilt` + `zpSVF4` + two-evidence `StandLock` anchor + guarded walk, planar thigh fallback, and bent-elbow `p_hand` XYZ arm mounting), Stage 2 continuous floor-closure Proportions v2 (`>= 5 cm` sus-floor detection, calm `solveHeadNeckClean()`, & calibrated `SHOULDERS_WIDTH` preservation), `-Xmx128M`-safe shared `IkCaptureBuffer` (`<= 24k` in-place compaction + hard `5:00` / `300 s` auto-stop + automatic calibration recording with green UI save banner) + `d = 9` streaming, playspace recenter guard, `!pauseTracking` head constraint guard, UI support controls (master SHARK ON/OFF vanilla bypass, Reset All Learned State, zero-PII Copy Support Summary), and privacy-first `~200 Hz` zero-GC `SHARK-HRR-v1` recording stack for `SlimeVR-Server` (`alpha/v1 @ 0b6adc1a4`, branched cleanly off `v21.1.0` + CI-only `upstream/main` sync `09882576c`).
+SHARK `alpha/v2` is a clean-room, single-engine Kotlin/JVM online tracking stack (`48` `ik/*.kt`, `43,163` LOC, `-40.7%` vs `v1`; `TinyOri`, `HighDisturbanceTrackerFilter`/`K9`, legacy `AutoHeadingRecovery`/`BlindTrackerAutoId`, and the `v1` `shark_py/` Python engine mirror retired; `UnifiedCalibration*.kt` kept separate for Phase 2):
+- **Online Heading & Background Smoother:** Clean-room `BodyHeading` `S^1` factor graph + `Svf4FastObserver` (`V3` `blendBody`-decoupled torso loop, `60 s` wall-age / `10 s` pause-cap calibration clock) + `HeadingActuator` + `YawGaugeLedger`, fused with the `50 Hz / 5-min / 15 s-stride` flat-load `BackgroundReferenceEstimator` (`CooperativePacer` `0.35 ms / 12 ms` micro-slicing on Windows EcoQoS / Linux `SCHED_IDLE`, independent `armEpochLeft`/`armEpochRight`, live per-arm 6-DoF VR controller circular-HMM `BackgroundArms` with `V_SCH25_SCL` + `V2_MIRAGE` block-Schur guards & `0/1/2` x `0/1/2` per-arm independence, lazy `5.9526 <= 6.0 MiB` total footprint, `0 B/tick` ingest, `0 B/slice` solve).
+- **Rigid Spine, Seated/Lying Drift, Straps & Online Mounting:** `0.000000 mm` rigid 3D Cosserat smooth spine IK (`AnalyticalSmoothSpine` `M2c` with single-pass `Constraint.kt` equivalence), coupled 3D PCB seated/lying yaw-drift estimator (`SeatedLyingDriftEstimator` with `B2` `6 min` `phi_pcb` rollover, actual-time `40 ms` binning, STFT slow-turn veto, and accel-independent arm cutoff), `OnlineTrackerPositionEstimator` (anatomical cold priors, full FP64 `R_right` transport, cold-boot unmounted slot masking), and coupled `OnlineMountingEstimator` (`slots 0..6`, arms excluded).
+- **Hardware Normalization, Calibration & Safety Rails:** Unfiltered `Tracker.getPhysicsRotation()` + `StampedLock` seqlocks + independent `lastAccelTickNs` freshness contract (`-80.1%` trimmed `Tracker.kt` diff), heartbeat no-spoof & rate-adaptive `50 Hz` packet age, `HmdRecenterGuard` `90 ms` gravity-aligned `SE(2)` optical-hold filter, `TrackerAccelPolarityMonitor` (`4-op R_z` live + `24/24` `O_24` batch handoff + WP1 repeat-cal survival), `8T` physical foot alignment + per-slot `StayAligned`, `LegTweaks` seated knee guard & lowest-foot floor-jump recovery, `TrackerResetsHandler` sideways `YZX` gimbal-lock fix & supine/UI-reach `armUpY` Fix A, unified `CalibLifecycle` + `UnifiedCalibration*.kt` (`D2a` deep-squat `R4` attenuation + Auto-Mount `k_sta = 1.0`, saturation-gated `ArmCoreset`, `720 deg` torso-travel arm-drift gate, `-Xmx128M`-safe `<= 24k` `IkCaptureBuffer` + `5:00` auto-stop), `LiveSwapMonitor`, `SessionShiftDetector`, UI support controls (master SHARK ON/OFF bypass, Reset All Learned State, zero-PII Copy Support Summary), and privacy-first `~200 Hz` `SHARK-HRR-v1` recording.
 
 Stock SlimeVR (`C:\Program Files (x86)\SlimeVR Server\`), `%APPDATA%\dev.slimevr.SlimeVR\vrconfig.yml`, and SolarXR (`ws://localhost:21110`) remain untouched by default; custom UI toggles and learned 3D strap/mounting offsets live in sibling `%APPDATA%\dev.slimevr.SlimeVR\ik_heading_config.yml`.
 
@@ -52,29 +55,26 @@ Stock SlimeVR (`C:\Program Files (x86)\SlimeVR Server\`), `%APPDATA%\dev.slimevr
 
 | Path | Purpose | Size |
 |---|---|---:|
-| [sessions_highrate/](sessions_highrate/) | Preserved `~200 Hz` `.slimebin` + `.meta.json` + `_resets.jsonl` hardware captures (`28` curated `10.5545-hr` / `5,992,214`-frame captures `095645`..`023041`) | ~4.33 GiB |
+| [sessions_highrate/](sessions_highrate/) | Preserved `~200 Hz` `.slimebin` + `.meta.json` + `_resets.jsonl` hardware captures (`62` captures on disk; `42`-capture curated `13.38-hr` / `7,641,536`-frame continuous regression corpus incl. `#42` `rec_2026-12-13_100657`) | Local dataset |
 | [data/cmu_mocap/](data/cmu_mocap/README.md) | **Permanent retained dataset**: commercial-safe **CMU Graphics Lab Motion Capture Database** in `120 Hz` BVH format (`2,548` skeletal clips across `113` subjects, `~9.87 hr`, Bruce Hahne 2010 `cmuconvert-mb2` via [una-dinosauria/cmu-mocap](https://github.com/una-dinosauria/cmu-mocap), unrestricted research & commercial use) | ~3.01 GiB |
-| [etalon/](etalon/README.md) | Golden `10.5545-hr` labeled regression suite (`28` curated captures `095645`..`023041`, `5,992,214` frames, `0` drops; frozen `baseline_shark_v1.json` at `alpha/v1 @ 0b6adc1a4` + `ref_v3_2` & `baseline_shark_v1_calib.json`, plus historical `baseline_9fd1c1ca.json`, `baseline_7760ee69.json`, `baseline_f322ccf0.json`, `MORNING_REPORT_20261125.md`, `proposals/`) | ~5.95 MiB |
-| [engineering_review/](engineering_review/REVIEWER_PLAYBOOK.md) | Shared team card ([AGENT_BRIEF.md](engineering_review/AGENT_BRIEF.md), Regression-vs-Unmasking rule), permanent 5-lens IK audit checklist ([CHECKLIST.md](engineering_review/CHECKLIST.md)), & two-stage Builder -> fresh `Model: "pro"` Reviewer playbook ([REVIEWER_PLAYBOOK.md](engineering_review/REVIEWER_PLAYBOOK.md)) | ~34 KB |
-| [shark_py/](shark_py/PORTING_MAP.md) | Python research baseline derived from the Kotlin engine at `0b6adc1a4`, with optical arm heading in normal replay. The compiled loop also provides reference-seeded Equalize, batch calibration, CMU SIL and spike-gate evaluation. | About 40k lines of Python |
-| [tools/](tools/) | Interactive Replay Viewer, Java replay runners, offline pose reconstruction, live-versus-reference comparison, CMU SIL and corpus gates, diagnostics, dashboards and portable packaging. | ~3.5 MiB |
-| [results/](results/) | Four dark-theme `1800x1050` verification dashboards (`viz_track1_seated_drift.png`, `viz_bugs_and_latency.png`, `viz_track2_onboarding_shift.png`, `viz_corpus_spike_gate.png`), permanent [results/research/](results/research/) audits & verdicts (incl. `MULTI_USER_HARDWARE_TELEMETRY_AND_LATENCY_20261202.md`, `HARDWARE_PROTOCOL_COMPATIBILITY_20261202.md`, `LIVE_PER_ARM_CONTROLLER_RECOVERY_20261202.md`, `SERVER_RUNTIME_AND_MATH_OPTIMIZATION_20261201.md`, `STAGE3B_ESKF_AND_UHAT_VERDICT_20261129.md`), [results/friend_guide/](results/friend_guide/DISCORD_FIRST_TIME_GUIDE.md), showcase GIFs & plots | ~40.8 MiB |
-| [backups/](backups/) | Gitignored local backups: `analytical_smooth_spine_1d_sig28/`, `rigid_pip_9imu_v3/`, `vrconfig_backup_20261123_0308.yml`, preserved session staging/master backups, and session handoffs | Local only |
-| `processing_cache/` | Gitignored local rebuildable caches: `viewer_cache/` (Replay Viewer bins, avatar, annotations, tags), `ref_cache/` (active `ref_v4_1`, `user1`, `user2` `.ref.npz`), `parity_goldens/`, and `electron_linux_cache/` | Local only |
+| [etalon/](etalon/README.md) | Golden `13.38-hr` continuous regression suite (`42` curated captures, `7,641,536` frames, `0` drops; frozen `baseline_shark_v2.json`, `baseline_shark_v2_eq0.json`, & `baseline_shark_v2_calib.json` at `alpha/v2 @ ebd6b198b` + `ref_v4_3`, alongside archived `baseline_shark_v1*.json`, canonical `user_proportions.json`, `timelines/`, and historical baselines) | ~14 MiB |
+| [engineering_review/](engineering_review/REVIEWER_PLAYBOOK.md) | Shared team card ([AGENT_BRIEF.md](engineering_review/AGENT_BRIEF.md), Regression-vs-Unmasking rule), permanent 5-lens IK audit checklist ([CHECKLIST.md](engineering_review/CHECKLIST.md)), Builder -> fresh `Model: "pro"` Reviewer playbook ([REVIEWER_PLAYBOOK.md](engineering_review/REVIEWER_PLAYBOOK.md)), & [SIGNAL_DEBUG_PROTOCOL.md](engineering_review/SIGNAL_DEBUG_PROTOCOL.md) | ~38 KB |
+| [tools/](tools/) | Java-only Replay Viewer (`shark_replay_viewer.{py,html}`), Java replay runners (`EtalonReplayRunner.java` with `--shark-off` & `--calib-windows`, `RefSeededReplayRunner.java` with `--shark-off` only), offline `ref_v4_3` ground-truth solver, continuous `42/42` Normal + `Eq0` gates, CMU SIL, `run_suite.py`, `check_architecture.py`, all `tools/` tests (`89/89` PASS: `54` in `tools/tests/` + `35` in `tools/test_*.py`), dashboards, and portable packaging | ~4 MiB |
+| [results/](results/) | Dark-theme `1800x1050` verification dashboards (`viz_*.png`), permanent [results/research/](results/research/) audits & verdicts (incl. `ALPHA_V2_ONLINE_CLEAN_ROOM_AND_AUDIT_20261213.md`, `ELBOW_AUTOMOUNT_LYING_RESET_AND_POLARITY_20261213.md`, `HUMERAL_STA_AND_CLAVICLE_RISE_BRIEF_20261213.md`, `CALIB_AND_MOUNTING_ANTI_FLIP_20261213.md`, `CANONICAL_USER_PROPORTIONS_REPORT_20261210.md`), [results/friend_guide/](results/friend_guide/DISCORD_FIRST_TIME_GUIDE.md), showcase GIFs & plots | ~41 MiB |
+| `backups/` | Gitignored local backups (`analytical_smooth_spine_1d_sig28/`, `rigid_pip_9imu_v3/`, `vrconfig_backup_*.yml`, preserved staging backups) | Local only |
+| `processing_cache/` | Gitignored local rebuildable caches: `viewer_cache/` (Replay Viewer bins, avatar, annotations, tags), `ref_cache/` (active `ref_v4_3` `.ref.npz`), and `electron_linux_cache/` | Local only |
 | [references/](references/REFERENCES.md) | Categorized attribution index covering open-source projects, datasets, algorithm/physics foundations, OS scheduling/runtime references, biomechanics literature, and surveyed papers ([REFERENCES.md](references/REFERENCES.md)) | ~158 KB |
-| [HANDOFF.md](HANDOFF.md) | 60-second master technical handoff for official stable `alpha/v1 @ 0b6adc1a4` + `ref_v3_2` + Phase 39 canonical Python reference `shark_py/` (state, architecture, decision tree, scorecards, artifacts, post-round & `alpha/v2` open items) | - |
-| [CODE_MAP.md](CODE_MAP.md) | Exact symbol & line-number anchor map across `:server:core` / `:server:desktop` / `gui/` / `shark_py/` / `tools/` / `engineering_review/` / `results/` verified at `0b6adc1a4` + `ref_v3_2` | - |
-| [DEVELOPMENT_STORY.md](DEVELOPMENT_STORY.md) | Plain-English history of the live tracker, Python replay and optical arm-heading research | - |
+| [HANDOFF.md](HANDOFF.md) | 60-second master technical handoff for `alpha/v2 @ ebd6b198b` (`v21.1.2-shark-alpha-v2`) Java-only state (architecture, `42/42` baselines, scorecards, artifacts, and Phase 2 next steps) | - |
+| [CODE_MAP.md](CODE_MAP.md) | Automated symbol & line-number anchor map across `SlimeVR-Server alpha/v2` (`48` `ik/*.kt`, Desktop, Android, GUI, `72` JUnit suites: `69` `:server:core` + `3` `:server:desktop`) and `SHARK` (`tools/`, `tools/tests/`, `engineering_review/`, `results/research/`) verified via `check_architecture.py --check-codemap` | - |
+| [DEVELOPMENT_STORY.md](DEVELOPMENT_STORY.md) | Plain-English chronological history from `v21.1.0` through `alpha/v1`, `ref_v4_3`, and the clean-room single-engine `alpha/v2` Java-only cutover | - |
 | [LESSONS_LEARNED.md](LESSONS_LEARNED.md) | Physical limits, experiments, failure diagnoses and engineering lessons from replay and live tracking | - |
 | [progress.md](progress.md) | Chronological project log and verification results | - |
 
 ---
 
-## 1. Launch Custom `SlimeVR-Server` (`alpha/v1`)
+## 1. Launch Custom `SlimeVR-Server` (`alpha/v2`)
 
-The optical arm-heading implementation is in server source revision `091b27aec`. The Java viewer uses the JAR you supply; the older Wave 2.5 packages listed below contain `0b6adc1a4`. [Server port and Spark validation](results/research/OPTICAL_ARM_SERVER_PORT_20261205.md)
-
-The packaged Wave 2.5 release `0b6adc1a4` (`SlimeVR Server 0b6adc1a`, `25` commits atop tag `v21.1.0-shark-alpha1` @ `1dc83fb63` incl. CI-only `upstream/main` sync `09882576c`) ships Wave 2.5 atop Wave 2 (`73ed1f5b4`): privacy-first `SHARK-HRR-v1` recording metadata cleanup (zero PII/HWIDs, strict allowlists, local salted SHA-256 `T1..Tn` tracker IDs), conservative safe defaults (`K9` `poseDisagreementGuardEnabled = false` opt-in, fresh-install `FiltersConfig` `type = "none"` / `amount = 0.0f` without overwriting existing `vrconfig.yml`), dual-sink automatic calibration recording with hard `5:00` (`300 s`) auto-stop + `<= 24k` `-Xmx128M` compaction + green UI save banner, and 3 UI support controls (master SHARK ON/OFF vanilla bypass, Reset All Learned State, zero-PII Copy Support Summary), verified green across Gradle/JUnit (`820/821` PASS, `0` fail), GUI lint/build, standalone 50k soak (`12.762 / 14.958 us/tick`), `-Xmx128M` `--calib-eval` (`19/19` real `cv_prop_mean 2.672 -> 2.626%`, `15/15` synth `max = 2.685 cm`, `45 MB` ballast `1.03 < 6.0 MB`), `27/27` CMU SIL, and `28/28` Spark continuous 11-KPI gate + re-frozen baseline (`384/384 UNCHANGED` self-diff on `ref_v3_2`), and is ready for live VR and friend testing (see [DISCORD_FIRST_TIME_GUIDE.md](results/friend_guide/DISCORD_FIRST_TIME_GUIDE.md)):
+The active live server is `SlimeVR-Server alpha/v2 @ ebd6b198b` (tag `v21.1.2-shark-alpha-v2`; `dist\slimevr.jar` = `26,366,242` B / `25.14 MiB`, SHA-256 `189a55f33e25c7d096e90b9778445961c21ffa67bc9d8b9a04a9e8929e965ae0`, bit-identical Windows == Spark). See [ALPHA_V2_ONLINE_CLEAN_ROOM_AND_AUDIT_20261213.md](results/research/ALPHA_V2_ONLINE_CLEAN_ROOM_AND_AUDIT_20261213.md) and [DISCORD_FIRST_TIME_GUIDE.md](results/friend_guide/DISCORD_FIRST_TIME_GUIDE.md):
 
 1. Close any running stock SlimeVR Server (port `21110` must be free).
 2. Run the custom launcher (native local Electron GUI + custom `dist\slimevr.jar`):
@@ -85,7 +85,7 @@ The packaged Wave 2.5 release `0b6adc1a4` (`SlimeVR Server 0b6adc1a`, `25` commi
    ```bat
    "E:\Development\SlimeVR\SlimeVR-Server\Run_Custom_SlimeVR.cmd" --stock-gui
    ```
-   Or launch/share the zero-trace portable Windows (`SlimeVR-Server\dist\SlimeVR_Custom_Portable\Start_SlimeVR_Beta.cmd` / `SlimeVR_Custom_Portable_0b6adc1a.zip`, `47.34 MiB`, `49,636,016` B, SHA-256 `3d3a0193d147caab2a8da4d8c877da67026f62631e84da9da23c92565b6c0cc4`) or Linux `x64` CachyOS/Arch (`SlimeVR_Custom_Portable_Linux_x64_0b6adc1a.tar.gz`, `156.98 MiB`, `164,610,214` B, SHA-256 `4c47b3743fcf576626248d0457ba8aa1ed52813df5bb81c9e868a01b1ddcc300`) builds. Both isolate Electron + Java via `portable.mjs` and `--user-data-dir`, auto-clone `vrconfig.yml` (proportions preserved, `Filtering = OFF` only on the clone) and `ik_heading_config.yml` (if present), bundle `first_time_setup_robot.gif` (`7,983,771` B) and the `/first-time-setup` wizard inside `app.asar` (`45,007,462` B / `42.92 MiB`, SHA-256 `11584c0c3d3d2cc9033b5f8d26393878ad134513442b28c74152105a4a757297`), route `[200Hz]` and automatic calibration `HighRateRecorder` captures via `SLIMEVR_RECORDER_DIR` into `<unpacked_portable_folder>\recordings\`, connect to SteamVR automatically, and leave host `%APPDATA%` untouched:
+   Or build/share zero-trace Windows ZIP and/or Linux `x64` tar.gz portable packages (isolating Electron + Java via `portable.mjs` and `--user-data-dir`, routing recordings via `SLIMEVR_RECORDER_DIR` into `<unpacked_portable_folder>\recordings\`, and leaving host `%APPDATA%` untouched):
    ```powershell
    # Build zero-trace Windows ZIP and/or Linux x64 tar.gz portable packages
    C:\Users\manok\anaconda3\python.exe tools\build_portable_zip.py --target all
@@ -93,7 +93,7 @@ The packaged Wave 2.5 release `0b6adc1a4` (`SlimeVR Server 0b6adc1a`, `25` commi
    # Mirror unified codebase + datasets to DGX Spark (/home/nikki/Inverse Kinematic Heading Recovery/)
    C:\Users\manok\anaconda3\python.exe tools\sync_to_spark.py --full --status
    ```
-3. Recommended SlimeVR setting: keep **`Filtering = OFF` (`none / 0%`)** (now the fresh-install `FiltersConfig` default, while never overwriting existing `vrconfig.yml`) so tracker orientations and `linear_accel` stay `0.00 ms` phase-locked without prediction overshoot (the UI alerts automatically in `Sidebar` `PreviewAlerts` if tracker filtering is enabled). `HighDisturbanceTrackerFilter` (`K9`) defaults to OFF (`poseDisagreementGuardEnabled = false`) and can be enabled per preference in Smart Tracking Settings alongside Master SHARK ON/OFF bypass, Reset All Learned State, and Copy Support Summary.
+3. Recommended SlimeVR setting: keep **`Filtering = OFF` (`none / 0%`)** (fresh-install `FiltersConfig` default, never overwriting existing `vrconfig.yml`) so tracker orientations and `linear_accel` stay `0.00 ms` phase-locked without prediction overshoot (the UI alerts automatically in `Sidebar` `PreviewAlerts` if tracker filtering is enabled). Master SHARK ON/OFF bypass, Reset All Learned State, and zero-PII Copy Support Summary are available in Smart Tracking Settings.
 
 ---
 
@@ -109,85 +109,66 @@ Each capture saves `rec_YYYY-MM-DD_HHMMSS.slimebin` (or `autocalib_<proportions|
 
 ---
 
-## 3. Verification Gates (`SHARK` 11-KPI SIL Bench), `etalon/` Replay & CMU Suites
+## 3. Verification Gates (`alpha/v2` Java-Only), `etalon/` Replay & CMU Suites
 
-Use `tools/run_ref_spike_gate.py`, `tools/run_cmu_sil_check.py`, `tools/EtalonReplayRunner.java --calib-eval`, and `tools/run_etalon_check.py` to verify the `28`-capture (`10.5545-hr`, `5,992,214`-frame) corpus against the re-frozen `etalon/baseline_shark_v1.json` (`1,410,258` B, SHA-256 `a9b0abd040bfeb26a349dfdb48d8c274368892b149d15e10db90e5a7ee4dad68`, live Spark self-diff `384/384 UNCHANGED`, `has_regression = false`, `max_abs_delta = 0.0`, byte-exact Windows == Spark parity) and `etalon/baseline_shark_v1_calib.json` (`29,612` B, SHA-256 `19b156095804a21bb718b54ba10513ab07fc4afe0ea6711d848d5a402a2f3e69`, `cv_prop_mean 2.672 -> 2.626%`) on official stable `alpha/v1 @ 0b6adc1a4` + `ref_v3_2`:
+Use `tools/run_suite.py`, `tools/check_architecture.py`, `tools/run_ref_spike_gate.py`, `tools/run_cmu_sil_check.py`, `tools/check_user_proportions.py`, and `tools/EtalonReplayRunner.java --calib-eval` to verify `SlimeVR-Server alpha/v2 @ ebd6b198b` (`dist\slimevr.jar`) against the frozen `42`-capture (`13.38 hr`, `7,641,536` frames, `ref_v4_3`, `ref_algo_hash = 224af55e7e3f`) baselines (`etalon/baseline_shark_v2.json`, `etalon/baseline_shark_v2_eq0.json`, and `etalon/baseline_shark_v2_calib.json`; archived `etalon/baseline_shark_v1*.json` preserved alongside):
 
 ```powershell
-# Fast 4-session flagship smoke replay (9T + 6T, stride=1)
+# Standard SHARK test suite runner (fast / full / release; tools/ pytest + Gradle)
+C:\Users\manok\anaconda3\python.exe tools\run_suite.py --tier fast
+C:\Users\manok\anaconda3\python.exe tools\run_suite.py --tier full --host auto
+
+# Fast <2 s architecture, C2 method-size, Ref$, API 26, and CODE_MAP.md check
+C:\Users\manok\anaconda3\python.exe tools\check_architecture.py --check-codemap
+
+# Permanent 42/42 (13.38 hr) continuous Normal + Eq0 diff gate (--engine java default)
+C:\Users\manok\anaconda3\python.exe tools\run_ref_spike_gate.py --all --layout 9 --engine java --mode both --max-speed --diff-baseline etalon\baseline_shark_v2.json
+
+# Permanent 120 Hz CMU MoCap Software-in-the-Loop (SIL) regression gate (27 clips <= 30 rad/s)
+C:\Users\manok\anaconda3\python.exe tools\run_cmu_sil_check.py --full --max-speed
+
+# Canonical per-user proportions verification (EtalonReplayRunner --calib-windows)
+C:\Users\manok\anaconda3\python.exe tools\check_user_proportions.py --verify
+
+# Fast 4-session flagship smoke replay or full Etalon replay
 C:\Users\manok\anaconda3\python.exe tools\run_etalon_check.py --quick
-
-# Full Etalon replay (auto-scales CPU/RAM safely by default; add --max-speed when idle)
-C:\Users\manok\anaconda3\python.exe tools\run_etalon_check.py --all --layout both
 C:\Users\manok\anaconda3\python.exe tools\run_etalon_check.py --all --layout both --max-speed
-C:\Users\manok\anaconda3\python.exe tools\run_etalon_check.py --all --layout both --jvm-prop probe.seated=false --jvm-prop probe.anatCold=true --jvm-prop probe.logSeated=false
 
-# Permanent 120 Hz CMU MoCap Software-in-the-Loop (SIL) regression gate (27 clean clips <= 30 rad/s)
-C:\Users\manok\anaconda3\python.exe tools\run_cmu_sil_check.py --quick
-C:\Users\manok\anaconda3\python.exe tools\run_cmu_sil_check.py --full
-
-# Permanent 28/28 (10.5545-hr) .ref.npz v3.2 verifier & 11-KPI continuous SIL diff gate (auto-scales CPU/RAM by default; add --max-speed when idle)
-C:\Users\manok\anaconda3\python.exe tools\run_ref_spike_gate.py --all --layout 9
-C:\Users\manok\anaconda3\python.exe tools\run_ref_spike_gate.py --all --layout 9 --max-speed
-# DGX Spark, from the project directory with its existing .venv
-# OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMBA_NUM_THREADS=1 TORCH_NUM_THREADS=1 .venv/bin/python tools/run_ref_spike_gate.py --all --layout 9 --engine python --max-speed --diff-baseline etalon/baseline_shark_v1.json
-
-# Render dark-theme 1800x1050 verification dashboards into results/
+# Single-capture live-vs-reference comparison & dashboards
+C:\Users\manok\anaconda3\python.exe tools\compare_live_vs_reference.py sessions_highrate\rec_2026-11-30_023041.slimebin --layout 9 --engine java
 C:\Users\manok\anaconda3\python.exe tools\render_verification_dashboard.py --out-dir results
-
-# Python reference on Windows. Set up and activate the shark_py environment in section 4.
-conda activate shark_py
-python -m shark_py verify-clean
-python -m shark_py calib-eval --sessions-dir sessions_highrate
-python -m shark_py cmu-sil --full
-python -m shark_py replay --slimebin sessions_highrate\rec_2026-11-30_023041.slimebin --layout 9
-python tools\compare_live_vs_reference.py sessions_highrate\rec_2026-11-30_023041.slimebin --layout 9 --engine python
-python tools\run_ref_spike_gate.py --all --layout 9 --engine python --max-speed --diff-baseline etalon\baseline_shark_v1.json
 ```
 
-### Wave 2.5 benchmark at `alpha/v1 @ 0b6adc1a4` + `ref_v3_2`
+### Verified `alpha/v2` Release Scorecard (`ebd6b198b`, `v21.1.2-shark-alpha-v2`, `ref_v4_3`)
 
-- **Python replay history.** At `c97d071`, the 97,005-line reference ran the 28-capture Spark corpus in 12.07 minutes, down from 43.80 minutes at `cefc24c`. The next compact array implementation reached 16,281 lines. Compiling the frame loop added explicit module states, reusable work arrays, and replay I/O. See the [porting map](shark_py/PORTING_MAP.md) for the current source layout and the [handoff](HANDOFF.md) for verification results.
-
-- **Gradle + JUnit + GUI + Packaging:** `./gradlew spotlessCheck :server:core:test :server:desktop:test :server:desktop:shadowJar --rerun-tasks --no-daemon --max-workers=1` PASS (**`820 / 821`** JUnit tests = `805/806` `:server:core` across `38` suites incl. `6/6` `Wave25SupportAndAutoCalibTest`, `6/6` `HighRateRecorderTest`, `2/2` `BatchHeapLimit128MTest` all `9` stages incl. `300 s / 60,000`-frame & `23,999`-frame `-Xmx128M` `0.00 MB` retained, `19/19` `Wave2DropInsAndProtocolP0Test`, `18/18` `LivePerArmControllerTrackingTest`, `25/25` `BackgroundReferenceEstimatorTest`, `14/14` `SessionShiftDetectorTest`, `21/21` `AutoHeadingRecoveryTest`, `15/15` `AnalyticalSmoothSpineTest`, `3/3` `PerformanceAndLeakSoakTest` + `15/15` `:server:desktop` across `3` suites incl. `9/9` `IkSidebandServerTest`; `0` fail, `0` err, `1` optional absent-`001619` skip, `0` non-ASCII, Android API 26 clean, `0` hot-path boxing, `0` methods `> 8,000 B`, GUI `pnpm run lint` & `pnpm run build` PASS, Pass-2 & Pass-3 fresh `Model: "pro"` PR `APPROVE` `0 P0 / 0 P1 / 0 P2`); `dist\slimevr.jar` = `29,065,077` B (`27.72 MiB`, `SlimeVR Server 0b6adc1a`, SHA-256 `c1bb3e672739e197b15fbbee2e972d855eb6492d01af708123567466c7808f2c`).
-- **50k Tick Soak (`PerformanceAndLeakSoakTest`), Real-Capture Runtime & BgRef Footprint:** **`12.762 us/tick`** steady (`+0.02 MB`) / **`14.958 us/tick`** active-reset (`p95 = 19.2 us`, `p99 = 32.4 us`, `+0.00 MB`, **`0.000000 mm`** max bone stretch - `~2x` faster default active tick with `K9=OFF`), `BackgroundReferenceEstimator` lazy `Arena = 6,800,029 B` / `total = 6,813,547 B` (**`6.4979 MiB <= 6.50 MiB`**, `0 B` growth; `0 B` disabled or `< 6T`), `0 B/tick` ingest (`0.609 us/tick`), and `0 B/slice` solve (`ThreadMXBean`).
-- **Batch Calibration & `-Xmx128M` (`--calib-eval --heap-ballast-check`):** **`19 / 19`** real slices PASS (`0` false accepts, `0` false rejects; `cv_prop_mean 2.672 -> 2.626%`), **`15 / 15`** synthetic statures PASS (`1.50..2.00 m` across `-0.15/+0.00/+0.15 m` floor shifts, max `synth_foot_closure_cm = 2.685 cm`), re-frozen as `etalon/baseline_shark_v1_calib.json` (`29,612` B, SHA-256 `19b15609...3e69`), and `-Xmx128M` child JVM with `45.00 MB` live ballast PASS (`1.03 < 6.0 MB`).
-- **CMU `120 Hz` SIL (`run_cmu_sil_check.py --full --max-speed`):** **`27 / 27` PASS** (`100.00%` exact passthrough, `0.000 deg` RMSE, `0.000 ms` lag, `0.000 mm` stretch, `3.41 s`).
-- **Spark `28/28` Continuous 11-KPI Gate (`10.5545 hr`, `5,992,214` frames, `REF_ALGO_VERSION = "ref_v3_2"`, `ref_algo_hash = b0019e030a70`):** Full `28/28` Spark diff vs Wave 2 (`73ed1f5b4`, `178.16 s`) scored **`27 IMPROVED / 307 UNCHANGED / 18 TRADE-OFF / 32 expected K9=OFF`** (`0` genuine non-`K9=OFF` regressions; `KPI-4`/`KPI-8`/`KPI-10` 100% UNCHANGED, `unexplainedFlips` `1==1`, `unexplained_causal_yaw` `1224->1224`, e.g. `t_rec_w -> 0.000 s`, `023041 R_THIGH->R_SHIN.max -34.30 deg`, `R_FOOT.max -8.46 cm`), cleanly re-frozen as `etalon/baseline_shark_v1.json` (`1,410,258 B`, SHA-256 `a9b0abd0...ad68`; live Spark self-diff **`384/384 UNCHANGED`**, `has_regression = false`, `max_abs_delta = 0.0`, `173.15 s` wall, `28/28` `.ref.npz` HITs, `0` NaNs, `0` lockups, `0.000534 mm` live / `0.000000 mm` ref stretch).
-- **Historical `2223b8294` Reference (Pre-Stage 2/3A):** Prior `alpha/v1 @ 2223b8294` also passed `25`-capture Etalon Track 1 OFF (`1522P/47W/47F`, `0` `NON_UPRIGHT_PULL`) & Track 1 ON (`1433P/67W/116F`), `81/81` full-pipeline CMU athletic stress, Track 1 `26/26` (`vecRMSE 1.272..2.550 dpm`), and Track 2 live-JAR suites (`0/9` walk FPR, `84/84` Auto-ID, `45/45` live swaps, `26/26` Mod B GREEN, `32/33` Live E2E).
-
-For single-capture inspection or Gradle Kotlin JUnit suites in `SlimeVR-Server`, use `tools/run_replay_check.py`, `read_highrate_rec.py`, `forensic_reconstruct.py`, `offline_pose_reconstructor.py`, or `compare_live_vs_reference.py`:
-```powershell
-C:\Users\manok\anaconda3\python.exe tools\run_replay_check.py --latest
-C:\Users\manok\anaconda3\python.exe tools\run_replay_check.py --junit-only --junit-full
-C:\Users\manok\anaconda3\python.exe tools\compare_live_vs_reference.py sessions_highrate\rec_2026-11-29_004611.slimebin --layout 9
-```
+- **Server Build, JUnit & Architecture:** `48` `ik/*.kt` (`43,163` LOC, `-40.7%` vs `v1`); `dist\slimevr.jar` = `26,366,242` B (`25.14 MiB`, SHA-256 `189a55f33e25c7d096e90b9778445961c21ffa67bc9d8b9a04a9e8929e965ae0`, bit-identical Windows == Spark); **`979/979` JUnit PASS**; `check_architecture.py` PASS (`231/231` classes, max `4,043 B < 7,000 B`, `Ref$ = 0`, `API 26 = 0`).
+- **50k Tick Soak & BgRef Footprint:** **`12.471 / 13.920 us/tick`** 50k soak (`0.000000 mm` max bone stretch); `BackgroundReferenceEstimator` lazy footprint **`5.9526 <= 6.0 MiB`** (`0 B` disabled or `< 6T`, `0 B/tick` ingest, `0 B/slice` solve).
+- **`42/42` Continuous Normal + `Eq0` Gate (`ref_v4_3`, `ref_algo_hash = 224af55e7e3f`, `7,641,536` frames / `13.38 hr`, `302.96 s` wall on 18-core DGX Spark):**
+  - `41`-capture parity vs `ebd6b198b`: Normal mean MAE **`7.0879 deg`** (body `6.3743`, arm `11.5403`, vs `v1` `8.6006 deg`, `73W/5L`); `Eq0` mean MAE **`2.1651 deg`** (body `1.6211`, arm `5.5595`, vs `v1` `2.3534 deg`, `6W/5L`).
+  - Capture `#42` (`rec_2026-12-13_100657`, `36.5 s` supine lying): `0` NaN, `0` lockups, `0` flips, `0` `> 10 deg` excursions (`0.000275 mm` stretch).
+  - Structural invariants: `42/42` `.ref.npz` HIT, `0` NaN, `0` lockups, `0` flips, `maxLiveStretch = 0.000534 mm` (Normal) / `0.000532 mm` (`Eq0`), `maxRefStretch = 0.000000 mm`.
+  - Frozen `etalon/baseline_shark_v2.json` (`3,323,548` B, SHA-256 `df0071ad...57d3e`, self-diff `371/371` KPIs + `378/378` slots `UNCHANGED`, `max_abs_delta = 0.0`) and `etalon/baseline_shark_v2_eq0.json` (`3,077,384` B, SHA-256 `a6409f18...448`, self-diff `386/386` KPIs + `378/378` slots `UNCHANGED`, `max_abs_delta = 0.0`).
+- **Batch Calibration & `-Xmx128M` (`--calib-eval --heap-ballast-check`, `etalon/baseline_shark_v2_calib.json`, `48,468` B, SHA-256 `3d6da358...0254`):** **`21/21`** real (`cv_prop_mean = 3.645%`, `upper_arm_cv = 1.063%`, `eye_height_cv = 0.851%`), **`15/15`** synthetic statures (`max_foot_closure = 0.651 cm`), **`5/5`** `mount_arms`, and `-Xmx128M` ballast **`1.06 < 6.0 MB`**.
+- **Other Gates:** **`27/27`** `120 Hz` CMU SIL PASS (`5.33 s`, `100.00%`, `0.000 mm` stretch), `check_user_proportions.py --verify` PASS (`5.58 s`, `etalon/user_proportions.json` SHA-256 `F811ACB5...1960` untouched), and pure-`tools/` Python test suite **`89/89` PASS** (`54` rescued tests across `7` files in `tools/tests/` + `35` tests across `4` existing `tools/test_*.py` files; `28.24 s` on Windows base Anaconda; **`87/87` fast PASS** in `16.04 s` on Spark `.venv`).
 
 ---
 
-## 4. Python environment and Replay Viewer
+## 4. Python Environment and Replay Viewer (Java-Only `alpha/v2`)
 
-Create the dedicated Windows environment once from the repository root. Its specification selects Python 3.11, Numba and MKL NumPy. Activate it for the Python examples above. DGX Spark uses its existing `.venv` and prebuilt ARM64 wheels. [Windows environment](shark_py/environment.yml) | [Spark requirements](shark_py/requirements.txt)
+SHARK `alpha/v2` retired the `v1` `shark_py/` Python engine mirror and requires **zero `shark_py` or `numba`**. All live/replay physics execute directly against the real Kotlin `dist/slimevr.jar` via JDK 17 (`EtalonReplayRunner.java` and `RefSeededReplayRunner.java`), while standard Python (`3.11+`, base Anaconda `C:\Users\manok\anaconda3\python.exe` on Windows or `.venv` on DGX Spark) powers the Replay Viewer, offline `ref_v4_3` ground truth, and continuous evaluation tools:
 
 ```powershell
-conda env create -f shark_py\environment.yml
-conda activate shark_py
-$env:OMP_NUM_THREADS = '1'
-$env:OPENBLAS_NUM_THREADS = '1'
-$env:MKL_NUM_THREADS = '1'
-$env:NUMBA_NUM_THREADS = '1'
-$env:TORCH_NUM_THREADS = '1'
+# Optional clean Python environment for SHARK tools/ (no shark_py or numba needed)
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r tools\requirements.txt
 ```
 
-Launch `tools\Launch_SHARK_Replay_Viewer.cmd` to view a recording. The launcher prefers the dedicated environment, sets the library thread limits, and opens the Python engine by default. Select Java in the Viewer to compare against the released JAR. Equalize starts from an offline reference pose at the selected time. The CLI equivalent takes `--slimebin`, `--seed-json` and `--dump-live-pose`.
+Launch `tools\Launch_SHARK_Replay_Viewer.cmd` to inspect any recording in 3D/2D. The launcher picks base Anaconda (or active Conda / system Python), auto-detects JDK 17 (`JAVA_HOME`), pins `OMP/OPENBLAS/MKL/TORCH_NUM_THREADS=1`, and runs the Kotlin `alpha/v2` engine by default alongside:
+- **Pure Java Stock Overlay (`--shark-off`):** Runs stock SlimeVR forward kinematics directly in `EtalonReplayRunner` / `RefSeededReplayRunner` for apples-to-apples comparison without Python engine code.
+- **Reference-Seeded Equalize (`RefSeededReplayRunner.java`):** Seeds live tracking from the offline `ref_v4_3` pose at any chosen timestamp `t_0` to inspect clean post-seed divergence and convergence.
+- **Reference Inspector, Calibration Inspector, Tag Filters & Segment Jumps:** Inspects full-3D `ref_v4_3` attachment curves, Pass 1 vs Pass 2 residuals, anonymized timeline labels, and calibration diagnostics.
 
-A normal Python replay uses three threads for one recording. The frame loop runs on the first, the background reference solve runs on the second, and TinyOri inference and swap checks share the third. The library limits above also apply to each process in a Spark `--max-speed` run. Numba uses the package's regular `__pycache__` directories across runs.
-
-The default Python viewer now checks whether a first single-arm heading correction explains the measured hand path better than holding. On full-rate 9-tracker replays with background tracking and recorded arm geometry, it also uses repeated optical hand poses to carry an established arm heading through gaps. The **Signed Yaw Error (Online - Ref)** plot compares the result with the offline reference. On recording `085001` the old right-arm correction reached +11.11 deg; the new replay holds it at 0 deg. [Optical arm-anchor results and limits](results/research/OPTICAL_ARM_ANCHOR_20261205.md)
-
-The standalone comparison and gate tools default to Java. Use `--engine python` for Python, or `--engine diff` in `compare_live_vs_reference.py` for both. Its `--replay-threads` and `--num-threads` options accept 1 or 3 for Python and 1, 2 or 3 for Java. The CLI `python -m shark_py cmu-sil` uses Python by default.
-
-The Java replay tools require JDK 17. Standalone plotting and research tools have additional dependencies in [tools/requirements.txt](tools/requirements.txt).
+Standalone comparison and corpus gate CLIs (`compare_live_vs_reference.py`, `run_ref_spike_gate.py`, `run_etalon_check.py`) default to Java (`--engine java`) and require JDK 17 plus [tools/requirements.txt](tools/requirements.txt), while `run_cmu_sil_check.py` runs the self-contained `120 Hz` CMU MoCap SIL gate (`27/27` clips, `100.00%`, `0.000 mm` stretch) directly in Python (`--target raw` default since `K9` is retired).
 
 ## 5. Governance, Dashboards, Reports & Next Queued Upgrades
 
@@ -219,24 +200,24 @@ The Java replay tools require JDK 17. Standalone plotting and research tools hav
   - [TRACK1_TRACK2_VERIFICATION_AND_OPTIMIZATION_20261129.md](results/research/TRACK1_TRACK2_VERIFICATION_AND_OPTIMIZATION_20261129.md) - Consolidated `f6d456dfc..2223b8294` verification, runtime optimization, PR review, and Spark gate report.
   - [CONTROL_THEORY_HEADING_BIAS_RESEARCH.md](results/research/CONTROL_THEORY_HEADING_BIAS_RESEARCH.md), [SEATED_LYING_DRIFT_SUBSPACE_STUDY.md](results/research/SEATED_LYING_DRIFT_SUBSPACE_STUDY.md), [UX_ONBOARDING_RECOVERABILITY_STUDY.md](results/research/UX_ONBOARDING_RECOVERABILITY_STUDY.md), [ZERO_SETUP_FEASIBILITY_STUDY.md](results/research/ZERO_SETUP_FEASIBILITY_STUDY.md), [ARM_CONTROLLER_HANDTRACK_MOUNTING_103616.md](results/research/ARM_CONTROLLER_HANDTRACK_MOUNTING_103616.md), plus `K9_FINAL_*`, `M5_*`, `SOTA_*`, `WHOLE_SYSTEM_UPGRADE_AUDIT.md`, `SPARK_OFFLOAD_REPORT.md`, and `PACKAGING_OPTIONS.md`.
 - **Legacy Audits & Showcase GIFs (`results/`):** [alpha_v1_verification_report.md](results/alpha_v1_verification_report.md), [independent_review_verification_20261124.md](results/independent_review_verification_20261124.md), [slimevr_pr_style_guide.md](results/slimevr_pr_style_guide.md), [offline_pose_reconstruction_strap_wobble.gif](results/offline_pose_reconstruction_strap_wobble.gif), [cmu_mocap_2x4_showcase.gif](results/cmu_mocap_2x4_showcase.gif), [system_architecture_signal_flow.png](results/system_architecture_signal_flow.png), [demo_heading_knobs_recovery.gif](results/demo_heading_knobs_recovery.gif), [showcase_4moves_3d_trackers.gif](results/showcase_4moves_3d_trackers.gif).
-- **Next Queued Upgrades (`alpha/v2`):**
-  1. **Stock `162 Hz` `LegTweaksBuffer` Foot-Sticking Fix:** Unmasked in `c99685053` once replay `dt` matched live `72-160 Hz` VR (`10-24 cm` pins on slow-stepping/uncalibrated segments in `103616`, `095834`, `060149`, `004611`).
-  2. ~~**Zero-Alloc `6x6` Cyclic Jacobi & `commons-math3` Hot-Path Consolidation:**~~ **DONE in `5705f9bab`** (`IkMath.cyclicJacobiSymmetric` + `projectToSo3InPlace` + `ZpFilterScratch`, `-99.2%` 1 Hz pose allocs, `0` new `:server:core` deps).
-  3. **Pre-Existing Baseline Cleanups & Friends Beta (`blind_heldout`):** Inspect `074153` `Constraint.kt` follow-on flip / `.ref.npz` boundary jumps, check optional Etalon slimming, and run multi-user `6T`/`7T`/`BNO085`/`BMI270` friends beta.
+- **Next Queued Upgrades (`alpha/v2` Phase 2):**
+  1. **Phase 2 Unified Calibration Refactor (`UnifiedCalibration*.kt`):** Clean-room consolidation of `UnifiedCalibration*.kt` (`14,941` LOC kept separate during the online `alpha/v2` rewrite) while preserving `21/21` real / `15/15` synth / `5/5` `mount_arms` / `-Xmx128M` ballast invariants.
+  2. **Stock `162 Hz` `LegTweaksBuffer` Foot-Sticking Fix:** Unmasked in `c99685053` once replay `dt` matched live `72-160 Hz` VR (`10-24 cm` pins on slow-stepping/uncalibrated segments in `103616`, `095834`, `060149`, `004611`).
+  3. **Physical Boundaries & Friends Beta:** Address remaining physical boundaries noted in [ALPHA_V2_ONLINE_CLEAN_ROOM_AND_AUDIT_20261213.md](results/research/ALPHA_V2_ONLINE_CLEAN_ROOM_AND_AUDIT_20261213.md) and run multi-user `6T`/`7T`/`BNO085`/`BMI270` friends beta.
 
 ---
 
 ## Terminology Updates
 
-- `OnlineStrapSelfID` -> `OnlineTrackerPositionEstimator` (`OnlineTrackerPositionEstimator.kt`, `OnlineTrackerPositionEstimatorTest.kt`).
-- `LivePoseDisagreementGuard` -> `HighDisturbanceTrackerFilter` (`HighDisturbanceTrackerFilter.kt`, `HighDisturbanceTrackerFilterTest.kt`).
+- `OnlineStrapSelfID` -> `OnlineTrackerPositionEstimator` (`OnlineTrackerPositionEstimator.kt`).
+- `LivePoseDisagreementGuard` -> `HighDisturbanceTrackerFilter` (`K9`, retired in `alpha/v2` along with `TinyOri`, legacy `AutoHeadingRecovery`, `BlindTrackerAutoId`, and the `v1` `shark_py/` Python engine mirror).
 - Historical logs in `progress.md` / `DEVELOPMENT_STORY.md` and backward-compatible YAML/JSON keys (`savedStrapOffsets`, `strapAdaptationEnabled`, `poseDisagreementGuardEnabled`, `strapSelfId`, `poseDisagreementGuard`, `strap_self_id`) retain their original names for existing saved configs and baseline compatibility.
 
 ---
 
-## Building & Running Live VR Server (`SlimeVR-Server`, `alpha/v1`) on Linux
+## Building & Running Live VR Server (`SlimeVR-Server`, `alpha/v2`) on Linux
 
-Note that this repository (`SHARK`) is the Python research, replay viewer, and verification workbench. To compile and run the live SlimeVR server with SHARK on Linux, build the companion server fork ([nikki-uwu/SlimeVR-Server](https://github.com/nikki-uwu/SlimeVR-Server/tree/alpha/v1), branch `alpha/v1`):
+Note that this repository (`SHARK`) is the Replay Viewer, offline `ref_v4_3` ground truth, and continuous verification workbench. To compile and run the live SlimeVR server with SHARK on Linux, build the companion server fork ([nikki-uwu/SlimeVR-Server](https://github.com/nikki-uwu/SlimeVR-Server/tree/alpha/v2), branch `alpha/v2`):
 
 ### Prerequisites
 - **Git**
@@ -245,7 +226,7 @@ Note that this repository (`SHARK`) is the Python research, replay viewer, and v
 
 ### Build & Run
 ```bash
-git clone --recursive -b alpha/v1 https://github.com/nikki-uwu/SlimeVR-Server.git
+git clone --recursive -b alpha/v2 https://github.com/nikki-uwu/SlimeVR-Server.git
 cd SlimeVR-Server
 
 # 1. Build the server JAR -> server/desktop/build/libs/slimevr.jar

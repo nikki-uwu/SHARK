@@ -12,10 +12,10 @@ Pure ASCII. Zero scratch-directory imports.
 
 Usage examples:
   python tools/run_ref_spike_gate.py --cache-only
-  python tools/run_ref_spike_gate.py --all --layout 9
+  python tools/run_ref_spike_gate.py --all --layout 9 --mode both
   python tools/run_ref_spike_gate.py --recordings 044516 074153 --layout 9
-  python tools/run_ref_spike_gate.py --all --freeze-baseline results/baselines/eval_baseline.json
-  python tools/run_ref_spike_gate.py --all --diff-baseline results/baselines/eval_baseline.json
+  python tools/run_ref_spike_gate.py --all --mode both --freeze-baseline etalon/baseline_shark_v2.json --freeze-baseline-eq0 etalon/baseline_shark_v2_eq0.json
+  python tools/run_ref_spike_gate.py --all --mode both --diff-baseline etalon/baseline_shark_v2.json --diff-baseline-eq0 etalon/baseline_shark_v2_eq0.json
 """
 from __future__ import annotations
 
@@ -39,10 +39,10 @@ import csv
 import ctypes
 from datetime import datetime, timezone
 import gc
+import hashlib
 import json
 import math
 from pathlib import Path
-import platform
 import secrets
 import shutil
 import struct
@@ -62,14 +62,17 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from compare_live_vs_reference import (  # noqa: E402
+    DEFAULT_ETALON_CLASS_CACHE,
+    DEFAULT_ETALON_RUNNER_JAVA,
+    DEFAULT_REF_SEEDED_CLASS_CACHE,
+    DEFAULT_REF_SEEDED_RUNNER_JAVA,
     _install_sigterm_handler,
     _load_events_for_recording,
     compare_live_and_reference,
     compute_bone_snr_masks,
-    load_live_pose_dump,
+    ensure_java_runner_compiled,
+    run_live_jar_eq0_replay,
     run_live_jar_replay,
-    run_live_python_eq0_replay,
-    run_live_python_replay,
 )
 from continuous_curve_eval import (  # noqa: E402
     build_equalize_seed_from_ref,
@@ -87,10 +90,8 @@ from offline_pose_reconstructor import (  # noqa: E402
     load_or_build_reference,
 )
 from run_etalon_check import (  # noqa: E402
-    DEFAULT_CACHE_DIR as DEFAULT_JAVA_CLASS_CACHE,
     DEFAULT_EVENTS,
     DEFAULT_JAR,
-    DEFAULT_RUNNER_JAVA,
     DEFAULT_SESSIONS_DIR,
     DEFAULT_SLIMEVR_DIR,
     LONG_CLIP_FRAME_THRESH,
@@ -98,13 +99,15 @@ from run_etalon_check import (  # noqa: E402
     assign_homogeneous_replay_threads,
     build_spark_partitioned_plan,
     discover_linux_big_little_cpus,
-    ensure_runner_compiled,
     estimate_slimebin_frames,
     find_jdk_tools,
     git_info,
     resolve_input_path,
     short_rec_label,
 )
+
+DEFAULT_BASELINE_PATH = PROJ_ROOT / "etalon" / "baseline_shark_v2.json"
+DEFAULT_BASELINE_EQ0_PATH = PROJ_ROOT / "etalon" / "baseline_shark_v2_eq0.json"
 
 # Arrays checked for zero NaN/Inf in cached or newly reconstructed Reference dicts.
 _REF_FLOAT_CHECK_KEYS = (
@@ -677,136 +680,6 @@ def _pin_worker_cpus(cpu_mask: list[int] | None = None) -> None:
         pass
 
 
-def _compute_python_engine_worker_plan(
-    requested: int | None,
-    n_tasks: int,
-    max_speed: bool,
-    bin_sizes_mb: list[float] | None,
-    topo: dict[str, Any],
-) -> tuple[int, dict[str, Any], list[int] | None]:
-    """Host-aware worker sizing for `--engine python` (zero Java subprocess).
-
-    - Windows (e.g. 9950X3D): default W = min(12..15, phys_cores - 1), leaving
-      >= 1 physical core and >= 6.0 GB RAM free.
-    - Linux ARM64 (GB10 / Spark 20 cores): reserve cores [0, 10] (:8002 untouched),
-      pinning up to W = 18 workers to 1-9,11-19.
-    """
-    n_tasks_eff = max(1, int(n_tasks))
-    res = get_system_resources()
-    logical_cpus = max(1, int(res.get("logical_cpus") or 1))
-    effective_cpus = max(1, int(res.get("effective_cpus") or logical_cpus))
-    avail_ram_gb = res.get("avail_ram_gb")
-    total_ram_gb = res.get("total_ram_gb")
-    avail_vram_gb = res.get("avail_vram_gb")
-    total_vram_gb = res.get("total_vram_gb")
-    reserve_ram_gb = 8.0 if max_speed else 10.0
-    reserve_vram_gb = 6.0
-
-    phys_cores = logical_cpus
-    try:
-        import psutil
-        pc = psutil.cpu_count(logical=False)
-        if pc is not None and pc >= 1:
-            phys_cores = int(pc)
-    except Exception:
-        if os.name == "nt" and logical_cpus >= 2:
-            phys_cores = max(1, logical_cpus // 2)
-
-    pin_cpus: list[int] | None = None
-    arch = platform.machine().lower()
-    if os.name == "nt":
-        core_cap = max(1, phys_cores - 1)
-        default_w = min(15 if max_speed else 12, core_cap)
-        cpu_cap = core_cap
-    elif arch in ("aarch64", "arm64") and logical_cpus == 20:
-        # GB10 / Spark: strictly reserve cores [0, 10] (:8002 untouched), pin 1-9,11-19.
-        gb10_allowed = [c for c in range(20) if c not in (0, 10)]
-        if hasattr(os, "sched_getaffinity"):
-            try:
-                cur_aff = set(os.sched_getaffinity(0))
-                gb10_allowed = [c for c in gb10_allowed if c in cur_aff]
-            except Exception:
-                pass
-        pin_cpus = gb10_allowed if gb10_allowed else None
-        cpu_cap = max(1, len(gb10_allowed)) if gb10_allowed else 18
-        default_w = cpu_cap
-    else:
-        if topo.get("usable_cpus") and topo.get("reserved_cpus"):
-            pin_cpus = list(topo["usable_cpus"])
-            cpu_cap = max(1, len(pin_cpus))
-        else:
-            already_reserved = max(0, logical_cpus - effective_cpus)
-            need_reserve = max(0, 2 - already_reserved)
-            cpu_cap = max(1, effective_cpus - need_reserve)
-        default_w = cpu_cap
-
-    target = default_w if requested is None else max(1, int(requested))
-    workers = min(target, cpu_cap, n_tasks_eff)
-
-    ram_cap: int | None = None
-    usable_ram_gb: float | None = None
-    est_ram_per_worker = 1.5
-    if avail_ram_gb is not None:
-        usable_ram_gb = max(0.0, float(avail_ram_gb) - reserve_ram_gb)
-        if bin_sizes_mb:
-            top_sizes = sorted((float(x) for x in bin_sizes_mb), reverse=True)
-            best_w = 1
-            for cand_w in range(workers, 0, -1):
-                active_sizes = top_sizes[: min(cand_w, len(top_sizes))]
-                peak_sum = sum(_estimate_worker_peak_ram_gb("scan", mb) for mb in active_sizes)
-                if peak_sum <= usable_ram_gb:
-                    best_w = cand_w
-                    break
-            ram_cap = best_w
-            est_ram_per_worker = round(
-                sum(_estimate_worker_peak_ram_gb("scan", mb) for mb in top_sizes[:best_w])
-                / max(1, min(best_w, len(top_sizes))),
-                2,
-            )
-        else:
-            ram_cap = max(1, int(usable_ram_gb // est_ram_per_worker))
-        workers = min(workers, ram_cap)
-
-    vram_cap: int | None = None
-    usable_vram_gb: float | None = None
-    if os.name == "nt" and avail_vram_gb is not None:
-        usable_vram_gb = max(0.0, float(avail_vram_gb) - reserve_vram_gb)
-        if float(avail_vram_gb) < reserve_vram_gb:
-            # Protect interactive GPU workloads/games when < 6.0 GB VRAM remains free.
-            vram_cap = 1
-        else:
-            vram_cap = cpu_cap
-        workers = min(workers, vram_cap)
-
-    workers = max(1, min(workers, n_tasks_eff))
-    info = {
-        "os_name": str(res.get("os_name", os.name)),
-        "arch": arch,
-        "engine": "python",
-        "replay_threads": 3,
-        "phys_cores": phys_cores,
-        "logical_cpus": logical_cpus,
-        "effective_cpus": effective_cpus,
-        "cpu_cap": cpu_cap,
-        "requested": requested,
-        "max_speed": bool(max_speed),
-        "reserve_ram_gb": reserve_ram_gb,
-        "avail_ram_gb": None if avail_ram_gb is None else round(float(avail_ram_gb), 2),
-        "total_ram_gb": None if total_ram_gb is None else round(float(total_ram_gb), 2),
-        "usable_ram_gb": None if usable_ram_gb is None else round(float(usable_ram_gb), 2),
-        "est_ram_per_worker_gb": est_ram_per_worker,
-        "ram_cap": ram_cap,
-        "reserve_vram_gb": reserve_vram_gb,
-        "avail_vram_gb": None if avail_vram_gb is None else round(float(avail_vram_gb), 2),
-        "total_vram_gb": None if total_vram_gb is None else round(float(total_vram_gb), 2),
-        "usable_vram_gb": None if usable_vram_gb is None else round(float(usable_vram_gb), 2),
-        "vram_cap": vram_cap,
-        "pinned_cpus": pin_cpus,
-        "workers": workers,
-    }
-    return workers, info, pin_cpus
-
-
 def _candidate_live_pose_tmp_parents(cache_dir: Path) -> list[Path]:
     """Return distinct candidate parent directories where worker temp dirs may be created."""
     out: list[Path] = []
@@ -1128,16 +1001,25 @@ def _load_reference_selective(
         raise
 
 
-def _cache_verify_worker_impl(task: tuple[str, str]) -> dict[str, Any]:
+def _cache_verify_worker_impl(task: tuple[str, str] | tuple[str, str, bool]) -> dict[str, Any]:
     """Fast selective Phase 1 verifier checking only the 16 `_REF_FLOAT_CHECK_KEYS` via mmap."""
-    bin_str, cache_str = task
+    if len(task) == 3:
+        bin_str, cache_str, force_rebuild = task
+    else:
+        bin_str, cache_str = task
+        force_rebuild = False
     bin_path = Path(bin_str).resolve()
     cache_dir = Path(cache_str)
     cache_file = _rcl.resolve_existing_reference_cache_path(bin_path, cache_dir) or _opr.reference_cache_path(bin_path, cache_dir)
     t0 = time.perf_counter()
     ref = _load_reference_selective(bin_path, cache_dir, _REF_FLOAT_CHECK_KEYS, use_mmap=True)
     if ref is None:
-        return _cache_worker_impl((bin_str, cache_str, False))
+        if force_rebuild:
+            return _cache_worker_impl((bin_str, cache_str, True))
+        raise FileNotFoundError(
+            f"Matching .ref.npz cache invalid or missing in Phase 1 verify for {bin_path} "
+            "(fail-fast; no rebuild allowed without --force-ref)"
+        )
     try:
         nan_count = count_nonfinite_dict(ref, _REF_FLOAT_CHECK_KEYS)
         st = cache_file.stat()
@@ -2057,7 +1939,7 @@ def scan_whole_frame_invariants(
 
 
 def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
-    """Worker: run live replay (Java JAR or in-process shark_py), selective mmap ref load, compare, and clean up."""
+    """Worker: run live Java JAR replay (normal or eq0), selective mmap ref load, compare, and clean up."""
     _install_sigterm_handler()
     engine = "java"
     replay_mode = "normal"
@@ -2078,7 +1960,9 @@ def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
         tmp_prefix = f"slime_spike_gate_{os.getpid()}_"
     if not tmp_prefix:
         tmp_prefix = f"slime_spike_gate_{os.getpid()}_"
-    engine = str(engine or "java").lower()
+    engine = str(engine or "java").strip().lower()
+    if engine != "java":
+        raise ValueError(f"Unsupported engine {engine!r}: only 'java' is supported in alpha/v2")
     replay_mode = str(replay_mode or "normal").lower()
 
     bin_path = Path(bin_str)
@@ -2111,25 +1995,17 @@ def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
     tmpdir = Path(tempfile.mkdtemp(prefix=str(tmp_prefix), dir=tmp_parent))
     tmp_bin = tmpdir / f"{bin_path.stem}_{layout}t_{engine}_{replay_mode}.slimepose"
     try:
-        if engine == "python":
-            if replay_mode == "eq0":
-                live = run_live_python_eq0_replay(
-                    bin_path,
-                    tmp_bin,
-                    seed_data=eq0_seed,
-                    layout=layout,
-                    gate_mode=True,
-                    num_threads=int(replay_threads),
-                )
-            else:
-                live = run_live_python_replay(
-                    bin_path,
-                    tmp_bin,
-                    layout=layout,
-                    stride=stride,
-                    gate_mode=True,
-                    num_threads=int(replay_threads),
-                )
+        if replay_mode == "eq0":
+            live = run_live_jar_eq0_replay(
+                bin_path,
+                tmp_bin,
+                seed_data=eq0_seed,
+                layout=layout,
+                jar_path=jar_path,
+                concurrent_jvms=int(concurrent_jvms),
+                gate_mode=True,
+                skip_compile=True,
+            )
         else:
             live = run_live_jar_replay(
                 bin_path,
@@ -2140,6 +2016,7 @@ def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
                 replay_threads=int(replay_threads),
                 concurrent_jvms=int(concurrent_jvms),
                 gate_mode=True,
+                skip_compile=True,
             )
     finally:
         for leftover in (tmp_bin, Path(str(tmp_bin) + ".status.json")):
@@ -2159,12 +2036,9 @@ def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
     try:
         ref = _load_reference_selective(bin_path, cache_dir, GATE_PHASE2_REF_KEYS, use_mmap=True)
         if ref is None:
-            resolved_ref = _rcl.resolve_existing_reference_cache_path(bin_path, cache_dir)
-            if resolved_ref is None:
-                raise FileNotFoundError(
-                    f"Matching .ref.npz cache missing in Phase 2 for {bin_path} (fail-fast)"
-                )
-            ref = load_or_build_reference(bin_path, cache_dir=cache_dir, force_rebuild=False, verbose=False)
+            raise FileNotFoundError(
+                f"Matching .ref.npz cache missing in Phase 2 for {bin_path} (fail-fast; no rebuild allowed)"
+            )
         events = _load_events_for_recording(events_path, ref["rec_id"])
         # Request all anomaly windows so YAW_DEG / SPIKE scans are never silently truncated past top_k = 100.
         res, shared = compare_live_and_reference(
@@ -2255,12 +2129,19 @@ def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
         unexplained_causal_yaw = unexplained_walk_misses + unexplained_cusum_causal_yaw
         n_unexplained_causal_yaw = len(unexplained_causal_yaw) + extra_walk_misses
 
-        # Parse server_version from runner stdout ("ver=...")
+        # Parse server_version from runner stdout ("ver=..." or "server=...") or status sidecar
         server_ver = "unknown"
         for tok in str(live.get("runner_stdout", "")).split():
             if tok.startswith("ver="):
                 server_ver = tok[4:]
                 break
+            if tok.startswith("server="):
+                server_ver = tok[7:]
+                break
+        if server_ver == "unknown" and isinstance(live.get("status_json"), dict):
+            sv = live["status_json"].get("server_version")
+            if sv:
+                server_ver = str(sv)
 
         sf = res["stretch_and_floor"]
         out = {
@@ -3000,6 +2881,26 @@ def aggregate_corpus_kpis(scan_results: list[dict[str, Any]]) -> dict[str, dict[
     return agg_out
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _parse_shard_spec(raw: str | None) -> tuple[int, int] | None:
+    if raw is None or not str(raw).strip():
+        return None
+    parts = str(raw).strip().split("/")
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        raise ValueError(f"Invalid --shard spec {raw!r}; expected 1-based K/N (e.g. 1/2)")
+    k, n = int(parts[0]), int(parts[1])
+    if n < 1 or k < 1 or k > n:
+        raise ValueError(f"Invalid --shard spec {raw!r}; require 1 <= K <= N")
+    return k, n
+
+
 def build_baseline_payload(
     scan_results: list[dict[str, Any]],
     mode_name: str,
@@ -3008,6 +2909,8 @@ def build_baseline_payload(
     ref_algo_hash: str,
     slimevr_git: dict[str, Any],
     ik_repo_git: dict[str, Any],
+    engine: str | None = None,
+    jar_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build a frozen-baseline JSON payload storing per-recording and corpus KPIs."""
     rec_map: dict[str, dict[str, Any]] = {}
@@ -3033,7 +2936,7 @@ def build_baseline_payload(
             entry["continuous_curve"] = r["continuous_curve"]
         rec_map[r["recording"]] = entry
 
-    return {
+    out: dict[str, Any] = {
         "schema_version": 2,
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "mode": mode_name,
@@ -3046,6 +2949,11 @@ def build_baseline_payload(
         "corpus_kpis": aggregate_corpus_kpis(scan_results),
         "recordings": rec_map,
     }
+    if engine is not None:
+        out["engine"] = str(engine)
+    if jar_sha256 is not None:
+        out["jar_sha256"] = str(jar_sha256)
+    return out
 
 
 def _extract_recordings_kpi_map(payload: dict[str, Any]) -> dict[str, dict[str, float]]:
@@ -3572,10 +3480,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--recordings",
         "--captures",
+        "--only",
         dest="recordings",
         nargs="+",
         default=None,
         help="Recording IDs/substrings/paths (space- or comma-separated).",
+    )
+    ap.add_argument(
+        "--shard",
+        type=str,
+        default=None,
+        help="Optional 1-based LPT-balanced shard spec K/N (e.g. 1/2, 2/2) for parallel multi-host runs.",
     )
     ap.add_argument(
         "--curated-only",
@@ -3590,8 +3505,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--engine",
         default="java",
-        choices=("java", "python"),
-        help="Replay engine: 'java' (default, EtalonReplayRunner JAR) or 'python' (in-process shark_py, zero Java subprocess).",
+        help="Replay engine: 'java' (default, alpha/v2 single-engine JAR; legacy Python engine is retired).",
     )
     ap.add_argument(
         "--mode",
@@ -3622,15 +3536,46 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json-out", type=Path, default=None, help="Optional output JSON report path.")
     ap.add_argument("--freeze-baseline", type=Path, default=None, help="Write frozen KPI baseline JSON to this path.")
     ap.add_argument("--freeze-baseline-eq0", type=Path, default=None, help="Write frozen Eq0 KPI baseline JSON to this path.")
-    ap.add_argument("--diff-baseline", type=Path, default=None, help="Diff candidate KPIs against frozen baseline JSON.")
-    ap.add_argument("--diff-baseline-eq0", type=Path, default=None, help="Diff Eq0 candidate KPIs against frozen Eq0 baseline JSON.")
+    _bare_baseline_sentinel = Path("__BARE_DEFAULT_BASELINE__")
+    ap.add_argument(
+        "--diff-baseline",
+        nargs="?",
+        const=_bare_baseline_sentinel,
+        type=Path,
+        default=None,
+        help=f"Diff candidate KPIs against frozen baseline JSON (default if flag given without path: {DEFAULT_BASELINE_PATH}, or {DEFAULT_BASELINE_EQ0_PATH} under --mode eq0; under --mode both, also defaults --diff-baseline-eq0 to {DEFAULT_BASELINE_EQ0_PATH}; explicit paths e.g. etalon/baseline_shark_v1.json remain supported).",
+    )
+    ap.add_argument(
+        "--diff-baseline-eq0",
+        nargs="?",
+        const=DEFAULT_BASELINE_EQ0_PATH,
+        type=Path,
+        default=None,
+        help=f"Diff Eq0 candidate KPIs against frozen Eq0 baseline JSON (default if flag given without path: {DEFAULT_BASELINE_EQ0_PATH}; explicit paths e.g. etalon/baseline_shark_v1_eq0.json remain supported).",
+    )
     ap.add_argument("--diff-json-out", type=Path, default=None, help="Optional output path for standalone JSON diff table.")
     ap.add_argument("--candidate-json", type=Path, default=None, help="Optional pre-computed candidate report/baseline JSON for offline --diff-baseline.")
     args = ap.parse_args(argv)
 
-    if args.mode in ("eq0", "both") and args.engine != "python" and not args.cache_only and args.candidate_json is None:
-        print("[RefSpikeGate] ERROR: --mode eq0/both requires --engine python.", file=sys.stderr)
+    bare_diff_baseline = args.diff_baseline == _bare_baseline_sentinel
+    if bare_diff_baseline:
+        if args.mode == "eq0":
+            args.diff_baseline = DEFAULT_BASELINE_EQ0_PATH
+        else:
+            args.diff_baseline = DEFAULT_BASELINE_PATH
+            if args.mode == "both" and args.diff_baseline_eq0 is None and args.candidate_json is None:
+                args.diff_baseline_eq0 = DEFAULT_BASELINE_EQ0_PATH
+
+    eff_engine = str(args.engine or "java").strip().lower()
+    if eff_engine != "java":
+        print(
+            f"[RefSpikeGate] ERROR: Unsupported --engine {args.engine!r}: "
+            "the legacy Python engine is retired in alpha/v2; only --engine java is supported.",
+            file=sys.stderr,
+        )
         return 2
+    args.engine = eff_engine
+    shard_spec = _parse_shard_spec(args.shard)
 
     if args.candidate_json is not None and args.diff_baseline is None and args.diff_baseline_eq0 is None:
         print(
@@ -3642,6 +3587,8 @@ def main(argv: list[str] | None = None) -> int:
     # Fast offline diff path when --candidate-json is supplied without --cache-only.
     if args.candidate_json is not None and not args.cache_only:
         cand_payload = json.loads(resolve_input_path(args.candidate_json).read_text(encoding="utf-8"))
+        if bare_diff_baseline and args.mode == "both" and args.diff_baseline_eq0 is None and isinstance(cand_payload.get("eq0"), dict):
+            args.diff_baseline_eq0 = DEFAULT_BASELINE_EQ0_PATH
         offline_ok = True
         both_supplied = args.diff_baseline is not None and args.diff_baseline_eq0 is not None
 
@@ -3704,8 +3651,20 @@ def main(argv: list[str] | None = None) -> int:
         patterns=args.recordings,
         include_uncurated=include_uncurated,
     )
+    # Deterministic LPT-balanced sharding (sorted by size desc, then name) before work dispatch
+    if shard_spec is not None:
+        sh_k, sh_n = shard_spec
+        ordered_for_shard = sorted(rec_paths, key=lambda p: (-p.stat().st_size, p.name))
+        rec_paths = sorted(
+            [p for idx, p in enumerate(ordered_for_shard) if (idx % sh_n) == (sh_k - 1)],
+            key=lambda p: p.name,
+        )
+        if not rec_paths:
+            print(f"[RefSpikeGate] ERROR: Shard {sh_k}/{sh_n} selected 0 recordings.", file=sys.stderr)
+            return 2
+        mode_name = f"{mode_name}_shard{sh_k}of{sh_n}"
     # Sort largest-first for optimal parallel load balance (print chronologically at end)
-    rec_paths_work = sorted(rec_paths, key=lambda p: p.stat().st_size, reverse=True)
+    rec_paths_work = sorted(rec_paths, key=lambda p: (-p.stat().st_size, p.name))
     bin_sizes_mb = [p.stat().st_size / (1024.0 * 1024.0) for p in rec_paths_work]
     cur_hash = compute_ref_algo_hash()
 
@@ -3835,6 +3794,16 @@ def main(argv: list[str] | None = None) -> int:
             if not aborted:
                 ex.shutdown(wait=True)
 
+    if cold_tasks and not args.force_ref:
+        missing_names = [Path(t[0]).name for t in cold_tasks]
+        print(
+            f"[RefSpikeGate] ERROR: {len(missing_names)} recording(s) missing matching .ref.npz cache "
+            f"(ref_algo_hash={cur_hash[:12]}). Fail-fast: refusing to rebuild .ref.npz (pass --force-ref to rebuild):\n  "
+            + "\n  ".join(missing_names),
+            file=sys.stderr,
+        )
+        return 2
+
     if cold_tasks:
         n_cold_w = max(1, min(n_cache_workers, len(cold_tasks)))
         ex = ProcessPoolExecutor(
@@ -3901,8 +3870,24 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cache_only:
         diff_report_cache: dict[str, Any] | None = None
+        diff_report_cache_eq0: dict[str, Any] | None = None
         cache_gate_clean = cache_struct_ok
-        if args.freeze_baseline is not None or (args.diff_baseline is not None and args.candidate_json is None):
+        cache_eq0_gate_clean = cache_struct_ok
+        loaded_cand_cache: dict[str, Any] | None = None
+        if args.candidate_json is not None:
+            loaded_cand_cache = json.loads(resolve_input_path(args.candidate_json).read_text(encoding="utf-8"))
+            if (
+                bare_diff_baseline
+                and args.mode == "both"
+                and args.diff_baseline_eq0 is None
+                and isinstance(loaded_cand_cache.get("eq0"), dict)
+            ):
+                args.diff_baseline_eq0 = DEFAULT_BASELINE_EQ0_PATH
+        need_cache_payload = (
+            args.freeze_baseline is not None
+            or ((args.diff_baseline is not None or args.diff_baseline_eq0 is not None) and loaded_cand_cache is None)
+        )
+        if need_cache_payload:
             rec_name_by_stem = {p.stem: p.name for p in rec_paths}
             cache_scan_results: list[dict[str, Any]] = []
             for cr in cache_results:
@@ -3944,10 +3929,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             cache_baseline_payload = None
 
+        both_cache_diffs = args.diff_baseline is not None and args.diff_baseline_eq0 is not None
         if args.diff_baseline is not None:
             base_payload = json.loads(resolve_input_path(args.diff_baseline).read_text(encoding="utf-8"))
-            if args.candidate_json is not None:
-                cand_payload = json.loads(resolve_input_path(args.candidate_json).read_text(encoding="utf-8"))
+            if loaded_cand_cache is not None:
+                cand_payload = loaded_cand_cache
                 cache_gate_clean = cache_struct_ok and _payload_gate_clean(cand_payload)
             else:
                 cand_payload = cache_baseline_payload
@@ -3966,6 +3952,33 @@ def main(argv: list[str] | None = None) -> int:
                 diff_out.write_text(json.dumps(diff_report_cache, indent=2) + "\n", encoding="ascii")
                 print(f"[RefSpikeGate] Saved JSON diff -> {diff_out}")
 
+        if args.diff_baseline_eq0 is not None:
+            base_eq0 = json.loads(resolve_input_path(args.diff_baseline_eq0).read_text(encoding="utf-8"))
+            if isinstance(base_eq0.get("eq0"), dict):
+                base_eq0 = base_eq0["eq0"]
+            if loaded_cand_cache is not None:
+                cand_eq0 = loaded_cand_cache["eq0"] if isinstance(loaded_cand_cache.get("eq0"), dict) else loaded_cand_cache
+                cache_eq0_gate_clean = cache_struct_ok and _payload_gate_clean(cand_eq0)
+            else:
+                cand_eq0 = cache_baseline_payload
+            assert cand_eq0 is not None
+            diff_report_cache_eq0 = diff_against_baseline(base_eq0, cand_eq0)
+            diff_report_cache_eq0["candidate_gate_clean"] = cache_eq0_gate_clean
+            print()
+            print(format_baseline_diff_table(diff_report_cache_eq0))
+            if not cache_eq0_gate_clean:
+                print("[RefSpikeGate/eq0] FAIL: Candidate Eq0 failed gate_clean invariants.", file=sys.stderr)
+            diff_out_eq0 = args.diff_json_out
+            if diff_out_eq0 is not None and both_cache_diffs:
+                diff_out_eq0 = diff_out_eq0.with_name(diff_out_eq0.stem + "_eq0" + diff_out_eq0.suffix)
+            if diff_out_eq0 is None and args.json_out is None:
+                diff_out_eq0 = cache_dir.parent / "ref_spike_gate_diff_eq0.json"
+            if diff_out_eq0 is not None:
+                diff_out_eq0.parent.mkdir(parents=True, exist_ok=True)
+                diff_out_eq0.write_text(json.dumps(diff_report_cache_eq0, indent=2) + "\n", encoding="ascii")
+                print(f"[RefSpikeGate/eq0] Saved JSON diff -> {diff_out_eq0}")
+
+        overall_cache_clean = cache_gate_clean and cache_eq0_gate_clean
         if args.json_out is not None:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
             cache_out_payload: dict[str, Any] = {
@@ -3973,48 +3986,68 @@ def main(argv: list[str] | None = None) -> int:
                 "generated_utc": datetime.now(timezone.utc).isoformat(),
                 "mode": f"{mode_name}_cache_only",
                 "ref_algo_hash": cur_hash,
-                "verdict": "CLEAN" if cache_gate_clean else "SPIKE-FOUND",
+                "verdict": "CLEAN" if overall_cache_clean else "SPIKE-FOUND",
                 "cache_wall_s": round(cache_wall_s, 3),
                 "cache_records": cache_results,
             }
             if diff_report_cache is not None:
                 cache_out_payload["baseline_diff"] = diff_report_cache
+            if diff_report_cache_eq0 is not None:
+                cache_out_payload["baseline_diff_eq0"] = diff_report_cache_eq0
             args.json_out.write_text(json.dumps(cache_out_payload, indent=2) + "\n", encoding="ascii")
 
-        if diff_report_cache is not None:
-            return (
-                0
-                if (
+        if diff_report_cache is not None or diff_report_cache_eq0 is not None:
+            ok_norm = (
+                True
+                if diff_report_cache is None
+                else (
                     cache_gate_clean
                     and not diff_report_cache["has_regression"]
                     and not diff_report_cache["only_in_baseline"]
                 )
-                else 1
             )
+            ok_eq0 = (
+                True
+                if diff_report_cache_eq0 is None
+                else (
+                    cache_eq0_gate_clean
+                    and not diff_report_cache_eq0["has_regression"]
+                    and not diff_report_cache_eq0["only_in_baseline"]
+                )
+            )
+            return 0 if (ok_norm and ok_eq0) else 1
         return 0 if cache_struct_ok else 1
 
-    # Phase 2: Compile EtalonReplayRunner once (Java only), then run continuous live-vs-ref spike scan
-    if args.engine == "java":
-        if not jar_path.is_file():
-            raise FileNotFoundError(f"Compiled slimevr.jar not found: {jar_path}")
-        javac_path, _, _ = find_jdk_tools(DEFAULT_SLIMEVR_DIR)
-        ensure_runner_compiled(DEFAULT_RUNNER_JAVA, jar_path, DEFAULT_JAVA_CLASS_CACHE, javac_path)
-        n_scan_workers, scan_res_info = compute_safe_worker_cap(
-            requested=args.workers,
-            n_tasks=len(rec_paths_work),
-            phase="scan",
-            max_speed=bool(args.max_speed),
-            bin_sizes_mb=bin_sizes_mb,
+    # Phase 2: Compile Java runners ONCE in parent before spawning workers (zero concurrent javac races)
+    modes_to_run: list[str] = ["normal", "eq0"] if args.mode == "both" else [str(args.mode)]
+    if not jar_path.is_file():
+        raise FileNotFoundError(f"Compiled slimevr.jar not found: {jar_path}")
+    jar_sha256 = _sha256_file(jar_path)
+    javac_path, _, _ = find_jdk_tools(DEFAULT_SLIMEVR_DIR)
+    if "normal" in modes_to_run:
+        ensure_java_runner_compiled(
+            DEFAULT_ETALON_RUNNER_JAVA,
+            "EtalonReplayRunner",
+            jar_path,
+            DEFAULT_ETALON_CLASS_CACHE,
+            javac_path,
         )
-        phase2_pin_cpus = usable_pin_cpus
-    else:
-        n_scan_workers, scan_res_info, phase2_pin_cpus = _compute_python_engine_worker_plan(
-            requested=args.workers,
-            n_tasks=len(rec_paths_work),
-            max_speed=bool(args.max_speed),
-            bin_sizes_mb=bin_sizes_mb,
-            topo=topo,
+    if "eq0" in modes_to_run:
+        ensure_java_runner_compiled(
+            DEFAULT_REF_SEEDED_RUNNER_JAVA,
+            "RefSeededReplayRunner",
+            jar_path,
+            DEFAULT_REF_SEEDED_CLASS_CACHE,
+            javac_path,
         )
+    n_scan_workers, scan_res_info = compute_safe_worker_cap(
+        requested=args.workers,
+        n_tasks=len(rec_paths_work),
+        phase="scan",
+        max_speed=bool(args.max_speed),
+        bin_sizes_mb=bin_sizes_mb,
+    )
+    phase2_pin_cpus = usable_pin_cpus
 
     clip_items = [
         {"path": p, "est_frames": estimate_slimebin_frames(p), "layout": args.layout}
@@ -4022,7 +4055,7 @@ def main(argv: list[str] | None = None) -> int:
     ]
 
     topo_desc = ""
-    if args.engine == "java" and topo["asymmetric"]:
+    if topo["asymmetric"]:
         plan = build_spark_partitioned_plan(
             clip_items,
             big_cpus=topo["big_cpus"],
@@ -4037,17 +4070,11 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         plan = None
-        if args.engine == "python" and phase2_pin_cpus:
-            topo_desc = f" | pinned_cpus={len(phase2_pin_cpus)} (0,10 reserved)"
 
-    engine_src_desc = (
-        f"engine=python(shark_py) replay_threads={scan_res_info['replay_threads']}"
-        if args.engine == "python" else f"engine=java jar={jar_path}"
-    )
+    engine_src_desc = f"engine=java jar={jar_path}"
 
     slimevr_git = git_info(DEFAULT_SLIMEVR_DIR)
     ik_repo_git = git_info(PROJ_ROOT)
-    modes_to_run: list[str] = ["normal", "eq0"] if args.mode == "both" else [str(args.mode)]
 
     def _run_phase2_for_mode(replay_mode: str) -> dict[str, Any]:
         print(
@@ -4077,7 +4104,7 @@ def main(argv: list[str] | None = None) -> int:
 
         atexit.register(_atexit_sweep)
         try:
-            if plan is not None and replay_mode == "normal":
+            if plan is not None:
                 total_conc = max(1, plan["big_workers"] + plan["lit_workers"])
                 big_ex: ProcessPoolExecutor | None = None
                 lit_ex: ProcessPoolExecutor | None = None
@@ -4137,16 +4164,13 @@ def main(argv: list[str] | None = None) -> int:
                         if lit_ex is not None:
                             lit_ex.shutdown(wait=True)
             else:
-                if args.engine == "python":
-                    thread_list = [scan_res_info["replay_threads"]] * len(clip_items)
-                else:
-                    thread_list = assign_homogeneous_replay_threads(
-                        clip_items,
-                        workers=n_scan_workers,
-                        cpu_cap=int(scan_res_info["cpu_cap"]),
-                        long_frame_thresh=LONG_CLIP_FRAME_THRESH,
-                        top_k_long=7,
-                    )
+                thread_list = assign_homogeneous_replay_threads(
+                    clip_items,
+                    workers=n_scan_workers,
+                    cpu_cap=int(scan_res_info["cpu_cap"]),
+                    long_frame_thresh=LONG_CLIP_FRAME_THRESH,
+                    top_k_long=7,
+                )
                 scan_tasks = [
                     (
                         str(it["path"]), str(cache_dir), str(jar_path), str(events_path),
@@ -4164,8 +4188,6 @@ def main(argv: list[str] | None = None) -> int:
                     "initializer": _pin_worker_cpus,
                     "initargs": (phase2_pin_cpus,),
                 }
-                if args.engine == "python":
-                    pool_kwargs["max_tasks_per_child"] = 1
                 ex = ProcessPoolExecutor(**pool_kwargs)
                 aborted = False
                 try:
@@ -4248,6 +4270,8 @@ def main(argv: list[str] | None = None) -> int:
             ref_algo_hash=cur_hash,
             slimevr_git=slimevr_git,
             ik_repo_git=ik_repo_git,
+            engine=args.engine,
+            jar_sha256=jar_sha256,
         )
 
         freeze_target = (
@@ -4280,6 +4304,8 @@ def main(argv: list[str] | None = None) -> int:
         if diff_target is not None:
             base_path = resolve_input_path(diff_target)
             base_payload = json.loads(base_path.read_text(encoding="utf-8"))
+            if replay_mode == "eq0" and isinstance(base_payload.get("eq0"), dict):
+                base_payload = base_payload["eq0"]
             diff_report = diff_against_baseline(base_payload, baseline_payload)
             diff_report["candidate_gate_clean"] = gate_clean
             print()
@@ -4364,6 +4390,8 @@ def main(argv: list[str] | None = None) -> int:
             "cache_records": cache_results,
             "recordings": prim["scan_results"],
         }
+        if jar_sha256 is not None:
+            payload["jar_sha256"] = jar_sha256
         if prim["diff_report"] is not None:
             payload["baseline_diff"] = prim["diff_report"]
         if "eq0" in mode_runs and primary_rm != "eq0":

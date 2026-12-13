@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 import ctypes
 from datetime import datetime, timezone
 import hashlib
@@ -26,7 +27,12 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Iterator
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -585,6 +591,146 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_JAVA_COMPILE_LOCK = threading.Lock()
+
+
+@contextmanager
+def _java_compile_file_lock(lock_path: Path, timeout_s: float = 120.0) -> Iterator[None]:
+    """Acquire a cross-process exclusive lock on lock_path (msvcrt on Windows, fcntl on POSIX)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+b")
+    locked = False
+    try:
+        if os.name == "nt":
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"\0")
+                fh.flush()
+            deadline = time.monotonic() + timeout_s
+            while True:
+                fh.seek(0)
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for Java compile lock: {lock_path}")
+                    time.sleep(0.05)
+        else:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            locked = True
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+
+
+def ensure_java_runner_compiled(
+    runner_java: Path,
+    main_class: str,
+    jar_path: Path,
+    class_cache_dir: Path,
+    javac_path: Path,
+) -> bool:
+    """Thread-safe, cross-process locked, atomic compile of a Java replay runner."""
+    class_cache_dir.mkdir(parents=True, exist_ok=True)
+    cls_path = class_cache_dir / f"{main_class}.class"
+    stamp_path = class_cache_dir / f".build_stamp_{main_class}.json"
+    lock_path = class_cache_dir / f".compile_lock_{main_class}.lock"
+
+    with _JAVA_COMPILE_LOCK, _java_compile_file_lock(lock_path):
+        src_stat = runner_java.stat()
+        jar_stat = jar_path.stat()
+        resolved_src = str(runner_java.resolve())
+        resolved_jar = str(jar_path.resolve())
+
+        need_compile = False
+        if not cls_path.is_file():
+            need_compile = True
+        else:
+            cls_mtime_ns = cls_path.stat().st_mtime_ns
+            if src_stat.st_mtime_ns > cls_mtime_ns or jar_stat.st_mtime_ns > cls_mtime_ns:
+                need_compile = True
+            elif stamp_path.is_file():
+                try:
+                    stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+                    if (
+                        stamp.get("jar_path") != resolved_jar
+                        or stamp.get("src_path") != resolved_src
+                        or stamp.get("src_mtime_ns") != src_stat.st_mtime_ns
+                        or stamp.get("src_size") != src_stat.st_size
+                        or stamp.get("jar_mtime_ns") != jar_stat.st_mtime_ns
+                        or stamp.get("jar_size") != jar_stat.st_size
+                    ):
+                        need_compile = True
+                except Exception:
+                    need_compile = True
+            else:
+                need_compile = True
+
+        if not need_compile:
+            return False
+
+        for old_cls in class_cache_dir.glob(f"{main_class}*.class"):
+            try:
+                old_cls.unlink()
+            except OSError:
+                pass
+
+        cmd = [
+            str(javac_path),
+            "-encoding",
+            "UTF-8",
+            "-cp",
+            str(jar_path),
+            "-d",
+            str(class_cache_dir),
+            str(runner_java),
+        ]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"{main_class} javac failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
+            )
+
+        stamp_data = {
+            "main_class": main_class,
+            "src_path": resolved_src,
+            "jar_path": resolved_jar,
+            "src_mtime_ns": src_stat.st_mtime_ns,
+            "src_size": src_stat.st_size,
+            "jar_mtime_ns": jar_stat.st_mtime_ns,
+            "jar_size": jar_stat.st_size,
+            "compiled_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        tmp_stamp = stamp_path.with_suffix(f".tmp_{os.getpid()}_{threading.get_ident()}.json")
+        try:
+            tmp_stamp.write_text(json.dumps(stamp_data, indent=2) + "\n", encoding="ascii")
+            os.replace(tmp_stamp, stamp_path)
+        finally:
+            if tmp_stamp.exists():
+                try:
+                    tmp_stamp.unlink()
+                except OSError:
+                    pass
+        return True
+
+
 def ensure_runner_compiled(
     runner_java: Path,
     jar_path: Path,
@@ -592,74 +738,13 @@ def ensure_runner_compiled(
     javac_path: Path,
 ) -> bool:
     """Compile EtalonReplayRunner.java on demand when source or jar is newer."""
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    cls_path = cache_dir / "EtalonReplayRunner.class"
-    stamp_path = cache_dir / ".build_stamp.json"
-
-    src_stat = runner_java.stat()
-    jar_stat = jar_path.stat()
-    resolved_jar = str(jar_path.resolve())
-    resolved_src = str(runner_java.resolve())
-
-    need_compile = False
-    if not cls_path.is_file():
-        need_compile = True
-    else:
-        cls_mtime_ns = cls_path.stat().st_mtime_ns
-        if src_stat.st_mtime_ns > cls_mtime_ns or jar_stat.st_mtime_ns > cls_mtime_ns:
-            need_compile = True
-        elif stamp_path.is_file():
-            try:
-                stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
-                if (
-                    stamp.get("jar_path") != resolved_jar
-                    or stamp.get("src_path") != resolved_src
-                    or stamp.get("src_mtime_ns") != src_stat.st_mtime_ns
-                    or stamp.get("jar_mtime_ns") != jar_stat.st_mtime_ns
-                ):
-                    need_compile = True
-            except Exception:
-                need_compile = True
-        else:
-            need_compile = True
-
-    if not need_compile:
-        return False
-
-    for old_cls in cache_dir.glob("EtalonReplayRunner*.class"):
-        old_cls.unlink()
-
-    cmd = [
-        str(javac_path),
-        "-encoding",
-        "UTF-8",
-        "-cp",
-        str(jar_path),
-        "-d",
-        str(cache_dir),
-        str(runner_java),
-    ]
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+    return ensure_java_runner_compiled(
+        runner_java,
+        "EtalonReplayRunner",
+        jar_path,
+        cache_dir,
+        javac_path,
     )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"javac failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
-        )
-
-    stamp_data = {
-        "src_path": resolved_src,
-        "jar_path": resolved_jar,
-        "src_mtime_ns": src_stat.st_mtime_ns,
-        "jar_mtime_ns": jar_stat.st_mtime_ns,
-        "compiled_utc": datetime.now(timezone.utc).isoformat(),
-    }
-    stamp_path.write_text(json.dumps(stamp_data, indent=2), encoding="utf-8")
-    return True
 
 
 def git_info(repo_dir: Path) -> dict[str, Any]:
@@ -1369,7 +1454,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--jvm-prop",
         action="append",
         default=None,
-        help="Repeatable extra JVM system property passed as -D<prop> to EtalonReplayRunner (e.g. probe.seated=false).",
+        help="Repeatable extra JVM system property passed as -D<prop> to EtalonReplayRunner (e.g. probe.bgRef=false).",
     )
     parser.add_argument(
         "--cache-dir",

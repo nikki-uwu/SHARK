@@ -668,133 +668,6 @@ def run_raw_target(win: dict[str, Any]) -> dict[str, Any]:
     return {"R_est": win["R_meas_causal"].copy()}
 
 
-class _FixedUDictEstimator:
-    """Adapter exposing CMU exact edge levers `u_dict` to `HighDisturbanceTrackerFilter.stepDirect`."""
-
-    __slots__ = ("_u_map",)
-
-    def __init__(self, u_dict: dict[int, Any] | None) -> None:
-        self._u_map: dict[int, tuple[float, float, float, float, float, float]] = {}
-        if isinstance(u_dict, dict):
-            for k, v in u_dict.items():
-                arr = np.asarray(v, dtype=np.float64).ravel()
-                if arr.size >= 6:
-                    self._u_map[int(k)] = (
-                        float(arr[0]),
-                        float(arr[1]),
-                        float(arr[2]),
-                        float(arr[3]),
-                        float(arr[4]),
-                        float(arr[5]),
-                    )
-
-    def copyEdgeUForDisturbanceFilter(self, edge_idx: int, out6: Any) -> None:
-        u = self._u_map.get(int(edge_idx))
-        if u is None:
-            for i in range(6):
-                out6[i] = 0.0
-            return
-        for i in range(6):
-            out6[i] = u[i]
-
-    def isEdgeGreen(self, edge_idx: int) -> bool:
-        return int(edge_idx) in self._u_map
-
-
-def run_shark_py_hd_target(win: dict[str, Any]) -> dict[str, Any]:
-    """Run pure-Python `shark_py.shark.high_disturbance_filter.HighDisturbanceTrackerFilter` directly."""
-    if str(PROJ_ROOT) not in sys.path:
-        sys.path.insert(0, str(PROJ_ROOT))
-    from shark_py.shark.high_disturbance_filter import HighDisturbanceTrackerFilter
-    from shark_py.slimevr.math_quat import Quaternion, Vector3
-
-    tp = np.asarray(win["tp"], dtype=np.float64)
-    n = int(len(tp))
-    R_meas = np.asarray(win["R_meas_causal"], dtype=np.float64)
-    if n == 0:
-        return {"R_est": R_meas.copy()}
-
-    ph = np.asarray(win["ph"], dtype=np.float64)
-    rh = np.asarray(win["rh"], dtype=np.float64)
-    aw = np.asarray(win["aw_causal"], dtype=np.float64)
-    fresh = np.asarray(win["fresh"], dtype=bool)
-    age_ms = np.asarray(win["age_ms"], dtype=np.float64)
-    rc_p = np.asarray(win["rc_p"], dtype=np.int32)
-    mode_6t = bool(win.get("mode_6t", False))
-    bo = win["bo"]
-
-    proportions12 = (
-        float(bo.get("headShift", 0.0)),
-        float(bo.get("neckLength", 0.08)),
-        float(bo.get("upperChestLength", 0.20)),
-        float(bo.get("chestLength", 0.20)),
-        float(bo.get("waistLength", 0.18)),
-        float(bo.get("hipLength", 0.05)),
-        float(bo.get("hipsWidth", 0.26)),
-        float(bo.get("shouldersWidth", 0.35)),
-        float(bo.get("shouldersDistance", 0.05)),
-        float(bo.get("upperLegLength", 0.42)),
-        float(bo.get("lowerLegLength", 0.51)),
-        float(bo.get("upperArmLength", 0.32)),
-    )
-    est = _FixedUDictEstimator(win.get("u_dict"))
-    flt = HighDisturbanceTrackerFilter(enabled=True)
-
-    qh_xyzw = Rot.from_matrix(rh).as_quat()
-    qm_xyzw = Rot.from_matrix(R_meas.reshape(-1, 3, 3)).as_quat().reshape(n, 9, 4)
-
-    q_est_xyzw = np.empty((n, 9, 4), dtype=np.float64)
-    q4 = [1.0, 0.0, 0.0, 0.0]
-    has_sep_waist = not mode_6t
-    has_arms = not mode_6t
-    dt0 = float(tp[1] - tp[0]) if n > 1 else (1.0 / 120.0)
-
-    for i in range(n):
-        dt_i = dt0 if i == 0 else float(tp[i] - tp[i - 1])
-        p_hmd = Vector3(float(ph[i, 0]), float(ph[i, 1]), float(ph[i, 2]))
-        q_hmd = Quaternion(
-            float(qh_xyzw[i, 3]),
-            float(qh_xyzw[i, 0]),
-            float(qh_xyzw[i, 1]),
-            float(qh_xyzw[i, 2]),
-        )
-        q_row = qm_xyzw[i]
-        q_imu9 = [
-            Quaternion(
-                float(q_row[k, 3]),
-                float(q_row[k, 0]),
-                float(q_row[k, 1]),
-                float(q_row[k, 2]),
-            )
-            for k in range(9)
-        ]
-        flt.stepDirect(
-            dtS=dt_i,
-            pHmd=p_hmd,
-            qHmd=q_hmd,
-            qImu9=q_imu9,
-            aWorld9x3=aw[i],
-            fresh9=fresh[i],
-            hmdFresh=True,
-            hasSeparateWaistFlag=has_sep_waist,
-            hasLeftArmFlag=has_arms,
-            hasRightArmFlag=has_arms,
-            trackerPositionEstimator=est,
-            proportions12=proportions12,
-            ageMs9=age_ms[i],
-            resetCounter=int(rc_p[i]),
-        )
-        for k in range(9):
-            flt.copyEffectiveSlotQuatWxyz(k, q4)
-            q_est_xyzw[i, k, 0] = q4[1]
-            q_est_xyzw[i, k, 1] = q4[2]
-            q_est_xyzw[i, k, 2] = q4[3]
-            q_est_xyzw[i, k, 3] = q4[0]
-
-    R_est = Rot.from_quat(q_est_xyzw.reshape(-1, 4)).as_matrix().reshape(n, 9, 3, 3)
-    return {"R_est": R_est}
-
-
 def load_python_module_target(spec: str) -> tuple[str, Callable[[dict[str, Any]], Any]]:
     """Dynamically load `<path.py>:<func_name>` target without static workspace coupling."""
     if ":" not in spec:
@@ -1271,25 +1144,24 @@ def _sil_worker_init() -> None:
 
 
 def parse_target_spec(target_tokens: list[str]) -> tuple[bool, str, Callable[[dict[str, Any]], Any]]:
-    """Parse `--target raw`, `--target shark_py`, or `--target python-module <path.py:func_name>`."""
+    """Parse `--target raw` or `--target python-module <path.py:func_name>`."""
     if len(target_tokens) == 1:
         tok = target_tokens[0]
         if tok == "raw":
             return True, "raw", run_raw_target
-        if tok in ("shark_py", "python"):
-            return False, "shark_py:HighDisturbanceTrackerFilter", run_shark_py_hd_target
         if tok.startswith("python-module=") or tok.startswith("python-module:"):
             spec = tok.split("=", 1)[1] if "=" in tok else tok.split(":", 1)[1]
             label, fn = load_python_module_target(spec)
             return False, label, fn
         raise ValueError(
-            f"Invalid --target {target_tokens!r}. Use '--target raw', '--target shark_py', or '--target python-module <path.py:func_name>'."
+            f"Invalid --target {target_tokens!r}. Use '--target raw' or '--target python-module <path.py:func_name>' "
+            "(K9 and the legacy Python engine are retired in alpha/v2)."
         )
     if len(target_tokens) == 2 and target_tokens[0] == "python-module":
         label, fn = load_python_module_target(target_tokens[1])
         return False, label, fn
     raise ValueError(
-        f"Invalid --target {target_tokens!r}. Use '--target raw', '--target shark_py', or '--target python-module <path.py:func_name>'."
+        f"Invalid --target {target_tokens!r}. Use '--target raw' or '--target python-module <path.py:func_name>'."
     )
 
 
@@ -1514,6 +1386,27 @@ def _format_clip_progress(pos_idx: int, n_total: int, rec: dict[str, Any]) -> st
     )
 
 
+def _resolve_honest_engine(engine: str | None, is_raw: bool) -> str:
+    """Resolve the truthful execution engine label ('raw' or 'python-module') and reject retired/mismatched flags."""
+    actual = "raw" if is_raw else "python-module"
+    if engine is None:
+        return actual
+    req = str(engine).strip().lower()
+    if req in ("", "auto"):
+        return actual
+    if req in ("python", "shark_py", "py", "k9"):
+        raise ValueError(
+            f"Unsupported --engine {engine!r}: the legacy Python/shark_py engine and K9 filter are retired in alpha/v2; "
+            f"omit --engine (auto-resolved as {actual!r} from --target) or pass --engine {actual!r}."
+        )
+    if req != actual:
+        raise ValueError(
+            f"Unsupported --engine {engine!r} for --target {'raw' if is_raw else 'python-module'}: "
+            f"this SIL runner executes in Python ({actual!r}, not JVM/Java); omit --engine or pass --engine {actual!r}."
+        )
+    return actual
+
+
 def run_sil_check(
     target_tokens: list[str] | None,
     quick: bool = False,
@@ -1524,17 +1417,12 @@ def run_sil_check(
     quiet: bool = False,
     workers: int | None = None,
     max_speed: bool = False,
-    engine: str = "java",
+    engine: str | None = None,
 ) -> int:
     """Execute the 120 Hz CMU MoCap SIL gate and return process exit code (0=PASS, 1=FAIL)."""
-    eff_engine = str(engine or "java").lower()
-    if eff_engine not in ("java", "python"):
-        raise ValueError(f"Unsupported --engine {engine!r} (expected 'java' or 'python')")
-    if target_tokens is None:
-        eff_tokens = ["shark_py"] if eff_engine == "python" else ["raw"]
-    else:
-        eff_tokens = list(target_tokens)
+    eff_tokens = ["raw"] if target_tokens is None else list(target_tokens)
     is_raw, target_label, target_fn = parse_target_spec(eff_tokens)
+    eff_engine = _resolve_honest_engine(engine, is_raw=is_raw)
     manifest, mode_name = select_manifest(quick=quick, full=full, clip_filters=clip_filters)
     descs = load_cmu_descriptions(DEFAULT_CMU_INDEX_TXT)
 
@@ -1652,18 +1540,18 @@ def main() -> None:
     )
     parser.add_argument(
         "--engine",
-        default="java",
-        choices=("java", "python"),
+        default=None,
         help=(
-            "Execution engine: 'java' (default, legacy --target behavior) or "
-            "'python' (runs directly against shark_py HighDisturbanceTrackerFilter when --target is omitted)."
+            "Execution engine label (default: auto-derived from --target: 'raw' for Python identity "
+            "pass-through or 'python-module' for a custom Python callable; legacy 'python'/'shark_py' "
+            "and K9 engine are retired)."
         ),
     )
     parser.add_argument(
         "--target",
         nargs="+",
         default=None,
-        help="Target to evaluate: 'raw', 'shark_py', or 'python-module <path.py:func_name>' (default: raw for java, shark_py for python).",
+        help="Target to evaluate: 'raw' (default) or 'python-module <path.py:func_name>'.",
     )
     mode_grp = parser.add_mutually_exclusive_group()
     mode_grp.add_argument(
@@ -1717,6 +1605,13 @@ def main() -> None:
         help="Suppress per-clip progress lines and print only the summary table.",
     )
     args = parser.parse_args()
+
+    eff_tokens = ["raw"] if args.target is None else list(args.target)
+    try:
+        is_raw_cli, _, _ = parse_target_spec(eff_tokens)
+        _resolve_honest_engine(args.engine, is_raw=is_raw_cli)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if args.workers is not None and args.workers < 1:
         print(f"[ERROR] --workers must be >= 1, got {args.workers}", file=sys.stderr)

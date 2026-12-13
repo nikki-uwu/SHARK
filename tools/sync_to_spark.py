@@ -28,7 +28,6 @@ from pathlib import Path
 import shlex
 import struct
 import subprocess
-import sys
 import tarfile
 import threading
 import time
@@ -841,8 +840,8 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-_SKIP_DIR_PARTS = frozenset(("__pycache__", ".pytest_cache", "to_delete", "numba_cache"))
-_SKIP_SUFFIXES = (".pyc", ".pyo", ".nbc", ".nbi")
+_SKIP_DIR_PARTS = frozenset(("__pycache__", ".pytest_cache", "to_delete"))
+_SKIP_SUFFIXES = (".pyc", ".pyo")
 
 
 def _should_skip_rel(rel_parts: tuple[str, ...]) -> bool:
@@ -911,9 +910,6 @@ def collect_local_manifest(include_full: bool) -> dict[str, dict[str, Any]]:
 
     # (size, mtime_ns) fast-path by default; pass --verify-hashes for full SHA-256 check.
     add_tree(TOOLS_DIR, "tools", always_hash=False)
-    shark_py_dir = PROJ_ROOT / "shark_py"
-    if shark_py_dir.is_dir():
-        add_tree(shark_py_dir, "shark_py", always_hash=False)
     add_tree(PROJ_ROOT / "etalon", "etalon", always_hash=False)
     pyproject_path = PROJ_ROOT / "pyproject.toml"
     if pyproject_path.is_file():
@@ -1175,7 +1171,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     mode.add_argument(
         "--code-only",
         action="store_true",
-        help="Fast incremental sync of tools/, shark_py/, etalon/, and SlimeVR-Server/dist/slimevr.jar.",
+        help="Fast incremental sync of tools/, etalon/, pyproject.toml, and SlimeVR-Server/dist/slimevr.jar.",
     )
     mode.add_argument(
         "--full",

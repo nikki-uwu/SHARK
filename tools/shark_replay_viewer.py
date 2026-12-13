@@ -20,6 +20,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import socket
 import struct
@@ -38,16 +39,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Sequence
 
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
-
 for _k in (
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
     "MKL_NUM_THREADS",
-    "NUMBA_NUM_THREADS",
     "TORCH_NUM_THREADS",
     "VECLIB_MAXIMUM_THREADS",
 ):
@@ -138,8 +133,6 @@ BUNDLES_CACHE_DIR = VIEWER_CACHE_DIR / "bundles"
 EQUALIZE_CACHE_DIR = VIEWER_CACHE_DIR / "equalize"
 ANNOTATIONS_PATH = VIEWER_CACHE_DIR / "annotations.json"
 RECORDING_TAGS_PATH = VIEWER_CACHE_DIR / "recording_tags.json"
-NUMBA_WARM_STAMP_PATH = VIEWER_CACHE_DIR / ".numba_warm_mtime_ns.txt"
-NUMBA_COMPILE_LOCK_PATH = VIEWER_CACHE_DIR / ".numba_compile.lock"
 
 DEFAULT_TAG_CATALOG: tuple[dict[str, str], ...] = (
     {
@@ -223,7 +216,6 @@ AVATAR_DIR = VIEWER_CACHE_DIR / "avatar"
 AVATAR_GLB_PATH = AVATAR_DIR / "nikki_momoko.glb"
 AVATAR_INFO_PATH = AVATAR_DIR / "glb_info.json"
 
-DEFAULT_JDK_DIR = Path(r"E:\Development\SlimeVR\SlimeVR-Server\.tooling\jdk\jdk-17.0.21.1+2")
 DEFAULT_SLIMEVR_DIR = PROJ_ROOT.parent / "SlimeVR-Server"
 _SIBLING_JAR = DEFAULT_SLIMEVR_DIR / "dist" / "slimevr.jar"
 _LOCAL_JAR = PROJ_ROOT / "dist" / "slimevr.jar"
@@ -232,10 +224,75 @@ ETALON_RUNNER_JAVA = TOOLS_DIR / "EtalonReplayRunner.java"
 REF_SEEDED_RUNNER_JAVA = TOOLS_DIR / "RefSeededReplayRunner.java"
 OFFLINE_REF_SCRIPT = TOOLS_DIR / "offline_pose_reconstructor.py"
 VIEWER_HTML_PATH = TOOLS_DIR / "shark_replay_viewer.html"
-SHARK_PY_DIR = PROJ_ROOT / "shark_py"
-SHARK_PY_REPLAY_RUNNER = SHARK_PY_DIR / "io" / "replay_runner.py"
-VALID_ENGINES: tuple[str, ...] = ("python", "java")
-_DEFAULT_ENGINE: str = "python"
+VALID_ENGINES: tuple[str, ...] = ("java",)
+_DEFAULT_ENGINE: str = "java"
+
+
+def _jdk_bins_in_home(home: Path) -> tuple[Path, Path] | None:
+    ext = ".exe" if os.name == "nt" else ""
+    javac = home / "bin" / f"javac{ext}"
+    java = home / "bin" / f"java{ext}"
+    if javac.is_file() and java.is_file():
+        return javac, java
+    return None
+
+
+def _resolve_jdk_bins() -> tuple[Path, Path]:
+    """Locate JDK javac/java cross-platform via JAVA_HOME, sibling .tooling/jdk, or PATH."""
+    java_home = os.environ.get("JAVA_HOME", "").strip()
+    if java_home:
+        found = _jdk_bins_in_home(Path(java_home))
+        if found is not None:
+            return found
+
+    for tooling_jdk in (
+        DEFAULT_SLIMEVR_DIR / ".tooling" / "jdk",
+        PROJ_ROOT / ".tooling" / "jdk17",
+        PROJ_ROOT / ".tooling" / "jdk",
+    ):
+        if tooling_jdk.is_dir():
+            direct = _jdk_bins_in_home(tooling_jdk)
+            if direct is not None:
+                return direct
+            for child in sorted(tooling_jdk.iterdir(), reverse=True):
+                if child.is_dir():
+                    found = _jdk_bins_in_home(child)
+                    if found is not None:
+                        return found
+
+    javac_w = shutil.which("javac")
+    java_w = shutil.which("java")
+    if javac_w and java_w:
+        return Path(javac_w), Path(java_w)
+
+    if os.name == "nt":
+        for base_str in (
+            r"C:\Program Files\Eclipse Adoptium",
+            r"C:\Program Files\Java",
+            r"C:\Program Files\Microsoft",
+        ):
+            base = Path(base_str)
+            if base.is_dir():
+                for child in sorted(base.iterdir(), reverse=True):
+                    if child.is_dir():
+                        found = _jdk_bins_in_home(child)
+                        if found is not None:
+                            return found
+
+    raise FileNotFoundError(
+        "Could not find JDK javac/java in JAVA_HOME, SlimeVR-Server/.tooling/jdk, or PATH."
+    )
+
+
+def _default_jdk_dir() -> Path:
+    try:
+        _, java = _resolve_jdk_bins()
+        return java.parent.parent
+    except FileNotFoundError:
+        return DEFAULT_SLIMEVR_DIR / ".tooling" / "jdk" / "jdk-17.0.21.1+2"
+
+
+DEFAULT_JDK_DIR = _default_jdk_dir()
 
 SLIMEBIN_MAGIC = b"SLIMEHR1"
 SLIMEBIN_HEADER_BYTES = 32
@@ -440,12 +497,10 @@ def _watchdog_loop() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Live Activity Tracker & Cold Numba Compile Guard
+# Live Activity Tracker
 # ---------------------------------------------------------------------------
 _ACTIVITY_LOCK = threading.Lock()
 _ACTIVE_OPS: dict[str, dict[str, Any]] = {}
-_NUMBA_COMPILING_COUNT = 0
-_NUMBA_COMPILE_THREAD_LOCK = threading.Lock()
 
 
 def _rec_stem(rec: str) -> str:
@@ -487,155 +542,10 @@ def _end_activity_op(op_id: str) -> None:
         _ACTIVE_OPS.pop(op_id, None)
 
 
-def _try_acquire_os_lock(lock_path: Path) -> int | None:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
-    try:
-        if os.name == "nt":
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        else:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        return None
-    try:
-        info = f"pid={os.getpid()} ts={int(time.time())}\n".ljust(48).encode("ascii")
-        os.lseek(fd, 0, os.SEEK_SET)
-        os.write(fd, info)
-        os.lseek(fd, 0, os.SEEK_SET)
-    except OSError:
-        pass
-    return fd
-
-
-def _release_os_lock(fd: int | None) -> None:
-    if fd is None:
-        return
-    try:
-        if os.name == "nt":
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        else:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-
-class _NumbaCompileGuard:
-    """Serialize cold-cache Numba JIT compilation across threads and processes.
-
-    When the Numba cache is already warm, exits immediately with no locks held
-    so parallel background jobs run without serialization.
-    """
-
-    def __init__(
-        self,
-        on_waiting: Any = None,
-        on_compiling: Any = None,
-        on_warm: Any = None,
-        cancel_check: Any = None,
-    ) -> None:
-        self._on_waiting = on_waiting
-        self._on_compiling = on_compiling
-        self._on_warm = on_warm
-        self._cancel_check = cancel_check
-        self._thread_locked = False
-        self._os_lock_fd: int | None = None
-        self.compiling = False
-        self.cancelled = False
-
-    def _is_cancelled(self) -> bool:
-        return bool(self._cancel_check is not None and self._cancel_check())
-
-    def __enter__(self) -> "_NumbaCompileGuard":
-        global _NUMBA_COMPILING_COUNT
-        if not _is_numba_cache_cold(force_refresh=True):
-            if self._on_warm is not None:
-                self._on_warm()
-            return self
-
-        notified_wait = False
-        while not _NUMBA_COMPILE_THREAD_LOCK.acquire(timeout=0.25):
-            if self._is_cancelled():
-                self.cancelled = True
-                return self
-            if not notified_wait:
-                notified_wait = True
-                if self._on_waiting is not None:
-                    self._on_waiting()
-        self._thread_locked = True
-
-        if not _is_numba_cache_cold(force_refresh=True):
-            _NUMBA_COMPILE_THREAD_LOCK.release()
-            self._thread_locked = False
-            if self._on_warm is not None:
-                self._on_warm()
-            return self
-
-        while True:
-            if self._is_cancelled():
-                self.cancelled = True
-                _NUMBA_COMPILE_THREAD_LOCK.release()
-                self._thread_locked = False
-                return self
-            fd = _try_acquire_os_lock(NUMBA_COMPILE_LOCK_PATH)
-            if fd is not None:
-                self._os_lock_fd = fd
-                break
-            if not notified_wait:
-                notified_wait = True
-                if self._on_waiting is not None:
-                    self._on_waiting()
-            time.sleep(0.25)
-
-        if not _is_numba_cache_cold(force_refresh=True):
-            _release_os_lock(self._os_lock_fd)
-            self._os_lock_fd = None
-            _NUMBA_COMPILE_THREAD_LOCK.release()
-            self._thread_locked = False
-            if self._on_warm is not None:
-                self._on_warm()
-            return self
-
-        self.compiling = True
-        with _ACTIVITY_LOCK:
-            _NUMBA_COMPILING_COUNT += 1
-        if self._on_compiling is not None:
-            self._on_compiling()
-        return self
-
-    def mark_warm(self) -> None:
-        if self.compiling:
-            _mark_numba_warm()
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        global _NUMBA_COMPILING_COUNT
-        if self.compiling:
-            self.compiling = False
-            with _ACTIVITY_LOCK:
-                _NUMBA_COMPILING_COUNT = max(0, _NUMBA_COMPILING_COUNT - 1)
-        if self._os_lock_fd is not None:
-            _release_os_lock(self._os_lock_fd)
-            self._os_lock_fd = None
-        if self._thread_locked:
-            _NUMBA_COMPILE_THREAD_LOCK.release()
-            self._thread_locked = False
-
-
 def _get_activity_snapshot() -> dict[str, Any]:
     now_mono = time.monotonic()
     ops_out: list[dict[str, Any]] = []
     with _ACTIVITY_LOCK:
-        compiling_count = _NUMBA_COMPILING_COUNT
         ops_list = sorted(_ACTIVE_OPS.values(), key=lambda o: float(o.get("started_ts", 0.0)))
         for op in ops_list:
             item = {k: v for k, v in op.items() if k != "started_ts"}
@@ -661,11 +571,8 @@ def _get_activity_snapshot() -> dict[str, Any]:
                 }
             )
 
-    numba_cold = _is_numba_cache_cold()
     return {
         "ok": True,
-        "numba_cold": bool(numba_cold),
-        "numba_compiling": bool(compiling_count > 0),
         "operations": ops_out,
         "bg_jobs": bg_out,
         "active_count": len(ops_out) + len(bg_out),
@@ -688,8 +595,6 @@ def _find_running_bg_job(kind: str, rec: str) -> str | None:
 
 
 def _default_bg_phase(kind: str) -> str:
-    if kind == "full_replay_py":
-        return "Preparing Python replay..."
     if kind == "full_replay":
         return "Running Java replay..."
     if kind.startswith("offline_ref") or kind.startswith("resimulate_ref"):
@@ -727,19 +632,11 @@ def _start_bg_job(kind: str, rec: str, cmd: list[str] | Any, on_success: Any = N
                 return existing_id
         _JOBS[job_id] = job
 
-    def _set_job_phase(phase: str, progress: str | None = None) -> None:
-        with _JOBS_LOCK:
-            if job["status"] != "running":
-                return
-            job["phase"] = phase
-            if progress is not None:
-                job["progress_line"] = progress
-
     def _is_job_cancelled() -> bool:
         with _JOBS_LOCK:
             return job["status"] == "cancelled"
 
-    def _run_job_proc(guard: _NumbaCompileGuard | None) -> None:
+    def _run_job_proc() -> None:
         if _is_job_cancelled():
             with _JOBS_LOCK:
                 if job["ended_ts"] is None:
@@ -756,10 +653,6 @@ def _start_bg_job(kind: str, rec: str, cmd: list[str] | Any, on_success: Any = N
                 continue
             with _JOBS_LOCK:
                 job["progress_line"] = line[:180]
-                if kind == "full_replay_py" and (
-                    line.startswith("ETALON_OK") or line.startswith("REF_SEEDED_OK")
-                ):
-                    job["phase"] = "Finalizing Python replay..."
                 tail = job["log_tail"]
                 tail.append(line[:240])
                 if len(tail) > 40:
@@ -778,8 +671,6 @@ def _start_bg_job(kind: str, rec: str, cmd: list[str] | Any, on_success: Any = N
                 job["error"] = f"{kind} exited with code {rc}"
                 job["ended_ts"] = time.monotonic()
             return
-        if guard is not None:
-            guard.mark_warm()
         if on_success is not None:
             on_success()
         with _JOBS_LOCK:
@@ -790,30 +681,7 @@ def _start_bg_job(kind: str, rec: str, cmd: list[str] | Any, on_success: Any = N
 
     def _worker() -> None:
         try:
-            if kind == "full_replay_py":
-                with _NumbaCompileGuard(
-                    on_waiting=lambda: _set_job_phase(
-                        "Waiting for Numba compilation...",
-                        "Waiting for another process to finish Numba compilation...",
-                    ),
-                    on_compiling=lambda: _set_job_phase(
-                        "Compiling Python Numba kernels (one-time after code update)...",
-                        "Compiling Python Numba kernels (first run after code update, ~1-2 min one-time)...",
-                    ),
-                    on_warm=lambda: _set_job_phase(
-                        "Running Python replay...",
-                        f"Running Python replay for {stem}...",
-                    ),
-                    cancel_check=_is_job_cancelled,
-                ) as guard:
-                    if guard.cancelled:
-                        with _JOBS_LOCK:
-                            if job["ended_ts"] is None:
-                                job["ended_ts"] = time.monotonic()
-                        return
-                    _run_job_proc(guard)
-            else:
-                _run_job_proc(None)
+            _run_job_proc()
         except Exception as exc:
             with _JOBS_LOCK:
                 if job["status"] != "cancelled":
@@ -1350,10 +1218,64 @@ def _ref_build_cache_dir(src_id: str) -> Path:
 
 
 def _normalize_engine(engine: str | None = None) -> str:
-    val = str(engine if engine is not None else _DEFAULT_ENGINE).strip().lower()
-    if val in VALID_ENGINES:
-        return val
-    return _DEFAULT_ENGINE
+    if engine is None:
+        return _DEFAULT_ENGINE
+    val = str(engine).strip().lower()
+    if not val or val in VALID_ENGINES:
+        return _DEFAULT_ENGINE
+    # Gracefully coerce legacy cached/UI/query engine="python" to Java-only.
+    if val == "python":
+        return _DEFAULT_ENGINE
+    raise ValueError(f"Unsupported engine {val!r}; only 'java' is supported.")
+
+
+_FILE_SHA256_LOCK = threading.Lock()
+_FILE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _file_sha256_cached(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        st = path.stat()
+        key = (str(path.resolve()), int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        return ""
+    with _FILE_SHA256_LOCK:
+        cached = _FILE_SHA256_CACHE.get(key)
+        if cached is not None:
+            return cached
+    h = hashlib.sha256()
+    try:
+        with path.open("rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+    except OSError:
+        return ""
+    digest = h.hexdigest()
+    with _FILE_SHA256_LOCK:
+        if len(_FILE_SHA256_CACHE) > 64:
+            _FILE_SHA256_CACHE.clear()
+        _FILE_SHA256_CACHE[key] = digest
+    return digest
+
+
+def _java_artifacts_fingerprint() -> dict[str, str]:
+    """Content-hash slimevr.jar + EtalonReplayRunner.java + RefSeededReplayRunner.java."""
+    jar_sha = _file_sha256_cached(DEFAULT_JAR)
+    etalon_sha = _file_sha256_cached(ETALON_RUNNER_JAVA)
+    ref_seeded_sha = _file_sha256_cached(REF_SEEDED_RUNNER_JAVA)
+    combined_raw = f"jar={jar_sha}\netalon={etalon_sha}\nref_seeded={ref_seeded_sha}\n"
+    combined = hashlib.sha256(combined_raw.encode("ascii")).hexdigest()[:16]
+    return {
+        "jar_sha256": jar_sha,
+        "etalon_sha256": etalon_sha,
+        "ref_seeded_sha256": ref_seeded_sha,
+        "combined": combined,
+    }
 
 
 def _min_etalon_mtime_ns() -> int:
@@ -1365,198 +1287,31 @@ def _min_etalon_mtime_ns() -> int:
     return max(mtimes) if mtimes else 0
 
 
-_NON_REPLAY_PY_FILENAMES: frozenset[str] = frozenset({
-    "__init__.py",
-    "__main__.py",
-    "cli.py",
-    "numba_build.py",
-    "numba_cache.py",
-    "calib_eval.py",
-    "ik_capture_buffer.py",
-})
-_NON_REPLAY_PY_PREFIXES: tuple[str, ...] = ("calib_",)
-
-# Modules that only run when shark_enabled=True and never affect Stock (shark_enabled=False) replays.
-_SHARK_ONLY_PY_FILENAMES: frozenset[str] = frozenset({
-    "analytical_smooth_spine.py",
-    "arm_acquisition.py",
-    "auto_heading_recovery.py",
-    "bg_reference_estimator.py",
-    "blind_tracker_auto_id.py",
-    "cooperative_pacer.py",
-    "front_end_signal_bus.py",
-    "high_disturbance_filter.py",
-    "live_swap_monitor.py",
-    "online_mounting.py",
-    "online_tracker_position.py",
-    "otpe.py",
-    "posture_and_standing.py",
-    "seated_lying_drift.py",
-    "session_shift_detector.py",
-    "tracker_accel_polarity.py",
-})
-_SHARK_ONLY_PY_PREFIXES: tuple[str, ...] = ()
-
-
-def _iter_python_replay_files(
-    shark_py_dir: Path | None = None,
-    *,
-    stock_only: bool = False,
-) -> list[Path]:
-    root = SHARK_PY_DIR if shark_py_dir is None else Path(shark_py_dir)
-    if not root.is_dir():
-        return []
-    out: list[Path] = []
-    for p in sorted(root.rglob("*.py")):
-        try:
-            rel_parts = p.relative_to(root).parts
-        except ValueError:
-            rel_parts = p.parts
-        if "__pycache__" in rel_parts or "tests" in rel_parts:
-            continue
-        name = p.name
-        if name in _NON_REPLAY_PY_FILENAMES or name.startswith(_NON_REPLAY_PY_PREFIXES):
-            continue
-        if stock_only and (name in _SHARK_ONLY_PY_FILENAMES or name.startswith(_SHARK_ONLY_PY_PREFIXES)):
-            continue
-        out.append(p)
-    return out
-
-
-def _min_python_replay_mtime_ns(
-    shark_py_dir: Path | None = None,
-    *,
-    stock_only: bool = False,
-) -> int:
-    best = 0
-    for p in _iter_python_replay_files(shark_py_dir, stock_only=stock_only):
-        try:
-            mt = p.stat().st_mtime_ns
-            if mt > best:
-                best = mt
-        except OSError:
-            continue
-    return best
-
-
-def _min_python_stock_replay_mtime_ns(shark_py_dir: Path | None = None) -> int:
-    """Return max mtime_ns across shark_py files that can affect Stock (shark_enabled=False) replays."""
-    return _min_python_replay_mtime_ns(shark_py_dir, stock_only=True)
-
-
-_NUMBA_COLD_CACHE_LOCK = threading.Lock()
-_NUMBA_COLD_CACHE_TS = 0.0
-_NUMBA_COLD_CACHE_VAL = False
-_NUMBA_COLD_CACHE_TTL_S = 2.0
-
-
-def _has_any_numba_nbi() -> bool:
-    if not SHARK_PY_DIR.is_dir():
-        return False
-    for p in SHARK_PY_DIR.rglob("*.nbi"):
-        try:
-            rel_parts = p.relative_to(SHARK_PY_DIR).parts
-        except ValueError:
-            rel_parts = p.parts
-        if "__pycache__" in rel_parts and "tests" not in rel_parts:
-            return True
-    return False
-
-
-def _newest_numba_nbi_mtime_ns() -> int:
-    if not SHARK_PY_DIR.is_dir():
-        return 0
-    best = 0
-    for p in SHARK_PY_DIR.rglob("*.nbi"):
-        try:
-            rel_parts = p.relative_to(SHARK_PY_DIR).parts
-        except ValueError:
-            rel_parts = p.parts
-        if "__pycache__" not in rel_parts or "tests" in rel_parts:
-            continue
-        try:
-            mt = p.stat().st_mtime_ns
-            if mt > best:
-                best = mt
-        except OSError:
-            continue
-    return best
-
-
-def _is_numba_cache_cold(force_refresh: bool = False) -> bool:
-    """Return True if shark_py Numba JIT cache is missing or stale for active transitive hashes."""
-    global _NUMBA_COLD_CACHE_TS, _NUMBA_COLD_CACHE_VAL
-    now = time.monotonic()
-    if not force_refresh:
-        with _NUMBA_COLD_CACHE_LOCK:
-            if _NUMBA_COLD_CACHE_TS > 0.0 and (now - _NUMBA_COLD_CACHE_TS) < _NUMBA_COLD_CACHE_TTL_S:
-                return _NUMBA_COLD_CACHE_VAL
-
-    if not SHARK_PY_DIR.is_dir():
-        cold = False
-    else:
-        used_transitive = False
-        try:
-            proj_s = str(PROJ_ROOT)
-            if proj_s not in sys.path:
-                sys.path.insert(0, proj_s)
-            from shark_py.numba_cache import is_replay_cache_warm
-
-            cold = not is_replay_cache_warm(SHARK_PY_DIR, force_refresh=force_refresh)
-            used_transitive = True
-        except Exception:
-            used_transitive = False
-
-        if not used_transitive:
-            py_mt = _min_python_replay_mtime_ns()
-            if py_mt <= 0:
-                cold = False
-            else:
-                stamp_ok = False
-                if NUMBA_WARM_STAMP_PATH.is_file():
-                    try:
-                        stamp_ns = int(NUMBA_WARM_STAMP_PATH.read_text(encoding="ascii").strip())
-                        if stamp_ns >= py_mt and _has_any_numba_nbi():
-                            stamp_ok = True
-                    except (OSError, ValueError):
-                        stamp_ok = False
-                if stamp_ok:
-                    cold = False
-                else:
-                    newest_nbi = _newest_numba_nbi_mtime_ns()
-                    cold = not (newest_nbi > 0 and newest_nbi >= py_mt)
-
-    with _NUMBA_COLD_CACHE_LOCK:
-        _NUMBA_COLD_CACHE_TS = time.monotonic()
-        _NUMBA_COLD_CACHE_VAL = cold
-    return cold
-
-
-def _mark_numba_warm(py_mt_ns: int | None = None) -> None:
-    """Refresh viewer TTL cache after a successful Python replay or equalize."""
-    global _NUMBA_COLD_CACHE_TS, _NUMBA_COLD_CACHE_VAL
-    _ = py_mt_ns
-    with _NUMBA_COLD_CACHE_LOCK:
-        _NUMBA_COLD_CACHE_TS = time.monotonic()
-        _NUMBA_COLD_CACHE_VAL = False
-
-
 def _live_pose_dump_path(cache_key: str, engine: str | None = None) -> Path:
-    eng = _normalize_engine(engine)
-    if eng == "python":
-        return VIEWER_CACHE_DIR / f"{cache_key}.py.full.live_pose.bin"
-    return VIEWER_CACHE_DIR / f"{cache_key}.full.live_pose.bin"
+    _normalize_engine(engine)
+    fp = _java_artifacts_fingerprint()["combined"][:12]
+    return VIEWER_CACHE_DIR / f"{cache_key}.java_{fp}.full.live_pose.bin"
 
 
 def _stock_full_dump_path(cache_key: str, no_leg_tweaks: bool = False) -> Path:
+    fp = _java_artifacts_fingerprint()["combined"][:12]
     lt_tag = ".nolt" if no_leg_tweaks else ""
-    return VIEWER_CACHE_DIR / f"{cache_key}.py.stock{lt_tag}.full.live_pose.bin"
+    return VIEWER_CACHE_DIR / f"{cache_key}.java_{fp}.stock{lt_tag}.full.live_pose.bin"
+
+
+def _status_is_stock_shark_off(st_obj: dict[str, Any] | None) -> bool:
+    if not isinstance(st_obj, dict):
+        return False
+    if "shark_enabled" in st_obj:
+        return st_obj.get("shark_enabled") is False
+    bg_obj = st_obj.get("background_reference")
+    return isinstance(bg_obj, dict) and (bg_obj.get("enabled") is False)
 
 
 def _find_stock_full_pose_path(cache_key: str, no_leg_tweaks: bool = False) -> Path | None:
-    if not SHARK_PY_REPLAY_RUNNER.is_file():
+    if not DEFAULT_JAR.is_file() or not ETALON_RUNNER_JAVA.is_file():
         return None
-    min_mtime_ns = _min_python_stock_replay_mtime_ns()
+    min_mtime_ns = _min_etalon_mtime_ns()
     cand = _stock_full_dump_path(cache_key, no_leg_tweaks=no_leg_tweaks)
     status_path = Path(str(cand) + ".status.json")
     if not cand.is_file() or not status_path.is_file():
@@ -1569,7 +1324,7 @@ def _find_stock_full_pose_path(cache_key: str, no_leg_tweaks: bool = False) -> P
     if c_st.st_size <= 32 or c_st.st_mtime_ns < min_mtime_ns or s_st.st_mtime_ns < min_mtime_ns:
         return None
     st_obj = _read_status_json(cand)
-    if not isinstance(st_obj, dict) or st_obj.get("shark_enabled") is not False:
+    if not _status_is_stock_shark_off(st_obj):
         return None
     return cand
 
@@ -1597,16 +1352,11 @@ def _extract_status_fields(status_json: dict[str, Any] | None) -> tuple[str | No
 
 
 def _find_live_pose_path(rec_or_key: str, engine: str | None = None) -> Path | None:
-    """Return cached full live replay ONLY if freshly built on current engine artifacts."""
+    """Return cached full live replay ONLY if freshly built on current Java engine artifacts."""
     eng = _normalize_engine(engine)
-    if eng == "python":
-        if not SHARK_PY_REPLAY_RUNNER.is_file():
-            return None
-        min_mtime_ns = _min_python_replay_mtime_ns()
-    else:
-        if not DEFAULT_JAR.is_file() or not ETALON_RUNNER_JAVA.is_file():
-            return None
-        min_mtime_ns = _min_etalon_mtime_ns()
+    if not DEFAULT_JAR.is_file() or not ETALON_RUNNER_JAVA.is_file():
+        return None
+    min_mtime_ns = _min_etalon_mtime_ns()
     if "/" in rec_or_key:
         try:
             _, _, _, cache_key = _parse_rec_id(rec_or_key)
@@ -2310,13 +2060,20 @@ _JAVA_COMPILE_LOCK = threading.Lock()
 
 
 def _jdk_bins() -> tuple[Path, Path]:
-    javac = DEFAULT_JDK_DIR / "bin" / "javac.exe"
-    java = DEFAULT_JDK_DIR / "bin" / "java.exe"
-    if not javac.is_file() or not java.is_file():
-        raise FileNotFoundError(f"JDK 17 tools not found at {DEFAULT_JDK_DIR}")
+    javac, java = _resolve_jdk_bins()
     if not DEFAULT_JAR.is_file():
         raise FileNotFoundError(f"Compiled slimevr.jar not found at {DEFAULT_JAR}")
     return javac, java
+
+
+def _has_java_toolchain() -> bool:
+    if not DEFAULT_JAR.is_file() or not ETALON_RUNNER_JAVA.is_file():
+        return False
+    try:
+        _resolve_jdk_bins()
+        return True
+    except FileNotFoundError:
+        return False
 
 
 def _ensure_java_runner_compiled(
@@ -2335,6 +2092,8 @@ def _ensure_java_runner_compiled(
         jar_st = DEFAULT_JAR.stat()
         resolved_src = str(runner_java.resolve())
         resolved_jar = str(DEFAULT_JAR.resolve())
+        src_sha = _file_sha256_cached(runner_java)
+        jar_sha = _file_sha256_cached(DEFAULT_JAR)
 
         need = False
         if not cls_file.is_file():
@@ -2351,8 +2110,10 @@ def _ensure_java_runner_compiled(
                         or stamp.get("jar_path") != resolved_jar
                         or stamp.get("src_mtime_ns") != src_st.st_mtime_ns
                         or stamp.get("src_size") != src_st.st_size
+                        or stamp.get("src_sha256") != src_sha
                         or stamp.get("jar_mtime_ns") != jar_st.st_mtime_ns
                         or stamp.get("jar_size") != jar_st.st_size
+                        or stamp.get("jar_sha256") != jar_sha
                     ):
                         need = True
                 except Exception:
@@ -2381,8 +2142,10 @@ def _ensure_java_runner_compiled(
                 "jar_path": resolved_jar,
                 "src_mtime_ns": src_st.st_mtime_ns,
                 "src_size": src_st.st_size,
+                "src_sha256": src_sha,
                 "jar_mtime_ns": jar_st.st_mtime_ns,
                 "jar_size": jar_st.st_size,
+                "jar_sha256": jar_sha,
             }
             tmp_stamp = stamp_file.with_suffix(f".tmp_{os.getpid()}.json")
             tmp_stamp.write_text(json.dumps(stamp_payload, indent=2) + "\n", encoding="utf-8")
@@ -2408,7 +2171,14 @@ def _resolve_etalon_replay_threads() -> int:
     return 3
 
 
-def _build_etalon_cmd(slimebin_path: Path, dump_out_path: Path, layout: int = 9) -> list[str]:
+def _build_etalon_cmd(
+    slimebin_path: Path,
+    dump_out_path: Path,
+    layout: int = 9,
+    *,
+    shark_off: bool = False,
+    no_leg_tweaks: bool = False,
+) -> list[str]:
     cls_dir, java = ensure_etalon_compiled()
     cp = f"{cls_dir}{os.pathsep}{DEFAULT_JAR}"
     t_eff = _resolve_etalon_replay_threads()
@@ -2418,7 +2188,7 @@ def _build_etalon_cmd(slimebin_path: Path, dump_out_path: Path, layout: int = 9)
         heap_max_mb=1024 if t_eff > 1 else 768,
         heap_init_mb=256,
     )
-    return [
+    cmd = [
         str(java),
         *jvm_flags,
         "-cp", cp,
@@ -2428,103 +2198,39 @@ def _build_etalon_cmd(slimebin_path: Path, dump_out_path: Path, layout: int = 9)
         "--stride", "1",
         "--layout", str(layout),
     ]
+    if shark_off:
+        cmd.append("--shark-off")
+    if no_leg_tweaks:
+        cmd.append("--no-leg-tweaks")
+    return cmd
 
 
-def _build_python_etalon_cmd(slimebin_path: Path, dump_out_path: Path, layout: int = 9) -> list[str]:
-    return [
-        sys.executable,
-        "-m",
-        "shark_py.io.replay_runner",
-        "--slimebin", str(slimebin_path),
-        "--dump-live-pose", str(dump_out_path),
-        "--stride", "1",
-        "--layout", str(layout),
-        "--no-profile",
-    ]
-
-
-_SEAM_LOAD_LOCK = threading.Lock()
-_SEAMS_LOADED_IN_PROC = False
-
-
-def _ensure_python_seams_loaded_in_proc() -> None:
-    """Serialize one-time in-process @cfunc deserialization so concurrent replays never race."""
-    global _SEAMS_LOADED_IN_PROC
-    if _SEAMS_LOADED_IN_PROC:
-        return
-    with _SEAM_LOAD_LOCK:
-        if _SEAMS_LOADED_IN_PROC:
-            return
-        if str(PROJ_ROOT) not in sys.path:
-            sys.path.insert(0, str(PROJ_ROOT))
-        from shark_py.shark import (
-            auto_heading_recovery as _ahr_mod,
-            bg_reference_estimator as _bg_mod,
-            high_disturbance_filter as _k9_mod,
-            online_mounting as _om_mod,
-            otpe as _otpe_mod,
-            seated_lying_drift as _sd_mod,
-        )
-        _otpe_mod.get_otpe_cfunc_addr()
-        _sd_mod.get_sd_cfunc_addr()
-        _ahr_mod.get_ahr_cfunc_addr()
-        _k9_mod.get_k9_cfunc_addr()
-        _om_mod.get_om_cfunc_addr()
-        _bg_mod.get_bg_ingest_cfunc_addr()
-        _SEAMS_LOADED_IN_PROC = True
-
-
-def _run_python_etalon_inprocess(
+def _build_ref_seeded_cmd(
     slimebin_path: Path,
+    seed_json: Path,
     dump_out_path: Path,
-    layout: int = 9,
     *,
-    shark_enabled: bool = True,
+    shark_off: bool = False,
     no_leg_tweaks: bool = False,
-) -> dict[str, Any]:
-    if str(PROJ_ROOT) not in sys.path:
-        sys.path.insert(0, str(PROJ_ROOT))
-    _ensure_python_seams_loaded_in_proc()
-    from shark_py.io.replay_runner import EtalonReplayConfig, run_etalon_replay
-
-    dump_out_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg = EtalonReplayConfig(
-        slimebin_path=slimebin_path,
-        dump_live_pose_path=dump_out_path,
-        stride=1,
-        layout=int(layout),
-        no_leg_tweaks=bool(no_leg_tweaks),
-        profile_stages=False,
-        shark_enabled=bool(shark_enabled),
-    )
-    return run_etalon_replay(cfg)
-
-
-def _run_python_equalize_inprocess(
-    slimebin_path: Path,
-    seed: dict[str, Any],
-    dump_bin: Path,
-    dump_status: Path,
-    *,
-    shark_enabled: bool = True,
-    no_leg_tweaks: bool = False,
-) -> dict[str, Any]:
-    if str(PROJ_ROOT) not in sys.path:
-        sys.path.insert(0, str(PROJ_ROOT))
-    _ensure_python_seams_loaded_in_proc()
-    from shark_py.io.replay_runner import RefSeededReplayConfig, run_ref_seeded_replay
-
-    dump_bin.parent.mkdir(parents=True, exist_ok=True)
-    cfg = RefSeededReplayConfig(
-        slimebin_path=slimebin_path,
-        dump_live_pose_path=dump_bin,
-        seed_data=seed,
-        dump_status_json_path=dump_status,
-        no_leg_tweaks=bool(no_leg_tweaks),
-        profile_stages=False,
-        shark_enabled=bool(shark_enabled),
-    )
-    return run_ref_seeded_replay(cfg)
+) -> list[str]:
+    cls_dir, java = ensure_ref_seeded_compiled()
+    cp = f"{cls_dir}{os.pathsep}{DEFAULT_JAR}"
+    cmd = [
+        str(java),
+        "-XX:+UseParallelGC",
+        "-Xms256m",
+        "-Xmx512m",
+        "-cp", cp,
+        "RefSeededReplayRunner",
+        "--slimebin", str(slimebin_path),
+        "--seed-json", str(seed_json),
+        "--dump-live-pose", str(dump_out_path),
+    ]
+    if shark_off:
+        cmd.append("--shark-off")
+    if no_leg_tweaks:
+        cmd.append("--no-leg-tweaks")
+    return cmd
 
 
 # ---------------------------------------------------------------------------
@@ -3733,32 +3439,18 @@ def _bundle_cache_key(
     live_path: Path,
     engine: str | None = None,
 ) -> Path:
-    eng = _normalize_engine(engine)
+    _normalize_engine(engine)
     r_st = ref_path.stat()
     l_st = live_path.stat()
     ref_hash = (_read_ref_meta_fast(ref_path) or {}).get("ref_algo_hash")
     # Keep historical flat-cache bundle keys. Versioned caches also identify their options and solver.
     ref_identity = f"{ref_hash}:{ref_path.parent.name}:" if ref_path.parent.parent.name == ref_hash else ""
-    if eng == "python":
-        py_mt = _min_python_replay_mtime_ns()
-        sig = (
-            f"v{BUNDLE_SCHEMA_VERSION}:engine=python:{cache_key}:{max_hz:.2f}:"
-            f"{ref_identity}{r_st.st_size}:{r_st.st_mtime_ns}:"
-            f"{l_st.st_size}:{l_st.st_mtime_ns}:"
-            f"py:{py_mt}"
-        )
-        h = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:12]
-        BUNDLES_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        return BUNDLES_CACHE_DIR / f"{cache_key}_py_{int(round(max_hz))}hz_{h}.npz"
-
-    j_st = DEFAULT_JAR.stat()
-    e_st = ETALON_RUNNER_JAVA.stat()
+    fp = _java_artifacts_fingerprint()
     sig = (
-        f"v{BUNDLE_SCHEMA_VERSION}:{cache_key}:{max_hz:.2f}:"
+        f"v{BUNDLE_SCHEMA_VERSION}:engine=java:{cache_key}:{max_hz:.2f}:"
         f"{ref_identity}{r_st.st_size}:{r_st.st_mtime_ns}:"
         f"{l_st.st_size}:{l_st.st_mtime_ns}:"
-        f"{j_st.st_size}:{j_st.st_mtime_ns}:"
-        f"{e_st.st_size}:{e_st.st_mtime_ns}"
+        f"jar={fp['jar_sha256']}:et={fp['etalon_sha256']}:rs={fp['ref_seeded_sha256']}"
     )
     h = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:12]
     BUNDLES_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -3772,29 +3464,15 @@ def _bundle_cache_key_live_only(
     live_path: Path,
     engine: str | None = None,
 ) -> Path:
-    eng = _normalize_engine(engine)
+    _normalize_engine(engine)
     b_st = slimebin_path.stat()
     l_st = live_path.stat()
-    if eng == "python":
-        py_mt = _min_python_replay_mtime_ns()
-        sig = (
-            f"v{BUNDLE_SCHEMA_VERSION}:engine=python:noref:{cache_key}:{max_hz:.2f}:"
-            f"{b_st.st_size}:{b_st.st_mtime_ns}:"
-            f"{l_st.st_size}:{l_st.st_mtime_ns}:"
-            f"py:{py_mt}"
-        )
-        h = hashlib.sha256(sig.encode("ascii")).hexdigest()[:12]
-        BUNDLES_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        return BUNDLES_CACHE_DIR / f"{cache_key}_py_noref_{int(round(max_hz))}hz_{h}.npz"
-
-    j_st = DEFAULT_JAR.stat()
-    e_st = ETALON_RUNNER_JAVA.stat()
+    fp = _java_artifacts_fingerprint()
     sig = (
-        f"v{BUNDLE_SCHEMA_VERSION}:noref:{cache_key}:{max_hz:.2f}:"
+        f"v{BUNDLE_SCHEMA_VERSION}:engine=java:noref:{cache_key}:{max_hz:.2f}:"
         f"{b_st.st_size}:{b_st.st_mtime_ns}:"
         f"{l_st.st_size}:{l_st.st_mtime_ns}:"
-        f"{j_st.st_size}:{j_st.st_mtime_ns}:"
-        f"{e_st.st_size}:{e_st.st_mtime_ns}"
+        f"jar={fp['jar_sha256']}:et={fp['etalon_sha256']}:rs={fp['ref_seeded_sha256']}"
     )
     h = hashlib.sha256(sig.encode("ascii")).hexdigest()[:12]
     BUNDLES_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -4009,14 +3687,13 @@ def _build_or_load_original_bundle(
     if live_path is None:
         raise FileNotFoundError(f"Missing live pose dump ({eng}) for {norm_rec}")
 
-    eng_pfx = "py_" if eng == "python" else ""
     # Fast in-memory session hit before disk I/O or lock contention
     if ref_path is not None:
         cache_file = _bundle_cache_key(cache_key, max_hz, ref_path, live_path, engine=eng)
-        session_key = f"orig_{eng_pfx}{cache_key}_{int(round(max_hz))}hz_{cache_file.stem[-12:]}"
+        session_key = f"orig_{cache_key}_{int(round(max_hz))}hz_{cache_file.stem[-12:]}"
     else:
         cache_file = _bundle_cache_key_live_only(cache_key, max_hz, slimebin_path, live_path, engine=eng)
-        session_key = f"live_{eng_pfx}{cache_key}_{int(round(max_hz))}hz_{cache_file.stem[-12:]}"
+        session_key = f"live_{cache_key}_{int(round(max_hz))}hz_{cache_file.stem[-12:]}"
 
     cached_entry = _get_session(session_key)
     if cached_entry is not None:
@@ -4849,29 +4526,18 @@ def _run_equalize_for_recording_tracked(
     rf_mtime_ns = int(seed_bundle["rf_mtime_ns"])
 
     EQUALIZE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    if eng == "python":
-        py_mt = _min_python_replay_mtime_ns()
-        min_eq_mtime_ns = max(py_mt, rf_mtime_ns)
-        eq_sig = (
-            f"v{BUNDLE_SCHEMA_VERSION}:eqv{EQUALIZE_SCHEMA_VERSION}:engine=python:{cache_key}:"
-            f"{f_start}:{int(round(clamped_dur))}:py:{py_mt}:"
-            f"{rf_size}:{rf_mtime_ns}:{seed_hash}"
-        )
-        eq_hash = hashlib.sha256(eq_sig.encode("ascii")).hexdigest()[:10]
-        tag = f"{cache_key}_py_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
-    else:
-        j_st = DEFAULT_JAR.stat()
-        rs_st = REF_SEEDED_RUNNER_JAVA.stat()
-        min_eq_mtime_ns = max(j_st.st_mtime_ns, rs_st.st_mtime_ns, rf_mtime_ns)
-        eq_sig = (
-            f"v{BUNDLE_SCHEMA_VERSION}:eqv{EQUALIZE_SCHEMA_VERSION}:{cache_key}:{f_start}:{int(round(clamped_dur))}:"
-            f"{j_st.st_size}:{j_st.st_mtime_ns}:"
-            f"{rs_st.st_size}:{rs_st.st_mtime_ns}:"
-            f"{rf_size}:{rf_mtime_ns}:"
-            f"{seed_hash}"
-        )
-        eq_hash = hashlib.sha256(eq_sig.encode("ascii")).hexdigest()[:10]
-        tag = f"{cache_key}_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
+    j_st = DEFAULT_JAR.stat()
+    rs_st = REF_SEEDED_RUNNER_JAVA.stat()
+    fp = _java_artifacts_fingerprint()
+    min_eq_mtime_ns = max(j_st.st_mtime_ns, rs_st.st_mtime_ns, rf_mtime_ns)
+    eq_sig = (
+        f"v{BUNDLE_SCHEMA_VERSION}:eqv{EQUALIZE_SCHEMA_VERSION}:engine=java:{cache_key}:"
+        f"{f_start}:{int(round(clamped_dur))}:"
+        f"jar={fp['jar_sha256']}:et={fp['etalon_sha256']}:rs={fp['ref_seeded_sha256']}:"
+        f"{rf_size}:{rf_mtime_ns}:{seed_hash}"
+    )
+    eq_hash = hashlib.sha256(eq_sig.encode("ascii")).hexdigest()[:10]
+    tag = f"{cache_key}_java_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
     seed_json = EQUALIZE_CACHE_DIR / f"{tag}.seed.json"
     dump_bin = EQUALIZE_CACHE_DIR / f"{tag}.live_pose.bin"
     dump_status = Path(str(dump_bin) + ".status.json")
@@ -4901,39 +4567,13 @@ def _run_equalize_for_recording_tracked(
                 dump_status.unlink()
             except OSError:
                 pass
-        if eng == "python":
-            t0 = time.perf_counter()
-            with _NumbaCompileGuard(
-                on_waiting=lambda: _update_activity_op(op_id, "Waiting for Numba compilation..."),
-                on_compiling=lambda: _update_activity_op(
-                    op_id,
-                    "Compiling Python Numba kernels (one-time after code update)...",
-                ),
-                on_warm=lambda: _update_activity_op(op_id, "Running Python Equalize replay..."),
-            ) as guard:
-                _run_python_equalize_inprocess(slimebin_path, seed, dump_bin, dump_status)
-                guard.mark_warm()
-            wall_s = time.perf_counter() - t0
-        else:
-            _update_activity_op(op_id, "Running Java Equalize replay...")
-            cls_dir, java = ensure_ref_seeded_compiled()
-            cp = f"{cls_dir}{os.pathsep}{DEFAULT_JAR}"
-            cmd = [
-                str(java),
-                "-XX:+UseParallelGC",
-                "-Xms256m",
-                "-Xmx512m",
-                "-cp", cp,
-                "RefSeededReplayRunner",
-                "--slimebin", str(slimebin_path),
-                "--seed-json", str(seed_json),
-                "--dump-live-pose", str(dump_bin),
-            ]
-            t0 = time.perf_counter()
-            rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=180.0)
-            wall_s = time.perf_counter() - t0
-            if rc != 0:
-                raise RuntimeError(f"RefSeededReplayRunner failed (rc={rc}):\n{out}\n{err}")
+        _update_activity_op(op_id, "Running Java Equalize replay...")
+        cmd = _build_ref_seeded_cmd(slimebin_path, seed_json, dump_bin)
+        t0 = time.perf_counter()
+        rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=180.0)
+        wall_s = time.perf_counter() - t0
+        if rc != 0:
+            raise RuntimeError(f"RefSeededReplayRunner failed (rc={rc}):\n{out}\n{err}")
     else:
         _update_activity_op(op_id, "Loading cached Equalize replay...")
 
@@ -5027,8 +4667,7 @@ def _run_equalize_for_recording_tracked(
     meta["bg_ref_enabled"] = bool(eq_bg_ref_enabled)
     meta["background_reference"] = eq_bg_ref_obj
 
-    eng_pfx = "py_" if eng == "python" else ""
-    session_key = f"eq_{eng_pfx}{cache_key}_{f_start}_{int(round(clamped_dur))}_{uuid.uuid4().hex[:6]}"
+    session_key = f"eq_{cache_key}_{f_start}_{int(round(clamped_dur))}_{uuid.uuid4().hex[:6]}"
     _attach_ref_inspector_manifest(manifest, ref_path)
     entry = {
         "session_key": session_key,
@@ -5175,7 +4814,7 @@ def run_stock_overlay_for_recording(
     op_id = _begin_activity_op(
         "stock_overlay",
         norm_rec,
-        "python",
+        eng,
         "Computing Stock (SHARK OFF)...",
         mode=norm_mode,
         no_leg_tweaks=bool(no_leg_tweaks),
@@ -5213,21 +4852,26 @@ def run_stock_overlay_for_recording(
             start_label = str(seed_bundle["start_label"])
             seed = seed_bundle["seed"]
             ref_yaw_all = seed_bundle["ref_yaw_all"]
+            seed_json_text = str(seed_bundle["seed_json_text"])
             seed_hash = str(seed_bundle["seed_hash"])
             rf_size = int(seed_bundle["rf_size"])
             rf_mtime_ns = int(seed_bundle["rf_mtime_ns"])
 
             EQUALIZE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            py_mt = _min_python_stock_replay_mtime_ns()
-            min_eq_mtime_ns = max(py_mt, rf_mtime_ns)
+            j_st = DEFAULT_JAR.stat()
+            rs_st = REF_SEEDED_RUNNER_JAVA.stat()
+            fp = _java_artifacts_fingerprint()
+            min_eq_mtime_ns = max(j_st.st_mtime_ns, rs_st.st_mtime_ns, rf_mtime_ns)
             lt_tag = "_nolt" if no_leg_tweaks else ""
             eq_sig = (
-                f"v{BUNDLE_SCHEMA_VERSION}:eqv{EQUALIZE_SCHEMA_VERSION}:stock:nolt={int(bool(no_leg_tweaks))}:"
-                f"{cache_key}:{f_start}:{int(round(clamped_dur))}:py:{py_mt}:"
+                f"v{BUNDLE_SCHEMA_VERSION}:eqv{EQUALIZE_SCHEMA_VERSION}:engine=java:stock:nolt={int(bool(no_leg_tweaks))}:"
+                f"{cache_key}:{f_start}:{int(round(clamped_dur))}:"
+                f"jar={fp['jar_sha256']}:et={fp['etalon_sha256']}:rs={fp['ref_seeded_sha256']}:"
                 f"{rf_size}:{rf_mtime_ns}:{seed_hash}"
             )
             eq_hash = hashlib.sha256(eq_sig.encode("ascii")).hexdigest()[:10]
-            tag = f"{cache_key}_py_stock{lt_tag}_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
+            tag = f"{cache_key}_java_stock{lt_tag}_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
+            seed_json = EQUALIZE_CACHE_DIR / f"{tag}.seed.json"
             dump_bin = EQUALIZE_CACHE_DIR / f"{tag}.live_pose.bin"
             dump_status = Path(str(dump_bin) + ".status.json")
 
@@ -5242,32 +4886,31 @@ def run_stock_overlay_for_recording(
                         and ds_st.st_mtime_ns >= min_eq_mtime_ns
                     ):
                         st_obj = _read_status_json(dump_bin)
-                        if isinstance(st_obj, dict) and st_obj.get("shark_enabled") is False:
+                        if _status_is_stock_shark_off(st_obj):
                             can_reuse = True
                 except OSError:
                     can_reuse = False
 
             if not can_reuse:
+                seed_json.write_text(seed_json_text, encoding="utf-8")
                 if dump_status.is_file():
                     try:
                         dump_status.unlink()
                     except OSError:
                         pass
+                _update_activity_op(op_id, "Computing Stock (SHARK OFF) Equalize...")
+                cmd = _build_ref_seeded_cmd(
+                    slimebin_path,
+                    seed_json,
+                    dump_bin,
+                    shark_off=True,
+                    no_leg_tweaks=bool(no_leg_tweaks),
+                )
                 t0 = time.perf_counter()
-                with _NumbaCompileGuard(
-                    on_waiting=lambda: _update_activity_op(op_id, "Waiting for Numba compilation..."),
-                    on_compiling=lambda: _update_activity_op(
-                        op_id,
-                        "Compiling Python Numba kernels (one-time after code update)...",
-                    ),
-                    on_warm=lambda: _update_activity_op(op_id, "Computing Stock (SHARK OFF) Equalize..."),
-                ) as guard:
-                    _run_python_equalize_inprocess(
-                        slimebin_path, seed, dump_bin, dump_status,
-                        shark_enabled=False, no_leg_tweaks=bool(no_leg_tweaks),
-                    )
-                    guard.mark_warm()
+                rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=180.0)
                 wall_s = time.perf_counter() - t0
+                if rc != 0:
+                    raise RuntimeError(f"RefSeededReplayRunner (--shark-off) failed (rc={rc}):\n{out}\n{err}")
             else:
                 cached_reuse = True
                 _update_activity_op(op_id, "Loading cached Stock (SHARK OFF)...")
@@ -5344,21 +4987,19 @@ def run_stock_overlay_for_recording(
                         stale_status.unlink()
                     except OSError:
                         pass
+                _update_activity_op(op_id, "Computing Stock (SHARK OFF)...")
+                cmd = _build_etalon_cmd(
+                    slimebin_path,
+                    stock_path,
+                    layout=layout,
+                    shark_off=True,
+                    no_leg_tweaks=bool(no_leg_tweaks),
+                )
                 t0 = time.perf_counter()
-                with _NumbaCompileGuard(
-                    on_waiting=lambda: _update_activity_op(op_id, "Waiting for Numba compilation..."),
-                    on_compiling=lambda: _update_activity_op(
-                        op_id,
-                        "Compiling Python Numba kernels (one-time after code update)...",
-                    ),
-                    on_warm=lambda: _update_activity_op(op_id, "Computing Stock (SHARK OFF)..."),
-                ) as guard:
-                    _run_python_etalon_inprocess(
-                        slimebin_path, stock_path, layout=layout,
-                        shark_enabled=False, no_leg_tweaks=bool(no_leg_tweaks),
-                    )
-                    guard.mark_warm()
+                rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=300.0)
                 wall_s = time.perf_counter() - t0
+                if rc != 0:
+                    raise RuntimeError(f"EtalonReplayRunner (--shark-off) failed (rc={rc}):\n{out}\n{err}")
             else:
                 cached_reuse = True
                 _update_activity_op(op_id, "Loading cached Stock (SHARK OFF)...")
@@ -6032,6 +5673,11 @@ class ViewerHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
+        except ValueError as exc:
+            if not self._headers_sent:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            else:
+                self.close_connection = True
         except Exception as exc:
             if not self._headers_sent:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
@@ -6114,7 +5760,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
                         )
                         return
 
-                live_job_kind = "full_replay_py" if engine == "python" else "full_replay"
+                live_job_kind = "full_replay"
                 running_live_job = _find_running_bg_job(live_job_kind, norm_rec) if async_live else None
                 if running_live_job is not None:
                     self._send_json(
@@ -6137,107 +5783,44 @@ class ViewerHandler(BaseHTTPRequestHandler):
                         meta_obj = _read_companion_meta_json(slimebin_path)
                         _, _, layout, _ = _detect_topology(slimebin_path, meta_obj)
 
-                    if engine == "python":
-                        if not SHARK_PY_REPLAY_RUNNER.is_file():
-                            self._send_json(
-                                HTTPStatus.OK,
-                                {
-                                    "status": "missing_ref",
-                                    "rec": norm_rec,
-                                    "message": f"shark_py replay runner not available for {norm_rec}.",
-                                },
-                            )
-                            return
+                    if not _has_java_toolchain():
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "status": "missing_ref",
+                                "rec": norm_rec,
+                                "message": (
+                                    f"No cached live replay or JDK/slimevr.jar available to build replay for {norm_rec}."
+                                ),
+                            },
+                        )
+                        return
 
-                        def _prepare_py_cmd() -> list[str]:
-                            stale_status = Path(str(out_dump) + ".status.json")
-                            if stale_status.is_file():
-                                try:
-                                    stale_status.unlink()
-                                except OSError:
-                                    pass
-                            return _build_python_etalon_cmd(slimebin_path, out_dump, layout=layout)
-
-                        if async_live:
-                            job_id = _start_bg_job(
-                                live_job_kind,
-                                norm_rec,
-                                _prepare_py_cmd,
-                                on_success=lambda r=norm_rec: _invalidate_bundles_for_rec(r),
-                            )
-                            self._send_json(
-                                HTTPStatus.ACCEPTED,
-                                {"status": "building_live", "rec": norm_rec, "engine": engine, "job_id": job_id},
-                            )
-                            return
+                    def _prepare_etalon_cmd() -> list[str]:
                         stale_status = Path(str(out_dump) + ".status.json")
                         if stale_status.is_file():
                             try:
                                 stale_status.unlink()
                             except OSError:
                                 pass
-                        load_op_id = _begin_activity_op("load", norm_rec, engine, "Preparing Python replay...")
-                        try:
-                            with _NumbaCompileGuard(
-                                on_waiting=lambda: _update_activity_op(
-                                    load_op_id, "Waiting for Numba compilation..."
-                                ),
-                                on_compiling=lambda: _update_activity_op(
-                                    load_op_id,
-                                    "Compiling Python Numba kernels (one-time after code update)...",
-                                ),
-                                on_warm=lambda: _update_activity_op(
-                                    load_op_id, "Running Python replay..."
-                                ),
-                            ) as guard:
-                                _run_python_etalon_inprocess(slimebin_path, out_dump, layout=layout)
-                                guard.mark_warm()
-                        finally:
-                            _end_activity_op(load_op_id)
-                    else:
-                        java_ok = (
-                            DEFAULT_JAR.is_file()
-                            and ETALON_RUNNER_JAVA.is_file()
-                            and (DEFAULT_JDK_DIR / "bin" / "java.exe").is_file()
+                        return _build_etalon_cmd(slimebin_path, out_dump, layout=layout)
+
+                    if async_live:
+                        job_id = _start_bg_job(
+                            live_job_kind,
+                            norm_rec,
+                            _prepare_etalon_cmd,
+                            on_success=lambda r=norm_rec: _invalidate_bundles_for_rec(r),
                         )
-                        if not java_ok:
-                            self._send_json(
-                                HTTPStatus.OK,
-                                {
-                                    "status": "missing_ref",
-                                    "rec": norm_rec,
-                                    "message": (
-                                        f"No cached live replay or JDK/slimevr.jar available to build replay for {norm_rec}."
-                                    ),
-                                },
-                            )
-                            return
-
-                        def _prepare_etalon_cmd() -> list[str]:
-                            stale_status = Path(str(out_dump) + ".status.json")
-                            if stale_status.is_file():
-                                try:
-                                    stale_status.unlink()
-                                except OSError:
-                                    pass
-                            return _build_etalon_cmd(slimebin_path, out_dump, layout=layout)
-
-                        if async_live:
-                            job_id = _start_bg_job(
-                                live_job_kind,
-                                norm_rec,
-                                _prepare_etalon_cmd,
-                                on_success=lambda r=norm_rec: _invalidate_bundles_for_rec(r),
-                            )
-                            self._send_json(
-                                HTTPStatus.ACCEPTED,
-                                {"status": "building_live", "rec": norm_rec, "engine": engine, "job_id": job_id},
-                            )
-                            return
-                        cmd = _prepare_etalon_cmd()
-                        rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=300.0)
-                        if rc != 0:
-                            raise RuntimeError(f"EtalonReplayRunner failed (rc={rc}):\n{out}\n{err}")
+                        self._send_json(
+                            HTTPStatus.ACCEPTED,
+                            {"status": "building_live", "rec": norm_rec, "engine": engine, "job_id": job_id},
+                        )
+                        return
+                    cmd = _prepare_etalon_cmd()
+                    rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=300.0)
+                    if rc != 0:
+                        raise RuntimeError(f"EtalonReplayRunner failed (rc={rc}):\n{out}\n{err}")
 
                 bundle_op_id = _begin_activity_op("load", norm_rec, engine, "Building display bundle...")
                 try:
@@ -6516,9 +6099,9 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=8765, help="Starting port on 127.0.0.1 (default: 8765)")
     ap.add_argument(
         "--engine",
-        default="python",
+        default="java",
         choices=VALID_ENGINES,
-        help="Default replay & equalize engine: 'python' (shark_py, default) or 'java' (SlimeVR-Server)",
+        help="Replay & equalize engine: 'java' (SlimeVR-Server alpha/v2)",
     )
     ap.add_argument("--no-browser", action="store_true", help="Do not auto-open browser window")
     ap.add_argument("--no-auto-exit", action="store_true", help="Disable tab-close / idle auto-exit")

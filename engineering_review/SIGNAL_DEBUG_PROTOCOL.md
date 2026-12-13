@@ -9,7 +9,7 @@
    - **Proportions:** Confirm canonical per-user proportions are already saved and consistent. Verified (`2026-12-10`) profiles for `nikki`, `user1`, and `user2` live in `etalon/user_proportions.json` (trust as verified unless the user says otherwise; LF-byte-hashed by `ref_v4_3`, so do NOT edit casually), backed by the labeled segment ledger in `etalon/user_proportions_segments.json` and full report in `results/research/CANONICAL_USER_PROPORTIONS_REPORT_20261210.md`; for a new real user, follow Section 3 of that report (`tools/check_user_proportions.py`) to verify consistency and store their canonical profile.
    - **Reference & mounting continuity:** Inspect the offline reference first (mounting rotation, local strap offset, full-3D continuity across software resets) so a reference artifact is never blamed on live tracking.
 
-3. **Run the isolating experiments (in isolated Python first, unless told otherwise):**
+3. **Run the isolating experiments (in an isolated worktree/copy first, unless told otherwise):**
    - **Equalize from `t = 0`:** Start live and reference together to inspect clean divergence and convergence.
    - **Ignore all software resets:** Separate true drift/convergence from reset-edge bugs, and inspect each reset transition (`R1, R2...`) individually.
    - **Compare against raw IMU / Stock:** Confirm whether live tracking is genuinely beating raw IMU drift or adding worse motion/swings than holding.

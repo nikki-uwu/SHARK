@@ -694,11 +694,6 @@ select.sel {
   flex-shrink: 0;
 }
 .job-banner.show { display: flex; }
-.job-banner.compiling {
-  background: #fffbeb;
-  border-bottom-color: #fbbf24;
-  color: #92400e;
-}
 .bg-jobs-pill {
   padding: 2px 7px;
   border-radius: 10px;
@@ -713,11 +708,6 @@ select.sel {
   cursor: default;
 }
 .bg-jobs-pill.show { display: inline-block; }
-.bg-jobs-pill.compiling {
-  border-color: #f59e0b;
-  background: #fef3c7;
-  color: #92400e;
-}
 .activity-banner {
   display: none;
   padding: 4px 10px;
@@ -731,11 +721,6 @@ select.sel {
   flex-shrink: 0;
 }
 .activity-banner.show { display: flex; }
-.activity-banner.compiling {
-  background: #fffbeb;
-  border-bottom-color: #fbbf24;
-  color: #92400e;
-}
 .activity-dot {
   width: 7px;
   height: 7px;
@@ -743,9 +728,6 @@ select.sel {
   background: #2563eb;
   flex-shrink: 0;
   animation: sharkPulse 1.2s ease-in-out infinite;
-}
-.activity-banner.compiling .activity-dot {
-  background: #d97706;
 }
 .activity-banner.error {
   background: #fef2f2;
@@ -1654,9 +1636,8 @@ select.sel {
         <div id="resetBtns" style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;"></div>
         <span class="tb-spacer"></span>
         <label style="font-size:11px;color:var(--text-muted);">Engine:
-          <select class="sel" id="selEngine" title="Select replay and equalize engine (caches are isolated per engine)">
-            <option value="python" selected>Python (shark_py)</option>
-            <option value="java">Java (SlimeVR-Server)</option>
+          <select class="sel" id="selEngine" title="Replay and equalize engine (Java SlimeVR-Server alpha/v2)">
+            <option value="java" selected>Java (SlimeVR-Server)</option>
           </select>
         </label>
         <label style="font-size:11px;color:var(--text-muted);">Rate:
@@ -2086,7 +2067,7 @@ const state = {
   calInspectorUserSet: false,
   activeRec: null,
   refVariant: "",
-  engine: null,
+  engine: "java",
   maxHz: 30.0,
   meta: null,
   data: null,           // Object of Float32Array views
@@ -2532,12 +2513,25 @@ function renderSourcePills() {
   }
 }
 
+function normalizeViewerEngine(raw) {
+  try {
+    if (typeof localStorage !== "undefined") {
+      for (const k of ["shark_viewer_engine", "sharkEngine", "engine"]) {
+        const saved = localStorage.getItem(k);
+        if (saved && saved !== "java") {
+          localStorage.setItem(k, "java");
+        }
+      }
+    }
+  } catch (_) {}
+  return "java";
+}
+
 async function refreshRecordings(autoSelectFirst) {
-  const url = state.engine ? ("/api/recordings?engine=" + encodeURIComponent(state.engine)) : "/api/recordings";
+  state.engine = normalizeViewerEngine(state.engine);
+  const url = "/api/recordings?engine=" + encodeURIComponent(state.engine);
   const res = await apiJson(url);
-  if (!state.engine) {
-    state.engine = res.engine || res.default_engine || "python";
-  }
+  state.engine = normalizeViewerEngine(res.engine || res.default_engine || "java");
   const elSelEngine = document.getElementById("selEngine");
   if (elSelEngine && elSelEngine.value !== state.engine) {
     elSelEngine.value = state.engine;
@@ -2934,17 +2928,11 @@ let activityAbortCtrl = null;
 let activityPollInFlight = false;
 
 function formatBgKindShort(kind) {
-  if (kind === "full_replay_py") return "live_py";
   if (kind === "full_replay") return "live_java";
   if (kind === "offline_ref") return "ref";
   if (kind === "offline_ref_blind") return "ref_blind";
   if (typeof kind === "string" && kind.startsWith("resimulate_ref")) return "resim_ref";
   return String(kind || "job");
-}
-
-function isNumbaPhaseText(text) {
-  const low = String(text || "").toLowerCase();
-  return low.includes("numba") && (low.includes("compil") || low.includes("wait"));
 }
 
 function renderBgJobsPill(act) {
@@ -2961,8 +2949,7 @@ function renderBgJobsPill(act) {
   const summary = `${j0.stem || j0.rec} ${formatBgKindShort(j0.kind)}, ${s0}s`;
   const extra = jobs.length > 1 ? ` +${jobs.length - 1}` : "";
   elBgJobsPill.textContent = `BG: ${jobs.length} ${jobs.length === 1 ? "job" : "jobs"} (${summary}${extra})`;
-  const anyCompiling = jobs.some((j) => isNumbaPhaseText(j.phase) || isNumbaPhaseText(j.progress_line));
-  elBgJobsPill.className = anyCompiling ? "bg-jobs-pill show compiling" : "bg-jobs-pill show";
+  elBgJobsPill.className = "bg-jobs-pill show";
   elBgJobsPill.title = jobs.map((j) => {
     const sec = Math.max(0, Math.floor(Number(j.elapsed_s) || 0));
     const desc = j.phase || j.progress_line || "Running...";
@@ -2976,74 +2963,26 @@ function formatActivityMessage(act) {
   if (op) {
     const sec = Math.max(0, Math.floor(Number(op.elapsed_s) || 0));
     const phase = String(op.phase || "Working...");
-    const low = phase.toLowerCase();
-    const isCompiling = low.includes("compil") && low.includes("numba");
-    const isWaiting = low.includes("wait") && low.includes("numba");
     const stem = op.stem || op.rec || "";
     if (op.kind === "equalize") {
       const hasWin = typeof op.t_start_s === "number" && typeof op.t_end_s === "number";
       const winStr = hasWin
         ? `${op.t_start_s.toFixed(1)}s..${op.t_end_s.toFixed(1)}s${op.full_clip ? ", full clip" : ""}`
         : "";
-      if (isCompiling) {
-        return {
-          banner: `Compiling Python Numba kernels (first run after code update, ~1-2 min one-time)... [${sec}s]`,
-          pill: `COMPILING NUMBA... [${sec}s]`,
-          compiling: true,
-        };
-      }
-      if (isWaiting) {
-        return {
-          banner: `Equalizing ${stem}${winStr ? " (" + winStr + ")" : ""} - Waiting for Numba compilation... [${sec}s]`,
-          pill: `WAITING NUMBA... [${sec}s]`,
-          compiling: true,
-        };
-      }
       return {
         banner: `Equalizing ${stem}${winStr ? " (" + winStr + ")" : ""} - ${phase} [${sec}s]`,
         pill: `EQUALIZING ${stem} [${sec}s]`,
-        compiling: false,
       };
     }
     if (op.kind === "stock_overlay") {
-      if (isCompiling) {
-        return {
-          banner: `Compiling Python Numba kernels (first run after code update, ~1-2 min one-time)... [${sec}s]`,
-          pill: `COMPILING NUMBA... [${sec}s]`,
-          compiling: true,
-        };
-      }
-      if (isWaiting) {
-        return {
-          banner: `Stock (SHARK OFF) ${stem} - Waiting for Numba compilation... [${sec}s]`,
-          pill: `WAITING NUMBA... [${sec}s]`,
-          compiling: true,
-        };
-      }
       return {
         banner: `Stock (SHARK OFF) ${stem} - ${phase} [${sec}s]`,
         pill: `STOCK ${stem} [${sec}s]`,
-        compiling: false,
-      };
-    }
-    if (isCompiling) {
-      return {
-        banner: `Compiling Python Numba kernels (first run after code update, ~1-2 min one-time)... [${sec}s]`,
-        pill: `COMPILING NUMBA... [${sec}s]`,
-        compiling: true,
-      };
-    }
-    if (isWaiting) {
-      return {
-        banner: `Loading ${stem} - Waiting for Numba compilation... [${sec}s]`,
-        pill: `WAITING NUMBA... [${sec}s]`,
-        compiling: true,
       };
     }
     return {
       banner: `Loading ${stem} - ${phase} [${sec}s]`,
       pill: `LOADING ${stem} [${sec}s]`,
-      compiling: false,
     };
   }
   if (state.stockLoading && !state.busy) {
@@ -3055,7 +2994,6 @@ function formatActivityMessage(act) {
     return {
       banner: `${lbl} [${localSec}s]`,
       pill: localSec > 0 ? `STOCK [${localSec}s]` : "STOCK...",
-      compiling: false,
     };
   }
   const localSec = state.busyStartMs > 0
@@ -3065,7 +3003,6 @@ function formatActivityMessage(act) {
   return {
     banner: `${baseLbl} [${localSec}s]`,
     pill: localSec > 0 ? `${baseLbl} [${localSec}s]` : baseLbl,
-    compiling: false,
   };
 }
 
@@ -3093,27 +3030,12 @@ function renderActivityUI(act) {
   if (state.activeJobId) {
     // Dedicated jobBanner (with Cancel button) is active; avoid duplicate banners.
     if (elActivityBanner) elActivityBanner.className = "activity-banner";
-    const jobs = (act && Array.isArray(act.bg_jobs)) ? act.bg_jobs : [];
-    const curJob = jobs.find((j) => j.id === state.activeJobId);
-    if (curJob) {
-      const sec = Math.max(0, Math.floor(Number(curJob.elapsed_s) || 0));
-      const low = String(curJob.phase || curJob.progress_line || "").toLowerCase();
-      if (low.includes("compil") && low.includes("numba")) {
-        elStatusPill.className = "status-pill busy";
-        elStatusPill.textContent = `COMPILING NUMBA... [${sec}s]`;
-        elStatusPill.title = curJob.progress_line || curJob.phase || "";
-      } else if (low.includes("wait") && low.includes("numba")) {
-        elStatusPill.className = "status-pill busy";
-        elStatusPill.textContent = `WAITING NUMBA... [${sec}s]`;
-        elStatusPill.title = curJob.progress_line || curJob.phase || "";
-      }
-    }
     return;
   }
   const msg = formatActivityMessage(act);
   if (elActivityBanner && elActivityText) {
     elActivityText.textContent = msg.banner;
-    elActivityBanner.className = msg.compiling ? "activity-banner show compiling" : "activity-banner show";
+    elActivityBanner.className = "activity-banner show";
   }
   elStatusPill.className = "status-pill busy";
   elStatusPill.textContent = msg.pill;
@@ -3318,7 +3240,6 @@ async function pollJobUntilDone(jobId, onDone, expectedSeq = null) {
   state.activeJobId = jobId;
   if (elActivityBanner) elActivityBanner.className = "activity-banner";
   elJobBanner.classList.add("show");
-  elJobBanner.classList.remove("compiling");
   startActivityPolling();
   while (state.activeJobId === jobId && (expectedSeq === null || state.loadSeq === expectedSeq)) {
     try {
@@ -3326,8 +3247,6 @@ async function pollJobUntilDone(jobId, onDone, expectedSeq = null) {
       if (state.activeJobId !== jobId || (expectedSeq !== null && state.loadSeq !== expectedSeq)) {
         return;
       }
-      const isNumbaStep = isNumbaPhaseText(snap.phase) || isNumbaPhaseText(snap.progress_line);
-      elJobBanner.classList.toggle("compiling", isNumbaStep);
       const sec = Math.max(0, Math.floor(Number(snap.elapsed_s) || 0));
       const stem = snap.stem || snap.rec || "";
       const jobMsg = `[${formatBgKindShort(snap.kind)}] ${stem} - ${snap.progress_line} [${sec}s]`;
@@ -3337,13 +3256,13 @@ async function pollJobUntilDone(jobId, onDone, expectedSeq = null) {
       }
       if (snap.status === "done") {
         state.activeJobId = null;
-        elJobBanner.classList.remove("show", "compiling");
+        elJobBanner.classList.remove("show");
         await onDone();
         return;
       }
       if (snap.status === "error" || snap.status === "cancelled") {
         state.activeJobId = null;
-        elJobBanner.classList.remove("show", "compiling");
+        elJobBanner.classList.remove("show");
         setBusy(false);
         if (snap.status === "error") {
           alert("Job failed: " + (snap.error || "Unknown error"));
@@ -3355,7 +3274,7 @@ async function pollJobUntilDone(jobId, onDone, expectedSeq = null) {
         return;
       }
       state.activeJobId = null;
-      elJobBanner.classList.remove("show", "compiling");
+      elJobBanner.classList.remove("show");
       setBusy(false);
       alert("Job polling error: " + err.message);
       return;
@@ -3410,7 +3329,7 @@ async function loadRecording(rec, opts = {}) {
       signal: ac ? ac.signal : undefined,
       body: JSON.stringify({
         rec,
-        engine: state.engine || "python",
+        engine: state.engine || "java",
         max_hz: state.maxHz,
         auto_ref: !!opts.autoRef,
         ref_variant: state.refVariant,
@@ -3634,7 +3553,7 @@ async function ensureStockOverlayLoaded(forceRefresh = false) {
         max_hz: state.maxHz,
         ref_variant: state.refVariant,
         no_leg_tweaks: false,
-        engine: state.engine || "python",
+        engine: state.engine || "java",
         session_key: reqSessionKey,
       }),
     });
@@ -3777,7 +3696,7 @@ async function runEqualize(tStart, durationS) {
   updatePlayButton();
   setBusy(true, "EQUALIZING @ " + tStart.toFixed(1) + "s...");
   const reqRec = state.activeRec;
-  const reqEngine = state.engine || "python";
+  const reqEngine = state.engine || "java";
   const reqRefVariant = state.refVariant;
   const reqMaxHz = state.maxHz;
   const wantStock = !!state.showStock;
@@ -6336,7 +6255,8 @@ document.getElementById("selRefVariant").onchange = (e) => {
   if (state.activeRec) loadRecording(state.activeRec, { preserveWindow: true });
 };
 document.getElementById("selEngine").onchange = (e) => {
-  const nextEng = (e.target.value === "java") ? "java" : "python";
+  const nextEng = normalizeViewerEngine(e.target.value);
+  if (e.target.value !== nextEng) e.target.value = nextEng;
   if (nextEng === state.engine) return;
   state.engine = nextEng;
   refreshRecordings(false).catch(() => {});

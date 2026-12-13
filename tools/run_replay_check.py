@@ -51,13 +51,20 @@ from read_highrate_rec import (  # noqa: E402
 
 CORE_REPLAY_SUITES = [
     "*AnalyticalSmoothSpineTest*",
-    "*AutoHeadingRecoveryTest*",
+    "*BackgroundReferenceEstimatorTest*",
+    "*Brick1FoundationTest*",
+    "*Brick2CleanRoomTest*",
+    "*Brick3OmeTest*",
+    "*Brick3SeatedDriftTest*",
+    "*Brick4OtpeTest*",
     "*ContinuousMountingCalibratorTest*",
-    "*HighDisturbanceTrackerFilterTest*",
+    "*HeadingAcquisitionTest*",
+    "*HeadingActuatorTest*",
+    "*HeadingEvidenceTest*",
     "*HighRateRecorderTest*",
     "*HmdRecenterGuardTest*",
-    "*OnlineTrackerPositionEstimatorTest*",
-    "*PerformanceAndLeakSoakTest*",
+    "*OnlineMountingEstimatorTest*",
+    "*SeatedLyingDriftEstimatorTest*",
     "*Session10HardeningTest*",
     "*UnifiedReplayTest*",
 ]
@@ -582,9 +589,10 @@ def run_slimevr_junit(
     slimevr_dir: Path,
     full_suite: bool = False,
     java_home: Path | None = None,
+    with_soak: bool = False,
 ) -> int:
     """Invoke SlimeVR-Server headless Kotlin JUnit tests via Gradle wrapper."""
-    gradlew = slimevr_dir / "gradlew.bat"
+    gradlew = slimevr_dir / ("gradlew.bat" if os.name == "nt" else "gradlew")
     if not gradlew.exists():
         print(f"[ERROR] Gradle wrapper not found: {gradlew}")
         return 2
@@ -593,11 +601,15 @@ def run_slimevr_junit(
     resolved_jh = _resolve_java_home(java_home)
     if resolved_jh is not None:
         env["JAVA_HOME"] = str(resolved_jh)
-        env["PATH"] = f"{resolved_jh / 'bin'};{env.get('PATH', '')}"
+        env["PATH"] = f"{resolved_jh / 'bin'}{os.pathsep}{env.get('PATH', '')}"
 
+    init_script = TOOLS_DIR / "gradle_parallel_tests.init.gradle.kts"
     if full_suite:
-        cmd = [str(gradlew), ":server:core:test", ":server:desktop:test", "--rerun-tasks"]
-        label = "Full :server:core:test + :server:desktop:test"
+        cmd = [str(gradlew)]
+        if init_script.is_file():
+            cmd.extend(["--init-script", str(init_script)])
+        cmd.extend([":server:core:test", ":server:desktop:test", "-PexcludeSoak", "--rerun-tasks"])
+        label = "Full :server:core:test + :server:desktop:test (-PexcludeSoak)"
     else:
         cmd = [str(gradlew), ":server:core:test"]
         for pat in CORE_REPLAY_SUITES:
@@ -620,7 +632,29 @@ def run_slimevr_junit(
         desk_xml = slimevr_dir / "server" / "desktop" / "build" / "test-results" / "test"
         dt_n, df, de, ds = _summarize_junit_xml(desk_xml)
         print(f"  :server:desktop XML summary: {dt_n} tests, {df} fail, {de} err, {ds} skip")
-    return proc.returncode
+
+    if proc.returncode != 0 or not with_soak:
+        return proc.returncode
+
+    soak_cmd = [
+        str(gradlew),
+        ":server:core:test",
+        "--rerun",
+        "--tests",
+        "*PerformanceAndLeakSoakTest*",
+        "--no-daemon",
+    ]
+    print(f"\n=== Running Tier 2 standalone PerformanceAndLeakSoakTest in {slimevr_dir} ===")
+    print("Command:", " ".join(soak_cmd))
+    t_soak0 = time.perf_counter()
+    soak_proc = subprocess.run(soak_cmd, cwd=str(slimevr_dir), env=env)
+    dt_soak = time.perf_counter() - t_soak0
+    st, sf, se, ss = _summarize_junit_xml(core_xml)
+    print(
+        f"Tier 2 soak exit={soak_proc.returncode} in {dt_soak:.1f}s | "
+        f":server:core XML summary: {st} tests, {sf} fail, {se} err, {ss} skip"
+    )
+    return soak_proc.returncode
 
 
 def main() -> None:
@@ -668,7 +702,12 @@ def main() -> None:
     parser.add_argument(
         "--junit-full",
         action="store_true",
-        help="When running JUnit (--junit or --junit-only), run full :server:core:test + :server:desktop:test.",
+        help="When running JUnit (--junit or --junit-only), run full :server:core:test + :server:desktop:test (-PexcludeSoak unless --with-soak).",
+    )
+    parser.add_argument(
+        "--with-soak",
+        action="store_true",
+        help="Run Tier 2 PerformanceAndLeakSoakTest standalone (--no-daemon) after the main JUnit pass.",
     )
     parser.add_argument(
         "--slimevr-dir",
@@ -714,7 +753,12 @@ def main() -> None:
         print(f"\nSaved JSON diagnostics to {args.json_out}")
 
     if args.junit or args.junit_only:
-        rc = run_slimevr_junit(args.slimevr_dir, full_suite=args.junit_full, java_home=args.java_home)
+        rc = run_slimevr_junit(
+            args.slimevr_dir,
+            full_suite=args.junit_full,
+            java_home=args.java_home,
+            with_soak=args.with_soak,
+        )
         sys.exit(rc)
 
 

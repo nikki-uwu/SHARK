@@ -1,5 +1,5 @@
 [tool.pytest.ini_options]
-testpaths = ["shark_py/tests"]
+testpaths = ["tools"]
 addopts = ["-ra", "--strict-markers"]
 markers = [
     "slow: heavy > 10 s replay, calibration, or subprocess suites (excluded from --tier fast)",
