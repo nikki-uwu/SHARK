@@ -1,0 +1,117 @@
+{
+  "schema_version": 2,
+  "recording": "autocalib_mounting_2026-12-13_051622.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "n_frames": 6847,
+  "duration_s": 42.12,
+  "effective_hz": 162.55,
+  "dropped_frames": 0,
+  "server_version": "35f21d17",
+  "resets": [],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "artifact_windows": [
+    {
+      "id": "A01_minor_rf_stale",
+      "t0_s": 0.0,
+      "t1_s": 42.12,
+      "slots": [
+        "HIP",
+        "WAIST",
+        "L_TH",
+        "L_SH",
+        "R_SH"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "Minor transient stale bursts (HIP 14 frames 102 ms, WAIST 3 frames 67 ms, L_TH 5 frames 74 ms, L_SH 1 frame 51 ms, R_SH 14 frames 83 ms)."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "G01_automount_clean_baseline",
+      "t0_s": 0.0,
+      "t1_s": 42.12,
+      "kind": "calib_automount",
+      "slots": "all",
+      "notes": "Clean non-spin Auto-Mount baseline (chest travel 352 deg, max |wy| 71.4 deg/s): armsSolved=True (48/165 = 29.1% bent balls, sv1=46.23, cond=2.53), repairs -85 deg old R_UA drift while retaining +7 deg L / -9 deg R upright curl residual bias."
+    },
+    {
+      "id": "G02_tpose_abduction_deltoid_sta",
+      "t0_s": 33.8,
+      "t1_s": 37.2,
+      "kind": "arm_abduction_sta",
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "notes": "Direct T-pose and side-abduction STA measurement (t=34.1..36.1 s): th_true 81.4 deg -> th_imu(raw0) 63.7 deg (L, k_sta=0.783); th_true 103.0 deg -> th_imu(raw0) 82.6 deg (R, k_sta=0.801); chest-frame elbow droop dy = -5.4 cm (L) / -8.5 cm (R), dz = +3.7 / +6.3 cm."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0001",
+      "t0_s": 0.0,
+      "t1_s": 4.8,
+      "label": "automount_stand_calm",
+      "notes": "Auto-Mount start and calm StandLock (locks at 2.800 s, idx 450, hy_stand +1.97 deg, y_stand 1.629 m, arms hanging straight L_el 13.8 deg, R_el 11.6 deg)."
+    },
+    {
+      "id": "S0002",
+      "t0_s": 4.8,
+      "t1_s": 11.5,
+      "label": "automount_deep_squat",
+      "notes": "Deep ski squat #1 (HMD drop 73 cm, chest tilt 74 deg, L_TH tilt 72 deg, elbow flex 128..133 deg)."
+    },
+    {
+      "id": "S0003",
+      "t0_s": 11.5,
+      "t1_s": 12.5,
+      "label": "automount_stand_transition",
+      "notes": "Brief upright stand transition between deep squats #1 and #2."
+    },
+    {
+      "id": "S0004",
+      "t0_s": 12.5,
+      "t1_s": 17.3,
+      "label": "automount_deep_squat",
+      "notes": "Deep ski squat #2 (HMD drop 70 cm, chest tilt 71 deg, L_TH tilt 72 deg, elbow flex 127..130 deg)."
+    },
+    {
+      "id": "S0005",
+      "t0_s": 17.3,
+      "t1_s": 29.0,
+      "label": "automount_walking",
+      "notes": "Room walk with gentle turns (vXZ 0.30..0.69 m/s, turns <= 20 deg, arms mostly hanging flex 0..44 deg)."
+    },
+    {
+      "id": "S0006",
+      "t0_s": 29.0,
+      "t1_s": 33.8,
+      "label": "arm_curls_upright",
+      "notes": "Standing bicep curls #1 (flex 73..162 deg); strong bent-elbow observability."
+    },
+    {
+      "id": "S0007",
+      "t0_s": 33.8,
+      "t1_s": 37.2,
+      "label": "arm_abduction_tpose",
+      "notes": "Side-abduction T-pose and high raises (th_true 77..104 deg, t=34.1..36.1 s); direct measurement of k_sta = 0.78..0.80 (~71-72 deg IMU at 90 deg T-pose)."
+    },
+    {
+      "id": "S0008",
+      "t0_s": 37.2,
+      "t1_s": 41.0,
+      "label": "arm_raises_and_curls",
+      "notes": "Moderate raises and standing bicep curls #2 (flex 127..131 deg)."
+    },
+    {
+      "id": "S0009",
+      "t0_s": 41.0,
+      "t1_s": 42.12,
+      "label": "automount_stop_ui",
+      "notes": "Standing UI stop reach (R_flex 112 deg); manual resetYaw at t_end would jump L_UA -11.41 deg / R_UA +8.83 deg."
+    }
+  ]
+}

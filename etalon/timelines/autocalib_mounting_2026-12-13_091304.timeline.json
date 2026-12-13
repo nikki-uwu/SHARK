@@ -1,0 +1,113 @@
+{
+  "schema_version": 2,
+  "recording": "autocalib_mounting_2026-12-13_091304.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "n_frames": 5728,
+  "duration_s": 35.348,
+  "effective_hz": 162.02,
+  "dropped_frames": 0,
+  "server_version": "35f21d17",
+  "resets": [],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "artifact_windows": [
+    {
+      "id": "A01_l_th_rf_stale",
+      "t0_s": 0.0,
+      "t1_s": 35.348,
+      "slots": [
+        "L_TH"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "Minor L_TH stale packets (5 frames > 50 ms, maxAge 84 ms; HIP 3 frames maxAge 64 ms)."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "G01_automount_full_360_spin",
+      "t0_s": 0.0,
+      "t1_s": 35.348,
+      "kind": "calib_automount",
+      "slots": "all",
+      "notes": "Full ContinuousAutoMount capture with StandLock (2.56 s), two deep ski squats, straight walk, full 360 deg CCW + CW spins (888 deg travel, 182 deg/s), and brief 2.8 s upright curls; repairs -77 deg old R_UA drift while showing +9..+11 deg L / -11..+12 deg R upright curl/Ch1 residual bias (< 60 s arm drift disabled, deep squat R4 pull)."
+    },
+    {
+      "id": "G02_upright_arm_curls_brief",
+      "t0_s": 30.8,
+      "t1_s": 33.6,
+      "kind": "arm_curls_upright",
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "notes": "Brief 2.8 s upright bent-elbow curls (flex 64..141 deg) after 360 deg spin; upright-only R4 ablation tightens arm_rms 1.13 -> 0.82 cm (-27%)."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0001",
+      "t0_s": 0.0,
+      "t1_s": 3.9,
+      "label": "automount_stand_calm",
+      "notes": "Auto-Mount start and calm StandLock (locks at 2.558 s, idx 413, hy_stand -1.35 deg, y_stand 1.621 m, arms hanging straight L_el 16.4 deg, R_el 8.5 deg)."
+    },
+    {
+      "id": "S0002",
+      "t0_s": 3.9,
+      "t1_s": 9.4,
+      "label": "automount_deep_squat",
+      "notes": "Deep ski squat #1 (HMD drop 69 cm, chest tilt 67.5 deg, L_TH tilt 73 deg, elbow flex 126..135 deg)."
+    },
+    {
+      "id": "S0003",
+      "t0_s": 9.4,
+      "t1_s": 10.4,
+      "label": "automount_stand_transition",
+      "notes": "Brief upright stand transition between deep squats #1 and #2."
+    },
+    {
+      "id": "S0004",
+      "t0_s": 10.4,
+      "t1_s": 15.2,
+      "label": "automount_deep_squat",
+      "notes": "Deep ski squat #2 (HMD drop 65 cm, chest tilt 66.5 deg, L_TH tilt 73 deg, elbow flex 129..135 deg)."
+    },
+    {
+      "id": "S0005",
+      "t0_s": 15.2,
+      "t1_s": 22.8,
+      "label": "automount_walking",
+      "notes": "Straight shuttle walk (vXZ 0.28..0.65 m/s, arms hanging straight flex 0..37 deg)."
+    },
+    {
+      "id": "S0006",
+      "t0_s": 22.8,
+      "t1_s": 27.0,
+      "label": "automount_spin_360",
+      "notes": "Full 360 deg CCW spin in place (chYaw 0 -> -375.6 deg, |wy| <= 126 deg/s, arms mildly abducted 17..43 deg, mostly straight)."
+    },
+    {
+      "id": "S0007",
+      "t0_s": 27.0,
+      "t1_s": 30.8,
+      "label": "automount_spin_360",
+      "notes": "Full 360 deg CW return spin (chYaw -375.6 -> +2.0 deg, |wy| <= 176 deg/s, arms 41..50 deg, straight; total capture travel 888 deg)."
+    },
+    {
+      "id": "S0008",
+      "t0_s": 30.8,
+      "t1_s": 33.6,
+      "label": "arm_curls_upright",
+      "notes": "Brief upright standing bicep curls (flex 64..141 deg); primary upright bent-elbow observability window."
+    },
+    {
+      "id": "S0009",
+      "t0_s": 33.6,
+      "t1_s": 35.348,
+      "label": "automount_stop_ui",
+      "notes": "Standing UI stop reach (R_flex 85..125 deg); manual resetYaw at t_end would jump R_UA +11.81 deg."
+    }
+  ]
+}

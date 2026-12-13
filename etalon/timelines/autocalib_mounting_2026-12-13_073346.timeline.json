@@ -1,0 +1,108 @@
+{
+  "schema_version": 2,
+  "recording": "autocalib_mounting_2026-12-13_073346.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "n_frames": 6773,
+  "duration_s": 41.817,
+  "effective_hz": 161.95,
+  "dropped_frames": 0,
+  "server_version": "35f21d17",
+  "resets": [],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "artifact_windows": [
+    {
+      "id": "A01_minor_rf_stale",
+      "t0_s": 0.0,
+      "t1_s": 41.817,
+      "slots": [
+        "HIP",
+        "L_TH",
+        "R_SH"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "Minor transient stale bursts (HIP 2 frames 57 ms, L_TH 7 frames 74 ms, R_SH 5 frames 73 ms)."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "G01_automount_spin_arms_solved_fail",
+      "t0_s": 0.0,
+      "t1_s": 41.817,
+      "kind": "calib_automount",
+      "slots": "all",
+      "notes": "Spinning Auto-Mount capture (1330 deg chest travel, 225.5 deg/s peak): fast spinning with straight abducted arms floods FPS ArmCoreset (160/160 = 320 balls), dropping bent-elbow fraction to 26/320 = 8.1% < 10% and failing armsSolved despite sv1=25.90, cond=5.09."
+    },
+    {
+      "id": "G02_spin_abduction_deltoid_sta",
+      "t0_s": 30.0,
+      "t1_s": 38.5,
+      "kind": "arm_abduction_sta",
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "notes": "Raised/abducted arms during and after spin: measured deltoid skin lag k_sta = 0.812 (L) / 0.727 (R), chest-frame elbow droop dy = -6.2 / -9.1 cm and backward shift dz = +7.7 / +8.3 cm."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0001",
+      "t0_s": 0.0,
+      "t1_s": 4.8,
+      "label": "automount_stand_calm",
+      "notes": "Auto-Mount start and StandLock (locks at 3.368 s, idx 544, hy_stand -2.38 deg, y_stand 1.628 m, arms hanging straight L_el 13.0 deg, R_el 10.5 deg)."
+    },
+    {
+      "id": "S0002",
+      "t0_s": 4.8,
+      "t1_s": 10.4,
+      "label": "automount_deep_squat",
+      "notes": "Single deep ski squat (HMD drop 72 cm, chest tilt 70.5 deg, L_TH tilt 70 deg, elbow flex 138..142 deg)."
+    },
+    {
+      "id": "S0003",
+      "t0_s": 10.4,
+      "t1_s": 17.8,
+      "label": "automount_walking",
+      "notes": "Straight walk (vXZ 0.25..0.71 m/s, arms hanging)."
+    },
+    {
+      "id": "S0004",
+      "t0_s": 17.8,
+      "t1_s": 26.8,
+      "label": "automount_walk_turns",
+      "notes": "Fast walking turns (chYaw +38 -> -105 -> +89 -> -25 deg, |wy| <= 101 deg/s, vXZ <= 0.75 m/s)."
+    },
+    {
+      "id": "S0005",
+      "t0_s": 26.8,
+      "t1_s": 30.0,
+      "label": "arm_curls_upright",
+      "notes": "Brief upright standing bicep curls (flex 116..129 deg); contributes well-conditioned bent balls (sv1=25.90, cond=5.09) later diluted below 10% by spin balls."
+    },
+    {
+      "id": "S0006",
+      "t0_s": 30.0,
+      "t1_s": 36.4,
+      "label": "automount_spin_arms_raised",
+      "notes": "Fast multi-turn spin (chYaw -37 -> -250 -> +43 -> -7 deg, |wy| <= 225.5 deg/s, total travel 1330 deg) with straight abducted arms (el 35..73 deg, flex 6..51 deg) flooding FPS coreset."
+    },
+    {
+      "id": "S0007",
+      "t0_s": 36.4,
+      "t1_s": 38.5,
+      "label": "arm_abduction_raise",
+      "notes": "Post-spin abducted arm raise (el 67 deg, flex 46..49 deg; R_UA raised plane error +25.1 deg post-Auto-Mount)."
+    },
+    {
+      "id": "S0008",
+      "t0_s": 38.5,
+      "t1_s": 41.817,
+      "label": "automount_stop_ui",
+      "notes": "Standing UI stop reach (R_flex 101..115 deg); manual resetYaw at t_end would jump R_UA +8.50 deg."
+    }
+  ]
+}
