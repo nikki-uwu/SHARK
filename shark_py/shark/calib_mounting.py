@@ -45,6 +45,7 @@ from shark_py.shark.calib_unified_types import (
     MAX_BODY_SLOTS,
     NUM_BONES,
     SHORT_CAPTURE_ARM_DRIFT_MIN_SEC,
+    SHORT_CAPTURE_ARM_DRIFT_MIN_TRAVEL_DEG,
     SLOT_L_FOOT,
     SLOT_L_UA,
     SLOT_R_FOOT,
@@ -409,6 +410,7 @@ class SolveOutcome:
     defaultApplySwaps: bool = False
     captureDurationSec: float = 0.0
     hasSpliceBreaks: bool = False
+    torsoYawTravelDeg: float = 0.0
     strapFitStatus: Optional[np.ndarray] = None
     strapVerifiedMask: int = 0
     strapShiftedMask: int = 0
@@ -815,6 +817,7 @@ class ContinuousMountingCalibrator:
         slot: int,
         captureDurationSec: float = 0.0,
         hasSpliceBreaks: bool = False,
+        torsoYawTravelDeg: float = 0.0,
     ) -> float:
         """Sanitize and clamp end-of-capture gyro drift to a physically plausible duration-scaled bound."""
         val = float(driftRad)
@@ -824,8 +827,10 @@ class ContinuousMountingCalibrator:
             return max(-DRIFT_BOUND_RAD, min(DRIFT_BOUND_RAD, val))
         is_arm = int(slot) in (SLOT_L_UA, SLOT_R_UA)
         dur = float(captureDurationSec)
+        trav = float(torsoYawTravelDeg)
+        trav_ok = trav if math.isfinite(trav) else 0.0
         if math.isfinite(dur) and dur > 0.0:
-            if is_arm and dur < SHORT_CAPTURE_ARM_DRIFT_MIN_SEC:
+            if is_arm and dur < SHORT_CAPTURE_ARM_DRIFT_MIN_SEC and trav_ok < SHORT_CAPTURE_ARM_DRIFT_MIN_TRAVEL_DEG:
                 return 0.0
             lim = max_physical_drift_rad(dur, is_arm)
         else:
@@ -848,6 +853,7 @@ class ContinuousMountingCalibrator:
         world_yaw_stand = float(outcome.hmdYawStandRad)
         cap_dur = float(getattr(outcome, "captureDurationSec", 0.0))
         has_splice = bool(getattr(outcome, "hasSpliceBreaks", False))
+        torso_trav = float(getattr(outcome, "torsoYawTravelDeg", 0.0))
         applied = 0
         raw_map = outcome.rawSlotForCanonical
         for can_slot, pos in ((SLOT_L_FOOT, TrackerPosition.LEFT_FOOT), (SLOT_R_FOOT, TrackerPosition.RIGHT_FOOT)):
@@ -864,7 +870,7 @@ class ContinuousMountingCalibrator:
             if tr is None or (not tr.send_data) or (not tr.allow_mounting) or tr.is_external_6dof:
                 continue
             if fo.confident:
-                drift_f = cls.clampEndDriftRad(float(fo.endDriftRad), can_slot, cap_dur, has_splice)
+                drift_f = cls.clampEndDriftRad(float(fo.endDriftRad), can_slot, cap_dur, has_splice, torso_trav)
                 hmd_yaw_eff = world_yaw_stand - drift_f
                 tr.apply_continuous_mounting_from_stand(
                     np.asarray(fo.qRawStand, dtype=np.float64),
@@ -916,6 +922,7 @@ class ContinuousMountingCalibrator:
         st_dy = outcome.stanceDyRad
         cap_dur = float(getattr(outcome, "captureDurationSec", 0.0))
         has_splice = bool(getattr(outcome, "hasSpliceBreaks", False))
+        torso_trav = float(getattr(outcome, "torsoYawTravelDeg", 0.0))
 
         for c in range(cls.NUM_TRACKERS):
             if rolesSwappedToCanonical:
@@ -930,7 +937,7 @@ class ContinuousMountingCalibrator:
             handled_mask |= 1 << target_slot
             if bool(outcome.confident[c]) and tr.allow_mounting:
                 raw_drift_c = float(end_dr[c]) if (end_dr is not None and c < len(end_dr)) else 0.0
-                drift_c = cls.clampEndDriftRad(raw_drift_c, c, cap_dur, has_splice)
+                drift_c = cls.clampEndDriftRad(raw_drift_c, c, cap_dur, has_splice, torso_trav)
                 hmd_yaw_eff = world_yaw_stand - drift_c
                 # Preserve calibrated anatomical humeral resting yaw (stance_dy) across yaw resets for upper arms.
                 arm_stance_dy = 0.0
@@ -1136,7 +1143,7 @@ class ContinuousMountingCalibrator:
         prior_valid_mask: int = 0,
         prior_r_right_old: Optional[np.ndarray] = None,
         prior_has_mnt: Optional[np.ndarray] = None,
-    ) -> tuple[SolveResult, bool, StrapPriorFitReport]:
+    ) -> tuple[SolveResult, bool, StrapPriorFitReport, float]:
         if int(cap_in.n_frames) < 8 or int(cap_in.k_slots) <= 0:
             return (
                 build_fallback_result(
@@ -1146,6 +1153,7 @@ class ContinuousMountingCalibrator:
                 ),
                 False,
                 build_empty_strap_fit_report(),
+                0.0,
             )
         s012 = run_stages_0_to_2(cap_in, cfg, release_proc=True)
         if s012 is None:
@@ -1157,8 +1165,10 @@ class ContinuousMountingCalibrator:
                 ),
                 False,
                 build_empty_strap_fit_report(),
+                0.0,
             )
         has_splice = bool(s012.splice_break_times.size > 0)
+        torso_trav = float(getattr(s012, "torso_yaw_travel_deg", 0.0))
         res, fit_report = run_stages_3_to_4_from_s012_with_strap_fit(
             cap_in,
             cfg,
@@ -1168,7 +1178,7 @@ class ContinuousMountingCalibrator:
             prior_r_right_old=prior_r_right_old,
             prior_has_mnt=prior_has_mnt,
         )
-        return res, has_splice, fit_report
+        return res, has_splice, fit_report, torso_trav
 
     @classmethod
     def _build_outcome_from_unified(
@@ -1180,6 +1190,7 @@ class ContinuousMountingCalibrator:
         capture_duration_sec: float = 0.0,
         has_splice_breaks: bool = False,
         strap_fit_report: Optional[StrapPriorFitReport] = None,
+        torso_yaw_travel_deg: float = 0.0,
     ) -> SolveOutcome:
         if not res.solved:
             return cls._invalid_outcome(
@@ -1216,6 +1227,9 @@ class ContinuousMountingCalibrator:
         else:
             summary = f"Unified Auto-Mount solved {applied_cnt}/{total_cnt} trackers (skipped: {', '.join(skipped_parts)})"
 
+        torso_trav = float(torso_yaw_travel_deg)
+        if not math.isfinite(torso_trav):
+            torso_trav = 0.0
         foot_outcomes: Dict[TrackerPosition, FootMountOutcome] = {}
         for slot_f, pos_f in ((SLOT_L_FOOT, TrackerPosition.LEFT_FOOT), (SLOT_R_FOOT, TrackerPosition.RIGHT_FOOT)):
             if bool(res.connected[slot_f]):
@@ -1228,6 +1242,7 @@ class ContinuousMountingCalibrator:
                         slot_f,
                         capture_duration_sec,
                         has_splice_breaks,
+                        torso_trav,
                     ),
                     confident=bool(res.mount_confident[slot_f]),
                 )
@@ -1418,7 +1433,7 @@ class ContinuousMountingCalibrator:
             solvedStrapGamma=np.array(res.strap_gamma[:TOTAL_EDGE_SLOTS], dtype=np.float64, copy=True),
             endDriftRad=np.array(
                 [
-                    cls.clampEndDriftRad(float(res.end_drift_rad[k]), k, capture_duration_sec, has_splice_breaks)
+                    cls.clampEndDriftRad(float(res.end_drift_rad[k]), k, capture_duration_sec, has_splice_breaks, torso_trav)
                     for k in range(cls.NUM_TRACKERS)
                 ],
                 dtype=np.float64,
@@ -1437,6 +1452,7 @@ class ContinuousMountingCalibrator:
             defaultApplySwaps=sw_def,
             captureDurationSec=float(capture_duration_sec) if math.isfinite(float(capture_duration_sec)) else 0.0,
             hasSpliceBreaks=bool(has_splice_breaks),
+            torsoYawTravelDeg=torso_trav,
             strapFitStatus=st_arr,
             strapVerifiedMask=v_mask,
             strapShiftedMask=s_mask,
@@ -1607,7 +1623,7 @@ class ContinuousMountingCalibrator:
             hand_offset_z=float(handOffsetZ),
         )
         eff_prior_mask = cls._compute_prior_valid_mask(u_arr) if (bool(usingLearnedU) and u_arr is not None) else 0
-        res, has_splice, fit_report = cls._solve_unified_with_splice_flag(
+        res, has_splice, fit_report, torso_trav = cls._solve_unified_with_splice_flag(
             cap_in,
             cfg,
             prior_u_in_bnew=u_arr if eff_prior_mask != 0 else None,
@@ -1622,6 +1638,7 @@ class ContinuousMountingCalibrator:
             capture_duration_sec=cap_dur,
             has_splice_breaks=has_splice,
             strap_fit_report=fit_report,
+            torso_yaw_travel_deg=torso_trav,
         )
 
     solve_batch_with_smart_stand = solveBatchWithSmartStand
@@ -2333,7 +2350,7 @@ class ContinuousMountingCalibrator:
                     if priorValidMask != 0
                     else (self._compute_prior_valid_mask(u_arr) if (bool(usingLearnedU) and u_arr is not None) else 0)
                 )
-                res, has_splice, fit_report = self._solve_unified_with_splice_flag(
+                res, has_splice, fit_report, torso_trav = self._solve_unified_with_splice_flag(
                     cap_in,
                     cfg,
                     prior_u_in_bnew=u_arr if eff_prior_mask != 0 else None,
@@ -2350,6 +2367,7 @@ class ContinuousMountingCalibrator:
                     capture_duration_sec=cap_dur,
                     has_splice_breaks=has_splice,
                     strap_fit_report=fit_report,
+                    torso_yaw_travel_deg=torso_trav,
                 )
                 self._last_res = out.result
                 self._last_out = out

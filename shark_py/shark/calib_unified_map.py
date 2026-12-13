@@ -57,6 +57,7 @@ from shark_py.shark.calib_unified_types import (
     BONE_WAIST,
     DRIFT_BOUND_RAD,
     SHORT_CAPTURE_ARM_DRIFT_MIN_SEC,
+    SHORT_CAPTURE_ARM_DRIFT_MIN_TRAVEL_DEG,
     max_physical_drift_rad,
     EYE_TO_FULL_RATIO,
     FLOOR_BOUND_PAD_M,
@@ -599,6 +600,7 @@ def build_state_layout(
     stand: Stage1AnchorResult,
     coresets: Stage2CoresetResult,
     config: SolveConfig,
+    torso_yaw_travel_deg: float = 0.0,
 ) -> StateLayout:
     """Construct MAP StateLayout with block-sparse param masks and body/arm partition."""
     active_arr = np.ascontiguousarray(active_slots, dtype=np.int32)
@@ -644,11 +646,18 @@ def build_state_layout(
 
     drift_slot_index = np.full(k, -1, dtype=np.int32)
     imu_active = np.asarray(slot_is_imu[active_arr], dtype=np.bool_)
-    if config.fixed_bone_lengths and splice_break_times.size == 0 and dur_sec < SHORT_CAPTURE_ARM_DRIFT_MIN_SEC:
+    trav_ok = float(torso_yaw_travel_deg) if math.isfinite(float(torso_yaw_travel_deg)) else 0.0
+    if (
+        config.fixed_bone_lengths
+        and splice_break_times.size == 0
+        and dur_sec < SHORT_CAPTURE_ARM_DRIFT_MIN_SEC
+        and trav_ok < SHORT_CAPTURE_ARM_DRIFT_MIN_TRAVEL_DEG
+    ):
         # In Auto-Mount mode (fixed_bone_lengths=True), upper-arm drift splines are unobservable
-        # on short < 60 s captures and collinear with unmodeled scapula protraction between early
-        # arm swings and late Stop-click postures. In Proportions/SysID mode
-        # (fixed_bone_lengths=False), keep arm drift splines active under convex Pseudo-Huber.
+        # on calm short < 60 s captures (< 720 deg torso yaw travel) and collinear with unmodeled
+        # scapula protraction between early arm swings and late Stop-click postures. Fast-spinning
+        # captures (>= 720 deg torso yaw travel) and Proportions/SysID mode keep arm drift splines
+        # active under strictly convex Pseudo-Huber regularization.
         arm_mask = (active_arr == SLOT_L_UA) | (active_arr == SLOT_R_UA)
         imu_active = imu_active & (~arm_mask)
     n_drift_slots = int(np.count_nonzero(imu_active))
@@ -669,7 +678,7 @@ def build_state_layout(
     cur_extra = drift_start + n_drift_slots * n_free_knots
     has_any_arm = any(slot_pos[ad.slot] >= 0 and ad.m > 0 for ad in coresets.arms) and slot_pos[SLOT_CHEST] >= 0
     idx_arm_ksta = -1
-    if has_any_arm:
+    if has_any_arm and not config.fixed_bone_lengths:
         idx_arm_ksta = cur_extra
         cur_extra += 1
     n_params = cur_extra
@@ -1104,6 +1113,7 @@ def build_map_problem(
     coresets: Stage2CoresetResult,
     s1_init: Stage1AzimuthResult,
     config: SolveConfig,
+    torso_yaw_travel_deg: float = 0.0,
 ) -> MapContext:
     """Build immutable MapProblem + FrozenWeights + compact MapContext (UCS:7811-8141)."""
     layout = build_state_layout(
@@ -1118,6 +1128,7 @@ def build_map_problem(
         stand=stand,
         coresets=coresets,
         config=config,
+        torso_yaw_travel_deg=torso_yaw_travel_deg,
     )
     slot_pos = layout.slot_pos
     k = layout.k
@@ -1364,7 +1375,11 @@ def build_map_problem(
     inv_sig_arm_fwd = np.empty(len(active_arms), dtype=np.float64)
     for a_idx, ad in enumerate(active_arms):
         b_arms.append(build_spline_basis(ad.t_sec, layout.knot_t, layout.fixed_knot_idx))
-        sqrt_w_arms.append(np.sqrt(np.ascontiguousarray(ad.w, dtype=np.float64)))
+        cos_ch = np.clip(np.ascontiguousarray(ad.rt_ch, dtype=np.float64).reshape(ad.m, 9)[:, 4], -1.0, 1.0)
+        ch_tilt_deg = np.arccos(cos_ch) * RAD_TO_DEG
+        u_sq = np.clip((ch_tilt_deg - 30.0) / 30.0, 0.0, 1.0)
+        w_sq = 1.0 - 0.80 * (u_sq * u_sq * (3.0 - 2.0 * u_sq))
+        sqrt_w_arms.append(np.sqrt(np.ascontiguousarray(ad.w, dtype=np.float64) * w_sq))
         sig_dist = sig_dist_base if ad.uses_wrist_pos else math.hypot(sig_dist_base, sig_ctrl_off)
         sig_orth = 0.16 if ad.uses_wrist_pos else math.hypot(0.16, sig_ctrl_ang)
         sig_fwd = 0.12 if ad.uses_wrist_pos else math.hypot(0.12, sig_ctrl_ang)
@@ -1927,6 +1942,7 @@ def compute_arm_bent_elbow_ok(ctx: MapContext, x_opt: np.ndarray) -> bool:
     v_neck_local = np.array((0.0, -l_neck, l_head), dtype=np.float64)
 
     total_arm_balls = 0
+    n_active_arms = 0
     bent_count = 0
     g00 = 0.0
     g01 = 0.0
@@ -1940,6 +1956,7 @@ def compute_arm_bent_elbow_ok(ctx: MapContext, x_opt: np.ndarray) -> bool:
         i_ua = int(layout.slot_pos[ad.slot])
         if i_ua < 0 or ma <= 0:
             continue
+        n_active_arms += 1
         phi_ua = float(x_opt[layout.phi_start + i_ua])
         arm_b_slice = dat.arm_b[s0:s1]
         dpsi_ch = _eval_drift_np(layout, i_ch, arm_b_slice, x_opt)
@@ -2028,7 +2045,7 @@ def compute_arm_bent_elbow_ok(ctx: MapContext, x_opt: np.ndarray) -> bool:
     sv0 = math.sqrt(max(0.0, 0.5 * (tr + disc)))
     sv1 = math.sqrt(max(0.0, 0.5 * (tr - disc)))
     cond = (sv0 / sv1) if sv1 > 1e-6 else 999.0
-    req_bent = max(8, int(math.ceil(0.10 * float(total_arm_balls))))
+    req_bent = 12 if n_active_arms >= 2 else 8
     return bool(bent_count >= req_bent and sv1 >= 12.0 and cond <= 12.0)
 
 
@@ -3788,6 +3805,7 @@ def _solve_unified_map_internal(
     coresets: Stage2CoresetResult,
     s1_init: Stage1AzimuthResult,
     config: SolveConfig,
+    torso_yaw_travel_deg: float = 0.0,
 ) -> tuple[MapContext, Stage3Result, LaplaceState, MapSolveOutput, np.ndarray]:
     """Execute Stage 3A/3B MAP solve + Stage 4 Laplace + Z_2 check + floor tie-in, returning internals."""
     ctx = build_map_problem(
@@ -3804,6 +3822,7 @@ def _solve_unified_map_internal(
         coresets=coresets,
         s1_init=s1_init,
         config=config,
+        torso_yaw_travel_deg=torso_yaw_travel_deg,
     )
     stage3 = run_stage3_floor_free(ctx)
     update_frozen_weights(ctx.problem, ctx.fw, stage3.x_opt, True, False)
@@ -3828,6 +3847,7 @@ def solve_unified_map(
     coresets: Stage2CoresetResult,
     s1_init: Stage1AzimuthResult,
     config: SolveConfig,
+    torso_yaw_travel_deg: float = 0.0,
 ) -> MapSolveOutput:
     """Execute Stage 3A/3B MAP solve + Stage 4 Laplace + Z_2 check + floor tie-in."""
     _, _, _, map_out, _ = _solve_unified_map_internal(
@@ -3844,6 +3864,7 @@ def solve_unified_map(
         coresets=coresets,
         s1_init=s1_init,
         config=config,
+        torso_yaw_travel_deg=torso_yaw_travel_deg,
     )
     return map_out
 
@@ -3871,6 +3892,7 @@ def _run_stages_3_to_4_core_with_strap_fit(
     prior_valid_mask: int = 0,
     prior_r_right_old: np.ndarray | None = None,
     prior_has_mnt: np.ndarray | None = None,
+    torso_yaw_travel_deg: float = 0.0,
 ) -> tuple[SolveResult, StrapPriorFitReport]:
     """Shared Stage 3-4 solver + SolveResult + StrapPriorFitReport assembly (UCS:12147-12280)."""
     post_quarantined_mask = 0
@@ -3897,6 +3919,7 @@ def _run_stages_3_to_4_core_with_strap_fit(
         coresets=s2,
         s1_init=s1c,
         config=cfg,
+        torso_yaw_travel_deg=torso_yaw_travel_deg,
     )
 
     connected = np.zeros(MAX_BODY_SLOTS, dtype=np.bool_)
@@ -4066,6 +4089,7 @@ def _run_stages_3_to_4_core(
     role: Stage1RoleResult,
     s2: Stage2CoresetResult,
     s1c: Stage1AzimuthResult,
+    torso_yaw_travel_deg: float = 0.0,
 ) -> SolveResult:
     res, _ = _run_stages_3_to_4_core_with_strap_fit(
         k_slots=k_slots,
@@ -4085,6 +4109,7 @@ def _run_stages_3_to_4_core(
         s2=s2,
         s1c=s1c,
         compute_fit_report=False,
+        torso_yaw_travel_deg=torso_yaw_travel_deg,
     )
     return res
 
@@ -4122,6 +4147,7 @@ def run_stages_3_to_4_from_s012_with_strap_fit(
         prior_valid_mask=prior_valid_mask,
         prior_r_right_old=prior_r_right_old,
         prior_has_mnt=prior_has_mnt,
+        torso_yaw_travel_deg=float(getattr(s012, "torso_yaw_travel_deg", 0.0)),
     )
 
 
@@ -4148,6 +4174,7 @@ def run_stages_3_to_4_from_s012(
         role=getattr(s012, "role"),
         s2=getattr(s012, "coresets"),
         s1c=getattr(s012, "s1_init"),
+        torso_yaw_travel_deg=float(getattr(s012, "torso_yaw_travel_deg", 0.0)),
     )
 
 
@@ -4170,6 +4197,7 @@ def run_stages_3_to_4(
         sl = int(sl_v)
         if int(pol.o24_idx[sl]) != O24_IDX_IDENTITY or bool(pol.quarantined_for_solver[sl]):
             post_fault_mask |= 1 << sl
+    from shark_py.shark.calib_unified_s012 import compute_torso_yaw_travel_deg
     return _run_stages_3_to_4_core(
         k_slots=int(cap.k_slots),
         cfg=cfg,
@@ -4187,6 +4215,7 @@ def run_stages_3_to_4(
         role=role,
         s2=s2,
         s1c=s1c,
+        torso_yaw_travel_deg=compute_torso_yaw_travel_deg(proc),
     )
 
 

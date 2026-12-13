@@ -3231,6 +3231,30 @@ def build_chain_coresets(
         z_arm[:, 5] = d_arm[:, 2] * inv_s2
 
         a_idx, a_w, _ = fps_white_balls(z_arm, cv, h=0.14, max_balls=160, uniform_sampling=uniform_sampling)
+        if int(a_idx.size) >= 160:
+            stand_h = max(1.10, float(stand.y_stand_hmd))
+            dx_sh = cp[:, 0] - proc.hmd_pos[:, 0]
+            dy_sh = cp[:, 1] - (proc.hmd_pos[:, 1] - 0.14 * stand_h)
+            dz_sh = cp[:, 2] - proc.hmd_pos[:, 2]
+            d_rel = np.sqrt(dx_sh * dx_sh + dy_sh * dy_sh + dz_sh * dz_sh) / stand_h
+            bent_mask = cv_mask & (d_rel < 0.38)
+            n_bent_sel = int(np.count_nonzero(bent_mask[a_idx]))
+            n_bent_all = int(np.count_nonzero(bent_mask))
+            rest_mask = cv_mask & (~bent_mask)
+            n_rest_all = int(np.count_nonzero(rest_mask))
+            if n_bent_sel < 32 and n_bent_all > 0 and n_rest_all > 0:
+                idx_b, w_b, _ = fps_white_balls(
+                    z_arm, bent_mask.astype(np.float64), h=0.14, max_balls=40, uniform_sampling=uniform_sampling
+                )
+                rem_balls = max(1, 160 - int(idx_b.size))
+                idx_r, w_r, _ = fps_white_balls(
+                    z_arm, rest_mask.astype(np.float64), h=0.14, max_balls=rem_balls, uniform_sampling=uniform_sampling
+                )
+                idx_all = np.concatenate((idx_b, idx_r))
+                w_all = np.concatenate((w_b, w_r))
+                order = np.argsort(idx_all, kind="mergesort")
+                a_idx = np.ascontiguousarray(idx_all[order], dtype=np.int32)
+                a_w = np.ascontiguousarray(w_all[order], dtype=np.float64)
         ma = int(a_idx.size)
         t_arm = np.ascontiguousarray(proc.t_sec[a_idx], dtype=np.float64)
         p_hmd_a = np.ascontiguousarray(proc.hmd_pos[a_idx], dtype=np.float64)
@@ -4716,7 +4740,7 @@ def _wrist_irls_gn(
     else:
         rms_in_cm = math.sqrt(_seq_sum_1d(res_arr ** 2) * inv_m)
     sv_ok_cond = cond if (sv1 >= 12.0 and cond <= 12.0) else (1000.0 + cond)
-    req_bent = max(8 if n_g >= 2 else 6, int(math.ceil(0.10 * float(m_obs))))
+    req_bent = 12 if n_g >= 2 else 6
     return lua, lla, rms_in_cm, sv_ok_cond, bent_cnt >= req_bent
 
 
@@ -5081,6 +5105,32 @@ def resolve_arm_wrist_targets(
 # ---------------------------------------------------------------------------
 
 
+def compute_torso_yaw_travel_deg(proc: PreprocessedCapture) -> float:
+    """Accumulate cumulative world-Y torso yaw travel (deg) from CHEST -> HIP -> WAIST -> HMD."""
+    n = int(proc.n)
+    if n < 2:
+        return 0.0
+    w_arr: np.ndarray | None = None
+    ok_arr: np.ndarray | None = None
+    for sl in (SLOT_CHEST, SLOT_HIP, SLOT_WAIST):
+        if proc.w_filt[sl] is not None and proc.imu_ok[sl] is not None:
+            w_arr = proc.w_filt[sl]
+            ok_arr = proc.imu_ok[sl]
+            break
+    if w_arr is None:
+        w_arr = proc.hmd_w
+        ok_arr = proc.hmd_ok
+    if w_arr is None or ok_arr is None:
+        return 0.0
+    dt_arr = np.diff(proc.t_sec)
+    valid = ok_arr[:-1] & ok_arr[1:] & np.isfinite(dt_arr) & (dt_arr > 0.0) & (dt_arr <= 0.15)
+    wy = w_arr[1:, 1]
+    valid = valid & np.isfinite(wy)
+    if not np.any(valid):
+        return 0.0
+    return float(np.sum(np.abs(wy[valid]) * dt_arr[valid]) * RAD_TO_DEG)
+
+
 def run_stages_0_to_2(
     cap: CaptureInput,
     cfg: SolveConfig,
@@ -5122,6 +5172,7 @@ def run_stages_0_to_2(
         t_start_sec = float(proc.t_sec[0])
         t_end_sec = float(proc.t_sec[proc.n - 1])
         splice_break_times = proc.splice_break_times.copy()
+        torso_yaw_travel_deg = compute_torso_yaw_travel_deg(proc)
 
         if release_proc:
             proc.release()
@@ -5162,6 +5213,7 @@ def run_stages_0_to_2(
             proc=proc,
             post_quarantined_mask=post_quarantined_mask,
             post_evaluated_mask=post_evaluated_mask,
+            torso_yaw_travel_deg=torso_yaw_travel_deg,
         )
     finally:
         if release_proc and proc is not None:
@@ -5178,6 +5230,7 @@ __all__ = [
     "compute_knee_flexion_damper_gain",
     "compute_planted_and_rocker_rates",
     "compute_stance_episodes",
+    "compute_torso_yaw_travel_deg",
     "detect_and_handle_accel_polarity",
     "fps_white_balls",
     "global_s1_azimuth_init",

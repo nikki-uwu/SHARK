@@ -271,6 +271,7 @@ FLOOR_BOUND_PAD_M: float = 2.0
 # - Arm slots (when enabled on >= 60 s captures) allow up to 15 deg/min + 3 deg floor (covers
 #   multi-minute 10 deg/min BNO085/BMI270 drift with +60% headroom).
 SHORT_CAPTURE_ARM_DRIFT_MIN_SEC: float = 60.0
+SHORT_CAPTURE_ARM_DRIFT_MIN_TRAVEL_DEG: float = 720.0
 DRIFT_BODY_FLOOR_DEG: float = 5.0
 DRIFT_BODY_MAX_RATE_DPM: float = 45.0
 DRIFT_ARM_FLOOR_DEG: float = 3.0
@@ -1154,6 +1155,7 @@ class Stage0To2Output:
     proc: PreprocessedCapture | None = None
     post_quarantined_mask: int = 0
     post_evaluated_mask: int = 0
+    torso_yaw_travel_deg: float = 0.0
 
 
 # ---------------------------------------------------------------------------

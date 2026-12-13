@@ -387,7 +387,7 @@ def _adjust_rot_core_s(trk: TrackerSoA, slot: int, sa_yaw_rad: float):
 
 
 @njit(nogil=True, cache=True)
-def _fix_yaw_slot_s(trk: TrackerSoA, slot: int, mw: float, mx: float, my: float, mz: float, ref_w: float, ref_x: float, ref_y: float, ref_z: float):
+def _pre_yaw_rot_slot_s(trk: TrackerSoA, slot: int, mw: float, mx: float, my: float, mz: float):
     rw, rx, ry, rz = qmul_s(
         trk.gyro_fix[slot, 0], trk.gyro_fix[slot, 1], trk.gyro_fix[slot, 2], trk.gyro_fix[slot, 3],
         mw, mx, my, mz,
@@ -399,11 +399,21 @@ def _fix_yaw_slot_s(trk: TrackerSoA, slot: int, mw: float, mx: float, my: float,
     mfw, mfx, mfy, mfz = trk.mount_fix[slot, 0], trk.mount_fix[slot, 1], trk.mount_fix[slot, 2], trk.mount_fix[slot, 3]
     imw, imx, imy, imz = qinv_s(mfw, mfx, mfy, mfz)
     tw, tx, ty, tz = qmul_s(rw, rx, ry, rz, mfw, mfx, mfy, mfz)
-    rw, rx, ry, rz = qmul_s(imw, imx, imy, imz, tw, tx, ty, tz)
+    return qmul_s(imw, imx, imy, imz, tw, tx, ty, tz)
+
+
+@njit(nogil=True, cache=True)
+def _fix_yaw_from_pre_yaw_s(rw: float, rx: float, ry: float, rz: float, ref_w: float, ref_x: float, ref_y: float, ref_z: float):
     yw, yx, yy, yz = _yaw_quat_yzx_s(rw, rx, ry, rz)
     iyw, iyx, iyy, iyz = qinv_s(yw, yx, yy, yz)
     pw, px, py, pz = _proj_y_unit_s(ref_w, ref_x, ref_y, ref_z)
     return qmul_s(iyw, iyx, iyy, iyz, pw, px, py, pz)
+
+
+@njit(nogil=True, cache=True)
+def _fix_yaw_slot_s(trk: TrackerSoA, slot: int, mw: float, mx: float, my: float, mz: float, ref_w: float, ref_x: float, ref_y: float, ref_z: float):
+    rw, rx, ry, rz = _pre_yaw_rot_slot_s(trk, slot, mw, mx, my, mz)
+    return _fix_yaw_from_pre_yaw_s(rw, rx, ry, rz, ref_w, ref_x, ref_y, ref_z)
 
 
 @njit(nogil=True, cache=True)
@@ -641,14 +651,29 @@ def tracker_reset_yaw_njit(
         rw, rx, ry, rz,
         trk.mount_ori[slot, 0], trk.mount_ori[slot, 1], trk.mount_ori[slot, 2], trk.mount_ori[slot, 3],
     )
+    prw, prx, pry, prz = _pre_yaw_rot_slot_s(trk, slot, mw, mx, my, mz)
     eff_rw, eff_rx, eff_ry, eff_rz = ref_w, ref_x, ref_y, ref_z
     extra_off = extra_yaw_offset_rad if math.isfinite(extra_yaw_offset_rad) else 0.0
-    yr_off = trk.yaw_reset_offset_rad[slot] + extra_off
+    raw_base_off = trk.yaw_reset_offset_rad[slot]
+    base_off = raw_base_off if math.isfinite(raw_base_off) else 0.0
+    eff_base_off = 0.0
+    if abs(base_off) > 1e-6:
+        len_sq = prw * prw + prx * prx + pry * pry + prz * prz
+        arm_up_y = (1.0 - 2.0 * (prx * prx + prz * prz) / len_sq) if (math.isfinite(len_sq) and len_sq > 1e-12) else 1.0
+        u = (arm_up_y - 0.50) / 0.35
+        if u <= 0.0:
+            w_up = 0.0
+        elif u >= 1.0:
+            w_up = 1.0
+        else:
+            w_up = u * u * (3.0 - 2.0 * u)
+        eff_base_off = base_off * w_up
+    yr_off = eff_base_off + extra_off
     if abs(yr_off) > 1e-6:
         ow, ox, oy, oz = qrot_y_s(yr_off)
         eff_rw, eff_rx, eff_ry, eff_rz = qmul_s(ref_w, ref_x, ref_y, ref_z, ow, ox, oy, oz)
-    trk.yaw_fix[slot, 0], trk.yaw_fix[slot, 1], trk.yaw_fix[slot, 2], trk.yaw_fix[slot, 3] = _fix_yaw_slot_s(
-        trk, slot, mw, mx, my, mz, eff_rw, eff_rx, eff_ry, eff_rz
+    trk.yaw_fix[slot, 0], trk.yaw_fix[slot, 1], trk.yaw_fix[slot, 2], trk.yaw_fix[slot, 3] = _fix_yaw_from_pre_yaw_s(
+        prw, prx, pry, prz, eff_rw, eff_rx, eff_ry, eff_rz
     )
     sw, sx, sy, sz = qmul_s(
         trk.nm_fixes[slot, 0, 0], trk.nm_fixes[slot, 0, 1], trk.nm_fixes[slot, 0, 2], trk.nm_fixes[slot, 0, 3],
