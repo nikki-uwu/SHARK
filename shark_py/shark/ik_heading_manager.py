@@ -1043,8 +1043,11 @@ class IkHeadingManager:
         roles_swapped: bool,
         binding_snapshot: Optional[Any] = None,
     ) -> int:
-        if (not self.shark_master_enabled) or o24_idx is None or int(evaluated_mask) == 0:
+        if not self.shark_master_enabled:
             return 0
+        changed_mask = self.accel_polarity.sync_bindings_from_skeleton(self.skeleton) if roles_swapped else 0
+        if o24_idx is None or int(evaluated_mask) == 0:
+            return changed_mask
         from shark_py.shark.calib_mounting import ContinuousMountingCalibrator
 
         skel_tr: list[Optional[Tracker]] = [None] * 11
@@ -1052,7 +1055,6 @@ class IkHeadingManager:
         o24_arr = np.asarray(o24_idx, dtype=np.int32)
         raw_map = None if raw_slot_for_canonical is None else np.asarray(raw_slot_for_canonical, dtype=np.int32)
         n_c = min(int(o24_arr.size), len(skel_tr))
-        changed_mask = 0
         eval_i = int(evaluated_mask)
         quar_i = int(quarantined_mask)
         for c in range(n_c):

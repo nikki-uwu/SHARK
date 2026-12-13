@@ -1359,6 +1359,46 @@ class TrackerAccelPolarityMonitor:
             int(conn_mask if world_fix_mask is None else world_fix_mask),
         ))
 
+    @staticmethod
+    def _live_slot_trackers(skeleton: HumanSkeleton) -> tuple[Optional[Tracker], ...]:
+        pt = skeleton.pos_trackers
+        _l = lambda t: t if (t is not None and t.send_data and is_physical_imu_with_accel(t)) else None
+        hi, wa, ch, uch = _l(pt[6]), _l(pt[5]), _l(pt[4]), _l(pt[3])
+        return (hi or wa, wa if hi is not None else None, ch or uch, _l(pt[7]), _l(pt[8]), _l(pt[9]), _l(pt[10]), _l(pt[15]), _l(pt[16]))
+
+    def sync_bindings_from_skeleton(self, skeleton: HumanSkeleton) -> int:
+        """Immediately sync per-slot tracker bindings from skeleton without stepping filters."""
+        ap = self.state
+        if ap.u8[AP_U8_ENABLED] == 0:
+            return 0
+        live = self._live_slot_trackers(skeleton)
+        changed = 0
+        for j, tr in enumerate(live):
+            if tr is not self._bound[j]:
+                pv = getattr(getattr(tr, "device", None), "protocolVersion", -1) if tr is not None else -1
+                pv = pv if (isinstance(pv, int) and not isinstance(pv, bool)) else -1
+                hw_gen = int(tr.accel_polarity_hw_gen) if tr is not None else -1
+                self._bound[j] = tr
+                self._bound_hw_gen[j] = hw_gen
+                ap.bound_proto[j] = pv
+                op = int(tr.accel_polarity_op) if tr is not None else 0
+                ok = bool(tr.accel_polarity_trusted) if tr is not None else True
+                c_quar = bool(tr.accel_polarity_confirmed_quarantine) if tr is not None else False
+                sb = int(accel_polarity_rebind_slot_njit(ap, j, tr is None, False, op, ok, c_quar))
+                if sb != 0:
+                    changed |= sb
+                if tr is not None:
+                    if c_quar:
+                        tr.accel_polarity_op = 0
+                        tr.accel_polarity_trusted = False
+                    elif op == 0 and (not ok):
+                        tr.accel_polarity_trusted = True
+                    elif op != 0 and (not ok):
+                        tr.accel_polarity_trusted = True
+        return changed
+
+    syncBindingsFromSkeleton = sync_bindings_from_skeleton
+
     def update_from_skeleton(
         self,
         skeleton: HumanSkeleton,
@@ -1373,10 +1413,7 @@ class TrackerAccelPolarityMonitor:
         if last_ns != 0 and 0 <= (t_ns - last_ns) < MIN_DT_NS:
             return 0
         self.set_head_neck_offsets(float(skeleton.offsets[0]), float(skeleton.offsets[1]))
-        pt = skeleton.pos_trackers
-        _l = lambda t: t if (t is not None and t.send_data and is_physical_imu_with_accel(t)) else None
-        hi, wa, ch, uch = _l(pt[6]), _l(pt[5]), _l(pt[4]), _l(pt[3])
-        live = (hi or wa, wa if hi is not None else None, ch or uch, _l(pt[7]), _l(pt[8]), _l(pt[9]), _l(pt[10]), _l(pt[15]), _l(pt[16]))
+        live = self._live_slot_trackers(skeleton)
         qr, as_, qwf = ap.live_qr, ap.live_acc, ap.live_qwf
         sync_m = conn_m = fresh_m = wf_m = 0
         for j, tr in enumerate(live):

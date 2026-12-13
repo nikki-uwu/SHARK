@@ -1311,3 +1311,81 @@ def test_master_shark_bypass_blocks_live_polarity_seeding_and_keeps_vanilla_acce
             assert np.allclose(a_pol, a_raw, atol=1e-12), f"{mode}: bypass mutated vanilla accel"
     finally:
         mgr.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 14. WP1: Post-Swap Inconclusive Swapped-In Slot Immediate Binding Sync
+# ---------------------------------------------------------------------------
+
+
+def test_post_swap_inconclusive_swapped_in_slot_syncs_monitor_binding_immediately(tmp_path: Path) -> None:
+    """Tier 1 (parallel-safe, 1 core / <1 GB): post-swap inconclusive slot drops previous occupant resolved_op."""
+    rig = create_calib_rig(raw_default_offsets(), include_hands=False, hands_have_rot=False, assigned_imus=True)
+    mgr = IkHeadingManager(rig.skel, configPath=tmp_path / "post_swap_sync.yml", startBackgroundWorker=False)
+    try:
+        orig_hip = rig.imus[SLOT_HIP]
+        orig_chest = rig.imus[SLOT_CHEST]
+        assert orig_hip is not None and orig_chest is not None
+
+        # Bind initial trackers: HIP has confirmed Rz180 (op=2), CHEST is healthy identity (op=0).
+        mgr.accel_polarity.seed_calibrated_polarity(SLOT_HIP, orig_hip, O24_RZ_180, quarantined=False)
+        mgr.accel_polarity.seed_calibrated_polarity(SLOT_CHEST, orig_chest, 0, quarantined=False)
+        assert int(mgr.accel_polarity.get_resolved_op(SLOT_HIP)) == O24_RZ_180
+        assert int(mgr.accel_polarity.get_stage(SLOT_HIP)) == STAGE_CONFIRMED
+        assert int(mgr.accel_polarity.get_resolved_op(SLOT_CHEST)) == 0
+        assert int(mgr.accel_polarity.get_stage(SLOT_CHEST)) == STAGE_MONITORING
+
+        # Swap peeled HIP tracker out to CHEST and swap healthy CHEST tracker into HIP on the skeleton.
+        orig_hip.position = TrackerPosition.CHEST
+        orig_chest.position = TrackerPosition.HIP
+        all_tr = [rig.head] + [t for t in rig.imus if t is not None]
+        rig.skel.set_trackers(all_tr)
+
+        # Calibration finishes with roles_swapped=True; canonical CHEST (orig_hip) is evaluated as Rz180,
+        # while canonical HIP (swapped-in healthy orig_chest) is inconclusive (evaluated_mask bit 0 == 0).
+        o24 = np.zeros(9, dtype=np.int32)
+        o24[SLOT_CHEST] = ik_math.O24_IDX_RZ180
+        raw_map = np.arange(9, dtype=np.int32)
+        raw_map[SLOT_HIP] = SLOT_CHEST
+        raw_map[SLOT_CHEST] = SLOT_HIP
+
+        chg = mgr._seed_calibrated_accel_polarity(
+            o24_idx=o24,
+            quarantined_mask=0,
+            evaluated_mask=(1 << SLOT_CHEST),
+            raw_slot_for_canonical=raw_map,
+            roles_swapped=True,
+        )
+
+        # Immediately (with zero update_from_skeleton calls), swapped-in HIP slot drops old Rz180.
+        assert (chg & (1 << SLOT_HIP)) != 0
+        assert int(orig_chest.accel_polarity_op) == 0
+        assert bool(orig_chest.accel_polarity_trusted) is True
+        assert int(mgr.accel_polarity.get_resolved_op(SLOT_HIP)) == 0
+        assert int(mgr.accel_polarity.get_stage(SLOT_HIP)) == STAGE_MONITORING
+        assert bool(mgr.accel_polarity.is_slot_trusted(SLOT_HIP)) is True
+        # Swapped-out peeled tracker in CHEST slot holds confirmed Rz180.
+        assert int(orig_hip.accel_polarity_op) == O24_RZ_180
+        assert bool(orig_hip.accel_polarity_trusted) is True
+        assert int(mgr.accel_polarity.get_resolved_op(SLOT_CHEST)) == O24_RZ_180
+        assert int(mgr.accel_polarity.get_stage(SLOT_CHEST)) == STAGE_CONFIRMED
+
+        # Also verify evaluated_mask == 0 after a swap still syncs both swapped slots immediately.
+        orig_hip.position = TrackerPosition.HIP
+        orig_chest.position = TrackerPosition.CHEST
+        rig.skel.set_trackers(all_tr)
+        chg2 = mgr._seed_calibrated_accel_polarity(
+            o24_idx=np.zeros(9, dtype=np.int32),
+            quarantined_mask=0,
+            evaluated_mask=0,
+            raw_slot_for_canonical=np.arange(9, dtype=np.int32),
+            roles_swapped=True,
+        )
+        assert (chg2 & (1 << SLOT_HIP)) != 0
+        assert (chg2 & (1 << SLOT_CHEST)) != 0
+        assert int(mgr.accel_polarity.get_resolved_op(SLOT_CHEST)) == 0
+        assert int(mgr.accel_polarity.get_stage(SLOT_CHEST)) == STAGE_MONITORING
+        assert int(mgr.accel_polarity.get_resolved_op(SLOT_HIP)) == O24_RZ_180
+        assert int(mgr.accel_polarity.get_stage(SLOT_HIP)) == STAGE_CONFIRMED
+    finally:
+        mgr.shutdown()
