@@ -717,13 +717,20 @@ def _step2_slots_svf_and_s1_hmd(
         gx = 2.0 * (qx * qy + qw * qz)
         gy = 1.0 - 2.0 * (qx * qx + qz * qz)
         gz = 2.0 * (qy * qz - qw * qx)
-        # Compact 3-ch linear R_z basis (exact by SVF4 linearity) + 3-ch sensor accel
-        inp[0] = gx * ax + gy * ay
-        inp[1] = -gx * ay + gy * ax
-        inp[2] = gz * az
-        inp[3] = ax
-        inp[4] = ay
-        inp[5] = az
+        # Compact 3-ch linear R_z basis (exact by SVF4 linearity) + 3-ch sensor accel.
+        # For calibration-seeded non-R_z O_24 ops (4..23), pre-apply resolved_op so
+        # AP_SF_LAST_ID_CORR and peer health checks evaluate the compensated stream.
+        rop = int(si[j, AP_SI_RESOLVED_OP])
+        if RZ_OP_COUNT <= rop < O24_COUNT:
+            bx, by, bz = apply_o24_vec3(rop, ax, ay, az)
+        else:
+            bx, by, bz = ax, ay, az
+        inp[0] = gx * bx + gy * by
+        inp[1] = -gx * by + gy * bx
+        inp[2] = gz * bz
+        inp[3] = bx
+        inp[4] = by
+        inp[5] = bz
         want_w = (wf_m & bit) != 0 and ((not has_qwf) or _fin_q(q_wf[j])) and (s2_act or has_qwf)
         if want_w:
             lx, ly, lz = apply_o24_vec3(int(si[j, AP_SI_RESOLVED_OP]), ax, ay, az)
@@ -1079,7 +1086,7 @@ def accel_polarity_rebind_slot_njit(ap: AccelPolarityState, j: int, is_none: boo
         ap.si[j, AP_SI_STAGE] = STAGE_MONITORING
         ap.si[j, AP_SI_TRUSTED] = 1
     else:
-        op = tr_op if 0 <= tr_op < RZ_OP_COUNT else 0
+        op = tr_op if 0 <= tr_op < O24_COUNT else 0
         if op == 0 and (not tr_trusted):
             ap.si[j, AP_SI_RESOLVED_OP] = 0
             ap.si[j, AP_SI_CANDIDATE_OP] = 0
@@ -1093,6 +1100,32 @@ def accel_polarity_rebind_slot_njit(ap: AccelPolarityState, j: int, is_none: boo
             ap.si[j, AP_SI_STAGE] = STAGE_CONFIRMED if op != 0 else STAGE_MONITORING
     _sync_s2(ap.i64, ap.f64, ap.si, ap.sf, ap.s2f, ap.pol_op, ap.stage, ap.i64[AP_I64_ACTIVE_S2_SLOT] == j)
     return sync_bit
+
+
+@njit(nogil=True, cache=True)
+def accel_polarity_seed_slot_njit(ap: AccelPolarityState, j: int, ik_defaults_op: int, quarantined: bool) -> None:
+    if j < 0 or j >= 9:
+        return
+    _clear_s1(j, ap.si, ap.sf, ap.p1c, ap.p1f)
+    ap.si[j, AP_SI_SVF0_INIT] = 0
+    ap.si[j, AP_SI_SVFW_INIT] = 0
+    ap.sf[j, AP_SF_WARMUP0_S] = SVF_WARMUP_S
+    ap.sf[j, AP_SF_WARMUPW_S] = SVF_WARMUP_S
+    ap.sf[j, AP_SF_LAST_ID_CORR] = math.nan
+    ap.sf[j, AP_SF_LAST_BEST_CORR] = math.nan
+    ap.sf[j, AP_SF_S2_RETRY_AFTER_S] = 0.0
+    if quarantined:
+        ap.si[j, AP_SI_RESOLVED_OP] = 0
+        ap.si[j, AP_SI_CANDIDATE_OP] = 0
+        ap.si[j, AP_SI_STAGE] = STAGE_UNRESOLVABLE
+        ap.si[j, AP_SI_TRUSTED] = 0
+    else:
+        op = ik_defaults_op if 0 <= ik_defaults_op < O24_COUNT else 0
+        ap.si[j, AP_SI_RESOLVED_OP] = op
+        ap.si[j, AP_SI_CANDIDATE_OP] = op
+        ap.si[j, AP_SI_TRUSTED] = 1
+        ap.si[j, AP_SI_STAGE] = STAGE_CONFIRMED if op != 0 else STAGE_MONITORING
+    _sync_s2(ap.i64, ap.f64, ap.si, ap.sf, ap.s2f, ap.pol_op, ap.stage, ap.i64[AP_I64_ACTIVE_S2_SLOT] == j)
 
 
 class TrackerAccelPolarityMonitor:
@@ -1214,6 +1247,28 @@ class TrackerAccelPolarityMonitor:
         self._bound[:] = [None] * 9
         self._reset_fallback_bus()
         accel_polarity_reset_njit(self.state)
+
+    def seed_calibrated_polarity(
+        self,
+        slot: int,
+        tracker: Optional[Tracker],
+        ik_defaults_op: int,
+        quarantined: bool = False,
+    ) -> None:
+        j = int(slot)
+        if not (0 <= j < 9):
+            return
+        op = 0 if quarantined else (int(ik_defaults_op) if 0 <= int(ik_defaults_op) < O24_COUNT else 0)
+        trusted = not bool(quarantined)
+        accel_polarity_seed_slot_njit(self.state, j, op, bool(quarantined))
+        if tracker is not None:
+            self._bound[j] = tracker
+            pv = getattr(getattr(tracker, "device", None), "protocolVersion", -1)
+            self.state.bound_proto[j] = pv if (isinstance(pv, int) and not isinstance(pv, bool)) else -1
+            tracker.accel_polarity_op = op
+            tracker.accel_polarity_trusted = trusted
+
+    seedCalibratedPolarity = seed_calibrated_polarity
 
     def ingest_direct(
         self,
@@ -1383,6 +1438,7 @@ __all__ = [
     "accel_polarity_pause_njit",
     "accel_polarity_rebind_slot_njit",
     "accel_polarity_reset_njit",
+    "accel_polarity_seed_slot_njit",
     "accel_polarity_set_head_neck_njit",
     "accel_polarity_step_with_bus_njit",
     "apply_o24_vec3",

@@ -25,6 +25,8 @@ _MOD_EXPORTS: dict[str, tuple[str, ...]] = {
         "mat3_mul", "mat3_mul_trans_a", "mat3_mul_trans_b", "mat3_mul_vec", "mat3_mul_trans_vec",
         "O24_COUNT", "O24_IDX_IDENTITY", "O24_IDX_RX180", "O24_IDX_RY180", "O24_IDX_RZ180",
         "OCTAHEDRAL_O24_MATS", "OCTAHEDRAL_O24_MATS_FLAT", "OCTAHEDRAL_O24_LABELS",
+        "IKMATH_O24_TO_IKDEFAULTS_O24", "IKDEFAULTS_O24_TO_IKMATH_O24",
+        "ik_math_o24_to_ik_defaults_o24", "ik_defaults_o24_to_ik_math_o24",
     ),
     "calib_unified": (
         "UnifiedCalibrationSolver", "solve_unified_calibration",

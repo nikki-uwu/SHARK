@@ -1331,9 +1331,17 @@ def detect_and_handle_accel_polarity(
     unresolved = list(imu_accel_slots)
     valid_refs = set(imu_accel_slots)
     princ180 = (O24_IDX_RX180, O24_IDX_RY180, O24_IDX_RZ180)
+    imp_core = (O24_IDX_IDENTITY, O24_IDX_RX180, O24_IDX_RY180, O24_IDX_RZ180)
     fault_mask = 0
+    evaluated_mask = 0
+
+    def _vert_corr(ay1: np.ndarray, ay2: np.ndarray) -> float:
+        d1 = float(np.dot(ay1, ay1))
+        d2 = float(np.dot(ay2, ay2))
+        return float(np.dot(ay1, ay2)) / math.sqrt(d1 * d2) if (d1 > 1e-12 and d2 > 1e-12) else 0.0
 
     def score_slot(k: int) -> tuple[int, int, list[tuple[float, float, float]], int] | None:
+        nonlocal evaluated_mask
         if rms_a[k] < 0.16:
             return None
         rk = r_sel[k]
@@ -1343,6 +1351,7 @@ def detect_and_handle_accel_polarity(
         assert rk is not None and apk is not None and kk is not None and ak is not None
         var_k = float(np.sum(ak * ak)) / float(m) + 1e-6
         ac_all = _o24_transform_all(rk, apk)
+        neg_ac_all = -ac_all
 
         ref_as: list[np.ndarray] = [a_hmd_sel]
         ref_ks: list[np.ndarray] = [k_hmd_sel]
@@ -1356,6 +1365,8 @@ def detect_and_handle_accel_polarity(
 
         votes_by_o: dict[int, list[tuple[float, float, float]]] = {}
         strong_id_agree = 0
+        max_strong_id_r2 = 0.0
+        ref_eval_count = 0
         for ri in range(len(ref_as)):
             _maybe_yield(pacer)
             ar = ref_as[ri]
@@ -1363,6 +1374,7 @@ def detect_and_handle_accel_polarity(
             var_r = float(np.sum(ar * ar)) / float(m) + 1e-6
             if math.sqrt(var_r) < 0.16:
                 continue
+            ref_eval_count += 1
             e_i, _, _, _ = pair_accel_fit_fast(ak, kk, ar, kr, m, n_yaw=12, ridge=0.05, u_cap=0.45)
             pre_e = _o24_prescreen(ac_all, ar)
             order = np.argsort(pre_e, kind="mergesort")
@@ -1386,30 +1398,78 @@ def detect_and_handle_accel_polarity(
                 if e_o < best_e:
                     best_e = e_o
                     best_o = o
+
+            # Improper -O_24 (det = -1) reflection guard (quarantine-only, reuses -ac_all)
+            pre_imp = _o24_prescreen(neg_ac_all, ar)
+            imp_order = np.argsort(pre_imp, kind="mergesort")
+            imp_cands: list[int] = []
+            imp_seen: set[int] = set()
+            for j in range(min(4, O24_COUNT)):
+                oj = int(imp_order[j])
+                if oj not in imp_seen:
+                    imp_seen.add(oj)
+                    imp_cands.append(oj)
+            for p_op in imp_core:
+                if p_op not in imp_seen:
+                    imp_seen.add(p_op)
+                    imp_cands.append(p_op)
+            best_imp_o = O24_IDX_IDENTITY
+            best_imp_e = 1e30
+            for o in imp_cands:
+                e_imp, _, _, _ = pair_accel_fit_fast(neg_ac_all[o], kk, ar, kr, m, n_yaw=12, ridge=0.05, u_cap=0.45)
+                if e_imp < best_imp_e:
+                    best_imp_e = e_imp
+                    best_imp_o = o
+
             ratio = best_e / (e_i + 1e-12)
             r2_b = 1.0 - best_e / var_r
+            r2_imp = 1.0 - best_imp_e / var_r
+            ratio_imp = best_imp_e / (e_i + 1e-12)
             r2_i_both = 1.0 - e_i / min(var_k, var_r)
-            if best_o != O24_IDX_IDENTITY and ratio < 0.55 and r2_b > 0.25:
-                ay1 = ac_all[best_o, :, 1]
-                ay2 = ar[:, 1]
-                d1 = float(np.dot(ay1, ay1))
-                d2 = float(np.dot(ay2, ay2))
-                vc = float(np.dot(ay1, ay2)) / math.sqrt(d1 * d2) if (d1 > 1e-12 and d2 > 1e-12) else 0.0
-                votes_by_o.setdefault(best_o, []).append((ratio, r2_b, vc))
+
+            prop_ay = ak[:, 1] if best_o == O24_IDX_IDENTITY else ac_all[best_o, :, 1]
+            vc_proper = _vert_corr(prop_ay, ar[:, 1])
+            vc_imp = _vert_corr(neg_ac_all[best_imp_o, :, 1], ar[:, 1])
+            imp_beats_proper = (
+                r2_imp >= 0.35
+                and ratio_imp < 0.55
+                and best_imp_e < best_e
+                and (
+                    (r2_imp > r2_b + 0.10 and (r2_imp >= 0.70 or vc_imp > 0.0))
+                    or (best_imp_e < 0.50 * best_e and vc_imp > 0.35)
+                    or (vc_proper < -0.25 and vc_imp > 0.35)
+                )
+            )
+
+            if imp_beats_proper:
+                votes_by_o.setdefault(-(best_imp_o + 1), []).append((ratio_imp, r2_imp, vc_imp))
+            elif best_o != O24_IDX_IDENTITY and ratio < 0.55 and r2_b > 0.25:
+                votes_by_o.setdefault(best_o, []).append((ratio, r2_b, vc_proper))
             elif r2_i_both > 0.65 and ratio >= 0.80:
                 strong_id_agree += 1
+                if r2_i_both > max_strong_id_r2:
+                    max_strong_id_r2 = r2_i_both
+        if ref_eval_count > 0:
+            evaluated_mask |= 1 << k
 
         if not votes_by_o:
             return None
+        top_cand_r2 = max(max(v[1] for v in vl) for vl in votes_by_o.values())
+        anchor_r2 = max(top_cand_r2, max_strong_id_r2)
+        min_keep_r2 = (anchor_r2 - 0.15) if anchor_r2 >= 0.80 else -1e9
         best_o = O24_IDX_IDENTITY
         best_list: list[tuple[float, float, float]] = []
         best_mean_rat = 1e9
         for o, vlist in votes_by_o.items():
+            if max(v[1] for v in vlist) < min_keep_r2:
+                continue
             mean_rat = sum(v[0] for v in vlist) / float(len(vlist))
             if len(vlist) > len(best_list) or (len(vlist) == len(best_list) and mean_rat < best_mean_rat):
                 best_o = o
                 best_list = vlist
                 best_mean_rat = mean_rat
+        if not best_list:
+            return None
         return k, best_o, best_list, strong_id_agree
 
     for _ in range(len(imu_accel_slots)):
@@ -1435,8 +1495,27 @@ def detect_and_handle_accel_polarity(
         k, best_o, vlist, _ = chosen
         max_r2 = max(v[1] for v in vlist)
         mean_vert = sum(v[2] for v in vlist) / float(len(vlist))
-        o24_idx[k] = best_o
+        unresolved.remove(k)
         fault_mask |= 1 << k
+
+        if best_o < 0:
+            # Improper det = -1 reflection cannot be fixed by SO(3): quarantine strictly
+            o24_idx[k] = O24_IDX_IDENTITY
+            valid_refs.discard(k)
+            quarantined[k] = True
+            faults.append(
+                AccelPolarityFault(
+                    slot=k,
+                    o24_index=O24_IDX_IDENTITY,
+                    label="IMPROPER_REFLECTION",
+                    votes=len(vlist),
+                    r2=max_r2,
+                    vert_corr=mean_vert,
+                )
+            )
+            continue
+
+        o24_idx[k] = best_o
         faults.append(
             AccelPolarityFault(
                 slot=k,
@@ -1447,7 +1526,6 @@ def detect_and_handle_accel_polarity(
                 vert_corr=mean_vert,
             )
         )
-        unresolved.remove(k)
 
         if mode == "auto" and max_r2 >= 0.42:
             a_full = proc.a_filt[k]
@@ -1466,7 +1544,7 @@ def detect_and_handle_accel_polarity(
             valid_refs.discard(k)
             quarantined[k] = True
 
-    return Stage0PolarityResult(o24_idx, faults, quarantined, fault_mask)
+    return Stage0PolarityResult(o24_idx, faults, quarantined, fault_mask, evaluated_mask)
 
 
 # ---------------------------------------------------------------------------
@@ -1701,18 +1779,30 @@ def _compute_robust_body_heading_chest(
     r_ch = quats_to_mats(q_ch[ok_idx])
     r0 = r0_ch.reshape(3, 3)
     rt11 = r_ch[:, 1, 0] * r0[1, 0] + r_ch[:, 1, 1] * r0[1, 1] + r_ch[:, 1, 2] * r0[1, 2]
-    up = rt11 > 0.85
+    up = np.isfinite(rt11) & (rt11 > 0.85)
     if int(np.count_nonzero(up)) < 15:
         return psi_hmd0
+    idx_u = ok_idx[up]
     rt = _mm_tb_batch(r_ch[up], r0[None, :, :])
     cp = math.cos(phi_ch)
     sp = math.sin(phi_ch)
     r02 = cp * rt[:, 0, 2] + sp * rt[:, 2, 2]
     r22 = -sp * rt[:, 0, 2] + cp * rt[:, 2, 2]
-    dpsi = _wrap_rad_batch(np.arctan2(r02, r22) - phi_ch)
-    r_h = quats_to_mats(hmd_quat[ok_idx[up]])
-    cand = _wrap_rad_batch(np.arctan2(r_h[:, 0, 2], r_h[:, 2, 2]) - dpsi)
-    return math.atan2(float(np.median(np.sin(cand))), float(np.median(np.cos(cand))))
+    ok_r = np.isfinite(r02) & np.isfinite(r22) & ((r02 * r02 + r22 * r22) >= 1e-12)
+    if int(np.count_nonzero(ok_r)) < 15:
+        return psi_hmd0
+    dpsi = _wrap_rad_batch(np.arctan2(r02[ok_r], r22[ok_r]) - phi_ch)
+    r_h = quats_to_mats(hmd_quat[idx_u[ok_r]])
+    hmd_yaw = _hmd_yaw_batch(r_h)
+    ok_h = np.isfinite(hmd_yaw)
+    if int(np.count_nonzero(ok_h)) < 15:
+        return psi_hmd0
+    cand = _wrap_rad_batch(hmd_yaw[ok_h] - dpsi[ok_h])
+    med_s = float(np.median(np.sin(cand)))
+    med_c = float(np.median(np.cos(cand)))
+    if (not math.isfinite(med_s)) or (not math.isfinite(med_c)) or (med_s * med_s + med_c * med_c) < 1e-12:
+        return psi_hmd0
+    return math.atan2(med_s, med_c)
 
 
 def _compute_sphere_scores(
@@ -2544,7 +2634,10 @@ def apply_role_permutation_in_place(
     orig_r0 = stand.r_raw0.copy()
     orig_quar = pol.quarantined_for_solver.copy()
     orig_o24 = pol.o24_idx.copy()
+    orig_eval_mask = int(pol.evaluated_mask)
     raw_to_canon = np.arange(MAX_BODY_SLOTS, dtype=np.int32)
+    new_eval_mask = 0
+    new_fault_mask = 0
 
     for c in proc.active_slots:
         ci = int(c)
@@ -2563,6 +2656,12 @@ def apply_role_permutation_in_place(
         stand.r_raw0[ci] = orig_r0[r]
         pol.quarantined_for_solver[ci] = orig_quar[r]
         pol.o24_idx[ci] = orig_o24[r]
+        if (orig_eval_mask & (1 << r)) != 0:
+            new_eval_mask |= 1 << ci
+        if int(pol.o24_idx[ci]) != O24_IDX_IDENTITY or bool(pol.quarantined_for_solver[ci]):
+            new_fault_mask |= 1 << ci
+    pol.evaluated_mask = new_eval_mask
+    pol.fault_detected_mask = new_fault_mask
 
     if pol.faults:
         pol.faults = [
@@ -3574,6 +3673,7 @@ def _live_standlock_psi_body0(
     y_stand_hmd: float,
     psi_hmd0: float,
     exp_body_h: float,
+    stand_i0: int = 0,
 ) -> float:
     n = t_arr.size
     n_t = q_torso.shape[0]
@@ -3588,6 +3688,7 @@ def _live_standlock_psi_body0(
         yaw_ok = _hmd_yaw_batch(quats_to_mats(hmd_quat[hmd_ok]))
         hy_arr[hmd_ok] = np.where(np.isfinite(yaw_ok), yaw_ok, 0.0)
 
+    i0 = max(0, min(n - 1, int(stand_i0)))
     torso_yaw = np.zeros((n_t, n), dtype=np.float64)
     max_torso_tilt = np.zeros(n, dtype=np.float64)
     torso_ok_all = np.ones(n, dtype=np.bool_)
@@ -3606,17 +3707,19 @@ def _live_standlock_psi_body0(
         good_y = ok_ti & np.isfinite(r02) & np.isfinite(r22) & ((r02 * r02 + r22 * r22) >= 1e-12)
         torso_ok_all &= good_y
         raw_y = _wrap_rad_batch(np.arctan2(r02, r22) - float(phi_torso[ti]))
-        prev_yaw = 0.0
-        has_prev = False
-        for i in range(n):
+        # Anchor unwrap at stand_i0 (where R_tilde ~ I -> raw_y ~ 0) and unwrap both directions
+        y0 = float(raw_y[i0]) if good_y[i0] else 0.0
+        torso_yaw[ti, i0] = y0
+        prev_yaw = y0
+        for i in range(i0 + 1, n):
             if good_y[i]:
-                ry = float(raw_y[i])
-                unwrapped = (prev_yaw + float(wrap_rad(ry - prev_yaw))) if has_prev else ry
-                torso_yaw[ti, i] = unwrapped
-                prev_yaw = unwrapped
-                has_prev = True
-            else:
-                torso_yaw[ti, i] = prev_yaw
+                prev_yaw = prev_yaw + float(wrap_rad(float(raw_y[i]) - prev_yaw))
+            torso_yaw[ti, i] = prev_yaw
+        prev_yaw = y0
+        for i in range(i0 - 1, -1, -1):
+            if good_y[i]:
+                prev_yaw = prev_yaw + float(wrap_rad(float(raw_y[i]) - prev_yaw))
+            torso_yaw[ti, i] = prev_yaw
 
     th_tilt = np.zeros(n, dtype=np.float64)
     th_cnt = np.zeros(n, dtype=np.int32)
@@ -3646,13 +3749,16 @@ def _live_standlock_psi_body0(
     if n_t == 1:
         body_yaw = np.where(valid_up, torso_yaw[0], 0.0)
     elif n_t == 2:
-        body_yaw = np.where(valid_up, 0.5 * (torso_yaw[0] + torso_yaw[1]), 0.0)
+        # Circular delta avoids 180-deg flip if branches ever differ by 2*pi
+        body_yaw = np.where(valid_up, torso_yaw[0] + 0.5 * _wrap_rad_batch(torso_yaw[1] - torso_yaw[0]), 0.0)
     else:
-        a, b, c_v = torso_yaw[0], torso_yaw[1], torso_yaw[2]
-        lo_ab = np.minimum(a, b)
-        hi_ab = np.maximum(a, b)
-        med3 = np.maximum(lo_ab, np.minimum(hi_ab, c_v))
-        body_yaw = np.where(valid_up, med3, 0.0)
+        a = torso_yaw[0]
+        db = _wrap_rad_batch(torso_yaw[1] - a)
+        dc = _wrap_rad_batch(torso_yaw[2] - a)
+        lo_d = np.minimum(0.0, np.minimum(db, dc))
+        hi_d = np.maximum(0.0, np.maximum(db, dc))
+        med_d = (db + dc) - lo_d - hi_d
+        body_yaw = np.where(valid_up, a + med_d, 0.0)
 
     keep = valid_up & (t_arr < trim_cut)
     # Interior central-diff yaw-rate gates for 1 <= i < n - 1
@@ -4286,6 +4392,7 @@ def global_s1_azimuth_init(
                     stand.y_stand_hmd,
                     stand.psi_hmd0,
                     exp_body_h,
+                    stand.i0,
                 )
             )
     elif SLOT_CHEST in active_set:
@@ -5024,10 +5131,18 @@ def run_stages_0_to_2(
             resolve_arm_wrist_targets(coresets, s1_init, cfg)
 
         post_fault_mask = 0
+        post_quarantined_mask = 0
+        post_evaluated_mask = 0
+        pol_eval = int(pol.evaluated_mask)
         for k in active_slots:
             ki = int(k)
-            if int(pol.o24_idx[ki]) != O24_IDX_IDENTITY:
+            is_q = bool(pol.quarantined_for_solver[ki])
+            if int(pol.o24_idx[ki]) != O24_IDX_IDENTITY or is_q:
                 post_fault_mask |= 1 << ki
+            if is_q:
+                post_quarantined_mask |= 1 << ki
+            if (pol_eval & (1 << ki)) != 0:
+                post_evaluated_mask |= 1 << ki
 
         return Stage0To2Output(
             active_slots=active_slots,
@@ -5045,6 +5160,8 @@ def run_stages_0_to_2(
             coresets=coresets,
             s1_init=s1_init,
             proc=proc,
+            post_quarantined_mask=post_quarantined_mask,
+            post_evaluated_mask=post_evaluated_mask,
         )
     finally:
         if release_proc and proc is not None:

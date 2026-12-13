@@ -416,6 +416,9 @@ class SolveOutcome:
     armsSolved: bool = False
     armRmsCm: float = 0.0
     squatBendFrames: int = 0
+    accelPolarityO24Idx: Optional[np.ndarray] = None
+    accelPolarityFaultMask: int = 0
+    accelPolarityEvaluatedMask: int = 0
 
     @property
     def stand_locked(self) -> bool: return self.standLocked
@@ -443,6 +446,12 @@ class SolveOutcome:
     def foot_outcomes(self) -> Optional[Dict[TrackerPosition, FootMountOutcome]]: return self.footOutcomes
     @property
     def accel_polarity_quarantined_mask(self) -> int: return self.accelPolarityQuarantinedMask
+    @property
+    def accel_polarity_o24_idx(self) -> Optional[np.ndarray]: return self.accelPolarityO24Idx
+    @property
+    def accel_polarity_fault_mask(self) -> int: return self.accelPolarityFaultMask
+    @property
+    def accel_polarity_evaluated_mask(self) -> int: return self.accelPolarityEvaluatedMask
     @property
     def mount_sigma_deg(self) -> Optional[np.ndarray]: return self.mountSigmaDeg
     @property
@@ -892,6 +901,13 @@ class ContinuousMountingCalibrator:
         t11 = cls.getSkeletonTrackers11(skeleton)
         world_yaw_stand = float(outcome.hmdYawStandRad)
         ref_stand = yaw_q(world_yaw_stand)
+        pt, head = skeleton.pos_trackers, skeleton.head_tracker
+        hq = head.get_adjusted_rot() if (head is not None and head.send_data and head.has_rot) else None
+        head_now_ref = (
+            yaw_q(hmd_yaw_rad(hq[0], hq[1], hq[2], hq[3]))
+            if (hq is not None and is_finite_quat(hq[0], hq[1], hq[2], hq[3], 1e-24))
+            else ref_stand
+        )
         actually_applied = 0
         handled_mask = 0
         mounted_mask = [0]
@@ -929,7 +945,7 @@ class ContinuousMountingCalibrator:
                 mounted_mask[0] |= 1 << target_slot
                 actually_applied += 1
             elif (not bool(outcome.confident[c])) and tr.allow_reset and tr.needs_reset:
-                tr.reset_full(ref_stand)
+                tr.reset_full(head_now_ref)
 
         actually_applied += cls._apply_foot_mounting_to_trackers11(
             outcome,
@@ -945,16 +961,9 @@ class ContinuousMountingCalibrator:
             if tr is None or (not tr.send_data) or tr.is_external_6dof:
                 continue
             if tr.allow_reset and tr.needs_reset:
-                tr.reset_full(ref_stand)
+                tr.reset_full(head_now_ref)
 
         if actually_applied > 0:
-            pt, head = skeleton.pos_trackers, skeleton.head_tracker
-            hq = head.get_adjusted_rot() if (head is not None and head.send_data and head.has_rot) else None
-            head_now_ref = (
-                yaw_q(hmd_yaw_rad(hq[0], hq[1], hq[2], hq[3]))
-                if (hq is not None and is_finite_quat(hq[0], hq[1], hq[2], hq[3], 1e-24))
-                else ref_stand
-            )
             lf_solved = (mounted_mask[0] & (1 << SLOT_L_FOOT)) != 0
             rf_solved = (mounted_mask[0] & (1 << SLOT_R_FOOT)) != 0
             for solved_f, foot, shin in ((lf_solved, pt[11], pt[9]), (rf_solved, pt[12], pt[10])):
@@ -1435,6 +1444,9 @@ class ContinuousMountingCalibrator:
             armsSolved=bool(res.arms_solved),
             armRmsCm=float(res.arm_rms_cm),
             squatBendFrames=int(res.squat_bend_frames),
+            accelPolarityO24Idx=np.array(res.accel_polarity_o24_idx[: cls.MAX_SLOTS], dtype=np.int32, copy=True),
+            accelPolarityFaultMask=int(getattr(res, "accel_polarity_fault_mask", 0)),
+            accelPolarityEvaluatedMask=int(getattr(res, "accel_polarity_evaluated_mask", 0)),
         )
 
     @staticmethod
@@ -1668,9 +1680,11 @@ class ContinuousMountingCalibrator:
         self._last_res: Optional[MountingResult] = None
         self._last_out: Optional[SolveOutcome] = None
         self._last_canon_out: Optional[SolveOutcome] = None
+        self._last_apply_did_swap: bool = False
 
     state = property(lambda self: self._state)
     lastResult = property(lambda self: self._last_res)
+    lastApplyDidSwap = last_apply_did_swap = property(lambda self: self._last_apply_did_swap)
     bufferedFrameCount = property(lambda self: int(self._cap.count) + self._st_cnt)
     isActive = is_active = property(lambda self: self._state != State.IDLE)
 
@@ -1855,7 +1869,7 @@ class ContinuousMountingCalibrator:
                 if tr is not None and tr.send_data and (tr.allow_mounting or tr.is_external_6dof):
                     is_opt = bool(tr.is_external_6dof)
                     is_imu_s = (not is_opt) and _is_physical_body_imu_base(tr)
-                    has_acc_s = is_imu_s and bool(tr.is_imu) and bool(tr.has_acc) and bool(tr.accel_polarity_trusted)
+                    has_acc_s = is_imu_s and bool(tr.is_imu) and bool(tr.has_acc)
                     mask |= 1 << k
                     self._conn[k] = True
                     self._arms[k] = tr.arms_reset_mode
@@ -1868,7 +1882,7 @@ class ContinuousMountingCalibrator:
                         fmask |= 1 << k
                     q11[k] = tr.raw_rot
                     if has_acc_s:
-                        tr.get_reference_adjusted_accel(a11[k])
+                        tr.get_reference_adjusted_accel(a11[k], apply_polarity=False)
 
             def _pack_hand(ht: Any, attr: str) -> tuple[int, np.ndarray, np.ndarray]:
                 if ht is not None and getattr(ht, "has_pos", False) and getattr(ht, "send_data", False):
@@ -2610,6 +2624,7 @@ class ContinuousMountingCalibrator:
             did_swap = False
             if applySwaps and out.swapCandidates:
                 did_swap = self.applyCanonicalRolePermutationToSkeleton(skeleton, out.rawSlotForCanonical)
+            self._last_apply_did_swap = did_swap
             self.applyOutcomeToSkeleton(out, skeleton, "ContinuousAutoMount", rolesSwappedToCanonical=did_swap)
             warm_start = (
                 out.solvedStrapWarmStart
@@ -2675,7 +2690,9 @@ class ContinuousMountingCalibrator:
                 canon.rawSlotForCanonical,
             )
             if not did_swap:
+                self._last_apply_did_swap = False
                 return None
+            self._last_apply_did_swap = True
             self.applyOutcomeToSkeleton(canon, skeleton, "ContinuousAutoMount", rolesSwappedToCanonical=True)
             warm_start = canon.solvedStrapWarmStart
             self._merge_otpe_warm_start(trackerPositionEstimator, skeleton, canon, warm_start, True)

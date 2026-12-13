@@ -227,8 +227,8 @@ class IkSkeletonCaptureHelper:
             if tr is None or not _is_live(tr) or not getattr(tr, "has_rot", False):
                 continue
             qr, is_opt = tr.raw_rot, bool(getattr(tr, "is_external_6dof", False))
-            has_acc = (not is_opt) and getattr(tr, "is_imu", False) and getattr(tr, "has_acc", False) and getattr(tr, "accel_polarity_trusted", True)
-            acc = (tr.get_reference_adjusted_accel(a3) if hasattr(tr, "get_reference_adjusted_accel") else tr.acc) if has_acc else None
+            has_acc = (not is_opt) and getattr(tr, "is_imu", False) and getattr(tr, "has_acc", False)
+            acc = (tr.get_reference_adjusted_accel(a3, apply_polarity=False) if hasattr(tr, "get_reference_adjusted_accel") else tr.acc) if has_acc else None
             if require_finite and (not is_finite_quat(qr[0], qr[1], qr[2], qr[3], 1e-24) or (acc is not None and not is_finite_xyz(acc[0], acc[1], acc[2]))):
                 continue
             max_age = self.STALE_IMU_NS if is_opt else max(self.STALE_IMU_NS, int(math.trunc(tr.hard_packet_age_ms() * 1_000_000.0)))

@@ -519,9 +519,12 @@ def test_role_swap_without_mounting_resets_estimator_state(tmp_path: Path) -> No
 
 
 def test_automount_user1_quarantined_hip_does_not_keep_stale_otpe_strap() -> None:
-    """Fix #2B end-to-end: Auto-Mount on real user1 (HIP R_z(180)) never preserves stale OTPE HIP straps."""
+    """Fix #2B end-to-end: proper Rz180 HIP auto-compensates cleanly; improper -Rz180 (det=-1) quarantines and drops stale OTPE HIP straps."""
     if not USER1_054027.is_file():
         pytest.skip(f"Missing real capture: {USER1_054027}")
+    import dataclasses
+    from shark_py.shark import ik_math
+
     cap = fx.load_real_capture_slice(USER1_054027, 125.0, 189.0, k_slots=9, use_cache=False)
     t0 = float(cap.t_sec[0])
 
@@ -543,10 +546,37 @@ def test_automount_user1_quarantined_hip_does_not_keep_stale_otpe_strap() -> Non
         mcal.tickFromSkeleton(rig.skel, nowNs=ns)
     out = mcal.stopAndApply(rig.skel, otpe, applySwaps=False)
     assert out.valid
-    assert (out.accelPolarityQuarantinedMask & (1 << SLOT_HIP)) != 0
+    # Real user1 054027 has proper Rz180 on HIP: Stage 0B auto-compensates it cleanly
+    # (faultMask set, quarantinedMask = 0) and exposes O24_IDX_RZ180 for live polarity handoff.
+    assert (out.accelPolarityFaultMask & (1 << SLOT_HIP)) != 0
+    assert out.accelPolarityO24Idx is not None and int(out.accelPolarityO24Idx[SLOT_HIP]) == ik_math.O24_IDX_RZ180
+    assert (out.accelPolarityQuarantinedMask & (1 << SLOT_HIP)) == 0
+
+    # Verify truly unresolvable/improper (det = -1) HIP accel IS quarantined and does NOT keep stale OTPE strap
+    a_imp = cap.a_raw.copy()
+    a_imp[:, SLOT_HIP, :] = -a_imp[:, SLOT_HIP, :]
+    cap_imp = dataclasses.replace(cap, a_raw=a_imp)
+
+    rig_imp = create_calib_rig(raw_default_offsets(), include_hands=False, hands_have_rot=False, assigned_imus=True)
+    otpe_imp = OnlineTrackerPositionEstimator()
+    otpe_imp.set_active_topology(False, False, False)
+    otpe_imp.set_nominal_priors_from_skeleton(rig_imp.skel)
+    otpe_imp.load_warm_start_per_edge_guarded({"HIP->L_TH": stale_hip_u.tolist()})
+    otpe_imp.capture_current_mount_rot_fix(rig_imp.skel)
+    assert otpe_imp.is_edge_warm_trusted(2) or otpe_imp.is_edge_green(2)
+
+    mcal_imp = ContinuousMountingCalibrator()
+    mcal_imp.start(nowNs=1_000_000_000)
+    for i in range(0, cap_imp.n_frames, 2):
+        ns = int(1_000_000_000 + (float(cap_imp.t_sec[i]) - t0) * 1e9)
+        _feed_6t_rig_frame(rig_imp, cap_imp, i, S0_BASE, ns)
+        mcal_imp.tickFromSkeleton(rig_imp.skel, nowNs=ns)
+    out_imp = mcal_imp.stopAndApply(rig_imp.skel, otpe_imp, applySwaps=False)
+    assert out_imp.valid
+    assert (out_imp.accelPolarityQuarantinedMask & (1 << SLOT_HIP)) != 0
     # HIP->L_TH (edge 2) touches quarantined HIP, so stale strap MUST NOT be preserved!
-    assert not otpe.is_edge_warm_trusted(2)
-    assert not otpe.is_edge_green(2)
+    assert not otpe_imp.is_edge_warm_trusted(2)
+    assert not otpe_imp.is_edge_green(2)
 
 
 def test_first_time_setup_apply_excludes_moved_and_newly_assigned_otpe_edges() -> None:

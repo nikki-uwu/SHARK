@@ -273,7 +273,7 @@ def test_r8_arm_prior_kernel_enforces_pseudo_huber_under_default_config() -> Non
         slot_is_imu=is_imu,
         slot_has_accel=has_acc,
         quarantined=quar,
-        fault_detected_mask=0,
+        quarantined_mask=0,
         dur_sec=dur_sec,
         t_start_sec=0.0,
         t_end_sec=dur_sec,
@@ -347,7 +347,7 @@ def test_r8_arm_prior_kernel_enforces_pseudo_huber_under_default_config() -> Non
         slot_is_imu=is_imu,
         slot_has_accel=has_acc,
         quarantined=quar,
-        fault_detected_mask=0,
+        quarantined_mask=0,
         dur_sec=dur_sec,
         t_start_sec=0.0,
         t_end_sec=dur_sec,
@@ -380,7 +380,7 @@ def test_r8_arm_prior_kernel_enforces_pseudo_huber_under_default_config() -> Non
         slot_is_imu=is_imu,
         slot_has_accel=has_acc,
         quarantined=quar,
-        fault_detected_mask=0,
+        quarantined_mask=0,
         dur_sec=dur_sec,
         t_start_sec=0.0,
         t_end_sec=dur_sec,
@@ -504,7 +504,7 @@ def test_short_capture_disables_arm_drift_and_scales_bounds_by_duration() -> Non
         slot_is_imu=is_imu,
         slot_has_accel=has_acc,
         quarantined=quar,
-        fault_detected_mask=0,
+        quarantined_mask=0,
         dur_sec=36.0,
         t_start_sec=0.0,
         t_end_sec=36.0,
@@ -633,8 +633,8 @@ def test_end_drift_sanity_clamp_and_apply_outcome_guard() -> None:
 
 def test_spliced_capture_exempts_continuous_drift_clamp_and_preserves_solve_result_schema() -> None:
     """Verify has_splice_breaks=True bypasses < 60 s arm suppression and rate clamping while sanitizing NaN/Inf/DRIFT_BOUND_RAD."""
-    # SolveResult must retain its exact 57-field schema contract
-    assert len(dataclasses.fields(SolveResult)) == 57
+    # SolveResult must retain its exact 59-field schema contract
+    assert len(dataclasses.fields(SolveResult)) == 59
 
     # Direct clampEndDriftRad checks with hasSpliceBreaks=True
     d30 = -30.0 * DEG_TO_RAD

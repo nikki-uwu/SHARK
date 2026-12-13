@@ -1552,18 +1552,20 @@ def test_ucst_03_stage0_o24_sparse_peeling_no_neighbor_contagion() -> None:
     assert res_hip.solved
     assert int(res_hip.accel_polarity_o24_idx[SLOT_HIP]) == ik_math.O24_IDX_RZ180
     assert int(res_hip.accel_polarity_o24_idx[SLOT_WAIST]) == ik_math.O24_IDX_IDENTITY
-    assert int(res_hip.accel_polarity_quarantined_mask) == (1 << SLOT_HIP)
+    assert int(res_hip.accel_polarity_fault_mask) == (1 << SLOT_HIP)
+    assert int(res_hip.accel_polarity_quarantined_mask) == 0
     assert len(res_hip.accel_polarity_faults) == 1
     assert res_hip.accel_polarity_faults[0].label == "Rz180"
-    if res_hip.strap_warm_start is not None:
-        for edge_k in ("HIP->WAIST", "HIP->L_TH", "HIP->R_TH"):
-            assert edge_k not in res_hip.strap_warm_start
+    assert res_hip.strap_warm_start is not None
+    for edge_k in ("HIP->WAIST", "HIP->L_TH", "HIP->R_TH"):
+        assert edge_k in res_hip.strap_warm_start
 
     res_dual: SolveResult = outs[1]["res"]
     assert int(res_dual.accel_polarity_o24_idx[SLOT_HIP]) == ik_math.O24_IDX_RZ180
     assert int(res_dual.accel_polarity_o24_idx[SLOT_L_TH]) == ik_math.O24_IDX_RZ180
     assert int(res_dual.accel_polarity_o24_idx[SLOT_WAIST]) == ik_math.O24_IDX_IDENTITY
-    assert int(res_dual.accel_polarity_quarantined_mask) == ((1 << SLOT_HIP) | (1 << SLOT_L_TH))
+    assert int(res_dual.accel_polarity_fault_mask) == ((1 << SLOT_HIP) | (1 << SLOT_L_TH))
+    assert int(res_dual.accel_polarity_quarantined_mask) == 0
 
 
 def test_ucst_04_stage1_role_swap_recovery_and_static_zero_fp() -> None:
@@ -2989,7 +2991,8 @@ def test_cmct_22_wave3_real_capture_so3_polarity_and_cross_region_swap() -> None
         assert len(sr.accel_polarity_faults) == 1
         assert sr.accel_polarity_faults[0].slot == SLOT_HIP
         assert sr.accel_polarity_faults[0].o24_index == ik_math.O24_IDX_RZ180
-        assert int(sr.accel_polarity_quarantined_mask) == (1 << SLOT_HIP)
+        assert int(sr.accel_polarity_fault_mask) == (1 << SLOT_HIP)
+        assert int(sr.accel_polarity_quarantined_mask) == 0
 
 
 def test_cmct_23_wave3_eight_tracker_feet_and_mixed_optical_safety() -> None:
@@ -3770,13 +3773,14 @@ def test_ppct_19_wave3_real_capture_cross_region_scramble_so3_and_polarity_fault
         assert len(sr.accel_polarity_faults) == 1
         assert sr.accel_polarity_faults[0].slot == SLOT_HIP
         assert sr.accel_polarity_faults[0].o24_index == ik_math.O24_IDX_RZ180
-        assert int(sr.accel_polarity_quarantined_mask) == (1 << SLOT_HIP)
+        assert int(sr.accel_polarity_fault_mask) == (1 << SLOT_HIP)
+        assert int(sr.accel_polarity_quarantined_mask) == 0
         ws = sr.strap_warm_start
         assert ws is not None
-        for nm in hip_edge_names:
-            assert nm not in ws, f"{lbl}: quarantined HIP edge {nm} leaked into warm-start"
         for nm in healthy_edge_names:
             assert nm in ws, f"{lbl}: healthy edge {nm} missing from warm-start"
+        for nm in ("HIP->WAIST", "HIP->L_TH", "HIP->R_TH"):
+            assert nm in ws, f"{lbl}: auto-compensated HIP edge {nm} missing from warm-start"
         for can_s in range(9):
             r_s = raw_for_phys[can_s]
             r_eff = r_rand[r_s] @ sr.r_sensor_to_bone[can_s].reshape(3, 3)
@@ -3883,11 +3887,11 @@ def test_multiuser_user1_o24_rz180_hip_detection_and_clean_stature() -> None:
         assert 145.0 <= eye_cm <= 190.0, f"{sid} eye={eye_cm:.2f} cm out of clean stature range"
         if int(res.accel_polarity_o24_idx[SLOT_HIP]) == ik_math.O24_IDX_RZ180:
             hip_rz180_detected += 1
-            assert (int(res.accel_polarity_quarantined_mask) & (1 << SLOT_HIP)) != 0
+            assert (int(res.accel_polarity_fault_mask) & (1 << SLOT_HIP)) != 0
             assert int(res.accel_polarity_o24_idx[SLOT_CHEST]) == ik_math.O24_IDX_IDENTITY, (
                 f"{sid}: CHEST contagion on HIP Rz180"
             )
-            if res.strap_warm_start is not None:
+            if (int(res.accel_polarity_quarantined_mask) & (1 << SLOT_HIP)) != 0 and res.strap_warm_start is not None:
                 assert "HIP->CHEST" not in res.strap_warm_start
                 assert "HIP->WAIST" not in res.strap_warm_start
         if sid == "user1_054027_01":

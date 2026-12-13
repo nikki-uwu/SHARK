@@ -503,7 +503,7 @@ def test_ksta_bounds_preserved_when_drift_active() -> None:
             lb, ub = _build_box_bounds(
                 layout=layout,
                 quarantined=quarantined,
-                fault_detected_mask=0,
+                quarantined_mask=0,
                 y_floor_hint=0.0,
                 y_ref_kin=0.0,
                 has_splice_breaks=splice_breaks,

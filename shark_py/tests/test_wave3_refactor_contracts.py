@@ -8,7 +8,7 @@ Verifies:
 2. Quaternion order converters `xyzw_to_wxyz` / `wxyz_to_xyzw` and validation errors.
 3. Shared helpers `is_live_stand_lock`, `active_tree_edges`, `compute_stance_episodes`,
    and `Stage0To2Output` identity across `calib_unified_types` and `calib_unified_s012`.
-4. Full 57-field `SolveResult` schema (exact field names, count, dtypes, shapes, and
+4. Full 59-field `SolveResult` schema (exact field names, count, dtypes, shapes, and
    OTPE `ALL_EDGES` keys) on a synthetic capture (Plan Sec 1.3 & R11).
 
 Pure ASCII.
@@ -399,7 +399,7 @@ def test_shared_contract_helpers() -> None:
 
 
 # ---------------------------------------------------------------------------
-# SolveResult 57-field schema contract (Plan Sec 1.3 & R11)
+# SolveResult 59-field schema contract (Plan Sec 1.3 & R11)
 # ---------------------------------------------------------------------------
 
 
@@ -462,9 +462,11 @@ def test_solve_result_schema() -> None:
         "lm_iterations",
         "raw_floor_offset_m",
         "raw_slot_for_canonical",
+        "accel_polarity_fault_mask",
+        "accel_polarity_evaluated_mask",
     )
     actual_fields = tuple(f.name for f in dataclasses.fields(SolveResult))
-    assert len(expected_fields) == 57
+    assert len(expected_fields) == 59
     assert actual_fields == expected_fields
 
     syn = fx.generate_ucst_synthetic_capture(seed=101, y_floor_m=0.0, mount_mode="haar", yaw_drift_deg=20.0)
@@ -754,7 +756,7 @@ def test_pr_fix3_map_camelcase_pacer_and_nonfinite_bone_sanitization() -> None:
         slot_is_imu=s012.slot_is_imu,
         slot_has_accel=s012.slot_has_accel,
         quarantined=s012.pol.quarantined_for_solver,
-        fault_detected_mask=s012.post_fault_mask,
+        quarantined_mask=s012.post_quarantined_mask,
         dur_sec=s012.dur_sec,
         t_start_sec=s012.t_start_sec,
         t_end_sec=s012.t_end_sec,

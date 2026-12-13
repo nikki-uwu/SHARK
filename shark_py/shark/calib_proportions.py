@@ -135,6 +135,9 @@ class CalibrationProposal:
     strapVerifiedMask: int = 0
     strapShiftedMask: int = 0
     strapFitReport: Any = None
+    accelPolarityO24Idx: Optional[np.ndarray] = None
+    accelPolarityFaultMask: int = 0
+    accelPolarityEvaluatedMask: int = 0
 
     @property
     def hmd_height_cm(self) -> float: return self.hmdHeightCm
@@ -444,6 +447,8 @@ class PhysicsProportionsCalibrator:
         self._lastCanonicalStrapWarmStart: Optional[Dict[str, np.ndarray]] = None
         self._lastCanonicalStrapGamma: Optional[np.ndarray] = None
         self._lastRawSlotForCanonical: np.ndarray = np.arange(self.MAX_SLOTS, dtype=np.int32)
+        self.lastAppliedRolesSwapped: bool = False
+        self.last_applied_roles_swapped: bool = False
 
         self.startNs: int = 0
         self.liveHeadTurnFrames: int = 0
@@ -577,7 +582,7 @@ class PhysicsProportionsCalibrator:
                         self.armsResetModes[k] = getattr(tr, "arms_reset_mode", ArmsResetModes.BACK)
                         is_opt = bool(getattr(tr, "is_external_6dof", False))
                         is_imu_s = (not is_opt) and _is_physical_body_imu_base(tr)
-                        has_acc_s = is_imu_s and _is_physical_imu_with_accel(tr) and bool(getattr(tr, "accel_polarity_trusted", True))
+                        has_acc_s = is_imu_s and _is_physical_imu_with_accel(tr)
                         self.slotIsImuFlags[k] = is_imu_s
                         self.slotHasAccelFlags[k] = has_acc_s
                         self.slotAllowMountingFlags[k] = bool(getattr(tr, "allow_mounting", True)) and (not is_opt)
@@ -1199,6 +1204,9 @@ class PhysicsProportionsCalibrator:
                 strapVerifiedMask=int(fit_report.verified_mask),
                 strapShiftedMask=int(fit_report.shifted_mask),
                 strapFitReport=fit_report,
+                accelPolarityO24Idx=np.array(res.accel_polarity_o24_idx[: self.MAX_SLOTS], dtype=np.int32, copy=True),
+                accelPolarityFaultMask=int(getattr(res, "accel_polarity_fault_mask", 0)),
+                accelPolarityEvaluatedMask=int(getattr(res, "accel_polarity_evaluated_mask", 0)),
             )
 
             bone_gamma_map = {self.BONE_KEYS_13[j]: float(res.bone_gamma[j]) for j in range(NUM_BONES)}
@@ -1278,6 +1286,9 @@ class PhysicsProportionsCalibrator:
                 strapVerifiedMask=int(fit_report.verified_mask),
                 strapShiftedMask=int(fit_report.shifted_mask),
                 strapFitReport=fit_report,
+                accelPolarityO24Idx=np.array(res.accel_polarity_o24_idx[: self.MAX_SLOTS], dtype=np.int32, copy=True),
+                accelPolarityFaultMask=int(getattr(res, "accel_polarity_fault_mask", 0)),
+                accelPolarityEvaluatedMask=int(getattr(res, "accel_polarity_evaluated_mask", 0)),
             )
             self._pendingMountingOutcome = mount_outcome
             self._lastMountOutcomeForMerge = mount_outcome
@@ -1368,6 +1379,39 @@ class PhysicsProportionsCalibrator:
 
     get_last_accel_polarity_quarantined_mask = getLastAccelPolarityQuarantinedMask
 
+    def getLastAccelPolarityO24Idx(self) -> Optional[np.ndarray]:
+        with self._lock:
+            arr = (
+                getattr(self._pendingMountingOutcome, "accelPolarityO24Idx", None)
+                if self._pendingMountingOutcome is not None
+                else None
+            )
+            if arr is None and self.lastProposal is not None:
+                arr = getattr(self.lastProposal, "accelPolarityO24Idx", None)
+            return None if arr is None else np.array(arr, dtype=np.int32, copy=True)
+
+    get_last_accel_polarity_o24_idx = getLastAccelPolarityO24Idx
+
+    def getLastAccelPolarityFaultMask(self) -> int:
+        with self._lock:
+            if self._pendingMountingOutcome is not None:
+                return int(getattr(self._pendingMountingOutcome, "accelPolarityFaultMask", 0))
+            if self.lastProposal is not None:
+                return int(getattr(self.lastProposal, "accelPolarityFaultMask", 0))
+            return 0
+
+    get_last_accel_polarity_fault_mask = getLastAccelPolarityFaultMask
+
+    def getLastAccelPolarityEvaluatedMask(self) -> int:
+        with self._lock:
+            if self._pendingMountingOutcome is not None:
+                return int(getattr(self._pendingMountingOutcome, "accelPolarityEvaluatedMask", 0))
+            if self.lastProposal is not None:
+                return int(getattr(self.lastProposal, "accelPolarityEvaluatedMask", 0))
+            return 0
+
+    get_last_accel_polarity_evaluated_mask = getLastAccelPolarityEvaluatedMask
+
     def getLastMountingOutcomeForMerge(self) -> Any:
         with self._lock:
             return self._lastMountOutcomeForMerge
@@ -1426,6 +1470,8 @@ class PhysicsProportionsCalibrator:
                         defaultApplySwaps=False,
                     )
                     self.lastProposal = updated_prop
+            self.lastAppliedRolesSwapped = eff_swapped
+            self.last_applied_roles_swapped = eff_swapped
 
             if (not eff_swapped) and updated_prop.solvedStrapWarmStart is not None:
                 from shark_py.shark.calib_mounting import ContinuousMountingCalibrator

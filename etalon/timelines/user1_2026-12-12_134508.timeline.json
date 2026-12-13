@@ -1,0 +1,185 @@
+{
+  "schema_version": 2,
+  "recording": "user1_2026-12-12_134508.slimebin",
+  "user": "user1",
+  "topology": "6T",
+  "duration_s": 91.222925,
+  "n_frames": 16996,
+  "effective_hz": 186.313,
+  "dropped_frames": 0,
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "narration_file": null,
+  "parent_capture": "user1_2026-12-12_134508",
+  "parent_time_range_s": [
+    0.0,
+    91.222925
+  ],
+  "hardware_profile": {
+    "imuChip": "BNO085",
+    "connection": "WiFi_UDP",
+    "hmdModel": "Quest Pro",
+    "osFamily": "Linux",
+    "protocolVersionNote": "Custom proto-18 HIP tracker (trackerNum=0) emits exact Rz180 (diag(-1,-1,+1)) accel inversion relative to quaternion; custom proto-16 L_SH/R_SH and HIP PCBs are worn with +Z facing inward (-Z outward).",
+    "uniqueImuHzRange": [
+      80.8,
+      96.7
+    ],
+    "hostEffectiveHz": 186.313,
+    "polarityFaults": {
+      "HIP": "Rz180"
+    },
+    "inwardPcbSlots": [
+      "HIP",
+      "L_SH",
+      "R_SH"
+    ],
+    "physicalPlacement": {
+      "HIP": "back of pelvis (+Z ~13 cm), mounted 90 deg sideways (tilt 93.1 deg), inward +Z PCB (-Z outward)",
+      "CHEST": "front chest (-Z ~9.9 cm), upright, outward +Z PCB (Official 0.4.0)",
+      "L_TH": "front-outer left thigh (~7.3 cm), upright, outward +Z PCB (Official 0.4.0)",
+      "R_TH": "front-outer right thigh (~7.5 cm), upright, outward +Z PCB (Official 0.4.0); slips 12.2 deg at 25-30 s",
+      "L_SH": "outer-back left ankle (~2.8 cm), upright, inward +Z PCB (-Z outward, Custom 0.3.3)",
+      "R_SH": "outer-back right ankle (~4.0 cm), upright, inward +Z PCB (-Z outward, Custom 0.3.3)"
+    }
+  },
+  "resets": [],
+  "artifact_windows": [
+    {
+      "id": "hip_rz180_bad_hardware_accel",
+      "t0_s": 0.0,
+      "t1_s": 91.223,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_recognition",
+      "kind": "accel_polarity_rz180",
+      "notes": "Bad-hardware flipped-accel test capture: custom proto-18 HIP tracker emits exact Rz180 (diag(-1,-1,+1), det=+1, R^2 -1.375 -> +0.725 vs CHEST) throughout the entire capture. Calibration Stage 0B detects and auto-compensates HIP=Rz180 (IkMath idx 3 -> IkDefaults idx 2), keeps all 5/5 6T straps (E8, E2, E3, E4, E5), and seeds live TrackerAccelPolarityMonitor."
+    },
+    {
+      "id": "r_th_first_squat_strap_slip",
+      "t0_s": 25.005,
+      "t1_s": 30.0,
+      "slots": [
+        "R_TH"
+      ],
+      "policy": "score_rejection",
+      "kind": "physical_strap_slip",
+      "notes": "Genuine physical R_TH strap slip of 10.8-13.6 deg (gravity-in-PCB shifts 12.2-12.4 deg post-squat; bone pitch -11.8 deg, roll -3.8 deg) during the first deep squat."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "calib_standlock_anchor",
+      "t0_s": 0.0,
+      "t1_s": 5.002,
+      "kind": "stand_anchor",
+      "slots": [
+        "HIP",
+        "CHEST",
+        "L_TH",
+        "R_TH",
+        "L_SH",
+        "R_SH"
+      ],
+      "notes": "Calm upright StandLock window (hmdY 1.628 m, anchor t0=3.475 s)."
+    },
+    {
+      "id": "calib_active_motion_all_joints",
+      "t0_s": 25.005,
+      "t1_s": 89.1,
+      "kind": "calibration_excitation",
+      "slots": [
+        "HIP",
+        "CHEST",
+        "L_TH",
+        "R_TH",
+        "L_SH",
+        "R_SH"
+      ],
+      "notes": "Deep squats, deep forward bends, upright hip circles, and room walking with turns locking all 6 mounts and all 5 6T strap edges once HIP Rz180 is compensated."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S01",
+      "t0_s": 0.0,
+      "t1_s": 5.002,
+      "label": "Initial calm upright StandLock window",
+      "activity": "quiet_standing",
+      "etalon_category": "quiet_standing",
+      "posture": "standing",
+      "notes": "Calm upright standing (hmdY mean 1.628 m); StandLock anchor selected at t0=3.475 s."
+    },
+    {
+      "id": "S02",
+      "t0_s": 5.002,
+      "t1_s": 25.005,
+      "label": "Standing head nods and left-right shakes",
+      "activity": "standing_turns",
+      "etalon_category": "rapid_head_turns",
+      "posture": "standing",
+      "notes": "Head-neck calibration nods/shakes with stationary body; all 6 trackers stable within <= 2.2 deg."
+    },
+    {
+      "id": "S03",
+      "t0_s": 25.005,
+      "t1_s": 35.004,
+      "label": "Deep squats with physical R_TH strap slip (25-30 s)",
+      "activity": "squat_crouch",
+      "etalon_category": "crouch",
+      "posture": "crouching",
+      "notes": "Deep squats (hmdY down to 0.930 m). Genuine R_TH physical strap slip of 12.2-12.4 deg occurs during first squat (25-30 s)."
+    },
+    {
+      "id": "S04",
+      "t0_s": 35.004,
+      "t1_s": 48.004,
+      "label": "Very deep forward bends and crouches",
+      "activity": "squat_crouch",
+      "etalon_category": "crouch",
+      "posture": "crouching",
+      "notes": "Deep forward bends/crouches down to hmdY=0.539 m (chest 96 deg, hip 50 deg, thighs 56-61 deg)."
+    },
+    {
+      "id": "S05",
+      "t0_s": 48.004,
+      "t1_s": 60.001,
+      "label": "Upright hip circles and sway",
+      "activity": "standing_active",
+      "etalon_category": "standing_weight_shift",
+      "posture": "standing",
+      "notes": "Upright hip circles and sway exciting torso and upper-leg lever arms."
+    },
+    {
+      "id": "S06",
+      "t0_s": 60.001,
+      "t1_s": 71.501,
+      "label": "Long calm upright standing pause",
+      "activity": "quiet_standing",
+      "etalon_category": "quiet_standing",
+      "posture": "standing",
+      "notes": "Calm upright pause (hmdY mean 1.629 m); confirms persistent 12.2-12.4 deg R_TH strap slip."
+    },
+    {
+      "id": "S07",
+      "t0_s": 71.501,
+      "t1_s": 89.1,
+      "label": "Active room walking with turns",
+      "activity": "walking_turns",
+      "etalon_category": "walking",
+      "posture": "standing",
+      "notes": "Active room walking with 158-209 deg turns (4.78 m path, leg accel 2.15 m/s^2 RMS); drives 5/5 6T strap convergence once HIP Rz180 is compensated."
+    },
+    {
+      "id": "S08",
+      "t0_s": 89.1,
+      "t1_s": 91.223,
+      "label": "Calm upright end before stop",
+      "activity": "quiet_standing",
+      "etalon_category": "quiet_standing",
+      "posture": "standing",
+      "notes": "Calm upright finish before stopping First-Time Setup capture."
+    }
+  ]
+}

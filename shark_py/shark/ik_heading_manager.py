@@ -25,6 +25,12 @@ from shark_py.shark.front_end_signal_bus import (
     make_front_end_bus_state as _make_feb_state,
 )
 from shark_py.shark.ik_capture_buffer import resolve_controller_tracker
+from shark_py.shark.ik_math import (
+    IKDEFAULTS_O24_TO_IKMATH_O24,
+    IKMATH_O24_TO_IKDEFAULTS_O24,
+    ik_defaults_o24_to_ik_math_o24,
+    ik_math_o24_to_ik_defaults_o24,
+)
 from shark_py.shark.posture_and_standing import (
     PostureAndStandingState,
     PostureState,
@@ -75,6 +81,10 @@ class IkDefaults:
     POST_SIT_BURST_SLEW_DEG_PER_S, POST_SIT_RESCUE_WINDOW_S, POST_SIT_BURST_WINDOW_S = 1.5, 60.0, 45.0
     POST_SIT_MIN_INFO, POST_SIT_MIN_DRIFT_DEG, SUSTAINED_NON_UPRIGHT_MIN_S, MHE_GAIN = 450.0, 15.0, 30.0, 0.12
     O24_COUNT, O24_IDENTITY, O24_RZ_90, O24_RZ_180, O24_RZ_270, O24_PERM, O24_SIGN = O24_COUNT, 0, 1, 2, 3, O24_PERM, O24_SIGN
+    IKMATH_O24_TO_IKDEFAULTS_O24 = IKMATH_O24_TO_IKDEFAULTS_O24
+    IKDEFAULTS_O24_TO_IKMATH_O24 = IKDEFAULTS_O24_TO_IKMATH_O24
+    ik_math_o24_to_ik_defaults_o24 = ikMathO24ToIkDefaultsO24 = staticmethod(ik_math_o24_to_ik_defaults_o24)
+    ik_defaults_o24_to_ik_math_o24 = ikDefaultsO24ToIkMathO24 = staticmethod(ik_defaults_o24_to_ik_math_o24)
     O24_LABELS = ("I", "Rz(+90)", "Rz(180)", "Rz(270)", "Rx(180)", "Ry(180)", "O24(+y,+z,+x)", "O24(+y,-z,-x)", "O24(-y,+z,-x)", "O24(-y,-z,+x)", "O24(+z,+x,+y)", "O24(+z,-x,-y)", "O24(-z,+x,-y)", "O24(-z,-x,+y)", "O24(+y,+x,-z)", "O24(-y,-x,-z)", "Rx(+90)", "Rx(270)", "O24(-x,+z,+y)", "O24(-x,-z,-y)", "Ry(+90)", "Ry(270)", "O24(+z,-y,+x)", "O24(-z,-y,-x)")
     apply_o24_vec3 = staticmethod(apply_o24_vec3)
     o24_label = o24Label = staticmethod(lambda op: IkDefaults.O24_LABELS[op] if 0 <= op < O24_COUNT else "I")
@@ -1013,6 +1023,52 @@ class IkHeadingManager:
             lc += int(use_l)
         return out, lc > 0
 
+    def _seed_calibrated_accel_polarity(
+        self,
+        o24_idx: Optional[np.ndarray],
+        quarantined_mask: int,
+        evaluated_mask: int,
+        raw_slot_for_canonical: Optional[np.ndarray],
+        roles_swapped: bool,
+    ) -> int:
+        if o24_idx is None or int(evaluated_mask) == 0:
+            return 0
+        from shark_py.shark.calib_mounting import ContinuousMountingCalibrator
+
+        skel_tr: list[Optional[Tracker]] = [None] * 11
+        ContinuousMountingCalibrator.fillSkeletonTrackers11(self.skeleton, skel_tr)
+        o24_arr = np.asarray(o24_idx, dtype=np.int32)
+        raw_map = None if raw_slot_for_canonical is None else np.asarray(raw_slot_for_canonical, dtype=np.int32)
+        n_c = min(int(o24_arr.size), len(skel_tr))
+        changed_mask = 0
+        eval_i = int(evaluated_mask)
+        quar_i = int(quarantined_mask)
+        for c in range(n_c):
+            bit = 1 << c
+            if (eval_i & bit) == 0:
+                continue
+            if roles_swapped or raw_map is None or c >= raw_map.size:
+                target_slot = c
+            else:
+                target_slot = int(raw_map[c])
+            if not (0 <= target_slot < len(skel_tr)):
+                continue
+            tr = skel_tr[target_slot]
+            if tr is None or (not IkDefaults.is_physical_imu_with_accel(tr)):
+                continue
+            quar_c = (quar_i & bit) != 0
+            ik_def_op = 0 if quar_c else ik_math_o24_to_ik_defaults_o24(int(o24_arr[c]))
+            prev_op = int(tr.accel_polarity_op)
+            prev_trusted = bool(tr.accel_polarity_trusted)
+            if target_slot < NUM_IMUS:
+                self.accel_polarity.seed_calibrated_polarity(target_slot, tr, ik_def_op, quarantined=quar_c)
+                if int(tr.accel_polarity_op) != prev_op or bool(tr.accel_polarity_trusted) != prev_trusted:
+                    changed_mask |= 1 << target_slot
+            else:
+                tr.accel_polarity_op = ik_def_op
+                tr.accel_polarity_trusted = not quar_c
+        return changed_mask
+
     def handle_proportions_action(self, action: str, apply_mounting: bool = True, apply_swaps: bool = False) -> IkStatusSnapshot:
         act = action.lower()
         if act == "start":
@@ -1050,9 +1106,12 @@ class IkHeadingManager:
             strap_gamma = self.proportions.get_last_solved_strap_gamma()
             raw_slot_map = self.proportions.get_last_raw_slot_for_canonical()
             q_mask = int(self.proportions.get_last_accel_polarity_quarantined_mask() or 0)
+            o24_idx = self.proportions.get_last_accel_polarity_o24_idx()
+            eval_mask = int(self.proportions.get_last_accel_polarity_evaluated_mask() or 0)
             had_mount = bool(prop.mountingAvailable) if prop is not None else False
             pre_slots = tuple(self.skeleton.imu_trackers) if do_swaps else None
             if self.proportions.apply_last_proposal(self.skeleton, applyMounting=apply_mounting, applySwaps=do_swaps):
+                did_swap = bool(getattr(self.proportions, "last_applied_roles_swapped", False))
                 self.otpe.set_nominal_priors_from_skeleton(self.skeleton)
                 self.bg_ref.setBoneOffsetsFromSkeleton(self.skeleton)
                 if apply_mounting and had_mount:
@@ -1060,7 +1119,7 @@ class IkHeadingManager:
                     if mnt_out is not None:
                         from shark_py.shark.calib_mounting import ContinuousMountingCalibrator
                         ContinuousMountingCalibrator.merge_otpe_warm_start_from_outcome(
-                            self.otpe, self.skeleton, mnt_out, warm_start, do_swaps,
+                            self.otpe, self.skeleton, mnt_out, warm_start, did_swap,
                             preserve_cold_warm_start=True,
                         )
                     elif (warm_start is not None and len(warm_start) > 0) or strap_gamma is not None:
@@ -1070,7 +1129,7 @@ class IkHeadingManager:
                                 from shark_py.shark.calib_mounting import ContinuousMountingCalibrator
                                 keep_mask = ContinuousMountingCalibrator.buildAllowKeepMask(
                                     raw_slot_map,
-                                    rolesSwappedToCanonical=do_swaps,
+                                    rolesSwappedToCanonical=did_swap,
                                     accelPolarityQuarantinedMask=q_mask,
                                 )
                             self.otpe.merge_warm_start_per_edge_guarded(
@@ -1080,16 +1139,21 @@ class IkHeadingManager:
                             self.otpe.load_warm_start_per_edge_guarded(warm_start)
                             self.otpe.capture_current_mount_rot_fix(self.skeleton)
                     self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=True, shark_calibrated=True)
+                    self._seed_calibrated_accel_polarity(o24_idx, q_mask, eval_mask, raw_slot_map, did_swap)
                     self.session_shift.mark_calibrated_this_session()
-                elif do_swaps:
+                elif did_swap:
                     if pre_slots is not None:
                         post_slots = tuple(self.skeleton.imu_trackers)
                         for k in range(min(len(pre_slots), len(post_slots))):
                             if pre_slots[k] is not post_slots[k]:
                                 self.otpe.reset_edges_touching_slot(k)
                     self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=True, shark_calibrated=False)
+                    self._seed_calibrated_accel_polarity(o24_idx, q_mask, eval_mask, raw_slot_map, True)
                 else:
                     self.analytical_spine.reset()
+                    pol_changed_mask = self._seed_calibrated_accel_polarity(o24_idx, q_mask, eval_mask, raw_slot_map, False)
+                    if pol_changed_mask != 0:
+                        self._on_accel_polarity_changed(pol_changed_mask)
         elif act == "dismiss":
             self._update_cfg(lambda c: setattr(c, "proportionsPromptDismissed", True))
         return self.force_refresh_snapshot()
@@ -1109,6 +1173,13 @@ class IkHeadingManager:
                 res = self.mounting.stop_and_apply(self.skeleton, self.otpe, applySwaps=apply_swaps)
                 if getattr(res, "valid", False):
                     self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=False, shark_calibrated=True)
+                    self._seed_calibrated_accel_polarity(
+                        getattr(res, "accelPolarityO24Idx", None),
+                        int(getattr(res, "accelPolarityQuarantinedMask", 0)),
+                        int(getattr(res, "accelPolarityEvaluatedMask", 0)),
+                        getattr(res, "rawSlotForCanonical", None),
+                        bool(self.mounting.last_apply_did_swap),
+                    )
                     self.session_shift.mark_calibrated_this_session()
                     ok = True
             finally:
@@ -1120,6 +1191,13 @@ class IkHeadingManager:
             res = self.mounting.apply_last_outcome_swaps(self.skeleton, self.otpe, applySwaps=apply_swaps)
             if apply_swaps and getattr(res, "valid", False):
                 self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=False, shark_calibrated=True)
+                self._seed_calibrated_accel_polarity(
+                    getattr(res, "accelPolarityO24Idx", None),
+                    int(getattr(res, "accelPolarityQuarantinedMask", 0)),
+                    int(getattr(res, "accelPolarityEvaluatedMask", 0)),
+                    getattr(res, "rawSlotForCanonical", None),
+                    True,
+                )
                 self.session_shift.mark_calibrated_this_session()
         elif act == "cancel":
             self._stop_calib_rec()
@@ -1156,6 +1234,9 @@ class IkHeadingManager:
             pre_slots = tuple(self.skeleton.imu_trackers)
             def _on_fts_mount() -> None:
                 self.on_mounting_reset(yaw_reset_included=True, clear_mounting_result=False, shark_calibrated=True)
+                fts_pol = self.first_time_setup.get_last_applied_polarity_handoff()
+                if fts_pol is not None:
+                    self._seed_calibrated_accel_polarity(*fts_pol)
                 self.session_shift.mark_calibrated_this_session()
             def _on_fts_no_mount() -> None:
                 post_slots = tuple(self.skeleton.imu_trackers)
@@ -1172,6 +1253,11 @@ class IkHeadingManager:
                     self._last_swap_ns = 0
                     self.analytical_spine.reset()
                     self.bg_ref.setBoneOffsetsFromSkeleton(self.skeleton)
+                fts_pol = self.first_time_setup.get_last_applied_polarity_handoff()
+                if fts_pol is not None:
+                    pol_changed_mask = self._seed_calibrated_accel_polarity(*fts_pol)
+                    if (not roles_changed) and pol_changed_mask != 0:
+                        self._on_accel_polarity_changed(pol_changed_mask)
             self.first_time_setup.apply(
                 self.skeleton,
                 self.otpe,

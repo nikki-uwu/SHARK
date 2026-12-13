@@ -935,6 +935,8 @@ class SolveResult:
     raw_slot_for_canonical: np.ndarray = field(
         default_factory=lambda: np.arange(MAX_BODY_SLOTS, dtype=np.int32)
     )
+    accel_polarity_fault_mask: int = 0
+    accel_polarity_evaluated_mask: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -1004,6 +1006,7 @@ class Stage0PolarityResult:
     faults: list[AccelPolarityFault]
     quarantined_for_solver: np.ndarray  # (11,) bool
     fault_detected_mask: int
+    evaluated_mask: int = 0
 
 
 @dataclass(slots=True)
@@ -1149,6 +1152,8 @@ class Stage0To2Output:
     coresets: Stage2CoresetResult
     s1_init: Stage1AzimuthResult
     proc: PreprocessedCapture | None = None
+    post_quarantined_mask: int = 0
+    post_evaluated_mask: int = 0
 
 
 # ---------------------------------------------------------------------------

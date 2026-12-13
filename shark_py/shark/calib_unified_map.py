@@ -440,7 +440,7 @@ class MapContext:
     active_slots: np.ndarray
     slot_is_imu: np.ndarray
     slot_has_accel: np.ndarray
-    fault_detected_mask: int
+    quarantined_mask: int
     stand: Stage1AnchorResult
     coresets: Stage2CoresetResult
     s1_init: Stage1AzimuthResult
@@ -1036,7 +1036,7 @@ def _compute_lower_noise_sigmas(coresets: Stage2CoresetResult, has_waist: bool) 
 def _build_box_bounds(
     layout: StateLayout,
     quarantined: np.ndarray,
-    fault_detected_mask: int,
+    quarantined_mask: int,
     y_floor_hint: float,
     y_ref_kin: float,
     has_splice_breaks: bool = False,
@@ -1054,7 +1054,7 @@ def _build_box_bounds(
     ub[layout.idx_w6t] = W6T_UB
     for i in range(layout.k):
         slot = int(layout.active_slots[i])
-        hip_fault = (slot == SLOT_HIP) and (bool(quarantined[slot]) or ((fault_detected_mask & (1 << slot)) != 0))
+        hip_fault = (slot == SLOT_HIP) and (bool(quarantined[slot]) or ((quarantined_mask & (1 << slot)) != 0))
         if hip_fault:
             lim = 0.0175
         elif slot == SLOT_HIP and not layout.has_waist:
@@ -1095,7 +1095,7 @@ def build_map_problem(
     slot_is_imu: np.ndarray,
     slot_has_accel: np.ndarray,
     quarantined: np.ndarray,
-    fault_detected_mask: int,
+    quarantined_mask: int,
     dur_sec: float,
     t_start_sec: float,
     t_end_sec: float,
@@ -1302,7 +1302,7 @@ def build_map_problem(
     lb, ub = _build_box_bounds(
         layout,
         quarantined,
-        fault_detected_mask,
+        quarantined_mask,
         y_floor_hint,
         y_ref_kin,
         has_splice_breaks=bool(config.fixed_bone_lengths and splice_break_times.size > 0),
@@ -1328,7 +1328,7 @@ def build_map_problem(
             sig_dy_arr[i] = 0.31
         else:
             sig_dy_arr[i] = 0.21
-        hip_fault = (sl == SLOT_HIP) and (bool(quarantined[sl]) or ((fault_detected_mask & (1 << sl)) != 0))
+        hip_fault = (sl == SLOT_HIP) and (bool(quarantined[sl]) or ((quarantined_mask & (1 << sl)) != 0))
         if hip_fault:
             sig_dx_arr[i], sig_dz_arr[i] = 0.005, 0.005
         elif sl == SLOT_HIP and not layout.has_waist:
@@ -1639,6 +1639,12 @@ def build_map_problem(
         p_c7_head=np.zeros((m_h, 3), dtype=np.float64),
     )
 
+    quarantined_mask_out = int(quarantined_mask)
+    for sl_v in layout.active_slots:
+        sl = int(sl_v)
+        if sl < quarantined.size and bool(quarantined[sl]):
+            quarantined_mask_out |= 1 << sl
+
     return MapContext(
         problem=MapProblem(map_layout, map_data, map_priors),
         fw=fw,
@@ -1647,7 +1653,7 @@ def build_map_problem(
         active_slots=layout.active_slots,
         slot_is_imu=np.ascontiguousarray(slot_is_imu, dtype=np.bool_),
         slot_has_accel=np.ascontiguousarray(slot_has_accel, dtype=np.bool_),
-        fault_detected_mask=int(fault_detected_mask),
+        quarantined_mask=quarantined_mask_out,
         stand=stand,
         coresets=coresets,
         s1_init=s1_init,
@@ -2917,7 +2923,7 @@ def build_strap_warm_start(
 
         if not (ctx.slot_is_imu[p_k] and ctx.slot_has_accel[p_k] and ctx.slot_is_imu[c_k] and ctx.slot_has_accel[c_k]):
             continue
-        if ((ctx.fault_detected_mask & (1 << p_k)) != 0) or ((ctx.fault_detected_mask & (1 << c_k)) != 0):
+        if ((ctx.quarantined_mask & (1 << p_k)) != 0) or ((ctx.quarantined_mask & (1 << c_k)) != 0):
             continue
         spec = _SVF_EDGE_TO_OTPE.get((p_k, c_k))
         if spec is None:
@@ -3140,8 +3146,8 @@ def evaluate_strap_prior_fit_report(
             and ctx.slot_has_accel[p_k]
             and ctx.slot_is_imu[c_k]
             and ctx.slot_has_accel[c_k]
-            and ((ctx.fault_detected_mask & (1 << p_k)) == 0)
-            and ((ctx.fault_detected_mask & (1 << c_k)) == 0)
+            and ((ctx.quarantined_mask & (1 << p_k)) == 0)
+            and ((ctx.quarantined_mask & (1 << c_k)) == 0)
         )
 
         if has_data:
@@ -3205,7 +3211,7 @@ def evaluate_strap_prior_fit_report(
         # Determine whether a valid saved prior exists for this canonical edge
         has_valid_prior = bool(prior_arr is not None and ((eff_prior_mask & (1 << e_idx)) != 0))
         if has_valid_prior:
-            if (ctx.fault_detected_mask & ((1 << ps) | (1 << cs))) != 0:
+            if (ctx.quarantined_mask & ((1 << ps) | (1 << cs))) != 0:
                 has_valid_prior = False
             elif (
                 ps < raw_slot_for_canonical.size
@@ -3773,7 +3779,7 @@ def _solve_unified_map_internal(
     slot_is_imu: np.ndarray,
     slot_has_accel: np.ndarray,
     quarantined: np.ndarray,
-    fault_detected_mask: int,
+    quarantined_mask: int,
     dur_sec: float,
     t_start_sec: float,
     t_end_sec: float,
@@ -3789,7 +3795,7 @@ def _solve_unified_map_internal(
         slot_is_imu=slot_is_imu,
         slot_has_accel=slot_has_accel,
         quarantined=quarantined,
-        fault_detected_mask=fault_detected_mask,
+        quarantined_mask=quarantined_mask,
         dur_sec=dur_sec,
         t_start_sec=t_start_sec,
         t_end_sec=t_end_sec,
@@ -3813,7 +3819,7 @@ def solve_unified_map(
     slot_is_imu: np.ndarray,
     slot_has_accel: np.ndarray,
     quarantined: np.ndarray,
-    fault_detected_mask: int,
+    quarantined_mask: int,
     dur_sec: float,
     t_start_sec: float,
     t_end_sec: float,
@@ -3829,7 +3835,7 @@ def solve_unified_map(
         slot_is_imu=slot_is_imu,
         slot_has_accel=slot_has_accel,
         quarantined=quarantined,
-        fault_detected_mask=fault_detected_mask,
+        quarantined_mask=quarantined_mask,
         dur_sec=dur_sec,
         t_start_sec=t_start_sec,
         t_end_sec=t_end_sec,
@@ -3867,12 +3873,22 @@ def _run_stages_3_to_4_core_with_strap_fit(
     prior_has_mnt: np.ndarray | None = None,
 ) -> tuple[SolveResult, StrapPriorFitReport]:
     """Shared Stage 3-4 solver + SolveResult + StrapPriorFitReport assembly (UCS:12147-12280)."""
+    post_quarantined_mask = 0
+    post_evaluated_mask = 0
+    pol_eval = int(getattr(pol, "evaluated_mask", 0))
+    for sl_v in active_slots:
+        sl = int(sl_v)
+        if sl < pol.quarantined_for_solver.size and bool(pol.quarantined_for_solver[sl]):
+            post_quarantined_mask |= 1 << sl
+        if (pol_eval & (1 << sl)) != 0:
+            post_evaluated_mask |= 1 << sl
+
     ctx, stage3, lap, map_out, min_comp_gamma = _solve_unified_map_internal(
         active_slots=active_slots,
         slot_is_imu=slot_is_imu,
         slot_has_accel=slot_has_accel,
         quarantined=pol.quarantined_for_solver,
-        fault_detected_mask=post_fault_mask,
+        quarantined_mask=post_quarantined_mask,
         dur_sec=dur_sec,
         t_start_sec=t_start_sec,
         t_end_sec=t_end_sec,
@@ -3997,7 +4013,7 @@ def _run_stages_3_to_4_core_with_strap_fit(
         strap_warm_start=map_out.strap_warm_start,
         strap_gamma=map_out.strap_gamma,
         accel_polarity_o24_idx=pol.o24_idx.copy(),
-        accel_polarity_quarantined_mask=post_fault_mask,
+        accel_polarity_quarantined_mask=post_quarantined_mask,
         accel_polarity_faults=list(pol.faults),
         predicted_slots=predicted_slots,
         swap_candidates=list(role.swap_candidates),
@@ -4008,6 +4024,8 @@ def _run_stages_3_to_4_core_with_strap_fit(
         lm_iterations=map_out.lm_iterations,
         raw_floor_offset_m=map_out.raw_floor_offset_m,
         raw_slot_for_canonical=raw_slot_for_canonical,
+        accel_polarity_fault_mask=int(post_fault_mask) | post_quarantined_mask,
+        accel_polarity_evaluated_mask=post_evaluated_mask,
     )
     if compute_fit_report:
         fit_report = evaluate_strap_prior_fit_report(
@@ -4150,7 +4168,7 @@ def run_stages_3_to_4(
     post_fault_mask = 0
     for sl_v in proc.active_slots:
         sl = int(sl_v)
-        if int(pol.o24_idx[sl]) != O24_IDX_IDENTITY:
+        if int(pol.o24_idx[sl]) != O24_IDX_IDENTITY or bool(pol.quarantined_for_solver[sl]):
             post_fault_mask |= 1 << sl
     return _run_stages_3_to_4_core(
         k_slots=int(cap.k_slots),

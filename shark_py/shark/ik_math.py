@@ -986,3 +986,22 @@ OCTAHEDRAL_O24_LABELS: tuple[str, ...]
 OCTAHEDRAL_O24_MATS, OCTAHEDRAL_O24_LABELS = _build_octahedral_o24()
 OCTAHEDRAL_O24_MATS_FLAT: np.ndarray = OCTAHEDRAL_O24_MATS.ravel()
 OCTAHEDRAL_O24_MATS_FLAT.setflags(write=False)
+
+# Exact verified bijection between IkMath OCTAHEDRAL_O24_MATS (0=I, 1=Rx180, 2=Ry180, 3=Rz180, ...)
+# and slimevr/tracker.py / IkDefaults O24_PERM/O24_SIGN (0=I, 1=Rz+90, 2=Rz180, 3=Rz270, 4=Rx180, 5=Ry180, ...).
+IKMATH_O24_TO_IKDEFAULTS_O24: tuple[int, ...] = (
+    0, 4, 5, 2, 19, 18, 16, 17, 15, 1, 3, 14, 9, 8, 7, 6, 13, 12, 11, 10, 23, 21, 22, 20,
+)
+IKDEFAULTS_O24_TO_IKMATH_O24: tuple[int, ...] = (
+    0, 9, 3, 10, 1, 2, 15, 14, 13, 12, 19, 18, 17, 16, 11, 8, 6, 7, 5, 4, 23, 21, 22, 20,
+)
+
+
+def ik_math_o24_to_ik_defaults_o24(idx: int) -> int:
+    i = int(idx)
+    return IKMATH_O24_TO_IKDEFAULTS_O24[i] if 0 <= i < O24_COUNT else 0
+
+
+def ik_defaults_o24_to_ik_math_o24(idx: int) -> int:
+    i = int(idx)
+    return IKDEFAULTS_O24_TO_IKMATH_O24[i] if 0 <= i < O24_COUNT else 0

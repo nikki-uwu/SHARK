@@ -342,6 +342,13 @@ class FirstTimeSetupCalibrator:
         self._pending_arms_mode: ArmsResetModes = ArmsResetModes.BACK
         self._last_summary: Optional[SetupSummaryView] = None
         self._last_error: Optional[str] = None
+        self._last_applied_polarity: Optional[tuple[np.ndarray, int, int, np.ndarray, bool]] = None
+
+    def get_last_applied_polarity_handoff(self) -> Optional[tuple[np.ndarray, int, int, np.ndarray, bool]]:
+        with self._lock:
+            return self._last_applied_polarity
+
+    getLastAppliedPolarityHandoff = get_last_applied_polarity_handoff
 
     def _release_frames(self) -> None:
         if self._cap_buf is not None:
@@ -409,6 +416,7 @@ class FirstTimeSetupCalibrator:
             self._clear_pending()
             self._last_summary = None
             self._last_error = None
+            self._last_applied_polarity = None
             trs: List[Tracker] = []
             sls: List[int] = []
             pool: List[Tracker] = []
@@ -450,6 +458,7 @@ class FirstTimeSetupCalibrator:
             self._last_elapsed_sec = 0.0
             self._last_summary = None
             self._last_error = None
+            self._last_applied_polarity = None
             self._capture_state = SetupState.IDLE
             self._st_f.fill(0.0)
             self._st_i.fill(0)
@@ -692,6 +701,7 @@ class FirstTimeSetupCalibrator:
         onNoMountingApplied: Optional[Callable[[], None]] = None,
     ) -> None:
         with self._lock:
+            self._last_applied_polarity = None
             if self._capture_state != SetupState.SOLVED:
                 return
             cur_cal = self._pending_cal
@@ -769,11 +779,28 @@ class FirstTimeSetupCalibrator:
                 else:
                     eff_warm = raw_warm
 
+                eff_o24 = getattr(eff_prop, "accelPolarityO24Idx", None)
+                eff_q_mask = int(getattr(eff_prop, "accelPolarityQuarantinedMask", 0))
+                eff_eval_mask = int(getattr(eff_prop, "accelPolarityEvaluatedMask", 0))
+                eff_raw_map = (
+                    np.arange(MAX_BODY_SLOTS, dtype=np.int32)
+                    if roles_swapped_to_can
+                    else np.array(self._pending_raw_slot_for_canonical, dtype=np.int32, copy=True)
+                )
+
                 if eff_cal.applyLastProposal(
                     skeleton,
                     applyMounting=applyMounting,
                     rolesSwappedToCanonical=roles_swapped_to_can,
                 ):
+                    if eff_o24 is not None:
+                        self._last_applied_polarity = (
+                            np.array(eff_o24, dtype=np.int32, copy=True),
+                            eff_q_mask,
+                            eff_eval_mask,
+                            eff_raw_map,
+                            bool(roles_swapped_to_can),
+                        )
                     _ocall(trackerPositionEstimator, "set_nominal_priors_from_skeleton", "setNominalPriorsFromSkeleton", skeleton)
                     if applyMounting and eff_prop.mountingAvailable:
                         eff_gam = getattr(eff_prop, "solvedStrapGamma", None)
@@ -1194,7 +1221,6 @@ class FirstTimeSetupCalibrator:
                 bool(is_imu[bi])
                 and bool(getattr(tr, "is_imu", False))
                 and bool(getattr(tr, "has_acc", False))
-                and bool(getattr(tr, "accel_polarity_trusted", True))
                 for bi, tr in enumerate(self._captured_trackers)
             ],
             dtype=np.bool_,
