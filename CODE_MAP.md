@@ -72,7 +72,7 @@ All `tools/`, `tools/tests/`, governance, and research paths relative to `Invers
 - `server/desktop/src/main/java/dev/slimevr/desktop/ik/IkSidebandServer.kt` (621 L): `class IkSidebandServer` L47 (`DEFAULT_PORT` L56, `CALIBRATION_DISPATCH_TIMEOUT_MS` L59, `handleStatus`, `handleSse`, `handleConfigPost`, `handleProportions`, `handleMounting`, `handleSetup`, `handleAlertsDismiss`, `handleAlertsFixSwap`, `handleResetLearned`, `handleSupportSummary`).
 - `server/android/proguard-rules.pro` (63 L): R8 `-keep class dev.slimevr.tracking.processor.ik.IkHeadingConfig { *; }`.
 - `gui/src/components/home/CalibRecordingSavedBanner.tsx` (56 L): Shared green UI save banner (`CalibRecordingSavedBanner` L7).
-- `gui/src/components/setup/FirstTimeSetupPage.tsx` (915 L): 4-step unified onboarding wizard (`WizardStep` L32, `mountedRef` L95, `./images/first_time_setup_robot.gif`).
+- `gui/src/components/setup/FirstTimeSetupPage.tsx` (915 L): 4-step unified onboarding wizard (`WizardStep` L32, `mountedRef` L52, `./images/first_time_setup_robot.gif`).
 - `gui/src/components/home/SmartTrackingBar.tsx` (841 L, `SmartTrackingBar` L46) & `gui/src/components/home/PhysicsProportionsModal.tsx` (394 L, `PhysicsProportionsModal` L13).
 - `gui/src/components/home/SmartTrackingSettingsModal.tsx` (544 L): Master SHARK ON/OFF bypass (`sharkEnabled` L75), module toggles, `resetLearnedState` L43, `handleCopySupport` L144.
 - `gui/src/components/Sidebar.tsx` (496 L): `PreviewControls` L37, `PreviewAlerts` L160, `PreviewSection` L361, `Sidebar` L447.
