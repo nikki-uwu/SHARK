@@ -4227,6 +4227,32 @@ def _augment_seed_with_ref_mount_and_spine(
             if math.isfinite(v):
                 seed["spine_floor_gain"] = float(np.clip(v, 0.25, 1.0))
 
+    # 1b. Exact reference skeleton proportions (`__meta_json__["bo"]`) so Equalize (both SHARK and
+    #     Stock --shark-off) starts on the exact same bone lengths as `ref_v4_3` instead of stale
+    #     `.meta.json` boneOffsets. Gracefully omitted if unavailable.
+    meta_raw = ref_dict.get("__meta_json__")
+    if isinstance(meta_raw, str) and meta_raw:
+        try:
+            meta_obj = json.loads(meta_raw)
+        except Exception:
+            meta_obj = None
+        if isinstance(meta_obj, dict):
+            bo_raw = meta_obj.get("bo")
+            if isinstance(bo_raw, dict):
+                bone_offsets: dict[str, float] = {}
+                for bk, bv in bo_raw.items():
+                    if (
+                        isinstance(bk, str)
+                        and bk
+                        and isinstance(bv, (int, float))
+                        and not isinstance(bv, bool)
+                    ):
+                        fv = float(bv)
+                        if math.isfinite(fv):
+                            bone_offsets[bk] = fv
+                if bone_offsets:
+                    seed["bone_offsets"] = bone_offsets
+
     # 2. Exact R_meas_0 = Ry(psi_seg) * R_raw * L_mount reconstruction for xfer_rc* / batch_mount segments
     req = ("L_mount_ref", "psi_seg_rad", "m_ref_deg", "imu_raw_rot", "imu_adj_rot")
     if not all(k in ref_dict for k in req):
@@ -4704,6 +4730,7 @@ def _extract_stock_arrays_at_indices(
     ref_bones_at_samples: np.ndarray | None,
     live_idx: np.ndarray,
     pcb_quats: np.ndarray,
+    u_hat: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     n = len(live_idx)
     app_yaw = live["applied_yaw_deg"][live_idx]
@@ -4726,7 +4753,7 @@ def _extract_stock_arrays_at_indices(
         stock_quats / np.maximum(q_nrm, 1e-6),
     )
 
-    stock_imu_pos = _tracker_puck_positions(stock_bones, stock_quats, pcb_quats, None, None)
+    stock_imu_pos = _tracker_puck_positions(stock_bones, stock_quats, pcb_quats, u_hat, None)
 
     if ref_bones_at_samples is not None:
         stock_knee_metrics = _compute_knee_metrics(ref_bones_at_samples, stock_bones)
@@ -4960,8 +4987,19 @@ def run_stock_overlay_for_recording(
                 eq_sub = load_live_pose_bin_subsampled(
                     dump_bin, eq_idx, fields=_STOCK_LIVE_FIELDS,
                 )
+                stock_u_hat: np.ndarray | None = None
+                raw_u_ref = seed.get("u_hat_ref")
+                if raw_u_ref is not None:
+                    u0 = np.asarray(raw_u_ref, dtype=np.float32)
+                    if u0.shape == (9, 6):
+                        stock_u_hat = np.broadcast_to(u0[None, :, :], (len(eq_idx), 9, 6))
                 st_patch = _extract_stock_arrays_at_indices(
-                    eq_sub, ref_yaw_patch, ref_bones_patch, np.arange(len(eq_idx), dtype=np.int64), pcb_quats[patch_indices],
+                    eq_sub,
+                    ref_yaw_patch,
+                    ref_bones_patch,
+                    np.arange(len(eq_idx), dtype=np.int64),
+                    pcb_quats[patch_indices],
+                    u_hat=stock_u_hat,
                 )
                 for k, arr in st_patch.items():
                     stock_arrays[k][patch_indices] = arr

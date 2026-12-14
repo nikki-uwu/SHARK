@@ -296,13 +296,25 @@ public final class RefSeededReplayRunner {
         return false;
     }
 
-    private static Map<SkeletonConfigOffsets, Float> buildOffsetsMap(JsonNode metaNode) {
+    private static Map<SkeletonConfigOffsets, Float> buildOffsetsMap(JsonNode metaNode, JsonNode seedNode) {
         Map<SkeletonConfigOffsets, Float> map = new LinkedHashMap<>();
-        JsonNode bo = (metaNode != null) ? metaNode.get("boneOffsets") : null;
+        JsonNode metaBo = (metaNode != null) ? metaNode.get("boneOffsets") : null;
+        JsonNode seedBo = (seedNode != null && seedNode.has("bone_offsets") && seedNode.get("bone_offsets").isObject())
+            ? seedNode.get("bone_offsets")
+            : null;
         for (SkeletonConfigOffsets off : SkeletonConfigOffsets.values) {
             float val = off.defaultValue;
-            if (bo != null && bo.has(off.configKey)) {
-                val = (float) bo.get(off.configKey).asDouble(off.defaultValue);
+            if (metaBo != null && metaBo.has(off.configKey)) {
+                double mv = metaBo.get(off.configKey).asDouble(off.defaultValue);
+                if (Double.isFinite(mv)) {
+                    val = (float) mv;
+                }
+            }
+            if (seedBo != null && seedBo.has(off.configKey)) {
+                double sv = seedBo.get(off.configKey).asDouble(Double.NaN);
+                if (Double.isFinite(sv)) {
+                    val = (float) sv;
+                }
             }
             map.put(off, val);
         }
@@ -727,7 +739,7 @@ public final class RefSeededReplayRunner {
         //  - When unassigned (!meta*HandConn) yet present in .slimebin frames (any*HandConn), still
         //    instantiate & update the SteamVR controller tracker and expose it via HighRateRecorder
         //    fallbackTrackersOverride so BackgroundReferenceEstimator consumes live controllers.
-        Map<SkeletonConfigOffsets, Float> offsetsMap = buildOffsetsMap(metaNode);
+        Map<SkeletonConfigOffsets, Float> offsetsMap = buildOffsetsMap(metaNode, seedNode);
         boolean hasNativeMeta = metaNode != null && metaNode.has("nativeDevices") && metaNode.get("nativeDevices").isArray();
         boolean headDiscInMeta = hasNativeMeta && !isHandConnectedInMeta(metaNode, "HEAD", 0);
         boolean metaLHandConn = hasNativeMeta
