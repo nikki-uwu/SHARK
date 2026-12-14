@@ -1,6 +1,6 @@
-# SHARK System Architecture (`alpha/v2 @ ebd6b198b`)
+# SHARK System Architecture (`alpha/v2 @ db4a69d1a`)
 
-This directory documents the shipped clean-room single-engine Kotlin/JVM tracking stack in `SlimeVR-Server` (`alpha/v2`, tag `v21.1.2-shark-alpha-v2 @ ebd6b198b`, `dist/slimevr.jar` SHA-256 `189a55f33e25c7d096e90b9778445961c21ffa67bc9d8b9a04a9e8929e965ae0`) alongside its Java-only verification workbench in `SHARK` (`ref_v4_3` offline ground truth and `42`-capture continuous regression suite).
+This directory documents the shipped clean-room single-engine Kotlin/JVM tracking stack in `SlimeVR-Server` (`alpha/v2`, tag `v21.1.3-shark-alpha-v2 @ db4a69d1a`, `dist/slimevr.jar` SHA-256 `94d89ffb308df6e37c07c9c4213121ed6c6902aa3776e573b16e2ba86d99c190`; Phase 1 online baseline `v21.1.2-shark-alpha-v2 @ ebd6b198b`) alongside its Java-only verification workbench in `SHARK` (`ref_v4_3` offline ground truth and `42`-capture continuous regression suite).
 
 ## Reading Guide
 
@@ -28,7 +28,7 @@ This directory documents the shipped clean-room single-engine Kotlin/JVM trackin
 | [design/03_seated_drift_and_online_mounting.md](design/03_seated_drift_and_online_mounting.md) | `SeatedLyingDriftEstimator` (`5 s` `blk5`, paired `10 s` breathing-leakage combiner, `B2` `6 min` `phi_pcb` rollover, `2048`-pt STFT slow-turn veto, accel-independent arm cutoff) and `OnlineMountingEstimator` (coupled causal torso/leg mounting on `slots 0..6`, arms excluded) |
 | [design/04_background_reference_and_arms.md](design/04_background_reference_and_arms.md) | `BackgroundReferenceEstimator` (`50 Hz / 5-min / 15 s` free-run, `5.9526 <= 6.0 MiB` lazy arena), `CooperativePacer` (`0.35 ms / 12 ms` EcoQoS / `SCHED_IDLE`), `BackgroundSamples`/`Filter`/`Window`/`Straps`/`Body`, `ShoulderMount`, `BackgroundArms`, `ArmHeading` (`7.5 s` circular `S^1` HMM, `V_SCH25_SCL`, `V2_MIRAGE` 8-phase `8 s` block-Schur, `G1..G8`/`G8_NC`, Guard B, independent `armEpochLeft`/`armEpochRight`) |
 | [design/05_actuator_spine_and_skeleton_output.md](design/05_actuator_spine_and_skeleton_output.md) | `HeadingActuator` (dual decoupled `online[7]` vs `applied[9]` trajectories, `0.25 s` pre-acceptance retirement, transient RF HOLD), `YawGaugeLedger` (`Event C` `om_yaw_comp` parity), `TrackerResetsHandler` (`YZX` sideways gimbal-lock fix, signed `armUpY` Fix A), `AnalyticalSmoothSpine` (`M2c` 3D Cosserat spline, `0.000000 mm` stretch), and `LegTweaks` (seated disengagement, lowest-foot floor-jump recovery) |
-| [design/06_calibration_swaps_and_phase2_roadmap.md](design/06_calibration_swaps_and_phase2_roadmap.md) | `CalibLifecycle`, `CalibBatch`, `CalibRoles`, `StandLock`, `CalibrationSig28`, paged `-Xmx128M`-safe `IkCaptureBuffer`, `UnifiedCalibration*.kt` (`14,941` LOC Phase 2 boundary), `LiveSwapMonitor`, `SessionShiftDetector`, and the Phase 2 roadmap |
+| [design/06_calibration_swaps_and_phase2_roadmap.md](design/06_calibration_swaps_and_phase2_roadmap.md) | `CalibLifecycle`, `CalibBatch`, `CalibRoles`, `StandLock`, `CalibrationSig28`, paged `-Xmx128M`-safe `IkCaptureBuffer`, shipped Phase 2B `10` acyclic `Calib*.kt` bricks + thin `UnifiedCalibrationSolver.kt` (`11` core files, max `2,383 B`, `0` `Ref$*`, `0` cycles, Memory Barriers #1 & #2, `76/76` Chaos Suite), `LiveSwapMonitor`, `SessionShiftDetector`, and remaining open physical walls |
 
 ### Companion SHARK Documentation & Flagship Audits
 
@@ -39,6 +39,7 @@ This directory documents the shipped clean-room single-engine Kotlin/JVM trackin
 - [../HANDOFF.md](../HANDOFF.md) - 60-second master technical handoff for `alpha/v2 @ ebd6b198b`
 - [../references/REFERENCES.md](../references/REFERENCES.md) - Categorized attribution catalog (biomechanics, DSP, open-source foundations)
 - [../results/research/](../results/research/) - Permanent research archive, including:
+  - [PHASE2B_UNIFIED_CALIB_REBUILD_AND_CHAOS_20261213.md](../results/research/PHASE2B_UNIFIED_CALIB_REBUILD_AND_CHAOS_20261213.md) - Phase 2B clean-room modular `UnifiedCalibration` rebuild (`10` acyclic `Calib*.kt` bricks + thin facade, `0` cycles, max `2,383 B`, `0` `Ref$*`, `-11..15 MiB` peak, `-16.9%` `--calib-eval`), 6 chaos + 2 bonus latent bugfixes, `76/76` Chaos Suite, `984/984` JUnit, and `42/42` Spark `0.000000` parity
   - [ALPHA_V2_ONLINE_CLEAN_ROOM_AND_AUDIT_20261213.md](../results/research/ALPHA_V2_ONLINE_CLEAN_ROOM_AND_AUDIT_20261213.md) - Clean-room `alpha/v2` architecture, audit fixes, discarded `NO-GO`s, and full release scorecard
   - [ELBOW_AUTOMOUNT_LYING_RESET_AND_POLARITY_20261213.md](../results/research/ELBOW_AUTOMOUNT_LYING_RESET_AND_POLARITY_20261213.md) - Fix A lying reset, Fix B/C/D2a Auto-Mount elbow physics, and WP1 repeat-cal polarity survival
   - [CALIB_AND_MOUNTING_ANTI_FLIP_20261213.md](../results/research/CALIB_AND_MOUNTING_ANTI_FLIP_20261213.md) - `user1` `134508` `Rz180`, `24/24` `O_24` bijection, `-O_24` quarantine, and sideways `YZX` gimbal-lock fixes
@@ -116,21 +117,21 @@ flowchart TD
 
 ---
 
-## Verified `alpha/v1 -> alpha/v2` Footprint & Release Scorecard (`ebd6b198b`)
+## Verified `alpha/v1 -> alpha/v2` Footprint & Release Scorecard (`db4a69d1a`)
 
-All metrics below are verified against `SlimeVR-Server alpha/v2 @ ebd6b198b` (`v21.1.2-shark-alpha-v2`), `ref_v4_3` (`ref_algo_hash = 224af55e7e3f`), and [ALPHA_V2_ONLINE_CLEAN_ROOM_AND_AUDIT_20261213.md](../results/research/ALPHA_V2_ONLINE_CLEAN_ROOM_AND_AUDIT_20261213.md).
+All metrics below are verified against `SlimeVR-Server alpha/v2 @ db4a69d1a` (`v21.1.3-shark-alpha-v2`; Phase 1 online baseline `ebd6b198b`), `ref_v4_3` (`ref_algo_hash = 224af55e7e3f`), [ALPHA_V2_ONLINE_CLEAN_ROOM_AND_AUDIT_20261213.md](../results/research/ALPHA_V2_ONLINE_CLEAN_ROOM_AND_AUDIT_20261213.md), and [PHASE2B_UNIFIED_CALIB_REBUILD_AND_CHAOS_20261213.md](../results/research/PHASE2B_UNIFIED_CALIB_REBUILD_AND_CHAOS_20261213.md).
 
-| Metric / Gate | `alpha/v1` | `alpha/v2 @ ebd6b198b` | Delta / Status |
+| Metric / Gate | `alpha/v1` | `alpha/v2 @ db4a69d1a` (`v21.1.3`) | Delta / Status |
 |---|---:|---:|---|
-| **`ik/*.kt` codebase size** | `73,827` LOC total (`72,760` pre-cutover `ik/*.kt`) | **`43,115` LOC** (`48` `ik/*.kt`: `28,174` online + `14,941` `UnifiedCalibration*`)* | **`-41.6%`** (`-40.7%` vs `72,760`); Phase 2 calibration kept separate |
+| **`ik/*.kt` codebase size** | `73,827` LOC total (`72,760` pre-cutover `ik/*.kt`) | **`43,624` LOC** (`53` `ik/*.kt`: `28,209` online/lifecycle + `15,415` `10` acyclic `Calib*.kt` bricks + thin `UnifiedCalibrationSolver.kt`)* | **`-40.9%`** (`-40.0%` vs `72,760`); Phase 2B complete, `0` cycles |
 | **Background smoother (`BgRef`)** | `13,432` LOC | **`4,558` LOC** (`7` `Background*.kt` files) | **`-66.1%`** LOC; `7.5 s` circular-HMM arm bins + algebraic `BodyHeading` |
-| **Retired `v1` subsystems** | `TinyOri`, `K9`, legacy `AutoHeadingRecovery`, `BlindTrackerAutoId`, `shark_py/` | **Retired / removed** | Single-engine pure-physics Kotlin runtime; `v1` archived on immutable tags |
+| **Retired `v1` subsystems** | `TinyOri`, `K9`, legacy `AutoHeadingRecovery`, `BlindTrackerAutoId`, `shark_py/`, `5` `UnifiedCalibration*` monoliths | **Retired / removed** | Single-engine pure-physics Kotlin runtime + acyclic `Calib*.kt` bricks |
 | **`BgRef` lazy memory arena** | `<= 6.50 MiB` (`6.4983 MiB`) | **`5.9526 MiB` (`6,241,777 B`) <= `6.0 MiB`** | `0 B` disabled or `< 6T`; `0 B/tick` ingest; `0 B/slice` solve; max array `360 KiB < 512 KiB` |
-| **Tier 2 `50k`-tick soak** | `12.76 / 14.96 us/tick` (`K9` OFF) | **`12.471 / 13.920 us/tick`** (`0.026 us` disabled) | `+0.01 MB` heap; **`0.000000 mm`** max bone stretch |
-| **`41/41` Normal continuous gate (`ref_v4_3`)** | `8.6006 deg` mean MAE (`27,115.4 s` `dur>10s`) | **`7.0879 deg` mean MAE** (`18,202.5 s` `dur>10s`) | **`-1.5126 deg` (`73W / 5L > 1 deg`)**, `0` NaN, `0` flips, `0` lockups; `#42` (`100657`) `0` excursions |
-| **`41/41` `Eq0` continuous gate (`ref_v4_3`)** | `2.3534 deg` mean MAE (`5,798.6 s` `dur>10s`) | **`2.1651 deg` mean MAE** (`5,662.5 s` `dur>10s`) | **`-0.1883 deg` (`6W / 5L > 1 deg`)**, `maxLiveStretch = 0.000532 mm` |
-| **JUnit & architecture hygiene** | `v1` suite | **`979 / 979` JUnit PASS** | `check_architecture.py` PASS: max method `4,043 B < 7,000 B`, `0` hot `Ref$*`, `0` API 26 issues |
-| **Calibration & `-Xmx128M` ballast** | `upper_arm_cv = 2.089%` | **`21/21` real, `15/15` synth, `5/5` `mount_arms`** | `cv_prop_mean = 3.645%`, `upper_arm_cv = 1.063%` (`-49.1%`), ballast `0.07-1.06 < 6.0 MB` |
+| **Tier 2 `50k`-tick soak** | `12.76 / 14.96 us/tick` (`K9` OFF) | **`12.483 / 13.830 us/tick`** (`0.026 us` disabled) | `+0.01 MB` heap; **`0.000000 mm`** max bone stretch |
+| **`42/42` Normal continuous gate (`ref_v4_3`)** | `8.6006 deg` mean MAE (`27,115.4 s` `dur>10s`) | **`7.0879 deg` mean MAE** (`0.000000` bit-exact vs `ebd6b198b`) | **`-1.5126 deg` (`73W / 5L > 1 deg`)**, `0/12,125` cells changed, `0` NaN/flips/lockups; `#42` (`100657`) `0` excursions |
+| **`42/42` `Eq0` continuous gate (`ref_v4_3`)** | `2.3534 deg` mean MAE (`5,798.6 s` `dur>10s`) | **`2.1651 deg` mean MAE** (`0.000000` bit-exact vs `ebd6b198b`) | **`-0.1883 deg` (`6W / 5L > 1 deg`)**, `0/12,364` cells changed, `maxLiveStretch = 0.000532 mm` |
+| **JUnit, Chaos Suite & architecture hygiene** | `v1` suite | **`984 / 984` JUnit PASS** (`72` suites) + **`76 / 76` Chaos Suite** | `check_architecture.py` PASS: `254/254` classes, max `2,869 B` all `ik` / `2,383 B` Phase 2B (`2,226 B` exec), `0` `Ref$*`, `0` API 26 |
+| **Calibration & `-Xmx128M` ballast** | `upper_arm_cv = 2.089%`, `77.36 s` (`ebd6b198b`) | **`21/21` real, `15/15` synth, `5/5` `mount_arms`, `64.31 s` (`-16.9%`)** | `cv_prop_mean = 3.681%`, `upper_arm_cv = 1.101%`, `max_foot_closure = 0.583 cm`, `-11..15 MiB` peak, ballast `1.07 < 6.0 MB` |
 | **CMU MoCap SIL & `tools/` tests** | `27/27` CMU SIL | **`27/27` CMU SIL PASS (`100.00%`)**, **`89/89` `tools/` pytest PASS** | `0.000000 mm` stretch, `0.000 ms` lag; bit-identical `slimevr.jar` Windows == Spark |
 
-*\*LOC count note: `43,115` LOC is `splitlines()` across all `48` `ik/*.kt` files (`28,174` online/lifecycle + `14,941` `UnifiedCalibration*`), matching [ALPHA_V2_ONLINE_CLEAN_ROOM_AND_AUDIT_20261213.md](../results/research/ALPHA_V2_ONLINE_CLEAN_ROOM_AND_AUDIT_20261213.md); `tools/check_architecture.py` (used in [../README.md](../README.md) and [../CODE_MAP.md](../CODE_MAP.md)) counts `\n + 1` per file = `43,163` lines (`43,115 + 48`).*
+*\*LOC count note: `43,624` LOC is `splitlines()` across all `53` `ik/*.kt` files (`28,209` online/lifecycle + `15,415` core Phase 2B `UnifiedCalibrationSolver.kt` + `10` `Calib*.kt` bricks); `tools/check_architecture.py` (used in [../CODE_MAP.md](../CODE_MAP.md)) counts `\n + 1` per file = `43,677` lines (`43,624 + 53`).*

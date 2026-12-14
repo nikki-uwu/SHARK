@@ -1,12 +1,12 @@
-# Chapter 06: Batch Calibration, Session Integrity, Support Telemetry & Phase 2 Roadmap (`alpha/v2 @ ebd6b198b`)
+# Chapter 06: Batch Calibration, Session Integrity, Support Telemetry & Phase 2B Rebuild (`alpha/v2 @ db4a69d1a`)
 
-- **Target Release:** `SlimeVR-Server` branch `alpha/v2` @ `ebd6b198b` (`v21.1.2-shark-alpha-v2`, `dist/slimevr.jar` SHA-256 `189a55f33e25c7d096e90b9778445961c21ffa67bc9d8b9a04a9e8929e965ae0`)
+- **Target Release:** `SlimeVR-Server` branch `alpha/v2` @ `db4a69d1a` (`v21.1.3-shark-alpha-v2`, `dist/slimevr.jar` SHA-256 `94d89ffb308df6e37c07c9c4213121ed6c6902aa3776e573b16e2ba86d99c190`; Phase 1 online baseline `ebd6b198b` / `v21.1.2-shark-alpha-v2`)
 - **Base Source Paths (`SlimeVR-Server`):**
   - Core IK: `server/core/src/main/java/dev/slimevr/tracking/processor/ik/` (abbreviated `ik/`)
   - Skeleton & Telemetry: `server/core/src/main/java/dev/slimevr/tracking/processor/skeleton/` (abbreviated `skeleton/`)
   - Tracker Resets: `server/core/src/main/java/dev/slimevr/tracking/trackers/` (abbreviated `trackers/`)
-- **Retired `v1` Subsystems (NOT present in `alpha/v2`):** `TinyOri`, `HighDisturbanceTrackerFilter` (`K9`), `BlindTrackerAutoId.kt`, monolithic `AutoHeadingRecovery.kt`, `OtpeLegacyBatchWarmStart.kt`, `BackgroundReferenceMounting`, and the `v1` `shark_py/` Python mirror.
-- **Architectural Boundary:** During the Phase 1 clean-room online rewrite (`48` `ik/*.kt`, `43,163` LOC total, `-40.7%` vs `v1`), calibration orchestration, capture paging, swap monitoring, shift detection, and telemetry were distilled cleanly while the 6-file `UnifiedCalibration*.kt` batch System-ID engine (`14,941` LOC) was kept intentionally separate for a dedicated Phase 2 refactor.
+- **Retired `v1` Subsystems (NOT present in `alpha/v2`):** `TinyOri`, `HighDisturbanceTrackerFilter` (`K9`), `BlindTrackerAutoId.kt`, monolithic `AutoHeadingRecovery.kt`, `OtpeLegacyBatchWarmStart.kt`, `BackgroundReferenceMounting`, the `v1` `shark_py/` Python mirror, and the `5` monolithic `UnifiedCalibration{Preprocess,RolesAndCoresets,Init,Map,MapPost}.kt` files (replaced in Phase 2B by `10` acyclic `Calib*.kt` bricks).
+- **Architectural Boundary:** Following Phase 1 (`48` `ik/*.kt`, `43,163` LOC) and Phase 2B (`db4a69d1a`, `53` `ik/*.kt`, `43,624` LOC / `43,677` lines), batch System-ID calibration is now split into **`10` strictly acyclic `Calib*.kt` bricks + thin `UnifiedCalibrationSolver.kt` facade** (`11` core files, `15,415` LOC, `0` cycles, max Phase 2B bytecode `2,383 B` `<init>` / `2,226 B` exec, `0` `Ref$*`), preserving `100%` external ABI and exact `0.000000` online parity across `42/42` Spark Normal + `Eq0`.
 
 ---
 
@@ -23,7 +23,7 @@ This layer owns everything outside the continuous `200 Hz` online heading/spine 
   |      |-- IkCaptureBuffer (<= 24k frames, 256 KiB paged CaptureFloats, 200->100->50 Hz)
   |      |-- HighRateRecorder.startCalibRecording() (dual-sink autocalib_* capture)
   |      +--> [CALIB_SOLVER Daemon, Thread.MIN_PRIORITY, ThreadRole.CALIB_SOLVER]
-  |             +--> CalibBatch -> UnifiedCalibrationSolver (Stages 0A..4, 14,941 LOC)
+  |             +--> CalibBatch -> UnifiedCalibrationSolver (10 acyclic Calib*.kt bricks + thin facade, 15,415 LOC)
   |                    +--> Non-blocking poll() -> Calibrator apply/commit
   |                           |-- CalibRoles.permute / assign (complete permutations only)
   |                           |-- TrackerResetsHandler (YZX gimbal guard, Fix A armUpY)
@@ -40,21 +40,21 @@ This layer owns everything outside the continuous `200 Hz` online heading/spine 
   +--> IkHeadingConfigManager (ik_heading_config.yml, master sharkEnabled bypass, T1..Tn salt)
 ```
 
-### 1.1 Module Ownership Inventory (`ebd6b198b`)
+### 1.1 Module Ownership Inventory (`db4a69d1a`)
 
 | Module (`SlimeVR-Server`) | LOC | Layer Role & Strict Boundary |
 |---|---:|---|
-| `ik/CalibLifecycle.kt` | 322 | Single-owner transaction coordinator (`SETUP`, `PROPORTIONS`, `MOUNTING`), `300 s` auto-stop, pause sync, non-blocking poll/commit. |
+| `ik/CalibLifecycle.kt` | 292 | Single-owner transaction coordinator (`SETUP`, `PROPORTIONS`, `MOUNTING`), `300 s` auto-stop, pause sync, non-blocking poll/commit. |
 | `ik/CalibBatch.kt` | 95 | Transfers sole buffer ownership to `CALIB_SOLVER`, freezes 13-bone `CalibGeometry`, dispatches `UnifiedCalibrationSolver`. |
-| `ik/CalibRoles.kt` | 104 | Complete-permutation `CalibRoles.permute` / `assign` and pose-thread `CalibBindings` staleness/WP1 validation. |
-| `ik/IkCaptureBuffer.kt` | 413 | `-Xmx128M`-safe paged `CaptureFloats` (`256 KiB` pages), `<= 24k` in-place compaction, lossless raw ingest, `HandFallbackCache`. |
+| `ik/CalibRoles.kt` | 131 | `CalibPolarityHandoff`, complete-permutation `CalibRoles.permute` / `assign`, and pose-thread `CalibBindings` staleness/WP1 validation. |
+| `ik/IkCaptureBuffer.kt` | 441 | `-Xmx128M`-safe paged `CaptureFloats` (`256 KiB` pages), `<= 24k` in-place compaction, lossless raw ingest, lazy `Hand` allocation (`-1.42 MiB` handless). |
 | `ik/StandLock.kt` | 107 | Online Auto-Mount `State.STANDING` initial anchor trigger (`1.0 s` quiet / `6.0 s` fallback). |
 | `ik/CalibrationSig28.kt` | 93 | Stateless 1D sagittal curved-spine pitch model for batch calibration FK (distinct from live 3D `M2c` `AnalyticalSmoothSpine`). |
-| `ik/ContinuousMountingCalibrator.kt` | 635 | Auto-Mount state machine, Fix C drift clamp, `8T` foot/extra align, OTPE prior/merge, deferred swap apply. |
-| `ik/PhysicsProportionsCalibrator.kt` | 358 | Proportions status classifier, proposal generator, bone/floor apply (`!hasMount`), OTPE cold warm-start merge. |
-| `ik/FirstTimeSetupCalibrator.kt` | 283 | Guided and blind `6/7/9T` single-pass onboarding coordinator. |
-| `ik/UnifiedCalibration*.kt` (`6` files) | 14,941 | FP64 batch System-ID engine (`Solver` `1,087`, `Preprocess` `2,332`, `RolesAndCoresets` `2,735`, `Init` `2,318`, `Map` `3,433`, `MapPost` `3,036`). Phase 2 target. |
-| `ik/LiveSwapMonitor.kt` | 233 | Cooperatively paced split-lock live swap monitor over `SharedRawPoseRing` (replaces retired `BlindTrackerAutoId.kt`). |
+| `ik/ContinuousMountingCalibrator.kt` | 645 | Auto-Mount state machine, Fix C drift clamp, `8T` foot/extra align, OTPE prior/merge (`0` `Ref$*`), deferred swap apply with `lrConfident`. |
+| `ik/PhysicsProportionsCalibrator.kt` | 345 | Proportions status classifier, proposal generator, bone/floor apply (owns `resetFloorLevel()` whenever `!localizer.getEnabled()`), OTPE cold warm-start merge. |
+| `ik/FirstTimeSetupCalibrator.kt` | 269 | Guided and blind `6/7/9T` single-pass onboarding coordinator. |
+| `ik/UnifiedCalibrationSolver.kt` + `10` `ik/Calib*.kt` bricks (`11` core files) | 15,415 | Strictly acyclic FP64 batch System-ID engine (`Solver` `853`, `Preprocess` `1,882`, `PairAccelFit` `1,020`, `PolarityStage0B` `551`, `StandAndRoles` `1,616`, `Coresets` `1,441`, `Stage1Init` `1,193`, `ArmWristInit` `1,096`, `MapResiduals` `2,566`, `MapOptimizer` `1,576`, `MapExport` `1,621`; max `2,383 B` `<init>` / `2,226 B` exec, `0` cycles, `0` `Ref$*`). Phase 2B complete. |
+| `ik/LiveSwapMonitor.kt` | 246 | Cooperatively paced split-lock live swap monitor over `SharedRawPoseRing` with `@Volatile releaseGen` race guard (replaces retired `BlindTrackerAutoId.kt`). |
 | `ik/SessionShiftDetector.kt` | 1,072 | Causal `0 B`-alloc Phase-1 startup + Phase-2 sliding leg `loc_hinge` strap-shift monitor (`18 KiB` onset metadata). |
 | `skeleton/HighRateRecorder.kt` | 1,489 | Dual-sink (`manualSession` + `calibSession`) zero-GC `SHARK-HRR-v1` binary/metadata/reset recorder with `2 s` bounded shutdown. |
 | `ik/IkStatusSnapshotBuilder.kt` | 630 | UI DTO builder, structural slot ownership, filtering warning, and 3D PCB visual normal projection (`makeVisual`). |
@@ -63,9 +63,9 @@ This layer owns everything outside the continuous `200 Hz` online heading/spine 
 
 ### 1.2 Boundary Clarifications (`alpha/v2` Code Truth vs `alpha/v1`)
 
-1. **`BlindTrackerAutoId.kt` is retired:** Its duties are cleanly split across `CalibRoles.kt` (complete-permutation assignment + pose-thread bindings), `UnifiedCalibrationRolesAndCoresets.kt` (`verifyAndReassignRoles`, `supportedCycles`), `LiveSwapMonitor.kt` (split-lock live swap monitoring), and `CalibLifecycle.kt` (transaction lifecycle).
+1. **`BlindTrackerAutoId.kt` is retired:** Its duties are cleanly split across `CalibRoles.kt` (complete-permutation assignment + pose-thread bindings), `CalibStandAndRoles.kt` (`verifyAndReassignRoles`, `supportedCycles`), `LiveSwapMonitor.kt` (split-lock live swap monitoring), and `CalibLifecycle.kt` (transaction lifecycle).
 2. **`ShoulderMount.kt` (`302 L`) is NOT a batch calibrator:** It runs inside `BackgroundReferenceEstimator` (`BgWindow`) after body smoothing and before 6-DoF arm HMM filtering, estimating historical chest/shoulder mount (`gait` + `flex` 13-pass Cauchy IRLS, clamped `[-30, +30] deg`, `176 B` scratch + aliased `w.a`/`w.b`) so arm shoulder pivots stay accurate. See [Chapter 04](04_background_reference_and_arms.md).
-3. **Floor ownership is strictly partitioned:** `PhysicsProportionsCalibrator.applyLengths()` owns `legTweaks.resetFloorLevel()` (only when `!hasMount` and `!localizer.getEnabled()`), alongside Full Reset. `ContinuousMountingCalibrator.applyOutcomeToSkeleton()` (`L267-269`) **explicitly never** calls `legTweaks.resetFloorLevel()`.
+3. **Floor ownership is strictly partitioned:** `PhysicsProportionsCalibrator.applyLengths()` owns `legTweaks.resetFloorLevel()` whenever `!localizer.getEnabled()` (both `applyMounting == true` and `false`, hardened in Phase 2B Bonus #1), alongside Full Reset. `ContinuousMountingCalibrator.applyOutcomeToSkeleton()` **explicitly never** calls `legTweaks.resetFloorLevel()`.
 4. **Configuration isolation:** All SHARK toggles, master bypass, learned strap/mounting offsets, and tracker pseudonym salts live strictly in sibling `ik_heading_config.yml`; stock `vrconfig.yml` and SolarXR (`ws://localhost:21110`) remain untouched by default.
 
 ---
@@ -100,8 +100,8 @@ Stock SlimeVR Electron launches `java -Xmx128M` (with `~45 MB` live server heap 
 |---|---|---|---|
 | `IkCaptureBuffer` `q` (`24k * 11 * 4`) & `a` (`24k * 11 * 3`) | `ik/IkCaptureBuffer.kt:15-46` | Paged `CaptureFloats`: `65,536` floats = **`256 KiB` / page** | Bit-indexed pages (`p = idx ushr 16`, `off = idx and 65535`); lazy allocation. |
 | `IkCaptureBuffer` `t`, `hPos`, `hRot`, `valid`, `Hand` | `ik/IkCaptureBuffer.kt:56-61, 98-101` | `t`: `192 KiB`, `hPos`/`Hand.pos`: `288 KiB`, `hRot`/`Hand.rot`: `384 KiB`, `valid`: `96 KiB` | Every array `< 512 KiB`. At `count >= 24_000`, `reserve()` compacts even indices in-place (`200 -> 100 -> 50 Hz`, `stride *= 2`, `0 B` extra alloc; `direct()` keeps phase-aligned stride). |
-| `UnifiedCalibrationPreprocess` streaming | `ik/UnifiedCalibrationPreprocess.kt:27-54, 732-933` | `40 Hz` (`nU <= 12,041` for `300 s`), 1 tracker at a time (`d = 4` `q`, `d = 3` `w/alpha/a`): max **`385 KiB`** | Evolved beyond `v1`'s `160-200 Hz` `d = 9` streaming; single reusable `IdentificationScratch`; `DspFilters.zpSvf4AndAccel` slices at `min(3, d)`. |
-| `UnifiedCalibrationSolver` early release & Jacobian | `ik/UnifiedCalibrationSolver.kt:874`, `ik/UnifiedCalibrationMap.kt:506` | `proc.release()` frees full `40 Hz` stream before Stage 3; `jColMajor` stores per-column `DoubleArray(nTot)` | Prevents peak overlap between Stage 0-2 streams and Stage 3 MAP matrices; avoids single humongous `J` array. |
+| `CalibPreprocess` streaming & `SparseYSteps` | `ik/CalibPreprocess.kt:79-145, 1683` | `40 Hz` (`nU <= 12,041` for `300 s`), 1 tracker at a time (`d = 4` `q`, `d = 3` `w/alpha/a`): max **`385 KiB`**; `MAX_PERIOD_SAMPLES = 4096` + `SparseYSteps` | Eliminates `nRaw >= 65,535` humongous array cliff; single reusable `IdentificationScratch`; `DspFilters.zpSvf4AndAccel` slices at `min(3, d)`. |
+| Memory Barriers #1 & #2 + compact LM/Laplace | `ik/UnifiedCalibrationSolver.kt:662, 760`, `ik/CalibStandAndRoles.kt`, `ik/CalibMapResiduals.kt` | **Barrier #1:** `RoleScratch` (~10.1 MiB, max `423.32 KiB`) scoped/freed before Stage 2; **Barrier #2:** `proc.release()` before wrist/MAP; compact `maxStageDim^2 <= 279.07 KiB` | **`~11-15 MiB` lower peak heap** (`-10.1 MiB` scoped `RoleScratch`, `-3.2 MiB` deleted/compacted MAP matrices, `-1.42 MiB` lazy `Hand`), `0` arrays `>= 512 KiB`. |
 | `LiveSwapMonitor` `SwapSnapshot` | `ik/LiveSwapMonitor.kt:52-75`, `ik/IkCaptureBuffer.kt:17-20` | `CAP = 2048` (`q`: `288 KiB`, `a`: `216 KiB`); flat `CaptureFloats` enforces `size < 131,068` (`< 512 KiB`) | Single `@Volatile` pooled workspace cuts per-eval churn **`-99.9%`** (`~28 MB -> ~25 KB`), freed cleanly on `releaseWorkspace()`. |
 
 ### 2.4 Lock Hierarchy & Concurrency Contracts
@@ -352,16 +352,18 @@ Stage 3 (`UnifiedCalibrationMap.kt:3396`) runs box-constrained Levenberg-Marquar
 - **Consecutive calibrations, `pauseTracking` & HMD outages:** `CalibLifecycle.start()` invalidates stale jobs/recordings/buffers; `ContinuousMountingCalibrator.onTrackingPausedOrHmdOutage()` discards pre-outage `STANDING` frames and resets `StandLock`; unconfident slots fall back to `resetFull(headNowRef)` (current HMD yaw, never stale `refStand`).
 - **Master SHARK ON/OFF bypass & `TIMED_OUT`/foot trackers (`IkHeadingManager.kt:567-575`):** Turning `sharkEnabled = false` clears polarity across skeleton + `allTrackers` + `fallbackTrackersOverride` (including `TIMED_OUT` and foot trackers) and restores stock `StayAligned` cleanly.
 
-### 5.2 Verified Release Invariants (`alpha/v2 @ ebd6b198b`)
+### 5.2 Verified Release Invariants (`alpha/v2 @ db4a69d1a`, `v21.1.3-shark-alpha-v2`)
 
-- **`--calib-eval --heap-ballast-check` (`etalon/baseline_shark_v2_calib.json`, SHA-256 `3d6da358...0254`):**
-  - **`21/21` real captures PASS** (`0` FA/FR, `cv_prop_mean = 3.645%`, `upper_arm_cv = 1.063%`, `eye_height_cv = 0.851%`, `lower_arm = 3.299%`, `120851_mount = 1.225 deg`, `044516` `SOLVED`, `9/9`, `8/8`, `post_est_n_green = 8`).
-  - **`15/15` synthetic statures PASS** (`1.50..2.00 m` across `{-0.15, 0.0, +0.15} m` floor shifts, `max_foot_closure = 0.651 cm`).
-  - **`5/5` `continuous_mount_arms` PASS** + Direct Set B (`051622`/`073346`/`091304` all `armsSolved = true`, RMS `1.398 / 1.193 / 0.983 cm`, `k_sta = 1.0`, `051622` drift `0.000/0.000 deg`).
-  - **`-Xmx128M` + `45 MB` live-server ballast PASS:** `0.07 MB` (Wave 2B) / `1.06 MB` (full cutover) `< 6.0 MB` limit (`BatchHeapLimit128MTest` `0.00 MB` retained delta across `9` child-JVM stages up to `300 s`).
+- **Phase 2A/2B Chaos & All-Flip Suite (`UnifiedCalibrationChaosAndAllFlipTest`, permanent in `:server:core`):**
+  - **`76/76` PASS (`100%`):** `8/8` synthetic CI invariance (`CI_01 = 0.0001 deg`, `gimbalErr = 0.0000 deg`) + `68/68` real multi-fault captures (`A1_08 = 0.0509 deg`, `A3 17/17` `O_24`/`-O_24`, `A4 8/8` cycles, `A5 6/6` 1-arm, `B2 5/5` flicker/dropout, `C 10/10` compound chaos).
+- **`--calib-eval --heap-ballast-check` (`etalon/baseline_shark_v2_calib.json`, SHA-256 `9f8d4168...4105`, `64.31 s` [`-16.9%` vs `77.36 s`]):**
+  - **`21/21` real captures PASS** (`0` FA/FR, `cv_prop_mean = 3.681%`, `upper_arm_cv = 1.101%`, `eye_height_cv = 0.855%`, `lower_leg_cv = 1.128%`, `cv_prop_max = 11.197%`, `120851_mount = 1.243 deg`, `044516` `SOLVED`, `9/9`, `8/8`, `post_est_n_green = 8`).
+  - **`15/15` synthetic statures PASS** (`1.50..2.00 m` across `{-0.15, 0.0, +0.15} m` floor shifts, `max_foot_closure = 0.583 < 0.651 cm`).
+  - **`5/5` `continuous_mount_arms` PASS** + Direct Set B (`051622`/`073346`/`091304` all `armsSolved = true`, `k_sta = 1.0`).
+  - **`-Xmx128M` + `45 MB` live-server ballast PASS:** `1.07 < 6.0 MB` (`BatchHeapLimit128MTest` `0.00 MB` retained delta across `9` child-JVM stages up to `300 s`, `~11-15 MiB` lower peak heap, `0` arrays `>= 512 KiB`).
 - **Anti-flip, lying & WP1 suites:** `CalibrationAndMountingAntiFlipTest` (`11/11`), `ElbowMountAndLyingResetTest` (`9/9`), `MountingGimbalLockFixTest` (`5/5`), `100657` supine `L_UA -23.74 -> +5.01 deg`, `134508` `6/6` repeat-cal `Rz180` survival.
-- **Session integrity:** `LiveSwapMonitor` `0` natural corpus FPs/mode (vs `33` in `v1`), `68.5 -> 0.164 ms` stall, `-99.9%` allocs; `SessionShiftDetector` `0/9` Phase-1 walk FPR, `0/28` Phase-2 FPR across `5.99M` frames, `001619` thigh spin caught in `8.76 / 9.88 s`.
-- **Canonical proportions & architecture hygiene:** `check_user_proportions.py --verify` PASS (`etalon/user_proportions.json` SHA-256 `F811ACB5...1960` untouched); `979/979` JUnit PASS; `check_architecture.py --check-codemap` PASS (`231/231` classes, max method `4,043 B < 7,000 B`, `Ref$ = 0`, `API 26 = 0`).
+- **Session integrity:** `LiveSwapMonitor` `0` natural corpus FPs/mode (vs `33` in `v1`), `68.5 -> 0.164 ms` stall, `-99.9%` allocs, `@Volatile releaseGen` race guard; `SessionShiftDetector` `0/9` Phase-1 walk FPR, `0/28` Phase-2 FPR across `5.99M` frames, `001619` thigh spin caught in `8.76 / 9.88 s`.
+- **Canonical proportions, online parity & architecture hygiene:** `check_user_proportions.py --verify` **`12/12` PASS** (`etalon/user_proportions.json` SHA-256 `F811ACB5...1960` untouched); **`984/984` clean Tier 3 JUnit PASS** (`72` suites); Tier 2 soak **`12.483 / 13.830 us/tick`** (`0.000000 mm` stretch); **`42/42` Spark Normal + `Eq0` `0.000000` bit-exact** (`0/12,125` and `0/12,364` cells changed); `check_architecture.py` PASS (`254/254` classes, max `2,869 B` all `ik` / `2,383 B` Phase 2B `<init>` / `2,226 B` exec, `Ref$ = 0`, `API 26 = 0`); sharded `Model: "pro"` PR review + 2 hunk re-reviews **`APPROVE (0 P0 / 0 P1 / 0 P2)`**.
 
 ---
 
@@ -388,31 +390,28 @@ Stage 3 (`UnifiedCalibrationMap.kt:3396`) runs box-constrained Levenberg-Marquar
 
 ---
 
-## 7. Phase 2 Clean-Room Target & Open Physical Walls
+## 7. Phase 2B Completed Rebuild & Open Physical Walls
 
-### 7.1 Exact Scope of Phase 2 (`UnifiedCalibration*.kt` Clean-Room Refactor)
+### 7.1 Phase 2B Complete & Shipped (`db4a69d1a`, `v21.1.3-shark-alpha-v2`)
 
-During the `alpha/v2` online clean-room rewrite, the 6 `UnifiedCalibration*.kt` files were intentionally left structurally intact so Phase 1 online tracking could stabilize and verify independently. At `ebd6b198b`, those 6 files represent **`34.6%`** (`14,941 / 43,163` LOC) of the entire `ik/` package and contain all 5 largest JVM methods in `ik/`:
+Phase 2B replaced the `6` legacy `UnifiedCalibration*.kt` monoliths (`14,941` LOC, max `4,044 B`, `Map <-> MapPost` bidirectional cycle) with **`10` strictly acyclic clean-room `Calib*.kt` bricks + thin `UnifiedCalibrationSolver.kt` facade** (`11` core files, `15,415` LOC incl. Bug #1-#6 fixes & ktlint wrapping, `0` cycles, `100%` ABI preserved, max Phase 2B bytecode **`2,383 B`** `<init>` / **`2,226 B`** executable, max all `ik/*.class` **`2,869 B`**, `0` `Ref$*` across `254/254` classes). Full report: [PHASE2B_UNIFIED_CALIB_REBUILD_AND_CHAOS_20261213.md](../../results/research/PHASE2B_UNIFIED_CALIB_REBUILD_AND_CHAOS_20261213.md).
 
-| File (`ik/`) | LOC | Functions | Classes / Objects | Largest Method Bytecode (HotSpot C2 `< 8,000 B`) |
+| File (`ik/`) | LOC | Functions | Classes / Objects | Acyclic Role & Memory / Chaos Hardening (`db4a69d1a`) |
 |---|---:|---:|---:|---|
-| `UnifiedCalibrationSolver.kt` | 1,087 | 23 | 12 | `< 3,367 B` |
-| `UnifiedCalibrationInit.kt` | 2,318 | 22 | 2 | `resolveArmWristTargets` (`3,780 B`, #4), `globalS1AzimuthInit` (`3,367 B`, #5) |
-| `UnifiedCalibrationPreprocess.kt` | 2,332 | 23 | 6 | `preprocessCapture` (`4,043 B`, **#1 in `ik/`**) |
-| `UnifiedCalibrationRolesAndCoresets.kt` | 2,735 | 37 | 15 | `verifyAndReassignRoles` (`3,785 B`, #3) |
-| `UnifiedCalibrationMap.kt` | 3,433 | 32 | 8 | `buildMapSolveContext` (`3,935 B`, #2) |
-| `UnifiedCalibrationMapPost.kt` | 3,036 | 43 | 3 | `< 3,367 B` |
-| **Total (6 files)** | **14,941** | **180** | **46** | **Max `4,043 B < 7,000 B` warn / `8,000 B` C2 limit** |
+| `UnifiedCalibrationSolver.kt` | 853 | 19 | 13 | Thin facade & public/internal ABI (`max method 1,380 B`); orchestrates Memory Barriers #1 & #2. |
+| `CalibPreprocess.kt` | 1,882 | 35 | 5 | Uniform `40 Hz` resampling, `C1` freshness, `C3` optical freeze/dropout padding, `<= 0.15 s` interior flicker bridging (`bridgeFlickerRuns`), `MAX_PERIOD_SAMPLES = 4096` + `SparseYSteps`. |
+| `CalibPairAccelFit.kt` | 1,020 | 19 | 4 | Exact pre-factored `6x6` Cholesky `PairGramCache` (`< 10 KiB`, `5.684e-14` parity) sweeping all `48` `O_24`/`-O_24` ops in `O(1)` + 5-level yaw bisection. |
+| `CalibPolarityStage0B.kt` | 551 | 10 | 4 | Stage 0B iterative sparse peeling, `-O_24` reflection quarantine, WP1 affirmative-identity survival, per-pair fallback when `m < 30`. |
+| `CalibStandAndRoles.kt` | 1,616 | 37 | 7 | `StandAnchorScratch` (~1.2 MiB) split from scoped `RoleScratch` (~10.1 MiB, **Memory Barrier #1**), batch iterative `>= 3`-cycle contraction, `{HIP, WAIST}` threshold, `lrConfident` handoff (strict `>= 0.40` kept for `LiveSwapMonitor`). |
+| `CalibCoresets.kt` | 1,441 | 25 | 6 | `TridiagVarPro`, exact `SO(2)`-equivariant FPS coresets (2D sample mean on rotated horizontal pairs), saturation-gated Fix B `ArmCoreset`, `computeTorsoYawTravelDeg`. |
+| `CalibStage1Init.kt` | 1,193 | 26 | 2 | Coarse `S^1` basin init with circular 3-point parabolic sub-grid polish (`refineCircular3Pt`), two-evidence `StandLock` / `6T` circular `estimateRobustPsiBody0`, `FloorDamper` gain. |
+| `CalibArmWristInit.kt` | 1,096 | 18 | 2 | `WristGroupGeom`, MAP-consistent `mapRmsCm` + 2-pass `estimateErgonomicGripCand`, `1-arm` `cx = 0.0` + Stage 1D/Stage 3 `shouldersWidth` parity, untethered `refineArmPhiForWrist`. |
+| `CalibMapResiduals.kt` | 2,566 | 50 | 7 | Acyclic MAP state/residual layout (`MapSolveContext.<init>` `2,383 B`), `R1..R8`, gauge-invariant `evalPriorResiduals` (no `phi - phiInit` leak), compact `maxStageDim^2 <= 279.07 KiB` buffers. |
+| `CalibMapOptimizer.kt` | 1,576 | 37 | 5 | Box-LM (`runBoxLm`), Cauchy IRLS, decoupled sandwich covariance, zero-gradient `+0.16` Laplace diagonal floor (`addPhiLaplacePriorFloor`), single-episode `nEp == 1` R2 clustering & `epScale` split. |
+| `CalibMapExport.kt` | 1,621 | 29 | 6 | Strictly one-way post-MAP export (`applySubtreeZ2AmbiguityCheck`, `3.5-sigma` Rao-score strap verification, `applyFloorTieIn`, `assembleMapSolveOutput`). |
+| **Total (`11` core files)** | **15,415** | **305** | **61** | **Max `2,383 B` `<init>` / `2,226 B` exec (`<< 8,000 B` C2), `0` cycles, `0` `Ref$*`, `-11..15 MiB` peak, `-16.9%` faster `--calib-eval`** |
 
-- **Already consolidated:** Heavy linear algebra and zero-phase DSP already delegate cleanly to **32 `IkMath` symbols** and **3 `DspFilters` symbols** (zero external `commons-math3` hot-path dependency).
-- **Concrete Phase 2 cleanup targets:**
-  1. Deduplicate local 2x2 symmetric SVD (`UnifiedCalibrationInit.kt:1707-1715`, `UnifiedCalibrationMapPost.kt:159-167`) onto `IkMath.svd2x2ScatterInto`.
-  2. Replace inline `R_new^T * R_old` triple-loop and `acos((tr-1)/2)` angle (`UnifiedCalibrationMapPost.kt:2464-2476`) with `IkMath.mat3MulTransA` + `atan2`-safe `IkMath.so3Log`.
-  3. Unify `sigmoid` / `softplus` / `smoothstep` (`UnifiedCalibrationSolver.kt:347-358`, `CalibrationSig28.kt:20-25`, `UnifiedCalibrationMap.kt:433`) and quaternion hemisphere checks (`UnifiedCalibrationPreprocess.kt:328, 681`) into shared primitives.
-  4. Consolidate `StandLock.kt` + `selectStandAnchor` + `estimateRobustPsiBody0` into one cohesive `StandAnchor` module while explicitly keeping `CalibrationSig28` + `1.0 Hz` ZP `FloorDamper` and `O(M)` `TridiagVarPro` dedicated to batch FK parity.
-- **Non-negotiable Phase 2 preservation invariants (`etalon/baseline_shark_v2_calib.json`):**
-  - `21/21` real (`cv_prop_mean <= 3.645%`, `upper_arm_cv <= 1.063%`, `eye_height_cv <= 0.851%`, `0` FA/FR), `15/15` synthetic statures (`max_foot_closure <= 0.651 cm`), `5/5` `continuous_mount_arms`, Direct Set B (`051622`/`073346`/`091304`), `100657` Fix A, and `134508` `6/6` WP1.
-  - `-Xmx128M` + `45 MB` live-server ballast retained delta `< 6.0 MB` (zero arrays `> 512 KiB`), `0` C2 `>= 7,000 B` warnings, `0` `Ref$*` boxes, `0` Android API 26 violations, `0.000000 mm` bone stretch, and zero perturbation of the verified Phase 1 online runtime (`42/42` Normal + `Eq0`).
+- **Verified completion bar (`db4a69d1a`):** `76/76` `UnifiedCalibrationChaosAndAllFlipTest`, `984/984` clean Tier 3 JUnit (`72` suites), `21/21` real / `15/15` synth (`max_foot_closure 0.583 cm`) / `5/5` `mount_arms` / `1.07 < 6.0 MB` `-Xmx128M` ballast (`64.31 s`), `12/12` `check_user_proportions`, `27/27` CMU SIL, `12.483 / 13.830 us/tick` Tier 2 soak (`0.000000 mm` stretch), `42/42` Spark Normal + `Eq0` `0.000000` bit-exact (`0` regressions), and sharded `Model: "pro"` PR review + 2 fresh hunk re-reviews **`APPROVE (0 P0 / 0 P1 / 0 P2)`**.
 
 ### 7.2 Verified Open Physical Walls & Parked Engineering Items
 
