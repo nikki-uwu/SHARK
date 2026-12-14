@@ -1,0 +1,122 @@
+{
+  "schema_version": 2,
+  "recording": "autocalib_mounting_2026-12-14_040657.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "n_frames": 8916,
+  "duration_s": 55.186,
+  "effective_hz": 161.54,
+  "dropped_frames": 0,
+  "server_version": "db4a69d1",
+  "resets": [],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "notes": "Classic Auto-Mount calibration capture (stand still, 2 forward bends / ski poses, standing bilateral arm sweeps, room walking with sharp turns and head-vs-torso glances, final quiet stand to stop). Immediately after Auto-Mount solved and applied during the 30.408 s gap before paired live capture rec_2026-12-14_040823, nikki checked standing posture and observed legs, knees, and hip angled slightly to the right relative to true forward (a recurring post-Auto-Mount symptom).",
+  "linked_pair": {
+    "relationship": "auto_mount_then_live_followup",
+    "role": "auto_mount_calibration",
+    "partner_recording": "rec_2026-12-14_040823.slimebin",
+    "partner_recording_id": "rec_2026-12-14_040823",
+    "self_start_utc": "2026-12-14T03:06:57.898Z",
+    "self_end_utc": "2026-12-14T03:07:53.084Z",
+    "partner_start_utc": "2026-12-14T03:08:23.492Z",
+    "partner_end_utc": "2026-12-14T03:10:02.370Z",
+    "gap_s": 30.408,
+    "gap_direction": "partner_follows_self",
+    "resets_in_gap": "auto_mount_solve_and_apply_only",
+    "notes": "Locked in time as a pair: Auto-Mount calibration (autocalib_mounting_2026-12-14_040657) followed 30.408 s later by immediate live behavior after apply (rec_2026-12-14_040823) with zero additional resets or re-applies."
+  },
+  "artifact_windows": [
+    {
+      "id": "A01_minor_rf_stale",
+      "t0_s": 14.66,
+      "t1_s": 28.45,
+      "slots": [
+        "HIP",
+        "WAIST",
+        "CHEST",
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "Brief single-tracker RF age > 50 ms blips with zero disconnects or frame drops: WAIST [14.67..14.76 s, max 142.9 ms, 15 frames] and [20.46..20.48 s, max 68.9 ms, 4 frames], HIP [19.32..19.36 s, max 88.3 ms, 7 frames], CHEST [20.18..20.20 s, max 68.1 ms, 4 frames], R_UA [28.42..28.44 s, max 71.8 ms, 4 frames]."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "G01_automount_classic_with_post_apply_side_offset",
+      "t0_s": 0.0,
+      "t1_s": 55.186,
+      "kind": "calib_automount",
+      "slots": "all",
+      "notes": "Classic Auto-Mount calibration (stand, 2 ski poses, standing bilateral arm sweeps, room walking with turns and head glances, quiet stop). Paired with immediate live follow-up rec_2026-12-14_040823 (30.408 s later) after nikki observed legs, knees, and hip angled slightly right relative to true forward right after apply."
+    },
+    {
+      "id": "G02_automount_head_vs_torso_glances_in_walk",
+      "t0_s": 36.5,
+      "t1_s": 45.1,
+      "kind": "walk_turns_with_head_glance",
+      "slots": [
+        "HIP",
+        "WAIST",
+        "CHEST",
+        "L_TH",
+        "R_TH",
+        "L_SH",
+        "R_SH"
+      ],
+      "notes": "Room walking sharp turns with large head-vs-torso glances: head lags torso by +66.2 deg at 37.55 s during CW turn and sustains -28..-43.5 deg glance at 41.67..45.0 s during turnaround."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0001",
+      "t0_s": 0.0,
+      "t1_s": 10.15,
+      "label": "automount_stand_calm",
+      "notes": "Initial quiet standing stance (spd 0.00..0.04 m/s, hmdY 1.61..1.62 m, HMD yaw -6..-3 deg; brief right-hand UI click at 0..1 s, then arms hanging down). Pre-Auto-Mount adj_yaw spread across torso/legs/arms."
+    },
+    {
+      "id": "S0002",
+      "t0_s": 10.15,
+      "t1_s": 14.66,
+      "label": "automount_deep_squat",
+      "notes": "Forward Bend / Ski Pose #1 (dur 4.51 s, peak 13.12 s: dY -69.1 cm, hmdY 0.926 m, chTilt 68.8 deg, lThTilt 69.3 deg, rThTilt 63.4 deg, shins 20..23 deg, elbows bent 95..121 deg, HMD yaw steady -5..-4 deg)."
+    },
+    {
+      "id": "S0003",
+      "t0_s": 14.66,
+      "t1_s": 16.87,
+      "label": "automount_stand_transition",
+      "notes": "Brief upright recovery between Ski Pose #1 and #2 (hmdY 1.61..1.62 m, spd <= 0.18 m/s; minor WAIST RF blip 14.67..14.76 s)."
+    },
+    {
+      "id": "S0004",
+      "t0_s": 16.87,
+      "t1_s": 20.4,
+      "label": "automount_deep_squat",
+      "notes": "Forward Bend / Ski Pose #2 (dur 3.53 s, peak 19.01 s: dY -64.9 cm, hmdY 0.968 m, chTilt 62.9 deg, lThTilt 69.9 deg, rThTilt 64.2 deg, shins 18..23 deg, elbows bent 98..118 deg, HMD yaw steady -9..-7 deg)."
+    },
+    {
+      "id": "S0005",
+      "t0_s": 20.4,
+      "t1_s": 33.1,
+      "label": "arm_sweeps_standing",
+      "notes": "Standing bilateral arm calibration (hmdY 1.61..1.62 m, spd 0.01..0.03 m/s, torso stationary, hand speed 0.51..1.18 m/s): bent-elbow curls/sweeps 21..25 s (bend 45..81 deg), raised straight-arm sweeps 25..31 s (uaTilt 40..65 deg), and bent-elbow sweeps 31..33 s (bend 69..84 deg)."
+    },
+    {
+      "id": "S0006",
+      "t0_s": 33.1,
+      "t1_s": 51.0,
+      "label": "automount_walk_turns",
+      "notes": "Room walking with sharp turns and head-vs-torso glances (spd 0.31..0.81 m/s): forward walk 33.1..36.5 s, CW right turn 36.5..38.4 s (head lag +66.2 deg at 37.55 s), straight walk 38.4..41.0 s, turnaround 41.0..45.1 s (sustained glance -43.5 deg peak at 41.67 s), and curved return walk 45.1..51.0 s."
+    },
+    {
+      "id": "S0007",
+      "t0_s": 51.0,
+      "t1_s": 55.186,
+      "label": "automount_stop_ui",
+      "notes": "Final quiet standing to stop Auto-Mount (spd 0.09 -> 0.00 m/s, hmdY 1.61..1.62 m, HMD +1..+6 deg, right elbow bent 75..78 deg to stop UI). Auto-Mount solve + apply occurred in the 30.408 s gap immediately after this capture."
+    }
+  ]
+}

@@ -1,0 +1,163 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-12-14_040823.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "n_frames": 15921,
+  "duration_s": 98.878,
+  "effective_hz": 161.01,
+  "dropped_frames": 0,
+  "server_version": "db4a69d1",
+  "resets": [],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "notes": "Immediate live follow-up recording started 30.408 s after paired Auto-Mount capture autocalib_mounting_2026-12-14_040657 applied, with zero additional resets or re-applies. Captures initial standing check (where nikki observed legs, knees, and hip angled slightly right relative to true forward right after Auto-Mount), fast-paced room walking with 18 major turns, bilateral bent-elbow arm movements during walking (30.90-36.69 s and 41.32-44.15 s), and 3 end ski poses (80.54-83.70 s, 86.19-89.22 s, 91.29-94.49 s) designed to supply full lower-body and upper-arm kinematic observability and test whether live tracking recovers the post-Auto-Mount offset.",
+  "linked_pair": {
+    "relationship": "auto_mount_then_live_followup",
+    "role": "live_followup_after_apply",
+    "partner_recording": "autocalib_mounting_2026-12-14_040657.slimebin",
+    "partner_recording_id": "autocalib_mounting_2026-12-14_040657",
+    "self_start_utc": "2026-12-14T03:08:23.492Z",
+    "self_end_utc": "2026-12-14T03:10:02.370Z",
+    "partner_start_utc": "2026-12-14T03:06:57.898Z",
+    "partner_end_utc": "2026-12-14T03:07:53.084Z",
+    "gap_s": 30.408,
+    "gap_direction": "self_follows_partner",
+    "resets_in_gap": "auto_mount_solve_and_apply_only",
+    "notes": "Locked in time as a pair: immediate live follow-up (rec_2026-12-14_040823) started 30.408 s after Auto-Mount calibration (autocalib_mounting_2026-12-14_040657) applied, with zero additional resets or re-applies."
+  },
+  "artifact_windows": [
+    {
+      "id": "A01_minor_rf_stale",
+      "t0_s": 2.41,
+      "t1_s": 83.93,
+      "slots": [
+        "L_TH",
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "Brief isolated single-tracker RF age > 50 ms blips with zero disconnects or frame drops: R_UA [2.42..2.44 s, max 71.9 ms, 4 frames] and [83.89..83.92 s, max 73.0 ms, 4 frames], L_TH [58.76..58.78 s, max 69.0 ms, 4 frames]."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "G01_post_automount_standing_check",
+      "t0_s": 0.0,
+      "t1_s": 3.5,
+      "kind": "post_automount_initial_stance",
+      "slots": "all",
+      "notes": "Initial standing check 30.408 s after Auto-Mount apply (040657) with zero additional resets: nikki observed legs, knees, and hip angled slightly right relative to true forward (head glanced -31..-32 deg right toward UI until turning forward at 3.0..3.8 s)."
+    },
+    {
+      "id": "G02_fast_walk_lower_body_and_arm_recovery",
+      "t0_s": 3.5,
+      "t1_s": 79.5,
+      "kind": "live_recovery_walk_and_arms",
+      "slots": "all",
+      "notes": "Fast room walking with 18 major turns (mean 0.595 m/s, p95 0.883 m/s, max 1.087 m/s, 3067.2 deg chest yaw travel: 12 CW / 6 CCW turns) plus bilateral bent-elbow arm sweeps (30.90-36.69 s) and bicep curls (41.32-44.15 s) supplying full lower-body and upper-arm kinematic observability."
+    },
+    {
+      "id": "G03_end_ski_poses_offset_verification",
+      "t0_s": 80.54,
+      "t1_s": 94.49,
+      "kind": "post_walk_ski_pose_check",
+      "slots": [
+        "HIP",
+        "WAIST",
+        "CHEST",
+        "L_TH",
+        "R_TH",
+        "L_SH",
+        "R_SH"
+      ],
+      "notes": "Three end-of-session ski poses (80.54-83.70 s peak 81.81 s, 86.19-89.22 s peak 88.07 s, 91.29-94.49 s peak 93.25 s; dY -64.5..-70.7 cm) to test whether live tracking recovered the post-Auto-Mount rightward leg/knee/hip offset; raw recorded imu_adj_rot still shows asymmetric R_SH bend azimuth -18.3..-20.8 deg and R_TH -5.7..-8.9 deg."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0001",
+      "t0_s": 0.0,
+      "t1_s": 3.5,
+      "label": "standing_post_automount_check",
+      "notes": "Initial stationary standing check 30.408 s after Auto-Mount apply (spd 0.00..0.02 m/s, hmdY 1.624 m; head glanced -31..-32 deg right clicking Start Record, right elbow bent 90..93 deg, head turns forward 3.0..3.8 s). Exhibits post-Auto-Mount rightward leg/knee/hip offset."
+    },
+    {
+      "id": "S0002",
+      "t0_s": 3.5,
+      "t1_s": 30.9,
+      "label": "walking_fast_turns",
+      "notes": "Warm-up room walk (4..12 s, 0.22..0.47 m/s) accelerating into fast-paced room loops with sharp turns (12..30.9 s, 0.52..0.87 m/s)."
+    },
+    {
+      "id": "S0003",
+      "t0_s": 30.9,
+      "t1_s": 36.69,
+      "label": "walking_arm_sweeps_bent_elbow",
+      "notes": "Bilateral sustained bent-elbow arm movements during walking (dur 5.79 s, walk 0.40..0.61 m/s): L triBend med 102.6 / max 131.4 deg (uaTilt 51.1 deg, lhV 1.14 m/s), R triBend med 96.8 / max 134.6 deg (uaTilt 51.8 deg, rhV 1.07 m/s)."
+    },
+    {
+      "id": "S0004",
+      "t0_s": 36.69,
+      "t1_s": 41.32,
+      "label": "walking_fast_turns",
+      "notes": "Continuous active room walking and turns between bent-elbow arm movement segments (0.40..0.61 m/s)."
+    },
+    {
+      "id": "S0005",
+      "t0_s": 41.32,
+      "t1_s": 44.15,
+      "label": "walking_arm_curls_bent_elbow",
+      "notes": "Two rapid bilateral deep bent-elbow / bicep-curl bursts while walking (41.32-42.27 s and 43.08-44.15 s): triBend med 112..119 deg (max 157..158 deg), upper arms near hanging (uaTilt 16..17 deg), hand speed 1.26..1.39 m/s."
+    },
+    {
+      "id": "S0006",
+      "t0_s": 44.15,
+      "t1_s": 80.54,
+      "label": "walking_fast_turns",
+      "notes": "Fast-paced room walking loops with multiple CW/CCW turns (45..78 s, 0.45..0.73 m/s, max 1.087 m/s; total walk segment covers 18 major turns and 3067.2 deg chest yaw travel), decelerating at 78..80.54 s into ski-pose stance facing ~-3 deg."
+    },
+    {
+      "id": "S0007",
+      "t0_s": 80.54,
+      "t1_s": 83.7,
+      "label": "ski_pose_end_check",
+      "notes": "End Ski Pose #1 (dur 3.15 s, peak 81.81 s: dY -64.5 cm, hmdY 0.980 m, HMD yaw -3.4 deg, CHEST tilt 67.8 deg, L_TH 66.8 / R_TH 61.8 deg, L_SH 23.4 / R_SH 21.1 deg)."
+    },
+    {
+      "id": "S0008",
+      "t0_s": 83.7,
+      "t1_s": 86.19,
+      "label": "standing_between_ski_poses",
+      "notes": "Full upright return between Ski Pose #1 and #2 (hmdY 1.62 m, spd 0.04 m/s; brief R_UA RF blip 83.89..83.92 s)."
+    },
+    {
+      "id": "S0009",
+      "t0_s": 86.19,
+      "t1_s": 89.22,
+      "label": "ski_pose_end_check",
+      "notes": "End Ski Pose #2 (dur 3.03 s, peak 88.07 s: dY -66.6 cm, hmdY 0.959 m, HMD yaw -2.9 deg, CHEST tilt 67.1 deg, L_TH 67.5 / R_TH 62.1 deg, L_SH 23.2 / R_SH 21.6 deg)."
+    },
+    {
+      "id": "S0010",
+      "t0_s": 89.22,
+      "t1_s": 91.29,
+      "label": "standing_between_ski_poses",
+      "notes": "Upright return between Ski Pose #2 and #3 (hmdY 1.61 m)."
+    },
+    {
+      "id": "S0011",
+      "t0_s": 91.29,
+      "t1_s": 94.49,
+      "label": "ski_pose_end_check",
+      "notes": "End Ski Pose #3 (dur 3.20 s, peak 93.25 s: dY -70.7 cm, hmdY 0.918 m, HMD yaw -0.7 deg, CHEST tilt 70.5 deg, L_TH 66.2 / R_TH 61.3 deg, L_SH 26.2 / R_SH 23.1 deg)."
+    },
+    {
+      "id": "S0012",
+      "t0_s": 94.49,
+      "t1_s": 98.878,
+      "label": "standing_stop_ui",
+      "notes": "Final upright stand (hmdY 1.62 m); glances right at 96..98.88 s (HMD -28..-30 deg, CHEST -6..-8 deg) with right elbow bent 76..94 deg to stop recording."
+    }
+  ]
+}
