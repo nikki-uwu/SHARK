@@ -76,11 +76,11 @@ from ref_cache_lookup import (  # noqa: E402
     resolve_existing_reference_cache_path,
 )
 from read_highrate_rec import HEADER_BYTES as SLIMEBIN_REC_HEADER_BYTES, REC_DTYPE as SLIMEBIN_REC_DTYPE  # noqa: E402
+from continuous_curve_eval import build_equalize_seed_from_ref  # noqa: E402
 from plot_ref_seeded_divergence import (  # noqa: E402
     EDGE_NAMES_9,
     EDGE_SHORT_LABELS,
     TRACKER_STYLES,
-    extract_ref_seed,
     resolve_start_frame,
 )
 from run_etalon_check import build_replay_jvm_flags  # noqa: E402
@@ -4152,190 +4152,10 @@ def _build_or_load_original_bundle_locked(
     return entry
 
 
-def _quat_xyzw_to_rotmat_3x3(q: np.ndarray) -> np.ndarray:
-    q = np.asarray(q, dtype=np.float64)
-    n = float(np.linalg.norm(q))
-    if not np.isfinite(n) or n <= 1e-12:
-        return np.eye(3, dtype=np.float64)
-    x, y, z, w = q[0] / n, q[1] / n, q[2] / n, q[3] / n
-    xx, yy, zz = x * x, y * y, z * z
-    xy, xz, yz = x * y, x * z, y * z
-    wx, wy, wz = w * x, w * y, w * z
-    return np.array([
-        [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz),       2.0 * (xz + wy)],
-        [2.0 * (xy + wz),       1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
-        [2.0 * (xz - wy),       2.0 * (yz + wx),       1.0 - 2.0 * (xx + yy)],
-    ], dtype=np.float64)
-
-
-def _rotmat_to_quat_xyzw_list(R: np.ndarray) -> list[float]:
-    R = np.asarray(R, dtype=np.float64)
-    tr = float(R[0, 0] + R[1, 1] + R[2, 2])
-    if tr > 0.0:
-        s = 2.0 * math.sqrt(tr + 1.0)
-        w = 0.25 * s
-        x = (R[2, 1] - R[1, 2]) / s
-        y = (R[0, 2] - R[2, 0]) / s
-        z = (R[1, 0] - R[0, 1]) / s
-    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
-        s = 2.0 * math.sqrt(max(1e-15, 1.0 + R[0, 0] - R[1, 1] - R[2, 2]))
-        w = (R[2, 1] - R[1, 2]) / s
-        x = 0.25 * s
-        y = (R[0, 1] + R[1, 0]) / s
-        z = (R[0, 2] + R[2, 0]) / s
-    elif R[1, 1] > R[2, 2]:
-        s = 2.0 * math.sqrt(max(1e-15, 1.0 + R[1, 1] - R[0, 0] - R[2, 2]))
-        w = (R[0, 2] - R[2, 0]) / s
-        x = (R[0, 1] + R[1, 0]) / s
-        y = 0.25 * s
-        z = (R[1, 2] + R[2, 1]) / s
-    else:
-        s = 2.0 * math.sqrt(max(1e-15, 1.0 + R[2, 2] - R[0, 0] - R[1, 1]))
-        w = (R[1, 0] - R[0, 1]) / s
-        x = (R[0, 2] + R[2, 0]) / s
-        y = (R[1, 2] + R[2, 1]) / s
-        z = 0.25 * s
-    n = math.sqrt(x * x + y * y + z * z + w * w)
-    if not math.isfinite(n) or n <= 1e-12:
-        return [0.0, 0.0, 0.0, 1.0]
-    inv = 1.0 / n
-    if w < 0.0:
-        inv = -inv
-    return [float(x * inv), float(y * inv), float(z * inv), float(w * inv)]
-
-
-def _rot_y_3x3(rad: float) -> np.ndarray:
-    c = math.cos(rad)
-    s = math.sin(rad)
-    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
-
-
-def _augment_seed_with_ref_mount_and_spine(
-    seed: dict[str, Any],
-    ref_dict: dict[str, Any],
-    f_start: int,
-) -> None:
-    # 1. AnalyticalSmoothSpine steady-state EMA init: pre-step state before f_start is f_start - 1
-    #    (at f_start == 0, the true pre-step state is cold: wSm=0.0, floorTransitionGain=1.0).
-    if f_start > 0:
-        if "spine_w_sm" in ref_dict:
-            v = float(ref_dict["spine_w_sm"][f_start - 1])
-            if math.isfinite(v):
-                seed["spine_w_sm"] = float(np.clip(v, 0.0, 1.0))
-        if "spine_floor_gain" in ref_dict:
-            v = float(ref_dict["spine_floor_gain"][f_start - 1])
-            if math.isfinite(v):
-                seed["spine_floor_gain"] = float(np.clip(v, 0.25, 1.0))
-
-    # 1b. Exact reference skeleton proportions (`__meta_json__["bo"]`) so Equalize (both SHARK and
-    #     Stock --shark-off) starts on the exact same bone lengths as `ref_v4_3` instead of stale
-    #     `.meta.json` boneOffsets. Gracefully omitted if unavailable.
-    meta_raw = ref_dict.get("__meta_json__")
-    if isinstance(meta_raw, str) and meta_raw:
-        try:
-            meta_obj = json.loads(meta_raw)
-        except Exception:
-            meta_obj = None
-        if isinstance(meta_obj, dict):
-            bo_raw = meta_obj.get("bo")
-            if isinstance(bo_raw, dict):
-                bone_offsets: dict[str, float] = {}
-                for bk, bv in bo_raw.items():
-                    if (
-                        isinstance(bk, str)
-                        and bk
-                        and isinstance(bv, (int, float))
-                        and not isinstance(bv, bool)
-                    ):
-                        fv = float(bv)
-                        if math.isfinite(fv):
-                            bone_offsets[bk] = fv
-                if bone_offsets:
-                    seed["bone_offsets"] = bone_offsets
-
-    # 2. Exact R_meas_0 = Ry(psi_seg) * R_raw * L_mount reconstruction for xfer_rc* / batch_mount segments
-    req = ("L_mount_ref", "psi_seg_rad", "m_ref_deg", "imu_raw_rot", "imu_adj_rot")
-    if not all(k in ref_dict for k in req):
-        return
-
-    mode_6t = int(seed.get("layout", 9)) == 6
-    if "slot_present" in ref_dict:
-        slot_present = np.asarray(ref_dict["slot_present"], dtype=bool)
-    else:
-        slot_present = np.ones(9, dtype=bool)
-        if mode_6t:
-            slot_present[[1, 7, 8]] = False
-
-    psi0 = np.asarray(ref_dict["psi_seg_rad"][f_start], dtype=np.float64)
-    L_ref0 = np.asarray(ref_dict["L_mount_ref"][f_start], dtype=np.float64)
-    m_apply = np.radians(np.asarray(ref_dict["m_ref_deg"][f_start], dtype=np.float64))
-    if mode_6t:
-        m_apply[1] = m_apply[0]
-    for ka in (7, 8):
-        if not slot_present[ka]:
-            m_apply[ka] = m_apply[2]
-
-    raw_f0 = ref_dict["imu_raw_rot"][f_start]
-    adj_f0 = ref_dict["imu_adj_rot"][f_start]
-    conn_f0 = (
-        np.asarray(ref_dict["imu_connected"][f_start], dtype=bool)
-        if "imu_connected" in ref_dict
-        else np.ones(9, dtype=bool)
-    )
-
-    L_sess = np.zeros((9, 3, 3), dtype=np.float64)
-    max_diff_deg = 0.0
-    for k in range(9):
-        if not slot_present[k]:
-            L_sess[k] = np.eye(3, dtype=np.float64)
-            continue
-        # offline_pose_reconstructor.py:4808: L_mount_ref = sess["L_mount"] @ rot_y(-m_apply)
-        L_k = L_ref0[k] @ _rot_y_3x3(float(m_apply[k]))
-        if not np.all(np.isfinite(L_k)):
-            L_sess[k] = np.eye(3, dtype=np.float64)
-            continue
-        # Project cleanly onto SO(3) via SVD
-        u_svd, _, vt_svd = np.linalg.svd(L_k)
-        L_k = u_svd @ vt_svd
-        if np.linalg.det(L_k) < 0.0:
-            u_svd[:, -1] *= -1.0
-            L_k = u_svd @ vt_svd
-        L_sess[k] = L_k
-
-        if conn_f0[k]:
-            R_raw = _quat_xyzw_to_rotmat_3x3(raw_f0[k]) if raw_f0.ndim == 2 else np.asarray(raw_f0[k], dtype=np.float64)
-            R_adj = _quat_xyzw_to_rotmat_3x3(adj_f0[k]) if adj_f0.ndim == 2 else np.asarray(adj_f0[k], dtype=np.float64)
-            R_m0 = _rot_y_3x3(float(psi0[k])) @ R_raw @ L_k
-            tr = float(np.trace(R_adj.T @ R_m0))
-            ang_deg = math.degrees(math.acos(max(-1.0, min(1.0, 0.5 * (tr - 1.0)))))
-            if ang_deg > max_diff_deg:
-                max_diff_deg = ang_deg
-
-    seed["raw_mount_diff_deg"] = round(float(max_diff_deg), 4)
-    if max_diff_deg > 0.05:
-        q_left = []
-        q_right = []
-        for k in range(9):
-            if slot_present[k]:
-                ha = 0.5 * float(psi0[k])
-                ql = [0.0, math.sin(ha), 0.0, math.cos(ha)]
-                if ql[3] < 0.0:
-                    ql = [-c for c in ql]
-                q_left.append(ql)
-                q_right.append(_rotmat_to_quat_xyzw_list(L_sess[k]))
-            else:
-                q_left.append([0.0, 0.0, 0.0, 1.0])
-                q_right.append([0.0, 0.0, 0.0, 1.0])
-        seed["use_raw_mount_override"] = True
-        seed["raw_mount_override_rc"] = int(seed.get("rc_start", 0))
-        seed["raw_mount_left_xyzw"] = q_left
-        seed["raw_mount_right_xyzw"] = q_right
-    else:
-        seed["use_raw_mount_override"] = False
-
-
 _REF_SEED_REQUIRED_KEYS: tuple[str, ...] = (
     "__meta_json__",
+    "bo",
+    "proportions_source",
     "t_s",
     "rc",
     "yaw_drift_deg",
@@ -4431,8 +4251,9 @@ def _load_or_extract_ref_seed(
             clamped_t_start = float(np.clip(t_start, 0.0, max(0.0, rec_end - 0.5)))
             clamped_dur = float(np.clip(duration_s, 1.0, max(1.0, rec_end - clamped_t_start)))
             f_start, start_label = resolve_start_frame(ref_dict, f"{clamped_t_start:.6f}")
-            seed = extract_ref_seed(ref_dict, f_start, clamped_dur)
-            _augment_seed_with_ref_mount_and_spine(seed, ref_dict, f_start)
+            seed = build_equalize_seed_from_ref(
+                ref_dict, f_start=f_start, duration_s=clamped_dur,
+            )
             ref_yaw_all = np.array(ref_dict["yaw_drift_deg"], dtype=np.float64, copy=True)
             ref_yaw_all.setflags(write=False)
 

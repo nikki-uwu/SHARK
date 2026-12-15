@@ -210,10 +210,28 @@ def _extract_ref_meta(ref: dict[str, Any]) -> dict[str, Any]:
                 meta.update(parsed)
         except Exception:
             pass
-    for k in ("stand_hmd_y", "mode_6t", "segment_boundaries", "rec_id"):
+    for k in ("stand_hmd_y", "mode_6t", "segment_boundaries", "rec_id", "bo", "proportions_source"):
         if k in ref and ref[k] is not None and k not in meta:
             meta[k] = ref[k]
     return meta
+
+
+def _extract_finite_bone_offsets(meta: dict[str, Any]) -> dict[str, float]:
+    bo_raw = meta.get("bo")
+    if not isinstance(bo_raw, dict):
+        return {}
+    bone_offsets: dict[str, float] = {}
+    for bk, bv in bo_raw.items():
+        if (
+            isinstance(bk, str)
+            and bk
+            and isinstance(bv, (int, float))
+            and not isinstance(bv, bool)
+        ):
+            fv = float(bv)
+            if math.isfinite(fv):
+                bone_offsets[bk] = fv
+    return bone_offsets
 
 
 def build_equalize_seed_from_ref(
@@ -221,16 +239,18 @@ def build_equalize_seed_from_ref(
     slimebin_path: str | Path | None = None,
     t_start_s: float = 0.0,
     *,
+    f_start: int | None = None,
     duration_s: float | None = None,
     layout: int | None = None,
 ) -> dict[str, Any]:
     """Build an Equalize seed dict matching Viewer `Equalize @ t_start_s`.
 
-    Unifies `plot_ref_seeded_divergence.extract_ref_seed` and
-    `shark_replay_viewer._augment_seed_with_ref_mount_and_spine`, including
-    `spine_w_sm`, `spine_floor_gain`, `use_raw_mount_override` for `xfer_*` /
-    `batch_mount` segments, `calibrated_mounting_mode=True`, and `carry_attachment`
-    readiness (`raw_mount_override_rc`, `raw_mount_left_xyzw`, `raw_mount_right_xyzw`).
+    Single canonical seed builder shared by `run_ref_spike_gate.py`,
+    `shark_replay_viewer.py`, and `plot_ref_seeded_divergence.py`, including
+    canonical reference `bone_offsets`, `spine_w_sm`, `spine_floor_gain`,
+    `use_raw_mount_override` for `xfer_*` / `batch_mount` segments,
+    `calibrated_mounting_mode=True`, and `carry_attachment` readiness
+    (`raw_mount_override_rc`, `raw_mount_left_xyzw`, `raw_mount_right_xyzw`).
     """
     t_s = np.asarray(ref["t_s"], dtype=np.float64)
     rc = np.asarray(ref["rc"], dtype=np.int32)
@@ -238,37 +258,39 @@ def build_equalize_seed_from_ref(
     if n < 2:
         raise ValueError(f"Reference too short for Equalize seed: n={n}")
 
-    if float(t_start_s) <= 0.0:
-        f_start = 0
+    if f_start is not None:
+        f_start_i = int(np.clip(int(f_start), 0, n - 1))
+    elif float(t_start_s) <= 0.0:
+        f_start_i = 0
     else:
-        f_start = int(np.clip(np.searchsorted(t_s, float(t_start_s)), 0, n - 1))
-        f_ahead = int(np.clip(np.searchsorted(t_s, float(t_s[f_start]) + 0.025), f_start, n - 1))
-        if rc[f_ahead] != rc[f_start]:
+        f_start_i = int(np.clip(np.searchsorted(t_s, float(t_start_s)), 0, n - 1))
+        f_ahead = int(np.clip(np.searchsorted(t_s, float(t_s[f_start_i]) + 0.025), f_start_i, n - 1))
+        if rc[f_ahead] != rc[f_start_i]:
             idx_r = np.where(rc == rc[f_ahead])[0]
             if len(idx_r) > 0:
-                f_start = int(idx_r[0])
+                f_start_i = int(idx_r[0])
 
-    t_start = float(t_s[f_start])
+    t_start = float(t_s[f_start_i])
     if duration_s is None:
         f_end = n - 1
         eff_dur_s = float(t_s[f_end] - t_start)
     else:
         t_end_target = t_start + float(duration_s)
-        f_end = int(np.clip(np.searchsorted(t_s, t_end_target), min(n - 1, f_start + 1), n - 1))
+        f_end = int(np.clip(np.searchsorted(t_s, t_end_target), min(n - 1, f_start_i + 1), n - 1))
         eff_dur_s = float(duration_s)
 
     meta = _extract_ref_meta(ref)
     mode_6t = bool(meta.get("mode_6t", False)) if layout is None else (int(layout) == 6)
     eff_layout = 6 if mode_6t else 9
 
-    yaw_drift = np.asarray(ref["yaw_drift_deg"][f_start], dtype=np.float64)
+    yaw_drift = np.asarray(ref["yaw_drift_deg"][f_start_i], dtype=np.float64)
     sigma_yaw = (
-        np.asarray(ref["sigma_yaw_deg"][f_start], dtype=np.float64)
+        np.asarray(ref["sigma_yaw_deg"][f_start_i], dtype=np.float64)
         if ("sigma_yaw_deg" in ref and ref["sigma_yaw_deg"] is not None)
         else np.full(9, 1.5, dtype=np.float64)
     )
     if "u_hat" in ref and ref["u_hat"] is not None:
-        u_hat_ref = np.asarray(ref["u_hat"][f_start], dtype=np.float64)
+        u_hat_ref = np.asarray(ref["u_hat"][f_start_i], dtype=np.float64)
     else:
         u_hat_ref = np.zeros((9, 6), dtype=np.float64)
     if u_hat_ref.shape[0] < 9:
@@ -277,38 +299,38 @@ def build_equalize_seed_from_ref(
         u_hat_ref = pad
 
     u_ch_vec = (
-        np.asarray(ref["u_ch_vec"][f_start], dtype=np.float64)
+        np.asarray(ref["u_ch_vec"][f_start_i], dtype=np.float64)
         if ("u_ch_vec" in ref and ref["u_ch_vec"] is not None)
         else np.array([0.0, 0.45, -0.10], dtype=np.float64)
     )
     m_ref_deg = (
-        np.asarray(ref["m_ref_deg"][f_start], dtype=np.float64)
+        np.asarray(ref["m_ref_deg"][f_start_i], dtype=np.float64)
         if ("m_ref_deg" in ref and ref["m_ref_deg"] is not None)
         else np.zeros(9, dtype=np.float64)
     )
     psi_seg_rad = (
-        np.asarray(ref["psi_seg_rad"][f_start], dtype=np.float64)
+        np.asarray(ref["psi_seg_rad"][f_start_i], dtype=np.float64)
         if ("psi_seg_rad" in ref and ref["psi_seg_rad"] is not None)
         else np.zeros(9, dtype=np.float64)
     )
     psi_seg_rad_by_rc: dict[str, list[float]] = {}
     if "psi_seg_rad" in ref and ref["psi_seg_rad"] is not None:
         psi_all = np.asarray(ref["psi_seg_rad"], dtype=np.float64)
-        rc_slice = rc[f_start : f_end + 1]
+        rc_slice = rc[f_start_i : f_end + 1]
         for rc_val in np.unique(rc_slice):
             rel_idx = int(np.argmax(rc_slice == rc_val))
-            psi_rc = psi_all[f_start + rel_idx]
+            psi_rc = psi_all[f_start_i + rel_idx]
             psi_seg_rad_by_rc[str(int(rc_val))] = [
                 float(x) if np.isfinite(x) else 0.0 for x in psi_rc
             ]
 
     is_upright = (
-        bool(ref["is_upright_obs"][f_start])
+        bool(ref["is_upright_obs"][f_start_i])
         if ("is_upright_obs" in ref and ref["is_upright_obs"] is not None)
         else True
     )
     default_hmd_y = (
-        float(ref["native_pos"][f_start, 0, 1])
+        float(ref["native_pos"][f_start_i, 0, 1])
         if ("native_pos" in ref and ref["native_pos"] is not None)
         else 1.70
     )
@@ -318,13 +340,13 @@ def build_equalize_seed_from_ref(
 
     u_min_eig = [60.0] * 9
     seg_id_val = (
-        int(ref["seg_id"][f_start])
+        int(ref["seg_id"][f_start_i])
         if ("seg_id" in ref and ref["seg_id"] is not None)
         else -1
     )
     for sb in meta.get("segment_boundaries") or []:
         if int(sb.get("sub_idx", -2)) == seg_id_val or (
-            int(sb.get("s0", -1)) <= f_start < int(sb.get("s1", -1))
+            int(sb.get("s0", -1)) <= f_start_i < int(sb.get("s1", -1))
         ):
             um = sb.get("u_min_eig", {}) or {}
             for ei, ename in enumerate(EDGE_NAMES_9):
@@ -338,18 +360,18 @@ def build_equalize_seed_from_ref(
         if key in ref and ref[key] is not None:
             arr = np.asarray(ref[key], dtype=np.float64)
             if arr.ndim == 2 and arr.shape[1] == 9:
-                drift_rate_dpm = [float(x) if np.isfinite(x) else 0.0 for x in arr[f_start]]
+                drift_rate_dpm = [float(x) if np.isfinite(x) else 0.0 for x in arr[f_start_i]]
             elif arr.ndim == 1 and arr.shape[0] == 9:
                 drift_rate_dpm = [float(x) if np.isfinite(x) else 0.0 for x in arr]
             break
 
     seed: dict[str, Any] = {
-        "f_start": int(f_start),
+        "f_start": int(f_start_i),
         "f_end": int(f_end),
         "t_start_s": t_start,
         "t_end_s": float(t_s[f_end]),
         "duration_s": eff_dur_s,
-        "rc_start": int(rc[f_start]),
+        "rc_start": int(rc[f_start_i]),
         "layout": eff_layout,
         "calibrated_mounting_mode": True,
         "stand_hmd_y": stand_hmd_y,
@@ -370,18 +392,26 @@ def build_equalize_seed_from_ref(
     if slimebin_path is not None:
         seed["slimebin_path"] = str(Path(slimebin_path))
 
-    # 1. AnalyticalSmoothSpine steady-state EMA init (pre-step state is f_start - 1).
-    if f_start > 0:
+    # 1. Exact reference skeleton proportions (`bo`) so Equalize (both SHARK and
+    #    Stock --shark-off) starts on the exact same bone lengths as `ref_v4_3`
+    #    instead of stale `.meta.json` boneOffsets. Gracefully omitted if unavailable.
+    bone_offsets = _extract_finite_bone_offsets(meta)
+    if bone_offsets:
+        seed["bone_offsets"] = bone_offsets
+        seed["seed_proportions_source"] = str(meta.get("proportions_source") or "ref_bo")
+
+    # 2. AnalyticalSmoothSpine steady-state EMA init (pre-step state is f_start_i - 1).
+    if f_start_i > 0:
         if "spine_w_sm" in ref and ref["spine_w_sm"] is not None:
-            v = float(ref["spine_w_sm"][f_start - 1])
+            v = float(ref["spine_w_sm"][f_start_i - 1])
             if math.isfinite(v):
                 seed["spine_w_sm"] = float(np.clip(v, 0.0, 1.0))
         if "spine_floor_gain" in ref and ref["spine_floor_gain"] is not None:
-            v = float(ref["spine_floor_gain"][f_start - 1])
+            v = float(ref["spine_floor_gain"][f_start_i - 1])
             if math.isfinite(v):
                 seed["spine_floor_gain"] = float(np.clip(v, 0.25, 1.0))
 
-    # 2. Exact R_meas_0 = Ry(psi_seg) * R_raw * L_mount reconstruction for xfer_* / batch_mount segments.
+    # 3. Exact R_meas_0 = Ry(psi_seg) * R_raw * L_mount reconstruction for xfer_* / batch_mount segments.
     req = ("L_mount_ref", "psi_seg_rad", "m_ref_deg", "imu_raw_rot", "imu_adj_rot")
     if all(k in ref and ref[k] is not None for k in req):
         if "slot_present" in ref and ref["slot_present"] is not None:
@@ -391,19 +421,19 @@ def build_equalize_seed_from_ref(
         if mode_6t:
             slot_present[[1, 7, 8]] = False
 
-        psi0 = np.asarray(ref["psi_seg_rad"][f_start], dtype=np.float64)
-        L_ref0 = np.asarray(ref["L_mount_ref"][f_start], dtype=np.float64)
-        m_apply = np.radians(np.asarray(ref["m_ref_deg"][f_start], dtype=np.float64))
+        psi0 = np.asarray(ref["psi_seg_rad"][f_start_i], dtype=np.float64)
+        L_ref0 = np.asarray(ref["L_mount_ref"][f_start_i], dtype=np.float64)
+        m_apply = np.radians(np.asarray(ref["m_ref_deg"][f_start_i], dtype=np.float64))
         if mode_6t:
             m_apply[1] = m_apply[0]
         for ka in (7, 8):
             if not slot_present[ka]:
                 m_apply[ka] = m_apply[2]
 
-        raw_f0 = np.asarray(ref["imu_raw_rot"][f_start], dtype=np.float64)
-        adj_f0 = np.asarray(ref["imu_adj_rot"][f_start], dtype=np.float64)
+        raw_f0 = np.asarray(ref["imu_raw_rot"][f_start_i], dtype=np.float64)
+        adj_f0 = np.asarray(ref["imu_adj_rot"][f_start_i], dtype=np.float64)
         conn_f0 = (
-            np.asarray(ref["imu_connected"][f_start], dtype=bool)
+            np.asarray(ref["imu_connected"][f_start_i], dtype=bool)
             if ("imu_connected" in ref and ref["imu_connected"] is not None)
             else np.ones(9, dtype=bool)
         )
@@ -558,6 +588,7 @@ def detect_sustained_excursions(
             "t0_s": round(t0, 3),
             "t1_s": round(t1, 3),
             "dur_s": round(dur, 3),
+            "valid_dur_s": round(min(dur, w_sum), 3),
             "peak_abs_deg": round(peak_abs, 3),
             "mean_abs_deg": round(mean_abs, 3),
             "signed_mean_deg": round(signed_mean, 3),
@@ -706,6 +737,8 @@ def compute_post_reset_convergence(
     valid_mask: np.ndarray,
     slot_idx: int,
     timeline: dict[str, Any] | None = None,
+    *,
+    valid_base_mask: np.ndarray | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate post-reset lock speed, 60 s MAE, and dead-flat plateaus per reset."""
     t_arr = np.asarray(t_s, dtype=np.float64)
@@ -714,6 +747,11 @@ def compute_post_reset_convergence(
     e_arr = np.asarray(yaw_err_deg, dtype=np.float64)
     app_arr = np.asarray(applied_yaw_deg, dtype=np.float64)
     v_arr = np.asarray(valid_mask, dtype=bool) & np.isfinite(e_arr) & np.isfinite(t_arr) & (dt_arr > 0.0)
+    vb_arr = (
+        np.asarray(valid_base_mask, dtype=bool) & np.isfinite(e_arr) & np.isfinite(t_arr) & (dt_arr > 0.0)
+        if valid_base_mask is not None
+        else v_arr
+    )
     n = int(len(t_arr))
     if n < 2:
         return []
@@ -742,6 +780,7 @@ def compute_post_reset_convergence(
         e_w = e_arr[sl]
         app_w = app_arr[sl]
         v_w = v_arr[sl]
+        vb_w = vb_arr[sl]
 
         # Initial error: first 2.0 s median |e| (fallback 5.0 s if first 2 s has no valid frames).
         m_init = v_w & (t_w <= t_r + 2.0)
@@ -772,11 +811,27 @@ def compute_post_reset_convergence(
                     run_cnt = 0
                 prev_t = tj
 
-        # 60 s window MAE and applied yaw change
+        # 60 s window MAE, signed entry/exit/change, counterfactual HOLD MAE, and applied yaw change
         m_60 = v_w & (t_w <= t_r + 60.0)
+        entry_signed: float | None = None
+        exit_signed: float | None = None
+        delta_err_entry: float | None = None
+        hold_mae_60: float | None = None
         if np.any(m_60):
             w60 = dt_w[m_60]
             mae_60 = float(np.sum(np.abs(e_w[m_60]) * w60) / np.sum(w60))
+            idx_60 = np.flatnonzero(m_60)
+            i_in = int(idx_60[0])
+            i_out = int(idx_60[-1])
+            entry_signed = float(e_w[i_in])
+            exit_signed = float(e_w[i_out])
+            delta_err_entry = float(_wrap_deg(exit_signed - entry_signed))
+            m_60_app = m_60 & np.isfinite(app_w)
+            if np.any(m_60_app):
+                app_in = float(app_w[i_in]) if np.isfinite(app_w[i_in]) else float(app_w[np.flatnonzero(m_60_app)[0]])
+                w60_h = dt_w[m_60_app]
+                e_hold = _wrap_deg(e_w[m_60_app] - (app_w[m_60_app] - app_in))
+                hold_mae_60 = float(np.sum(np.abs(e_hold) * w60_h) / np.sum(w60_h))
         else:
             mae_60 = None
 
@@ -814,10 +869,15 @@ def compute_post_reset_convergence(
             "reset_t_s": round(t_r, 3),
             "rc_new": rc_new,
             "window_dur_s": round(float(t_w[-1] - t_r), 3),
+            "valid_s": round(float(np.sum(dt_w[vb_w])), 3),
             "usable_s": round(float(np.sum(dt_w[v_w])), 3),
             "initial_err_deg": None if initial_err is None else round(initial_err, 3),
+            "entry_signed_err_deg": None if entry_signed is None else round(entry_signed, 3),
+            "exit_signed_err_deg": None if exit_signed is None else round(exit_signed, 3),
+            "delta_err_from_entry_deg": None if delta_err_entry is None else round(delta_err_entry, 3),
             "t_lock_s": None if t_lock_s is None else round(t_lock_s, 3),
             "mae_60s_deg": None if mae_60 is None else round(mae_60, 3),
+            "hold_mae_60s_deg": None if hold_mae_60 is None else round(hold_mae_60, 3),
             "applied_change_60s_deg": round(app_chg_60, 3),
             "dead_flat_plateau": bool(dead_flat),
         })
@@ -860,6 +920,8 @@ def compute_hand_closure_3d(
     native_connected: np.ndarray,
     valid_mask_l: np.ndarray,
     valid_mask_r: np.ndarray,
+    *,
+    lying_mask: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Compute direct 3D physical elbow-to-controller closure for `L_UA` and `R_UA`."""
     t_arr = np.asarray(t_s, dtype=np.float64)
@@ -868,6 +930,7 @@ def compute_hand_closure_3d(
     ref_el = np.asarray(ref_elbow_pos, dtype=np.float64)
     nat_p = np.asarray(native_pos, dtype=np.float64)
     nat_c = np.asarray(native_connected, dtype=bool)
+    ly_arr = np.asarray(lying_mask, dtype=bool) if lying_mask is not None else None
 
     out: dict[str, Any] = {}
     sides = (
@@ -887,7 +950,7 @@ def compute_hand_closure_3d(
         m = vmask & conn & fin_h & fin_l & fin_r & (~freeze) & np.isfinite(dt_arr) & (dt_arr > 0.0)
         n_val = int(np.sum(m))
         if n_val == 0:
-            out[sname] = {
+            entry_zero: dict[str, Any] = {
                 "n_valid": 0,
                 "usable_s": 0.0,
                 "freeze_s": round(freeze_s, 3),
@@ -899,6 +962,19 @@ def compute_hand_closure_3d(
                 "excess_mae_cm": None,
                 "dur_excess_gt_5cm_s": 0.0,
             }
+            if ly_arr is not None:
+                empty_posture = {
+                    "n_valid": 0,
+                    "usable_s": 0.0,
+                    "live_mae_cm": None,
+                    "ref_mae_cm": None,
+                    "excess_mae_cm": None,
+                }
+                entry_zero["by_posture"] = {
+                    "non_lying": dict(empty_posture),
+                    "lying": dict(empty_posture),
+                }
+            out[sname] = entry_zero
             continue
 
         w = dt_arr[m]
@@ -916,7 +992,7 @@ def compute_hand_closure_3d(
         excess_mae = live_mae - ref_mae
         dur_ex5 = float(np.sum(w[(res_live - res_ref) > 5.0]))
 
-        out[sname] = {
+        entry: dict[str, Any] = {
             "n_valid": n_val,
             "usable_s": round(w_sum, 3),
             "freeze_s": round(freeze_s, 3),
@@ -928,6 +1004,33 @@ def compute_hand_closure_3d(
             "excess_mae_cm": round(excess_mae, 3),
             "dur_excess_gt_5cm_s": round(dur_ex5, 3),
         }
+        if ly_arr is not None:
+            ly_m = ly_arr[m]
+            by_posture: dict[str, dict[str, Any]] = {}
+            for pname, pmask in (("non_lying", ~ly_m), ("lying", ly_m)):
+                pn = int(np.sum(pmask))
+                if pn == 0:
+                    by_posture[pname] = {
+                        "n_valid": 0,
+                        "usable_s": 0.0,
+                        "live_mae_cm": None,
+                        "ref_mae_cm": None,
+                        "excess_mae_cm": None,
+                    }
+                else:
+                    pw = w[pmask]
+                    pw_sum = float(np.sum(pw))
+                    p_ref = float(np.sum(res_ref[pmask] * pw) / pw_sum)
+                    p_live = float(np.sum(res_live[pmask] * pw) / pw_sum)
+                    by_posture[pname] = {
+                        "n_valid": pn,
+                        "usable_s": round(pw_sum, 3),
+                        "live_mae_cm": round(p_live, 3),
+                        "ref_mae_cm": round(p_ref, 3),
+                        "excess_mae_cm": round(p_live - p_ref, 3),
+                    }
+            entry["by_posture"] = by_posture
+        out[sname] = entry
     return out
 
 
@@ -1026,6 +1129,17 @@ def evaluate_continuous_curves(
         obs_any_frac = 0.0
 
     usable_base = (~bad_global_eff[:, None]) & fresh & (~artifact_exclude)
+    is_lying_raw = (
+        _slice_ref_col(ref["is_lying"], idx, is_id, bool)
+        if _has_key(ref, "is_lying")
+        else np.zeros(n, dtype=bool)
+    )
+    propped_lying_raw = (
+        _slice_ref_col(ref["propped_lying_mask"], idx, is_id, bool)
+        if _has_key(ref, "propped_lying_mask")
+        else np.zeros(n, dtype=bool)
+    )
+    is_lying_eff = is_lying_raw | propped_lying_raw
 
     app_yaw = np.asarray(live["applied_yaw_deg"], dtype=np.float64)
     e_yaw_mat = _wrap_deg(app_yaw - yaw_drift_deg)
@@ -1041,7 +1155,15 @@ def evaluate_continuous_curves(
         sig_cap = 15.0 if k >= 7 else 12.0
         ym = usable_base[:, k] & (obs_yaw[:, k] > 0.0) & (sigma_yaw_deg[:, k] <= sig_cap)
         metrics = compute_continuous_slot_metrics(t_s, dt_s, e_yaw_mat[:, k], ym, rc=rc)
-        metrics["usable_frac"] = round(float(metrics["usable_s"]) / max(1e-9, total_dur_s), 4) if total_dur_s > 0.0 else 0.0
+        valid_k = usable_base[:, k] & np.isfinite(e_yaw_mat[:, k]) & np.isfinite(t_s) & (dt_s > 0.0)
+        ym_fin = ym & np.isfinite(e_yaw_mat[:, k]) & np.isfinite(t_s) & (dt_s > 0.0)
+        valid_s_k = float(np.sum(dt_s[valid_k]))
+        usable_s_k = float(metrics["usable_s"])
+        metrics["valid_s"] = round(valid_s_k, 3)
+        metrics["unobserved_valid_s"] = round(max(0.0, valid_s_k - usable_s_k), 3)
+        metrics["lying_valid_s"] = round(float(np.sum(dt_s[valid_k & is_lying_eff])), 3)
+        metrics["lying_scored_s"] = round(float(np.sum(dt_s[ym_fin & is_lying_eff])), 3)
+        metrics["usable_frac"] = round(usable_s_k / max(1e-9, total_dur_s), 4) if total_dur_s > 0.0 else 0.0
         metrics["artifact_excluded_s"] = round(float(np.sum(dt_s[artifact_exclude[:, k]])), 3)
         per_slot_yaw[sname] = metrics
 
@@ -1060,7 +1182,15 @@ def evaluate_continuous_curves(
         all_excursions.extend(excs)
 
         conv = compute_post_reset_convergence(
-            t_s, dt_s, rc, e_yaw_mat[:, k], app_yaw[:, k], ym, slot_idx=k, timeline=tl,
+            t_s,
+            dt_s,
+            rc,
+            e_yaw_mat[:, k],
+            app_yaw[:, k],
+            ym,
+            slot_idx=k,
+            timeline=tl,
+            valid_base_mask=usable_base[:, k],
         )
         post_reset_conv[sname] = conv
 
@@ -1126,6 +1256,7 @@ def evaluate_continuous_curves(
         vr = usable_base[:, 8] if active_slot_mask[8] else np.zeros(n, dtype=bool)
         hand_closure = compute_hand_closure_3d(
             t_s, dt_s, live_el, ref_el, native_pos, native_connected, vl, vr,
+            lying_mask=is_lying_eff,
         )
 
     # BgRef publication health & ARM_STARVATION check
@@ -1207,6 +1338,9 @@ def _evaluate_bg_pub_health(
             "body_pub": 0,
             "arm_pub_l": 0,
             "arm_pub_r": 0,
+            "lying_arm_pub_seq_count": 0,
+            "lying_arm_pub_l": 0,
+            "lying_arm_pub_r": 0,
             "arm_starvation_slots": [],
             "flags": [],
         }
@@ -1221,6 +1355,9 @@ def _evaluate_bg_pub_health(
     body_pub = int((pub_counts or {}).get("body_pub", 0) or 0)
     arm_pub_l = int((pub_counts or {}).get("arm_pub_l", 0) or 0)
     arm_pub_r = int((pub_counts or {}).get("arm_pub_r", 0) or 0)
+    lying_arm_pub_seq_count = int((pub_counts or {}).get("lying_arm_pub_seq_count", 0) or 0)
+    lying_arm_pub_l = int((pub_counts or {}).get("lying_arm_pub_l", 0) or 0)
+    lying_arm_pub_r = int((pub_counts or {}).get("lying_arm_pub_r", 0) or 0)
 
     starved: list[str] = []
     flags: list[str] = []
@@ -1257,6 +1394,9 @@ def _evaluate_bg_pub_health(
         "body_pub": body_pub,
         "arm_pub_l": arm_pub_l,
         "arm_pub_r": arm_pub_r,
+        "lying_arm_pub_seq_count": lying_arm_pub_seq_count,
+        "lying_arm_pub_l": lying_arm_pub_l,
+        "lying_arm_pub_r": lying_arm_pub_r,
         "arm_starvation_slots": starved,
         "flags": flags,
     }
@@ -1648,7 +1788,10 @@ def format_continuous_curve_summary(cc: dict[str, Any]) -> str:
         starv = ",".join(bg.get("arm_starvation_slots") or []) or "none"
         lines.append(
             f"  BgRefPub: solves={bg['solves_completed']} pubSeq={bg['pub_seq_count']} "
-            f"body={bg['body_pub']} L={bg['arm_pub_l']} R={bg['arm_pub_r']} starvation={starv}"
+            f"body={bg['body_pub']} L={bg['arm_pub_l']} R={bg['arm_pub_r']} "
+            f"lyingSeq={bg.get('lying_arm_pub_seq_count', 0)} "
+            f"lyingL={bg.get('lying_arm_pub_l', 0)} lyingR={bg.get('lying_arm_pub_r', 0)} "
+            f"starvation={starv}"
         )
     excs = cc.get("excursions_gt10") or []
     clean_excs = [e for e in excs if e.get("classification") == "clean"]

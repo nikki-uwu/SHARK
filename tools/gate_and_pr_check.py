@@ -314,6 +314,60 @@ def _extract_server_ver(doc: dict[str, Any]) -> str:
     return str(sg or "unknown")
 
 
+def _extract_eq0_seed_proportions(doc: dict[str, Any]) -> str | None:
+    top = doc.get("eq0_seed_proportions")
+    if isinstance(top, str) and top.strip():
+        return top.strip()
+    recs = _normalize_recordings_map(doc)
+    vals = {
+        str(r.get("eq0_seed_proportions")).strip()
+        for r in recs.values()
+        if isinstance(r, dict)
+        and isinstance(r.get("eq0_seed_proportions"), str)
+        and str(r.get("eq0_seed_proportions")).strip()
+    }
+    if len(vals) == 1:
+        return next(iter(vals))
+    if len(vals) > 1:
+        return "mixed"
+    return None
+
+
+def _is_eq0_payload(doc: dict[str, Any]) -> bool:
+    mode_s = str(doc.get("mode") or "").strip().lower()
+    if mode_s.endswith("_eq0") or mode_s in ("eq0", "equalize_0s"):
+        return True
+    if str(doc.get("replay_mode") or "").strip().lower() == "eq0":
+        return True
+    if _extract_eq0_seed_proportions(doc) is not None:
+        return True
+    for r in _normalize_recordings_map(doc).values():
+        if not isinstance(r, dict):
+            continue
+        if str(r.get("replay_mode") or "").strip().lower() == "eq0":
+            return True
+        cc = r.get("continuous_curve")
+        if isinstance(cc, dict) and str(cc.get("mode") or "").strip().lower() == "equalize_0s":
+            return True
+    return False
+
+
+def _check_eq0_seed_proportions_parity(
+    base: dict[str, Any],
+    cand: dict[str, Any],
+) -> tuple[bool, str | None, str | None]:
+    base_prop = _extract_eq0_seed_proportions(base)
+    cand_prop = _extract_eq0_seed_proportions(cand)
+    if not (_is_eq0_payload(base) or _is_eq0_payload(cand)):
+        return False, base_prop, cand_prop
+    if base_prop is None and cand_prop is None:
+        return False, None, None
+    eff_base = base_prop if base_prop is not None else "meta_legacy"
+    eff_cand = cand_prop if cand_prop is not None else "meta_legacy"
+    mismatch = (eff_base != eff_cand) or (eff_base == "mixed") or (eff_cand == "mixed")
+    return mismatch, eff_base, eff_cand
+
+
 def _eval_single_gate_pair(
     cand: dict[str, Any],
     base: dict[str, Any],
@@ -328,6 +382,7 @@ def _eval_single_gate_pair(
     cand_ref = str(cand.get("ref_algo_hash") or "").strip()
     base_ref = str(base.get("ref_algo_hash") or "").strip()
     ref_hash_mismatch = bool(cand_ref and base_ref and cand_ref != base_ref)
+    seed_props_mismatch, base_seed_props, cand_seed_props = _check_eq0_seed_proportions_parity(base, cand)
 
     # Corpus-level KPI deltas (supports both nested {"value": x} dicts and plain numbers)
     c_corp = cand.get("corpus_kpis", {}) or {}
@@ -451,7 +506,7 @@ def _eval_single_gate_pair(
                         fl_c["recording"] = rname
                         cc_flags.append(fl_c)
 
-    if missing_recs:
+    if missing_recs or seed_props_mismatch:
         has_regression = True
 
     print(f"=== Gate JSON Diff: {header_label} ===")
@@ -465,6 +520,10 @@ def _eval_single_gate_pair(
     )
     if ref_hash_mismatch:
         print(f"ERROR: ref_algo_hash mismatch (cand={cand_ref} vs base={base_ref})")
+    if seed_props_mismatch:
+        print(
+            f"ERROR: eq0_seed_proportions mismatch (cand={cand_seed_props} vs base={base_seed_props})"
+        )
     if missing_recs:
         print(f"Missing recordings: {', '.join(missing_recs[:10])}")
 
@@ -500,7 +559,7 @@ def _eval_single_gate_pair(
                 f"{fl.get('slot')}: {fl.get('reason')}"
             )
 
-    return bool(ref_hash_mismatch or has_regression)
+    return bool(ref_hash_mismatch or seed_props_mismatch or has_regression)
 
 
 def run_diff_gate(cand_path: Path, base_path: Path, top_k: int) -> int:

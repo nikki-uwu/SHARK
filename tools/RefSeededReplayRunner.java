@@ -37,6 +37,7 @@ import io.github.axisangles.ktmath.Vector3;
 import java.io.BufferedOutputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -49,6 +50,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.security.CodeSource;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -144,6 +147,44 @@ public final class RefSeededReplayRunner {
         } catch (NumberFormatException ignored) {
             return defaultVal;
         }
+    }
+
+    private static volatile String cachedServerJarSha256 = null;
+
+    private static String sha256OfFile(Path path) {
+        if (path == null || !Files.isRegularFile(path)) return "";
+        try (InputStream in = Files.newInputStream(path)) {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                md.update(buf, 0, n);
+            }
+            byte[] digest = md.digest();
+            StringBuilder sb = new StringBuilder(64);
+            for (byte b : digest) {
+                sb.append(String.format(Locale.US, "%02x", b & 0xFF));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String resolveServerJarSha256() {
+        String cached = cachedServerJarSha256;
+        if (cached != null) return cached;
+        String computed = "";
+        try {
+            CodeSource cs = IkHeadingManager.class.getProtectionDomain().getCodeSource();
+            if (cs != null && cs.getLocation() != null) {
+                computed = sha256OfFile(Paths.get(cs.getLocation().toURI()));
+            }
+        } catch (Exception ignored) {
+            computed = "";
+        }
+        cachedServerJarSha256 = computed;
+        return computed;
     }
 
     private static double round3(double v) {
@@ -974,6 +1015,12 @@ public final class RefSeededReplayRunner {
         int bgBodyPubCount = 0;
         int bgArmPubL = 0;
         int bgArmPubR = 0;
+        long lastBgLyingPubSeq = 0L;
+        long lastBgLyingSideSeqL = 0L;
+        long lastBgLyingSideSeqR = 0L;
+        int bgLyingArmPubSeqCount = 0;
+        int bgLyingArmPubL = 0;
+        int bgLyingArmPubR = 0;
         double firstFrameMaxErr = Double.NaN;
 
         try (
@@ -1478,6 +1525,25 @@ public final class RefSeededReplayRunner {
                             } else {
                                 bgRes = null;
                             }
+                            BackgroundReferenceEstimator.LyingArmResult lyingRes = bgRef.getLatestLyingArmResult();
+                            if (lyingRes != null && lyingRes.valid && lyingRes.solveSeq != lastBgLyingPubSeq) {
+                                lastBgLyingPubSeq = lyingRes.solveSeq;
+                                long sSeqL = lyingRes.sideSeq(0);
+                                long sSeqR = lyingRes.sideSeq(1);
+                                boolean freshL = (lyingRes.activeMask & 1) != 0 && sSeqL != lastBgLyingSideSeqL;
+                                boolean freshR = (lyingRes.activeMask & 2) != 0 && sSeqR != lastBgLyingSideSeqR;
+                                if (freshL) {
+                                    lastBgLyingSideSeqL = sSeqL;
+                                    bgLyingArmPubL++;
+                                }
+                                if (freshR) {
+                                    lastBgLyingSideSeqR = sSeqR;
+                                    bgLyingArmPubR++;
+                                }
+                                if (freshL || freshR) {
+                                    bgLyingArmPubSeqCount++;
+                                }
+                            }
                         }
                         ah.stepHeading(bgRes, bgRef.getSimTimeSec(nowNs), dtS);
                     }
@@ -1687,6 +1753,9 @@ public final class RefSeededReplayRunner {
         bgPubCountsObj.put("body_pub", bgBodyPubCount);
         bgPubCountsObj.put("arm_pub_l", bgArmPubL);
         bgPubCountsObj.put("arm_pub_r", bgArmPubR);
+        bgPubCountsObj.put("lying_arm_pub_seq_count", bgLyingArmPubSeqCount);
+        bgPubCountsObj.put("lying_arm_pub_l", bgLyingArmPubL);
+        bgPubCountsObj.put("lying_arm_pub_r", bgLyingArmPubR);
 
         int[] polResolvedOps = new int[N_IMUS];
         int[] polStages = new int[N_IMUS];
@@ -1701,6 +1770,11 @@ public final class RefSeededReplayRunner {
         polObj.put("stages", polStages);
         polObj.put("transitions", polTransitions);
 
+        String jarSha256 = resolveServerJarSha256();
+        String seedSha256 = sha256OfFile(seedJsonPath);
+        JsonNode seedBoNode = seedNode.get("bone_offsets");
+        boolean seedHasBoneOffsets = seedBoNode != null && seedBoNode.isObject() && seedBoNode.size() > 0;
+        String seedProportionsSource = seedNode.path("seed_proportions_source").asText("");
         Path dumpStatusPath = Paths.get(dumpPosePath.toString() + ".status.json");
         Map<String, Object> statusSidecar = new LinkedHashMap<>();
         statusSidecar.put("schema_version", 2);
@@ -1715,6 +1789,10 @@ public final class RefSeededReplayRunner {
         statusSidecar.put("raw_mount_override_rc", rawMountOverrideRc);
         statusSidecar.put("psi_updates_midclip", psiUpdatesMidclip);
         statusSidecar.put("server_version", jarGitHash);
+        statusSidecar.put("jar_sha256", jarSha256);
+        statusSidecar.put("seed_sha256", seedSha256);
+        statusSidecar.put("seed_has_bone_offsets", seedHasBoneOffsets);
+        statusSidecar.put("seed_proportions_source", seedProportionsSource);
         statusSidecar.put("shark_enabled", !sharkOff);
         statusSidecar.put("capture_server_version", captureVer);
         statusSidecar.put("background_reference", bgRefObj);

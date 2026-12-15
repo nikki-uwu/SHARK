@@ -137,9 +137,18 @@ def inspect_window(
         lv_app = live["applied_yaw_deg"][live_idx]
         lv_tgt = live["target_yaw_deg"][live_idx]
         lv_hdw = live["hd_weight"][live_idx] if live.get("hd_weight") is not None else None
-        lv_t = live["t_s"][live_idx]
+        lv_t = np.asarray(live["t_s"][live_idx], dtype=np.float64)
+        if lv_t.size >= 2:
+            d0_lv = float(np.median(np.diff(lv_t[: min(400, lv_t.size)])))
+            if not np.isfinite(d0_lv) or d0_lv <= 0.0:
+                d0_lv = 0.00625
+            lv_dt = np.clip(np.diff(lv_t, prepend=lv_t[0] - d0_lv), 1e-4, 0.25)
+        elif lv_t.size == 1:
+            lv_dt = np.array([0.00625], dtype=np.float64)
+        else:
+            lv_dt = np.zeros(0, dtype=np.float64)
     else:
-        lv_fidx = lv_app = lv_tgt = lv_hdw = lv_t = None
+        lv_fidx = lv_app = lv_tgt = lv_hdw = lv_t = lv_dt = None
 
     # Per-slot stats
     adj_yaw_all = np.asarray(vertical_yaw_deg(sb["imu_adj_rot"][i0:i1]), dtype=np.float64)
@@ -189,6 +198,53 @@ def inspect_window(
                 row["err_p50"] = round(float(np.median(abs_err)), 2)
                 row["err_p95"] = round(float(np.percentile(abs_err, 95)), 2)
                 row["err_max"] = round(float(np.max(abs_err)), 2)
+                bad_g = np.asarray(ref["bad_global"][lv_fidx], dtype=bool) if "bad_global" in ref else np.zeros(lv_fidx.size, dtype=bool)
+                pause_g = np.asarray(ref["pause_tracking"][lv_fidx], dtype=bool) if "pause_tracking" in ref else np.zeros(lv_fidx.size, dtype=bool)
+                fresh_s = np.asarray(ref["fresh"][lv_fidx, s], dtype=bool) if "fresh" in ref else np.ones(lv_fidx.size, dtype=bool)
+                valid_m = (~bad_g) & (~pause_g) & fresh_s & np.isfinite(err) & np.isfinite(app_s) & (lv_dt > 0.0)
+                obs_s = np.asarray(ref["obs_yaw"][lv_fidx, s], dtype=np.float64) if "obs_yaw" in ref else np.ones(lv_fidx.size, dtype=np.float64)
+                sig_s = np.asarray(ref["sigma_yaw_deg"][lv_fidx, s], dtype=np.float64) if "sigma_yaw_deg" in ref else np.zeros(lv_fidx.size, dtype=np.float64)
+                sig_cap = 15.0 if s >= 7 else 12.0
+                scored_m = valid_m & (obs_s > 0.0) & (sig_s <= sig_cap)
+                ly_raw = np.asarray(ref["is_lying"][lv_fidx], dtype=bool) if "is_lying" in ref else np.zeros(lv_fidx.size, dtype=bool)
+                ply_raw = np.asarray(ref["propped_lying_mask"][lv_fidx], dtype=bool) if "propped_lying_mask" in ref else np.zeros(lv_fidx.size, dtype=bool)
+                lying_m = valid_m & (ly_raw | ply_raw)
+
+                def _win_stats(msk: np.ndarray) -> dict[str, float | None]:
+                    if not np.any(msk):
+                        return {
+                            "entry_err_deg": None,
+                            "exit_err_deg": None,
+                            "delta_err_deg": None,
+                            "applied_delta_deg": None,
+                            "mae_deg": None,
+                            "hold_mae_deg": None,
+                        }
+                    idxs = np.flatnonzero(msk)
+                    i_in, i_out = int(idxs[0]), int(idxs[-1])
+                    wm = lv_dt[msk]
+                    wsum = float(np.sum(wm))
+                    e_in, e_out = float(err[i_in]), float(err[i_out])
+                    a_in, a_out = float(app_s[i_in]), float(app_s[i_out])
+                    e_hold = np.asarray(wrap_deg(err[msk] - (app_s[msk] - a_in)), dtype=np.float64)
+                    return {
+                        "entry_err_deg": round(e_in, 2),
+                        "exit_err_deg": round(e_out, 2),
+                        "delta_err_deg": round(float(wrap_deg(e_out - e_in)), 2),
+                        "applied_delta_deg": round(float(wrap_deg(a_out - a_in)), 2),
+                        "mae_deg": round(float(np.sum(np.abs(err[msk]) * wm) / wsum), 2),
+                        "hold_mae_deg": round(float(np.sum(np.abs(e_hold) * wm) / wsum), 2),
+                    }
+
+                st_valid = _win_stats(valid_m)
+                st_scored = _win_stats(scored_m)
+                primary_st = st_scored if np.any(scored_m) else st_valid
+                row["valid_s"] = round(float(np.sum(lv_dt[valid_m])), 3)
+                row["scored_s"] = round(float(np.sum(lv_dt[scored_m])), 3)
+                row["lying_s"] = round(float(np.sum(lv_dt[lying_m])), 3)
+                row.update(primary_st)
+                row["valid_stats"] = st_valid
+                row["scored_stats"] = st_scored
                 peak_k = int(np.argmax(abs_err))
                 worst_intervals.append({
                     "slot": SLOT_ABBR[s],

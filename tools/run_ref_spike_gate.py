@@ -2191,6 +2191,12 @@ def _spike_worker_impl(task: tuple[Any, ...]) -> dict[str, Any]:
             "raw_arm_diagnostics": res["raw_arm_diagnostics"],
             "continuous_curve": res.get("continuous_curve"),
         }
+        if replay_mode == "eq0":
+            out["eq0_seed_proportions"] = (
+                "ref_canonical"
+                if (isinstance(eq0_seed, dict) and bool(eq0_seed.get("bone_offsets")))
+                else "meta_legacy"
+            )
         if raw_kpis is not None:
             out["raw_kpis"] = raw_kpis
         out["kpis"] = extract_recording_kpis(out, raw_kpis)
@@ -2901,6 +2907,86 @@ def _parse_shard_spec(raw: str | None) -> tuple[int, int] | None:
     return k, n
 
 
+def _resolve_eq0_seed_proportions(scan_results: list[dict[str, Any]]) -> str | None:
+    vals = {
+        str(r.get("eq0_seed_proportions")).strip()
+        for r in scan_results
+        if isinstance(r, dict)
+        and isinstance(r.get("eq0_seed_proportions"), str)
+        and str(r.get("eq0_seed_proportions")).strip()
+    }
+    if len(vals) == 1:
+        return next(iter(vals))
+    if len(vals) > 1:
+        return "mixed"
+    return None
+
+
+def _extract_eq0_seed_proportions(payload: dict[str, Any]) -> str | None:
+    top = payload.get("eq0_seed_proportions")
+    if isinstance(top, str) and top.strip():
+        return top.strip()
+    recs_obj = payload.get("recordings")
+    items = (
+        list(recs_obj.values())
+        if isinstance(recs_obj, dict)
+        else (recs_obj if isinstance(recs_obj, list) else [])
+    )
+    vals = {
+        str(r.get("eq0_seed_proportions")).strip()
+        for r in items
+        if isinstance(r, dict)
+        and isinstance(r.get("eq0_seed_proportions"), str)
+        and str(r.get("eq0_seed_proportions")).strip()
+    }
+    if len(vals) == 1:
+        return next(iter(vals))
+    if len(vals) > 1:
+        return "mixed"
+    return None
+
+
+def _is_eq0_payload(payload: dict[str, Any]) -> bool:
+    mode_s = str(payload.get("mode") or "").strip().lower()
+    if mode_s.endswith("_eq0") or mode_s in ("eq0", "equalize_0s"):
+        return True
+    if str(payload.get("replay_mode") or "").strip().lower() == "eq0":
+        return True
+    if _extract_eq0_seed_proportions(payload) is not None:
+        return True
+    recs_obj = payload.get("recordings")
+    items = (
+        list(recs_obj.values())
+        if isinstance(recs_obj, dict)
+        else (recs_obj if isinstance(recs_obj, list) else [])
+    )
+    for r in items:
+        if not isinstance(r, dict):
+            continue
+        if str(r.get("replay_mode") or "").strip().lower() == "eq0":
+            return True
+        cc = r.get("continuous_curve")
+        if isinstance(cc, dict) and str(cc.get("mode") or "").strip().lower() == "equalize_0s":
+            return True
+    return False
+
+
+def _check_eq0_seed_proportions_parity(
+    baseline_payload: dict[str, Any],
+    candidate_payload: dict[str, Any],
+) -> tuple[bool, str | None, str | None]:
+    base_prop = _extract_eq0_seed_proportions(baseline_payload)
+    cand_prop = _extract_eq0_seed_proportions(candidate_payload)
+    if not (_is_eq0_payload(baseline_payload) or _is_eq0_payload(candidate_payload)):
+        return False, base_prop, cand_prop
+    if base_prop is None and cand_prop is None:
+        return False, None, None
+    eff_base = base_prop if base_prop is not None else "meta_legacy"
+    eff_cand = cand_prop if cand_prop is not None else "meta_legacy"
+    mismatch = (eff_base != eff_cand) or (eff_base == "mixed") or (eff_cand == "mixed")
+    return mismatch, eff_base, eff_cand
+
+
 def build_baseline_payload(
     scan_results: list[dict[str, Any]],
     mode_name: str,
@@ -2911,6 +2997,7 @@ def build_baseline_payload(
     ik_repo_git: dict[str, Any],
     engine: str | None = None,
     jar_sha256: str | None = None,
+    eq0_seed_proportions: str | None = None,
 ) -> dict[str, Any]:
     """Build a frozen-baseline JSON payload storing per-recording and corpus KPIs."""
     rec_map: dict[str, dict[str, Any]] = {}
@@ -2928,6 +3015,8 @@ def build_baseline_payload(
             "server_version": r.get("server_version", "unknown"),
             "kpis": kpis,
         }
+        if r.get("eq0_seed_proportions") is not None:
+            entry["eq0_seed_proportions"] = str(r["eq0_seed_proportions"])
         if "raw_kpis" in r:
             entry["raw_kpis"] = r["raw_kpis"]
         if "raw_arm_diagnostics" in r and r["raw_arm_diagnostics"] is not None:
@@ -2936,6 +3025,7 @@ def build_baseline_payload(
             entry["continuous_curve"] = r["continuous_curve"]
         rec_map[r["recording"]] = entry
 
+    eff_eq0_props = eq0_seed_proportions if eq0_seed_proportions is not None else _resolve_eq0_seed_proportions(scan_results)
     out: dict[str, Any] = {
         "schema_version": 2,
         "generated_utc": datetime.now(timezone.utc).isoformat(),
@@ -2953,6 +3043,8 @@ def build_baseline_payload(
         out["engine"] = str(engine)
     if jar_sha256 is not None:
         out["jar_sha256"] = str(jar_sha256)
+    if eff_eq0_props is not None:
+        out["eq0_seed_proportions"] = str(eff_eq0_props)
     return out
 
 
@@ -3222,9 +3314,12 @@ def diff_against_baseline(
                 "missing_in_candidate": True,
             }
 
+    seed_props_mismatch, base_seed_props, cand_seed_props = _check_eq0_seed_proportions_parity(
+        baseline_payload, candidate_payload,
+    )
     has_missing_recordings = bool(only_in_base)
-    has_regression = counts["REGRESSED"] > 0 or cc_has_regression or has_missing_recordings
-    if counts["REGRESSED"] > 0 or cc_has_regression:
+    has_regression = counts["REGRESSED"] > 0 or cc_has_regression or has_missing_recordings or seed_props_mismatch
+    if counts["REGRESSED"] > 0 or cc_has_regression or seed_props_mismatch:
         overall_verdict = "REGRESSED"
     elif has_missing_recordings:
         overall_verdict = "INCOMPLETE"
@@ -3241,6 +3336,9 @@ def diff_against_baseline(
         "verdict": overall_verdict,
         "has_regression": has_regression,
         "has_missing_recordings": has_missing_recordings,
+        "seed_proportions_mismatch": bool(seed_props_mismatch),
+        "baseline_eq0_seed_proportions": base_seed_props,
+        "candidate_eq0_seed_proportions": cand_seed_props,
         "n_common_recordings": len(common_recs),
         "common_recordings": common_recs,
         "only_in_baseline": only_in_base,
@@ -3287,6 +3385,12 @@ def format_baseline_diff_table(diff_report: dict[str, Any]) -> str:
             f"{row['kpi']:6s} | {row['label'][:26]:26s} | {row['unit'][:5]:5s} | "
             f"{row['baseline']:8.3f} | {row['candidate']:8.3f} | {delta_s} | "
             f"{tol_s} | {row['status']:10s} | {row['provenance']}"
+        )
+    if diff_report.get("seed_proportions_mismatch"):
+        lines.append(
+            f"  ERROR: eq0_seed_proportions mismatch "
+            f"(cand={diff_report.get('candidate_eq0_seed_proportions')} vs "
+            f"base={diff_report.get('baseline_eq0_seed_proportions')})"
         )
     if diff_report["only_in_baseline"]:
         miss_labels = ", ".join(short_rec_label(r) for r in diff_report["only_in_baseline"][:10])
@@ -4350,6 +4454,7 @@ def main(argv: list[str] | None = None) -> int:
         return {
             "replay_mode": replay_mode,
             "mode_tag": eff_mode_tag,
+            "eq0_seed_proportions": baseline_payload.get("eq0_seed_proportions"),
             "verdict": verdict,
             "struct_ok": struct_ok,
             "gate_clean": gate_clean,
@@ -4392,11 +4497,13 @@ def main(argv: list[str] | None = None) -> int:
         }
         if jar_sha256 is not None:
             payload["jar_sha256"] = jar_sha256
+        if prim.get("eq0_seed_proportions") is not None:
+            payload["eq0_seed_proportions"] = prim["eq0_seed_proportions"]
         if prim["diff_report"] is not None:
             payload["baseline_diff"] = prim["diff_report"]
         if "eq0" in mode_runs and primary_rm != "eq0":
             eq = mode_runs["eq0"]
-            payload["eq0"] = {
+            eq_obj: dict[str, Any] = {
                 "mode": eq["mode_tag"],
                 "verdict": eq["verdict"],
                 "summary": eq["summary"],
@@ -4404,6 +4511,9 @@ def main(argv: list[str] | None = None) -> int:
                 "recordings": eq["scan_results"],
                 "baseline_diff": eq["diff_report"],
             }
+            if eq.get("eq0_seed_proportions") is not None:
+                eq_obj["eq0_seed_proportions"] = eq["eq0_seed_proportions"]
+            payload["eq0"] = eq_obj
         args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="ascii")
         print(f"[RefSpikeGate] Saved JSON report -> {args.json_out}")
 

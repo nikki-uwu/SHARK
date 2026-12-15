@@ -1234,4 +1234,371 @@ def test_run_ref_spike_gate_diff_baseline_eq0_unwraps_both_payload(tmp_path: Pat
     assert rep_reg["has_regression"] is True
 
 
+def test_equalize_seed_canonical_bone_offsets_parity(tmp_path: Path) -> None:
+    """Invariant: build_equalize_seed_from_ref, plot_ref_seeded_divergence.extract_ref_seed, and
+    shark_replay_viewer._load_or_extract_ref_seed emit bit-identical bone_offsets from both
+    __meta_json__["bo"] and top-level ref["bo"] (filtering non-finite/bool entries), and
+    gracefully omit bone_offsets when absent.
+    Tier: Tier 1 (parallel-safe, isolated tmp_path, zero external captures).
+    Budget: 1 thread, < 64 MB RAM, < 1.0 s.
+    """
+    import plot_ref_seeded_divergence as prsd
+    import shark_replay_viewer as srv
+
+    n = 200
+    t_s = np.arange(n, dtype=np.float64) * 0.01
+    rc = np.zeros(n, dtype=np.int32)
+    yaw_drift = np.zeros((n, 9), dtype=np.float64)
+    sigma_yaw = np.full((n, 9), 1.5, dtype=np.float64)
+    u_hat = np.zeros((n, 9, 6), dtype=np.float64)
+    u_ch_vec = np.tile(np.array([0.0, 0.42, -0.08], dtype=np.float64), (n, 1))
+    m_ref_deg = np.zeros((n, 9), dtype=np.float64)
+    psi_seg_rad = np.zeros((n, 9), dtype=np.float64)
+    is_upright = np.ones(n, dtype=bool)
+    native_pos = np.zeros((n, 3, 3), dtype=np.float32)
+    native_pos[:, 0, 1] = 1.65
+    seg_id = np.zeros(n, dtype=np.int32)
+
+    raw_bo = {
+        "shouldersWidth": 0.332,
+        "upperArmLength": 0.278,
+        "upperLegLength": 0.418,
+        "badBool": True,
+        "badNan": float("nan"),
+        "badInf": float("inf"),
+        "badStr": "0.5",
+        "": 0.1,
+    }
+    expected_bo = {
+        "shouldersWidth": 0.332,
+        "upperArmLength": 0.278,
+        "upperLegLength": 0.418,
+    }
+
+    # 1. Top-level ref["bo"] (selective-load shape used by run_ref_spike_gate.py)
+    ref_top: dict[str, Any] = {
+        "t_s": t_s,
+        "rc": rc,
+        "yaw_drift_deg": yaw_drift,
+        "sigma_yaw_deg": sigma_yaw,
+        "u_hat": u_hat,
+        "u_ch_vec": u_ch_vec,
+        "m_ref_deg": m_ref_deg,
+        "psi_seg_rad": psi_seg_rad,
+        "is_upright_obs": is_upright,
+        "native_pos": native_pos,
+        "seg_id": seg_id,
+        "stand_hmd_y": 1.65,
+        "mode_6t": False,
+        "bo": raw_bo,
+        "proportions_source": "canonical_user:nikki",
+    }
+    seed_top = cce.build_equalize_seed_from_ref(ref_top, f_start=0, duration_s=1.5)
+    assert seed_top["bone_offsets"] == expected_bo
+    assert seed_top["seed_proportions_source"] == "canonical_user:nikki"
+
+    # 2. __meta_json__["bo"] (Viewer & plot_ref_seeded_divergence .ref.npz shape)
+    meta_with_bo = {
+        "stand_hmd_y": 1.65,
+        "mode_6t": False,
+        "segment_boundaries": [],
+        "bo": {
+            "shouldersWidth": 0.332,
+            "upperArmLength": 0.278,
+            "upperLegLength": 0.418,
+            "badBool": False,
+            "badStr": "oops",
+        },
+        "proportions_source": "canonical_user:nikki",
+    }
+    ref_npz_path = tmp_path / "canon_bo.ref.npz"
+    np.savez(
+        ref_npz_path,
+        __meta_json__=np.array(json.dumps(meta_with_bo)),
+        t_s=t_s,
+        rc=rc,
+        yaw_drift_deg=yaw_drift,
+        sigma_yaw_deg=sigma_yaw,
+        u_hat=u_hat,
+        u_ch_vec=u_ch_vec,
+        m_ref_deg=m_ref_deg,
+        psi_seg_rad=psi_seg_rad,
+        is_upright_obs=is_upright,
+        native_pos=native_pos,
+        seg_id=seg_id,
+    )
+    with np.load(ref_npz_path, allow_pickle=False) as zf:
+        seed_cce = cce.build_equalize_seed_from_ref(zf, f_start=0, duration_s=1.5)
+        seed_prsd = prsd.extract_ref_seed(zf, 0, 1.5)
+
+    srv._clear_ref_seed_cache()
+    try:
+        seed_viewer = srv._load_or_extract_ref_seed(ref_npz_path, 0.0, 1.5)["seed"]
+    finally:
+        srv._clear_ref_seed_cache()
+
+    assert seed_cce["bone_offsets"] == expected_bo
+    assert seed_prsd["bone_offsets"] == expected_bo
+    assert seed_viewer["bone_offsets"] == expected_bo
+    assert seed_cce == seed_prsd == seed_viewer
+
+    # 3. Absent bo -> bone_offsets gracefully omitted
+    ref_no_bo = {k: v for k, v in ref_top.items() if k not in ("bo", "proportions_source")}
+    seed_no_bo = cce.build_equalize_seed_from_ref(ref_no_bo, f_start=0, duration_s=1.5)
+    assert "bone_offsets" not in seed_no_bo
+    assert "seed_proportions_source" not in seed_no_bo
+
+
+def test_valid_vs_scored_lying_denominators_and_posture_hand_closure() -> None:
+    """Invariant: On 60 s lying (obs_yaw=0, is_lying=True) + 60 s upright (obs_yaw=1, is_lying=False),
+    per_slot_yaw reports valid_s ~ 120 s, usable_s ~ 60 s, unobserved_valid_s ~ 60 s,
+    lying_valid_s ~ 60 s, lying_scored_s == 0.0; hand_closure_3d["L_UA"]["by_posture"]
+    separates lying vs non_lying cleanly with shared d_eff_cm; excursions_gt10 emits
+    valid_dur_s <= dur_s.
+    Tier: Tier 1 (parallel-safe, pure in-memory NumPy, zero external files).
+    Budget: 1 thread, < 64 MB RAM, < 1.0 s.
+    """
+    ref, live, t_s, _ = _make_synthetic_ref_live(dur_s=120.0, fs=50.0, l_excess_m=0.0, r_excess_m=0.0)
+    n = int(len(t_s))
+    lying = t_s < 60.0
+    ref["is_lying"] = lying.copy()
+    ref["propped_lying_mask"] = np.zeros(n, dtype=bool)
+    ref["obs_yaw"][lying, :] = 0.0
+    ref["obs_yaw"][~lying, :] = 1.0
+
+    # Different 3D hand closure excess in lying (+6.0 cm) vs non-lying (+1.0 cm) on L_UA.
+    native_pos = ref["native_pos"]
+    d_eff_m = 0.28
+    live["tail_pos"][lying, 12, :] = native_pos[lying, 1, :] + np.array([0.0, d_eff_m + 0.06, 0.0])
+    live["tail_pos"][~lying, 12, :] = native_pos[~lying, 1, :] + np.array([0.0, d_eff_m + 0.01, 0.0])
+
+    # Inject a 12 s >10 deg excursion during upright half with a brief 0.2 s invalid gap inside.
+    exc_m = (t_s >= 70.0) & (t_s <= 82.0)
+    live["applied_yaw_deg"][exc_m, 2] = 15.0
+    gap_m = (t_s >= 75.0) & (t_s < 75.2)
+    ref["fresh"][gap_m, 2] = False
+
+    rep = cce.evaluate_continuous_curves(ref, live, "rec_synth_lying_denom.slimebin", mode="normal")
+    ch = rep["per_slot_yaw"]["CHEST"]
+    assert ch["valid_s"] == pytest.approx(119.8, abs=0.2)
+    assert ch["usable_s"] == pytest.approx(59.8, abs=0.2)
+    assert ch["unobserved_valid_s"] == pytest.approx(60.0, abs=0.2)
+    assert ch["lying_valid_s"] == pytest.approx(60.0, abs=0.2)
+    assert ch["lying_scored_s"] == pytest.approx(0.0, abs=1e-6)
+
+    hc_l = rep["hand_closure_3d"]["L_UA"]
+    assert hc_l["d_eff_cm"] == pytest.approx(28.0, abs=0.05)
+    bp = hc_l["by_posture"]
+    assert bp["lying"]["usable_s"] == pytest.approx(60.0, abs=0.2)
+    assert bp["non_lying"]["usable_s"] == pytest.approx(60.0, abs=0.2)
+    assert bp["lying"]["excess_mae_cm"] == pytest.approx(6.0, abs=0.05)
+    assert bp["non_lying"]["excess_mae_cm"] == pytest.approx(1.0, abs=0.05)
+
+    ch_excs = [e for e in rep["excursions_gt10"] if e["slot"] == "CHEST"]
+    assert len(ch_excs) == 1
+    assert 0.0 < ch_excs[0]["valid_dur_s"] <= ch_excs[0]["dur_s"]
+    assert ch_excs[0]["valid_dur_s"] < ch_excs[0]["dur_s"]
+
+
+def test_lying_arm_pub_counts_isolated_from_upright_starvation() -> None:
+    """Invariant: bg_pub_health surfaces lying_arm_pub_seq_count, lying_arm_pub_l, lying_arm_pub_r
+    (defaulting to 0 on legacy status JSONs) while keeping ARM_STARVATION strictly gated on
+    upright arm_pub_l / arm_pub_r.
+    Tier: Tier 1 (parallel-safe, pure in-memory synthetic inputs).
+    Budget: 1 thread, < 32 MB RAM, < 0.5 s.
+    """
+    active = np.ones(9, dtype=bool)
+    per_slot = {
+        "L_UA": {"usable_s": 120.0, "mae_deg": 8.0},
+        "R_UA": {"usable_s": 120.0, "mae_deg": 8.0},
+    }
+    hand_closure = {
+        "L_UA": {"usable_s": 90.0, "excess_mae_cm": 4.0},
+        "R_UA": {"usable_s": 90.0, "excess_mae_cm": 4.0},
+    }
+
+    # Legacy status JSON without lying_arm_pub_* keys defaults cleanly to 0.
+    legacy_status = {
+        "bg_ref_publish_counts": {
+            "solves_completed": 10,
+            "pub_seq_count": 8,
+            "body_pub": 8,
+            "arm_pub_l": 4,
+            "arm_pub_r": 3,
+        }
+    }
+    h_leg = cce._evaluate_bg_pub_health(
+        legacy_status, active_slot_mask=active, per_slot_yaw=per_slot, hand_closure=hand_closure,
+    )
+    assert h_leg["lying_arm_pub_seq_count"] == 0
+    assert h_leg["lying_arm_pub_l"] == 0
+    assert h_leg["lying_arm_pub_r"] == 0
+    assert h_leg["arm_starvation_slots"] == []
+
+    # Lying-arm publications > 0 must NOT silence upright ARM_STARVATION when arm_pub_l == 0.
+    lying_only_status = {
+        "bg_ref_publish_counts": {
+            "solves_completed": 10,
+            "pub_seq_count": 8,
+            "body_pub": 8,
+            "arm_pub_l": 0,
+            "arm_pub_r": 5,
+            "lying_arm_pub_seq_count": 6,
+            "lying_arm_pub_l": 6,
+            "lying_arm_pub_r": 2,
+        }
+    }
+    h_ly = cce._evaluate_bg_pub_health(
+        lying_only_status, active_slot_mask=active, per_slot_yaw=per_slot, hand_closure=hand_closure,
+    )
+    assert h_ly["lying_arm_pub_seq_count"] == 6
+    assert h_ly["lying_arm_pub_l"] == 6
+    assert h_ly["lying_arm_pub_r"] == 2
+    assert h_ly["arm_starvation_slots"] == ["L_UA"]
+
+    # Missing status_json defaults all lying_arm_pub_* keys to 0.
+    h_none = cce._evaluate_bg_pub_health(
+        None, active_slot_mask=active, per_slot_yaw=per_slot, hand_closure=hand_closure,
+    )
+    assert h_none["lying_arm_pub_seq_count"] == 0
+    assert h_none["lying_arm_pub_l"] == 0
+    assert h_none["lying_arm_pub_r"] == 0
+
+
+def test_post_reset_entry_exit_and_counterfactual_hold_mae() -> None:
+    """Invariant: compute_post_reset_convergence reports exact entry_signed_err_deg,
+    exit_signed_err_deg, delta_err_from_entry_deg, valid_s, and hold_mae_60s_deg (verifying
+    constant-applied-yaw trace has hold_mae_60s_deg == mae_60s_deg and over-correcting trace
+    has hold_mae_60s_deg < mae_60s_deg).
+    Tier: Tier 1 (parallel-safe, pure in-memory NumPy).
+    Budget: 1 thread, < 32 MB RAM, < 0.5 s.
+    """
+    fs = 50.0
+    n = int(100 * fs)
+    t_s = np.arange(n, dtype=np.float64) / fs
+    dt_s = cce._compute_dt(t_s)
+    rc = np.zeros(n, dtype=np.int32)
+    rc[t_s >= 10.0] = 1
+    valid_base = np.ones(n, dtype=bool)
+    scored = np.ones(n, dtype=bool)
+    # Mark [10, 20) s unobserved (valid_base=True, scored=False) to verify valid_s > usable_s.
+    scored[(t_s >= 10.0) & (t_s < 20.0)] = False
+
+    # Case A: constant applied yaw (+5 deg), ref yaw drifts linearly from +1 -> +7 deg over [20, 70] s.
+    ref_yaw_a = np.zeros(n, dtype=np.float64)
+    m_post = t_s >= 10.0
+    ref_yaw_a[m_post] = 1.0 + (t_s[m_post] - 20.0) * (6.0 / 50.0)
+    app_a = np.full(n, 5.0, dtype=np.float64)
+    err_a = cce._wrap_deg(app_a - ref_yaw_a)
+
+    res_a = cce.compute_post_reset_convergence(
+        t_s, dt_s, rc, err_a, app_a, scored, slot_idx=2, valid_base_mask=valid_base,
+    )
+    assert len(res_a) == 1
+    ev_a = res_a[0]
+    assert ev_a["valid_s"] == pytest.approx(ev_a["usable_s"] + 10.0, abs=0.1)
+    assert ev_a["entry_signed_err_deg"] == pytest.approx(4.0, abs=0.05)
+    assert ev_a["exit_signed_err_deg"] == pytest.approx(-2.0, abs=0.05)
+    assert ev_a["delta_err_from_entry_deg"] == pytest.approx(-6.0, abs=0.05)
+    assert ev_a["hold_mae_60s_deg"] == pytest.approx(ev_a["mae_60s_deg"], abs=1e-3)
+
+    # Case B: ref yaw stays 0, live starts at 0 and over-corrects linearly to +20 deg over [20, 70] s.
+    ref_yaw_b = np.zeros(n, dtype=np.float64)
+    app_b = np.zeros(n, dtype=np.float64)
+    m_ramp = (t_s >= 20.0) & (t_s <= 70.0)
+    app_b[m_ramp] = (t_s[m_ramp] - 20.0) * (20.0 / 50.0)
+    app_b[t_s > 70.0] = 20.0
+    err_b = cce._wrap_deg(app_b - ref_yaw_b)
+
+    res_b = cce.compute_post_reset_convergence(
+        t_s, dt_s, rc, err_b, app_b, scored, slot_idx=2, valid_base_mask=valid_base,
+    )
+    assert len(res_b) == 1
+    ev_b = res_b[0]
+    assert ev_b["entry_signed_err_deg"] == pytest.approx(0.0, abs=0.05)
+    assert ev_b["exit_signed_err_deg"] == pytest.approx(20.0, abs=0.05)
+    assert ev_b["delta_err_from_entry_deg"] == pytest.approx(20.0, abs=0.05)
+    assert ev_b["hold_mae_60s_deg"] == pytest.approx(0.0, abs=1e-3)
+    assert ev_b["hold_mae_60s_deg"] < ev_b["mae_60s_deg"]
+
+
+def test_eq0_seed_proportions_mismatch_fails_fast() -> None:
+    """Invariant: diff_against_baseline and gate_and_pr_check._eval_single_gate_pair flag
+    seed_proportions_mismatch=True / has_regression=True when diffing ref_canonical Eq0 against
+    legacy meta_legacy or absent-key Eq0, while leaving matched pairs and Normal/synthetic
+    payloads unaffected.
+    Tier: Tier 1 (parallel-safe, pure in-memory dicts).
+    Budget: 1 thread, < 32 MB RAM, < 0.5 s.
+    """
+    rec_name = "rec_synth_eq0_guard.slimebin"
+
+    def _mk_payload(*, mode: str, seed_props: str | None) -> dict[str, Any]:
+        doc: dict[str, Any] = {
+            "schema_version": 2,
+            "mode": mode,
+            "ref_algo_hash": "abc123def456",
+            "recordings": {
+                rec_name: {
+                    "recording": rec_name,
+                    "replay_mode": "eq0" if "eq0" in mode else "normal",
+                    "kpis": {
+                        "kpi1_e_yaw_causal_p95_deg": 5.0,
+                        "kpi11_nan_count": 0.0,
+                    },
+                }
+            },
+        }
+        if seed_props is not None:
+            doc["eq0_seed_proportions"] = seed_props
+        return doc
+
+    base_legacy_absent = _mk_payload(mode="all_sessions_eq0", seed_props=None)
+    base_legacy_explicit = _mk_payload(mode="all_sessions_eq0", seed_props="meta_legacy")
+    cand_canonical = _mk_payload(mode="all_sessions_eq0", seed_props="ref_canonical")
+    base_canonical = _mk_payload(mode="all_sessions_eq0", seed_props="ref_canonical")
+    norm_a = _mk_payload(mode="all_sessions", seed_props=None)
+    norm_b = _mk_payload(mode="all_sessions", seed_props=None)
+
+    # 1. Mismatch: ref_canonical candidate vs legacy absent-key Eq0 baseline -> FAIL FAST
+    d_mis1 = rsg.diff_against_baseline(base_legacy_absent, cand_canonical)
+    assert d_mis1["seed_proportions_mismatch"] is True
+    assert d_mis1["has_regression"] is True
+    assert d_mis1["verdict"] == "REGRESSED"
+    assert d_mis1["baseline_eq0_seed_proportions"] == "meta_legacy"
+    assert d_mis1["candidate_eq0_seed_proportions"] == "ref_canonical"
+    assert "ERROR: eq0_seed_proportions mismatch" in rsg.format_baseline_diff_table(d_mis1)
+    assert gpc._eval_single_gate_pair(
+        cand_canonical, base_legacy_absent, "eq0_mismatch_absent", 5,
+        rsg.diff_against_baseline, rsg._infer_kpi_spec, rsg._metric_worsening, cce.diff_continuous_curve_reports,
+    ) is True
+
+    # 2. Mismatch: ref_canonical candidate vs explicit meta_legacy Eq0 baseline -> FAIL FAST
+    d_mis2 = rsg.diff_against_baseline(base_legacy_explicit, cand_canonical)
+    assert d_mis2["seed_proportions_mismatch"] is True
+    assert d_mis2["has_regression"] is True
+    assert gpc._eval_single_gate_pair(
+        cand_canonical, base_legacy_explicit, "eq0_mismatch_explicit", 5,
+        rsg.diff_against_baseline, rsg._infer_kpi_spec, rsg._metric_worsening, cce.diff_continuous_curve_reports,
+    ) is True
+
+    # 3. Matched: ref_canonical vs ref_canonical -> PASS
+    d_ok = rsg.diff_against_baseline(base_canonical, cand_canonical)
+    assert d_ok["seed_proportions_mismatch"] is False
+    assert d_ok["has_regression"] is False
+    assert d_ok["verdict"] == "UNCHANGED"
+    assert gpc._eval_single_gate_pair(
+        cand_canonical, base_canonical, "eq0_matched", 5,
+        rsg.diff_against_baseline, rsg._infer_kpi_spec, rsg._metric_worsening, cce.diff_continuous_curve_reports,
+    ) is False
+
+    # 4. Both absent (legacy-vs-legacy / synthetic tests) & Normal payloads -> PASS
+    d_leg = rsg.diff_against_baseline(base_legacy_absent, base_legacy_absent)
+    assert d_leg["seed_proportions_mismatch"] is False
+    assert d_leg["has_regression"] is False
+    d_norm = rsg.diff_against_baseline(norm_a, norm_b)
+    assert d_norm["seed_proportions_mismatch"] is False
+    assert d_norm["has_regression"] is False
+
+
+
 

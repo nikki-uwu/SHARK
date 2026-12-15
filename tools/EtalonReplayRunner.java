@@ -50,6 +50,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.io.RandomAccessFile;
@@ -66,6 +67,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.security.CodeSource;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -1587,6 +1590,12 @@ public final class EtalonReplayRunner {
         int bgBodyPubCount = 0;
         int bgArmPubL = 0;
         int bgArmPubR = 0;
+        long lastBgLyingPubSeq = 0L;
+        long lastBgLyingSideSeqL = 0L;
+        long lastBgLyingSideSeqR = 0L;
+        int bgLyingArmPubSeqCount = 0;
+        int bgLyingArmPubL = 0;
+        int bgLyingArmPubR = 0;
         int prevRc = Integer.MIN_VALUE;
         double segUprightWalkS = 0.0;
         double lastTS = 0.0;
@@ -2340,6 +2349,25 @@ public final class EtalonReplayRunner {
                                     mgr.acceptBackgroundResult(bgRes);
                                 } else {
                                     bgRes = null;
+                                }
+                                BackgroundReferenceEstimator.LyingArmResult lyingRes = bgRef.getLatestLyingArmResult();
+                                if (lyingRes != null && lyingRes.valid && lyingRes.solveSeq != lastBgLyingPubSeq) {
+                                    lastBgLyingPubSeq = lyingRes.solveSeq;
+                                    long sSeqL = lyingRes.sideSeq(0);
+                                    long sSeqR = lyingRes.sideSeq(1);
+                                    boolean freshL = (lyingRes.activeMask & 1) != 0 && sSeqL != lastBgLyingSideSeqL;
+                                    boolean freshR = (lyingRes.activeMask & 2) != 0 && sSeqR != lastBgLyingSideSeqR;
+                                    if (freshL) {
+                                        lastBgLyingSideSeqL = sSeqL;
+                                        bgLyingArmPubL++;
+                                    }
+                                    if (freshR) {
+                                        lastBgLyingSideSeqR = sSeqR;
+                                        bgLyingArmPubR++;
+                                    }
+                                    if (freshL || freshR) {
+                                        bgLyingArmPubSeqCount++;
+                                    }
                                 }
                             }
                             ah.stepHeading(bgRes, bgRef.getSimTimeSec(nowNs), dtS);
@@ -3319,6 +3347,9 @@ public final class EtalonReplayRunner {
         bgPubCountsObj.put("body_pub", bgBodyPubCount);
         bgPubCountsObj.put("arm_pub_l", bgArmPubL);
         bgPubCountsObj.put("arm_pub_r", bgArmPubR);
+        bgPubCountsObj.put("lying_arm_pub_seq_count", bgLyingArmPubSeqCount);
+        bgPubCountsObj.put("lying_arm_pub_l", bgLyingArmPubL);
+        bgPubCountsObj.put("lying_arm_pub_r", bgLyingArmPubR);
 
         Map<String, Object> polObj = new LinkedHashMap<>();
         polObj.put("enabled", polMonEnabled);
@@ -3327,10 +3358,12 @@ public final class EtalonReplayRunner {
         polObj.put("stages", polStagesFinal);
         polObj.put("transitions", polTransitions);
 
+        String jarSha256 = resolveServerJarSha256();
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("recording", recName);
         root.put("slimebin_path", slimebinPath.toAbsolutePath().toString());
         root.put("server_version", jarGitHash);
+        root.put("jar_sha256", jarSha256);
         root.put("shark_enabled", !sharkOff);
         root.put("capture_server_version", captureVer);
         root.put("layout", layout);
@@ -3366,6 +3399,7 @@ public final class EtalonReplayRunner {
             statusSidecar.put("n_frames_replayed", replayedFrames);
             statusSidecar.put("duration_s", round3(pre.durationS));
             statusSidecar.put("server_version", jarGitHash);
+            statusSidecar.put("jar_sha256", jarSha256);
             statusSidecar.put("shark_enabled", !sharkOff);
             statusSidecar.put("capture_server_version", captureVer);
             statusSidecar.put("summary", summary);
@@ -4232,6 +4266,44 @@ public final class EtalonReplayRunner {
             total += n;
         }
         return total;
+    }
+
+    private static volatile String cachedServerJarSha256 = null;
+
+    private static String sha256OfFile(Path path) {
+        if (path == null || !Files.isRegularFile(path)) return "";
+        try (InputStream in = Files.newInputStream(path)) {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                md.update(buf, 0, n);
+            }
+            byte[] digest = md.digest();
+            StringBuilder sb = new StringBuilder(64);
+            for (byte b : digest) {
+                sb.append(String.format(Locale.US, "%02x", b & 0xFF));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String resolveServerJarSha256() {
+        String cached = cachedServerJarSha256;
+        if (cached != null) return cached;
+        String computed = "";
+        try {
+            CodeSource cs = IkHeadingManager.class.getProtectionDomain().getCodeSource();
+            if (cs != null && cs.getLocation() != null) {
+                computed = sha256OfFile(Paths.get(cs.getLocation().toURI()));
+            }
+        } catch (Exception ignored) {
+            computed = "";
+        }
+        cachedServerJarSha256 = computed;
+        return computed;
     }
 
     private static double round1(double v) { return Double.isFinite(v) ? Math.round(v * 10.0) / 10.0 : 0.0; }

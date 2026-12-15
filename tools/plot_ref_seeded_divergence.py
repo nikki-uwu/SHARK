@@ -38,6 +38,7 @@ from compare_live_vs_reference import (  # noqa: E402
     _unpack_live_flags,
     load_live_pose_bin,
 )
+from continuous_curve_eval import build_equalize_seed_from_ref  # noqa: E402
 from forensic_reconstruct import wrap_deg  # noqa: E402
 
 DEFAULT_JDK_DIR = Path(r"E:\Development\SlimeVR\SlimeVR-Server\.tooling\jdk\jdk-17.0.21.1+2")
@@ -125,83 +126,9 @@ def resolve_start_frame(ref: dict[str, Any], start_spec: str) -> tuple[int, str]
 
 
 def extract_ref_seed(ref: dict[str, Any], f_start: int, duration_s: float) -> dict[str, Any]:
-    t_s = np.asarray(ref["t_s"], dtype=np.float64)
-    rc = np.asarray(ref["rc"], dtype=np.int32)
-    n = len(t_s)
-    t_start = float(t_s[f_start])
-    t_end_target = t_start + float(duration_s)
-    f_end = int(np.clip(np.searchsorted(t_s, t_end_target), f_start + 1, n - 1))
-
-    meta: dict[str, Any] = {}
-    if "__meta_json__" in ref:
-        try:
-            meta = json.loads(str(ref["__meta_json__"]))
-        except Exception:
-            meta = {}
-
-    yaw_drift = np.asarray(ref["yaw_drift_deg"][f_start], dtype=np.float64)
-    sigma_yaw = np.asarray(ref["sigma_yaw_deg"][f_start], dtype=np.float64) if "sigma_yaw_deg" in ref else np.full(9, 1.5)
-    u_hat_ref = np.asarray(ref["u_hat"][f_start], dtype=np.float64)
-    u_ch_vec = np.asarray(ref["u_ch_vec"][f_start], dtype=np.float64) if "u_ch_vec" in ref else np.array([0.0, 0.45, -0.10])
-    m_ref_deg = np.asarray(ref["m_ref_deg"][f_start], dtype=np.float64) if "m_ref_deg" in ref else np.zeros(9)
-    psi_seg_rad = np.asarray(ref["psi_seg_rad"][f_start], dtype=np.float64) if "psi_seg_rad" in ref else np.zeros(9)
-    psi_seg_rad_by_rc: dict[str, list[float]] = {}
-    if "psi_seg_rad" in ref:
-        psi_all = np.asarray(ref["psi_seg_rad"], dtype=np.float64)
-        rc_slice = rc[f_start : f_end + 1]
-        for rc_val in np.unique(rc_slice):
-            rel_idx = int(np.argmax(rc_slice == rc_val))
-            psi_rc = psi_all[f_start + rel_idx]
-            psi_seg_rad_by_rc[str(int(rc_val))] = [
-                float(x) if np.isfinite(x) else 0.0 for x in psi_rc
-            ]
-    is_upright = bool(ref["is_upright_obs"][f_start]) if "is_upright_obs" in ref else True
-    stand_hmd_y = float(meta.get("stand_hmd_y", float(ref["native_pos"][f_start, 0, 1]) if "native_pos" in ref else 1.70))
-    mode_6t = bool(meta.get("mode_6t", False))
-
-    # Extract segment u_min_eig from ref metadata (fallback 60.0 so all active edges seed strictly GREEN >= 40.0)
-    u_min_eig = [60.0] * 9
-    seg_id_val = int(ref["seg_id"][f_start]) if "seg_id" in ref else -1
-    for sb in meta.get("segment_boundaries", []):
-        if int(sb.get("sub_idx", -2)) == seg_id_val or (int(sb.get("s0", -1)) <= f_start < int(sb.get("s1", -1))):
-            um = sb.get("u_min_eig", {})
-            for ei, ename in enumerate(EDGE_NAMES_9):
-                val = float(um.get(ename, 60.0))
-                if np.isfinite(val) and val > 0.0:
-                    u_min_eig[ei] = float(np.clip(val, 45.0, 200.0))
-            break
-
-    # Check if ref stores optional drift rate
-    drift_rate_dpm = [0.0] * 9
-    for key in ("drift_rate_dpm", "b_pcb_dpm", "yaw_rate_dpm"):
-        if key in ref:
-            arr = np.asarray(ref[key], dtype=np.float64)
-            if arr.ndim == 2 and arr.shape[1] == 9:
-                drift_rate_dpm = [float(x) for x in arr[f_start]]
-            elif arr.ndim == 1 and arr.shape[0] == 9:
-                drift_rate_dpm = [float(x) for x in arr]
-            break
-
-    return {
-        "f_start": int(f_start),
-        "f_end": int(f_end),
-        "t_start_s": t_start,
-        "t_end_s": float(t_s[f_end]),
-        "duration_s": float(duration_s),
-        "rc_start": int(rc[f_start]),
-        "layout": 6 if mode_6t else 9,
-        "stand_hmd_y": stand_hmd_y,
-        "is_upright_start": is_upright,
-        "yaw_drift_deg": [float(x) for x in yaw_drift],
-        "sigma_yaw_deg": [float(x) for x in sigma_yaw],
-        "u_hat_ref": [[float(c) for c in u_hat_ref[e]] for e in range(9)],
-        "u_min_eig": u_min_eig,
-        "u_ch_vec": [float(x) for x in u_ch_vec],
-        "m_ref_deg": [float(x) for x in m_ref_deg],
-        "psi_seg_rad": [float(x) for x in psi_seg_rad],
-        "psi_seg_rad_by_rc": psi_seg_rad_by_rc,
-        "drift_rate_dpm": drift_rate_dpm,
-    }
+    return build_equalize_seed_from_ref(
+        ref, f_start=int(f_start), duration_s=float(duration_s),
+    )
 
 
 def ensure_runner_compiled(
