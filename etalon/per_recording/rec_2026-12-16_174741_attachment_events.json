@@ -1,0 +1,9 @@
+[
+  {
+    "tracker": "WAIST",
+    "start_s": 810.7,
+    "end_s": 840.8,
+    "recording_sha256": "aa1704239b1ef71fc34d46d198e46cdbe6fd79b1abf319f5b9ca174b7779360c",
+    "source": "etalon/timelines/rec_2026-12-16_174741.timeline.json#A04_waist_physical_touch_handling"
+  }
+]

@@ -1,0 +1,314 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-12-16_174741.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "cohort": "next_gen_v1",
+  "tags": [
+    "next_gen_v1",
+    "high_quality_walk",
+    "sitting",
+    "kneeling"
+  ],
+  "n_frames": 535307,
+  "duration_s": 3291.132,
+  "effective_hz": 162.651,
+  "dropped_frames": 0,
+  "server_version": "a9925535",
+  "resets": [],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "hardware_profile": {
+    "imuChip": "ICM45686",
+    "connection": "HID",
+    "hmdModel": "Quest Pro",
+    "osFamily": "Windows",
+    "filterType": "none",
+    "filterAmount": 0.0,
+    "thermalStartup": "unheated_cold_startup",
+    "physicalPlacement": {
+      "HIP_WAIST_spacing": "HIP and WAIST trackers worn close together (~2.5-5 cm apart)"
+    }
+  },
+  "notes": "54.9-min zero-reset next_gen_v1 flagship live wear capture on alpha/v2 a9925535f (unheated cold startup, 9T HID ICM45686 + Quest Pro controllers, filtering OFF, 0 drops, 0 resets, 0 pause frames). Structured with 3 Walk/Ski reference brackets bracketing a 22.2-min couch sit (with intentional WAIST physical touch/tilt at 810.7..840.8 s), an 8.0-min active kneel (with twin Quest Pro optical height jumps on L/R controllers and a sudden sneeze torso bend at 2372.9 s), and an 8.4-min PC desk sit.",
+  "linked_pair": {
+    "relationship": "first_time_setup_then_live_followup",
+    "role": "live_followup_after_apply",
+    "partner_recording": "autocalib_setup_2026-12-16_174504.slimebin",
+    "partner_recording_id": "autocalib_setup_2026-12-16_174504",
+    "self_start_utc": "2026-12-16T16:47:41.445Z",
+    "self_end_utc": "2026-12-16T17:42:32.580Z",
+    "partner_start_utc": "2026-12-16T16:45:04.344Z",
+    "partner_end_utc": "2026-12-16T16:46:40.547Z",
+    "gap_s": 60.897,
+    "gap_direction": "self_follows_partner",
+    "resets_in_gap": "first_time_setup_solve_and_apply_only",
+    "notes": "Live 54.9-min zero-reset session started 60.897 s after First-Time Setup calibration (autocalib_setup_2026-12-16_174504) solved and applied."
+  },
+  "artifact_windows": [
+    {
+      "id": "A01_controllers_set_down_walkaway",
+      "t0_s": 177.5,
+      "t1_s": 191.7,
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "controllers_set_down",
+      "notes": "Both Quest Pro controllers placed motionless at desk height (y=0.81 m, crW=0, bit-identical pose) while user raises both arms overhead (LUA/RUA tilt 106-133 deg) and walks up to 3.36 m away and back, picking controllers up cleanly at 191.5-192.0 s."
+    },
+    {
+      "id": "A02_walk_controller_optical_flyaway",
+      "t0_s": 259.5,
+      "t1_s": 265.5,
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "policy": "exclude_clean_curve",
+      "kind": "optical_flyaway",
+      "notes": "Brief Quest Pro controller optical freeze and fly-away glitch near end of initial walk: RIGHT_HAND freezes bit-identically (259.8..262.1 s) then snaps 34.72 cm at 262.15 s; LEFT_HAND jumps 9.78 cm at 260.348 s, freezes, jumps 53.88 cm at 261.970 s, freezes, teleports 67.42 cm out and 61.04 cm back at 264.304..264.318 s, and steps 11.50 cm at 265.197 s."
+    },
+    {
+      "id": "A03_couch_leg_cross_rf_stale",
+      "t0_s": 505.0,
+      "t1_s": 525.0,
+      "slots": [
+        "L_TH",
+        "R_TH"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "Transient thigh RF occlusion stale bursts right after crossing legs on couch (zero disconnects): L_TH max age 410.6 ms at 508.2 s, R_TH max age 407.3 ms at 519.9 s."
+    },
+    {
+      "id": "A04_waist_physical_touch_handling",
+      "t0_s": 810.7,
+      "t1_s": 840.8,
+      "slots": [
+        "WAIST"
+      ],
+      "policy": "exclude_clean_curve",
+      "kind": "physical_tracker_handling",
+      "notes": "Intentional physical touching and tilting of WAIST tracker by hand while seated calmly on couch: isolated WAIST angular speed peaks at 414.7 deg/s (820.7 s, accel 36.65 m/s^2) and WAIST-vs-HIP relative orientation swings up to 37.7 deg (827-828 s) while HIP and CHEST remain quiet (wHip <= 8.3 deg/s), leaving a 5.88 deg permanent WAIST-vs-HIP post-touch offset. Registered in etalon/per_recording/rec_2026-12-16_174741_attachment_events.json."
+    },
+    {
+      "id": "A05_couch_standup_left_hand_freeze_and_teleport",
+      "t0_s": 1793.0,
+      "t1_s": 1814.7,
+      "slots": [
+        "L_UA"
+      ],
+      "policy": "exclude_clean_curve",
+      "kind": "optical_flyaway",
+      "notes": "LEFT_HAND bit-identical optical freeze while resting on couch (1793.155..1811.935 s, 18.78 s / 3061 frames) ending in a 56.87 cm unfreeze snap at 1811.940 s during stand-up, followed by a 65 ms (11-frame) 397.88 cm optical teleport (3.56 m from HMD) at 1814.444..1814.509 s."
+    },
+    {
+      "id": "A06_kneel_early_left_ctrl_height_jump",
+      "t0_s": 2122.5,
+      "t1_s": 2134.3,
+      "slots": [
+        "L_UA"
+      ],
+      "policy": "exclude_clean_curve",
+      "kind": "optical_height_jump",
+      "notes": "Quest Pro LEFT_HAND vertical optical bias jump during early kneel: +9.9 cm instantaneous step up (y 0.282 -> 0.381 m, step 10.18 cm) at 2122.565 s while L_UA IMU is still (w=6 deg/s), held through hand lift until instantaneous -10.1 cm snap back down (step 10.37 cm) at 2134.183 s."
+    },
+    {
+      "id": "A07_kneel_right_ctrl_height_jump",
+      "t0_s": 2259.5,
+      "t1_s": 2269.6,
+      "slots": [
+        "R_UA"
+      ],
+      "policy": "exclude_clean_curve",
+      "kind": "optical_height_jump",
+      "notes": "Quest Pro RIGHT_HAND vertical optical bias jump during active kneel: +10.1 cm instantaneous step up (y 0.288 -> 0.388 m, step 10.33 cm) at 2259.598 s while R_UA IMU is dead still (w=1 deg/s), held through hand lift until instantaneous -8.3 cm snap back down (step 8.39 cm, y 0.863 -> 0.769 m) at 2269.421 s."
+    },
+    {
+      "id": "A08_kneel_sneeze_forward_bend",
+      "t0_s": 2371.5,
+      "t1_s": 2376.0,
+      "slots": [
+        "HIP",
+        "WAIST",
+        "CHEST"
+      ],
+      "policy": "score_rejection",
+      "kind": "sudden_sneeze_torso_impulse",
+      "notes": "Sudden sneeze forward torso bend during kneel: hmdY drops -30.2 cm to 0.919 m at 2372.819 s, CHEST tilts forward to 44.8 deg at 2372.913 s (chW 97.9 deg/s, chAcc 5.76 m/s^2), recovering to upright kneel by 2376.0 s."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "G01_initial_ski_and_arm_checks",
+      "t0_s": 277.0,
+      "t1_s": 479.0,
+      "kind": "reference_walk_ski_and_arm_sta",
+      "slots": "all",
+      "notes": "Early-session reference bracket: 2 ski poses, brisk back-and-forth walk, left upper-arm elbow-bend STA check (+8 deg outward tilt on elbow flex), aligned bicep curls, forward arm raises, second curls, and 3 ski poses."
+    },
+    {
+      "id": "G02_bracket1_post_couch_walk_ski",
+      "t0_s": 1815.0,
+      "t1_s": 2097.0,
+      "kind": "reference_walk_ski_bracket",
+      "slots": "all",
+      "notes": "Walk/Ski Reference Bracket #1 immediately after 22.2-min couch sit: front-facing stand, ski poses, brisk room walks/elbow bends, 33:00 mirror standing check (1965..2001 s), and pre-kneel I-pose + 2 ski poses + brisk walk (2070..2097 s)."
+    },
+    {
+      "id": "G03_active_kneel_hold_control",
+      "t0_s": 2100.0,
+      "t1_s": 2577.0,
+      "kind": "kneel_hold_control",
+      "slots": "all",
+      "notes": "8.0-min active kneel control (horizontal shins 92-94 deg, hmdY 1.15-1.22 m) including 37:20 stable kneel check (2235..2259.5 s), twin L/R controller optical height jumps, and 39:33 sneeze forward torso bend."
+    },
+    {
+      "id": "G04_bracket2_post_kneel_walk_ski",
+      "t0_s": 2580.0,
+      "t1_s": 2660.0,
+      "kind": "reference_walk_ski_bracket",
+      "slots": "all",
+      "notes": "Walk/Ski Reference Bracket #2 immediately after 8.0-min kneel: stand up, I-pose, 2 ski poses, and brisk back-and-forth room walks."
+    },
+    {
+      "id": "G05_pc_desk_sit_diagonal_gaze",
+      "t0_s": 2664.0,
+      "t1_s": 3165.0,
+      "kind": "seated_hold_diagonal_gaze",
+      "slots": "all",
+      "notes": "8.4-min PC desk sit with asymmetric angled legs (lTh 50-62 deg, rTh 88-91 deg), controllers resting on desk (y 0.85-0.89 m), diagonal head gaze, and sideways head turns at 2845..2875 s."
+    },
+    {
+      "id": "G06_bracket3_final_walk_ski",
+      "t0_s": 3168.0,
+      "t1_s": 3291.132,
+      "kind": "reference_walk_ski_bracket",
+      "slots": "all",
+      "notes": "Walk/Ski Reference Bracket #3 immediately after PC desk sit: stand up, I-pose, 2 ski poses, and brisk room walks with curls through end of session."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S01_cold_startup_room_walk",
+      "t0_s": 0.0,
+      "t1_s": 277.0,
+      "label": "cold_startup_room_walk",
+      "notes": "Unheated cold-startup room walking (0:00-4:37). Controllers briefly placed motionless at y=0.81 m during 177.5..191.7 s while walking 3.36 m away/back; brief optical controller freeze and fly-away glitch during 259.5..265.5 s (R snap 34.7 cm, L teleport 67.4 cm)."
+    },
+    {
+      "id": "S02_ski_poses_and_brisk_walk",
+      "t0_s": 277.0,
+      "t1_s": 336.0,
+      "label": "ski_poses_and_walk",
+      "notes": "Quiet stand (277..280 s), Ski Pose #1 (280.5..285.5 s, hmdY 0.98 m, chT 63 deg), Ski Pose #2 (287.5..292.5 s, hmdY 0.93 m, chT 68 deg), brisk back-and-forth walk (292.5..302 s), walking elbow bends (302..308 s), and side-step/walk right (308..336 s)."
+    },
+    {
+      "id": "S03_left_ua_sta_and_elbow_bends",
+      "t0_s": 336.0,
+      "t1_s": 382.0,
+      "label": "left_upper_arm_sta_elbow_bends",
+      "notes": "Standing still (336..344 s, L_UA tilt 3.8..4.3 deg, latCh -2.0 deg), single-arm left elbow flexion STA check (344..349 s: L_UA tilts outward/upward to 12.1-13.3 deg, latCh -10.1 deg, +8 deg STA shift on elbow bend), bilateral bent-elbow walk holding hands close (349..376 s, LRd 0.13-0.25 m), and return to stand (376..382 s)."
+    },
+    {
+      "id": "S04_bicep_curls_and_arms_forward",
+      "t0_s": 382.0,
+      "t1_s": 445.0,
+      "label": "standing_bicep_curls_and_arms_forward",
+      "notes": "Quiet stand (382..390 s), aligned standing bicep curls (390..417 s, lhY/rhY 0.73..1.20 m, L_UA tilt delta +6.5..7.5 deg), raising both arms forward (417..440 s, fwd 0.39..0.54 m, y 1.15..1.23 m), and brief stand pause (440..445 s)."
+    },
+    {
+      "id": "S05_second_curls_ski_and_walk_to_couch",
+      "t0_s": 445.0,
+      "t1_s": 479.0,
+      "label": "curls_ski_poses_and_walk",
+      "notes": "Second standing curls (445..449 s), 3 ski poses (449..463 s, hmdY 0.95-0.97 m, chT 59-65 deg), and room walk to couch (463..479 s, vxz 0.50-0.70 m/s)."
+    },
+    {
+      "id": "S06_couch_sit_initial_and_leg_cross1",
+      "t0_s": 479.0,
+      "t1_s": 810.7,
+      "label": "couch_sit_diagonal_crossed",
+      "notes": "Sit down onto couch (479..483 s, hmdY 0.96-1.00 m, diagonal torso chY -144 deg vs head +165..-165 deg), cross legs at 504..506 s (lTh 96-98 deg, rTh 106-107 deg, rSh 57 deg; transient L_TH/R_TH RF stale bursts 407-411 ms at 508..520 s)."
+    },
+    {
+      "id": "S07_couch_sit_waist_physical_touch",
+      "t0_s": 810.7,
+      "t1_s": 840.8,
+      "label": "physical_waist_tracker_touch",
+      "notes": "Intentional physical touch and tilt of WAIST tracker while seated on couch (peak 414.7 deg/s at 820.7 s, 37.7 deg WAIST-vs-HIP swing at 827-828 s, 5.88 deg permanent post-touch WAIST-vs-HIP offset)."
+    },
+    {
+      "id": "S08_couch_sit_post_touch_crossed1",
+      "t0_s": 840.8,
+      "t1_s": 1105.0,
+      "label": "couch_sit_diagonal_crossed",
+      "notes": "Continued diagonal crossed-leg couch sit after WAIST handling (hmdY 0.96-0.97 m, lTh 96-97 deg, rTh 106-107 deg)."
+    },
+    {
+      "id": "S09_couch_sit_uncrossed1",
+      "t0_s": 1105.0,
+      "t1_s": 1255.0,
+      "label": "couch_sit_diagonal_uncrossed",
+      "notes": "Legs uncrossed on couch at ~18:25 (lTh 102 deg, rTh 83-84 deg, rSh 39-40 deg)."
+    },
+    {
+      "id": "S10_couch_sit_recrossed",
+      "t0_s": 1255.0,
+      "t1_s": 1620.0,
+      "label": "couch_sit_diagonal_crossed",
+      "notes": "Legs re-crossed at 20:55 (lTh 93-94 deg, rTh 107-108 deg, rSh 54 deg)."
+    },
+    {
+      "id": "S11_couch_sit_uncrossed2_to_standup",
+      "t0_s": 1620.0,
+      "t1_s": 1812.0,
+      "label": "couch_sit_diagonal_uncrossed",
+      "notes": "Legs uncrossed again at 27:00 (lTh 101 deg, rTh 88 deg, rSh 35 deg) through couch stand-up at 1812 s (LEFT_HAND rests bit-identically frozen 1793.155..1811.935 s)."
+    },
+    {
+      "id": "S12_bracket1_walk_ski_and_mirror",
+      "t0_s": 1812.0,
+      "t1_s": 2070.0,
+      "label": "reference_bracket1_walk_ski",
+      "notes": "Walk/Ski Reference Bracket #1: stand up (1812 s; LEFT_HAND 397.9 cm 65-ms optical teleport at 1814.44 s), front-facing stand + 2 ski poses (1815..1829 s), brisk walks + ski pose + bent-elbow walks (1829..1965 s, vxz 0.50-0.82 m/s), quiet mirror standing check (1965..2001 s, hmdY 1.63-1.64 m, vxz 0.01-0.04 m/s), and walk/bend check (2001..2070 s)."
+    },
+    {
+      "id": "S13_pre_kneel_ipose_ski_walk",
+      "t0_s": 2070.0,
+      "t1_s": 2097.0,
+      "label": "pre_kneel_ski_and_walk",
+      "notes": "Standing I-pose (2070..2072 s), 2 ski poses (2073..2083 s, hmdY 0.95-0.98 m), and brisk back-and-forth walk (2084..2096 s) immediately before kneeling."
+    },
+    {
+      "id": "S14_active_kneel",
+      "t0_s": 2097.0,
+      "t1_s": 2579.0,
+      "label": "active_kneel",
+      "notes": "8.0-min active floor kneel (kneel down 2097..2100 s, hmdY 1.15-1.22 m, shins horizontal 92-94 deg, stand up 2577..2580 s). Contains early LEFT_HAND optical height jump (+9.9/-10.1 cm, 2122.565..2134.183 s), stable kneel check at 37:20 (2235..2259.5 s), RIGHT_HAND optical height jump (+10.1/-8.3 cm, 2259.598..2269.421 s), and sneeze forward torso bend at 2371.5..2376.0 s (peak 44.8 deg chest tilt at 2372.91 s)."
+    },
+    {
+      "id": "S15_bracket2_post_kneel_walk_ski",
+      "t0_s": 2579.0,
+      "t1_s": 2660.0,
+      "label": "reference_bracket2_walk_ski",
+      "notes": "Walk/Ski Reference Bracket #2: stand up from kneel (2579..2582 s), I-pose (2583..2585 s), 2 ski poses (2585..2597 s, hmdY 0.99-1.01 m), and brisk back-and-forth room walks (2597..2660 s, vxz 0.45-0.69 m/s)."
+    },
+    {
+      "id": "S16_pc_desk_sit",
+      "t0_s": 2660.0,
+      "t1_s": 3166.0,
+      "label": "pc_desk_sit_diagonal",
+      "notes": "8.4-min PC desk sit (sit down 2660..2664 s, hmdY 1.20-1.24 m, asymmetric angled legs lTh 50-62 deg / rTh 88-91 deg / lSh 56-65 deg / rSh 12-26 deg, controllers resting on desk y 0.84-0.89 m, diagonal head gaze vs torso/legs, notable sideways head glances at 2845..2875 s up to +71 deg from chest)."
+    },
+    {
+      "id": "S17_bracket3_final_walk_ski",
+      "t0_s": 3166.0,
+      "t1_s": 3291.132,
+      "label": "reference_bracket3_walk_ski",
+      "notes": "Walk/Ski Reference Bracket #3: stand up from desk (3166..3170 s), I-pose (3170..3172 s), 2 ski poses (3172..3187 s, hmdY 0.96-0.97 m), brisk room walks and curls (3187..3287 s, vxz 0.42-0.86 m/s), and UI stop (3287..3291.1 s)."
+    }
+  ]
+}

@@ -1,0 +1,163 @@
+{
+  "schema_version": 2,
+  "recording": "autocalib_setup_2026-12-16_174504.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "cohort": "next_gen_v1",
+  "tags": [
+    "next_gen_v1",
+    "proportions_good",
+    "mounting_cal",
+    "high_quality_walk"
+  ],
+  "n_frames": 15631,
+  "duration_s": 96.197,
+  "effective_hz": 162.48,
+  "dropped_frames": 0,
+  "server_version": "a9925535",
+  "resets": [],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "hardware_profile": {
+    "imuChip": "ICM45686",
+    "connection": "HID",
+    "hmdModel": "Quest Pro",
+    "osFamily": "Windows",
+    "filterType": "none",
+    "filterAmount": 0.0,
+    "physicalPlacement": {
+      "HIP_WAIST_spacing": "HIP and WAIST trackers worn close together (~2.5-5 cm apart)",
+      "reportedEyeHeightCm": 161.0
+    }
+  },
+  "notes": "Next-Gen v1 First-Time Setup calibration capture on alpha/v2 a9925535f (9T HID ICM45686 + Quest Pro controllers, filtering OFF, 0 drops, 0 resets). Includes quiet stand, head nods/turns, deep squat #1 with bilateral floor touches, deep squat #2, forward/side arm raises, elbow bends, hip shifts, circular room walk, and final quiet stand. Solved proportions agree closely with canonical nikki profile (eyeHeight 161.67 vs 160.42 cm, upperLeg 41.46 vs 41.45 cm, lowerLeg 50.53 vs 49.49 cm, upperArm 31.58 vs 31.43 cm, floorMismatchDetected=false, 9/9 mounts solved, armsSolved=true).",
+  "linked_pair": {
+    "relationship": "first_time_setup_then_live_followup",
+    "role": "first_time_setup_calibration",
+    "partner_recording": "rec_2026-12-16_174741.slimebin",
+    "partner_recording_id": "rec_2026-12-16_174741",
+    "self_start_utc": "2026-12-16T16:45:04.344Z",
+    "self_end_utc": "2026-12-16T16:46:40.547Z",
+    "partner_start_utc": "2026-12-16T16:47:41.445Z",
+    "partner_end_utc": "2026-12-16T17:42:32.580Z",
+    "gap_s": 60.897,
+    "gap_direction": "partner_follows_self",
+    "resets_in_gap": "first_time_setup_solve_and_apply_only",
+    "notes": "First-Time Setup calibration (autocalib_setup_2026-12-16_174504) applied 60.897 s before the 54.9-min zero-reset next_gen_v1 live wear session (rec_2026-12-16_174741)."
+  },
+  "artifact_windows": [
+    {
+      "id": "A01_right_hand_optical_freeze_squat1",
+      "t0_s": 32.8,
+      "t1_s": 38.9,
+      "slots": [
+        "R_UA"
+      ],
+      "policy": "exclude_clean_curve",
+      "kind": "optical_freeze",
+      "notes": "Quest Pro RIGHT_HAND bit-identical optical pose freeze (32.802..37.822 s, 5.02 s / 814 frames at y=0.648 m while standing up from Squat #1), ending in a 29.32 cm snap at 37.828 s and a brief 0.40 s secondary freeze (38.458..38.855 s, 66 frames). Calibration G1/G2 freeze filter handles this cleanly."
+    },
+    {
+      "id": "A02_minor_rf_stale_bursts",
+      "t0_s": 0.0,
+      "t1_s": 96.197,
+      "slots": [
+        "HIP",
+        "R_SH",
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "Minor single-tracker RF age > 50 ms blips with zero disconnects or drops: R_SH (27 frames / 4 runs, max 118.8 ms), R_UA (5 frames / 1 run, max 76.3 ms), HIP (1 frame, max 53.2 ms)."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "G01_ftsetup_proportions_and_mounting",
+      "t0_s": 0.0,
+      "t1_s": 96.197,
+      "kind": "calib_first_time_setup",
+      "slots": "all",
+      "notes": "Full 9T + Quest Pro controller First-Time Setup calibration capture (zero floor offset control; solved eyeHeight=161.67 cm, floorMismatchDetected=false, 9/9 mounts solved, armsSolved=true, 0 polarity faults, 0 swaps)."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S01_initial_quiet_stand",
+      "t0_s": 0.0,
+      "t1_s": 3.0,
+      "label": "setup_stand_calm",
+      "notes": "Initial quiet standing stance (hmdY 1.625-1.631 m, vxz 0.01 m/s, HMD yaw -179.3 deg; right hand lowers from UI start during 0..1 s)."
+    },
+    {
+      "id": "S02_head_nods_and_turns",
+      "t0_s": 3.0,
+      "t1_s": 22.5,
+      "label": "head_neck_turns_and_nods",
+      "notes": "Standing head nods and left/right yaw turns (hw 56..130 deg/s, HMD yaw swinging between -116.5 and +115.3 deg; torso and legs completely steady)."
+    },
+    {
+      "id": "S03_brief_quiet_stand",
+      "t0_s": 22.5,
+      "t1_s": 26.2,
+      "label": "setup_stand_calm",
+      "notes": "Brief upright stand before Squat #1 (hmdY 1.62-1.63 m, vxz 0.01-0.04 m/s)."
+    },
+    {
+      "id": "S04_squat1_floor_touch",
+      "t0_s": 26.2,
+      "t1_s": 37.5,
+      "label": "setup_deep_squat_floor_touch",
+      "notes": "Deep Squat #1 with side/floor touches (hmdY min 0.872 m at 33 s, chT 70.0 deg, hipT 54.0 deg, thT 51.4 deg; right hand reaches floor y=0.06 m at 30-31 s, left hand reaches floor y=0.04 m at 33 s; RIGHT_HAND optical freeze 32.802..37.822 s)."
+    },
+    {
+      "id": "S05_inter_squat_stand",
+      "t0_s": 37.5,
+      "t1_s": 39.5,
+      "label": "setup_stand_transition",
+      "notes": "Upright recovery between squats (hmdY 1.630 m; RIGHT_HAND unfreeze snap 29.32 cm at 37.828 s)."
+    },
+    {
+      "id": "S06_squat2",
+      "t0_s": 39.5,
+      "t1_s": 44.0,
+      "label": "setup_deep_squat",
+      "notes": "Deep Squat #2 (hmdY min 0.979 m at 41 s, chT 54.0 deg, hipT 50.1 deg, thT 50.4 deg, upright recovery at 43-44 s)."
+    },
+    {
+      "id": "S07_arm_raises_and_elbow_bends",
+      "t0_s": 44.0,
+      "t1_s": 55.0,
+      "label": "arm_sweeps_standing",
+      "notes": "Standing arm calibration sweeps: forward arm raise (45-47 s, fwd 0.57 m, y 1.49 m), sideways T-pose raise (48-50 s, lat 0.83 m, y 1.48-1.54 m), forward elbow bends (51-52 s, y 0.96-1.10 m), and additional side arm raises/bends (53-54 s, lat 0.65 m, uaW 100 deg/s)."
+    },
+    {
+      "id": "S08_standing_hip_shifts",
+      "t0_s": 55.0,
+      "t1_s": 67.5,
+      "label": "torso_hip_shifts",
+      "notes": "Standing in-place hip shifts / pelvic hula (vxz 0.02-0.06 m/s, hipW 14-26 deg/s, hipT oscillating 16.9..31.1 deg, chT 4.8..18.8 deg)."
+    },
+    {
+      "id": "S09_standing_elbow_bends_2",
+      "t0_s": 67.5,
+      "t1_s": 72.5,
+      "label": "arm_elbow_bends",
+      "notes": "Additional standing bilateral elbow bends / curls (lhY/rhY 1.07..1.38 m, hv 0.67-0.82 m/s, torso steady)."
+    },
+    {
+      "id": "S10_brief_room_walk",
+      "t0_s": 72.5,
+      "t1_s": 89.0,
+      "label": "setup_walk_loops",
+      "notes": "Circular room walking loops with continuous heading turns (vxz 0.32-0.62 m/s, full 360-deg turns, shin tilt 26-32 deg)."
+    },
+    {
+      "id": "S11_final_quiet_stand_stop",
+      "t0_s": 89.0,
+      "t1_s": 96.197,
+      "label": "setup_stop_ui",
+      "notes": "Final quiet standing stance to stop First-Time Setup (hmdY 1.625-1.626 m, vxz 0.00-0.04 m/s, right hand rises to 0.99 m at 95-96 s for UI stop)."
+    }
+  ]
+}
