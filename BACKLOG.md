@@ -89,3 +89,7 @@ Parked after Wave-2 testing ([SEATED_LYING_DRIFT_BGREF_AND_CROSS_DISCIPLINARY_ST
 
 - **`QuietMotionUnitsTest.biasReverses()` (`+5 -> -5 dpm` mid-sit reversal `3.515 deg` overshoot):** Under an abrupt mid-sit bias-sign reversal (`+5 -> -5 dpm`), `Stage2QuietObserver` / STFT-veto coasting overshoots by `3.515 deg` before unwinding. Verified identically on both `a9925535f` and `c6108798a` (pre-existing behavior, excluded from Tier-1 `QuietMotionUnitsTest` which promotes `slowRigidSwivelAndReversal` and `biasStops`). Tracked for future Stage-2 reversal-unwinding / STFT-veto coasting hardening without regressing steady-drift or slow-turn controls.
 - **Optional `SLIMELV2` `carry_applied_deg` telemetry attribution:** Under untouched `SLIMELV2`, seated carry-to-HOLD handoff delivery inside hold windows counts inside `KPI-7 F_pull(hold)`. In a future planned `SLIMELV2` schema revision, adding an explicit `carry_applied_deg` channel will let `KPI-7` separate intentional bounded carry handoff from spurious hold pulls directly.
+
+## Arm strap twist must not start at zero (2026-12-17, from nikki)
+
+On rec_2026-12-16_174741 the uncommitted arm prototype seeds the upper-arm strap twist as a hard-coded 0 (RefSeededReplayRunner.java and the live server seed call), not a calibrated value. On the real server the twist must start from what calibration solved (proportions / Auto-Mount); without a new calibration it must start from what was learned last session and then converge from movement. Equalize and the reference-seeded replay must seed the same real value.

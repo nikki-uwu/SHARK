@@ -89,7 +89,8 @@ from offline_attachment import (
 )
 from offline_knee_attachment import infer_knee_twists
 
-REF_ALGO_VERSION = "ref_v4_3"
+REF_ALGO_VERSION = "ref_v4_4"
+from arm_hmm_v4_4 import solve_arm_controller_yaw_chains_v44  # noqa: E402
 DEFAULT_CACHE_DIR = PROJ_ROOT / "processing_cache" / "ref_cache"
 USER_PROPORTIONS_PATH = PROJ_ROOT / "etalon" / "user_proportions.json"
 
@@ -211,6 +212,7 @@ DEFAULT_DCS_PARAMS: dict[str, float] = {
 
 _REF_HASH_SOURCE_FILES: tuple[str, ...] = (
     "offline_pose_reconstructor.py",
+    "arm_hmm_v4_4.py",
     "forensic_reconstruct.py",
     "read_highrate_rec.py",
     "offline_attachment.py",
@@ -4858,6 +4860,7 @@ _ARM_HMM_GRIP_HAND_SIG_M = 0.025     # optical hand prior std (m)
 _ARM_HMM_MAX_HAND_SPD_MS = 4.5       # controller teleport rejection speed threshold (m/s)
 _ARM_HMM_SIG_MIN_DEG = 2.5           # posterior circular std floor (deg)
 _ARM_HMM_SIG_MAX_DEG = 45.0          # posterior circular std ceiling (deg)
+_ARM_HMM_PEAK_TOL_NATS = 4.0         # local peak tolerance vs bin max for branch-consistent Schur (nats)
 
 
 def _logsumexp_1d(a: np.ndarray) -> float:
@@ -4911,6 +4914,132 @@ def _make_wrapped_gaussian_kernel(
     return g
 
 
+def _detect_ctrl_optical_glitch_mask(
+    t_sub: np.ndarray,
+    hand_pos: np.ndarray,
+    hand_rot: np.ndarray | None,
+    nat_conn: np.ndarray,
+    freeze_min_s: float = 0.060,
+    jump_min_m: float = 0.05,
+    jump_max_mps: float = 4.5,
+    jump_max_dt_s: float = 0.25,
+    pad_s: float = 0.15,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Rate-invariant G1 optical freeze and G2 raw pre-filter jump detector with +-pad_s wall-clock dilation.
+
+    Returns (frozen_mask, jump_mask, glitch_pad_mask) as bool[n] arrays.
+    """
+    n = len(t_sub)
+    frozen_mask = np.zeros(n, dtype=bool)
+    jump_mask = np.zeros(n, dtype=bool)
+    if n < 2:
+        return frozen_mask, jump_mask, np.zeros(n, dtype=bool)
+
+    conn_b = np.asarray(nat_conn, dtype=bool)
+    pos_f = np.asarray(hand_pos, dtype=np.float64)
+    valid_c = conn_b & np.all(np.isfinite(pos_f), axis=1)
+
+    dt = np.diff(t_sub)
+    pair_ok = valid_c[:-1] & valid_c[1:] & (dt >= 0.0) & (dt <= jump_max_dt_s)
+    if not np.any(pair_ok):
+        return frozen_mask, jump_mask, np.zeros(n, dtype=bool)
+
+    pos_safe = np.where(valid_c[:, None], pos_f, 0.0)
+    dp_norm = np.linalg.norm(pos_safe[1:] - pos_safe[:-1], axis=1)
+
+    # G1: Bit-identical optical freeze (antipodal-safe quaternion check when hand_rot is finite)
+    same_pos_only = dp_norm < 1e-6
+    if hand_rot is not None:
+        rot_f = np.asarray(hand_rot, dtype=np.float64)
+        if rot_f.ndim == 2 and rot_f.shape == (n, 4):
+            rot_fin = np.all(np.isfinite(rot_f), axis=1)
+            rot_pair_ok = rot_fin[:-1] & rot_fin[1:]
+            rot_safe = np.where(rot_fin[:, None], rot_f, 0.0)
+            dq_min = np.minimum(
+                np.linalg.norm(rot_safe[1:] - rot_safe[:-1], axis=1),
+                np.linalg.norm(rot_safe[1:] + rot_safe[:-1], axis=1),
+            )
+            same_with_rot = (dp_norm < 1e-7) & (dq_min < 1e-7)
+            same_edge = pair_ok & np.where(rot_pair_ok, same_with_rot, same_pos_only)
+        else:
+            same_edge = pair_ok & same_pos_only
+    else:
+        same_edge = pair_ok & same_pos_only
+
+    if np.any(same_edge):
+        padded = np.empty(n + 1, dtype=bool)
+        padded[0] = False
+        padded[-1] = False
+        padded[1:-1] = same_edge
+        edges_d = np.diff(padded.astype(np.int8))
+        r_starts = np.where(edges_d == 1)[0]
+        r_ends = np.where(edges_d == -1)[0]
+        for i0, i1 in zip(r_starts, r_ends):
+            if float(t_sub[int(i1)] - t_sub[int(i0)]) >= (freeze_min_s - 1e-9):
+                frozen_mask[int(i0) : int(i1) + 1] = True
+
+    # G2: Raw pre-filter optical position jump (mark both endpoints)
+    jump_thr = np.maximum(jump_min_m, jump_max_mps * dt)
+    jump_edge = pair_ok & (dp_norm > jump_thr)
+    if np.any(jump_edge):
+        jump_mask[:-1] |= jump_edge
+        jump_mask[1:] |= jump_edge
+
+    # Wall-clock padding (+-pad_s, matching gap_reset_s so zp_filtfilt_exact resets cleanly)
+    ev = frozen_mask | jump_mask
+    glitch_pad_mask = ev.copy()
+    if pad_s > 0.0 and np.any(ev):
+        padded_ev = np.empty(n + 2, dtype=bool)
+        padded_ev[0] = False
+        padded_ev[-1] = False
+        padded_ev[1:-1] = ev
+        ev_d = np.diff(padded_ev.astype(np.int8))
+        ev_starts = np.where(ev_d == 1)[0]
+        ev_ends = np.where(ev_d == -1)[0] - 1
+        for r0, r1 in zip(ev_starts, ev_ends):
+            p0 = int(np.searchsorted(t_sub, float(t_sub[int(r0)]) - pad_s - 1e-9, side="left"))
+            p1 = int(np.searchsorted(t_sub, float(t_sub[int(r1)]) + pad_s + 1e-9, side="right"))
+            glitch_pad_mask[p0:p1] = True
+
+    return frozen_mask, jump_mask, glitch_pad_mask
+
+
+def _select_branch_consistent_peak_rad(
+    ll_b: np.ndarray,
+    phis_grid: np.ndarray,
+    phi_ref_rad: float | None,
+    tol_nats: float = _ARM_HMM_PEAK_TOL_NATS,
+) -> float:
+    """Select branch-consistent circular 1D local peak on S^1 with 3-point parabolic sub-grid refinement."""
+    n_g = len(ll_b)
+    if n_g == 0:
+        return 0.0 if phi_ref_rad is None else float(math.atan2(math.sin(phi_ref_rad), math.cos(phi_ref_rad)))
+    max_ll = float(np.max(ll_b))
+    if not math.isfinite(max_ll):
+        return 0.0 if phi_ref_rad is None else float(math.atan2(math.sin(phi_ref_rad), math.cos(phi_ref_rad)))
+
+    is_peak = (ll_b >= np.roll(ll_b, 1)) & (ll_b >= np.roll(ll_b, -1)) & (ll_b >= max_ll - tol_nats)
+    if phi_ref_rad is None:
+        k_sel = int(np.argmax(ll_b))
+    elif np.any(is_peak):
+        p_idx = np.where(is_peak)[0]
+        d_ang = np.abs(np.arctan2(np.sin(phis_grid[p_idx] - phi_ref_rad), np.cos(phis_grid[p_idx] - phi_ref_rad)))
+        min_d = float(np.min(d_ang))
+        tied = p_idx[d_ang <= min_d + 1e-12]
+        k_sel = int(tied[int(np.argmax(ll_b[tied]))])
+    else:
+        return float(math.atan2(math.sin(phi_ref_rad), math.cos(phi_ref_rad)))
+
+    dphi = (2.0 * math.pi) / n_g
+    ym = float(ll_b[(k_sel - 1) % n_g])
+    y0 = float(ll_b[k_sel])
+    yp = float(ll_b[(k_sel + 1) % n_g])
+    denom = ym - 2.0 * y0 + yp
+    delta = float(np.clip(0.5 * (ym - yp) / denom, -0.5, 0.5)) if denom < -1e-12 else 0.0
+    ang = float(phis_grid[k_sel]) + delta * dphi
+    return float(math.atan2(math.sin(ang), math.cos(ang)))
+
+
 def _prepare_arm_span_geometry(
     sess: dict[str, Any],
     sp: dict[str, Any],
@@ -4931,12 +5060,29 @@ def _prepare_arm_span_geometry(
     slot_present = sess["slot_present"]
     nat_conn_all = sess["raw"]["native_connected"]
     nat_pos_all = sess["raw"]["native_pos"]
+    nat_rot_all = sess["raw"].get("native_rot")
     fresh_raw = sess["fresh_raw"]
     bad_global = sess["bad_global"]
 
     arms: dict[int, dict[str, Any]] = {
-        7: {"valid": False, "t_sub": t_sub},
-        8: {"valid": False, "t_sub": t_sub},
+        7: {
+            "valid": False,
+            "t_sub": t_sub,
+            "ctrl_frozen": np.zeros(n_sub, dtype=bool),
+            "ctrl_jump": np.zeros(n_sub, dtype=bool),
+            "ctrl_glitch_pad": np.zeros(n_sub, dtype=bool),
+            "ctrl_fin": np.all(np.isfinite(nat_pos_all[s0:s1, 1]), axis=-1),
+            "nat_conn": nat_conn_all[s0:s1, 1].astype(bool),
+        },
+        8: {
+            "valid": False,
+            "t_sub": t_sub,
+            "ctrl_frozen": np.zeros(n_sub, dtype=bool),
+            "ctrl_jump": np.zeros(n_sub, dtype=bool),
+            "ctrl_glitch_pad": np.zeros(n_sub, dtype=bool),
+            "ctrl_fin": np.all(np.isfinite(nat_pos_all[s0:s1, 2]), axis=-1),
+            "nat_conn": nat_conn_all[s0:s1, 2].astype(bool),
+        },
     }
     has_arm_ctrl = (
         (bool(slot_present[7]) and bool(np.any(nat_conn_all[s0:s1, 1])))
@@ -4959,11 +5105,27 @@ def _prepare_arm_span_geometry(
     for arm_k, nc_i, sgn in ((7, 1, -1.0), (8, 2, +1.0)):
         if not slot_present[arm_k] or not np.any(nat_conn_all[s0:s1, nc_i]):
             continue
+        nat_conn = nat_conn_all[s0:s1, nc_i].astype(bool)
         hand_pos = nat_pos_all[s0:s1, nc_i].astype(np.float64)
+        hand_rot = (
+            nat_rot_all[s0:s1, nc_i].astype(np.float64)
+            if (nat_rot_all is not None and nat_rot_all.ndim == 3 and nat_rot_all.shape[1] > nc_i)
+            else None
+        )
+        ctrl_frozen, ctrl_jump, ctrl_glitch_pad = _detect_ctrl_optical_glitch_mask(
+            t_sub, hand_pos, hand_rot, nat_conn
+        )
         fin_h = np.all(np.isfinite(hand_pos), axis=-1)
+        arms[arm_k]["ctrl_frozen"] = ctrl_frozen
+        arms[arm_k]["ctrl_jump"] = ctrl_jump
+        arms[arm_k]["ctrl_glitch_pad"] = ctrl_glitch_pad
+        arms[arm_k]["ctrl_fin"] = fin_h
+        arms[arm_k]["nat_conn"] = nat_conn
+
         d_neck = np.linalg.norm(hand_pos - p_nk, axis=-1)
         ok_h = (
-            nat_conn_all[s0:s1, nc_i].astype(bool)
+            nat_conn
+            & (~ctrl_glitch_pad)
             & (~bad_global[s0:s1])
             & (~pause_all[s0:s1])
             & (~dead_post_all[s0:s1])
@@ -5015,6 +5177,11 @@ def _prepare_arm_span_geometry(
             "C": C,
             "d_min": d_min,
             "d_max": d_max,
+            "ctrl_frozen": ctrl_frozen,
+            "ctrl_jump": ctrl_jump,
+            "ctrl_glitch_pad": ctrl_glitch_pad,
+            "ctrl_fin": fin_h,
+            "nat_conn": nat_conn,
         }
 
     return {"s0": s0, "s1": s1, "t_sub": t_sub, "arms": arms}
@@ -5102,13 +5269,17 @@ def _build_arm_bin_logliks(
     sin_g: np.ndarray,
     apply_chain_schur: bool = True,
     return_schur: bool = False,
+    phi_ref_bins: np.ndarray | None = None,
+    skip_provisional: bool = False,
+    dt_bin_s: float = _ARM_HMM_DT_BIN_S,
 ) -> tuple[Any, ...]:
     """Build non-overlapping dt_bin Cauchy log-likelihood matrix (M_b, K) with two-level
-    exact forearm-sphere leverage + Schur d_eff-marginalization.
+    branch-consistent sub-grid forearm-sphere leverage + Schur d_eff-marginalization.
 
-    For each bin b at conditional MAP phi_map, the exact 2x2 Gauss-Newton Fisher matrix
-    for (phi, d_eff) uses J_i = dd_i/dphi = (l_ua / d_i) * (A_i sin(phi) - B_i cos(phi))
-    and Cauchy IRLS weights w_i = 1 / (1 + (r_i / delta)^2):
+    For each bin b at branch-consistent sub-grid local peak phi_eval, the exact 2x2
+    Gauss-Newton Fisher matrix for (phi, d_eff) uses
+    J_i = dd_i/dphi = (l_ua / d_i) * (A_i sin(phi) - B_i cos(phi)) and Cauchy IRLS
+    weights w_i = 1 / (1 + (r_i / delta)^2):
       I_pp = c_b * sum(w_i * J_i^2),  I_pd = -c_b * sum(w_i * J_i),  I_dd = c_b * sum(w_i).
 
     Level 1 (local posture-bout Schur, +/-20 s window of consistent |dphi_map| <= 15 deg):
@@ -5118,22 +5289,21 @@ def _build_arm_bin_logliks(
     Diverse local windows keep alpha_loc ~ 0.7..1.0 while sustained narrow-cone bouts
     are cleanly down-weighted without dividing tau_d by total chain length.
 
-    Level 2 (global chain/span Schur cap, zero double-shrink):
+    Level 2 (global chain/span Schur cap, strict g_cap = 1.0, zero double-shrink):
       S_pp, S_pd, S_dd = sum over chain (or span when standalone)
       alpha_chain = (sch_chain * S_dd + tau_d) / (S_dd + tau_d)
       g_scale = min(1.0, alpha_chain / mean_Ipp(alpha_loc))
       alpha[b] = alpha_loc[b] * g_scale
-    Purely collinear sessions (sch_chain -> 0) cannot beat |dphi/dd| * sigma_d_marg
-    regardless of duration, while diverse sessions (sch_chain high) keep g_scale = 1.0.
+    Full multimodal bin log-likelihoods ll_raw remain intact for the circular HMM.
     """
     t_sub = arm_data["t_sub"]
     dur = float(t_sub[-1] - t_sub[0]) if len(t_sub) >= 2 else 0.0
-    dt_bin = _ARM_HMM_DT_BIN_S
+    dt_bin = float(dt_bin_s)
     n_bins = max(1, int(math.ceil(max(dur, dt_bin) / dt_bin)))
     t_edges = np.linspace(0.0, max(dur, 1e-6), n_bins + 1)
     t_b = 0.5 * (t_edges[:-1] + t_edges[1:])
     K = len(cos_g)
-    ll = np.zeros((n_bins, K), dtype=np.float64)
+    ll_raw = np.zeros((n_bins, K), dtype=np.float64)
     w_eff = np.zeros(n_bins, dtype=np.float64)
     n_valid_b = np.zeros(n_bins, dtype=np.int32)
     idx_valid = np.empty(0, dtype=np.int64)
@@ -5147,11 +5317,12 @@ def _build_arm_bin_logliks(
 
     if not arm_data["valid"]:
         if return_schur:
-            return t_b, ll, w_eff, n_valid_b, idx_valid, {
+            return t_b, ll_raw, w_eff, n_valid_b, idx_valid, {
                 "sch_eff": sch_eff, "alpha_loc": alpha_loc, "alpha": alpha_arr,
-                "g_scale": 1.0, "I_pp": I_pp, "I_pd": I_pd, "I_dd": I_dd, "w_raw": w_eff.copy(),
+                "g_scale": 1.0, "sch_glob": 0.0, "I_pp": I_pp, "I_pd": I_pd, "I_dd": I_dd,
+                "w_raw": w_eff.copy(), "phi_map_b": phi_map_b,
             }
-        return t_b, ll, w_eff, n_valid_b, idx_valid
+        return t_b, ll_raw, w_eff, n_valid_b, idx_valid
 
     t_h = arm_data["t_h"]
     bend_rad = math.radians(_ARM_HMM_BEND_MIN_DEG)
@@ -5171,11 +5342,12 @@ def _build_arm_bin_logliks(
     idx_g = np.where(ok_geom)[0]
     if len(idx_g) == 0:
         if return_schur:
-            return t_b, ll, w_eff, n_valid_b, idx_valid, {
+            return t_b, ll_raw, w_eff, n_valid_b, idx_valid, {
                 "sch_eff": sch_eff, "alpha_loc": alpha_loc, "alpha": alpha_arr,
-                "g_scale": 1.0, "I_pp": I_pp, "I_pd": I_pd, "I_dd": I_dd, "w_raw": w_eff.copy(),
+                "g_scale": 1.0, "sch_glob": 0.0, "I_pp": I_pp, "I_pd": I_pd, "I_dd": I_dd,
+                "w_raw": w_eff.copy(), "phi_map_b": phi_map_b,
             }
-        return t_b, ll, w_eff, n_valid_b, idx_valid
+        return t_b, ll_raw, w_eff, n_valid_b, idx_valid
 
     idx_valid = arm_data["idx_h"][idx_g]
     t_g = t_h[idx_g]
@@ -5189,6 +5361,7 @@ def _build_arm_bin_logliks(
     inv_2sig2 = 0.5 / sig_g2
     w_max_bin = dt_bin / _ARM_HMM_TAU_CORR_S
     phis_grid = np.arctan2(sin_g, cos_g)
+    tau_d_loc = 1.0 / (_ARM_HMM_SIGMA_D_MARG_M ** 2)
 
     b_ids = np.clip(np.searchsorted(t_edges, t_g, side="right") - 1, 0, n_bins - 1)
     fs_est = max(20.0, len(t_sub) / max(dur, 1.0))
@@ -5197,6 +5370,7 @@ def _build_arm_bin_logliks(
     starts = np.searchsorted(b_ids, np.arange(n_bins), side="left")
     ends = np.searchsorted(b_ids, np.arange(n_bins), side="right")
     w_raw = np.zeros(n_bins, dtype=np.float64)
+    bin_geom: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None] = [None] * n_bins
     for b in range(n_bins):
         i0, i1 = int(starts[b]), int(ends[b])
         cnt = i1 - i0
@@ -5215,60 +5389,108 @@ def _build_arm_bin_logliks(
         e_b = np.mean(rho, axis=0)
         wb = w_max_bin * min(1.0, cnt / n_full_bin)
         ll_b = -wb * inv_2sig2 * e_b
-        k_map = int(np.argmax(ll_b))
-        ll_b -= float(ll_b[k_map])
-        ll[b] = ll_b
+        ll_b -= float(np.max(ll_b))
+        ll_raw[b] = ll_b
         w_raw[b] = wb
         n_valid_b[b] = cnt
-        phi_map_b[b] = float(phis_grid[k_map])
+        bin_geom[b] = (A_sl, B_sl, C_sl)
 
-        # Exact 2x2 Gauss-Newton Fisher matrix for (phi, d_eff) at bin conditional MAP
-        d_map = dist[:, k_map]
-        r_map = d_map - d_eff
-        w_c = 1.0 / (1.0 + (r_map * r_map) * inv_d2)
-        J_phi = (l_ua / np.maximum(d_map, 0.05)) * (A_sl * sin_g[k_map] - B_sl * cos_g[k_map])
-        c_b = wb / (max(len(d_map), 1) * sig_g2)
-        I_pp[b] = c_b * float(np.sum(w_c * J_phi * J_phi))
-        I_pd[b] = -c_b * float(np.sum(w_c * J_phi))
-        I_dd[b] = c_b * float(np.sum(w_c))
+    def _score_schur(
+        phi_ref_arr: np.ndarray | None,
+        use_global_cap: bool,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        i_pp = np.zeros(n_bins, dtype=np.float64)
+        i_pd = np.zeros(n_bins, dtype=np.float64)
+        i_dd = np.zeros(n_bins, dtype=np.float64)
+        p_map = np.zeros(n_bins, dtype=np.float64)
+        s_eff = np.zeros(n_bins, dtype=np.float64)
+        a_loc = np.zeros(n_bins, dtype=np.float64)
 
-    # Level 1: Local posture-bout Schur marginalization (+/-20 s consistent window, no /w_tot)
-    tau_d_loc = 1.0 / (_ARM_HMM_SIGMA_D_MARG_M ** 2)
-    act_mask = (w_raw > 0.0) & (I_pp > 1e-12) & (I_dd > 1e-12)
-    for b in range(n_bins):
-        if not act_mask[b]:
-            continue
-        dphi_deg = np.abs(wrap_deg((phi_map_b - phi_map_b[b]) * RAD2DEG))
-        m_win = act_mask & (np.abs(t_b - t_b[b]) <= 20.0) & (dphi_deg <= 15.0)
-        pp_w = float(np.sum(I_pp[m_win]))
-        pd_w = float(np.sum(I_pd[m_win]))
-        dd_w = float(np.sum(I_dd[m_win]))
-        sch_loc = float(np.clip(1.0 - (pd_w * pd_w) / max(pp_w * dd_w, 1e-18), 0.0, 1.0))
-        al_loc = float(np.clip((sch_loc * dd_w + tau_d_loc) / max(dd_w + tau_d_loc, 1e-12), 0.0, 1.0))
-        sch_eff[b] = sch_loc
-        alpha_loc[b] = al_loc
+        for b in range(n_bins):
+            bg = bin_geom[b]
+            if bg is None:
+                continue
+            ref_b: float | None = None
+            if phi_ref_arr is not None and b < len(phi_ref_arr):
+                rv = float(phi_ref_arr[b])
+                if math.isfinite(rv):
+                    ref_b = rv
+            phi_eval = _select_branch_consistent_peak_rad(ll_raw[b], phis_grid, ref_b, _ARM_HMM_PEAK_TOL_NATS)
+            p_map[b] = phi_eval
+            c_ev = math.cos(phi_eval)
+            s_ev = math.sin(phi_eval)
+            A_sl, B_sl, C_sl = bg
+            d_ev = np.sqrt(np.maximum(1e-8, C_sl - (2.0 * l_ua) * (A_sl * c_ev + B_sl * s_ev)))
+            r_ev = d_ev - d_eff
+            w_c = 1.0 / (1.0 + (r_ev * r_ev) * inv_d2)
+            J_phi = (l_ua / np.maximum(d_ev, 0.05)) * (A_sl * s_ev - B_sl * c_ev)
+            c_b = w_raw[b] / (max(len(d_ev), 1) * sig_g2)
+            i_pp[b] = c_b * float(np.sum(w_c * J_phi * J_phi))
+            i_pd[b] = -c_b * float(np.sum(w_c * J_phi))
+            i_dd[b] = c_b * float(np.sum(w_c))
 
-    # Level 2: Global span-level Schur calibration when called standalone (multi-span chains
-    # apply this exact same calibration across the full chain in _solve_arm_controller_yaw_chains).
-    g_scale = 1.0
-    if apply_chain_schur and np.any(act_mask):
-        S_pp = float(np.sum(I_pp[act_mask]))
-        S_pd = float(np.sum(I_pd[act_mask]))
-        S_dd = float(np.sum(I_dd[act_mask]))
-        sch_glob = float(np.clip(1.0 - (S_pd * S_pd) / max(S_pp * S_dd, 1e-18), 0.0, 1.0))
-        al_glob = (sch_glob * S_dd + tau_d_loc) / max(S_dd + tau_d_loc, 1e-12)
-        mean_al_loc = float(np.sum(alpha_loc[act_mask] * I_pp[act_mask])) / max(S_pp, 1e-12)
-        g_cap = 1.5 if sch_glob >= 0.50 else 1.0
-        g_scale = float(min(g_cap, al_glob / max(mean_al_loc, 1e-6)))
+        # Level 1: Local posture-bout Schur marginalization (+/-20 s consistent window, no /w_tot)
+        act_m = (w_raw > 0.0) & (i_pp > 1e-12) & (i_dd > 1e-12)
+        for b in range(n_bins):
+            if not act_m[b]:
+                continue
+            dphi_deg = np.abs(wrap_deg((p_map - p_map[b]) * RAD2DEG))
+            m_win = act_m & (np.abs(t_b - t_b[b]) <= 20.0) & (dphi_deg <= 15.0)
+            pp_w = float(np.sum(i_pp[m_win]))
+            pd_w = float(np.sum(i_pd[m_win]))
+            dd_w = float(np.sum(i_dd[m_win]))
+            sch_loc = float(np.clip(1.0 - (pd_w * pd_w) / max(pp_w * dd_w, 1e-18), 0.0, 1.0))
+            al_loc = float(np.clip((sch_loc * dd_w + tau_d_loc) / max(dd_w + tau_d_loc, 1e-12), 0.0, 1.0))
+            s_eff[b] = sch_loc
+            a_loc[b] = al_loc
 
-    alpha_arr = np.minimum(1.0, alpha_loc * g_scale)
-    ll *= alpha_arr[:, None]
+        # Level 2: Global span-level Schur calibration with strict g_cap = 1.0
+        g_sc = 1.0
+        sch_g = 0.0
+        if np.any(act_m):
+            S_pp = float(np.sum(i_pp[act_m]))
+            S_pd = float(np.sum(i_pd[act_m]))
+            S_dd = float(np.sum(i_dd[act_m]))
+            sch_g = float(np.clip(1.0 - (S_pd * S_pd) / max(S_pp * S_dd, 1e-18), 0.0, 1.0))
+            if use_global_cap:
+                al_glob = (sch_g * S_dd + tau_d_loc) / max(S_dd + tau_d_loc, 1e-12)
+                mean_al_loc = float(np.sum(a_loc[act_m] * i_pp[act_m])) / max(S_pp, 1e-12)
+                g_sc = float(min(1.0, al_glob / max(mean_al_loc, 1e-6)))
+
+        a_arr = np.minimum(1.0, a_loc * g_sc)
+        return s_eff, a_loc, a_arr, g_sc, sch_g, i_pp, i_pd, i_dd, p_map
+
+    # Standalone provisional pass protects direct callers against mirror-peak leverage inflation
+    n_act = int(np.sum(w_raw > 0.0))
+    if phi_ref_bins is None and not skip_provisional and n_bins >= 2 and n_act >= 2:
+        _, _, al_prov, _, _, _, _, _, _ = _score_schur(None, use_global_cap=True)
+        sm_prov = _run_arm_hmm_chain_1d(
+            [{
+                "t_b": t_b,
+                "t_glob_b": t_b,
+                "ll": ll_raw * al_prov[:, None],
+                "w_eff": w_raw * al_prov,
+                "calibration": False,
+            }],
+            [],
+            [],
+            False,
+            phis_grid,
+        )
+        phi_ref_bins = sm_prov[0]["th_sm"]
+
+    sch_eff, alpha_loc, alpha_arr, g_scale, sch_glob, I_pp, I_pd, I_dd, phi_map_b = _score_schur(
+        phi_ref_bins, use_global_cap=apply_chain_schur
+    )
+
+    ll = ll_raw * alpha_arr[:, None]
     w_eff = w_raw * alpha_arr
 
     if return_schur:
         return t_b, ll, w_eff, n_valid_b, idx_valid, {
             "sch_eff": sch_eff, "alpha_loc": alpha_loc, "alpha": alpha_arr,
-            "g_scale": g_scale, "I_pp": I_pp, "I_pd": I_pd, "I_dd": I_dd, "w_raw": w_raw,
+            "g_scale": g_scale, "sch_glob": sch_glob, "I_pp": I_pp, "I_pd": I_pd, "I_dd": I_dd,
+            "w_raw": w_raw, "phi_map_b": phi_map_b,
         }
     return t_b, ll, w_eff, n_valid_b, idx_valid
 
@@ -5494,69 +5716,78 @@ def _solve_arm_controller_yaw_chains(
             if not slot_present[arm_k] or not np.any(nat_conn_all[:, nc_i]):
                 continue
 
-            # Level 1 per-span local posture-bout Schur (+/-20 s, no /w_tot), then Level 2
-            # chain-wide global Schur cap (zero double-shrink on diverse sessions).
-            raw_spans = []
-            S_pp_ch = 0.0
-            S_pd_ch = 0.0
-            S_dd_ch = 0.0
-            S_pp_loc_ch = 0.0
-            for idx_sp in ch_sps:
-                g = span_geoms[idx_sp]
-                tb_0, ll_0, w_0, nvb_0, idxv_0, sch_0 = _build_arm_bin_logliks(
-                    g["arms"][arm_k],
-                    l_ua,
-                    grip_by_span[idx_sp],
-                    cos_g,
-                    sin_g,
-                    apply_chain_schur=False,
-                    return_schur=True,
-                )
-                act_0 = (sch_0["w_raw"] > 0.0) & (sch_0["I_pp"] > 1e-12) & (sch_0["I_dd"] > 1e-12)
-                if np.any(act_0):
-                    S_pp_ch += float(np.sum(sch_0["I_pp"][act_0]))
-                    S_pd_ch += float(np.sum(sch_0["I_pd"][act_0]))
-                    S_dd_ch += float(np.sum(sch_0["I_dd"][act_0]))
-                    S_pp_loc_ch += float(np.sum(sch_0["alpha_loc"][act_0] * sch_0["I_pp"][act_0]))
-                raw_spans.append((idx_sp, tb_0, ll_0, w_0, nvb_0, idxv_0, sch_0["alpha_loc"], sch_0["w_raw"]))
-
-            g_scale_ch = 1.0
-            if S_pp_ch > 1e-12 and S_dd_ch > 1e-12:
-                tau_d_ch = 1.0 / (_ARM_HMM_SIGMA_D_MARG_M ** 2)
-                sch_ch = float(np.clip(1.0 - (S_pd_ch * S_pd_ch) / max(S_pp_ch * S_dd_ch, 1e-18), 0.0, 1.0))
-                al_ch = (sch_ch * S_dd_ch + tau_d_ch) / max(S_dd_ch + tau_d_ch, 1e-12)
-                mean_al_loc = S_pp_loc_ch / max(S_pp_ch, 1e-12)
-                g_cap_ch = 1.5 if sch_ch >= 0.50 else 1.0
-                g_scale_ch = float(min(g_cap_ch, al_ch / max(mean_al_loc, 1e-6)))
-
+            # Two-pass chain-consistent linearization with strict g_cap_ch = 1.0:
+            # Pass A builds provisional bin log-likelihoods -> chain HMM -> per-span phi_prov;
+            # Pass B re-evaluates Schur leverage on phi_prov so mirror roots never cancel S_pd.
             arm_breaks_glob = sorted(float(tb) for tb in (sess.get("phys_imu_breaks_by_k") or {}).get(arm_k, []))
-            seg_bins: list[dict[str, Any]] = []
-            arm_breaks_by_seg: list[list[float]] = []
-            total_w = 0.0
-            for idx_sp, t_b, ll_loc, w_loc, n_vb, idx_valid, al_loc_sp, w_raw_sp in raw_spans:
-                g = span_geoms[idx_sp]
-                s0 = g["s0"]
-                s1 = g["s1"]
-                t_sp0 = float(t_all[s0])
-                t_sp1 = float(t_all[s1 - 1])
-                sp_br_rel = [tb - t_sp0 for tb in arm_breaks_glob if t_sp0 <= tb <= t_sp1]
-                arm_breaks_by_seg.append(sp_br_rel)
-                al_final = np.minimum(1.0, al_loc_sp * g_scale_ch)
-                rel_scale = np.where(al_loc_sp > 1e-12, al_final / np.maximum(al_loc_sp, 1e-12), 0.0)
-                ll = ll_loc * rel_scale[:, None]
-                w_eff = w_raw_sp * al_final
-                total_w += float(np.sum(w_eff))
-                seg_bins.append({
-                    "t_b": t_b,
-                    "t_glob_b": t_sp0 + t_b,
-                    "ll": ll,
-                    "w_eff": w_eff,
-                    "n_vb": n_vb,
-                    "idx_valid": idx_valid,
-                    "calibration": sub_spans[idx_sp]["mount_src"].startswith("explicit_"),
-                    "phys_breaks_s": sp_br_rel,
-                })
 
+            def _assemble_chain_bins(
+                phi_ref_by_span: list[np.ndarray] | None,
+            ) -> tuple[list[dict[str, Any]], list[list[float]], float]:
+                raw_spans = []
+                S_pp_ch = 0.0
+                S_pd_ch = 0.0
+                S_dd_ch = 0.0
+                S_pp_loc_ch = 0.0
+                for loc_i, idx_sp in enumerate(ch_sps):
+                    g = span_geoms[idx_sp]
+                    phi_ref_sp = phi_ref_by_span[loc_i] if phi_ref_by_span is not None else None
+                    tb_0, ll_0, w_0, nvb_0, idxv_0, sch_0 = _build_arm_bin_logliks(
+                        g["arms"][arm_k],
+                        l_ua,
+                        grip_by_span[idx_sp],
+                        cos_g,
+                        sin_g,
+                        apply_chain_schur=False,
+                        return_schur=True,
+                        phi_ref_bins=phi_ref_sp,
+                        skip_provisional=True,
+                    )
+                    act_0 = (sch_0["w_raw"] > 0.0) & (sch_0["I_pp"] > 1e-12) & (sch_0["I_dd"] > 1e-12)
+                    if np.any(act_0):
+                        S_pp_ch += float(np.sum(sch_0["I_pp"][act_0]))
+                        S_pd_ch += float(np.sum(sch_0["I_pd"][act_0]))
+                        S_dd_ch += float(np.sum(sch_0["I_dd"][act_0]))
+                        S_pp_loc_ch += float(np.sum(sch_0["alpha_loc"][act_0] * sch_0["I_pp"][act_0]))
+                    raw_spans.append((idx_sp, tb_0, ll_0, w_0, nvb_0, idxv_0, sch_0["alpha_loc"], sch_0["w_raw"]))
+
+                g_scale_ch = 1.0
+                if S_pp_ch > 1e-12 and S_dd_ch > 1e-12:
+                    tau_d_ch = 1.0 / (_ARM_HMM_SIGMA_D_MARG_M ** 2)
+                    sch_ch = float(np.clip(1.0 - (S_pd_ch * S_pd_ch) / max(S_pp_ch * S_dd_ch, 1e-18), 0.0, 1.0))
+                    al_ch = (sch_ch * S_dd_ch + tau_d_ch) / max(S_dd_ch + tau_d_ch, 1e-12)
+                    mean_al_loc = S_pp_loc_ch / max(S_pp_ch, 1e-12)
+                    g_scale_ch = float(min(1.0, al_ch / max(mean_al_loc, 1e-6)))
+
+                seg_bins_out: list[dict[str, Any]] = []
+                breaks_out: list[list[float]] = []
+                tot_w = 0.0
+                for idx_sp, t_b, ll_loc, w_loc, n_vb, idx_valid, al_loc_sp, w_raw_sp in raw_spans:
+                    g = span_geoms[idx_sp]
+                    s0 = g["s0"]
+                    s1 = g["s1"]
+                    t_sp0 = float(t_all[s0])
+                    t_sp1 = float(t_all[s1 - 1])
+                    sp_br_rel = [tb - t_sp0 for tb in arm_breaks_glob if t_sp0 <= tb <= t_sp1]
+                    breaks_out.append(sp_br_rel)
+                    al_final = np.minimum(1.0, al_loc_sp * g_scale_ch)
+                    rel_scale = np.where(al_loc_sp > 1e-12, al_final / np.maximum(al_loc_sp, 1e-12), 0.0)
+                    ll = ll_loc * rel_scale[:, None]
+                    w_eff = w_raw_sp * al_final
+                    tot_w += float(np.sum(w_eff))
+                    seg_bins_out.append({
+                        "t_b": t_b,
+                        "t_glob_b": t_sp0 + t_b,
+                        "ll": ll,
+                        "w_eff": w_eff,
+                        "n_vb": n_vb,
+                        "idx_valid": idx_valid,
+                        "calibration": sub_spans[idx_sp]["mount_src"].startswith("explicit_"),
+                        "phys_breaks_s": sp_br_rel,
+                    })
+                return seg_bins_out, breaks_out, tot_w
+
+            seg_bins, arm_breaks_by_seg, total_w = _assemble_chain_bins(None)
             if total_w <= 0.0:
                 continue
 
@@ -5585,6 +5816,22 @@ def _solve_arm_controller_yaw_chains(
                 phis,
                 phys_breaks_by_seg=arm_breaks_by_seg,
             )
+
+            has_valid_arm_geom = any(bool(span_geoms[idx_sp]["arms"][arm_k].get("valid", False)) for idx_sp in ch_sps)
+            if has_valid_arm_geom and len(seg_bins) > 0:
+                phi_prov_by_span = [sm_res[loc_i]["th_sm"] for loc_i in range(S)]
+                seg_bins_b, arm_breaks_by_seg_b, total_w_b = _assemble_chain_bins(phi_prov_by_span)
+                if total_w_b > 0.0:
+                    seg_bins = seg_bins_b
+                    arm_breaks_by_seg = arm_breaks_by_seg_b
+                    sm_res = _run_arm_hmm_chain_1d(
+                        seg_bins,
+                        delta_hw_arm,
+                        l_diff_arm,
+                        first_is_reset,
+                        phis,
+                        phys_breaks_by_seg=arm_breaks_by_seg,
+                    )
 
             interp_groups = [[0]]
             for j in range(1, len(ch_sps)):
@@ -5669,8 +5916,25 @@ def _solve_arm_controller_yaw_chains(
                     snr_obs = np.clip(1.0 - (sig_full / 14.0) ** 2, 0.55, 1.0)
                     snr_br = np.clip(0.80 * (1.0 - sig_full / 12.0), 0.30, 0.78)
                     oy = np.where(is_obs_b[b_near], snr_obs, np.where(is_br_b[b_near], snr_br, 0.0))
-                    oy *= fresh_raw[s0:s1, arm_k].astype(np.float64) * (~bad_global[s0:s1]).astype(np.float64)
-                    oy = np.where(dead_post_all[s0:s1], 0.0, oy)
+                    arm_data_sp = span_geoms[idx_sp]["arms"][arm_k]
+                    nat_conn_sp = arm_data_sp.get("nat_conn")
+                    if nat_conn_sp is None:
+                        nat_conn_sp = nat_conn_all[s0:s1, nc_i].astype(bool)
+                    ok_obs_f = (
+                        fresh_raw[s0:s1, arm_k].astype(bool)
+                        & fresh_raw[s0:s1, 2].astype(bool)
+                        & (~bad_global[s0:s1])
+                        & (~pause_all[s0:s1])
+                        & (~dead_post_all[s0:s1])
+                        & nat_conn_sp
+                    )
+                    ctrl_fin_sp = arm_data_sp.get("ctrl_fin")
+                    if ctrl_fin_sp is not None:
+                        ok_obs_f = ok_obs_f & ctrl_fin_sp
+                    ctrl_glitch_sp = arm_data_sp.get("ctrl_glitch_pad")
+                    if ctrl_glitch_sp is not None:
+                        ok_obs_f = ok_obs_f & (~ctrl_glitch_sp)
+                    oy = np.where(ok_obs_f, oy, 0.0)
                     obs_yaw[s0:s1, arm_k] = oy
                 else:
                     obs_yaw[s0:s1, arm_k] = 0.0
@@ -7212,9 +7476,22 @@ def reconstruct_reference(
     if mode_6t:
         R_aligned[:, 1] = R_aligned[:, 0]
 
-    # Pass 2 Stage 4: Arm HMM with Pass 2 cleaner post-mount, post-tilt CHEST
+    # Pass 2 Stage 4 (ref_v4_4): Guarded 1.5 Hz elbow-accel + high-G diffusion + static-pose gate
+    _v44_helpers = {
+        "GRIP_CTRL_M": _ARM_HMM_GRIP_CTRL_M,
+        "K_GRID": _ARM_HMM_K_GRID,
+        "SIGMA_D_MARG_M": _ARM_HMM_SIGMA_D_MARG_M,
+        "prepare_arm_span_geometry": _prepare_arm_span_geometry,
+        "estimate_arm_chain_d_eff": _estimate_arm_chain_d_eff,
+        "build_arm_bin_logliks": _build_arm_bin_logliks,
+        "detect_ctrl_optical_glitch_mask": _detect_ctrl_optical_glitch_mask,
+        "detect_boundary_imu_breaks": _detect_boundary_imu_breaks,
+        "logsumexp_1d": _logsumexp_1d,
+        "circular_convolve_log": _circular_convolve_log,
+        "make_wrapped_gaussian_kernel": _make_wrapped_gaussian_kernel,
+    }
     arm_deff_2 = np.full((n, 2), bo["lowerArmLength"] + _ARM_HMM_GRIP_CTRL_M, dtype=np.float64)
-    _solve_arm_controller_yaw_chains(
+    solve_arm_controller_yaw_chains_v44(
         sess,
         sub_spans_p2,
         yaw_reset_chains,
@@ -7228,6 +7505,7 @@ def reconstruct_reference(
         post_is_sit,
         post_is_kneel,
         post_is_lie,
+        _v44_helpers,
         obs_mount_clean=obs_mount_clean,
         d_eff_out=arm_deff_2,
     )
@@ -7932,6 +8210,7 @@ def main() -> None:
     ap.add_argument("--no-cache", action="store_true", help="Run reconstruction without reading/writing cache")
     ap.add_argument("--no-strap-split", action="store_true", help="Disable mid-segment physical strap-shift splitting")
     ap.add_argument("--strict-meta-bo", action="store_true", help="Force exact meta.json boneOffsets without railed fallback")
+    ap.add_argument("--out", type=Path, default=None, help="Explicit output .ref.npz path (isolated; never touches ref_cache)")
     ap.add_argument("--json-out", type=Path, default=None, help="Optional JSON summary output path")
     observations = ap.add_mutually_exclusive_group()
     observations.add_argument("--attachment-events", type=Path, help="Use this JSON list of tracker handling intervals")
@@ -7941,7 +8220,20 @@ def main() -> None:
     if args.attachment_events:
         events = json.loads(args.attachment_events.read_text(encoding="utf-8-sig"))
 
-    if args.no_cache:
+    if args.out is not None:
+        bin_path = Path(args.slimebin).resolve()
+        ref = reconstruct_reference(
+            bin_path,
+            detect_strap_shifts=not args.no_strap_split,
+            use_meta_bo_strict=args.strict_meta_bo,
+            attachment_events=events,
+            verbose=True,
+        )
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        _save_reference_npz(args.out, ref, bin_path, args.strict_meta_bo)
+        sz_mb = args.out.stat().st_size / (1024.0 * 1024.0)
+        print(f"[OfflineRef {REF_ALGO_VERSION}] Saved isolated ref: {args.out} ({sz_mb:.1f} MB)")
+    elif args.no_cache:
         ref = reconstruct_reference(
             args.slimebin,
             detect_strap_shifts=not args.no_strap_split,

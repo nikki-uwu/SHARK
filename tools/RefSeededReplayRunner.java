@@ -527,7 +527,7 @@ public final class RefSeededReplayRunner {
         bb.putFloat(off + 8, p.getZ());
     }
 
-    private static void seedOnlineFromReference(
+    static void seedOnlineFromReference(
         HumanSkeleton skel,
         OnlineTrackerPositionEstimator strap,
         OnlineMountingEstimator onlineMounting,
@@ -551,12 +551,14 @@ public final class RefSeededReplayRunner {
             strap.setActiveTopology(false, false, false);
         }
 
-        strap.seedConvergedStrapsForReplay(uHatRef9x6, uMinEig9, uChVec3);
+        // Ref u_hat_ref & u_ch_vec live in post-mount R_post = R_pre * Ry(-m); OTPE runs in pre-mount R_pre.
+        // Physical endpoint identity R_pre * u_seed == R_post * u_ref requires u_seed = Ry(-m) * u_ref.
+        seedStrapsFromPostMountReference(strap, uHatRef9x6, uMinEig9, uChVec3, mRefDeg9);
 
         // 2. OnlineMountingEstimator: slots 0..6 in deg (same sign & units as m_ref_deg)
         List<Double> mList7 = new ArrayList<>(N_MOUNT_SLOTS);
         for (int k = 0; k < N_MOUNT_SLOTS; k++) {
-            mList7.add(mRefDeg9[k]);
+            mList7.add(finiteOrZero(mRefDeg9, k));
         }
         onlineMounting.loadSavedOffsetsDeg(mList7);
 
@@ -1807,5 +1809,99 @@ public final class RefSeededReplayRunner {
             nFramesOut, fStart, fLast, layout, firstFrameMaxErr, psiUpdatesMidclip, strap.isLockedGreen(), strap.nGreenEdges(),
             bgRefEnabled, bgSnap.getSolvesCompleted(), jarGitHash, wallS
         );
+    }
+
+    private static double finiteOrZero(double[] arr, int idx) {
+        if (arr == null || idx < 0 || idx >= arr.length) return 0.0;
+        double v = arr[idx];
+        return Double.isFinite(v) ? v : 0.0;
+    }
+
+    private static void rotatePostMountVec3ToPreMount(
+        double x,
+        double y,
+        double z,
+        double mDeg,
+        double[] dst,
+        int dstOff
+    ) {
+        if (Math.abs(mDeg) <= 1e-12) {
+            dst[dstOff + 0] = x;
+            dst[dstOff + 1] = y;
+            dst[dstOff + 2] = z;
+            return;
+        }
+        // R_post = R_pre * Ry(-m) => R_pre * u_seed == R_post * u_ref iff u_seed = Ry(-m) * u_ref.
+        double a = Math.toRadians(-mDeg);
+        double c = Math.cos(a);
+        double s = Math.sin(a);
+        dst[dstOff + 0] = c * x + s * z;
+        dst[dstOff + 1] = y;
+        dst[dstOff + 2] = -s * x + c * z;
+    }
+
+    /**
+     * Converts post-mount Reference strap lever arms ({@code u_hat_ref[0..8][0..5]}) from the
+     * post-mount bone frame {@code R_post = R_pre * Ry(-m)} into the pre-mount {@code R_pre}
+     * frame used by {@link OnlineTrackerPositionEstimator}, {@code Svf4FastObserver}, and
+     * {@link BackgroundReferenceEstimator}:
+     * {@code R_pre * u_seed == R_post * u_ref} iff {@code u_seed = Ry(-m) * u_ref}.
+     * Always returns a defensive {@code [9][6]} copy without mutating caller inputs.
+     */
+    static double[][] convertPostMountStrapsToPreMount(double[][] uHatRef9x6, double[] mRefDeg9) {
+        double[][] preMountU9x6 = new double[TOTAL_EDGE_SLOTS][6];
+        OnlineTrackerPositionEstimator.EdgeDef[] allEdges = OnlineTrackerPositionEstimator.Companion.getALL_EDGES();
+        int nEdges = Math.min(TOTAL_EDGE_SLOTS, allEdges.length);
+        for (int i = 0; i < nEdges; i++) {
+            OnlineTrackerPositionEstimator.EdgeDef ed = allEdges[i];
+            int e = ed.getIndex();
+            if (e < 0 || e >= TOTAL_EDGE_SLOTS) continue;
+            double[] src = (uHatRef9x6 != null && e < uHatRef9x6.length) ? uHatRef9x6[e] : null;
+            double upx = finiteOrZero(src, 0);
+            double upy = finiteOrZero(src, 1);
+            double upz = finiteOrZero(src, 2);
+            double ucx = finiteOrZero(src, 3);
+            double ucy = finiteOrZero(src, 4);
+            double ucz = finiteOrZero(src, 5);
+            double mParentDeg = finiteOrZero(mRefDeg9, ed.getParent());
+            double mChildDeg = finiteOrZero(mRefDeg9, ed.getChild());
+            rotatePostMountVec3ToPreMount(upx, upy, upz, mParentDeg, preMountU9x6[e], 0);
+            rotatePostMountVec3ToPreMount(ucx, ucy, ucz, mChildDeg, preMountU9x6[e], 3);
+        }
+        return preMountU9x6;
+    }
+
+    /**
+     * Converts post-mount Reference chest-to-neck lever ({@code u_ch_vec[0..2]}, CHEST slot 2)
+     * from {@code R_post = R_pre * Ry(-m[2])} into the pre-mount {@code R_pre} frame:
+     * {@code u_ch_seed = Ry(-m[2]) * u_ch_ref}.
+     * Always returns a defensive {@code [3]} copy without mutating caller inputs.
+     */
+    static double[] convertPostMountUChToPreMount(double[] uChVec3, double[] mRefDeg9) {
+        double[] preMountUCh3 = new double[3];
+        double ux = finiteOrZero(uChVec3, 0);
+        double uy = finiteOrZero(uChVec3, 1);
+        double uz = finiteOrZero(uChVec3, 2);
+        double mChestDeg = finiteOrZero(mRefDeg9, 2);
+        rotatePostMountVec3ToPreMount(ux, uy, uz, mChestDeg, preMountUCh3, 0);
+        return preMountUCh3;
+    }
+
+    /**
+     * Converts post-mount Reference strap levers ({@code E0..E8}) and chest-to-neck vector
+     * ({@code u_ch_vec}, slot 2) into the pre-mount {@code R_pre} frame and seeds
+     * {@link OnlineTrackerPositionEstimator}.
+     */
+    static void seedStrapsFromPostMountReference(
+        OnlineTrackerPositionEstimator strap,
+        double[][] uHatRef9x6,
+        double[] uMinEig9,
+        double[] uChVec3,
+        double[] mRefDeg9
+    ) {
+        double[][] preMountU9x6 = convertPostMountStrapsToPreMount(uHatRef9x6, mRefDeg9);
+        double[] preMountUCh3 = convertPostMountUChToPreMount(uChVec3, mRefDeg9);
+        double[] safeMinEig9 = (uMinEig9 != null) ? uMinEig9 : new double[TOTAL_EDGE_SLOTS];
+        strap.seedConvergedStrapsForReplay(preMountU9x6, safeMinEig9, preMountUCh3);
     }
 }

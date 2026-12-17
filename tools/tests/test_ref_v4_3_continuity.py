@@ -198,7 +198,7 @@ def test_full_3d_software_reset_invariance_and_strip_equivalence() -> None:
         sess_rst = opr.load_calibrated_session("synthetic_resets.slimebin")
     ref_rst = opr.reconstruct_reference(sess_rst, detect_strap_shifts=False, verbose=False, attachment_events=[])
 
-    assert ref_rst["ref_algo_version"] == "ref_v4_3"
+    assert ref_rst["ref_algo_version"] == "ref_v4_4"
     assert float(ref_rst["max_bone_stretch_mm"]) < 1e-6
     assert np.all(np.isfinite(ref_rst["R_imu_ref"]))
     assert np.all(np.isfinite(ref_rst["L_mount_ref"]))
@@ -935,9 +935,9 @@ def test_compare_and_spike_gate_nan_safe_single_and_all_nan_bone_columns() -> No
 
 
 def test_ref_cache_lookup_user1_user2_subdir_resolution_on_ref_v4_3(tmp_path: Path) -> None:
-    """ref_cache_lookup resolves user1/user2 cache subdirs on ref_v4_3 across mtime_ns jitter."""
+    """ref_cache_lookup resolves user1/user2 cache subdirs on current ref version across mtime_ns jitter."""
     cur_hash = opr.compute_ref_algo_hash()
-    assert opr.REF_ALGO_VERSION == "ref_v4_3"
+    assert opr.REF_ALGO_VERSION == "ref_v4_4"
 
     for uid, stem in (("user1", "user1_2026-12-02_060210-03"), ("user2", "user2_2026-12-01_235908")):
         bin_p = tmp_path / "sessions_users" / uid / f"{stem}.slimebin"
@@ -953,13 +953,13 @@ def test_ref_cache_lookup_user1_user2_subdir_resolution_on_ref_v4_3(tmp_path: Pa
         meta_p.write_text(json.dumps({"userId": uid, "finished": True}), encoding="utf-8")
 
         sub_cache = tmp_path / "ref_cache" / uid
-        ref_path = sub_cache / "ref_v4_3" / cur_hash / "deadbeef0123456789ab" / f"{stem}.ref.npz"
+        ref_path = sub_cache / opr.REF_ALGO_VERSION / cur_hash / "deadbeef0123456789ab" / f"{stem}.ref.npz"
         ref_path.parent.mkdir(parents=True, exist_ok=True)
         sig = rcl.compute_input_signature(bin_p)
         csig = rcl.compute_input_content_sig(bin_p)
         sig["bin_mtime_ns"] += 5_000_000_000  # simulate cross-machine mtime difference
         meta_blob = {
-            "ref_algo_version": "ref_v4_3",
+            "ref_algo_version": opr.REF_ALGO_VERSION,
             "input_sig": sig,
             "input_content_sig": csig,
             "attachment_events": [],
@@ -975,7 +975,7 @@ def test_ref_cache_lookup_user1_user2_subdir_resolution_on_ref_v4_3(tmp_path: Pa
                 npfmt.write_array(f, np.array(json.dumps(meta_blob)), allow_pickle=False)
 
         hit = rcl.resolve_existing_reference_cache_path(bin_p, sub_cache)
-        assert hit == ref_path, f"Expected ref_v4_3 hit for {uid} subdir, got {hit}"
+        assert hit == ref_path, f"Expected {opr.REF_ALGO_VERSION} hit for {uid} subdir, got {hit}"
 
         # 1-byte edit to meta.json must strictly invalidate the hit
         meta_p.write_text(json.dumps({"userId": uid, "finished": False}), encoding="utf-8")

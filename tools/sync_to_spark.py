@@ -877,7 +877,7 @@ def _plan_transfer_batches(
     return [("raw", list(to_send))]
 
 
-def collect_local_manifest(include_full: bool) -> dict[str, dict[str, Any]]:
+def collect_local_manifest(include_full: bool, *, skip_jar: bool = False) -> dict[str, dict[str, Any]]:
     """Collect relative posix target -> local metadata for selected sync scope."""
     items: dict[str, dict[str, Any]] = {}
 
@@ -921,22 +921,25 @@ def collect_local_manifest(include_full: bool) -> dict[str, dict[str, Any]]:
             "always_hash": False,
         }
 
-    if not DEFAULT_JAR.is_file():
-        raise FileNotFoundError(f"Missing SlimeVR jar: {DEFAULT_JAR}")
-    try:
-        with zipfile.ZipFile(DEFAULT_JAR, "r") as zf:
-            zf.getinfo("dev/slimevr/tracking/processor/ik/BackgroundReferenceEstimator.class")
-    except (OSError, KeyError, zipfile.BadZipFile) as exc:
-        raise FileNotFoundError(
-            f"SlimeVR jar is missing SHARK IK classes (BackgroundReferenceEstimator.class): {DEFAULT_JAR}"
-        ) from exc
-    jar_st = DEFAULT_JAR.stat()
-    items["dist/slimevr.jar"] = {
-        "local_path": DEFAULT_JAR,
-        "size": int(jar_st.st_size),
-        "mtime_ns": int(jar_st.st_mtime_ns),
-        "always_hash": False,
-    }
+    if skip_jar:
+        print("[sync] Skipping slimevr.jar (--skip-jar)")
+    else:
+        if not DEFAULT_JAR.is_file():
+            raise FileNotFoundError(f"Missing SlimeVR jar: {DEFAULT_JAR}")
+        try:
+            with zipfile.ZipFile(DEFAULT_JAR, "r") as zf:
+                zf.getinfo("dev/slimevr/tracking/processor/ik/BackgroundReferenceEstimator.class")
+        except (OSError, KeyError, zipfile.BadZipFile) as exc:
+            raise FileNotFoundError(
+                f"SlimeVR jar is missing SHARK IK classes (BackgroundReferenceEstimator.class): {DEFAULT_JAR}"
+            ) from exc
+        jar_st = DEFAULT_JAR.stat()
+        items["dist/slimevr.jar"] = {
+            "local_path": DEFAULT_JAR,
+            "size": int(jar_st.st_size),
+            "mtime_ns": int(jar_st.st_mtime_ns),
+            "always_hash": False,
+        }
 
     if include_full:
         add_tree(
@@ -985,14 +988,17 @@ def sync_to_spark(
     *,
     session: _PersistentSparkSession | None = None,
     local_items: dict[str, dict[str, Any]] | None = None,
+    skip_jar: bool = False,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     mode_label = "full" if include_full else "code-only"
-    items = (
-        local_items
-        if local_items is not None
-        else collect_local_manifest(include_full=include_full)
-    )
+    if local_items is not None:
+        items = dict(local_items)
+        if skip_jar:
+            print("[sync] Skipping slimevr.jar (--skip-jar)")
+            items.pop("dist/slimevr.jar", None)
+    else:
+        items = collect_local_manifest(include_full=include_full, skip_jar=skip_jar)
     always_hash_set = {k for k, v in items.items() if v.get("always_hash") or verify_hashes}
 
     own_session: _PersistentSparkSession | None = None
@@ -1194,6 +1200,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Force SHA-256 verification on all files (bypassing size+mtime fast-path).",
     )
     ap.add_argument(
+        "--skip-jar",
+        action="store_true",
+        help="Skip syncing SlimeVR-Server/dist/slimevr.jar (preserve remote JAR).",
+    )
+    ap.add_argument(
         "--dry-run",
         action="store_true",
         help="Show files that would be transferred without sending anything.",
@@ -1234,6 +1245,7 @@ def main(argv: list[str] | None = None) -> int:
                 verify_hashes=args.verify_hashes,
                 dry_run=args.dry_run,
                 session=session,
+                skip_jar=args.skip_jar,
             )
             did_action = True
 
