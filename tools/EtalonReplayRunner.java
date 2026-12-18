@@ -323,6 +323,7 @@ public final class EtalonReplayRunner {
         boolean anyRHandConn;
         boolean hasPauseFrames;
         Map<Integer, double[]> segPsi = new HashMap<>();
+        Map<Integer, boolean[]> segPsiValid = new HashMap<>();
         List<RcTransition> transitions = new ArrayList<>();
     }
 
@@ -542,6 +543,7 @@ public final class EtalonReplayRunner {
         boolean warmStart = false;
         boolean calibratedMountingMode = false;
         boolean sharkOff = false;
+        boolean ignoreYawResets = false;
         int stride = 1;
         int layout = 9;
 
@@ -564,6 +566,7 @@ public final class EtalonReplayRunner {
                 case "--pose-disagreement-guard" -> { /* K9 retired in alpha/v2; no-op for CLI compat */ }
                 case "--calibrated-mounting-mode" -> calibratedMountingMode = true;
                 case "--shark-off" -> sharkOff = true;
+                case "--ignore-yaw-resets" -> ignoreYawResets = true;
                 case "--stride" -> stride = Integer.parseInt(args[++i]);
                 case "--layout" -> layout = Integer.parseInt(args[++i]);
                 default -> throw new IllegalArgumentException("Unknown argument: " + args[i]);
@@ -634,7 +637,7 @@ public final class EtalonReplayRunner {
                 "Usage: EtalonReplayRunner --slimebin <path> --events <events.csv> --out <out.json> "
                 + "[--dump-live-pose <out.bin>] [--dump-status-json <out.json>] "
                 + "[--trace-window <t0:t1> [--trace-hz 10.0] [--trace-out <out.csv>]] "
-                + "[--stride 1] [--layout 9|6] [--no-leg-tweaks] [--warm-start] [--shark-off] "
+                + "[--stride 1] [--layout 9|6] [--no-leg-tweaks] [--warm-start] [--shark-off] [--ignore-yaw-resets] "
                 + "| --calib-eval <sessions_dir> --out <calib.json> [--heap-ballast-check] "
                 + "| --calib-windows <manifest.json> --out <out.json>"
             );
@@ -656,6 +659,7 @@ public final class EtalonReplayRunner {
 
         JsonNode metaNode = loadCompanionMeta(slimebinPath, mapper);
         Map<Integer, ResetRecord> resetMap = loadResetsJsonl(slimebinPath, mapper);
+        Map<Integer, List<String>> resetEventLists = loadResetEventLists(slimebinPath, mapper);
         List<EventRow> matchingEvents = (eventsPath != null)
             ? loadEventsCsv(eventsPath, recName)
             : Collections.emptyList();
@@ -663,9 +667,9 @@ public final class EtalonReplayRunner {
         PreScanResult pre = prescanSlimebin(slimebinPath, resetMap);
 
         Map<String, Object> report = runReplay(
-            slimebinPath, recName, metaNode, resetMap, matchingEvents, pre,
+            slimebinPath, recName, metaNode, resetMap, resetEventLists, matchingEvents, pre,
             stride, layout, tWallStart, dumpPosePath, dumpStatusPath, !noLegTweaks, warmStart, traceCfg,
-            calibratedMountingMode, sharkOff
+            calibratedMountingMode, sharkOff, ignoreYawResets
         );
 
         if (outPath != null) {
@@ -749,6 +753,85 @@ public final class EtalonReplayRunner {
             }
         }
         return map;
+    }
+
+    private static Map<Integer, List<String>> loadResetEventLists(Path slimebinPath, ObjectMapper mapper) throws IOException {
+        String fname = slimebinPath.getFileName().toString();
+        String stem = fname.endsWith(".slimebin") ? fname.substring(0, fname.length() - 9) : fname;
+        Path resetsPath = slimebinPath.resolveSibling(stem + "_resets.jsonl");
+        if (!Files.exists(resetsPath)) {
+            return null;
+        }
+        Map<Integer, List<String>> map = new HashMap<>();
+        for (String line : Files.readAllLines(resetsPath, StandardCharsets.UTF_8)) {
+            String tr = line.trim();
+            if (tr.isEmpty()) continue;
+            JsonNode n = mapper.readTree(tr);
+            if (n.has("resetCounter") && n.get("resetCounter").isIntegralNumber()) {
+                int rcKey = n.get("resetCounter").asInt();
+                String typeVal = (n.has("type") && !n.get("type").isNull()) ? n.get("type").asText() : null;
+                map.computeIfAbsent(rcKey, k -> new ArrayList<>()).add(typeVal);
+            }
+        }
+        return map;
+    }
+
+    private static boolean isYawOnlyTransition(Map<Integer, List<String>> resetEventLists, int prevRc, int newRc) {
+        if (newRc <= prevRc) return false;
+        if (resetEventLists == null) return true;
+        for (int k = prevRc + 1; k <= newRc; k++) {
+            List<String> evs = resetEventLists.get(k);
+            if (evs == null || evs.isEmpty()) return false;
+            for (String t : evs) {
+                if (t == null || !"yaw".equalsIgnoreCase(t)) return false;
+            }
+        }
+        return true;
+    }
+
+    private static double wrapRad(double r) {
+        if (!Double.isFinite(r)) return 0.0;
+        double x = (r + Math.PI) % (2.0 * Math.PI);
+        if (x < 0.0) x += 2.0 * Math.PI;
+        return x - Math.PI;
+    }
+
+    private static double computeIgnoredYawStepRad(
+        double prevRx, double prevRy, double prevRz, double prevRw,
+        double prevAx, double prevAy, double prevAz, double prevAw,
+        double curRx, double curRy, double curRz, double curRw,
+        double curAx, double curAy, double curAz, double curAw,
+        double psiPrevRad
+    ) {
+        // 1. dqRaw = qRawCur * conj(qRawPrev)
+        double dqx = curRw * (-prevRx) + curRx * prevRw + curRy * (-prevRz) - curRz * (-prevRy);
+        double dqy = curRw * (-prevRy) - curRx * (-prevRz) + curRy * prevRw + curRz * (-prevRx);
+        double dqz = curRw * (-prevRz) + curRx * (-prevRy) - curRy * (-prevRx) + curRz * prevRw;
+        double dqw = curRw * prevRw - curRx * (-prevRx) - curRy * (-prevRy) - curRz * (-prevRz);
+
+        // 2. Rotate dqRaw into prev adjusted world frame: Ry(psiPrev) * dqRaw * Ry(-psiPrev)
+        double cp = Math.cos(psiPrevRad);
+        double sp = Math.sin(psiPrevRad);
+        double ex = cp * dqx + sp * dqz;
+        double ey = dqy;
+        double ez = -sp * dqx + cp * dqz;
+        double ew = dqw;
+
+        // 3. qAdjExp = dqAdjExp * prevAdj
+        double qex = ew * prevAx + ex * prevAw + ey * prevAz - ez * prevAy;
+        double qey = ew * prevAy - ex * prevAz + ey * prevAw + ez * prevAx;
+        double qez = ew * prevAz + ex * prevAy - ey * prevAx + ez * prevAw;
+        double qew = ew * prevAw - ex * prevAx - ey * prevAy - ez * prevAz;
+
+        // 4. dL = qAdjExp * conj(qAdjCur) -> pure-Y left yaw undo angle
+        double ly = qew * (-curAy) - qex * (-curAz) + qey * curAw + qez * (-curAx);
+        double lw = qew * curAw - qex * (-curAx) - qey * (-curAy) - qez * (-curAz);
+        if (ly * ly + lw * lw < 1e-12) return 0.0;
+        if (lw < 0.0) {
+            ly = -ly;
+            lw = -lw;
+        }
+        return wrapRad(2.0 * Math.atan2(ly, lw));
     }
 
     private static List<EventRow> loadEventsCsv(Path eventsPath, String recName) throws IOException {
@@ -930,7 +1013,7 @@ public final class EtalonReplayRunner {
                         curRc = rc;
                         prevRc = rc;
                     } else if (rc != prevRc) {
-                        finalizeSegPsi(res.segPsi, curRc, cNum, sNum, segFrameCnt);
+                        finalizeSegPsi(res.segPsi, res.segPsiValid, curRc, cNum, sNum, segFrameCnt);
                         Arrays.fill(cNum, 0.0);
                         Arrays.fill(sNum, 0.0);
                         segFrameCnt = 0;
@@ -1017,24 +1100,28 @@ public final class EtalonReplayRunner {
             if (pendingTrans != null) {
                 computeTrueFixFromQuats(pendingTrans);
             }
-            finalizeSegPsi(res.segPsi, curRc, cNum, sNum, segFrameCnt);
+            finalizeSegPsi(res.segPsi, res.segPsiValid, curRc, cNum, sNum, segFrameCnt);
         }
         res.durationS = (res.tLastNs - res.t0Ns) * 1e-9;
         return res;
     }
 
     private static void finalizeSegPsi(
-        Map<Integer, double[]> segPsi, int rc, double[] cNum, double[] sNum, int cnt
+        Map<Integer, double[]> segPsi, Map<Integer, boolean[]> segPsiValid,
+        int rc, double[] cNum, double[] sNum, int cnt
     ) {
         double[] psi = new double[N_IMUS];
+        boolean[] valid = new boolean[N_IMUS];
         if (cnt >= 10) {
             for (int j = 0; j < N_IMUS; j++) {
                 if (cNum[j] != 0.0 || sNum[j] != 0.0) {
                     psi[j] = Math.atan2(sNum[j], cNum[j]);
+                    valid[j] = true;
                 }
             }
         }
         segPsi.put(rc, psi);
+        segPsiValid.put(rc, valid);
     }
 
     private static void computeTrueFixFromQuats(RcTransition tr) {
@@ -1276,6 +1363,7 @@ public final class EtalonReplayRunner {
         String recName,
         JsonNode metaNode,
         Map<Integer, ResetRecord> resetMap,
+        Map<Integer, List<String>> resetEventLists,
         List<EventRow> matchingEvents,
         PreScanResult pre,
         int stride,
@@ -1287,7 +1375,8 @@ public final class EtalonReplayRunner {
         boolean warmStart,
         TraceConfig traceCfg,
         boolean calibratedMountingMode,
-        boolean sharkOff
+        boolean sharkOff,
+        boolean ignoreYawResets
     ) throws Throwable {
         final int[] activeSlots = (layout == 6) ? SLOTS_6T : SLOTS_9T;
         final boolean isSixTracker = (layout == 6);
@@ -1598,6 +1687,20 @@ public final class EtalonReplayRunner {
         int bgLyingArmPubL = 0;
         int bgLyingArmPubR = 0;
         int prevRc = Integer.MIN_VALUE;
+        boolean ignoreYawActive = false;
+        int ignoredYawResetCount = 0;
+        double[] ignoreYawUndoRad = new double[N_IMUS];
+        double[] ignoreYawUndoDeg = new double[N_IMUS];
+        double[] ignoreYawCosHalf = new double[N_IMUS];
+        double[] ignoreYawSinHalf = new double[N_IMUS];
+        Arrays.fill(ignoreYawCosHalf, 1.0);
+        boolean[] ignoreYawPending = new boolean[N_IMUS];
+        double[] ignoreYawPendingFromPsi = new double[N_IMUS];
+        boolean[] ignoreYawPendingFromPsiValid = new boolean[N_IMUS];
+        boolean[] hasPrevFileQ = new boolean[N_IMUS];
+        double[] prevFileT = new double[N_IMUS];
+        double[] prevFileQRaw = new double[N_IMUS * 4];
+        double[] prevFileQAdj = new double[N_IMUS * 4];
         double segUprightWalkS = 0.0;
         double lastTS = 0.0;
         long lastNowNs = 0L;
@@ -1757,6 +1860,29 @@ public final class EtalonReplayRunner {
                                 polQWf36[j * 4 + 3] = Math.cos(0.5 * curPsi[j]);
                             }
                         } else if (rc != prevRc) {
+                            if (ignoreYawResets && isYawOnlyTransition(resetEventLists, prevRc, rc)) {
+                                ignoredYawResetCount++;
+                                ignoreYawActive = true;
+                                double[] prevFilePsi = pre.segPsi.getOrDefault(prevRc, identityPsi);
+                                boolean[] prevFilePsiOk = pre.segPsiValid.get(prevRc);
+                                for (int j = 0; j < N_IMUS; j++) {
+                                    if (hasPrevFileQ[j] && !ignoreYawPending[j]) {
+                                        ignoreYawPending[j] = true;
+                                        ignoreYawPendingFromPsi[j] = prevFilePsi[j];
+                                        ignoreYawPendingFromPsiValid[j] = (prevFilePsiOk != null && prevFilePsiOk[j]);
+                                    }
+                                }
+                                prevRc = rc;
+                            } else {
+                            if (ignoreYawResets && ignoreYawActive) {
+                                ignoreYawActive = false;
+                                Arrays.fill(ignoreYawUndoRad, 0.0);
+                                Arrays.fill(ignoreYawUndoDeg, 0.0);
+                                Arrays.fill(ignoreYawCosHalf, 1.0);
+                                Arrays.fill(ignoreYawSinHalf, 0.0);
+                                Arrays.fill(ignoreYawPending, false);
+                                Arrays.fill(hasPrevFileQ, false);
+                            }
                             RcTransition matchedTr = findTransitionForRc(pre.transitions, prevRc, rc);
                             String rType = (matchedTr != null) ? matchedTr.type : "yaw";
                             String rSrc = (matchedTr != null) ? matchedTr.source : "unknown";
@@ -1932,6 +2058,7 @@ public final class EtalonReplayRunner {
                             nextInferS = tS + 3.5;
                             segUprightWalkS = 0.0;
                             hasPrevFrameApp = false;
+                            }
                         }
 
                         boolean recPause = (flags & HR_FLAG_PAUSE_TRACKING) != 0;
@@ -2109,6 +2236,55 @@ public final class EtalonReplayRunner {
 
                             normQuatXyzwInto(qax, qay, qaz, qaw, qScratch);
                             float anx = qScratch[0], any = qScratch[1], anz = qScratch[2], anw = qScratch[3];
+                            if (ignoreYawResets) {
+                                double qaN2 = (double) qax * qax + (double) qay * qay + (double) qaz * qaz + (double) qaw * qaw;
+                                boolean qAdjValid = Double.isFinite(qaN2) && qaN2 > 1e-12;
+                                if (ignoreYawPending[j] && iConn && qRawValid && qAdjValid) {
+                                    double dtGap = tS - prevFileT[j];
+                                    double[] curFilePsi = pre.segPsi.getOrDefault(rc, identityPsi);
+                                    boolean[] curFilePsiOk = pre.segPsiValid.get(rc);
+                                    double dPsiStep;
+                                    if (dtGap > 1.0 && ignoreYawPendingFromPsiValid[j] && curFilePsiOk != null && curFilePsiOk[j]) {
+                                        dPsiStep = wrapRad(ignoreYawPendingFromPsi[j] - curFilePsi[j]);
+                                    } else {
+                                        dPsiStep = computeIgnoredYawStepRad(
+                                            prevFileQRaw[qOffPol + 0], prevFileQRaw[qOffPol + 1], prevFileQRaw[qOffPol + 2], prevFileQRaw[qOffPol + 3],
+                                            prevFileQAdj[qOffPol + 0], prevFileQAdj[qOffPol + 1], prevFileQAdj[qOffPol + 2], prevFileQAdj[qOffPol + 3],
+                                            rnx, rny, rnz, rnw,
+                                            anx, any, anz, anw,
+                                            ignoreYawPendingFromPsi[j]
+                                        );
+                                    }
+                                    double newUndo = wrapRad(ignoreYawUndoRad[j] + dPsiStep);
+                                    ignoreYawUndoRad[j] = newUndo;
+                                    ignoreYawUndoDeg[j] = newUndo * RAD_TO_DEG;
+                                    ignoreYawCosHalf[j] = Math.cos(0.5 * newUndo);
+                                    ignoreYawSinHalf[j] = Math.sin(0.5 * newUndo);
+                                    ignoreYawPending[j] = false;
+                                }
+                                if (iConn && qRawValid && qAdjValid && !ignoreYawPending[j]) {
+                                    prevFileQRaw[qOffPol + 0] = rnx;
+                                    prevFileQRaw[qOffPol + 1] = rny;
+                                    prevFileQRaw[qOffPol + 2] = rnz;
+                                    prevFileQRaw[qOffPol + 3] = rnw;
+                                    prevFileQAdj[qOffPol + 0] = anx;
+                                    prevFileQAdj[qOffPol + 1] = any;
+                                    prevFileQAdj[qOffPol + 2] = anz;
+                                    prevFileQAdj[qOffPol + 3] = anw;
+                                    prevFileT[j] = tS;
+                                    hasPrevFileQ[j] = true;
+                                }
+                                if (ignoreYawActive && Math.abs(ignoreYawUndoRad[j]) > 1e-9) {
+                                    double cw = ignoreYawCosHalf[j];
+                                    double cy = ignoreYawSinHalf[j];
+                                    double nw = cw * anw - cy * any;
+                                    double nx = cw * anx + cy * anz;
+                                    double ny = cw * any + cy * anw;
+                                    double nz = cw * anz - cy * anx;
+                                    normQuatXyzwInto((float) nx, (float) ny, (float) nz, (float) nw, qScratch);
+                                    anx = qScratch[0]; any = qScratch[1]; anz = qScratch[2]; anw = qScratch[3];
+                                }
+                            }
                             if (parallelSwap) {
                                 swapQAdjNorm36[qOffPol + 0] = anx;
                                 swapQAdjNorm36[qOffPol + 1] = any;
@@ -3023,7 +3199,8 @@ public final class EtalonReplayRunner {
                                 shiftDetectedNow, swapActiveNow,
                                 dumpUEdges8, dumpUAlreadyPopulated,
                                 cachedEdgeMinEig9, dumpMountDeg7,
-                                dumpSvfInfo9
+                                dumpSvfInfo9,
+                                ignoreYawActive ? ignoreYawUndoDeg : null
                             );
                         }
 
@@ -3371,6 +3548,8 @@ public final class EtalonReplayRunner {
         root.put("server_version", jarGitHash);
         root.put("jar_sha256", jarSha256);
         root.put("shark_enabled", !sharkOff);
+        root.put("ignore_yaw_resets", ignoreYawResets);
+        root.put("ignored_yaw_resets_count", ignoredYawResetCount);
         root.put("capture_server_version", captureVer);
         root.put("layout", layout);
         root.put("active_slots", activeSlots);
@@ -3407,6 +3586,8 @@ public final class EtalonReplayRunner {
             statusSidecar.put("server_version", jarGitHash);
             statusSidecar.put("jar_sha256", jarSha256);
             statusSidecar.put("shark_enabled", !sharkOff);
+            statusSidecar.put("ignore_yaw_resets", ignoreYawResets);
+            statusSidecar.put("ignored_yaw_resets_count", ignoredYawResetCount);
             statusSidecar.put("capture_server_version", captureVer);
             statusSidecar.put("summary", summary);
             statusSidecar.put("strap_self_id", strapObj);
@@ -4370,7 +4551,8 @@ public final class EtalonReplayRunner {
         boolean dumpUAlreadyPopulated,
         double[] cachedEdgeMinEig9,
         float[] tmpMountDeg7,
-        double[] tmpSvfInfo9
+        double[] tmpSvfInfo9,
+        double[] ignoreYawUndoDeg
     ) throws IOException {
         bb.putDouble(0, tS);
         bb.putInt(8, frameIdx);
@@ -4431,6 +4613,10 @@ public final class EtalonReplayRunner {
                     appDeg = IkMath.INSTANCE.wrapDeg(appDeg + ycDeg);
                     tgtDeg = IkMath.INSTANCE.wrapDeg(tgtDeg + ycDeg);
                 }
+            }
+            if (ignoreYawUndoDeg != null && Math.abs(ignoreYawUndoDeg[j]) > 1e-9) {
+                appDeg = IkMath.INSTANCE.wrapDeg(appDeg + ignoreYawUndoDeg[j]);
+                tgtDeg = IkMath.INSTANCE.wrapDeg(tgtDeg + ignoreYawUndoDeg[j]);
             }
             bb.putFloat(736 + j * 4, (float) appDeg);
             bb.putFloat(772 + j * 4, (float) tgtDeg);

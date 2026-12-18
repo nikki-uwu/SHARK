@@ -610,6 +610,33 @@ html, body {
   color: #1e40af;
   font-weight: 600;
 }
+.btn.ignore-yaw-active {
+  background: #fef3c7;
+  border-color: #d97706;
+  color: #92400e;
+  font-weight: 700;
+}
+.btn.ignore-yaw-active:hover:not(:disabled) {
+  background: #fde68a;
+  border-color: #b45309;
+}
+.ignore-yaw-badge {
+  display: none;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  font-weight: 700;
+  border: 1px solid #d97706;
+  background: #fef3c7;
+  color: #92400e;
+  white-space: nowrap;
+}
+.ignore-yaw-badge.show {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
 .btn.sm { padding: 2px 6px; font-size: 11px; }
 .btn.reset-btn {
   background: #f5f3ff;
@@ -1652,6 +1679,7 @@ select.sel {
         <button class="btn sm primary" id="btnEqWin" disabled title="Seed Online stack from exact Ref state at zoomed window start (Ref untouched)">Equalize @ Window Start</button>
         <button class="btn sm" id="btnEqCur" disabled title="Seed Online stack from exact Ref state at dashed cursor forward">Equalize @ Cursor</button>
         <button class="btn sm" id="btnResetOrig" disabled title="Restore original un-equalized online replay">Reset to Original</button>
+        <button class="btn sm" id="btnIgnoreYawResets" aria-pressed="false" title="Replay as if manual yaw resets were never pressed (continuous raw heading in both SHARK and Stock)">Ignore Yaw Resets</button>
         <span class="tb-sep"></span>
         <label style="font-size:11px;color:var(--text-muted);" title="Preview causal circular Step 3 output EMA stiffness on Yaw Error plot (plots only)">Tau EMA:
           <select class="sel" id="selTauPreview" title="Preview Step 3 output EMA stiffness on Yaw Error plot (plots only)">
@@ -1673,6 +1701,7 @@ select.sel {
         <span class="tb-spacer"></span>
         <span class="bg-jobs-pill" id="bgJobsPill" title=""></span>
         <span class="rec-ctx-pill" id="activeRecPill"></span>
+        <span class="ignore-yaw-badge" id="ignoreYawBadge" title="Manual yaw-only resets are ignored in both SHARK and Stock replays">NO YAW RESETS</span>
         <span class="status-pill" id="statusPill">IDLE</span>
       </div>
     </div>
@@ -2068,6 +2097,7 @@ const state = {
   activeRec: null,
   refVariant: "",
   engine: "java",
+  ignoreYawResets: false,
   maxHz: 30.0,
   meta: null,
   data: null,           // Object of Float32Array views
@@ -2162,6 +2192,8 @@ const elBtnSegModeAll = document.getElementById("btnSegModeAll");
 const elAnnList = document.getElementById("annList");
 const elAnnCount = document.getElementById("annCountBadge");
 const elResetBtns = document.getElementById("resetBtns");
+const elBtnIgnoreYawResets = document.getElementById("btnIgnoreYawResets");
+const elIgnoreYawBadge = document.getElementById("ignoreYawBadge");
 const elActiveRecPill = document.getElementById("activeRecPill");
 const elBgJobsPill = document.getElementById("bgJobsPill");
 const elStatusPill = document.getElementById("statusPill");
@@ -2929,6 +2961,7 @@ let activityPollInFlight = false;
 
 function formatBgKindShort(kind) {
   if (kind === "full_replay") return "live_java";
+  if (kind === "full_replay_noyaw") return "live_java_noyaw";
   if (kind === "offline_ref") return "ref";
   if (kind === "offline_ref_blind") return "ref_blind";
   if (typeof kind === "string" && kind.startsWith("resimulate_ref")) return "resim_ref";
@@ -3144,6 +3177,7 @@ function setBusy(isBusy, label) {
 
   document.getElementById("btnAddComment").disabled = isBusy || !hasData;
   document.getElementById("btnResetOrig").disabled = isBusy || !hasData || !(state.meta && state.meta.mode === "equalized");
+  if (elBtnIgnoreYawResets) elBtnIgnoreYawResets.disabled = isBusy;
   const elSelEngine = document.getElementById("selEngine");
   if (elSelEngine) elSelEngine.disabled = isBusy;
   if (elSelTauPreview) elSelTauPreview.disabled = isBusy;
@@ -3169,7 +3203,29 @@ function setBusy(isBusy, label) {
   }
 }
 
+function updateIgnoreYawUI() {
+  const on = !!state.ignoreYawResets;
+  if (elBtnIgnoreYawResets) {
+    elBtnIgnoreYawResets.classList.toggle("ignore-yaw-active", on);
+    elBtnIgnoreYawResets.setAttribute("aria-pressed", on ? "true" : "false");
+    elBtnIgnoreYawResets.textContent = on ? "Ignore Yaw Resets: ON" : "Ignore Yaw Resets";
+  }
+  if (elIgnoreYawBadge) {
+    if (on) {
+      const cnt = (state.meta && Number.isFinite(Number(state.meta.ignored_yaw_resets_count)))
+        ? Number(state.meta.ignored_yaw_resets_count)
+        : 0;
+      elIgnoreYawBadge.textContent = cnt > 0 ? `NO YAW RESETS (${cnt} ignored)` : "NO YAW RESETS";
+      elIgnoreYawBadge.classList.add("show");
+    } else {
+      elIgnoreYawBadge.textContent = "NO YAW RESETS";
+      elIgnoreYawBadge.classList.remove("show");
+    }
+  }
+}
+
 function updateModePill() {
+  updateIgnoreYawUI();
   const chkShowRef = document.getElementById("chkShowRef");
   const lblShowRef = document.getElementById("lblShowRef");
   if (!state.meta) {
@@ -3210,7 +3266,8 @@ function updateModePill() {
     lblShowRef.title = hasRef ? "Show Offline Reference actor" : "Disabled in Live-Only mode (No Ref)";
   }
 
-  elStatusPill.title = `Source: ${srcLbl} (${topo}) | Server JAR: ${sv} | BgRef: ${bgOn ? "ON" : "OFF"}${bgSolves !== null ? " (" + bgSolves + " solves)" : ""}`;
+  const iyrStr = state.ignoreYawResets ? "ON" : "OFF";
+  elStatusPill.title = `Source: ${srcLbl} (${topo}) | Server JAR: ${sv} | BgRef: ${bgOn ? "ON" : "OFF"}${bgSolves !== null ? " (" + bgSolves + " solves)" : ""} | Ignore Yaw Resets: ${iyrStr}`;
   if (!hasRef) {
     elStatusPill.className = "status-pill noref";
     elStatusPill.textContent = `LIVE ONLY - No Ref (${state.meta.hz_view} Hz${bgTag})`;
@@ -3333,6 +3390,7 @@ async function loadRecording(rec, opts = {}) {
         max_hz: state.maxHz,
         auto_ref: !!opts.autoRef,
         ref_variant: state.refVariant,
+        ignore_yaw_resets: !!state.ignoreYawResets,
         async_live: true,
       }),
     });
@@ -3380,18 +3438,30 @@ async function loadRecording(rec, opts = {}) {
         if (mySeq !== state.loadSeq) return;
         await refreshRecordings(false);
         if (mySeq !== state.loadSeq) return;
-        await loadRecording(rec);
+        await loadRecording(rec, opts);
       }, mySeq);
       return;
     }
 
     const views = await fetchBinaryBundle(resp.data_url, resp.manifest, resp.total_bytes, ac ? ac.signal : undefined);
     if (mySeq !== state.loadSeq) return;
-    applyLoadedSession(resp.session_key, resp.meta, views, true, !opts.preserveWindow, resp.manifest);
+    const willChainEq = !!(opts.afterEqualize && resp.meta && resp.meta.has_ref !== false);
+    applyLoadedSession(
+      resp.session_key,
+      resp.meta,
+      views,
+      true,
+      !opts.preserveWindow,
+      resp.manifest,
+      willChainEq ? { skipAutoStock: true } : null
+    );
     await loadAnnotations(rec);
     if (mySeq !== state.loadSeq) return;
     hideEmptyState();
     setBusy(false);
+    if (willChainEq) {
+      await runEqualize(opts.afterEqualize.tStart, opts.afterEqualize.durationS);
+    }
   } catch (err) {
     if (mySeq !== state.loadSeq || (err && err.name === "AbortError")) return;
     setBusy(false);
@@ -3553,6 +3623,7 @@ async function ensureStockOverlayLoaded(forceRefresh = false) {
         max_hz: state.maxHz,
         ref_variant: state.refVariant,
         no_leg_tweaks: false,
+        ignore_yaw_resets: !!state.ignoreYawResets,
         engine: state.engine || "java",
         session_key: reqSessionKey,
       }),
@@ -3731,6 +3802,7 @@ async function runEqualize(tStart, durationS) {
             max_hz: reqMaxHz,
             ref_variant: reqRefVariant,
             no_leg_tweaks: false,
+            ignore_yaw_resets: !!state.ignoreYawResets,
             engine: reqEngine,
             session_key: (state.meta && state.meta.mode === "original" && state.sessionKey) ? state.sessionKey : undefined,
           }),
@@ -3765,6 +3837,7 @@ async function runEqualize(tStart, durationS) {
         rec: reqRec,
         engine: reqEngine,
         ref_variant: reqRefVariant,
+        ignore_yaw_resets: !!state.ignoreYawResets,
         t_start: tStart,
         duration_s: durationS,
         max_hz: reqMaxHz,
@@ -3941,7 +4014,7 @@ function copyContextForAgent() {
   const topo = m.topology || (m.mode_6t ? "6T" : "9T");
   const smTag = formatSliceCompact(m.slice_meta);
   const lines = [
-    `Recording: ${state.activeRec} (source=${srcLbl}, topo=${topo}, dur=${m.duration_s}s, view=${m.hz_view}Hz, server=${m.server_version || "?"}, bgRef=${bgStr})`,
+    `Recording: ${state.activeRec} (source=${srcLbl}, topo=${topo}, dur=${m.duration_s}s, view=${m.hz_view}Hz, server=${m.server_version || "?"}, bgRef=${bgStr}, ignoreYawResets=${state.ignoreYawResets ? "ON" : "OFF"})`,
     `Mode: ${modeStr}${smTag ? " | Slice: " + smTag : ""}`,
     `Window: [${state.viewT0.toFixed(2)}s .. ${state.viewT1.toFixed(2)}s] (${fmtMMSS(state.viewT0)} .. ${fmtMMSS(state.viewT1)})`,
     `Cursor: t=${state.curT.toFixed(3)}s (${fmtMMSS(state.curT)}) | ah=${ahName} | svf_band=${gg[idx * 2] > 0.5 ? 1 : 0}`,
@@ -6231,6 +6304,31 @@ if (elChkInspPass1) {
   };
 }
 document.getElementById("btnResetOrig").onclick = restoreOriginal;
+if (elBtnIgnoreYawResets) {
+  elBtnIgnoreYawResets.onclick = () => {
+    if (state.busy) return;
+    const wasEq = !!(state.meta && state.meta.mode === "equalized" && state.meta.eq_info);
+    const eqOpts = wasEq
+      ? {
+          tStart: Number(state.meta.eq_info.t_start_s) || 0.0,
+          durationS: Math.max(
+            5.0,
+            Number(state.meta.eq_info.duration_s)
+              || ((Number(state.meta.eq_info.t_end_s) || 0.0) - (Number(state.meta.eq_info.t_start_s) || 0.0))
+          ),
+        }
+      : null;
+    state.ignoreYawResets = !state.ignoreYawResets;
+    state.originalCache = null;
+    updateIgnoreYawUI();
+    if (state.activeRec) {
+      loadRecording(state.activeRec, {
+        preserveWindow: true,
+        afterEqualize: eqOpts,
+      });
+    }
+  };
+}
 
 document.getElementById("btnEqWin").onclick = () => {
   const dur = Math.max(5.0, state.viewT1 - state.viewT0);

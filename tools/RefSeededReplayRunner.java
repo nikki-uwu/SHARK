@@ -308,6 +308,60 @@ public final class RefSeededReplayRunner {
         return evs != null && evs.size() == 1 && "yaw".equals(evs.get(0));
     }
 
+    private static boolean isYawOnlyTransition(Map<Integer, List<String>> resetEventLists, int prevRc, int newRc) {
+        if (newRc <= prevRc) return false;
+        if (resetEventLists == null) return true;
+        for (int k = prevRc + 1; k <= newRc; k++) {
+            List<String> evs = resetEventLists.get(k);
+            if (evs == null || evs.isEmpty()) return false;
+            for (String t : evs) {
+                if (t == null || !"yaw".equalsIgnoreCase(t)) return false;
+            }
+        }
+        return true;
+    }
+
+    private static double wrapRad(double r) {
+        if (!Double.isFinite(r)) return 0.0;
+        double x = (r + Math.PI) % (2.0 * Math.PI);
+        if (x < 0.0) x += 2.0 * Math.PI;
+        return x - Math.PI;
+    }
+
+    private static double computeIgnoredYawStepRad(
+        double prevRx, double prevRy, double prevRz, double prevRw,
+        double prevAx, double prevAy, double prevAz, double prevAw,
+        double curRx, double curRy, double curRz, double curRw,
+        double curAx, double curAy, double curAz, double curAw,
+        double psiPrevRad
+    ) {
+        double dqx = curRw * (-prevRx) + curRx * prevRw + curRy * (-prevRz) - curRz * (-prevRy);
+        double dqy = curRw * (-prevRy) - curRx * (-prevRz) + curRy * prevRw + curRz * (-prevRx);
+        double dqz = curRw * (-prevRz) + curRx * (-prevRy) - curRy * (-prevRx) + curRz * prevRw;
+        double dqw = curRw * prevRw - curRx * (-prevRx) - curRy * (-prevRy) - curRz * (-prevRz);
+
+        double cp = Math.cos(psiPrevRad);
+        double sp = Math.sin(psiPrevRad);
+        double ex = cp * dqx + sp * dqz;
+        double ey = dqy;
+        double ez = -sp * dqx + cp * dqz;
+        double ew = dqw;
+
+        double qex = ew * prevAx + ex * prevAw + ey * prevAz - ez * prevAy;
+        double qey = ew * prevAy - ex * prevAz + ey * prevAw + ez * prevAx;
+        double qez = ew * prevAz + ex * prevAy - ey * prevAx + ez * prevAw;
+        double qew = ew * prevAw - ex * prevAx - ey * prevAy - ez * prevAz;
+
+        double ly = qew * (-curAy) - qex * (-curAz) + qey * curAw + qez * (-curAx);
+        double lw = qew * curAw - qex * (-curAx) - qey * (-curAy) - qez * (-curAz);
+        if (ly * ly + lw * lw < 1e-12) return 0.0;
+        if (lw < 0.0) {
+            ly = -ly;
+            lw = -lw;
+        }
+        return wrapRad(2.0 * Math.atan2(ly, lw));
+    }
+
     private static Map<Integer, String> loadResetTypes(Path slimebinPath, ObjectMapper mapper) throws IOException {
         Map<Integer, String> map = new HashMap<>();
         String fn = slimebinPath.getFileName().toString();
@@ -602,6 +656,7 @@ public final class RefSeededReplayRunner {
         Path dumpPosePath = null;
         boolean legTweaksEnabled = true;
         boolean sharkOff = false;
+        boolean ignoreYawResets = false;
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -610,12 +665,13 @@ public final class RefSeededReplayRunner {
                 case "--dump-live-pose" -> dumpPosePath = Paths.get(args[++i]);
                 case "--no-leg-tweaks" -> legTweaksEnabled = false;
                 case "--shark-off" -> sharkOff = true;
+                case "--ignore-yaw-resets" -> ignoreYawResets = true;
                 default -> throw new IllegalArgumentException("Unknown argument: " + args[i]);
             }
         }
         if (slimebinPath == null || seedJsonPath == null || dumpPosePath == null) {
             throw new IllegalArgumentException(
-                "Usage: RefSeededReplayRunner --slimebin <path> --seed-json <path> --dump-live-pose <path> [--no-leg-tweaks] [--shark-off]"
+                "Usage: RefSeededReplayRunner --slimebin <path> --seed-json <path> --dump-live-pose <path> [--no-leg-tweaks] [--shark-off] [--ignore-yaw-resets]"
             );
         }
 
@@ -1014,6 +1070,24 @@ public final class RefSeededReplayRunner {
         long tWall0 = System.nanoTime();
         int nFramesOut = 0;
         int prevRc = -1;
+        int effectiveRc = -1;
+        boolean ignoreYawActive = false;
+        int ignoredYawResetCount = 0;
+        double[] ignoreYawUndoRad = new double[N_IMUS];
+        double[] ignoreYawUndoDeg = new double[N_IMUS];
+        double[] ignoreYawCosHalf = new double[N_IMUS];
+        double[] ignoreYawSinHalf = new double[N_IMUS];
+        Arrays.fill(ignoreYawCosHalf, 1.0);
+        boolean[] ignoreYawPending = new boolean[N_IMUS];
+        double[] ignoreYawPendingFromPsi = new double[N_IMUS];
+        boolean[] ignoreYawPendingFromPsiValid = new boolean[N_IMUS];
+        double[] fileCurPsi = curPsi.clone();
+        boolean[] fileCurPsiValid = new boolean[N_IMUS];
+        Arrays.fill(fileCurPsiValid, true);
+        boolean[] hasPrevFileQ = new boolean[N_IMUS];
+        double[] prevFileT = new double[N_IMUS];
+        double[] prevFileQRaw = new double[N_IMUS * 4];
+        double[] prevFileQAdj = new double[N_IMUS * 4];
         int psiUpdatesMidclip = 0;
         double lastTS = 0.0;
         double nextInferS = 0.0;
@@ -1073,6 +1147,7 @@ public final class RefSeededReplayRunner {
 
                     if (nFramesOut == 1) {
                         prevRc = rc;
+                        effectiveRc = rc;
                         stockRc0 = rc;
                         nextInferS = tS + 3.5;
                         nextBgSolveS = tS + BackgroundReferenceEstimator.STRIDE_S;
@@ -1123,6 +1198,33 @@ public final class RefSeededReplayRunner {
                             }
                         }
                     } else if (rc != prevRc) {
+                        if (ignoreYawResets && isYawOnlyTransition(resetEventLists, prevRc, rc)) {
+                            ignoredYawResetCount++;
+                            ignoreYawActive = true;
+                            for (int j = 0; j < N_IMUS; j++) {
+                                if (hasPrevFileQ[j] && !ignoreYawPending[j]) {
+                                    ignoreYawPending[j] = true;
+                                    ignoreYawPendingFromPsi[j] = fileCurPsi[j];
+                                    ignoreYawPendingFromPsiValid[j] = fileCurPsiValid[j];
+                                }
+                            }
+                            fileCurPsi = resolvePostResetPsi(rc, binSegPsi, binSegPsiValid, seedPsiByRc);
+                            boolean[] bv = binSegPsiValid.get(rc);
+                            boolean hasSeedPsi = seedPsiByRc.containsKey(rc);
+                            for (int j = 0; j < N_IMUS; j++) {
+                                fileCurPsiValid[j] = (bv != null && bv[j]) || hasSeedPsi;
+                            }
+                            prevRc = rc;
+                        } else {
+                        if (ignoreYawResets && ignoreYawActive) {
+                            ignoreYawActive = false;
+                            Arrays.fill(ignoreYawUndoRad, 0.0);
+                            Arrays.fill(ignoreYawUndoDeg, 0.0);
+                            Arrays.fill(ignoreYawCosHalf, 1.0);
+                            Arrays.fill(ignoreYawSinHalf, 0.0);
+                            Arrays.fill(ignoreYawPending, false);
+                            Arrays.fill(hasPrevFileQ, false);
+                        }
                         if (carryArmed && !carryHalted) {
                             if (rc == prevRc + 1 && isSingleYawEvent(resetEventLists, rc)) {
                                 carryActiveNow = true;
@@ -1188,8 +1290,13 @@ public final class RefSeededReplayRunner {
                             }
                         }
                         prevRc = rc;
+                        effectiveRc = rc;
                         curPsi = resolvePostResetPsi(rc, binSegPsi, binSegPsiValid, seedPsiByRc);
+                        fileCurPsi = curPsi;
+                        boolean[] bvReset = binSegPsiValid.get(rc);
+                        boolean hasSeedPsiReset = seedPsiByRc.containsKey(rc);
                         for (int j = 0; j < N_IMUS; j++) {
+                            fileCurPsiValid[j] = (bvReset != null && bvReset[j]) || hasSeedPsiReset;
                             curCosPsi[j] = Math.cos(curPsi[j]);
                             curSinPsi[j] = Math.sin(curPsi[j]);
                             polQWf36[j * 4 + 0] = 0.0;
@@ -1199,6 +1306,7 @@ public final class RefSeededReplayRunner {
                         }
                         psiUpdatesMidclip++;
                         nextInferS = tS + 3.5;
+                        }
                     }
 
                     boolean recPause = (flags & HR_FLAG_PAUSE_TRACKING) != 0;
@@ -1271,7 +1379,7 @@ public final class RefSeededReplayRunner {
                     }
 
                     // 9 IMUs
-                    boolean rawMountOverrideNow = useRawMountOverride && (rc == rawMountOverrideRc);
+                    boolean rawMountOverrideNow = useRawMountOverride && (effectiveRc == rawMountOverrideRc);
                     int polConnMask = 0;
                     int polFreshMask = 0;
                     final boolean polActive = polMon.getEnabled();
@@ -1337,6 +1445,46 @@ public final class RefSeededReplayRunner {
                             awz = -sp * rx + cp * rz;
                         }
 
+                        if (ignoreYawResets) {
+                            double qaN2 = (double) qax * qax + (double) qay * qay + (double) qaz * qaz + (double) qaw * qaw;
+                            boolean qAdjValid = Double.isFinite(qaN2) && qaN2 > 1e-12;
+                            normQuatXyzwInto(qax, qay, qaz, qaw, qScratch);
+                            float fax = qScratch[0], fay = qScratch[1], faz = qScratch[2], faw = qScratch[3];
+                            if (ignoreYawPending[j] && iConn && qRawValid && qAdjValid) {
+                                double dtGap = tS - prevFileT[j];
+                                double dPsiStep;
+                                if (dtGap > 1.0 && ignoreYawPendingFromPsiValid[j] && fileCurPsiValid[j]) {
+                                    dPsiStep = wrapRad(ignoreYawPendingFromPsi[j] - fileCurPsi[j]);
+                                } else {
+                                    dPsiStep = computeIgnoredYawStepRad(
+                                        prevFileQRaw[qOffPol + 0], prevFileQRaw[qOffPol + 1], prevFileQRaw[qOffPol + 2], prevFileQRaw[qOffPol + 3],
+                                        prevFileQAdj[qOffPol + 0], prevFileQAdj[qOffPol + 1], prevFileQAdj[qOffPol + 2], prevFileQAdj[qOffPol + 3],
+                                        rnx, rny, rnz, rnw,
+                                        fax, fay, faz, faw,
+                                        ignoreYawPendingFromPsi[j]
+                                    );
+                                }
+                                double newUndo = wrapRad(ignoreYawUndoRad[j] + dPsiStep);
+                                ignoreYawUndoRad[j] = newUndo;
+                                ignoreYawUndoDeg[j] = newUndo * RAD_TO_DEG;
+                                ignoreYawCosHalf[j] = Math.cos(0.5 * newUndo);
+                                ignoreYawSinHalf[j] = Math.sin(0.5 * newUndo);
+                                ignoreYawPending[j] = false;
+                            }
+                            if (iConn && qRawValid && qAdjValid && !ignoreYawPending[j]) {
+                                prevFileQRaw[qOffPol + 0] = rnx;
+                                prevFileQRaw[qOffPol + 1] = rny;
+                                prevFileQRaw[qOffPol + 2] = rnz;
+                                prevFileQRaw[qOffPol + 3] = rnw;
+                                prevFileQAdj[qOffPol + 0] = fax;
+                                prevFileQAdj[qOffPol + 1] = fay;
+                                prevFileQAdj[qOffPol + 2] = faz;
+                                prevFileQAdj[qOffPol + 3] = faw;
+                                prevFileT[j] = tS;
+                                hasPrevFileQ[j] = true;
+                            }
+                        }
+
                         if (rawMountOverrideNow) {
                             // Reconstruct exact Reference R_meas_0 = Ry(psi_seg) * R_raw * L_mount
                             // for xfer_rc* / batch_mount segments (reverts to imu_adj_rot after any real reset).
@@ -1355,9 +1503,27 @@ public final class RefSeededReplayRunner {
                             } else {
                                 normQuatXyzwInto(qax, qay, qaz, qaw, qScratch);
                             }
+                            if (ignoreYawActive && Math.abs(ignoreYawUndoRad[j]) > 1e-9) {
+                                double qw = qScratch[3], qx = qScratch[0], qy = qScratch[1], qz = qScratch[2];
+                                double cw = ignoreYawCosHalf[j], cy = ignoreYawSinHalf[j];
+                                double nw = cw * qw - cy * qy;
+                                double nx = cw * qx + cy * qz;
+                                double ny = cw * qy + cy * qw;
+                                double nz = cw * qz - cy * qx;
+                                normQuatXyzwInto((float) nx, (float) ny, (float) nz, (float) nw, qScratch);
+                            }
                         } else {
                             normQuatXyzwInto(qax, qay, qaz, qaw, qScratch);
-                            if (sharkOff && rc == stockRc0 && (stockHasYaw[j] || stockHasMount[j])) {
+                            if (ignoreYawActive && Math.abs(ignoreYawUndoRad[j]) > 1e-9) {
+                                double qw = qScratch[3], qx = qScratch[0], qy = qScratch[1], qz = qScratch[2];
+                                double cw = ignoreYawCosHalf[j], cy = ignoreYawSinHalf[j];
+                                double nw = cw * qw - cy * qy;
+                                double nx = cw * qx + cy * qz;
+                                double ny = cw * qy + cy * qw;
+                                double nz = cw * qz - cy * qx;
+                                normQuatXyzwInto((float) nx, (float) ny, (float) nz, (float) nw, qScratch);
+                            }
+                            if (sharkOff && effectiveRc == stockRc0 && (stockHasYaw[j] || stockHasMount[j])) {
                                 double qw = qScratch[3], qx = qScratch[0], qy = qScratch[1], qz = qScratch[2];
                                 if (stockHasYaw[j]) {
                                     double cw = stockYawCosHalf[j], cy = stockYawSinHalf[j];
@@ -1676,6 +1842,10 @@ public final class RefSeededReplayRunner {
                                 tgtDeg = IkMath.INSTANCE.wrapDeg(tgtDeg + ycDeg);
                             }
                         }
+                        if (ignoreYawActive && Math.abs(ignoreYawUndoDeg[j]) > 1e-9) {
+                            appDeg = IkMath.INSTANCE.wrapDeg(appDeg + ignoreYawUndoDeg[j]);
+                            tgtDeg = IkMath.INSTANCE.wrapDeg(tgtDeg + ignoreYawUndoDeg[j]);
+                        }
                         dumpBb.putFloat(736 + j * 4, (float) appDeg);
                         dumpBb.putFloat(772 + j * 4, (float) tgtDeg);
                     }
@@ -1810,6 +1980,8 @@ public final class RefSeededReplayRunner {
         statusSidecar.put("seed_has_bone_offsets", seedHasBoneOffsets);
         statusSidecar.put("seed_proportions_source", seedProportionsSource);
         statusSidecar.put("shark_enabled", !sharkOff);
+        statusSidecar.put("ignore_yaw_resets", ignoreYawResets);
+        statusSidecar.put("ignored_yaw_resets_count", ignoredYawResetCount);
         statusSidecar.put("capture_server_version", captureVer);
         statusSidecar.put("background_reference", bgRefObj);
         statusSidecar.put("bg_ref_publish_counts", bgPubCountsObj);
@@ -1819,8 +1991,8 @@ public final class RefSeededReplayRunner {
 
         System.out.printf(
             Locale.US,
-            "REF_SEEDED_OK frames=%d range=[%d..%d] layout=%dT t0_max_err=%.4f deg psi_updates=%d strap_locked=%s n_green=%d bg_ref=%s bg_solves=%d server=%s wall=%.2fs%n",
-            nFramesOut, fStart, fLast, layout, firstFrameMaxErr, psiUpdatesMidclip, strap.isLockedGreen(), strap.nGreenEdges(),
+            "REF_SEEDED_OK frames=%d range=[%d..%d] layout=%dT t0_max_err=%.4f deg psi_updates=%d ignored_yaw=%d strap_locked=%s n_green=%d bg_ref=%s bg_solves=%d server=%s wall=%.2fs%n",
+            nFramesOut, fStart, fLast, layout, firstFrameMaxErr, psiUpdatesMidclip, ignoredYawResetCount, strap.isLockedGreen(), strap.nGreenEdges(),
             bgRefEnabled, bgSnap.getSolvesCompleted(), jarGitHash, wallS
         );
     }

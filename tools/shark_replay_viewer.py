@@ -1287,16 +1287,26 @@ def _min_etalon_mtime_ns() -> int:
     return max(mtimes) if mtimes else 0
 
 
-def _live_pose_dump_path(cache_key: str, engine: str | None = None) -> Path:
+def _live_pose_dump_path(
+    cache_key: str,
+    engine: str | None = None,
+    ignore_yaw_resets: bool = False,
+) -> Path:
     _normalize_engine(engine)
     fp = _java_artifacts_fingerprint()["combined"][:12]
-    return VIEWER_CACHE_DIR / f"{cache_key}.java_{fp}.full.live_pose.bin"
+    iyr_tag = ".no_yaw_rst" if ignore_yaw_resets else ""
+    return VIEWER_CACHE_DIR / f"{cache_key}.java_{fp}{iyr_tag}.full.live_pose.bin"
 
 
-def _stock_full_dump_path(cache_key: str, no_leg_tweaks: bool = False) -> Path:
+def _stock_full_dump_path(
+    cache_key: str,
+    no_leg_tweaks: bool = False,
+    ignore_yaw_resets: bool = False,
+) -> Path:
     fp = _java_artifacts_fingerprint()["combined"][:12]
     lt_tag = ".nolt" if no_leg_tweaks else ""
-    return VIEWER_CACHE_DIR / f"{cache_key}.java_{fp}.stock{lt_tag}.full.live_pose.bin"
+    iyr_tag = ".no_yaw_rst" if ignore_yaw_resets else ""
+    return VIEWER_CACHE_DIR / f"{cache_key}.java_{fp}.stock{lt_tag}{iyr_tag}.full.live_pose.bin"
 
 
 def _status_is_stock_shark_off(st_obj: dict[str, Any] | None) -> bool:
@@ -1308,11 +1318,25 @@ def _status_is_stock_shark_off(st_obj: dict[str, Any] | None) -> bool:
     return isinstance(bg_obj, dict) and (bg_obj.get("enabled") is False)
 
 
-def _find_stock_full_pose_path(cache_key: str, no_leg_tweaks: bool = False) -> Path | None:
+def _status_matches_ignore_yaw_resets(st_obj: dict[str, Any] | None, ignore_yaw_resets: bool) -> bool:
+    if not isinstance(st_obj, dict):
+        return not ignore_yaw_resets
+    return bool(st_obj.get("ignore_yaw_resets", False)) == bool(ignore_yaw_resets)
+
+
+def _find_stock_full_pose_path(
+    cache_key: str,
+    no_leg_tweaks: bool = False,
+    ignore_yaw_resets: bool = False,
+) -> Path | None:
     if not DEFAULT_JAR.is_file() or not ETALON_RUNNER_JAVA.is_file():
         return None
     min_mtime_ns = _min_etalon_mtime_ns()
-    cand = _stock_full_dump_path(cache_key, no_leg_tweaks=no_leg_tweaks)
+    cand = _stock_full_dump_path(
+        cache_key,
+        no_leg_tweaks=no_leg_tweaks,
+        ignore_yaw_resets=ignore_yaw_resets,
+    )
     status_path = Path(str(cand) + ".status.json")
     if not cand.is_file() or not status_path.is_file():
         return None
@@ -1325,6 +1349,8 @@ def _find_stock_full_pose_path(cache_key: str, no_leg_tweaks: bool = False) -> P
         return None
     st_obj = _read_status_json(cand)
     if not _status_is_stock_shark_off(st_obj):
+        return None
+    if not _status_matches_ignore_yaw_resets(st_obj, ignore_yaw_resets):
         return None
     return cand
 
@@ -1351,7 +1377,11 @@ def _extract_status_fields(status_json: dict[str, Any] | None) -> tuple[str | No
     return (str(server_ver) if server_ver is not None else None), False, None
 
 
-def _find_live_pose_path(rec_or_key: str, engine: str | None = None) -> Path | None:
+def _find_live_pose_path(
+    rec_or_key: str,
+    engine: str | None = None,
+    ignore_yaw_resets: bool = False,
+) -> Path | None:
     """Return cached full live replay ONLY if freshly built on current Java engine artifacts."""
     eng = _normalize_engine(engine)
     if not DEFAULT_JAR.is_file() or not ETALON_RUNNER_JAVA.is_file():
@@ -1364,7 +1394,7 @@ def _find_live_pose_path(rec_or_key: str, engine: str | None = None) -> Path | N
             return None
     else:
         cache_key = rec_or_key
-    cand = _live_pose_dump_path(cache_key, engine=eng)
+    cand = _live_pose_dump_path(cache_key, engine=eng, ignore_yaw_resets=ignore_yaw_resets)
     status_path = Path(str(cand) + ".status.json")
     if not cand.is_file() or not status_path.is_file():
         return None
@@ -1376,6 +1406,9 @@ def _find_live_pose_path(rec_or_key: str, engine: str | None = None) -> Path | N
     if c_st.st_size <= 32:
         return None
     if c_st.st_mtime_ns < min_mtime_ns or s_st.st_mtime_ns < min_mtime_ns:
+        return None
+    st_obj = _read_status_json(cand)
+    if not _status_matches_ignore_yaw_resets(st_obj, ignore_yaw_resets):
         return None
     return cand
 
@@ -2178,6 +2211,7 @@ def _build_etalon_cmd(
     *,
     shark_off: bool = False,
     no_leg_tweaks: bool = False,
+    ignore_yaw_resets: bool = False,
 ) -> list[str]:
     cls_dir, java = ensure_etalon_compiled()
     cp = f"{cls_dir}{os.pathsep}{DEFAULT_JAR}"
@@ -2202,6 +2236,8 @@ def _build_etalon_cmd(
         cmd.append("--shark-off")
     if no_leg_tweaks:
         cmd.append("--no-leg-tweaks")
+    if ignore_yaw_resets:
+        cmd.append("--ignore-yaw-resets")
     return cmd
 
 
@@ -2212,6 +2248,7 @@ def _build_ref_seeded_cmd(
     *,
     shark_off: bool = False,
     no_leg_tweaks: bool = False,
+    ignore_yaw_resets: bool = False,
 ) -> list[str]:
     cls_dir, java = ensure_ref_seeded_compiled()
     cp = f"{cls_dir}{os.pathsep}{DEFAULT_JAR}"
@@ -2230,6 +2267,8 @@ def _build_ref_seeded_cmd(
         cmd.append("--shark-off")
     if no_leg_tweaks:
         cmd.append("--no-leg-tweaks")
+    if ignore_yaw_resets:
+        cmd.append("--ignore-yaw-resets")
     return cmd
 
 
@@ -3438,6 +3477,7 @@ def _bundle_cache_key(
     ref_path: Path,
     live_path: Path,
     engine: str | None = None,
+    ignore_yaw_resets: bool = False,
 ) -> Path:
     _normalize_engine(engine)
     r_st = ref_path.stat()
@@ -3446,11 +3486,13 @@ def _bundle_cache_key(
     # Keep historical flat-cache bundle keys. Versioned caches also identify their options and solver.
     ref_identity = f"{ref_hash}:{ref_path.parent.name}:" if ref_path.parent.parent.name == ref_hash else ""
     fp = _java_artifacts_fingerprint()
+    iyr_sig = ":iyr=1" if ignore_yaw_resets else ""
     sig = (
         f"v{BUNDLE_SCHEMA_VERSION}:engine=java:{cache_key}:{max_hz:.2f}:"
         f"{ref_identity}{r_st.st_size}:{r_st.st_mtime_ns}:"
         f"{l_st.st_size}:{l_st.st_mtime_ns}:"
         f"jar={fp['jar_sha256']}:et={fp['etalon_sha256']}:rs={fp['ref_seeded_sha256']}"
+        f"{iyr_sig}"
     )
     h = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:12]
     BUNDLES_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -3463,16 +3505,19 @@ def _bundle_cache_key_live_only(
     slimebin_path: Path,
     live_path: Path,
     engine: str | None = None,
+    ignore_yaw_resets: bool = False,
 ) -> Path:
     _normalize_engine(engine)
     b_st = slimebin_path.stat()
     l_st = live_path.stat()
     fp = _java_artifacts_fingerprint()
+    iyr_sig = ":iyr=1" if ignore_yaw_resets else ""
     sig = (
         f"v{BUNDLE_SCHEMA_VERSION}:engine=java:noref:{cache_key}:{max_hz:.2f}:"
         f"{b_st.st_size}:{b_st.st_mtime_ns}:"
         f"{l_st.st_size}:{l_st.st_mtime_ns}:"
         f"jar={fp['jar_sha256']}:et={fp['etalon_sha256']}:rs={fp['ref_seeded_sha256']}"
+        f"{iyr_sig}"
     )
     h = hashlib.sha256(sig.encode("ascii")).hexdigest()[:12]
     BUNDLES_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -3674,8 +3719,52 @@ def _get_session(session_key: str) -> dict[str, Any] | None:
         return entry
 
 
+def _ensure_live_pose_dump_sync(
+    info: dict[str, Any],
+    ref_path: Path | None,
+    engine: str | None = None,
+    ignore_yaw_resets: bool = False,
+) -> Path:
+    eng = _normalize_engine(engine)
+    cache_key = info["cache_key"]
+    slimebin_path: Path = info["slimebin_path"]
+    live_path = _find_live_pose_path(cache_key, engine=eng, ignore_yaw_resets=ignore_yaw_resets)
+    if live_path is not None:
+        return live_path
+    VIEWER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    out_dump = _live_pose_dump_path(cache_key, engine=eng, ignore_yaw_resets=ignore_yaw_resets)
+    layout = 9
+    if ref_path is not None:
+        rm = _read_ref_meta_fast(ref_path)
+        if isinstance(rm, dict) and rm.get("mode_6t", False):
+            layout = 6
+    else:
+        meta_obj = _read_companion_meta_json(slimebin_path)
+        _, _, layout, _ = _detect_topology(slimebin_path, meta_obj)
+    stale_status = Path(str(out_dump) + ".status.json")
+    if stale_status.is_file():
+        try:
+            stale_status.unlink()
+        except OSError:
+            pass
+    cmd = _build_etalon_cmd(
+        slimebin_path,
+        out_dump,
+        layout=layout,
+        ignore_yaw_resets=ignore_yaw_resets,
+    )
+    rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=300.0)
+    if rc != 0:
+        raise RuntimeError(f"EtalonReplayRunner failed (rc={rc}):\n{out}\n{err}")
+    return out_dump
+
+
 def _build_or_load_original_bundle(
-    rec: str, max_hz: float, engine: str | None = None, ref_variant: str = "",
+    rec: str,
+    max_hz: float,
+    engine: str | None = None,
+    ref_variant: str = "",
+    ignore_yaw_resets: bool = False,
 ) -> dict[str, Any]:
     eng = _normalize_engine(engine)
     info = _resolve_recording(rec)
@@ -3683,17 +3772,22 @@ def _build_or_load_original_bundle(
     cache_key = info["cache_key"]
     slimebin_path: Path = info["slimebin_path"]
     ref_path = _find_ref_path(info["source"], info["stem"], slimebin_path, ref_variant)
-    live_path = _find_live_pose_path(cache_key, engine=eng)
+    live_path = _find_live_pose_path(cache_key, engine=eng, ignore_yaw_resets=ignore_yaw_resets)
     if live_path is None:
         raise FileNotFoundError(f"Missing live pose dump ({eng}) for {norm_rec}")
 
     # Fast in-memory session hit before disk I/O or lock contention
+    iyr_tag = "_noyaw" if ignore_yaw_resets else ""
     if ref_path is not None:
-        cache_file = _bundle_cache_key(cache_key, max_hz, ref_path, live_path, engine=eng)
-        session_key = f"orig_{cache_key}_{int(round(max_hz))}hz_{cache_file.stem[-12:]}"
+        cache_file = _bundle_cache_key(
+            cache_key, max_hz, ref_path, live_path, engine=eng, ignore_yaw_resets=ignore_yaw_resets,
+        )
+        session_key = f"orig_{cache_key}{iyr_tag}_{int(round(max_hz))}hz_{cache_file.stem[-12:]}"
     else:
-        cache_file = _bundle_cache_key_live_only(cache_key, max_hz, slimebin_path, live_path, engine=eng)
-        session_key = f"live_{cache_key}_{int(round(max_hz))}hz_{cache_file.stem[-12:]}"
+        cache_file = _bundle_cache_key_live_only(
+            cache_key, max_hz, slimebin_path, live_path, engine=eng, ignore_yaw_resets=ignore_yaw_resets,
+        )
+        session_key = f"live_{cache_key}{iyr_tag}_{int(round(max_hz))}hz_{cache_file.stem[-12:]}"
 
     cached_entry = _get_session(session_key)
     if cached_entry is not None:
@@ -3714,6 +3808,7 @@ def _build_or_load_original_bundle(
             cache_file=cache_file,
             session_key=session_key,
             engine=eng,
+            ignore_yaw_resets=ignore_yaw_resets,
         )
 
 
@@ -3729,6 +3824,7 @@ def _build_or_load_original_bundle_locked(
     cache_file: Path,
     session_key: str,
     engine: str | None = None,
+    ignore_yaw_resets: bool = False,
 ) -> dict[str, Any]:
     eng = _normalize_engine(engine)
     meta_obj = _read_companion_meta_json(slimebin_path)
@@ -3745,6 +3841,7 @@ def _build_or_load_original_bundle_locked(
                     arrays = {name: np.array(z[name], copy=True) for name, _ in BINARY_ARRAY_ORDER}
                     ref_f_idx = np.array(z["ref_f_idx"], copy=True)
                     ref_yaw_sub = np.array(z["ref_yaw_sub"], copy=True)
+                meta_cached["ignore_yaw_resets"] = bool(ignore_yaw_resets)
                 meta = _augment_bundle_meta(
                     meta_cached,
                     info,
@@ -3908,6 +4005,8 @@ def _build_or_load_original_bundle_locked(
                 "bg_ref_enabled": bool(bg_ref_enabled),
                 "background_reference": bg_ref_obj,
                 "live_source": live_path.name,
+                "ignore_yaw_resets": bool(ignore_yaw_resets),
+                "ignored_yaw_resets_count": int((status_json or {}).get("ignored_yaw_resets_count", 0)),
             },
             info,
             has_ref=True,
@@ -3968,6 +4067,7 @@ def _build_or_load_original_bundle_locked(
                 arrays = {name: np.array(z[name], copy=True) for name, _ in BINARY_ARRAY_ORDER}
                 ref_f_idx = np.array(z["ref_f_idx"], copy=True)
                 ref_yaw_sub = np.array(z["ref_yaw_sub"], copy=True)
+            meta_cached["ignore_yaw_resets"] = bool(ignore_yaw_resets)
             meta = _augment_bundle_meta(
                 meta_cached,
                 info,
@@ -4100,6 +4200,8 @@ def _build_or_load_original_bundle_locked(
             "bg_ref_enabled": bool(bg_ref_enabled),
             "background_reference": bg_ref_obj,
             "live_source": live_path.name,
+            "ignore_yaw_resets": bool(ignore_yaw_resets),
+            "ignored_yaw_resets_count": int((status_json or {}).get("ignored_yaw_resets_count", 0)),
         },
         info,
         has_ref=False,
@@ -4291,6 +4393,7 @@ def run_equalize_for_recording(
     max_hz: float = DEFAULT_MAX_HZ,
     engine: str | None = None,
     ref_variant: str = "",
+    ignore_yaw_resets: bool = False,
 ) -> dict[str, Any]:
     eng = _normalize_engine(engine)
     info = _resolve_recording(rec)
@@ -4327,6 +4430,7 @@ def run_equalize_for_recording(
             duration_s=duration_s,
             max_hz=max_hz,
             ref_variant=ref_variant,
+            ignore_yaw_resets=bool(ignore_yaw_resets),
         )
     finally:
         _end_activity_op(op_id)
@@ -4344,8 +4448,12 @@ def _run_equalize_for_recording_tracked(
     duration_s: float,
     max_hz: float,
     ref_variant: str,
+    ignore_yaw_resets: bool = False,
 ) -> dict[str, Any]:
-    base_entry = _build_or_load_original_bundle(norm_rec, max_hz, engine=eng, ref_variant=ref_variant)
+    _ensure_live_pose_dump_sync(info, ref_path, engine=eng, ignore_yaw_resets=ignore_yaw_resets)
+    base_entry = _build_or_load_original_bundle(
+        norm_rec, max_hz, engine=eng, ref_variant=ref_variant, ignore_yaw_resets=ignore_yaw_resets,
+    )
 
     _update_activity_op(op_id, "Extracting Ref seed...")
     seed_bundle = _load_or_extract_ref_seed(ref_path, t_start, duration_s)
@@ -4377,14 +4485,16 @@ def _run_equalize_for_recording_tracked(
     rs_st = REF_SEEDED_RUNNER_JAVA.stat()
     fp = _java_artifacts_fingerprint()
     min_eq_mtime_ns = max(j_st.st_mtime_ns, rs_st.st_mtime_ns, rf_mtime_ns)
+    iyr_sig = ":iyr=1" if ignore_yaw_resets else ""
+    iyr_tag = "_noyaw" if ignore_yaw_resets else ""
     eq_sig = (
         f"v{BUNDLE_SCHEMA_VERSION}:eqv{EQUALIZE_SCHEMA_VERSION}:engine=java:{cache_key}:"
         f"{f_start}:{int(round(clamped_dur))}:"
         f"jar={fp['jar_sha256']}:et={fp['etalon_sha256']}:rs={fp['ref_seeded_sha256']}:"
-        f"{rf_size}:{rf_mtime_ns}:{seed_hash}"
+        f"{rf_size}:{rf_mtime_ns}:{seed_hash}{iyr_sig}"
     )
     eq_hash = hashlib.sha256(eq_sig.encode("ascii")).hexdigest()[:10]
-    tag = f"{cache_key}_java_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
+    tag = f"{cache_key}_java{iyr_tag}_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
     seed_json = EQUALIZE_CACHE_DIR / f"{tag}.seed.json"
     dump_bin = EQUALIZE_CACHE_DIR / f"{tag}.live_pose.bin"
     dump_status = Path(str(dump_bin) + ".status.json")
@@ -4401,7 +4511,7 @@ def _run_equalize_for_recording_tracked(
             ):
                 cached_status = _read_status_json(dump_bin)
                 _, cached_bg_en, _ = _extract_status_fields(cached_status)
-                if cached_bg_en:
+                if cached_bg_en and _status_matches_ignore_yaw_resets(cached_status, ignore_yaw_resets):
                     can_reuse = True
         except OSError:
             can_reuse = False
@@ -4415,7 +4525,9 @@ def _run_equalize_for_recording_tracked(
             except OSError:
                 pass
         _update_activity_op(op_id, "Running Java Equalize replay...")
-        cmd = _build_ref_seeded_cmd(slimebin_path, seed_json, dump_bin)
+        cmd = _build_ref_seeded_cmd(
+            slimebin_path, seed_json, dump_bin, ignore_yaw_resets=ignore_yaw_resets,
+        )
         t0 = time.perf_counter()
         rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=180.0)
         wall_s = time.perf_counter() - t0
@@ -4505,6 +4617,8 @@ def _run_equalize_for_recording_tracked(
         "engine": eng,
         "bg_ref_enabled": bool(eq_bg_ref_enabled),
         "background_reference": eq_bg_ref_obj,
+        "ignore_yaw_resets": bool(ignore_yaw_resets),
+        "ignored_yaw_resets_count": int((eq_status_json or {}).get("ignored_yaw_resets_count", 0)),
     }
     meta = dict(base_entry["meta"])
     meta["mode"] = "equalized"
@@ -4513,8 +4627,10 @@ def _run_equalize_for_recording_tracked(
     meta["server_version"] = eq_server_ver
     meta["bg_ref_enabled"] = bool(eq_bg_ref_enabled)
     meta["background_reference"] = eq_bg_ref_obj
+    meta["ignore_yaw_resets"] = bool(ignore_yaw_resets)
+    meta["ignored_yaw_resets_count"] = eq_info["ignored_yaw_resets_count"]
 
-    session_key = f"eq_{cache_key}_{f_start}_{int(round(clamped_dur))}_{uuid.uuid4().hex[:6]}"
+    session_key = f"eq_{cache_key}{iyr_tag}_{f_start}_{int(round(clamped_dur))}_{uuid.uuid4().hex[:6]}"
     _attach_ref_inspector_manifest(manifest, ref_path)
     entry = {
         "session_key": session_key,
@@ -4649,9 +4765,11 @@ def run_stock_overlay_for_recording(
     no_leg_tweaks: bool = False,
     engine: str | None = None,
     session_key: str | None = None,
+    ignore_yaw_resets: bool = False,
 ) -> dict[str, Any]:
     """Compute or reuse cached Stock (SHARK OFF) overlay aligned to the active viewer grid."""
     eng = _normalize_engine(engine)
+    ignore_yaw_resets = bool(ignore_yaw_resets)
     norm_mode = "equalized" if str(mode).strip().lower() == "equalized" else "original"
     info = _resolve_recording(rec)
     norm_rec = info["rec"]
@@ -4669,8 +4787,16 @@ def run_stock_overlay_for_recording(
     )
     try:
         base_entry = _get_session(session_key) if session_key else None
-        if base_entry is None or base_entry.get("rec") != norm_rec or base_entry.get("mode") == "equalized":
-            base_entry = _build_or_load_original_bundle(norm_rec, max_hz, engine=eng, ref_variant=ref_variant)
+        if (
+            base_entry is None
+            or base_entry.get("rec") != norm_rec
+            or base_entry.get("mode") == "equalized"
+            or bool((base_entry.get("meta") or {}).get("ignore_yaw_resets", False)) != ignore_yaw_resets
+        ):
+            _ensure_live_pose_dump_sync(info, ref_path, engine=eng, ignore_yaw_resets=ignore_yaw_resets)
+            base_entry = _build_or_load_original_bundle(
+                norm_rec, max_hz, engine=eng, ref_variant=ref_variant, ignore_yaw_resets=ignore_yaw_resets,
+            )
 
         base_arrays = base_entry["arrays"]
         base_meta = base_entry["meta"]
@@ -4711,14 +4837,16 @@ def run_stock_overlay_for_recording(
             fp = _java_artifacts_fingerprint()
             min_eq_mtime_ns = max(j_st.st_mtime_ns, rs_st.st_mtime_ns, rf_mtime_ns)
             lt_tag = "_nolt" if no_leg_tweaks else ""
+            iyr_sig = ":iyr=1" if ignore_yaw_resets else ""
+            iyr_tag = "_noyaw" if ignore_yaw_resets else ""
             eq_sig = (
                 f"v{BUNDLE_SCHEMA_VERSION}:eqv{EQUALIZE_SCHEMA_VERSION}:engine=java:stock:nolt={int(bool(no_leg_tweaks))}:"
                 f"{cache_key}:{f_start}:{int(round(clamped_dur))}:"
                 f"jar={fp['jar_sha256']}:et={fp['etalon_sha256']}:rs={fp['ref_seeded_sha256']}:"
-                f"{rf_size}:{rf_mtime_ns}:{seed_hash}"
+                f"{rf_size}:{rf_mtime_ns}:{seed_hash}{iyr_sig}"
             )
             eq_hash = hashlib.sha256(eq_sig.encode("ascii")).hexdigest()[:10]
-            tag = f"{cache_key}_java_stock{lt_tag}_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
+            tag = f"{cache_key}_java_stock{lt_tag}{iyr_tag}_f{f_start}_dur{int(round(clamped_dur))}s_{eq_hash}"
             seed_json = EQUALIZE_CACHE_DIR / f"{tag}.seed.json"
             dump_bin = EQUALIZE_CACHE_DIR / f"{tag}.live_pose.bin"
             dump_status = Path(str(dump_bin) + ".status.json")
@@ -4734,7 +4862,7 @@ def run_stock_overlay_for_recording(
                         and ds_st.st_mtime_ns >= min_eq_mtime_ns
                     ):
                         st_obj = _read_status_json(dump_bin)
-                        if _status_is_stock_shark_off(st_obj):
+                        if _status_is_stock_shark_off(st_obj) and _status_matches_ignore_yaw_resets(st_obj, ignore_yaw_resets):
                             can_reuse = True
                 except OSError:
                     can_reuse = False
@@ -4753,6 +4881,7 @@ def run_stock_overlay_for_recording(
                     dump_bin,
                     shark_off=True,
                     no_leg_tweaks=bool(no_leg_tweaks),
+                    ignore_yaw_resets=ignore_yaw_resets,
                 )
                 t0 = time.perf_counter()
                 rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=180.0)
@@ -4773,7 +4902,9 @@ def run_stock_overlay_for_recording(
             max_init_err_deg = float(np.max(np.abs(t0_err)))
 
             # Initialize baseline outside [eq_t0..eq_t1]: use cached full Stock if present, else exact raw drift + on_bones
-            cached_full = _find_stock_full_pose_path(cache_key, no_leg_tweaks=bool(no_leg_tweaks))
+            cached_full = _find_stock_full_pose_path(
+                cache_key, no_leg_tweaks=bool(no_leg_tweaks), ignore_yaw_resets=ignore_yaw_resets,
+            )
             if cached_full is not None:
                 full_tb = _read_live_pose_bin_timebase(cached_full)
                 full_idx = _nearest_live_indices(full_tb["t_s"], t_sub)
@@ -4836,10 +4967,14 @@ def run_stock_overlay_for_recording(
                 "patched_samples": int(len(patch_indices)),
             }
         else:
-            stock_path = _find_stock_full_pose_path(cache_key, no_leg_tweaks=bool(no_leg_tweaks))
+            stock_path = _find_stock_full_pose_path(
+                cache_key, no_leg_tweaks=bool(no_leg_tweaks), ignore_yaw_resets=ignore_yaw_resets,
+            )
             if stock_path is None:
                 VIEWER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                stock_path = _stock_full_dump_path(cache_key, no_leg_tweaks=bool(no_leg_tweaks))
+                stock_path = _stock_full_dump_path(
+                    cache_key, no_leg_tweaks=bool(no_leg_tweaks), ignore_yaw_resets=ignore_yaw_resets,
+                )
                 stale_status = Path(str(stock_path) + ".status.json")
                 if stale_status.is_file():
                     try:
@@ -4853,6 +4988,7 @@ def run_stock_overlay_for_recording(
                     layout=layout,
                     shark_off=True,
                     no_leg_tweaks=bool(no_leg_tweaks),
+                    ignore_yaw_resets=ignore_yaw_resets,
                 )
                 t0 = time.perf_counter()
                 rc, out, err = run_tracked_cmd(cmd, cwd=PROJ_ROOT, timeout_s=300.0)
@@ -4878,12 +5014,13 @@ def run_stock_overlay_for_recording(
         stock_summary = _compute_drift_summary(stock_arrays["stock_signed_err_deg"], slot_present, summary_mask)
         shark_summary = _compute_drift_summary(base_arrays["signed_err_deg"], slot_present, summary_mask)
 
-        stock_key = f"stock_{cache_key}_{norm_mode}_{uuid.uuid4().hex[:8]}"
+        stock_key = f"stock_{cache_key}_{norm_mode}{'_noyaw' if ignore_yaw_resets else ''}_{uuid.uuid4().hex[:8]}"
         entry = {
             "stock_key": stock_key,
             "rec": norm_rec,
             "mode": norm_mode,
             "no_leg_tweaks": bool(no_leg_tweaks),
+            "ignore_yaw_resets": ignore_yaw_resets,
             "n_samples": n_sub,
             "blob": blob,
             "manifest": manifest,
@@ -5577,6 +5714,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 auto_ref = bool(body.get("auto_ref", False))
                 async_live = bool(body.get("async_live", False))
                 allow_live_only = bool(body.get("allow_live_only", True))
+                ignore_yaw_resets = bool(body.get("ignore_yaw_resets", False))
                 engine = _normalize_engine(body.get("engine"))
 
                 info = _resolve_recording(rec)
@@ -5619,7 +5757,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
                         )
                         return
 
-                live_job_kind = "full_replay"
+                live_job_kind = "full_replay_noyaw" if ignore_yaw_resets else "full_replay"
                 running_live_job = _find_running_bg_job(live_job_kind, norm_rec) if async_live else None
                 if running_live_job is not None:
                     self._send_json(
@@ -5628,10 +5766,10 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     )
                     return
 
-                live_path = _find_live_pose_path(cache_key, engine=engine)
+                live_path = _find_live_pose_path(cache_key, engine=engine, ignore_yaw_resets=ignore_yaw_resets)
                 if live_path is None:
                     VIEWER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                    out_dump = _live_pose_dump_path(cache_key, engine=engine)
+                    out_dump = _live_pose_dump_path(cache_key, engine=engine, ignore_yaw_resets=ignore_yaw_resets)
                     # Detect 6T/9T layout from ref metadata if cached, else from .meta.json / .slimebin flags
                     layout = 9
                     if ref_path is not None:
@@ -5662,7 +5800,12 @@ class ViewerHandler(BaseHTTPRequestHandler):
                                 stale_status.unlink()
                             except OSError:
                                 pass
-                        return _build_etalon_cmd(slimebin_path, out_dump, layout=layout)
+                        return _build_etalon_cmd(
+                            slimebin_path,
+                            out_dump,
+                            layout=layout,
+                            ignore_yaw_resets=ignore_yaw_resets,
+                        )
 
                     if async_live:
                         job_id = _start_bg_job(
@@ -5683,7 +5826,9 @@ class ViewerHandler(BaseHTTPRequestHandler):
 
                 bundle_op_id = _begin_activity_op("load", norm_rec, engine, "Building display bundle...")
                 try:
-                    entry = _build_or_load_original_bundle(norm_rec, max_hz, engine=engine, ref_variant=variant)
+                    entry = _build_or_load_original_bundle(
+                        norm_rec, max_hz, engine=engine, ref_variant=variant, ignore_yaw_resets=ignore_yaw_resets,
+                    )
                 finally:
                     _end_activity_op(bundle_op_id)
                 self._send_json(
@@ -5707,9 +5852,11 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 duration_s = float(body.get("duration_s", 300.0))
                 max_hz = float(body.get("max_hz", DEFAULT_MAX_HZ))
                 engine = _normalize_engine(body.get("engine"))
+                ignore_yaw_resets = bool(body.get("ignore_yaw_resets", False))
                 entry = run_equalize_for_recording(
                     rec, t_start, duration_s, max_hz=max_hz, engine=engine,
                     ref_variant=str(body.get("ref_variant", "")),
+                    ignore_yaw_resets=ignore_yaw_resets,
                 )
                 self._send_json(
                     HTTPStatus.OK,
@@ -5737,6 +5884,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 max_hz = float(body.get("max_hz", DEFAULT_MAX_HZ))
                 ref_variant = str(body.get("ref_variant", ""))
                 no_leg_tweaks = bool(body.get("no_leg_tweaks", False))
+                ignore_yaw_resets = bool(body.get("ignore_yaw_resets", False))
                 engine = _normalize_engine(body.get("engine"))
                 session_key = str(body.get("session_key", "")).strip() or None
                 entry = run_stock_overlay_for_recording(
@@ -5749,6 +5897,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     no_leg_tweaks=no_leg_tweaks,
                     engine=engine,
                     session_key=session_key,
+                    ignore_yaw_resets=ignore_yaw_resets,
                 )
                 self._send_json(
                     HTTPStatus.OK,
@@ -5758,6 +5907,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
                         "rec": entry["rec"],
                         "mode": entry["mode"],
                         "no_leg_tweaks": entry["no_leg_tweaks"],
+                        "ignore_yaw_resets": entry["ignore_yaw_resets"],
                         "n_samples": entry["n_samples"],
                         "data_url": f"/api/stock_data/{entry['stock_key']}",
                         "total_bytes": len(entry["blob"]),
