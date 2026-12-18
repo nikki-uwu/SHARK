@@ -176,7 +176,7 @@ def _write_fake_ref_npz(
 class TestRefCacheLookup(unittest.TestCase):
     def test_ref_algo_hash_v4_2_distinct_from_v4_1(self) -> None:
         cur_hash = opr.compute_ref_algo_hash()
-        self.assertEqual(opr.REF_ALGO_VERSION, "ref_v4_4")
+        self.assertEqual(opr.REF_ALGO_VERSION, "ref_v5")
         self.assertEqual(len(cur_hash), 64)
         self.assertEqual(cur_hash, opr._source_hash())
         self.assertNotEqual(

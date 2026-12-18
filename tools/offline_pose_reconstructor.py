@@ -88,8 +88,9 @@ from offline_attachment import (
     recover_attachments,
 )
 from offline_knee_attachment import infer_knee_twists
+from offline_leg_mount_3d import solve_leg_mounting_3d
 
-REF_ALGO_VERSION = "ref_v4_4"
+REF_ALGO_VERSION = "ref_v5"
 from arm_hmm_v4_4 import solve_arm_controller_yaw_chains_v44  # noqa: E402
 DEFAULT_CACHE_DIR = PROJ_ROOT / "processing_cache" / "ref_cache"
 USER_PROPORTIONS_PATH = PROJ_ROOT / "etalon" / "user_proportions.json"
@@ -217,6 +218,7 @@ _REF_HASH_SOURCE_FILES: tuple[str, ...] = (
     "read_highrate_rec.py",
     "offline_attachment.py",
     "offline_knee_attachment.py",
+    "offline_leg_mount_3d.py",
 )
 
 
@@ -4378,8 +4380,9 @@ def _estimate_offline_mounting(
     y_floor_m: float | None = None,
     attachment_events: list[dict[str, Any]] | None = None,
     L_base: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
-    """Solve non-causal clean-window mounting angles & observability masks for torso/legs (0..6)
+    w_dcs: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[dict[str, Any]]]:
+    """Solve non-causal clean-window mounting (1D torso 0..2, full 3D SO(3) legs 3..6)
     continuously across software resets, with per-tracker smooth ramps across handling windows."""
     n = int(sess["n"])
     t = sess["t"]
@@ -4461,8 +4464,20 @@ def _estimate_offline_mounting(
         cum_yaw_full=cum_yaw_full,
         reset_adj_cuts_by_k=reset_adj_cuts_by_k,
     )
-    m_ref_deg[:, :7] = m_sub
-    obs_mount_clean[:, :7] = obs_sub
+    m_ref_deg[:, :3] = m_sub[:, :3]
+    obs_mount_clean[:, :3] = obs_sub[:, :3]
+
+    # Full 3D SO(3) leg mounting solver (slots 3..6) replacing starved 1D Q_leg
+    M_leg, m_leg_deg, obs_leg, leg_shifts, _ = solve_leg_mounting_3d(
+        sess,
+        R_aligned,
+        dead_post_all,
+        attachment_events=attachment_events,
+        w_dcs=w_dcs,
+        detect_strap_shifts=detect_strap_shifts,
+    )
+    m_ref_deg[:, 3:7] = m_leg_deg
+    obs_mount_clean[:, 3:7] = obs_leg
 
     for sh in sp_shifts:
         t_ev = float(t0 + sh["t_rel_s"])
@@ -4474,12 +4489,27 @@ def _estimate_offline_mounting(
             "kind": f"mount_twist_{sh['tracker_name']}",
             "score": sh["jump_deg"],
         })
+    for lsh in leg_shifts:
+        shift_events.append({
+            "t_s": float(lsh["t_s"]),
+            "rc": int(lsh["rc"]),
+            "kind": str(lsh["kind"]),
+            "score": float(lsh["score"]),
+        })
 
     if mode_6t:
         obs_mount_clean[:, 1] = 0.0
         m_ref_deg[:, 1] = 0.0
 
-    return m_ref_deg, obs_mount_clean, shift_events
+    M_mount = np.broadcast_to(np.eye(3, dtype=np.float64), (n, 9, 3, 3)).copy()
+    for k in range(3):
+        if slot_present[k] and not (mode_6t and k == 1):
+            M_mount[:, k] = rot_y_mat(-np.radians(m_ref_deg[:, k]))
+    if mode_6t:
+        M_mount[:, 1] = M_mount[:, 0]
+    M_mount[:, 3:7] = M_leg[:, 3:7]
+
+    return M_mount, m_ref_deg, obs_mount_clean, shift_events
 
 
 # ---------------------------------------------------------------------------
@@ -7222,7 +7252,7 @@ def reconstruct_reference(
             np.percentile(np.minimum(fk_pre["tail_pos"][:, 10, 1], fk_pre["tail_pos"][:, 11, 1]), 5)
         )
 
-    m_ref_deg_1, obs_mount_clean_1, _ = _estimate_offline_mounting(
+    M_s3_1, m_ref_deg_1, obs_mount_clean_1, _ = _estimate_offline_mounting(
         sess,
         sub_spans,
         R_al_1,
@@ -7240,16 +7270,15 @@ def reconstruct_reference(
     m_apply_s3_1 = np.radians(m_ref_deg_1)
     if mode_6t:
         m_apply_s3_1[:, 1] = m_apply_s3_1[:, 0]
+        M_s3_1[:, 1] = M_s3_1[:, 0]
     for k in range(7):
-        if np.any(m_apply_s3_1[:, k] != 0.0):
-            R_al_1[:, k] = np.einsum("fij,fjk->fik", R_al_1[:, k], rot_y_mat(-m_apply_s3_1[:, k]))
+        R_al_1[:, k] = np.einsum("fij,fjk->fik", R_al_1[:, k], M_s3_1[:, k])
     for ei, (_, p_e, c_e, _) in enumerate(EDGES):
-        if p_e < 7 and np.any(m_apply_s3_1[:, p_e] != 0.0):
-            u_hat_1[:, ei, :3] = np.einsum("fij,fj->fi", rot_y_mat(m_apply_s3_1[:, p_e]), u_hat_1[:, ei, :3])
-        if c_e < 7 and np.any(m_apply_s3_1[:, c_e] != 0.0):
-            u_hat_1[:, ei, 3:] = np.einsum("fij,fj->fi", rot_y_mat(m_apply_s3_1[:, c_e]), u_hat_1[:, ei, 3:])
-    if np.any(m_apply_s3_1[:, 2] != 0.0):
-        u_ch_1 = np.einsum("fij,fj->fi", rot_y_mat(m_apply_s3_1[:, 2]), u_ch_1)
+        if p_e < 7:
+            u_hat_1[:, ei, :3] = np.einsum("fji,fj->fi", M_s3_1[:, p_e], u_hat_1[:, ei, :3])
+        if c_e < 7:
+            u_hat_1[:, ei, 3:] = np.einsum("fji,fj->fi", M_s3_1[:, c_e], u_hat_1[:, ei, 3:])
+    u_ch_1 = np.einsum("fji,fj->fi", M_s3_1[:, 2], u_ch_1)
     if mode_6t:
         R_al_1[:, 1] = R_al_1[:, 0]
 
@@ -7273,6 +7302,7 @@ def reconstruct_reference(
     )
 
     m_apply_1 = m_apply_s3_1.copy()
+    M_mount_1 = M_s3_1.copy()
     pcb_to_prox_1 = np.full((n, 9, 3), np.nan, dtype=np.float64)
     _, L_mount_ref_1 = recover_attachments(
         sess,
@@ -7288,6 +7318,7 @@ def reconstruct_reference(
         attachment_events,
         detect_changes=detect_strap_shifts,
         pcb_to_prox=pcb_to_prox_1,
+        M_mount=M_mount_1,
     )
 
     knee_twist_1 = np.zeros((n, 9), dtype=np.float64)
@@ -7300,6 +7331,7 @@ def reconstruct_reference(
             delta = np.radians(knee_twist_1[:, k])
             R_al_1[:, k] = R_al_1[:, k] @ rot_y_mat(delta)
             L_mount_ref_1[:, k] = L_mount_ref_1[:, k] @ rot_y_mat(delta)
+            M_mount_1[:, k] = M_mount_1[:, k] @ rot_y_mat(delta)
             m_apply_1[:, k] -= delta
             m_ref_deg_1[:, k] -= knee_twist_1[:, k]
             inverse = rot_y_mat(-delta)
@@ -7331,22 +7363,19 @@ def reconstruct_reference(
 
     # =======================================================================
     # PASS 2: Outer Feedback Loop
-    # Feed Pass 1's refined torso tilts (L_mount_ref_1 on 0..2), spun-knee
-    # twists (knee_twist_1 on 3..6), and Stage 7 clean-frame wobble weights
-    # (w_dcs_1) back into Stages 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 WITHOUT
-    # double-applying axial mounting, torso tilt prior, or yaw offsets, and
-    # letting Stage 2 Pass 2 solve its own regularized solve_strap_u.
+    # Feed Pass 1's refined 3D leg mounts (L_mount_ref_1 on 3..6), torso base,
+    # and Stage 7 clean-frame wobble weights (w_dcs_1) back into Pass 2 Stage 2,
+    # then solve Pass 2 Stage 3 fresh from L_0 (zero prior double-counting!).
     # =======================================================================
     L_base_p2 = sess["L_mount"].copy()
     for k in range(3):
         if slot_present[k] and not (mode_6t and k == 1):
             # Strip Pass 1 Stage 3 axial mount so Pass 2 carries ONLY torso pitch/roll tilts
             L_base_p2[:, k] = L_mount_ref_1[:, k] @ rot_y_mat(m_apply_s3_1[:, k])
-    knee_twist_rad_1 = np.radians(knee_twist_1)
     for k in (3, 4, 5, 6):
-        if slot_present[k] and np.any(knee_twist_rad_1[:, k] != 0.0):
-            # Carry Pass 1 Stage 6 spun-knee twist into Pass 2 without Stage 3 axial mount
-            L_base_p2[:, k] = sess["L_mount"][:, k] @ rot_y_mat(knee_twist_rad_1[:, k])
+        if slot_present[k]:
+            # Carry Pass 1's full 3D leg mounting into Pass 2 Stage 2 yaw & strap solve
+            L_base_p2[:, k] = L_mount_ref_1[:, k]
     if mode_6t:
         L_base_p2[:, 1] = L_base_p2[:, 0]
     for k_arm in (7, 8):
@@ -7439,11 +7468,17 @@ def reconstruct_reference(
             np.percentile(np.minimum(fk_pre["tail_pos"][:, 10, 1], fk_pre["tail_pos"][:, 11, 1]), 5)
         )
 
-    # Pass 2 Stage 3: Axial mounting estimation on 0..6 (with Pass 1 torso tilts & knee twists already in R_aligned)
-    m_ref_deg, obs_mount_clean, mount_shift_events = _estimate_offline_mounting(
+    # Pass 2 Stage 3: Solve torso 1D mounting + full 3D SO(3) leg mounting FRESH from L_0
+    # using Pass 2's improved yaw_drift_deg and Pass 1's clean w_dcs_1 wobble weights
+    # (zero double-counting of Pass 1's leg mounting!).
+    R_al_p2_raw = R_aligned.copy()
+    R_al_p2_raw[:, 3:7] = np.einsum(
+        "nkij,nkjl->nkil", rot_y_mat(np.radians(yaw_drift_deg[:, 3:7])), sess["R_meas_0"][:, 3:7]
+    )
+    M_s3_2, m_ref_deg, obs_mount_clean, mount_shift_events = _estimate_offline_mounting(
         sess,
         sub_spans_p2,
-        R_aligned,
+        R_al_p2_raw,
         aw_aligned,
         post_is_sit,
         post_is_kneel,
@@ -7454,7 +7489,8 @@ def reconstruct_reference(
         detect_strap_shifts=detect_strap_shifts,
         y_floor_m=y_floor_pre,
         attachment_events=attachment_events,
-        L_base=L_base_p2,
+        L_base=sess["L_mount"],
+        w_dcs=w_dcs_1,
     )
     if mount_shift_events:
         strap_shift_events.extend(mount_shift_events)
@@ -7463,16 +7499,19 @@ def reconstruct_reference(
     m_apply_s3_2 = np.radians(m_ref_deg)
     if mode_6t:
         m_apply_s3_2[:, 1] = m_apply_s3_2[:, 0]
-    for k in range(7):
-        if np.any(m_apply_s3_2[:, k] != 0.0):
-            R_aligned[:, k] = np.einsum("fij,fjk->fik", R_aligned[:, k], rot_y_mat(-m_apply_s3_2[:, k]))
+        M_s3_2[:, 1] = M_s3_2[:, 0]
+    # Incremental transform from L_base_p2 -> L_0 @ M_s3_2 for transporting u_hat_arr cleanly
+    dM_p2 = np.einsum("nkji,nkjl->nkil", dL_p2, M_s3_2)
+    for k in range(3):
+        R_aligned[:, k] = np.einsum("fij,fjk->fik", R_aligned[:, k], M_s3_2[:, k])
+    for k in (3, 4, 5, 6):
+        R_aligned[:, k] = np.einsum("fij,fjk->fik", R_al_p2_raw[:, k], M_s3_2[:, k])
     for ei, (_, p_e, c_e, _) in enumerate(EDGES):
-        if p_e < 7 and np.any(m_apply_s3_2[:, p_e] != 0.0):
-            u_hat_arr[:, ei, :3] = np.einsum("fij,fj->fi", rot_y_mat(m_apply_s3_2[:, p_e]), u_hat_arr[:, ei, :3])
-        if c_e < 7 and np.any(m_apply_s3_2[:, c_e] != 0.0):
-            u_hat_arr[:, ei, 3:] = np.einsum("fij,fj->fi", rot_y_mat(m_apply_s3_2[:, c_e]), u_hat_arr[:, ei, 3:])
-    if np.any(m_apply_s3_2[:, 2] != 0.0):
-        u_ch_arr = np.einsum("fij,fj->fi", rot_y_mat(m_apply_s3_2[:, 2]), u_ch_arr)
+        if p_e < 7:
+            u_hat_arr[:, ei, :3] = np.einsum("fji,fj->fi", dM_p2[:, p_e], u_hat_arr[:, ei, :3])
+        if c_e < 7:
+            u_hat_arr[:, ei, 3:] = np.einsum("fji,fj->fi", dM_p2[:, c_e], u_hat_arr[:, ei, 3:])
+    u_ch_arr = np.einsum("fji,fj->fi", dM_p2[:, 2], u_ch_arr)
     if mode_6t:
         R_aligned[:, 1] = R_aligned[:, 0]
 
@@ -7510,16 +7549,15 @@ def reconstruct_reference(
         d_eff_out=arm_deff_2,
     )
 
-    # Pass 2 Stage 5: Re-solve continuous attachments, torso tilts, and body yaw refinements
-    # on original L_0 gauge (zero double-counting of torso tilt prior!) with w_dcs_1 weights.
+    # Pass 2 Stage 5: Re-solve continuous attachments and body yaw refinements
+    # on original L_0 gauge with Pass 2 full 3D M_mount_2 and w_dcs_1 weights.
     m_apply_rad = m_apply_s3_2.copy()
-    for k in (3, 4, 5, 6):
-        m_apply_rad[:, k] -= knee_twist_rad_1[:, k]
+    M_mount_2 = M_s3_2.copy()
     m_ref_deg = np.degrees(m_apply_rad)
-    # Sync R_aligned[:, :7] to exact pre-Stage-5-tilt gauge Ry(yaw_drift_deg) @ R_meas_0 @ Ry(-m_apply_rad)
+    # Sync R_aligned[:, :7] to exact pre-Stage-5 gauge Ry(yaw_drift_deg) @ R_meas_0 @ M_mount_2
     R_yaw_body = rot_y_mat(np.radians(yaw_drift_deg[:, :7]))
     R_aligned[:, :7] = np.einsum(
-        "nkij,nkjm,nkml->nkil", R_yaw_body, sess["R_meas_0"][:, :7], rot_y_mat(-m_apply_rad[:, :7])
+        "nkij,nkjm,nkml->nkil", R_yaw_body, sess["R_meas_0"][:, :7], M_mount_2[:, :7]
     )
     if mode_6t:
         R_aligned[:, 1] = R_aligned[:, 0]
@@ -7540,6 +7578,7 @@ def reconstruct_reference(
         detect_changes=detect_strap_shifts,
         frame_weights=w_dcs_1,
         pcb_to_prox=pcb_to_prox_2,
+        M_mount=M_mount_2,
     )
 
     # Pass 2 Stage 6: Residual knee axial twist check (Pass 1's twists are already in m_apply_rad)

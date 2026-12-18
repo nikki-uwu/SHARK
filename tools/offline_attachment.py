@@ -140,7 +140,7 @@ def _field_layout(present):
     return layout, d
 
 
-def _collect(sess, spans, yaw, mount_angle, events, frame_weights=None):
+def _collect(sess, spans, yaw, mount_angle, events, frame_weights=None, M_mount=None):
     """Downsample already anti-aliased native derivatives within each span."""
     out = []
     t = sess["t"]
@@ -156,7 +156,7 @@ def _collect(sess, spans, yaw, mount_angle, events, frame_weights=None):
         mount = sess["L_mount"][idx]
         K = R @ prep["k_f"][local] @ mount.transpose(0, 1, 3, 2)
         acc = (R @ prep["a_f"][local, :, :, None])[..., 0]
-        L = mount @ rot_y_mat(-mount_angle[idx])
+        L = (mount @ M_mount[idx]) if M_mount is not None else (mount @ rot_y_mat(-mount_angle[idx]))
         fresh = sess["fresh_raw"][idx].copy() & ~sess["bad_global"][idx, None]
         for event in events:
             k = NAMES.index(event["tracker"])
@@ -624,6 +624,7 @@ def recover_attachments(
     frame_weights=None,
     pcb_to_prox=None,
     fit_torso_tilt=False,
+    M_mount=None,
 ):
     """Fit latent board positions, heading refinements, and local torso tilt.
     Updates native arrays used by downstream FK and acceleration passes.
@@ -643,7 +644,9 @@ def recover_attachments(
     layout, d = _field_layout(body_present)
     arm_slots = [k for k in (7, 8) if sess["slot_present"][k]]
     anchors, nominal = _anatomy(sess["bo"])
-    final_local = sess["L_mount"] @ rot_y_mat(-m_apply)
+    final_local = (
+        (sess["L_mount"] @ M_mount) if M_mount is not None else (sess["L_mount"] @ rot_y_mat(-m_apply))
+    )
     if pcb_to_prox is not None:
         pcb_to_prox[:] = np.nan
     diagnostics = dict(
@@ -655,7 +658,7 @@ def recover_attachments(
     )
     if not layout and not arm_slots:
         return diagnostics, final_local
-    samples = _collect(sess, spans, yaw_deg, m_apply, events, frame_weights=frame_weights)
+    samples = _collect(sess, spans, yaw_deg, m_apply, events, frame_weights=frame_weights, M_mount=M_mount)
     # Software resets (including proportion/mounting/full/yaw) do not physically
     # move straps or change the single fixed offline skeleton; keep one continuous
     # physical trajectory over [0, len(t)).
@@ -685,7 +688,11 @@ def recover_attachments(
             prior = np.zeros((n, d))
             walk = np.zeros(d)
             for k, cols in layout.items():
-                base = sess["L_mount"][picks, k] @ rot_y_mat(-m_apply[picks, k])
+                base = (
+                    (sess["L_mount"][picks, k] @ M_mount[picks, k])
+                    if M_mount is not None
+                    else (sess["L_mount"][picks, k] @ rot_y_mat(-m_apply[picks, k]))
+                )
                 center[:, cols[:3]] = base @ nominal[k]
                 ii, kk, _, _, fresh, dt = epoch_samples[:6]
                 fw_ep = epoch_samples[7][:, k] if len(epoch_samples) == 8 else 1.0
@@ -821,7 +828,11 @@ def recover_attachments(
             ch_axial = _split_mount(charts[2], L_e[:, 2])[1] if 2 in charts else None
             for k_arm in arm_slots:
                 e_arm = 6 if k_arm == 7 else 7
-                base_a = sess["L_mount"][picks, k_arm] @ rot_y_mat(-m_apply[picks, k_arm])
+                base_a = (
+                    (sess["L_mount"][picks, k_arm] @ M_mount[picks, k_arm])
+                    if M_mount is not None
+                    else (sess["L_mount"][picks, k_arm] @ rot_y_mat(-m_apply[picks, k_arm]))
+                )
                 center_a = base_a @ nominal[k_arm]
                 fw_a = fw_e[:, k_arm] if fw_e is not None else 1.0
                 excite_a = dt_e * fw_a * fresh_e[:, k_arm] * np.linalg.norm(K_e[:, k_arm], axis=(1, 2)) ** 2

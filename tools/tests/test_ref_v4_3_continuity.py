@@ -198,7 +198,7 @@ def test_full_3d_software_reset_invariance_and_strip_equivalence() -> None:
         sess_rst = opr.load_calibrated_session("synthetic_resets.slimebin")
     ref_rst = opr.reconstruct_reference(sess_rst, detect_strap_shifts=False, verbose=False, attachment_events=[])
 
-    assert ref_rst["ref_algo_version"] == "ref_v4_4"
+    assert ref_rst["ref_algo_version"] == opr.REF_ALGO_VERSION
     assert float(ref_rst["max_bone_stretch_mm"]) < 1e-6
     assert np.all(np.isfinite(ref_rst["R_imu_ref"]))
     assert np.all(np.isfinite(ref_rst["L_mount_ref"]))
@@ -937,7 +937,7 @@ def test_compare_and_spike_gate_nan_safe_single_and_all_nan_bone_columns() -> No
 def test_ref_cache_lookup_user1_user2_subdir_resolution_on_ref_v4_3(tmp_path: Path) -> None:
     """ref_cache_lookup resolves user1/user2 cache subdirs on current ref version across mtime_ns jitter."""
     cur_hash = opr.compute_ref_algo_hash()
-    assert opr.REF_ALGO_VERSION == "ref_v4_4"
+    assert opr.REF_ALGO_VERSION == "ref_v5"
 
     for uid, stem in (("user1", "user1_2026-12-02_060210-03"), ("user2", "user2_2026-12-01_235908")):
         bin_p = tmp_path / "sessions_users" / uid / f"{stem}.slimebin"

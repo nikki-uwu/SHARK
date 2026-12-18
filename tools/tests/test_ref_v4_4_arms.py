@@ -311,8 +311,8 @@ def _write_minimal_ref_npz(ref_path: Path, bin_path: Path, algo_ver: str, algo_h
 
 
 def test_ref_v4_4_version_hash_crlf_sensitivity_and_cache_lookup(tmp_path: Path) -> None:
-    """REF_ALGO_VERSION == ref_v4_4, hash is CRLF-safe, tracks arm_hmm_v4_4.py, and distinct from ref_v4_3."""
-    assert opr.REF_ALGO_VERSION == "ref_v4_4"
+    """REF_ALGO_VERSION == ref_v5, hash is CRLF-safe, tracks arm_hmm_v4_4.py, and distinct from ref_v4_3."""
+    assert opr.REF_ALGO_VERSION == "ref_v5"
     assert "arm_hmm_v4_4.py" in opr._REF_HASH_SOURCE_FILES
     h_cur = opr.compute_ref_algo_hash()
     assert len(h_cur) == 64 and all(c in "0123456789abcdef" for c in h_cur)
@@ -349,9 +349,9 @@ def test_ref_v4_4_version_hash_crlf_sensitivity_and_cache_lookup(tmp_path: Path)
     _write_minimal_ref_npz(v43_fake, bin_p, "ref_v4_3", "224af55e7e3f" + "0" * 52)
     assert rcl.resolve_existing_reference_cache_path(bin_p, cache_dir) is None
 
-    v44_file = cache_dir / "ref_v4_4" / h_cur / "bbbbbbbbbbbbbbbbbbbb" / (bin_p.stem + ".ref.npz")
-    _write_minimal_ref_npz(v44_file, bin_p, "ref_v4_4", h_cur)
-    assert rcl.resolve_existing_reference_cache_path(bin_p, cache_dir) == v44_file
+    cur_file = cache_dir / opr.REF_ALGO_VERSION / h_cur / "bbbbbbbbbbbbbbbbbbbb" / (bin_p.stem + ".ref.npz")
+    _write_minimal_ref_npz(cur_file, bin_p, opr.REF_ALGO_VERSION, h_cur)
+    assert rcl.resolve_existing_reference_cache_path(bin_p, cache_dir) == cur_file
 
 
 def test_v44_elbow_accel_yaw_recovery_independent_of_chest_heading() -> None:

@@ -119,8 +119,8 @@ def test_source_hash_lf_crlf_cr_parity_and_invalidation(tmp_path: Path) -> None:
 
 
 def test_compute_ref_algo_hash_deterministic_distinct_and_lookup_resolves_v4_2(tmp_path: Path) -> None:
-    """ref_v4_4 hash is deterministic, distinct from 3e948006, and resolved by ref_cache_lookup."""
-    assert opr.REF_ALGO_VERSION == "ref_v4_4"
+    """Current ref_algo hash is deterministic, distinct from 3e948006, and resolved by ref_cache_lookup."""
+    assert opr.REF_ALGO_VERSION == "ref_v5"
     h1 = opr.compute_ref_algo_hash()
     assert h1 == opr.compute_ref_algo_hash() == opr._source_hash()
     assert len(h1) == 64 and all(c in "0123456789abcdef" for c in h1)
@@ -129,15 +129,15 @@ def test_compute_ref_algo_hash_deterministic_distinct_and_lookup_resolves_v4_2(t
     bin_p = _write_slimebin(tmp_path / "rec_2026-12-09_000001.slimebin")
     cache_dir = tmp_path / "ref_cache"
     exp = opr.reference_cache_path(bin_p, cache_dir)
-    assert exp.parent.parent.name == h1 and exp.parent.parent.parent.name == "ref_v4_4"
+    assert exp.parent.parent.name == h1 and exp.parent.parent.parent.name == opr.REF_ALGO_VERSION
 
     legacy = cache_dir / "ref_v4_1" / _LEGACY_V4_1_HASH / "aaaaaaaaaaaaaaaaaaaa" / (bin_p.stem + ".ref.npz")
     _write_ref_npz(legacy, bin_p, algo_ver="ref_v4_1", algo_hash=_LEGACY_V4_1_HASH)
     assert rcl.resolve_existing_reference_cache_path(bin_p, cache_dir) is None
 
-    v44 = cache_dir / "ref_v4_4" / h1 / "bbbbbbbbbbbbbbbbbbbb" / (bin_p.stem + ".ref.npz")
-    _write_ref_npz(v44, bin_p, algo_ver="ref_v4_4", algo_hash=h1)
-    assert rcl.resolve_existing_reference_cache_path(bin_p, cache_dir) == v44
+    cur_ref = cache_dir / opr.REF_ALGO_VERSION / h1 / "bbbbbbbbbbbbbbbbbbbb" / (bin_p.stem + ".ref.npz")
+    _write_ref_npz(cur_ref, bin_p, algo_ver=opr.REF_ALGO_VERSION, algo_hash=h1)
+    assert rcl.resolve_existing_reference_cache_path(bin_p, cache_dir) == cur_ref
 
 
 def test_pchip_pause_gap_no_overshoot_monotonicity_and_posture_mask() -> None:
