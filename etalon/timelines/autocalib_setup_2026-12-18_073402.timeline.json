@@ -1,0 +1,96 @@
+{
+  "schema_version": 2,
+  "recording": "autocalib_setup_2026-12-18_073402.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "cohort": "next_gen_v1",
+  "tags": [
+    "next_gen_v1",
+    "proportions_good",
+    "mounting_cal",
+    "high_quality_walk"
+  ],
+  "n_frames": 16304,
+  "duration_s": 99.796,
+  "effective_hz": 163.364,
+  "dropped_frames": 0,
+  "server_version": "cc095cd68",
+  "resets": [],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "hardware_profile": {
+    "imuChip": "ICM45686",
+    "connection": "HID",
+    "hmdModel": "Quest Pro",
+    "osFamily": "Windows",
+    "filterType": "none",
+    "filterAmount": 0.0,
+    "physicalPlacement": {
+      "HIP_WAIST_spacing": "HIP and WAIST trackers worn close together (~2.5-5 cm apart)",
+      "reportedEyeHeightCm": 161.0
+    }
+  },
+  "notes": "Next-Gen v1 First-Time Setup calibration #1 on alpha/v2 cc095cd68 (9T HID ICM45686 + Quest Pro controllers, filtering OFF, 0 drops, 0 freezes). Solved eyeHeight=159.08 cm replay / 159.72 cm live (sub-5 cm low Quest Pro Guardian floor: rawFloor=+6.66 cm, yFloor=+2.99 cm), 9/9 mounts solved, armsSolved=true. Exposed 3 pre-existing calibration/UI bugs: L_SH makeVisual() 180-deg inner-ankle visual flip (ux=-0.66 cm), FirstTimeSetup torso-vs-leg yaw decoupling (+6.5 deg HIP-left vs legs-right), and HIP-vs-WAIST +5 cm visual depth mismatch.",
+  "artifact_windows": [],
+  "ground_truth_windows": [
+    {
+      "id": "G01_ftsetup_proportions_and_mounting",
+      "t0_s": 0.0,
+      "t1_s": 99.796,
+      "kind": "calib_first_time_setup",
+      "slots": "all",
+      "notes": "Full 9T + Quest Pro First-Time Setup capture #1 (eyeHeight=159.08/159.72 cm, UL=41.52 cm, LL=48.97 cm, armsSolved=true, 9/9 mounts, 0 polarity flips, 0 swaps)."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S01_initial_stand",
+      "t0_s": 0.0,
+      "t1_s": 5.0,
+      "label": "setup_stand_calm",
+      "notes": "Initial quiet standing stance (hmdY 1.63-1.64 m, spd 0.01 m/s)."
+    },
+    {
+      "id": "S02_head_nods_turns",
+      "t0_s": 5.0,
+      "t1_s": 25.0,
+      "label": "head_neck_turns_and_nods",
+      "notes": "Standing head nods and yaw turns (standRefIdx landed at 6.69 s during head turn)."
+    },
+    {
+      "id": "S03_squats_and_floor_touch",
+      "t0_s": 25.0,
+      "t1_s": 45.0,
+      "label": "setup_deep_squat_floor_touch",
+      "notes": "Deep squats (hmdY min 0.84 m) with bilateral controller floor touches (lhY/rhY 0.03-0.04 m at 30-35 s)."
+    },
+    {
+      "id": "S04_hip_shifts",
+      "t0_s": 45.0,
+      "t1_s": 55.0,
+      "label": "torso_hip_shifts",
+      "notes": "Standing hip shifts and pelvic sway (hmdY 1.60-1.64 m)."
+    },
+    {
+      "id": "S05_arm_sweeps_bends",
+      "t0_s": 55.0,
+      "t1_s": 75.0,
+      "label": "arm_sweeps_standing",
+      "notes": "Standing bilateral arm raises, sweeps, and bent-elbow curls (lhY/rhY up to 1.67 m)."
+    },
+    {
+      "id": "S06_walk_loops",
+      "t0_s": 75.0,
+      "t1_s": 95.0,
+      "label": "setup_walk_loops",
+      "notes": "Brisk room walking loops (spd 0.47-0.62 m/s, max 1.18 m/s)."
+    },
+    {
+      "id": "S07_final_stand_stop",
+      "t0_s": 95.0,
+      "t1_s": 99.796,
+      "label": "setup_stop_ui",
+      "notes": "Final standing stance to stop First-Time Setup (hmdY 1.63-1.64 m)."
+    }
+  ]
+}

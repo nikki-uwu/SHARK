@@ -1,0 +1,182 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-12-18_083107.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "cohort": "next_gen_v1",
+  "tags": [
+    "next_gen_v1",
+    "high_quality_walk",
+    "controller_proximity"
+  ],
+  "n_frames": 59113,
+  "duration_s": 363.671,
+  "effective_hz": 162.543,
+  "dropped_frames": 0,
+  "server_version": "cc095cd68",
+  "resets": [],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "hardware_profile": {
+    "imuChip": "ICM45686",
+    "connection": "HID",
+    "hmdModel": "Quest Pro",
+    "osFamily": "Windows",
+    "filterType": "none",
+    "filterAmount": 0.0,
+    "physicalPlacement": {
+      "HIP_WAIST_spacing": "HIP and WAIST trackers worn close together (~2.5-5 cm apart)",
+      "reportedEyeHeightCm": 161.0
+    }
+  },
+  "notes": "Next-Gen v1 live 6:03 VR forensics capture on alpha/v2 cc095cd68 recorded 36.5 min after autocalib_mounting_2026-12-18_075400 with zero resets (42.5 min total zero-reset run). Raw IMUs carried massive accumulated drift (WAIST +54..+62 deg, CHEST -19..-25 deg, HIP +15 deg, R_TH +11..+18 deg, R_SH +16..+19 deg), which live SHARK world-Y heading already cancelled (LIVE_VR post_pos within 0.02-0.89 cm of Eq0_SHARK). Two root causes produced Nikki's live SlimeVR 3D skeleton symptoms: (1) knock-kneed X-legs (KNEE_W 17.1-18.6 cm vs HIP_W 25.9 cm, R_TH +8.2..+11.6 deg inward) caused by 075400 baking a -9 deg non-yaw roll offset into R_TH mountRotFix after the 07:52:40 R_TH strap slip (also inherited by ref_v4_4 leg roll), and (2) chest/waist/hip tracker boxes turned sideways (chest onto right boob) via OME local-Y mHat (0.00 cm invisible in post_pos, persisted 7x after 07:54) stuck through walking by OME Slew-Starvation Lock-In (OnlineMountingEstimator.kt:1397-1448) and evalLegZonesB starvation. Includes direct 6-DoF VR controller-on-knee GT for right knee (1:20-1:44) and left knee (2:00-2:15), standing check (2:25), recovery walk (2:35-5:00), and end vertical stand + deep ski squat + straight walk (5:00-5:40).",
+  "linked_pair": {
+    "relationship": "auto_mount_then_live_followup",
+    "role": "live_followup_after_apply",
+    "partner_recording": "autocalib_mounting_2026-12-18_075400.slimebin",
+    "partner_recording_id": "autocalib_mounting_2026-12-18_075400",
+    "self_start_utc": "2026-12-18T07:31:07.310Z",
+    "self_end_utc": "2026-12-18T07:37:10.981Z",
+    "partner_start_utc": "2026-12-18T06:54:00.147Z",
+    "partner_end_utc": "2026-12-18T06:54:36.043Z",
+    "gap_s": 2191.267,
+    "gap_direction": "self_follows_partner",
+    "resets_in_gap": "auto_mount_solve_and_apply_only",
+    "notes": "Live 6:03 VR capture started 36.5 min after autocalib_mounting_2026-12-18_075400 applied with zero resets in between."
+  },
+  "artifact_windows": [
+    {
+      "id": "A01_minor_rf_stale",
+      "t0_s": 143.21,
+      "t1_s": 324.92,
+      "slots": [
+        "R_TH",
+        "R_UA"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "Isolated brief RF age > 100 ms bursts with zero disconnects or drops: R_TH [143.21..143.24 s, max 131.0 ms], R_UA [307.86..308.13 s, max 367.7 ms; 324.87..324.92 s, max 156.0 ms]."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "G01_right_controller_on_right_knee",
+      "t0_s": 80.0,
+      "t1_s": 104.0,
+      "kind": "controller_on_knee_gt",
+      "slots": [
+        "R_TH",
+        "R_SH",
+        "HIP"
+      ],
+      "notes": "Right 6-DoF VR controller placed directly on top of right knee, lifted (85.0-103.5 s, tilt >= 70 deg), swept side-to-side (73.9 deg arc), lowered, and repeated. LIVE_VR R_KNEE -2.0 cm / -2.8 deg vs controller (Stock +13.6 cm / +18.9 deg INWARD)."
+    },
+    {
+      "id": "G02_left_controller_on_left_knee",
+      "t0_s": 120.0,
+      "t1_s": 135.0,
+      "kind": "controller_on_knee_gt",
+      "slots": [
+        "L_TH",
+        "L_SH",
+        "HIP"
+      ],
+      "notes": "Left 6-DoF VR controller placed directly on top of left knee, lifted (120.5-130.5 s, tilt >= 70 deg), swept side-to-side (81.0 deg arc). LIVE_VR / Eq0 / ref_v4_4 agree within ~1 deg (Stock +15.2 deg extra error)."
+    },
+    {
+      "id": "G03_standing_chest_waist_hip_and_xleg_check",
+      "t0_s": 144.0,
+      "t1_s": 152.0,
+      "kind": "standing_alignment_check",
+      "slots": "all",
+      "notes": "Standing check (~2:25): SlimeVR 3D skeleton showed knock-kneed X-legs (KNEE_W 18.6 cm vs HIP_W 25.9 cm, R_TH +8.4 deg inward from 075400 baked roll) and chest/waist/hip tracker boxes turned different ways (OME local-Y mHat, 0.00 cm invisible in post_pos; R_FOOT +0.00 deg, L_FOOT -0.02 deg in pre_pos)."
+    },
+    {
+      "id": "G04_end_standing_squat_and_straight_walk",
+      "t0_s": 300.0,
+      "t1_s": 340.0,
+      "kind": "straight_walk_and_squat_gt",
+      "slots": "all",
+      "notes": "End verification block: vertical standing check (303-321 s, KNEE_W 17.1-17.4 cm, R_TH +8.7..+9.4 deg inward), deep ski-pose squat (323.0-327.5 s, L->R arms normal -36.40 deg), and straight forward (330.7-334.0 s, 1.97 m) + straight backward (334.8-338.0 s, 2.04 m) walk (-34.35 deg PCA, aniso 493.5)."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0001",
+      "t0_s": 0.0,
+      "t1_s": 80.0,
+      "label": "standing_initial_inward_knee_check",
+      "notes": "Initial standing, brief turns, and inward-knee check (0:00-1:20). KNEE_W 17.8 cm (28-34 s) with R_TH +8.2 deg inward; OME persisted at t=23 s."
+    },
+    {
+      "id": "S0002",
+      "t0_s": 80.0,
+      "t1_s": 104.0,
+      "label": "controller_on_right_knee_test",
+      "notes": "Direct 6-DoF GT (1:20-1:44): Right VR controller held on top of right knee while lifting, sweeping side-to-side (73.9 deg arc), lowering, and repeating."
+    },
+    {
+      "id": "S0003",
+      "t0_s": 104.0,
+      "t1_s": 120.0,
+      "label": "standing_between_knee_tests",
+      "notes": "Transition standing between right-knee and left-knee controller tests (1:44-2:00)."
+    },
+    {
+      "id": "S0004",
+      "t0_s": 120.0,
+      "t1_s": 135.0,
+      "label": "controller_on_left_knee_test",
+      "notes": "Direct 6-DoF GT (2:00-2:15): Left VR controller held on top of left knee while lifting and sweeping side-to-side (81.0 deg arc). Left knee looked noticeably better than right knee."
+    },
+    {
+      "id": "S0005",
+      "t0_s": 135.0,
+      "t1_s": 144.0,
+      "label": "standing_pre_225_transition",
+      "notes": "Settling into upright standing check (2:15-2:24; brief 5-frame R_TH RF blip 131 ms at 143.2 s)."
+    },
+    {
+      "id": "S0006",
+      "t0_s": 144.0,
+      "t1_s": 155.0,
+      "label": "standing_check_torso_and_xlegs",
+      "notes": "Upright standing check (2:25-2:35): SlimeVR 3D skeleton showed chest box onto right boob, waist/hip turned different ways, and knock-kneed X-legs (KNEE_W 18.6 cm, R_TH +8.4 deg inward)."
+    },
+    {
+      "id": "S0007",
+      "t0_s": 155.0,
+      "t1_s": 300.0,
+      "label": "walking_recovery_attempt",
+      "notes": "2.5-min continuous room walking with turns (2:35-5:00) trying to recover SHARK heading/mounting; OME persisted 3x mid-walk (232, 250, 276 s) but accepted 0 ticks on R_TH/R_SH during 180-280 s."
+    },
+    {
+      "id": "S0008",
+      "t0_s": 300.0,
+      "t1_s": 321.5,
+      "label": "standing_vertical_tpose_check",
+      "notes": "Vertical standing check with legs straight relative to hip joints (5:00-5:21; KNEE_W 17.1-17.4 cm, R_TH +8.7..+9.4 deg inward; rightward glance 316-319 s)."
+    },
+    {
+      "id": "S0009",
+      "t0_s": 321.5,
+      "t1_s": 330.0,
+      "label": "ski_pose_deep_squat_check",
+      "notes": "Deep ski-pose squat verification (5:21-5:30, hmdY ~1.0 m, L->R arms normal -36.40 deg; OME persisted at 324 s)."
+    },
+    {
+      "id": "S0010",
+      "t0_s": 330.0,
+      "t1_s": 340.0,
+      "label": "walking_straight_fwd_bwd_gt",
+      "notes": "Straight forward (330.7-334.0 s, 1.97 m) and straight backward (334.8-338.0 s, 2.04 m) walk along -34.35 deg travel line (aniso 493.5)."
+    },
+    {
+      "id": "S0011",
+      "t0_s": 340.0,
+      "t1_s": 363.671,
+      "label": "standing_end_stop_ui",
+      "notes": "Final standing (344-346 s KNEE_W 15.5 cm, R_TH +11.6 deg inward) and turning to stop recording (5:40-6:03)."
+    }
+  ]
+}

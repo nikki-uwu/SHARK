@@ -1,0 +1,102 @@
+{
+  "schema_version": 2,
+  "recording": "autocalib_mounting_2026-12-18_075400.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "cohort": "next_gen_v1",
+  "tags": [
+    "next_gen_v1",
+    "mounting_cal",
+    "high_quality_walk"
+  ],
+  "n_frames": 5835,
+  "duration_s": 35.895,
+  "effective_hz": 162.528,
+  "dropped_frames": 0,
+  "server_version": "cc095cd68",
+  "resets": [],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "hardware_profile": {
+    "imuChip": "ICM45686",
+    "connection": "HID",
+    "hmdModel": "Quest Pro",
+    "osFamily": "Windows",
+    "filterType": "none",
+    "filterAmount": 0.0,
+    "physicalPlacement": {
+      "HIP_WAIST_spacing": "HIP and WAIST trackers worn close together (~2.5-5 cm apart)",
+      "reportedEyeHeightCm": 161.0
+    }
+  },
+  "notes": "Next-Gen v1 Continuous Auto-Mount capture on alpha/v2 cc095cd68 (fixedBoneLengths=true, 0 drops, 0 freezes) applied 36.5 min before rec_2026-12-18_083107. Immediately aligned HIP straight (-0.1 deg, HIP-avgLegs=+1.1 deg, armsSolved=true). Recorded 80 s after an OTPE HIP->R_TH strap-slip warning (07:52:40, du=12.5 cm): during 075400, R_TH raw PCB gravity was tilted 9.4 deg vs 074619 (+8.0..+8.6 deg outward roll), which 075400 baked into R_TH mountRotFix - causing the -8.6..-12.4 deg inward knock-knee roll later seen in 083107 once R_TH raw gravity returned 11.3 deg.",
+  "linked_pair": {
+    "relationship": "auto_mount_then_live_followup",
+    "role": "auto_mount_calibration",
+    "partner_recording": "rec_2026-12-18_083107.slimebin",
+    "partner_recording_id": "rec_2026-12-18_083107",
+    "self_start_utc": "2026-12-18T06:54:00.147Z",
+    "self_end_utc": "2026-12-18T06:54:36.043Z",
+    "partner_start_utc": "2026-12-18T07:31:07.310Z",
+    "partner_end_utc": "2026-12-18T07:37:10.981Z",
+    "gap_s": 2191.267,
+    "gap_direction": "partner_follows_self",
+    "resets_in_gap": "auto_mount_solve_and_apply_only",
+    "notes": "Last mounting/yaw reset before rec_2026-12-18_083107 (36.5 min zero-reset live VR wear in between; 78 s pause at 08:02:46-08:04:04 and 2 OME persists at 08:09:08/08:09:13)."
+  },
+  "artifact_windows": [],
+  "ground_truth_windows": [
+    {
+      "id": "G01_continuous_auto_mount",
+      "t0_s": 0.0,
+      "t1_s": 35.895,
+      "kind": "calib_continuous_mount",
+      "slots": "all",
+      "notes": "Continuous Auto-Mount capture (2 deep ski-squats + arm bends + brisk room walk; HIP=-0.1 deg, armsSolved=true, R_TH tilted +8.5 deg outward during capture following 07:52:40 slip)."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S01_initial_stand",
+      "t0_s": 0.0,
+      "t1_s": 3.0,
+      "label": "mount_stand_calm",
+      "notes": "Initial quiet standing stance (hmdY 1.63-1.64 m, R_TH raw roll +8.6 deg outward)."
+    },
+    {
+      "id": "S02_ski_squat1",
+      "t0_s": 3.0,
+      "t1_s": 10.5,
+      "label": "mount_ski_squat",
+      "notes": "Ski-pose squat #1 (hmdY min 1.00 m)."
+    },
+    {
+      "id": "S03_ski_squat2",
+      "t0_s": 10.5,
+      "t1_s": 17.5,
+      "label": "mount_ski_squat",
+      "notes": "Brief stand and ski-pose squat #2 (hmdY min 0.97 m)."
+    },
+    {
+      "id": "S04_arm_bends",
+      "t0_s": 17.5,
+      "t1_s": 22.5,
+      "label": "arm_elbow_bends",
+      "notes": "Standing bilateral bent-elbow arm sweeps (lhY/rhY up to 1.44 m)."
+    },
+    {
+      "id": "S05_walk_loops",
+      "t0_s": 22.5,
+      "t1_s": 33.5,
+      "label": "mount_walk_loops",
+      "notes": "Brisk room walking loops (spd 0.45-0.65 m/s, max 1.13 m/s)."
+    },
+    {
+      "id": "S06_final_stand_stop",
+      "t0_s": 33.5,
+      "t1_s": 35.895,
+      "label": "mount_stop_ui",
+      "notes": "Final standing stance to stop Auto-Mount (hmdY 1.64 m)."
+    }
+  ]
+}

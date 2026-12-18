@@ -1461,6 +1461,7 @@ public final class EtalonReplayRunner {
         if (calibratedMountingMode && !sharkOff) {
             ah.setCalibratedMountingMode(true);
             bgRef.setCalibratedMountingMode(true);
+            onlineMounting.setCalibratedMountingMode(true);
         }
         if (sharkOff) {
             IkHeadingConfig offCfg = new IkHeadingConfig();
@@ -1828,6 +1829,11 @@ public final class EtalonReplayRunner {
                             postureState.onPauseOrRecenter();
                             polMon.onFullReset();
                             if ("full".equalsIgnoreCase(rType) || "mounting".equalsIgnoreCase(rType)) {
+                                ah.setCalibratedMountingMode(false);
+                                if (bgRefEnabled) {
+                                    bgRef.setCalibratedMountingMode(false);
+                                }
+                                onlineMounting.setCalibratedMountingMode(false);
                                 sharedRing.onFullOrMountingReset();
                                 strap.onMountingOrFullReset(skel);
                                 if ("full".equalsIgnoreCase(rType)) {

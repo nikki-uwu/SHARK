@@ -566,6 +566,7 @@ public final class RefSeededReplayRunner {
         //    calLocked=true (0.0 baseline post-reset), elapsed past cal window.
         ah.clearBackgroundDelta();
         ah.setCalibratedMountingMode(true);
+        onlineMounting.setCalibratedMountingMode(true);
         if (bgRef != null) {
             bgRef.setCalibratedMountingMode(true);
             int calArmMask = 0;
@@ -1139,6 +1140,10 @@ public final class RefSeededReplayRunner {
                             postureState.onPauseOrRecenter();
                             polMon.onFullReset();
                             if ("full".equalsIgnoreCase(rType) || "mounting".equalsIgnoreCase(rType)) {
+                                // Keep ah/bgRef calibratedMountingMode(true) across mid-session resets:
+                                // loadResetTypes() reads only type (not source), so SHARK Auto-Mount applies
+                                // cannot be separated from manual resets, and Eq0 evaluates post-reset heading
+                                // without uncalibrated 60s b_0 re-learning; unlock onlineMounting (no re-seed).
                                 sharedRing.onFullOrMountingReset();
                                 strap.onMountingOrFullReset(skel);
                                 if ("full".equalsIgnoreCase(rType)) {
@@ -1157,6 +1162,7 @@ public final class RefSeededReplayRunner {
                                     shiftDet.onMountingReset();
                                 }
                                 spine.reset();
+                                onlineMounting.setCalibratedMountingMode(false);
                                 onlineMounting.reset();
                                 if (bgRefEnabled) {
                                     bgRef.setOmYawCompRad7(-1, null);
