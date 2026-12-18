@@ -568,6 +568,12 @@ public final class RefSeededReplayRunner {
         ah.setCalibratedMountingMode(true);
         if (bgRef != null) {
             bgRef.setCalibratedMountingMode(true);
+            int calArmMask = 0;
+            if (!isSixTracker) {
+                if (skel.getLeftUpperArmTracker() != null) calArmMask |= 1;
+                if (skel.getRightUpperArmTracker() != null) calArmMask |= 2;
+            }
+            bgRef.setCalibratedArmContext(calArmMask, null);
         }
         ah.seedRefEqualizeState(yawDriftDeg, isUprightStart, HeadingActuator.CAL_WINDOW_MAX_S + 10.0);
         ah.refreshSnapshot();
@@ -1139,12 +1145,14 @@ public final class RefSeededReplayRunner {
                                     ah.onFullReset();
                                     if (bgRefEnabled) {
                                         bgRef.onFullReset();
+                                        bgRef.setCalibratedArmContext(0, null);
                                     }
                                     shiftDet.onFullReset();
                                 } else {
                                     ah.onMountingReset();
                                     if (bgRefEnabled) {
                                         bgRef.onMountingReset();
+                                        bgRef.setCalibratedArmContext(0, null);
                                     }
                                     shiftDet.onMountingReset();
                                 }
