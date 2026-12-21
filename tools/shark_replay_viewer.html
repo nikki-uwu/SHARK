@@ -1,11 +1,18 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SHARK Interactive Replay &amp; Divergence Viewer</title>
 <link rel="icon" href="data:,">
 <script type="importmap">{"imports":{"three":"/vendor/three.module.min.js"}}</script>
+<script>
+// Apply only an explicit preference, before the first paint and canvas draw.
+const VIEWER_THEME_KEY = "shark_viewer_theme";
+try {
+  if (localStorage.getItem(VIEWER_THEME_KEY) === "light") document.documentElement.dataset.theme = "light";
+} catch (_) { /* Storage is optional. */ }
+</script>
 <style>
 :root {
   --bg: #eef2f6;
@@ -25,6 +32,12 @@
   --ok-bg: #dcfce7;
   --ok-fg: #166534;
   --ok-bd: #22c55e;
+  --ref-fg: #38a0e8;
+  --shark-fg: #f26b21;
+  --stock-fg: #f59e0b;
+  --hud-muted: #94a3b8;
+  --hud-dim: #64748b;
+  --hud-absent: 0.35;
   --font-sans: "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-mono: "Cascadia Mono", Consolas, "Courier New", monospace;
 }
@@ -1523,9 +1536,9 @@ select.sel {
   grid-template-columns: repeat(3, minmax(96px, 1fr));
   gap: 2px 10px;
 }
-.hud-tag-ref { color: #38a0e8; font-weight: 700; }
-.hud-tag-on { color: #f26b21; font-weight: 700; }
-.hud-tag-stock { color: #f59e0b; font-weight: 700; }
+.hud-tag-ref { color: var(--ref-fg); font-weight: 700; }
+.hud-tag-on { color: var(--shark-fg); font-weight: 700; }
+.hud-tag-stock { color: var(--stock-fg); font-weight: 700; }
 .hud-tag-lk { color: #facc15; font-weight: 700; }
 .ah-badge {
   display: inline-block;
@@ -1601,6 +1614,271 @@ select.sel {
   font-size: 15px;
 }
 .quit-screen.show { display: flex; }
+
+/* Keep the theme control available even with the recording list collapsed. */
+.sb-title { margin-right: auto; }
+.btn.theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  flex: none;
+  width: 61px;
+}
+.theme-toggle svg { color: var(--accent); }
+.theme-toggle .sun, [data-theme="dark"] .theme-toggle .moon { display: none; }
+[data-theme="dark"] .theme-toggle .sun { display: inline; color: #ffd281; }
+.theme-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.sidebar.collapsed .sb-header {
+  height: auto;
+  padding: 7px 0;
+  flex-direction: column;
+}
+.sidebar.collapsed .theme-toggle { order: 1; width: 24px; height: 24px; padding: 0; }
+.sidebar.collapsed .theme-toggle span { display: none; }
+
+/* --- Dark workstation --- */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0e141d;
+  --panel: #101620;
+  --panel-alt: #192230;
+  --rail: #131b26;
+  --card: #1b2533;
+  --header: #202d3e;
+  --border: #35465b;
+  --border-soft: #283749;
+  --text: #e6edf6;
+  --text-muted: #adbed1;
+  --subtle: #9aafc7;
+  --control: #243245;
+  --control-border: #41556e;
+  --hover: #30425a;
+  --hover-border: #6985a4;
+  --accent: #79baff;
+  --accent-hover: #9accff;
+  --on-accent: #091829;
+  --selected: #1d3855;
+  --selected-fg: #c4e1ff;
+  --selected-bd: #4274a5;
+  --danger: #ff9a9f;
+  --danger-hover: #ffb9bd;
+  --danger-bg: #412028;
+  --danger-bd: #88404c;
+  --warn-bg: #3a2c17;
+  --warn-fg: #ffd180;
+  --warn-bd: #84622f;
+  --ok-bg: #14352e;
+  --ok-fg: #85e7ba;
+  --ok-bd: #2e7158;
+  --ref-fg: #68bfff;
+  --shark-fg: #ff914e;
+  --stock-fg: #ffbc50;
+  --hud-muted: var(--text-muted);
+  --hud-dim: var(--subtle);
+  --hud-absent: 0.75;
+  accent-color: var(--accent);
+  scrollbar-color: #50647c var(--rail);
+}
+[data-theme="dark"] ::selection { background: #275a8e; color: #fff; }
+[data-theme="dark"] :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+[data-theme="dark"] :is(.v3-seg-btn, .seg-mode-btn, .plots-tab):focus-visible {
+  outline-offset: -2px;
+}
+[data-theme="dark"] :is(.sb-search, select.sel, .modal-field textarea, .modal-field input) {
+  background: var(--panel);
+  border-color: var(--control-border);
+  color: var(--text);
+  caret-color: var(--accent);
+}
+[data-theme="dark"] ::placeholder { color: var(--subtle); opacity: 1; }
+[data-theme="dark"] :is(.sb-search, select.sel, .modal-field textarea):focus { border-color: var(--accent); }
+
+/* Primary actions, secondary controls and transport */
+[data-theme="dark"] :is(.btn, .src-pill, .insp-bone-pill, .insp-toggle, .v3-btn, .v3-chk) {
+  background: var(--control);
+  border-color: var(--control-border);
+  color: var(--text);
+}
+[data-theme="dark"] :is(.btn, .src-pill, .insp-bone-pill, .insp-toggle, .v3-btn, .v3-chk):hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--hover-border);
+}
+[data-theme="dark"] :is(.btn.primary, .src-pill.active, .seg-mode-btn.active, .v3-seg-btn.active) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+[data-theme="dark"] :is(.btn.primary, .src-pill.active, .seg-mode-btn.active, .v3-seg-btn.active):hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+[data-theme="dark"] .btn.danger {
+  background: var(--danger-bg);
+  border-color: var(--danger-bd);
+  color: var(--danger);
+}
+[data-theme="dark"] .btn.danger:hover:not(:disabled) {
+  background: #592a34;
+  color: var(--danger-hover);
+  border-color: var(--danger);
+}
+[data-theme="dark"] .btn.reset-btn { color: #d3baff; background: #30254c; border-color: #65518f; }
+[data-theme="dark"] .btn.reset-btn:hover:not(:disabled) { background: #443464; border-color: #b497f4; }
+[data-theme="dark"] :is(.btn.active-btn, .insp-bone-pill.active) {
+  background: var(--selected);
+  border-color: var(--accent);
+  color: var(--selected-fg);
+}
+[data-theme="dark"] :is(.btn.active-btn, .insp-bone-pill.active):hover:not(:disabled) {
+  background: #254767;
+  border-color: var(--accent-hover);
+}
+[data-theme="dark"] :is(.btn, .v3-seg-btn):disabled,
+[data-theme="dark"] .insp-bone-pill.absent { opacity: 0.62; }
+[data-theme="dark"] button:active:not(:disabled) { filter: brightness(0.9); }
+[data-theme="dark"] :is(.seg-jump-strip, .insp-plot-head, .legend-bar) { background: var(--panel-alt); }
+[data-theme="dark"] :is(.seg-mode-group, .seg-note-box, .time-readout, .overview-wrap) {
+  background: var(--panel);
+  color: var(--text);
+}
+[data-theme="dark"] :is(.seg-mode-btn, .seg-strip-title) { color: var(--text-muted); }
+[data-theme="dark"] .seg-mode-btn:hover:not(.active) { background: var(--hover); color: var(--text); }
+
+/* Recording rail and inspection cards */
+[data-theme="dark"] :is(.sidebar, .ann-panel, .cal-panel) { background: var(--rail); }
+[data-theme="dark"] :is(.sb-header, .rec-group-head, .cal-header) {
+  background: var(--header);
+  color: var(--text);
+}
+[data-theme="dark"] .cal-header:hover { background: var(--hover); }
+[data-theme="dark"] :is(.rec-item, .ann-item, .cal-bone-cell, .insp-metric-chip) {
+  background: var(--card);
+  border-color: var(--border-soft);
+}
+[data-theme="dark"] :is(.rec-item, .ann-item):hover {
+  background: var(--control);
+  border-color: var(--hover-border);
+}
+[data-theme="dark"] .rec-item.active {
+  background: var(--selected);
+  border-color: var(--accent);
+  box-shadow: inset 2px 0 var(--accent);
+}
+[data-theme="dark"] .rec-item.active .rec-name { color: #f5faff; }
+[data-theme="dark"] .rec-item.active :is(.rec-meta, .rec-slice) { color: var(--selected-fg); }
+[data-theme="dark"] :is(.cal-title, .cal-note, .cal-bone-cell span:last-child) { color: var(--text); }
+[data-theme="dark"] :is(.rec-slice, .cal-note b, .cal-chevron, .cal-bone-cell span:first-child, .ann-del) {
+  color: var(--text-muted);
+}
+[data-theme="dark"] :is(.rec-empty-hint, .cal-subhead, .insp-leg-style) { color: var(--subtle); }
+[data-theme="dark"] .ann-item .ann-del:hover { color: var(--danger); }
+[data-theme="dark"] :is(.cal-caveats, .insp-pill-delta.worse, .insp-metric-delta.worse) { color: var(--warn-fg); }
+[data-theme="dark"] :is(.insp-pill-delta.better, .insp-metric-delta.better) { color: var(--ok-fg); }
+[data-theme="dark"] :is(.badge-topo, .cal-head-badge) { background: #334459; color: #d6e5f6; }
+[data-theme="dark"] .badge-topo.t6 { background: #40335f; color: #decbff; }
+[data-theme="dark"] .badge-topo.t7 { background: #193f5a; color: #a4dfff; }
+[data-theme="dark"] .dot.ref-on { background: var(--ok-fg); }
+[data-theme="dark"] .dot.live-on { background: var(--accent); }
+[data-theme="dark"] :is(.dot.ref-off, .dot.live-off) { background: var(--rail); border: 1px solid #61748b; }
+
+/* Shared tag colors apply to filters, recording labels and segment jumps. */
+[data-theme="dark"] :is(.tg-motion, .tag-chip.tg-all, .cal-pill, .cal-mount-pill, .rec-ctx-pill) {
+  --tone: #d2deed;
+  background: var(--control); border-color: var(--control-border); color: var(--tone);
+}
+[data-theme="dark"] :is(.tg-good, .badge-ref.on, .cal-pill.st-good, .v3-avatar-pill.ready) {
+  --tone: var(--ok-fg);
+  background: var(--ok-bg); border-color: var(--ok-bd); color: var(--tone);
+}
+[data-theme="dark"] :is(.tg-bad, .cal-pill.st-failed, .activity-banner.error) {
+  --tone: var(--danger);
+  background: var(--danger-bg); border-color: var(--danger-bd); color: var(--tone);
+}
+[data-theme="dark"] :is(.tg-issue, .badge-ref.off, .cal-pill.st-mixed, .cal-pill.st-warn, .cal-mount-pill.big,
+    .status-pill.noref, .ignore-yaw-badge, .btn.ignore-yaw-active, .v3-avatar-pill.fallback) {
+  --tone: var(--warn-fg);
+  background: var(--warn-bg); border-color: var(--warn-bd); color: var(--tone);
+}
+[data-theme="dark"] .btn.ignore-yaw-active:hover:not(:disabled) { background: #4d3a1c; border-color: var(--warn-fg); }
+[data-theme="dark"] :is(.tg-mount, .cal-pill.st-pre) {
+  --tone: #83e3f3;
+  background: #103541; border-color: #286677; color: var(--tone);
+}
+[data-theme="dark"] :is(.tg-accel, .tau-note-pill) {
+  --tone: #ffabce;
+  background: #402138; border-color: #843e63; color: var(--tone);
+}
+[data-theme="dark"] :is(.tg-walk, .status-pill.busy, .job-banner, .activity-banner:not(.error), .insp-subtitle) {
+  --tone: var(--selected-fg);
+  background: var(--selected); border-color: var(--selected-bd); color: var(--tone);
+}
+[data-theme="dark"] .bg-jobs-pill { background: #2c2b51; border-color: #55528a; color: #c9c8ff; }
+[data-theme="dark"] .activity-dot { background: var(--accent); }
+[data-theme="dark"] .activity-banner.error .activity-dot { background: var(--danger); }
+[data-theme="dark"] :is(.tag-chip, .seg-pill).active {
+  background: var(--tone);
+  border-color: var(--tone);
+  color: var(--on-accent);
+  box-shadow: none;
+}
+[data-theme="dark"] :is(.tag-chip, .seg-pill):hover { filter: brightness(1.14); border-color: var(--tone); }
+[data-theme="dark"] :is(.tag-chip, .src-pill).empty:not(.active) { opacity: 0.68; }
+
+/* Plots, legends and reference inspector */
+[data-theme="dark"] :is(.plots-area, .err-panel, .hm-scroll, .insp-content, .insp-plots-wrap, .insp-plot-card) {
+  background: var(--panel);
+}
+[data-theme="dark"] .plots-tab:hover { background: var(--hover); }
+[data-theme="dark"] .plots-tab.active {
+  background: var(--panel);
+  border-bottom-color: var(--panel);
+  box-shadow: inset 0 2px var(--accent);
+}
+[data-theme="dark"] .leg-chip {
+  background: var(--control);
+  border-color: var(--control-border);
+}
+[data-theme="dark"] .leg-chip.off {
+  opacity: 1;
+  background: var(--rail);
+  border-color: var(--border-soft);
+  color: var(--subtle);
+  text-decoration-color: #778da7;
+}
+[data-theme="dark"] .leg-chip.off .leg-swatch { opacity: 0.58; }
+[data-theme="dark"] .leg-chip.absent { opacity: 0.65; }
+[data-theme="dark"] .leg-chip:hover:not(.absent) { background: var(--hover); border-color: var(--hover-border); }
+[data-theme="dark"] .insp-pill-stat { background: var(--panel); color: var(--text-muted); }
+[data-theme="dark"] .insp-bone-pill.active .insp-pill-stat { background: #142a40; color: var(--selected-fg); }
+[data-theme="dark"] .insp-banner { background: var(--rail); }
+[data-theme="dark"] .insp-banner-card { background: var(--card); box-shadow: 0 6px 24px #070d164d; }
+[data-theme="dark"] .insp-banner-card.loading { border-color: var(--selected-bd); }
+[data-theme="dark"] .insp-banner-meta { color: var(--text-muted); background: var(--panel); }
+
+/* Keep the viewport, controls and readouts on the same visual scale. */
+[data-theme="dark"] .v3-bar { background: var(--panel-alt); color: var(--text); border-color: var(--border); }
+[data-theme="dark"] .v3-sep { background: var(--border); }
+[data-theme="dark"] .v3-seg { background: var(--panel); border-color: var(--control-border); }
+[data-theme="dark"] .v3-seg-btn { color: var(--text-muted); border-color: var(--control-border); }
+[data-theme="dark"] .v3-seg-btn:hover:not(:disabled):not(.active) { background: var(--hover); color: var(--text); }
+[data-theme="dark"] .v3-slider { accent-color: var(--accent); }
+[data-theme="dark"] .v3-readout { color: var(--accent-hover); }
+[data-theme="dark"] .v3-avatar-pill:not(.ready):not(.fallback) {
+  background: var(--control); border-color: var(--control-border); color: var(--text-muted);
+}
+[data-theme="dark"] .hud-card { background: rgba(15, 22, 32, 0.9); color: var(--text); border-color: #39495e; }
+
+/* Overlays */
+[data-theme="dark"] .hover-tip {
+  color: #f0f6ff;
+  background: #203047;
+  box-shadow: 0 0 0 1px #5d7491, 0 4px 14px #0007;
+}
+[data-theme="dark"] .empty-overlay { background: rgba(16, 22, 32, 0.97); }
+[data-theme="dark"] .modal-backdrop { background: rgba(3, 7, 13, 0.72); }
+[data-theme="dark"] .modal-box { background: var(--card); border-color: var(--control-border); box-shadow: 0 14px 44px #0007; }
+[data-theme="dark"] .quit-screen { background: var(--panel); color: var(--text); }
 </style>
 </head>
 <body>
@@ -1609,6 +1887,16 @@ select.sel {
   <aside class="sidebar" id="sidebar">
     <div class="sb-header">
       <span class="sb-title">SHARK Replay Viewer</span>
+      <button type="button" class="btn sm theme-toggle" id="btnToggleTheme" title="Switch to light mode" aria-label="Switch to light mode">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path class="moon" d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/>
+          <g class="sun">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>
+          </g>
+        </svg>
+        <span>Light</span>
+      </button>
       <button class="btn sm" id="btnToggleSidebar" title="Collapse/Expand sidebar">&lt;</button>
     </div>
     <div class="sb-body">
@@ -1886,9 +2174,9 @@ select.sel {
         <button class="v3-btn" data-cam="reset">Reset</button>
         <span style="flex:1"></span>
         <label class="v3-chk"><input type="checkbox" id="chkFollowHips" checked>Follow Hips</label>
-        <label class="v3-chk" id="lblShowRef" style="color:#38a0e8;"><input type="checkbox" id="chkShowRef" checked>Ref</label>
-        <label class="v3-chk" style="color:#f26b21;"><input type="checkbox" id="chkShowOn" checked>SHARK</label>
-        <label class="v3-chk" id="lblShowStock" style="color:#f59e0b;" title="Overlay or switch to pure Stock SlimeVR (SHARK OFF, live Leg Tweaks ON)"><input type="checkbox" id="chkShowStock">Stock (No SHARK)</label>
+        <label class="v3-chk" id="lblShowRef" style="color:var(--ref-fg);"><input type="checkbox" id="chkShowRef" checked>Ref</label>
+        <label class="v3-chk" style="color:var(--shark-fg);"><input type="checkbox" id="chkShowOn" checked>SHARK</label>
+        <label class="v3-chk" id="lblShowStock" style="color:var(--stock-fg);" title="Overlay or switch to pure Stock SlimeVR (SHARK OFF, live Leg Tweaks ON)"><input type="checkbox" id="chkShowStock">Stock (No SHARK)</label>
         <label class="v3-chk" style="color:#cbd5e1;"><input type="checkbox" id="chkShowAxes" checked>Axes</label>
         <label class="v3-chk" style="color:#cbd5e1;"><input type="checkbox" id="chkShowStraps" title="Recorded tracker orientation with estimated strap placement" checked>Straps</label>
         <label class="v3-chk" style="color:#cbd5e1;"><input type="checkbox" id="chkShowHands" checked>Hands</label>
@@ -1909,7 +2197,7 @@ select.sel {
       </div>
       <div class="hud-bottom">
         <div class="hud-card" style="width:100%;">
-          <div id="hudErrTitle" style="font-size:10px;color:#94a3b8;margin-bottom:3px;">Signed Yaw Error (Online - Ref, deg) &nbsp;|&nbsp; Drag: Orbit &nbsp;|&nbsp; Wheel: Zoom &nbsp;|&nbsp; Right-Drag: XZ Pan</div>
+          <div id="hudErrTitle" style="font-size:10px;color:var(--hud-muted);margin-bottom:3px;">Signed Yaw Error (Online - Ref, deg) &nbsp;|&nbsp; Drag: Orbit &nbsp;|&nbsp; Wheel: Zoom &nbsp;|&nbsp; Right-Drag: XZ Pan</div>
           <div class="hud-err-grid" id="hudErrGrid"></div>
         </div>
       </div>
@@ -1954,17 +2242,74 @@ const RIGHT_PAD = 42;
 const TOP_ERR_PAD = 10;
 const BOT_ERR_PAD = 32; // Explicit space for s + mm:ss labels under top plot
 
-const TRACKER_STYLES = [
-  { color: "#1E40AF", dash: [],          lw: 1.9 }, // HIP
-  { color: "#0284C7", dash: [6, 3],      lw: 1.7 }, // WAIST
-  { color: "#0F766E", dash: [],          lw: 1.9 }, // CHEST
-  { color: "#DC2626", dash: [],          lw: 2.1 }, // L_TH
-  { color: "#EA580C", dash: [6, 3],      lw: 1.8 }, // R_TH
-  { color: "#9333EA", dash: [],          lw: 1.8 }, // L_SH
-  { color: "#DB2777", dash: [6, 2, 2, 2],lw: 1.8 }, // R_SH
-  { color: "#16A34A", dash: [2, 3],      lw: 1.9 }, // L_UA
-  { color: "#A16207", dash: [6, 2, 2, 2],lw: 1.7 }, // R_UA
-];
+// Resolve the canvas palette once per theme, outside the playback loop.
+// Swatches and curves share the same series definitions.
+function readPlotTheme() {
+  const dark = document.documentElement.dataset.theme === "dark";
+  const css = getComputedStyle(document.documentElement);
+  const token = (name) => css.getPropertyValue(name).trim();
+  const tone = (light, night) => dark ? night : light;
+  const x = { label: "X", color: tone("#ef4444", "#ff7179"), p1Color: tone("#7f1d1d", "#ffc9ce") };
+  const y = { label: "Y", color: tone("#22c55e", "#43d48c"), p1Color: tone("#14532d", "#b5f9cc") };
+  const z = { label: "Z", color: tone("#3b82f6", "#5da6ff"), p1Color: tone("#1e3a8a", "#b6dafe") };
+  return {
+    dark,
+    bg: token("--panel"),
+    text: token("--text"),
+    muted: token("--text-muted"),
+    accent: token("--accent"),
+    boneFallback: tone("#1d4ed8", token("--accent")),
+    labels: tone("#334155", "#c8d6e7"),
+    secondary: tone("#64748b", "#99adc4"),
+    gridX: tone("#f1f5f9", "#202c3b"),
+    gridY: token("--border-soft"),
+    axis: tone("#64748b", "#7690ad"),
+    frame: tone("#475569", "#506984"),
+    inspFrame: tone("#94a3b8", "#415672"),
+    inspZero: tone("#94a3b8", "#6984a2"),
+    cursor: tone("#000000", "#f7fbff"),
+    hover: tone("rgba(71, 85, 105, 0.55)", "rgba(185, 206, 232, 0.62)"),
+    reset: tone("#7c3aed", "#b99bff"),
+    resetLabel: tone("#5b21b6", "#d9c8ff"),
+    eqFill: tone("rgba(254, 243, 199, 0.35)", "rgba(245, 158, 11, 0.10)"),
+    eqLine: tone("#d97706", "#fbbf24"),
+    refHeading: tone("#1e3a8a", "#82c5ff"),
+    onlineHeading: tone("#7c2d12", "#ffa06b"),
+    tau: tone("#ec4899", "#ff629c"),
+    tauText: tone("#9d174d", "#ffb8d8"),
+    tauBg: tone("rgba(253, 242, 248, 0.94)", "rgba(64, 25, 49, 0.96)"),
+    mixedBg: tone("rgba(255, 255, 255, 0.95)", "rgba(34, 41, 58, 0.96)"),
+    stockBg: tone("rgba(255, 251, 235, 0.92)", "rgba(61, 43, 17, 0.96)"),
+    stockText: tone("#b45309", "#ffd681"),
+    stockValue: tone("#d97706", "#ffc253"),
+    warningBg: tone("rgba(254, 243, 199, 0.94)", "rgba(63, 42, 15, 0.96)"),
+    warningText: tone("#92400e", "#ffd490"),
+    overviewBg: dark ? token("--panel") : token("--panel-alt"),
+    overviewBars: tone("#cbd5e1", "#617d9a"),
+    overviewOverlay: tone("rgba(100, 116, 139, 0.65)", "rgba(157, 181, 210, 0.76)"),
+    overviewStock: tone("rgba(245, 158, 11, 0.42)", "rgba(245, 158, 11, 0.65)"),
+    overviewWindow: tone("rgba(37, 99, 235, 0.16)", "rgba(67, 154, 255, 0.20)"),
+    trackers: [
+      { color: tone("#1E40AF", "#7296ff"), dash: [],           lw: 1.9 }, // HIP
+      { color: tone("#0284C7", "#52d3ff"), dash: [6, 3],       lw: 1.7 }, // WAIST
+      { color: tone("#0F766E", "#34d5bd"), dash: [],           lw: 1.9 }, // CHEST
+      { color: tone("#DC2626", "#ff6969"), dash: [],           lw: 2.1 }, // L_TH
+      { color: tone("#EA580C", "#ff9956"), dash: [6, 3],       lw: 1.8 }, // R_TH
+      { color: tone("#9333EA", "#b794ff"), dash: [],           lw: 1.8 }, // L_SH
+      { color: tone("#DB2777", "#ec83e0"), dash: [6, 2, 2, 2], lw: 1.8 }, // R_SH
+      { color: tone("#16A34A", "#7cda74"), dash: [2, 3],       lw: 1.9 }, // L_UA
+      { color: tone("#A16207", "#f6df78"), dash: [6, 2, 2, 2], lw: 1.7 }, // R_UA
+    ],
+    position: [x, y, z],
+    mount: [
+      { label: "Twist", color: tone("#8b5cf6", "#aa8aff"), p1Color: tone("#4c1d95", "#e0d3ff") },
+      { label: "Pitch", color: tone("#f97316", "#ff9455"), p1Color: tone("#7c2d12", "#ffd4ae") },
+      { label: "Roll",  color: tone("#0ea5e9", "#40c7f7"), p1Color: tone("#0c4a6e", "#abebff") },
+    ],
+    edges: [z, x, y, { color: tone("#a855f7", "#ca82ff"), p1Color: tone("#581c87", "#ebc4ff") }],
+  };
+}
+let plotTheme = readPlotTheme();
 
 // Unambiguous UI display labels (backend JSON keys remain HIP..R_UA for API compatibility)
 const TRACKER_DISPLAY = [
@@ -2007,6 +2352,7 @@ const AH_STATE_LABELS = {
   2: "MONITORING",
   3: "PAUSED_POSTURE",
   4: "RESET",
+  5: "PAUSED_CALIB",
 };
 
 const AH_STATE_BADGE_COLORS = {
@@ -2015,6 +2361,7 @@ const AH_STATE_BADGE_COLORS = {
   2: { bg: "#92400e", fg: "#fef3c7" },
   3: { bg: "#0e7490", fg: "#cffafe" },
   4: { bg: "#475569", fg: "#f1f5f9" },
+  5: { bg: "#6b21a8", fg: "#faf5ff" },
 };
 
 function encodeAhUnit(code) {
@@ -2023,6 +2370,7 @@ function encodeAhUnit(code) {
   if (c === 3) return 0.35;
   if (c === 2) return 0.68;
   if (c === 1) return 1.00;
+  if (c === 5) return 0.50;
   return 0.15;
 }
 
@@ -3274,7 +3622,7 @@ function updateModePill() {
   } else if (state.meta.mode === "equalized" && state.meta.eq_info) {
     const ei = state.meta.eq_info;
     elStatusPill.className = "status-pill equalized";
-    elStatusPill.textContent = `EQUALIZED @ ${ei.t_start_s.toFixed(1)}s (init ${ei.max_init_err_deg.toFixed(3)} deg${bgTag})`;
+    elStatusPill.textContent = `EQUALIZED @ ${ei.t_start_s.toFixed(1)}s (init ${ei.max_init_err_deg.toFixed(3)} deg${ei.paused_at_seed ? ", calibration paused output" : ""}${bgTag})`;
   } else {
     elStatusPill.className = "status-pill";
     elStatusPill.textContent = `ORIGINAL (${state.meta.hz_view} Hz${bgTag})`;
@@ -4003,7 +4351,7 @@ function copyContextForAgent() {
   const modeStr = !hasRef
     ? "LIVE ONLY (No Ref)"
     : ((m.mode === "equalized" && m.eq_info)
-      ? `EQUALIZED @ t=${m.eq_info.t_start_s}s..${m.eq_info.t_end_s}s (init max|err|=${m.eq_info.max_init_err_deg} deg)`
+      ? `EQUALIZED @ t=${m.eq_info.t_start_s}s..${m.eq_info.t_end_s}s (init max|err|=${m.eq_info.max_init_err_deg} deg${m.eq_info.paused_at_seed ? ", calibration paused output" : ""})`
       : "ORIGINAL");
   const errParts = m.trackers.map((_nm, k) => sp[k]
     ? `${trackerShort(k)}=${errArr[idx * 9 + k] >= 0 ? "+" : ""}${errArr[idx * 9 + k].toFixed(1)}`
@@ -4077,8 +4425,8 @@ function buildLegendBar() {
     chip.title = present
       ? `${fullName} [${rawKey}] - Click: toggle | Shift-Click or Double-Click: solo/all`
       : `${fullName} [${rawKey}] - Absent in ${topo} capture (Click to toggle anyway)`;
-    const st = TRACKER_STYLES[k];
-    chip.innerHTML = `<span class="leg-swatch" style="background:${st.color};"></span><span>${dispName}</span><span class="leg-val" id="legVal${k}" style="color:#475569;"></span>`;
+    const st = plotTheme.trackers[k];
+    chip.innerHTML = `<span class="leg-swatch" style="background:${st.color};"></span><span>${dispName}</span><span class="leg-val" id="legVal${k}" style="color:${plotTheme.muted};"></span>`;
     chip.onclick = (ev) => {
       if (ev.shiftKey) {
         soloTracker(k);
@@ -4123,12 +4471,12 @@ function updateLegendValues() {
     if (!el) continue;
     if (!sp[k]) {
       el.textContent = "--";
-      el.style.color = "#475569";
+      el.style.color = plotTheme.muted;
       continue;
     }
     const v = useStockPrimary ? stErr[idx * 9 + k] : err[idx * 9 + k];
     el.textContent = (v >= 0 ? "+" : "") + v.toFixed(1);
-    el.style.color = useStockPrimary ? "#d97706" : "#475569";
+    el.style.color = useStockPrimary ? plotTheme.stockValue : plotTheme.muted;
   }
 }
 
@@ -4214,7 +4562,7 @@ function drawErrPlot() {
   }
   const ctx = elErrCanvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = "#ffffff";
+  ctx.fillStyle = plotTheme.bg;
   ctx.fillRect(0, 0, w, h);
 
   const plotW = Math.max(40, w - LEFT_PAD - RIGHT_PAD);
@@ -4275,7 +4623,7 @@ function drawErrPlot() {
     const eq0 = clamp(tx(state.meta.eq_info.t_start_s), x0, x0 + plotW);
     const eq1 = clamp(tx(state.meta.eq_info.t_end_s), x0, x0 + plotW);
     if (eq1 > eq0) {
-      ctx.fillStyle = "rgba(254, 243, 199, 0.35)";
+      ctx.fillStyle = plotTheme.eqFill;
       ctx.fillRect(eq0, y0, eq1 - eq0, plotH);
     }
   }
@@ -4289,14 +4637,14 @@ function drawErrPlot() {
   for (let yv = firstY; yv <= yMax + 1e-6; yv += yStep) {
     const py = ty(yv);
     if (py < y0 - 1 || py > y0 + plotH + 1) continue;
-    ctx.strokeStyle = Math.abs(yv) < 1e-6 ? "#64748b" : "#e2e8f0";
+    ctx.strokeStyle = Math.abs(yv) < 1e-6 ? plotTheme.axis : plotTheme.gridY;
     ctx.lineWidth = Math.abs(yv) < 1e-6 ? 1.1 : 1.0;
     ctx.setLineDash(Math.abs(yv) < 1e-6 ? [5, 3] : []);
     ctx.beginPath();
     ctx.moveTo(x0, py);
     ctx.lineTo(x0 + plotW, py);
     ctx.stroke();
-    ctx.fillStyle = "#334155";
+    ctx.fillStyle = plotTheme.labels;
     ctx.fillText((yv > 0 ? "+" : "") + yv.toFixed(yStep < 1 ? 1 : 0), x0 - 6, py);
   }
   ctx.setLineDash([]);
@@ -4306,7 +4654,7 @@ function drawErrPlot() {
   ctx.save();
   ctx.translate(16, y0 + plotH / 2);
   ctx.rotate(-Math.PI / 2);
-  ctx.fillStyle = hasRef ? "#0f172a" : "#92400e";
+  ctx.fillStyle = hasRef ? plotTheme.text : plotTheme.warningText;
   ctx.font = "bold 10.5px " + getComputedStyle(document.body).getPropertyValue("--font-sans");
   ctx.textAlign = "center";
   ctx.fillText(hasRef ? "Signed Yaw Err (deg)" : "Online Applied Yaw (deg)", 0, 0);
@@ -4319,23 +4667,23 @@ function drawErrPlot() {
   ctx.textBaseline = "top";
   for (let tv = firstT; tv <= t1 + 1e-6; tv += tStep) {
     const px = tx(tv);
-    ctx.strokeStyle = "#f1f5f9";
+    ctx.strokeStyle = plotTheme.gridX;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(px, y0);
     ctx.lineTo(px, y0 + plotH);
     ctx.stroke();
 
-    ctx.strokeStyle = "#64748b";
+    ctx.strokeStyle = plotTheme.axis;
     ctx.beginPath();
     ctx.moveTo(px, y0 + plotH);
     ctx.lineTo(px, y0 + plotH + 4);
     ctx.stroke();
 
-    ctx.fillStyle = "#0f172a";
+    ctx.fillStyle = plotTheme.text;
     ctx.font = "10px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
     ctx.fillText(tv.toFixed(tStep < 1 ? 1 : 0) + "s", px, y0 + plotH + 5);
-    ctx.fillStyle = "#475569";
+    ctx.fillStyle = plotTheme.muted;
     ctx.font = "9.5px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
     ctx.fillText(fmtMMSSInt(tv), px, y0 + plotH + 17);
   }
@@ -4351,7 +4699,7 @@ function drawErrPlot() {
     for (const r of state.meta.resets) {
       if (r.t_s < t0 || r.t_s > t1) continue;
       const rx = tx(r.t_s);
-      ctx.strokeStyle = "#7c3aed";
+      ctx.strokeStyle = plotTheme.reset;
       ctx.lineWidth = 1.2;
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
@@ -4359,7 +4707,7 @@ function drawErrPlot() {
       ctx.lineTo(rx, y0 + plotH);
       ctx.stroke();
       ctx.setLineDash([]);
-      ctx.fillStyle = "#5b21b6";
+      ctx.fillStyle = plotTheme.resetLabel;
       ctx.font = "bold 9.5px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
       ctx.textAlign = "left";
       ctx.fillText("R" + r.rc, rx + 3, y0 + 3);
@@ -4371,13 +4719,13 @@ function drawErrPlot() {
     const eqT = state.meta.eq_info.t_start_s;
     if (eqT >= t0 && eqT <= t1) {
       const ex = tx(eqT);
-      ctx.strokeStyle = "#d97706";
+      ctx.strokeStyle = plotTheme.eqLine;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.moveTo(ex, y0);
       ctx.lineTo(ex, y0 + plotH);
       ctx.stroke();
-      ctx.fillStyle = "#92400e";
+      ctx.fillStyle = plotTheme.warningText;
       ctx.font = "bold 9.5px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
       ctx.textAlign = "left";
       ctx.fillText("EQ", ex + 3, y0 + 14);
@@ -4388,7 +4736,7 @@ function drawErrPlot() {
   for (const a of state.annotations) {
     if (a.t_s < t0 || a.t_s > t1) continue;
     const ax = tx(a.t_s);
-    ctx.fillStyle = "#2563eb";
+    ctx.fillStyle = plotTheme.accent;
     ctx.beginPath();
     ctx.moveTo(ax, y0 + 8);
     ctx.lineTo(ax - 4, y0 + 1);
@@ -4426,7 +4774,7 @@ function drawErrPlot() {
   if (showSharkCurve) {
     for (let k = 0; k < 9; k++) {
       if (!state.visibleTrackers[k]) continue;
-      const st = TRACKER_STYLES[k];
+      const st = plotTheme.trackers[k];
       ctx.strokeStyle = st.color;
       ctx.lineWidth = st.lw;
       ctx.setLineDash(st.dash);
@@ -4446,7 +4794,7 @@ function drawErrPlot() {
   }
   if (hasTau) {
     ctx.save();
-    ctx.strokeStyle = "#ec4899";
+    ctx.strokeStyle = plotTheme.tau;
     ctx.lineWidth = 1.9;
     ctx.globalAlpha = 0.92;
     ctx.setLineDash([8, 3, 2, 3]);
@@ -4532,16 +4880,16 @@ function drawErrPlot() {
     const bx = x0 + plotW - tw - 14;
     const by = y0 + 5;
     if (state.tauS > 0) {
-      ctx.fillStyle = state.showStock ? "rgba(255, 255, 255, 0.95)" : "rgba(253, 242, 248, 0.94)";
-      ctx.strokeStyle = "#ec4899";
+      ctx.fillStyle = state.showStock ? plotTheme.mixedBg : plotTheme.tauBg;
+      ctx.strokeStyle = plotTheme.tau;
     } else {
-      ctx.fillStyle = "rgba(255, 251, 235, 0.92)";
+      ctx.fillStyle = plotTheme.stockBg;
       ctx.strokeStyle = "#f59e0b";
     }
     ctx.lineWidth = 1;
     ctx.fillRect(bx, by, tw + 10, 16);
     ctx.strokeRect(bx + 0.5, by + 0.5, tw + 9, 15);
-    ctx.fillStyle = state.tauS > 0 ? "#9d174d" : "#b45309";
+    ctx.fillStyle = state.tauS > 0 ? plotTheme.tauText : plotTheme.stockText;
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     ctx.fillText(badgeTxt, bx + 5, by + 8.5);
@@ -4550,7 +4898,7 @@ function drawErrPlot() {
   ctx.restore();
 
   // Plot frame border
-  ctx.strokeStyle = "#475569";
+  ctx.strokeStyle = plotTheme.frame;
   ctx.lineWidth = 1;
   ctx.strokeRect(x0 + 0.5, y0 + 0.5, plotW - 1, plotH - 1);
 
@@ -4561,23 +4909,23 @@ function drawErrPlot() {
     const tw = ctx.measureText(badgeTxt).width + 12;
     const bx = x0 + plotW - tw - 6;
     const by = y0 + (showCmpBadge ? 25 : 6);
-    ctx.fillStyle = "rgba(254, 243, 199, 0.94)";
+    ctx.fillStyle = plotTheme.warningBg;
     ctx.strokeStyle = "#f59e0b";
     ctx.lineWidth = 1;
     ctx.fillRect(bx, by, tw, 18);
     ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, 17);
-    ctx.fillStyle = "#92400e";
+    ctx.fillStyle = plotTheme.warningText;
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     ctx.fillText(badgeTxt, bx + 6, by + 9.5);
     ctx.restore();
   }
 
-  // Synchronized thin vertical black dashed cursor
+  // Synchronized thin vertical dashed cursor
   if (state.curT >= t0 && state.curT <= t1) {
     const cx = tx(state.curT);
     ctx.save();
-    ctx.strokeStyle = "#000000";
+    ctx.strokeStyle = plotTheme.cursor;
     ctx.lineWidth = 1.2;
     ctx.setLineDash([4, 3]);
     ctx.beginPath();
@@ -4589,7 +4937,7 @@ function drawErrPlot() {
 }
 
 // ---------------------------------------------------------------------------
-// Stacked Jet Heatmaps (Cached Offscreen Raster + 60 FPS Black Dashed Cursor)
+// Stacked Jet Heatmaps (Cached Offscreen Raster + 60 FPS Dashed Cursor)
 // ---------------------------------------------------------------------------
 function getHeatmapSpecs() {
   if (!state.data || !state.meta) return [];
@@ -4599,12 +4947,12 @@ function getHeatmapSpecs() {
   const eMini = EDGE_DISPLAY.map(d => d.mini);
   const eFull = EDGE_DISPLAY.map(d => d.full);
   return [
-    { section: "REFERENCE USABILITY STRIPS (Offline Ref Observability, 0 = dark blue -> 1 = red)", sectionColor: "#1e3a8a" },
+    { section: "REFERENCE USABILITY STRIPS (Offline Ref Observability, 0 = dark blue -> 1 = red)", sectionColor: plotTheme.refHeading },
     { id: "ref_obs_yaw",      title: "1. Ref Heading",      sub: "obs_yaw",      arr: state.data.ref_obs_yaw,      rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit" },
     { id: "ref_obs_strap",    title: "2. Ref Offset",       sub: "obs_strap",    arr: state.data.ref_obs_strap,    rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit" },
     { id: "ref_obs_mount",    title: "3. Ref Mount",        sub: "obs_mount",    arr: state.data.ref_obs_mount,    rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit" },
     { id: "ref_obs_pose",     title: "4. Ref Pose",         sub: "obs_pose",     arr: state.data.ref_obs_pose,     rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit" },
-    { section: "ONLINE USABILITY & GATE STRIPS (Production SlimeVR Stack, 0 = dark blue -> 1 = red)", sectionColor: "#7c2d12" },
+    { section: "ONLINE USABILITY & GATE STRIPS (Production SlimeVR Stack, 0 = dark blue -> 1 = red)", sectionColor: plotTheme.onlineHeading },
     { id: "on_heading_learn", title: "5. On Heading Learn", sub: "live gate",    arr: state.data.on_heading_learn, rows: 9, labels: tNames, fullLabels: tFull, gutterLabels: tNames, mode: "unit",
       tipNote: "0=blocked (band_ok=0 or paused/warming) | >0=gated svf/180*hd_w" },
     { id: "on_offset_learn",  title: "6. On Offset Learn",  sub: "live gate",    arr: state.data.on_offset_learn,  rows: 9, labels: eNames, fullLabels: eFull, gutterLabels: eMini,  mode: "unit",
@@ -4666,7 +5014,7 @@ function rebuildHeatmapCache() {
 
   const ctx = off.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = "#ffffff";
+  ctx.fillStyle = plotTheme.bg;
   ctx.fillRect(0, 0, w, layout.totalH);
 
   const tArr = state.data.t_s;
@@ -4735,28 +5083,28 @@ function rebuildHeatmapCache() {
     ctx.drawImage(tmpCanvas, x0, stripY, plotW, stripH);
 
     // Strip border
-    ctx.strokeStyle = "#475569";
+    ctx.strokeStyle = plotTheme.frame;
     ctx.lineWidth = 0.8;
     ctx.strokeRect(x0 + 0.5, stripY + 0.5, plotW - 1, stripH - 1);
 
     // Left strip title + mini row ticks
-    ctx.fillStyle = "#0f172a";
+    ctx.fillStyle = plotTheme.text;
     ctx.font = "bold 9.5px " + getComputedStyle(document.body).getPropertyValue("--font-sans");
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
     if (sp.rows === 2) {
       ctx.fillText(sp.title, x0 - 44, stripY + stripH * 0.5);
       ctx.font = "8.5px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
-      ctx.fillStyle = "#334155";
+      ctx.fillStyle = plotTheme.labels;
       ctx.fillText("band", x0 - 4, stripY + stripH * 0.25);
       ctx.fillText("ah",   x0 - 4, stripY + stripH * 0.75);
     } else {
       ctx.fillText(sp.title, x0 - 44, stripY + stripH * 0.36);
-      ctx.fillStyle = "#64748b";
+      ctx.fillStyle = plotTheme.secondary;
       ctx.font = "8.5px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
       ctx.fillText(sp.sub, x0 - 44, stripY + stripH * 0.68);
       // Show anatomical group row labels on right of left gutter with zero truncation
-      ctx.fillStyle = "#334155";
+      ctx.fillStyle = plotTheme.labels;
       ctx.font = "7.5px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
       const rStep = stripH / sp.rows;
       const showRows = sp.rows === 9 ? [0, 3, 5, 8] : [0, sp.rows - 1];
@@ -4803,11 +5151,11 @@ function rebuildHeatmapCache() {
     }
     cctx.putImageData(cimg, 0, 0);
     ctx.drawImage(cbCanvas, cbX, firstStripY, cbW, cbH);
-    ctx.strokeStyle = "#475569";
+    ctx.strokeStyle = plotTheme.frame;
     ctx.lineWidth = 0.8;
     ctx.strokeRect(cbX + 0.5, firstStripY + 0.5, cbW - 1, cbH - 1);
 
-    ctx.fillStyle = "#334155";
+    ctx.fillStyle = plotTheme.labels;
     ctx.font = "9px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
@@ -4824,17 +5172,17 @@ function rebuildHeatmapCache() {
   ctx.textBaseline = "top";
   for (let tv = firstT; tv <= t1 + 1e-6; tv += tStep) {
     const px = x0 + ((tv - t0) / spanT) * plotW;
-    ctx.strokeStyle = "#64748b";
+    ctx.strokeStyle = plotTheme.axis;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(px, axisY);
     ctx.lineTo(px, axisY + 4);
     ctx.stroke();
 
-    ctx.fillStyle = "#0f172a";
+    ctx.fillStyle = plotTheme.text;
     ctx.font = "10px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
     ctx.fillText(tv.toFixed(tStep < 1 ? 1 : 0) + "s", px, axisY + 5);
-    ctx.fillStyle = "#475569";
+    ctx.fillStyle = plotTheme.muted;
     ctx.font = "9.5px " + getComputedStyle(document.body).getPropertyValue("--font-mono");
     ctx.fillText(fmtMMSSInt(tv), px, axisY + 17);
   }
@@ -4865,7 +5213,7 @@ function drawHeatmaps() {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.drawImage(state.hmOffscreen, 0, 0);
 
-  // Overlay synchronized thin vertical black dashed cursor across all heatmaps
+  // Overlay synchronized thin vertical dashed cursor across all heatmaps
   const t0 = state.viewT0;
   const t1 = state.viewT1;
   if (state.curT >= t0 && state.curT <= t1) {
@@ -4873,12 +5221,18 @@ function drawHeatmaps() {
     const cx = layout.x0 + ((state.curT - t0) / spanT) * layout.plotW;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.save();
-    ctx.strokeStyle = "#000000";
-    ctx.lineWidth = 1.2;
     ctx.setLineDash([4, 3]);
     ctx.beginPath();
     ctx.moveTo(cx, 0);
     ctx.lineTo(cx, layout.axisY);
+    // A dark edge keeps the light cursor visible over yellow and cyan.
+    if (plotTheme.dark) {
+      ctx.strokeStyle = plotTheme.bg;
+      ctx.lineWidth = 2.8;
+      ctx.stroke();
+    }
+    ctx.strokeStyle = plotTheme.cursor;
+    ctx.lineWidth = 1.2;
     ctx.stroke();
     ctx.restore();
   }
@@ -4898,7 +5252,7 @@ function drawOverview() {
   }
   const ctx = elOverviewCanvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = "#f8fafc";
+  ctx.fillStyle = plotTheme.overviewBg;
   ctx.fillRect(0, 0, w, h);
 
   if (!state.data || !state.meta) return;
@@ -4912,7 +5266,7 @@ function drawOverview() {
   const bins = Math.min(Math.floor(w), 400);
   const bw = w / bins;
   if (hasStock) {
-    ctx.fillStyle = "rgba(245, 158, 11, 0.42)";
+    ctx.fillStyle = plotTheme.overviewStock;
     for (let b = 0; b < bins; b++) {
       const i = Math.min(tArr.length - 1, Math.floor((b / bins) * tArr.length));
       let mx = 0;
@@ -4925,7 +5279,7 @@ function drawOverview() {
     }
   }
   if (state.showOn || !hasStock) {
-    ctx.fillStyle = hasStock ? "rgba(100, 116, 139, 0.65)" : "#cbd5e1";
+    ctx.fillStyle = hasStock ? plotTheme.overviewOverlay : plotTheme.overviewBars;
     for (let b = 0; b < bins; b++) {
       const i = Math.min(tArr.length - 1, Math.floor((b / bins) * tArr.length));
       let mx = 0;
@@ -4948,7 +5302,7 @@ function drawOverview() {
 
   // Reset markers
   if (state.meta.resets) {
-    ctx.strokeStyle = "#7c3aed";
+    ctx.strokeStyle = plotTheme.reset;
     ctx.lineWidth = 1.2;
     for (const r of state.meta.resets) {
       const rx = (r.t_s / dur) * w;
@@ -4962,15 +5316,15 @@ function drawOverview() {
   // Active zoomed window bracket
   const wx0 = (state.viewT0 / dur) * w;
   const wx1 = (state.viewT1 / dur) * w;
-  ctx.fillStyle = "rgba(37, 99, 235, 0.16)";
+  ctx.fillStyle = plotTheme.overviewWindow;
   ctx.fillRect(wx0, 0, Math.max(4, wx1 - wx0), h);
-  ctx.strokeStyle = "#2563eb";
+  ctx.strokeStyle = plotTheme.accent;
   ctx.lineWidth = 1.5;
   ctx.strokeRect(wx0 + 0.5, 0.5, Math.max(3, wx1 - wx0 - 1), h - 1);
 
   // Cursor line
   const cx = (state.curT / dur) * w;
-  ctx.strokeStyle = "#000000";
+  ctx.strokeStyle = plotTheme.cursor;
   ctx.lineWidth = 1.5;
   ctx.beginPath();
   ctx.moveTo(cx, 0);
@@ -5290,7 +5644,7 @@ function update3DHud() {
   for (let k = 0; k < 9; k++) {
     const rawKey = state.meta.trackers[k] || "";
     if (!sp[k]) {
-      html += `<div style="opacity:0.35;" title="${trackerFull(k)} [${rawKey}] (absent)"><span style="color:#94a3b8;">${trackerShort(k).padEnd(7)}</span> <span style="color:#64748b;">--</span></div>`;
+      html += `<div style="opacity:var(--hud-absent);" title="${trackerFull(k)} [${rawKey}] (absent)"><span style="color:var(--hud-muted);">${trackerShort(k).padEnd(7)}</span> <span style="color:var(--hud-dim);">--</span></div>`;
       continue;
     }
     const v = err[idx * 9 + k];
@@ -5300,14 +5654,14 @@ function update3DHud() {
       : "#cbd5e1";
     if (hasStock && state.showOn) {
       const sv = stErr[idx * 9 + k];
-      html += `<div title="${trackerFull(k)} [${rawKey}]"><span style="color:#94a3b8;">${trackerShort(k).padEnd(6)}</span> <span style="color:${col};font-weight:700;">${(v >= 0 ? "+" : "") + v.toFixed(1)}</span><span style="color:#64748b;">/</span><span style="color:#f59e0b;font-weight:700;">${(sv >= 0 ? "+" : "") + sv.toFixed(1)}</span></div>`;
+      html += `<div title="${trackerFull(k)} [${rawKey}]"><span style="color:var(--hud-muted);">${trackerShort(k).padEnd(6)}</span> <span style="color:${col};font-weight:700;">${(v >= 0 ? "+" : "") + v.toFixed(1)}</span><span style="color:var(--hud-dim);">/</span><span style="color:var(--stock-fg);font-weight:700;">${(sv >= 0 ? "+" : "") + sv.toFixed(1)}</span></div>`;
     } else if (hasStock && !state.showOn) {
       const sv = stErr[idx * 9 + k];
       const sav = Math.abs(sv);
-      const scol = hasRef ? (sav >= 8.0 ? "#f87171" : "#f59e0b") : "#f59e0b";
-      html += `<div title="${trackerFull(k)} [${rawKey}]"><span style="color:#94a3b8;">${trackerShort(k).padEnd(7)}</span> <span style="color:${scol};font-weight:700;">${(sv >= 0 ? "+" : "") + sv.toFixed(1)}</span></div>`;
+      const scol = hasRef ? (sav >= 8.0 ? "#f87171" : "var(--stock-fg)") : "var(--stock-fg)";
+      html += `<div title="${trackerFull(k)} [${rawKey}]"><span style="color:var(--hud-muted);">${trackerShort(k).padEnd(7)}</span> <span style="color:${scol};font-weight:700;">${(sv >= 0 ? "+" : "") + sv.toFixed(1)}</span></div>`;
     } else {
-      html += `<div title="${trackerFull(k)} [${rawKey}]"><span style="color:#94a3b8;">${trackerShort(k).padEnd(7)}</span> <span style="color:${col};font-weight:700;">${(v >= 0 ? "+" : "") + v.toFixed(1)}</span></div>`;
+      html += `<div title="${trackerFull(k)} [${rawKey}]"><span style="color:var(--hud-muted);">${trackerShort(k).padEnd(7)}</span> <span style="color:${col};font-weight:700;">${(v >= 0 ? "+" : "") + v.toFixed(1)}</span></div>`;
     }
   }
   grid.innerHTML = html;
@@ -5333,18 +5687,6 @@ const INSP_BONE_INCIDENT_EDGES = [
   [7],
   [8],
 ];
-const INSP_POS_SERIES = [
-  { label: "X", color: "#ef4444", p1Color: "#7f1d1d" },
-  { label: "Y", color: "#22c55e", p1Color: "#14532d" },
-  { label: "Z", color: "#3b82f6", p1Color: "#1e3a8a" },
-];
-const INSP_MOUNT_SERIES = [
-  { label: "Twist", color: "#8b5cf6", p1Color: "#4c1d95" },
-  { label: "Pitch", color: "#f97316", p1Color: "#7c2d12" },
-  { label: "Roll",  color: "#0ea5e9", p1Color: "#0c4a6e" },
-];
-const INSP_EDGE_COLORS = ["#3b82f6", "#ef4444", "#22c55e", "#a855f7"];
-const INSP_EDGE_P1_COLORS = ["#1e3a8a", "#7f1d1d", "#14532d", "#581c87"];
 const INSP_LEFT_PAD = 64;
 const INSP_RIGHT_PAD = 18;
 
@@ -5571,7 +5913,7 @@ function renderInspectorBonePills(data) {
       (present ? "" : " absent");
     btn.disabled = !present;
 
-    const dotCol = (TRACKER_STYLES[b] && TRACKER_STYLES[b].color) ? TRACKER_STYLES[b].color : "#2563eb";
+    const dotCol = plotTheme.trackers[b]?.color || plotTheme.accent;
     let statHtml = "";
     if (!present) {
       statHtml = `<span class="insp-pill-stat">absent</span>`;
@@ -5658,13 +6000,13 @@ function renderInspectorPlotHeaders(data) {
   const b = state.inspectorBone;
   const boneName = getInspBoneName(b);
   const hasPass2 = !(data.summary && data.summary.has_pass2 === false);
-  const boneCol = (TRACKER_STYLES[b] && TRACKER_STYLES[b].color) ? TRACKER_STYLES[b].color : "#1d4ed8";
+  const boneCol = plotTheme.trackers[b]?.color || plotTheme.boneFallback;
 
   if (elInspTitlePos) elInspTitlePos.textContent = `1. Local Position on Bone - ${boneName} (X, Y, Z cm)`;
-  if (elInspLegPos) elInspLegPos.innerHTML = buildInspLegendHtml(INSP_POS_SERIES, hasPass2);
+  if (elInspLegPos) elInspLegPos.innerHTML = buildInspLegendHtml(plotTheme.position, hasPass2);
 
   if (elInspTitleMount) elInspTitleMount.textContent = `2. Local Mounting on Bone - ${boneName} (Twist, Pitch, Roll deg)`;
-  if (elInspLegMount) elInspLegMount.innerHTML = buildInspLegendHtml(INSP_MOUNT_SERIES, hasPass2);
+  if (elInspLegMount) elInspLegMount.innerHTML = buildInspLegendHtml(plotTheme.mount, hasPass2);
 
   if (elInspTitleYaw) elInspTitleYaw.textContent = `3. World Yaw Drift (psi) - ${boneName} (deg)`;
   if (elInspLegYaw) elInspLegYaw.innerHTML = buildInspLegendHtml([{ label: boneName + " psi", color: boneCol }], hasPass2);
@@ -5675,7 +6017,7 @@ function renderInspectorPlotHeaders(data) {
   if (elInspLegErr) {
     const eItems = incEdges.map((eIdx, k) => ({
       label: getInspEdgeName(eIdx),
-      color: INSP_EDGE_COLORS[k % INSP_EDGE_COLORS.length],
+      color: plotTheme.edges[k % plotTheme.edges.length].color,
     }));
     elInspLegErr.innerHTML = buildInspLegendHtml(eItems, hasPass2);
   }
@@ -5703,7 +6045,7 @@ function getInspPlotSpec(plotKind) {
       hasPass2,
       tArr,
       resetTimes,
-      series: INSP_POS_SERIES.map((m, c) => ({
+      series: plotTheme.position.map((m, c) => ({
         label: m.label,
         color: m.color,
         p1Color: m.p1Color,
@@ -5723,7 +6065,7 @@ function getInspPlotSpec(plotKind) {
       hasPass2,
       tArr,
       resetTimes,
-      series: INSP_MOUNT_SERIES.map((m, c) => ({
+      series: plotTheme.mount.map((m, c) => ({
         label: m.label,
         color: m.color,
         p1Color: m.p1Color,
@@ -5733,7 +6075,7 @@ function getInspPlotSpec(plotKind) {
     };
   }
   if (plotKind === "yaw") {
-    const boneCol = (TRACKER_STYLES[b] && TRACKER_STYLES[b].color) ? TRACKER_STYLES[b].color : "#1d4ed8";
+    const boneCol = plotTheme.trackers[b]?.color || plotTheme.boneFallback;
     return {
       title: `${boneName} - World Yaw Drift psi (deg)`,
       unit: "deg",
@@ -5745,7 +6087,7 @@ function getInspPlotSpec(plotKind) {
       series: [{
         label: "psi",
         color: boneCol,
-        p1Color: "#0f172a",
+        p1Color: plotTheme.text,
         p1Arr: (p1.yaw_deg && p1.yaw_deg[b]) || [],
         p2Arr: (p2.yaw_deg && p2.yaw_deg[b]) || [],
       }],
@@ -5764,8 +6106,8 @@ function getInspPlotSpec(plotKind) {
       resetTimes,
       series: incEdges.map((eIdx, k) => ({
         label: getInspEdgeName(eIdx),
-        color: INSP_EDGE_COLORS[k % INSP_EDGE_COLORS.length],
-        p1Color: INSP_EDGE_P1_COLORS[k % INSP_EDGE_P1_COLORS.length],
+        color: plotTheme.edges[k % plotTheme.edges.length].color,
+        p1Color: plotTheme.edges[k % plotTheme.edges.length].p1Color,
         p1Arr: (p1.edge_err && p1.edge_err[eIdx]) || [],
         p2Arr: (p2.edge_err && p2.edge_err[eIdx]) || [],
       })),
@@ -5789,7 +6131,7 @@ function drawInspSeriesPlot(canvas, spec) {
 
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = "#ffffff";
+  ctx.fillStyle = plotTheme.bg;
   ctx.fillRect(0, 0, w, h);
 
   const topPad = 8;
@@ -5867,14 +6209,14 @@ function drawInspSeriesPlot(canvas, spec) {
     const py = ty(yv);
     if (py < y0 - 1 || py > y0 + plotH + 1) continue;
     const isZero = Math.abs(yv) < 1e-6;
-    ctx.strokeStyle = isZero ? "#94a3b8" : "#e2e8f0";
+    ctx.strokeStyle = isZero ? plotTheme.inspZero : plotTheme.gridY;
     ctx.lineWidth = isZero ? 1.0 : 0.9;
     ctx.setLineDash(isZero && !spec.zeroBased ? [4, 3] : []);
     ctx.beginPath();
     ctx.moveTo(x0, py);
     ctx.lineTo(x0 + plotW, py);
     ctx.stroke();
-    ctx.fillStyle = "#334155";
+    ctx.fillStyle = plotTheme.labels;
     const dec = yStep < 0.5 ? 2 : (yStep < 1 ? 1 : 0);
     const lbl = (!spec.zeroBased && yv > 0 ? "+" : "") + yv.toFixed(dec);
     ctx.fillText(lbl, x0 - 6, py);
@@ -5888,7 +6230,7 @@ function drawInspSeriesPlot(canvas, spec) {
   ctx.textBaseline = "top";
   for (let tv = firstT; tv <= t1 + 1e-6; tv += tStep) {
     const px = tx(tv);
-    ctx.strokeStyle = "#f1f5f9";
+    ctx.strokeStyle = plotTheme.gridX;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(px, y0);
@@ -5896,16 +6238,16 @@ function drawInspSeriesPlot(canvas, spec) {
     ctx.stroke();
 
     if (spec.showBottomAxis) {
-      ctx.strokeStyle = "#64748b";
+      ctx.strokeStyle = plotTheme.axis;
       ctx.beginPath();
       ctx.moveTo(px, y0 + plotH);
       ctx.lineTo(px, y0 + plotH + 4);
       ctx.stroke();
 
-      ctx.fillStyle = "#0f172a";
+      ctx.fillStyle = plotTheme.text;
       ctx.font = "9.5px " + monoFont;
       ctx.fillText(tv.toFixed(tStep < 1 ? 1 : 0) + "s", px, y0 + plotH + 5);
-      ctx.fillStyle = "#475569";
+      ctx.fillStyle = plotTheme.muted;
       ctx.font = "9px " + monoFont;
       ctx.fillText(fmtMMSSInt(tv), px, y0 + plotH + 16);
     }
@@ -5942,7 +6284,7 @@ function drawInspSeriesPlot(canvas, spec) {
     if (typeof r.t_s !== "number" || !Number.isFinite(r.t_s)) continue;
     if (r.t_s < t0 || r.t_s > t1) continue;
     const rx = tx(r.t_s);
-    ctx.strokeStyle = "#7c3aed";
+    ctx.strokeStyle = plotTheme.reset;
     ctx.lineWidth = 1.1;
     ctx.setLineDash([3, 3]);
     ctx.beginPath();
@@ -5950,7 +6292,7 @@ function drawInspSeriesPlot(canvas, spec) {
     ctx.lineTo(rx, y0 + plotH);
     ctx.stroke();
     ctx.setLineDash([]);
-    ctx.fillStyle = "#5b21b6";
+    ctx.fillStyle = plotTheme.resetLabel;
     ctx.font = "bold 9px " + monoFont;
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
@@ -6001,8 +6343,8 @@ function drawInspSeriesPlot(canvas, spec) {
   if (showP1) {
     for (const s of spec.series) {
       if (spec.hasPass2) {
-        drawCurve(s.p1Arr, "#ffffff", 2.8, [6, 5], 0.82);
-        drawCurve(s.p1Arr, s.p1Color || "#0f172a", 1.5, [6, 5], 1.0);
+        drawCurve(s.p1Arr, plotTheme.bg, 2.8, [6, 5], 0.82);
+        drawCurve(s.p1Arr, s.p1Color || plotTheme.text, 1.5, [6, 5], 1.0);
       } else {
         drawCurve(s.p1Arr, s.color, 2.0, [], 1.0);
       }
@@ -6011,12 +6353,12 @@ function drawInspSeriesPlot(canvas, spec) {
   ctx.restore();
 
   // Plot border
-  ctx.strokeStyle = "#94a3b8";
+  ctx.strokeStyle = plotTheme.inspFrame;
   ctx.lineWidth = 1;
   ctx.strokeRect(x0 + 0.5, y0 + 0.5, plotW - 1, plotH - 1);
 
   if (!hasFinite) {
-    ctx.fillStyle = "#64748b";
+    ctx.fillStyle = plotTheme.secondary;
     ctx.font = "11px " + getComputedStyle(document.body).getPropertyValue("--font-sans");
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
@@ -6027,7 +6369,7 @@ function drawInspSeriesPlot(canvas, spec) {
   if (state.inspectorHoverT !== null && state.inspectorHoverT >= t0 && state.inspectorHoverT <= t1) {
     const hx = tx(state.inspectorHoverT);
     ctx.save();
-    ctx.strokeStyle = "rgba(71, 85, 105, 0.55)";
+    ctx.strokeStyle = plotTheme.hover;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(hx, y0);
@@ -6036,11 +6378,11 @@ function drawInspSeriesPlot(canvas, spec) {
     ctx.restore();
   }
 
-  // Live playback playhead vertical black dashed cursor
+  // Live playback playhead vertical dashed cursor
   if (state.curT >= t0 && state.curT <= t1) {
     const cx = tx(state.curT);
     ctx.save();
-    ctx.strokeStyle = "#000000";
+    ctx.strokeStyle = plotTheme.cursor;
     ctx.lineWidth = 1.25;
     ctx.setLineDash([4, 3]);
     ctx.beginPath();
@@ -6194,6 +6536,15 @@ function bindInspectorCanvasInteractions(canvas, plotKind) {
 // ---------------------------------------------------------------------------
 // Unified Render & Playback Loop
 // ---------------------------------------------------------------------------
+// Refresh cached pixels and existing swatches even when playback is paused.
+window.addEventListener("viewer-theme-change", () => {
+  plotTheme = readPlotTheme();
+  state.hmDirty = true;
+  buildLegendBar();
+  if (state.activePlotTab === "inspector") renderInspectorUI();
+  renderAll();
+});
+
 function renderAll() {
   if (state.activePlotTab === "inspector") {
     drawInspectorPlots();
@@ -6248,6 +6599,28 @@ function rafLoop(ts) {
 // ---------------------------------------------------------------------------
 // Wire UI Events
 // ---------------------------------------------------------------------------
+const themeButton = document.getElementById("btnToggleTheme");
+function syncThemeButton() {
+  const target = document.documentElement.dataset.theme === "dark" ? "Light" : "Dark";
+  themeButton.querySelector("span").textContent = target;
+  themeButton.title = "Switch to " + target.toLowerCase() + " mode";
+  themeButton.setAttribute("aria-label", themeButton.title);
+}
+syncThemeButton();
+themeButton.onclick = () => {
+  const root = document.documentElement;
+  root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
+  syncThemeButton();
+  try {
+    localStorage.setItem(VIEWER_THEME_KEY, root.dataset.theme);
+  } catch (_) { /* Keep the theme for this page when storage is disabled. */ }
+  window.dispatchEvent(new Event("viewer-theme-change"));
+};
+// Let Space activate this button without also triggering the playback shortcut.
+themeButton.onkeydown = (e) => {
+  if (e.code === "Space") e.stopPropagation();
+};
+
 document.getElementById("btnToggleSidebar").onclick = () => {
   elSidebar.classList.toggle("collapsed");
   document.getElementById("btnToggleSidebar").textContent = elSidebar.classList.contains("collapsed") ? ">" : "<";
@@ -8332,8 +8705,7 @@ function renderSceneInner(st) {
         ? st.meta.slot_present
         : null;
       let tPtr = 0;
-      function updateStrapsFor(pucks, imuArr, bonesArr, xShift, yShift, colRGB) {
-        const pcbQuats = st.data.pcb_quats;
+      function updateStrapsFor(pucks, imuArr, pcbQuats, bonesArr, xShift, yShift, colRGB) {
         if (!imuArr || !pcbQuats) return;
         for (let k = 0; k < 9; k++) {
           if (slotPresent ? !slotPresent[k] : (mode6t && (k === 1 || k === 7 || k === 8))) continue;
@@ -8368,13 +8740,13 @@ function renderSceneInner(st) {
         }
       }
       if (showRefEff) {
-        updateStrapsFor(refPucks, st.data.ref_imu_pos, st.data.ref_bones, refShift, activeAvatarDy, [0.22, 0.65, 0.95]);
+        updateStrapsFor(refPucks, st.data.ref_imu_pos, st.data.ref_pcb_quats, st.data.ref_bones, refShift, activeAvatarDy, [0.22, 0.65, 0.95]);
       }
       if (showOn) {
-        updateStrapsFor(onPucks, st.data.on_imu_pos, st.data.on_bones, onShift, activeAvatarDy, [0.96, 0.52, 0.22]);
+        updateStrapsFor(onPucks, st.data.on_imu_pos, st.data.on_pcb_quats, st.data.on_bones, onShift, activeAvatarDy, [0.96, 0.52, 0.22]);
       }
       if (showStockEff && st.stockData.stock_imu_pos) {
-        updateStrapsFor(stockPucks, st.stockData.stock_imu_pos, st.stockData.stock_bones, stockShift, activeAvatarDy, [0.96, 0.72, 0.14]);
+        updateStrapsFor(stockPucks, st.stockData.stock_imu_pos, st.stockData.stock_pcb_quats, st.stockData.stock_bones, stockShift, activeAvatarDy, [0.96, 0.72, 0.14]);
       }
       tetherGeo.attributes.position.needsUpdate = true;
       tetherGeo.attributes.color.needsUpdate = true;

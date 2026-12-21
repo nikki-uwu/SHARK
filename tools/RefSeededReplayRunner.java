@@ -83,6 +83,52 @@ public final class RefSeededReplayRunner {
     private static final int DUMP_RECORD_BYTES = 1288;
     private static final int N_DUMP_BONES = 18;
     private static final int N_IMUS = 9;
+
+    // The runners compile independently. Keep this SLIMEHR1 input guard identical in both.
+    // Replace a rejected packet only in the working buffer. Preserve its predecessor's
+    // receipt time, never borrowing an adjusted pose across a reset or disconnect.
+    private static final class ImuPacketHistory {
+        private final byte[] last = new byte[N_IMUS * 48];
+        private final long[] timeNs = new long[N_IMUS];
+        private int valid, reset;
+
+        void accept(ByteBuffer frame, int base) {
+            long now = frame.getLong(base);
+            int flags = frame.getInt(base + 16), rc = frame.getInt(base + 20);
+            if (rc != reset) valid = 0;
+            reset = rc;
+            for (int j = 0; j < N_IMUS; j++) {
+                int bit = 1 << (15 + j), slot = 48 * j, off = base + 120 + slot;
+                if ((flags & bit) == 0) {
+                    valid &= ~bit;
+                    continue;
+                }
+                double x = frame.getFloat(off), y = frame.getFloat(off + 4);
+                double z = frame.getFloat(off + 8), w = frame.getFloat(off + 12);
+                double n2 = x * x + y * y + z * z + w * w;
+                if (n2 >= 0.81 && n2 <= 1.21) {
+                    System.arraycopy(frame.array(), off, last, slot, 48);
+                    timeNs[j] = now;
+                    valid |= bit;
+                    continue;
+                }
+                flags &= ~(1 << (3 + j));
+                if ((valid & bit) != 0 && now >= timeNs[j]) {
+                    System.arraycopy(last, slot, frame.array(), off, 48);
+                    float age = frame.getFloat(off + 44);
+                    if (Float.isFinite(age) && age > -1f) frame.putFloat(off + 44, (float) (age + (now - timeNs[j]) * 1e-6));
+                } else {
+                    flags &= ~bit;
+                    Arrays.fill(frame.array(), off, off + 48, (byte) 0);
+                    frame.putFloat(off + 12, 1f);
+                    frame.putFloat(off + 28, 1f);
+                    frame.putFloat(off + 44, -1f);
+                }
+                frame.putInt(base + 16, flags);
+            }
+        }
+    }
+
     private static final int N_MOUNT_SLOTS = 7;
     private static final int TOTAL_EDGE_SLOTS = 9;
     private static final int HR_FLAG_PAUSE_TRACKING = 1 << 25;
@@ -566,6 +612,7 @@ public final class RefSeededReplayRunner {
             case "CORRECTING" -> 1;
             case "MONITORING" -> 2;
             case "PAUSED_POSTURE" -> 3;
+            case "PAUSED_CALIB" -> 5;
             case "RESET" -> 4;
             default -> -1;
         };
@@ -657,6 +704,7 @@ public final class RefSeededReplayRunner {
         boolean legTweaksEnabled = true;
         boolean sharkOff = false;
         boolean ignoreYawResets = false;
+        List<int[]> autoMountWindows = new ArrayList<>();
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -666,12 +714,21 @@ public final class RefSeededReplayRunner {
                 case "--no-leg-tweaks" -> legTweaksEnabled = false;
                 case "--shark-off" -> sharkOff = true;
                 case "--ignore-yaw-resets" -> ignoreYawResets = true;
+                case "--auto-mount-window" -> {
+                    int start = Integer.parseInt(args[++i]);
+                    int end = Integer.parseInt(args[++i]);
+                    if (start < 0 || end <= start || (!autoMountWindows.isEmpty()
+                        && autoMountWindows.get(autoMountWindows.size() - 1)[1] > start)) {
+                        throw new IllegalArgumentException("Expected sorted disjoint Auto-Mount frame intervals");
+                    }
+                    autoMountWindows.add(new int[]{start, end});
+                }
                 default -> throw new IllegalArgumentException("Unknown argument: " + args[i]);
             }
         }
         if (slimebinPath == null || seedJsonPath == null || dumpPosePath == null) {
             throw new IllegalArgumentException(
-                "Usage: RefSeededReplayRunner --slimebin <path> --seed-json <path> --dump-live-pose <path> [--no-leg-tweaks] [--shark-off] [--ignore-yaw-resets]"
+                "Usage: RefSeededReplayRunner --slimebin <path> --seed-json <path> --dump-live-pose <path> [--no-leg-tweaks] [--shark-off] [--ignore-yaw-resets] [--auto-mount-window startFrame endFrameExclusive]"
             );
         }
 
@@ -753,6 +810,7 @@ public final class RefSeededReplayRunner {
             boolean scanFirstFrame = true;
 
             raf.seek(HEADER_BYTES + (long) fStart * RECORD_BYTES);
+            ImuPacketHistory packets = new ImuPacketHistory();
             int rem = (fLast - fStart) + 1;
             while (rem > 0) {
                 int batch = Math.min(scanChunkFrames, rem);
@@ -761,6 +819,7 @@ public final class RefSeededReplayRunner {
                 ByteBuffer sbb = ByteBuffer.wrap(scanBuf, 0, toRead).order(ByteOrder.LITTLE_ENDIAN);
                 for (int b = 0; b < batch; b++) {
                     int base = b * RECORD_BYTES;
+                    packets.accept(sbb, base);
                     int fl = sbb.getInt(base + 16);
                     if (!anyLHandConn && (fl & (1 << 13)) != 0) {
                         float lx = sbb.getFloat(base + 56);
@@ -1002,6 +1061,8 @@ public final class RefSeededReplayRunner {
         double[] curTgtBuf9 = new double[N_IMUS];
         boolean bgRefHasOmYc = false;
         boolean curPause = false;
+        int autoMountIndex = 0;
+        boolean autoMountPaused = false;
         float[] tmpMountDeg7 = new float[N_MOUNT_SLOTS];
         double[] tmpSvfInfo9 = new double[N_IMUS];
         double[] polQRaw36 = new double[N_IMUS * 4];
@@ -1017,9 +1078,8 @@ public final class RefSeededReplayRunner {
             polQWf36[j * 4 + 3] = Math.cos(0.5 * curPsi[j]);
         }
         float[] qScratch = new float[4];
-        // carry_attachment: carry seeded chest & upper-arm local mount corrections
-        // (slots 2, 7, 8) across confirmed single-["yaw"] taps after f_start.
-        final int[] carrySlots = new int[]{2, 7, 8};
+        // A confirmed yaw-only tap replaces room heading. Keep each seeded local
+        // mount (including leg tilt) in the same frame as the retained strap levers.
         boolean carryArmed = false;
         boolean carryHalted = false;
         boolean carryActiveNow = false;
@@ -1124,6 +1184,7 @@ public final class RefSeededReplayRunner {
             raf.seek(HEADER_BYTES + (long) fStart * RECORD_BYTES);
             final int chunkFrames = 4096;
             byte[] chunk = new byte[chunkFrames * RECORD_BYTES];
+            ImuPacketHistory packets = new ImuPacketHistory();
             int fIdx = fStart;
 
             while (fIdx <= fLast) {
@@ -1134,6 +1195,7 @@ public final class RefSeededReplayRunner {
 
                 for (int b = 0; b < batch; b++, fIdx++) {
                     int base = b * RECORD_BYTES;
+                    packets.accept(bb, base);
                     nFramesOut++;
 
                     long nowNs = bb.getLong(base);
@@ -1144,6 +1206,22 @@ public final class RefSeededReplayRunner {
                     int flags = bb.getInt(base + 16);
                     int rc = bb.getInt(base + 20);
                     boolean hmdConn = (flags & (1 << 12)) != 0;
+                    // Matched dual-sink frames span capture and solve up to the apply frame.
+                    // Keep skeleton updates and LegTweaks live. This is separate from pauseTracking.
+                    boolean autoMountApplied = false;
+                    if (!sharkOff && autoMountIndex < autoMountWindows.size()) {
+                        while (autoMountIndex < autoMountWindows.size()
+                            && fIdx >= autoMountWindows.get(autoMountIndex)[1]) {
+                            autoMountApplied = fIdx == autoMountWindows.get(autoMountIndex)[1];
+                            autoMountIndex++;
+                        }
+                        boolean paused = autoMountIndex < autoMountWindows.size()
+                            && fIdx >= autoMountWindows.get(autoMountIndex)[0];
+                        if (paused != autoMountPaused) {
+                            mgr.setPausedForAutoBone(paused);
+                            autoMountPaused = paused;
+                        }
+                    }
 
                     if (nFramesOut == 1) {
                         prevRc = rc;
@@ -1154,7 +1232,7 @@ public final class RefSeededReplayRunner {
                         nextSwapEvalS = tS + 5.0;
                         if (!sharkOff && useRawMountOverride && rawMountOverrideRc == rc && resetEventLists != null) {
                             carryArmed = true;
-                            for (int cj : carrySlots) {
+                            for (int cj = 0; cj < N_IMUS; cj++) {
                                 if ((flags & (1 << (15 + cj))) == 0) continue;
                                 if (!rawMountLeftValid[cj] || !rawMountRightValid[cj]) continue;
                                 int co = base + 120 + cj * 48;
@@ -1245,7 +1323,7 @@ public final class RefSeededReplayRunner {
                                 // Keep ah/bgRef calibratedMountingMode(true) across mid-session resets:
                                 // loadResetTypes() reads only type (not source), so SHARK Auto-Mount applies
                                 // cannot be separated from manual resets, and Eq0 evaluates post-reset heading
-                                // without uncalibrated 60s b_0 re-learning; unlock onlineMounting (no re-seed).
+                                // without uncalibrated 60s b_0 re-learning. Matched Auto-Mount keeps the lock.
                                 sharedRing.onFullOrMountingReset();
                                 strap.onMountingOrFullReset(skel);
                                 if ("full".equalsIgnoreCase(rType)) {
@@ -1264,7 +1342,7 @@ public final class RefSeededReplayRunner {
                                     shiftDet.onMountingReset();
                                 }
                                 spine.reset();
-                                onlineMounting.setCalibratedMountingMode(false);
+                                onlineMounting.setCalibratedMountingMode(autoMountApplied);
                                 onlineMounting.reset();
                                 if (bgRefEnabled) {
                                     bgRef.setOmYawCompRad7(-1, null);
@@ -1487,7 +1565,7 @@ public final class RefSeededReplayRunner {
 
                         if (rawMountOverrideNow) {
                             // Reconstruct exact Reference R_meas_0 = Ry(psi_seg) * R_raw * L_mount
-                            // for xfer_rc* / batch_mount segments (reverts to imu_adj_rot after any real reset).
+                            // in the seed epoch. After a yaw tap the file supplies the new room heading.
                             mulQuatXyzw3Into(rawMountLeftXyzw[j], rnx, rny, rnz, rnw, rawMountRightXyzw[j], qScratch);
                         } else if (carryActiveNow && carrySlotValid[j]) {
                             if (normQuatXyzwD(qax, qay, qaz, qaw, carryTmpA)) {
@@ -1595,8 +1673,10 @@ public final class RefSeededReplayRunner {
                         bgRef.setPausedForTrackingState(curPause);
                     }
 
+                    // The HMD guard above still runs while Auto-Mount owns the pre-pose loop.
+                    boolean runPrePose = !sharkOff && !curPause && !autoMountPaused;
                     // 2. FrontEndSignalBus + PostureAndStandingState + TrackerAccelPolarityMonitor + Online estimators + BgRef
-                    if (!sharkOff && !curPause && !stab) {
+                    if (runPrePose && !stab) {
                         frontEndBus.updateFromSkeleton(skel, nowNs);
                         mgr.onSensorBindingsChanged(frontEndBus.getSlotChangedMask());
                         sharedRing.ingestFromSkeleton(skel, nowNs);
@@ -1729,14 +1809,14 @@ public final class RefSeededReplayRunner {
                         }
                         ah.stepHeading(bgRes, bgRef.getSimTimeSec(nowNs), dtS);
                     }
-                    if (!sharkOff && !curPause) {
+                    if (runPrePose) {
                         if (!stab) {
                             shiftDet.stepFromSharedRing(sharedRing, postureState, nowNs);
                         } else {
                             shiftDet.onResetOrPause();
                         }
                     }
-                    if (!sharkOff && !curPause && !stab) {
+                    if (runPrePose && !stab) {
                         if (tS >= nextSwapEvalS) {
                             while (nextSwapEvalS <= tS) nextSwapEvalS += 5.0;
                             mgr.evaluateLiveAlertsNow(nowNs);
@@ -1745,7 +1825,7 @@ public final class RefSeededReplayRunner {
 
                     // 3. Synchronous 3.5 s worker cadence
                     HeadingActuator.HeadingSnapshot curAhSnap = ah.getLastSnapshot();
-                    if (!sharkOff && !curPause && tS >= nextInferS) {
+                    if (runPrePose && tS >= nextInferS) {
                         while (nextInferS <= tS) nextInferS += 3.5;
                         ah.runFastObserverCycleOnce(true);
                         curAhSnap = ah.refreshSnapshot();
@@ -1832,7 +1912,7 @@ public final class RefSeededReplayRunner {
                         off += 40;
                     }
                     for (int j = 0; j < N_IMUS; j++) {
-                        double appDeg = curApp[j];
+                        double appDeg = ah.getPausedForCalibration() ? 0.0 : curApp[j];
                         double tgtDeg = curTgt[j];
                         if (!sharkOff && j < N_MOUNT_SLOTS) {
                             float yc = onlineMounting.getYawCompRad(j);
@@ -1849,7 +1929,7 @@ public final class RefSeededReplayRunner {
                         dumpBb.putFloat(736 + j * 4, (float) appDeg);
                         dumpBb.putFloat(772 + j * 4, (float) tgtDeg);
                     }
-                    dumpBb.putInt(808, encodeAhState(curState));
+                    dumpBb.putInt(808, encodeAhState(ah.getPausedForCalibration() ? "PAUSED_CALIB" : curState));
                     int lFlags = 0;
                     if (spine.isActive()) lFlags |= (1 << 0);
                     if (strap.isAllGreen()) lFlags |= (1 << 1);
@@ -1980,6 +2060,7 @@ public final class RefSeededReplayRunner {
         statusSidecar.put("seed_has_bone_offsets", seedHasBoneOffsets);
         statusSidecar.put("seed_proportions_source", seedProportionsSource);
         statusSidecar.put("shark_enabled", !sharkOff);
+        statusSidecar.put("auto_mount_windows", autoMountWindows);
         statusSidecar.put("ignore_yaw_resets", ignoreYawResets);
         statusSidecar.put("ignored_yaw_resets_count", ignoredYawResetCount);
         statusSidecar.put("capture_server_version", captureVer);

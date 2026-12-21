@@ -87,8 +87,7 @@ from offline_attachment import (
     resolve_attachment_events,
     recover_attachments,
 )
-from offline_knee_attachment import infer_knee_twists
-from offline_leg_mount_3d import solve_leg_mounting_3d
+from offline_leg_mount_3d import fit_leg_observation_chart, solve_leg_mounting_3d
 
 REF_ALGO_VERSION = "ref_v5"
 from arm_hmm_v4_4 import solve_arm_controller_yaw_chains_v44  # noqa: E402
@@ -1397,6 +1396,37 @@ def _detect_physical_imu_breaks(
     return out
 
 
+def _validated_imu_streams(d, t, conn, fresh, verbose=False):
+    """Reject grossly malformed IMU packets before normalization and filtering."""
+    raw, adj = d["imu_raw_rot"], d["imu_adj_rot"]
+    acc = d["imu_lin_acc"].astype(np.float64)
+    # Unit quaternions are a wire invariant. Allow 10% scale error (well
+    # beyond quantization) to reject gross corruption only. A unit quaternion
+    # cannot certify the accompanying acceleration. Retain the raw telemetry.
+    norm = np.linalg.norm(raw.astype(np.float64, copy=False), axis=-1)
+    invalid = conn & (~np.isfinite(norm) | (np.abs(norm - 1.0) > 0.1))
+    if not invalid.any():
+        return q_to_mat(raw), q_to_mat(adj), acc, conn, fresh
+
+    conn = conn & ~invalid
+    fresh = fresh & ~invalid
+    raw, adj = raw.copy(), adj.copy()
+    raw[invalid] = adj[invalid] = (0, 0, 0, 1)
+    r_raw, r_adj = q_to_mat(raw), q_to_mat(adj)
+    for k in np.flatnonzero(np.any(invalid, axis=0)):
+        ok, bad = fresh[:, k], invalid[:, k]
+        if ok.sum() < 2:
+            raise ValueError(f"Too few valid observations for corrupt IMU slot {k}")
+        # Keep the original stale samples outside the corrupt run. The normal
+        # stale-data pass after calibration still handles the full timeline.
+        r_raw[bad, k] = slerp_so3_gaps(t, r_raw[:, k], ok)[bad]
+        r_adj[bad, k] = slerp_so3_gaps(t, r_adj[:, k], ok)[bad]
+        acc[bad, k] = interpolate_stale_vec(t, acc[:, k], ok)[bad]
+    if verbose:
+        print(f"[OfflineRef] Excluded {invalid.sum()} corrupt IMU records")
+    return r_raw, r_adj, acc, conn, fresh
+
+
 def load_calibrated_session(
     slimebin_path: str | Path,
     use_meta_bo_strict: bool = False,
@@ -1425,9 +1455,7 @@ def load_calibrated_session(
 
     ph_raw = d["native_pos"][:, 0].astype(np.float64)
     rh_raw = q_to_mat(d["native_rot"][:, 0])
-    r_raw = q_to_mat(d["imu_raw_rot"])
-    r_adj = q_to_mat(d["imu_adj_rot"])
-    a_raw = d["imu_lin_acc"].astype(np.float64)
+    r_raw, r_adj, a_raw, conn, fresh_raw = _validated_imu_streams(d, t, conn, fresh_raw, verbose)
 
     # Global discontinuity / HMD-freeze / pause / stale-HMD detection
     dp_hmd = np.linalg.norm(np.diff(ph_raw, axis=0, prepend=ph_raw[0:1]), axis=-1)
@@ -4467,8 +4495,9 @@ def _estimate_offline_mounting(
     m_ref_deg[:, :3] = m_sub[:, :3]
     obs_mount_clean[:, :3] = obs_sub[:, :3]
 
-    # Full 3D SO(3) leg mounting solver (slots 3..6) replacing starved 1D Q_leg
-    M_leg, m_leg_deg, obs_leg, leg_shifts, _ = solve_leg_mounting_3d(
+    # The heading, lever and confidence fits use one common observation
+    # chart. Only the subsequent supported solve may assign physical motion.
+    M_leg, m_leg_deg, obs_leg, _, _ = fit_leg_observation_chart(
         sess,
         R_aligned,
         dead_post_all,
@@ -4488,13 +4517,6 @@ def _estimate_offline_mounting(
             "rc": rc_ev,
             "kind": f"mount_twist_{sh['tracker_name']}",
             "score": sh["jump_deg"],
-        })
-    for lsh in leg_shifts:
-        shift_events.append({
-            "t_s": float(lsh["t_s"]),
-            "rc": int(lsh["rc"]),
-            "kind": str(lsh["kind"]),
-            "score": float(lsh["score"]),
         })
 
     if mode_6t:
@@ -6726,6 +6748,30 @@ def _build_insp_summary_json(
     return json.dumps(payload, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
 
 
+def _bind_leg_coordinates(measured, p_fk, u_hat, bo, leg_delta):
+    """Change the board basis before final landing, two-link IK and MAP.
+
+    For provisional mount C and supported mount A, D = C.T @ A.
+    (R C) D = R A. Rotate the board-to-proximal offset back by D.T so the
+    same point in board coordinates is retained. The proximal joint of the
+    shin then moves with the knee. Fixed anatomical lengths stay on bone Y.
+    """
+    for k in range(3, 7):
+        D = leg_delta[:, k - 3]
+        anatomical = measured[:, k] @ D
+        # Edges 2..5 terminate at L_TH, R_TH, L_SH, R_SH respectively.
+        proximal = u_hat[:, k - 1, 3:]
+        proximal[:] = np.einsum("nji,nj->ni", D, proximal)
+        if k < 5:
+            distal = u_hat[:, k + 1, :3]
+            distal[:] = proximal
+            distal[:, 1] -= bo["upperLegLength"]
+            # The board offset in world coordinates has not changed.
+            # Only the knee translation shifts the shin FK anchor.
+            p_fk[:, k + 2] += bo["upperLegLength"] * (measured[:, k, :, 1] - anatomical[:, :, 1])
+        measured[:, k] = anatomical
+
+
 def _run_stage7_dcs_core(
     ph: np.ndarray,
     rh: np.ndarray,
@@ -6743,6 +6789,7 @@ def _run_stage7_dcs_core(
     p_use: dict[str, float],
     full_map: bool,
     dt: np.ndarray,
+    leg_delta: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Run Stage 7 DCS + 0.75 s sphere + [5, 14] Hz wobble, optionally through banded SO(3) MAP."""
     n = len(t)
@@ -6795,10 +6842,15 @@ def _run_stage7_dcs_core(
     p_landed_pre = 0.5 * (p_lf_pre + p_lb_pre)
 
     local_offs = _tracker_local_offsets_arr(bo, u_hat_arr)
+    # Estimate the neutral torso couplings once in sensor coordinates.
+    # Their upright frame selector uses both thighs. Re-selecting after
+    # a leg basis change would also change the shoulder and arm prior.
+    neutral = []
     R_body_pre = np.zeros_like(R_aligned)
     for sp in sub_spans:
         s0, s1 = sp["s0"], sp["s1"]
         rel_0 = _compute_neutral_couplings_per_span(R_aligned, s0, s1)
+        neutral.append(rel_0)
         R_body_pre[s0:s1] = _solve_r_body_batch_per_span(
             R_aligned[s0:s1], rh4[s0:s1], ph4[s0:s1], p_landed_pre[s0:s1], w_inst[s0:s1], bo, local_offs[s0:s1], rel_0
         )
@@ -6824,6 +6876,13 @@ def _run_stage7_dcs_core(
     }
     if not full_map:
         return out
+
+    if leg_delta is not None:
+        # Sensor-space velocity, trust and residual diagnostics above use
+        # one observation chart. The final landing and anatomical prior
+        # must be solved from the supported placements, not rotated later.
+        _bind_leg_coordinates(R_aligned, p_fk_raw, u_hat_arr, bo, leg_delta)
+        local_offs = _tracker_local_offsets_arr(bo, u_hat_arr)
 
     w_chain = _compute_chain_weights(w_dcs)
     v_anc_sh = v_anchor.copy()
@@ -6855,9 +6914,8 @@ def _run_stage7_dcs_core(
         rb[:, 0] = slerp_so3_batch(rb[:, 0], R_hp_2hz, use_lp)
 
     R_body = np.zeros_like(R_aligned)
-    for sp in sub_spans:
+    for sp, rel_0 in zip(sub_spans, neutral):
         s0, s1 = sp["s0"], sp["s1"]
-        rel_0 = _compute_neutral_couplings_per_span(R_aligned, s0, s1)
         R_body[s0:s1] = _solve_r_body_batch_per_span(
             R_aligned[s0:s1], rh4[s0:s1], ph4[s0:s1], p_landed[s0:s1], w_dcs[s0:s1], bo, local_offs[s0:s1], rel_0
         )
@@ -7321,26 +7379,9 @@ def reconstruct_reference(
         M_mount=M_mount_1,
     )
 
-    knee_twist_1 = np.zeros((n, 9), dtype=np.float64)
-    knee_events_1: list[dict[str, Any]] = []
-    if detect_strap_shifts:
-        knee_twist_1, knee_events_1 = infer_knee_twists(sess, R_al_1)
-        for k in (3, 4, 5, 6):
-            if not np.any(knee_twist_1[:, k]):
-                continue
-            delta = np.radians(knee_twist_1[:, k])
-            R_al_1[:, k] = R_al_1[:, k] @ rot_y_mat(delta)
-            L_mount_ref_1[:, k] = L_mount_ref_1[:, k] @ rot_y_mat(delta)
-            M_mount_1[:, k] = M_mount_1[:, k] @ rot_y_mat(delta)
-            m_apply_1[:, k] -= delta
-            m_ref_deg_1[:, k] -= knee_twist_1[:, k]
-            inverse = rot_y_mat(-delta)
-            for e, parent, child, _ in EDGES:
-                if parent == k:
-                    u_hat_1[:, e, :3] = (inverse @ u_hat_1[:, e, :3, None])[..., 0]
-                if child == k:
-                    u_hat_1[:, e, 3:] = (inverse @ u_hat_1[:, e, 3:, None])[..., 0]
-
+    # The observation chart already includes corroborated spins. A
+    # residual detector here could revive a rejected turn across a reset,
+    # tracking pause or unobserved leg.
     if mode_6t:
         R_al_1[:, 1] = R_al_1[:, 0]
         aw_al_1[:, 1] = aw_al_1[:, 0]
@@ -7363,7 +7404,7 @@ def reconstruct_reference(
 
     # =======================================================================
     # PASS 2: Outer Feedback Loop
-    # Feed Pass 1's refined 3D leg mounts (L_mount_ref_1 on 3..6), torso base,
+    # Feed Pass 1's provisional leg chart (L_mount_ref_1 on 3..6), torso base,
     # and Stage 7 clean-frame wobble weights (w_dcs_1) back into Pass 2 Stage 2,
     # then solve Pass 2 Stage 3 fresh from L_0 (zero prior double-counting!).
     # =======================================================================
@@ -7374,7 +7415,7 @@ def reconstruct_reference(
             L_base_p2[:, k] = L_mount_ref_1[:, k] @ rot_y_mat(m_apply_s3_1[:, k])
     for k in (3, 4, 5, 6):
         if slot_present[k]:
-            # Carry Pass 1's full 3D leg mounting into Pass 2 Stage 2 yaw & strap solve
+            # Carry the provisional chart into Pass 2 Stage 2 yaw and strap solve
             L_base_p2[:, k] = L_mount_ref_1[:, k]
     if mode_6t:
         L_base_p2[:, 1] = L_base_p2[:, 0]
@@ -7563,6 +7604,7 @@ def reconstruct_reference(
         R_aligned[:, 1] = R_aligned[:, 0]
 
     pcb_to_prox_2 = np.full((n, 9, 3), np.nan, dtype=np.float64)
+    deferred_hip_levers = []
     attachment_diagnostics, L_mount_ref = recover_attachments(
         sess,
         sub_spans_p2,
@@ -7579,41 +7621,26 @@ def reconstruct_reference(
         frame_weights=w_dcs_1,
         pcb_to_prox=pcb_to_prox_2,
         M_mount=M_mount_2,
+        deferred_hip_levers=deferred_hip_levers,
     )
 
-    # Pass 2 Stage 6: Residual knee axial twist check (Pass 1's twists are already in m_apply_rad)
-    attachment_diagnostics["knee_axial_events"] = list(knee_events_1)
-    if detect_strap_shifts:
-        knee_twist_2, knee_events_2 = infer_knee_twists(sess, R_aligned)
-        if knee_events_2:
-            attachment_diagnostics["knee_axial_events"].extend(knee_events_2)
-        for k in (3, 4, 5, 6):
-            if not np.any(knee_twist_2[:, k]):
-                continue
-            delta = np.radians(knee_twist_2[:, k])
-            R_aligned[:, k] = R_aligned[:, k] @ rot_y_mat(delta)
-            L_mount_ref[:, k] = L_mount_ref[:, k] @ rot_y_mat(delta)
-            m_apply_rad[:, k] -= delta
-            m_ref_deg[:, k] -= knee_twist_2[:, k]
-            inverse = rot_y_mat(-delta)
-            for e, parent, child, _ in EDGES:
-                if parent == k:
-                    u_hat_arr[:, e, :3] = (inverse @ u_hat_arr[:, e, :3, None])[..., 0]
-                if child == k:
-                    u_hat_arr[:, e, 3:] = (inverse @ u_hat_arr[:, e, 3:, None])[..., 0]
-        for knee_event in attachment_diagnostics["knee_axial_events"]:
-            for transition in ("observed_entry", "observed_exit"):
-                window = knee_event[transition]
-                if window is None:
-                    continue
-                event_time = 0.5 * (window[0] + window[1])
-                frame = min(n - 1, int(np.searchsorted(t, event_time)))
-                strap_shift_events.append(dict(
-                    t_s=event_time,
-                    rc=int(sess["rc"][frame]),
-                    kind="axial_remount_" + SHORT_NAMES[knee_event["tracker"]],
-                    score=abs(knee_event["correction_deg"]),
-                ))
+    # Pass 2 Stage 6. Solve physical leg placement from the aligned L0
+    # board rotations. The provisional chart is not a measurement, prior,
+    # or warm start. Keep its sensor coordinates through confidence and
+    # sphere inference below so anatomical tilt cannot alter arm trust.
+    physical, twist, leg_obs, leg_events, _ = solve_leg_mounting_3d(
+        sess, R_al_p2_raw, post_is_sit | post_is_kneel | post_is_lie,
+        attachment_events=attachment_events, w_dcs=w_dcs_1, detect_strap_shifts=detect_strap_shifts,
+    )
+    final_legs = sess["L_mount"][:, 3:7] @ physical[:, 3:7]
+    leg_delta = L_mount_ref[:, 3:7].swapaxes(-1, -2) @ final_legs
+    L_mount_ref[:, 3:7] = final_legs
+    m_ref_deg[:, 3:7] = twist
+    obs_mount_clean[:, 3:7] = leg_obs
+    del physical, final_legs
+    strap_shift_events.extend(leg_events)
+    # No residual second application of the same leg observation.
+    attachment_diagnostics["knee_axial_events"] = []
     for event in attachment_diagnostics["inferred_events"]:
         event_time = 0.5 * (event["start_s"] + event["end_s"])
         frame = min(n - 1, int(np.searchsorted(t, event_time)))
@@ -7642,7 +7669,7 @@ def reconstruct_reference(
     # -----------------------------------------------------------------------
     st7_2 = _run_stage7_dcs_core(
         ph, rh, R_aligned, aw_aligned, u_hat_arr, bo, fresh_eff, seg_id, sub_spans_p2,
-        t, t_filt, ph4, rh4, p_use, full_map=True, dt=dt,
+        t, t_filt, ph4, rh4, p_use, full_map=True, dt=dt, leg_delta=leg_delta,
     )
     edge_res = st7_2["edge_res"]
     r_acc = st7_2["r_acc"]
@@ -7655,6 +7682,12 @@ def reconstruct_reference(
     w_dcs = st7_2["w_dcs"]
     R_body = st7_2["R_body"]
     R_opt = st7_2["R_opt"]
+
+    # Do not let an inferred HIP position change the pose or its confidence.
+    # After the fit, use one consistent board location for all reported joint
+    # levers and tracker positions. Edge residuals still describe the fit.
+    for target, inferred in deferred_hip_levers:
+        target[:] = inferred
 
     insp_p2 = _snapshot_inspector_pass(
         sess, insp_idx, L_mount_ref, pcb_to_prox_2, yaw_drift_deg, edge_res, R_aligned, arm_deff_2

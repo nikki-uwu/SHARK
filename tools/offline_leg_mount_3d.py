@@ -18,11 +18,15 @@ per-leg Gauss-Newton / Cauchy-IRLS on so(3):
           strictly gated by dynamic hinge observability so zero-flexion legs
           NEVER bend under single-bone gravity alone (Signal B2 NO-GO).
 
-Per-tracker physical strap-spin transitions (from explicit handling windows or
-offline_knee_attachment's corroborated raw-board spin detector) loosen
-inter-knot smoothness strictly on the shifted tracker across the transition.
+The time path advances only on paired flexion or a corroborated, tracker-local
+reattachment. Ordinary increments hold both pitch gauges and common roll.
+A handling label alone quarantines data and grants no change. Physical spin
+detection uses repeated flexions plus the board's own raw movement.
 
-Pure ASCII. Production ref_v5 module.
+The observation chart retains the unconstrained knot smoother for the
+shared heading, lever and confidence fits. Its interpolation describes a
+provisional coordinate system only. The physical result is solved afresh
+from the aligned boards, never using a provisional mount as an observation.
 """
 
 from __future__ import annotations
@@ -174,6 +178,19 @@ def _slerp_knots_to_times(tk: np.ndarray, Mk: np.ndarray, t_query: np.ndarray) -
     return np.einsum("nij,njk->nik", M0, _so3_exp(w * alpha[:, None]))
 
 
+def _sample_native(t, idx, path, active):
+    """Only interpolate between adjacent supported 50 Hz states."""
+    left = np.searchsorted(idx, np.arange(len(t)), side="right") - 1
+    full = path[left]
+    inside = (np.arange(len(t)) != idx[left]) & np.r_[active, False][left]
+    if np.any(inside):
+        k = left[inside]
+        fraction = (t[inside] - t[idx[k]]) / (t[idx[k + 1]] - t[idx[k]])
+        d = _so3_log(path[k].transpose(0, 2, 1) @ path[k + 1])
+        full[inside] = path[k] @ _so3_exp(d * fraction[:, None])
+    return full
+
+
 def _solve_block_tridiag_6(diag: np.ndarray, off: np.ndarray, rhs: np.ndarray) -> np.ndarray:
     """Solve symmetric positive-definite block-tridiagonal system with 6x6 blocks.
 
@@ -285,6 +302,323 @@ def _sanitize_rot_seq(R: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return R_clean, fin
 
 
+def _right_jacobian(d):
+    """Body-frame derivative of Exp(d), including rotations across physical spins."""
+    x, y, z = d.T
+    zero = np.zeros_like(x)
+    S = np.stack((zero, -z, y, z, zero, -x, -y, x, zero), axis=1).reshape(-1, 3, 3)
+    a = np.linalg.norm(d, axis=1)[:, None, None]
+    b = np.maximum(a, 1.e-4)
+    c = np.where(a < 1.e-4, 1/6 - a*a/120, (b - np.sin(b)) / b**3)
+    return np.eye(3) - 0.5 * np.sinc(a / (2*np.pi))**2 * S + c * (S @ S)
+
+
+def _transverse_arc(t, raw, mate):
+    """Test a fixed tracker-local axis plus common limb motion.
+
+    The norm of the residual angular velocity after the best fixed-axis
+    fit is bounded by the mate's full angular speed under this hypothesis.
+    Compare L2 norms, with actual time weights. Multiplying the excess by
+    sqrt(duration) gives an angular scale in radians. This can rule out
+    a clean shaft turn, but cannot distinguish tilt from articulation.
+    """
+    dt = np.diff(t)
+    if len(dt) < 2:
+        return 0.0
+
+    def rates(r):
+        dr = r[:-1].transpose(0, 2, 1) @ r[1:]
+        return _so3_log(dr) / np.sqrt(dt[:, None])
+
+    singular = np.linalg.svd(rates(raw), compute_uv=False)
+    excess = np.linalg.norm(singular[1:]) - np.linalg.norm(rates(mate))
+    if excess <= 0.0:
+        return 0.0
+
+    # High-frequency vibration can have large angular speed while the
+    # orientation stays on a single arc. Require a coherent change of
+    # direction along the arc itself. Fit the transverse log components
+    # against principal travel f in [0,1]. For a + b f + c f^2, c is the
+    # change in slope between f=1/4 and f=3/4, in radians per full turn.
+    # A pure turn about ANY fixed axis has exactly zero curvature.
+    logs = _so3_log(raw[0].T @ raw)
+    weights = np.sqrt(np.r_[dt[0], dt[:-1] + dt[1:], dt[-1]] * 0.5)
+    centered = logs - np.average(logs, axis=0, weights=weights**2)
+    _, _, axes = np.linalg.svd(weights[:, None] * centered, full_matrices=False)
+    travel = centered @ axes[0]
+    if np.ptp(travel) == 0:
+        return 0.0
+    f = (travel - np.min(travel)) / np.ptp(travel)
+    design = np.column_stack((np.ones_like(f), f, f**2))
+    transverse = centered @ axes[1:].T
+    fit, _, rank, _ = np.linalg.lstsq(weights[:, None] * design, weights[:, None] * transverse, rcond=None)
+    if rank < 3:
+        return 0.0
+    return min(np.linalg.norm(fit[2]), excess * np.sqrt(t[-1] - t[0]))
+
+
+def _observed_duration(dt, exposure):
+    """Elapsed walk variance, limited by observation time on each flank.
+
+    Trusted flexion directly supports its own duration. Between bouts,
+    give full elapsed variance only once each flank has an effective
+    independent observation. Use the product of those exposure fractions
+    so an isolated sample at either end cannot unlock a whole knot.
+    This scales the prior only. The path never advances in a gap.
+    """
+    direct = np.minimum(exposure, dt)
+    mass = direct / TAU_EFF_S
+    before = np.minimum(1.0, np.r_[0.0, np.cumsum(mass[:-1])])
+    after = np.minimum(1.0, np.r_[np.cumsum(mass[:0:-1])[::-1], 0.0])
+    return np.sum(direct + (dt - direct) * before * after)
+
+
+def _process(t, tk, w, interval_ok, spins):
+    """Return a path parameter and a right-tangent basis for each knot span.
+
+    Only velocity rows A1/A2 identify Y_th, Y_sh and differential Z together.
+    Use the intersection of valid flexion stencils at both endpoints. Plane
+    and stance may inform a fitted level, never the permission to move it.
+    """
+    speed = np.minimum(w[:-1], w[1:])
+    walk = interval_ok & (speed > 1e-4)
+    measure = np.where(walk, speed * TAU_EFF_S, 0.0)
+    spin = np.zeros((len(walk), 2), dtype=bool)
+    windows = []
+    for side, (events, angle) in enumerate(spins):
+        for a, b, transverse in events or ():
+            i, j = np.searchsorted(t, a), np.searchsorted(t, b, side="right") - 1
+            if j <= i:
+                continue
+            # The corroborated raw arc localizes a transition. The flexion
+            # estimate initializes it. Fit its amplitude once from the rows.
+            arc = np.interp(np.linspace(a, b, j - i + 1), t, angle)
+            travel = np.abs(np.diff(arc))
+            if np.sum(travel) > 0.0:
+                windows.append((i, j, side, arc[-1] - arc[0], transverse, travel))
+                measure[i:j] = travel
+                spin[i:j, side] = travel > 0
+
+    # Group strictly overlapping spin windows into disjoint merged clusters so
+    # earlier endpoints are never truncated from `picks` and flanking walk
+    # counts look outside the full combined handling interval.
+    clusters = []
+    for row in sorted(windows, key=lambda r: (r[0], r[1], r[2])):
+        i, j = row[0], row[1]
+        if clusters and i < clusters[-1][1]:
+            ci, cj, evs = clusters[-1]
+            clusters[-1] = (ci, max(cj, j), evs + [row])
+        else:
+            clusters.append((i, j, [row]))
+
+    picks = np.unique(np.clip(np.searchsorted(t, tk), 0, len(t) - 1))
+    for ci, cj, _ in clusters:
+        picks = np.r_[picks[(picks < ci) | (picks > cj)], ci, cj]
+    picks = np.unique(picks)
+    K = len(picks)
+    overlap = any(len(evs) > 1 for _, _, evs in clusters)
+    m = 4 if overlap else 3
+    fraction = np.zeros((len(t), 2)) if overlap else np.zeros(len(t))
+    # Unit-normal variables per transition (3 normally; 4 when thigh and shin
+    # spin windows overlap on the same leg so each side owns independent
+    # columns), including exact zero columns. No variance floor and no solve
+    # against singular precision.
+    basis = np.zeros((K, 6, m))
+    warm = np.zeros((K, 6))
+    for k, (i, j) in enumerate(zip(picks, picks[1:])):
+        q = np.cumsum(measure[i:j])
+        if q[-1] == 0:
+            continue
+        if overlap:
+            if np.any(walk[i:j]):
+                fraction[i + 1:j, :] = (q[:-1] / q[-1])[:, None]
+        else:
+            fraction[i + 1:j] = q[:-1] / q[-1]
+        if np.any(walk[i:j]):
+            duration = _observed_duration(np.diff(t[i:j + 1]), measure[i:j])
+            basis[k, (1, 4), (0, 1)] = np.sqrt(duration) * Q_WALK_TW_RAD
+            basis[k, (2, 5), 2] = np.sqrt(duration / 2) * Q_WALK_PR_RAD * np.array([1., -1.])
+
+    bounds = sorted({0, len(t)}.union(*(c[:2] for c in clusters)))
+    for ci, cj, evs in clusters:
+        k = np.searchsorted(picks, ci)
+        # A known moved board with a retained mate makes the observed
+        # differential attributable to that board. Require independent
+        # active walks on both sides before releasing this second axis.
+        left = bounds[bounds.index(ci) - 1] if ci else 0
+        right = bounds[bounds.index(cj) + 1]
+        n0 = np.sum(w[left:ci])
+        n1 = np.sum(w[cj:right])
+        if min(n0, n1) > 2.0:
+            # Do not switch gauges on quantization noise. Compare the
+            # transverse angular scale with the nominal uncertainty in a
+            # change of two measured plane directions, using the existing
+            # per-board errors and independent flexion counts. This is a
+            # resolution check only. No extra row enters the objective.
+            variance = (SIGMA_PLANE_TH_RAD**2 + SIGMA_PLANE_SH_RAD**2) * (1.0 / n0 + 1.0 / n1)
+        else:
+            variance = np.inf
+        if len(evs) == 1:
+            i, j, side, angle, transverse, travel = evs[0]
+            if overlap:
+                q = np.cumsum(travel)
+                if q[-1] > 0.0:
+                    fraction[i + 1:j, side] = q[:-1] / q[-1]
+            y = 1 + 3 * side
+            basis[k, y, 0] = STEP_LOOSE_TW_RAD
+            warm[k, y] = angle
+            if transverse**2 > variance:
+                basis[k, y + 1, 1] = STEP_LOOSE_PR_RAD
+        else:
+            # Overlapping cluster: thigh (side=0) uses cols (0, 1); shin
+            # (side=1) uses cols (2, 3). Odd roll cols never collide with the
+            # walk differential-Z col (2). Each side keeps its own arc phase.
+            for side in (0, 1):
+                side_evs = [ev for ev in evs if ev[2] == side]
+                if not side_evs:
+                    continue
+                tw_col = 2 * side
+                pr_col = tw_col + 1
+                y = 1 + 3 * side
+                side_measure = np.zeros(cj - ci, dtype=np.float64)
+                total_angle = 0.0
+                max_transverse = 0.0
+                for i, j, _s, angle, transverse, travel in side_evs:
+                    side_measure[i - ci:j - ci] = travel
+                    total_angle += angle
+                    if abs(transverse) > abs(max_transverse):
+                        max_transverse = transverse
+                q = np.cumsum(side_measure)
+                if q[-1] > 0.0:
+                    fraction[ci + 1:cj, side] = q[:-1] / q[-1]
+                basis[k, y, tw_col] = STEP_LOOSE_TW_RAD
+                warm[k, y] = total_angle
+                if max_transverse**2 > variance:
+                    basis[k, y + 1, pr_col] = STEP_LOOSE_PR_RAD
+    return picks, fraction, basis, warm, walk, spin
+
+
+def _path(start, picks, f, u, basis):
+    """Physical trajectory and derivatives wrt (knot, step).
+
+    Ordinary path M Exp(f u) has right derivative [Exp(f u)^T, f Jr(f u) B].
+    This also covers a pure physical shaft spin, for which M e_y is fixed.
+
+    On corroborated multi-axis reattachment, the moved tracker can also
+    resolve the pair's differential tilt. The hinge still cannot measure
+    flexion zero. Keep the existing YXZ pitch gauge through the remount:
+    Ry(f a) M Rz(f b) preserves M[1,2] exactly. Carrying two local YZ logs
+    instead can generate a lasting pitch error after a turn and return.
+    Derivatives of a and b are the transformed vertical and local Z.
+    """
+    N = len(f)
+    m = basis.shape[2]
+    T = np.zeros((N, 6, 6 + m))
+    F = np.zeros((len(u), 6, 6 + m))
+    samples = np.searchsorted(picks, np.arange(N), side="right") - 1
+    mounts = []
+    for side, (initial, s) in enumerate(zip(start, (slice(0, 3), slice(3, 6)))):
+        f_s = f if f.ndim == 1 else f[:, side]
+        d = u[:, s]
+        ends = _so3_exp(d)
+        M = np.empty_like(ends)
+        M[0] = initial
+        pr_cols = basis[:, s.start + 2, 1::2]
+        turn = np.any(pr_cols != 0, axis=1)
+        ends[turn] = _so3_exp(d[turn] * [0, 0, 1])
+        for k in range(len(M) - 1):
+            M[k + 1] = M[k] @ ends[k] if np.any(d[k]) else M[k]
+            if turn[k]:
+                M[k + 1] = _rot_y(d[k, 1]) @ M[k + 1]
+        phase = f_s[:, None] * d[samples]
+        P = _so3_exp(phase)
+        turning = turn[samples]
+        P[turning] = _so3_exp(phase[turning] * [0, 0, 1])
+        path = M[samples] @ P
+        path[turning] = _rot_y(phase[turning, 1]) @ path[turning]
+        path[f_s == 0] = M[samples[f_s == 0]]
+        path[f_s == 1] = M[samples[f_s == 1] + 1]
+        mounts.append(path)
+        T[:, s, s] = P.transpose(0, 2, 1)
+        T[:, s, 6:] = f_s[:, None, None] * (_right_jacobian(phase) @ basis[samples, s])
+        F[:, s, s] = ends.transpose(0, 2, 1)
+        F[:, s, 6:] = _right_jacobian(d) @ basis[:, s]
+        for k in np.flatnonzero(turn):
+            pr_col = 1 + 2 * int(np.flatnonzero(pr_cols[k])[0])
+            tw_col = pr_col - 1
+            sel = turning & (samples == k)
+            T[sel, s, 6:] = 0.0
+            T[sel, s, 6 + tw_col] = f_s[sel, None] * STEP_LOOSE_TW_RAD * path[sel, 1]
+            T[sel, s.start + 2, 6 + pr_col] = f_s[sel] * STEP_LOOSE_PR_RAD
+            F[k, s, 6:] = 0.0
+            F[k, s, 6 + tw_col] = STEP_LOOSE_TW_RAD * M[k + 1, 1]
+            F[k, s.start + 2, 6 + pr_col] = STEP_LOOSE_PR_RAD
+
+    return mounts, T, F
+
+
+def _split_opening_gauge(F):
+    """Separate the three unmeasured opening axes from the hinge fit.
+
+    Local hinge Jacobians suppress pitch and common roll. Transport by
+    later Y/Z increments mixes those directions back into Y and Z. Keep
+    the three gauge coefficients as constants in the reduced chain, and
+    transport their derivatives separately. Only stance and the alignment
+    prior can observe them. The physical path and control derivatives are
+    unchanged, including across verified reattachments.
+    """
+    axes = np.eye(6)
+    differential = (axes[2] - axes[5]) / np.sqrt(2.0)
+    common = (axes[2] + axes[5]) / np.sqrt(2.0)
+    support = np.column_stack((axes[1], axes[4], differential))
+    gauge = np.empty((len(F), 6, 3))
+    gauge[0] = np.column_stack((axes[0], axes[3], common))
+    for k in range(1, len(F)):
+        gauge[k] = F[k - 1, :, :6] @ gauge[k - 1]
+
+    # Augmented state (supported trajectory, constant opening gauge).
+    m = F.shape[2] - 6
+    aug = np.zeros((len(F), 9, 9 + m))
+    aug[:, :6, :6] = F[:, :, :6]
+    aug[:, :6, 9:] = F[:, :, 6:]
+    aug[:, 6:, 6:9] = np.eye(3)
+    opening = np.vstack((support @ support.T, gauge[0].T))
+    return gauge, aug, opening
+
+
+def _chain_step(H, g, F, controls, opening=None):
+    """Eliminate each whitened step exactly, then recover in forward order.
+
+    At each knot x_next = F_x x + F_u du in right-local coordinates.
+    Future cost pulls back as F.T @ H_next @ F. The control prior has
+    identity Hessian even with zero physical rank. The opening map puts
+    the first state into the six physical coordinates before solving.
+    """
+    K, n, _ = F.shape
+    m = controls.shape[1]
+    H[:, n:, n:] += np.eye(m)
+    g[:, n:] -= controls
+    gains = np.empty((K, m, n + 1))
+    for k in range(K - 1, -1, -1):
+        gains[k] = np.linalg.solve(H[k, n:, n:], np.column_stack((H[k, n:, :n], g[k, n:])))
+        cross = H[k, :n, n:] @ gains[k]
+        D = H[k, :n, :n] - cross[:, :n]
+        D = (D + D.T) * 0.5
+        b = g[k, :n] - cross[:, n]
+        if k:
+            H[k - 1] += F[k - 1].T @ D @ F[k - 1]
+            g[k - 1] += F[k - 1].T @ b
+    if opening is None:
+        opening = np.eye(n)
+    x0 = np.linalg.solve(opening.T @ D @ opening, opening.T @ b)
+    x = opening @ x0
+    step = np.empty_like(controls)
+    for k in range(K):
+        step[k] = gains[k, :, n] - gains[k, :, :n] @ x
+        x = F[k] @ np.r_[x, step[k]]
+    return x0, step
+
+
 def _solve_one_leg_pair(
     t50: np.ndarray,
     dt50: np.ndarray,
@@ -303,14 +637,15 @@ def _solve_one_leg_pair(
     exclude_th: np.ndarray,
     exclude_sh: np.ndarray,
     bilateral_stand_gate: np.ndarray | None = None,
+    interval_ok: np.ndarray | None = None,
+    spin_th: list[tuple[float, float, float]] | None = None,
+    spin_sh: list[tuple[float, float, float]] | None = None,
+    sensor_chart: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     """Solve coupled 6-DOF SO(3) leg mounting (M_th, M_sh) on knots for one leg."""
     N = len(t50)
     all_trans = transitions_th + transitions_sh
     tk = _build_knots(float(t50[0]), float(t50[-1]), all_trans)
-    K = len(tk)
-    dividers = 0.5 * (tk[:-1] + tk[1:])
-    knot_of_frame = np.searchsorted(dividers, t50)
 
     # 0. Sanitize finiteness upfront so 0.0 * NaN can never corrupt weights or Jacobians
     R_hip, fin_hip = _sanitize_rot_seq(R_hip)
@@ -359,7 +694,7 @@ def _solve_one_leg_pair(
     q_phi_hi = 1.0 - _smoothstep((phi_deg - 50.0) / 6.0)
     q_phi = q_phi_lo * q_phi_hi
 
-    # Velocity gate (100% SO(3)-invariant: |dphi/dt| >= 0.35 * ||w_rel||, spd >= 25 deg/s)
+    # SO(3)-invariant relative speed and flexion share.
     q_spd = _smoothstep((np.degrees(spd_rel) - 22.0) / 16.0)
     flex_share = np.abs(dphi_dt) / np.maximum(spd_rel, 1e-6)
     q_share = _smoothstep((flex_share - 0.30) / 0.25)
@@ -368,7 +703,12 @@ def _solve_one_leg_pair(
     # Effective per-frame weights (in units of independent 0.20 s observations)
     dt_eff = np.clip(dt50_clean, 0.0, 0.10) / TAU_EFF_S
     w_plane = valid_pair.astype(np.float64) * w_frame * q_up * q_phi * dt_eff
+    if interval_ok is None:
+        interval_ok = valid_pair[:-1] & valid_pair[1:]
+    stencil = np.r_[False, interval_ok] & np.r_[interval_ok, False]
     w_vel = w_plane * q_spd * q_share * q_dphi
+    if not sensor_chart:
+        w_vel *= stencil
 
     # Signed hinge unit vector (ALWAYS +e_x regardless of 100+ deg mounting spin!)
     sgn_flex = np.where(dphi_dt >= 0.0, -1.0, 1.0)
@@ -395,30 +735,37 @@ def _solve_one_leg_pair(
     g0_th = -R_th[:, 1, :]
     g0_sh = -R_sh[:, 1, :]
 
-    # Dynamic hinge excitation summary -> drives Zero-Evidence Hold!
+    # Whole-recording excitation sets the overall prior strength.
     vel_eff_total = float(np.sum(w_vel))       # in 0.20 s units (10.0 = 2.0 s of clean flexing)
     plane_eff_total = float(np.sum(w_plane))
-    # Smoothly ramps 0 -> 1 over 0.8..3.0 s of clean active flexion (vel_eff = 4..15)
+    # Smoothly ramps 0 -> 1 over 0.4..2.0 s of clean active flexion (vel_eff = 2..10)
     obs_dyn = float(_smoothstep((vel_eff_total - 2.0) / 8.0)) * float(_smoothstep((plane_eff_total - 3.0) / 10.0))
-
-    # Index frames per knot for fast inner Gauss-Newton loop
-    vel_idx = [np.flatnonzero((knot_of_frame == j) & (w_vel > 1e-4)) for j in range(K)]
-    pln_idx = [np.flatnonzero((knot_of_frame == j) & (w_plane > 1e-4)) for j in range(K)]
-    st_idx = [np.flatnonzero((knot_of_frame == j) & (w_stand_raw > 1e-4)) for j in range(K)]
 
     # Normalize standing gravity weights so total epoch standing weight == 1.0 * obs_dyn
     # (anatomical stance bias is systematic, not independent 50 Hz white noise!)
     st_tot_s = float(np.sum(w_stand_raw))
     st_scale = (obs_dyn / st_tot_s) if (st_tot_s > 0.25 and obs_dyn > 1e-4) else 0.0
 
-    # Initialize knot rotations M_th[j], M_sh[j] from warm-start axial twists
-    picks = np.clip(np.searchsorted(t50, tk), 0, N - 1)
-    M_th = _rot_y(init_twist_th_rad[picks])
-    M_sh = _rot_y(init_twist_sh_rad[picks])
-    M_th_init = M_th.copy()
-    M_sh_init = M_sh.copy()
+    if sensor_chart:
+        # Keep the observation chart on its original 10 s grid. Its
+        # random walk is a regularizer, never a physical measurement.
+        picks = np.clip(np.searchsorted(t50, tk), 0, N - 1)
+        knot_of_frame = np.searchsorted((tk[:-1] + tk[1:]) * 0.5, t50)
+    else:
+        picks, f, basis, warm, walk, spin = _process(
+            t50, tk, w_vel, interval_ok, ((spin_th, init_twist_th_rad), (spin_sh, init_twist_sh_rad)))
+        tk = t50[picks]
+        knot_of_frame = np.searchsorted(tk, t50, side="right") - 1
+    K = len(tk)
+    vel_idx = [np.flatnonzero((knot_of_frame == j) & (w_vel > 1e-4)) for j in range(K)]
+    pln_idx = [np.flatnonzero((knot_of_frame == j) & (w_plane > 1e-4)) for j in range(K)]
+    st_idx = [np.flatnonzero((knot_of_frame == j) & (w_stand_raw > 1e-4)) for j in range(K)]
+    start = [_rot_y(r[:1])[0] for r in (init_twist_th_rad, init_twist_sh_rad)]
+    M_th_init = _rot_y(init_twist_th_rad[picks])
+    M_sh_init = _rot_y(init_twist_sh_rad[picks])
+    controls = np.zeros((K, 3 if sensor_chart else basis.shape[2]))
 
-    # Check if zero dynamic evidence: fast zero-evidence hold -> exact identity!
+    # No dynamic evidence and no physical event: exact identity.
     if obs_dyn < 1e-3 and np.max(np.abs(init_twist_th_rad)) < 1e-6 and np.max(np.abs(init_twist_sh_rad)) < 1e-6:
         eye_k = np.broadcast_to(np.eye(3, dtype=np.float64), (K, 3, 3)).copy()
         return (
@@ -430,27 +777,30 @@ def _solve_one_leg_pair(
             dict(obs_dyn=obs_dyn, vel_eff=vel_eff_total, plane_eff=plane_eff_total, stand_s=st_tot_s, iters=0),
         )
 
-    # Precompute inter-knot link precision (6-vector per edge j -> j+1)
-    link_prec = np.zeros((max(0, K - 1), 6), dtype=np.float64)
-    if K > 1:
-        dt_k = np.maximum(0.05, np.diff(tk))
-        base_var_th = np.array([Q_WALK_PR_RAD**2, Q_WALK_TW_RAD**2, Q_WALK_PR_RAD**2], dtype=np.float64)
-        base_var_sh = base_var_th.copy()
-        var_edge = np.empty((K - 1, 6), dtype=np.float64)
-        var_edge[:, :3] = dt_k[:, None] * base_var_th[None, :]
-        var_edge[:, 3:] = dt_k[:, None] * base_var_sh[None, :]
-        loose_var = np.array([STEP_LOOSE_PR_RAD**2, STEP_LOOSE_TW_RAD**2, STEP_LOOSE_PR_RAD**2], dtype=np.float64)
-        for tr_list, sl in ((transitions_th, slice(0, 3)), (transitions_sh, slice(3, 6))):
-            for a, b in tr_list:
-                # Loosen ONLY the shifted tracker across intervals overlapping [a, b]
-                ov = (tk[:-1] < b + 0.05) & (tk[1:] > a - 0.05)
-                if np.any(ov):
-                    ov_ids = np.flatnonzero(ov)
-                    inter = np.maximum(0.0, np.minimum(tk[ov_ids + 1], b) - np.maximum(tk[ov_ids], a))
-                    tot_in = float(np.sum(inter))
-                    frac = (inter / tot_in) if tot_in > 1e-6 else np.full(len(ov_ids), 1.0 / len(ov_ids))
-                    var_edge[ov_ids, sl] += frac[:, None] * loose_var[None, :]
-        link_prec = 1.0 / np.maximum(var_edge, 1e-12)
+    if sensor_chart:
+        M_th = M_th_init.copy()
+        M_sh = M_sh_init.copy()
+        # Precompute inter-knot link precision (6-vector per edge j -> j+1)
+        link_prec = np.zeros((max(0, K - 1), 6), dtype=np.float64)
+        if K > 1:
+            dt_k = np.maximum(0.05, np.diff(tk))
+            base_var_th = np.array([Q_WALK_PR_RAD**2, Q_WALK_TW_RAD**2, Q_WALK_PR_RAD**2], dtype=np.float64)
+            base_var_sh = base_var_th.copy()
+            var_edge = np.empty((K - 1, 6), dtype=np.float64)
+            var_edge[:, :3] = dt_k[:, None] * base_var_th[None, :]
+            var_edge[:, 3:] = dt_k[:, None] * base_var_sh[None, :]
+            loose_var = np.array([STEP_LOOSE_PR_RAD**2, STEP_LOOSE_TW_RAD**2, STEP_LOOSE_PR_RAD**2], dtype=np.float64)
+            for tr_list, sl in ((transitions_th, slice(0, 3)), (transitions_sh, slice(3, 6))):
+                for a, b in tr_list:
+                    # Loosen ONLY the shifted tracker across intervals overlapping [a, b]
+                    ov = (tk[:-1] < b + 0.05) & (tk[1:] > a - 0.05)
+                    if np.any(ov):
+                        ov_ids = np.flatnonzero(ov)
+                        inter = np.maximum(0.0, np.minimum(tk[ov_ids + 1], b) - np.maximum(tk[ov_ids], a))
+                        tot_in = float(np.sum(inter))
+                        frac = (inter / tot_in) if tot_in > 1e-6 else np.full(len(ov_ids), 1.0 / len(ov_ids))
+                        var_edge[ov_ids, sl] += frac[:, None] * loose_var[None, :]
+            link_prec = 1.0 / np.maximum(var_edge, 1e-12)
 
     # Identity prior precision per knot (distributed over K knots, amplified when obs_dyn is low)
     shrink_mult = 1.0 + (0.25 / max(obs_dyn, 1e-3)) ** 2
@@ -476,28 +826,58 @@ def _solve_one_leg_pair(
     inv_g_sh_r2 = 1.0 / (SIGMA_GRAV_ROLL_SH_RAD**2)
     inv_g_sh_p2 = 1.0 / (SIGMA_GRAV_PITCH_SH_RAD**2)
 
+    # Keep exported local confidence on the original nearest-knot windows.
+    # It summarizes data quality, not permission for a time increment.
+    nearest = np.searchsorted((tk[:-1] + tk[1:]) * 0.5, t50)
+    n_vel = np.bincount(nearest[w_vel > 1e-4], minlength=K)
+    n_plane = np.bincount(nearest[w_plane > 1e-4], minlength=K)
     H_dyn_final = np.zeros((K, 6, 6), dtype=np.float64)
     n_iters = 0
 
     for it in range(14):
         n_iters = it + 1
-        diag = np.zeros((K, 6, 6), dtype=np.float64)
-        off = np.zeros((max(0, K - 1), 6, 6), dtype=np.float64)
-        rhs = np.zeros((K, 6), dtype=np.float64)
-        H_dyn_cur = np.zeros((K, 6, 6), dtype=np.float64)
+
+        dim = 6 if sensor_chart else (9 + basis.shape[2])
+        diag = np.zeros((K, dim, dim))
+        rhs = np.zeros((K, dim))
+        H_dyn_cur = np.zeros((K, 6, 6))
+        if sensor_chart:
+            path_th = M_th[knot_of_frame]
+            path_sh = M_sh[knot_of_frame]
+        else:
+            u = warm + np.einsum("nij,nj->ni", basis, controls)
+            (path_th, path_sh), T, F = _path(start, picks, f, u, basis)
+            gauge, F, opening = _split_opening_gauge(F)
+
+        def add(idx, J, rw, residual, dynamic=True):
+            if dynamic:
+                split = np.searchsorted(nearest[idx], j, side="right")
+                H_dyn_cur[j] += (J[:split] * rw[:split, None]).T @ J[:split]
+                if split < len(J):
+                    H_dyn_cur[j + 1] += (J[split:] * rw[split:, None]).T @ J[split:]
+            if sensor_chart:
+                jac = J
+            else:
+                local = np.einsum("ni,nij->nj", J, T[idx])
+                jac = np.zeros((len(idx), 9 + basis.shape[2]))
+                jac[:, :6] = local[:, :6]
+                jac[:, 9:] = local[:, 6:]
+                if not dynamic:
+                    jac[:, 6:9] = local[:, :6] @ gauge[j]
+            weighted = (jac * rw[:, None]).T
+            diag[j] += weighted @ jac
+            rhs[j] -= weighted @ residual
 
         for j in range(K):
-            Mt = M_th[j]
-            Ms = M_sh[j]
-            Hj = np.zeros((6, 6), dtype=np.float64)
-            gj = np.zeros(6, dtype=np.float64)
+            Mt = M_th[j] if sensor_chart else path_th[picks[j]]
+            Ms = M_sh[j] if sensor_chart else path_sh[picks[j]]
 
             # --- Obs A1 (hinge axial twist) + Obs A2 (differential hinge roll) ---
             iv = vel_idx[j]
             if len(iv):
                 wv = w_vel[iv]
-                ut = u_w_th[iv] @ Mt  # (m, 3): Mt^T @ u_w_th
-                us = u_w_sh[iv] @ Ms  # (m, 3): Ms^T @ u_w_sh
+                ut = np.einsum("ni,nij->nj", u_w_th[iv], path_th[iv])
+                us = np.einsum("ni,nij->nj", u_w_sh[iv], path_sh[iv])
 
                 # A1-th: globally convergent axial twist over (-180, 180] deg
                 # (matches local ut[:, 2] / ut[:, 0] near 0 while removing the 180 deg antipodal basin)
@@ -506,8 +886,7 @@ def _solve_one_leg_pair(
                 rw = wv * inv_s_tw2 / (1.0 + (r_tw_t / CAUCHY_TW_RAD) ** 2)
                 J = np.zeros((len(iv), 6), dtype=np.float64)
                 J[:, 1] = ut_xz
-                Hj += (J * rw[:, None]).T @ J
-                gj -= (J * rw[:, None]).T @ r_tw_t
+                add(iv, J, rw, r_tw_t)
 
                 # A1-sh: globally convergent axial twist over (-180, 180] deg
                 us_xz = np.hypot(us[:, 0], us[:, 2])
@@ -515,8 +894,7 @@ def _solve_one_leg_pair(
                 rw = wv * inv_s_tw2 / (1.0 + (r_tw_s / CAUCHY_TW_RAD) ** 2)
                 J = np.zeros((len(iv), 6), dtype=np.float64)
                 J[:, 4] = us_xz
-                Hj += (J * rw[:, None]).T @ J
-                gj -= (J * rw[:, None]).T @ r_tw_s
+                add(iv, J, rw, r_tw_s)
 
                 # A2: screw-home-canceled differential hinge roll
                 # Since u_th.y contains +dgamma*cos(phi) and u_sh.y contains +dgamma,
@@ -529,16 +907,15 @@ def _solve_one_leg_pair(
                 J = np.zeros((len(iv), 6), dtype=np.float64)
                 J[:, 2] = -j_dr
                 J[:, 5] = j_dr
-                Hj += (J * rw[:, None]).T @ J
-                gj -= (J * rw[:, None]).T @ r_dr
+                add(iv, J, rw, r_dr)
 
             # --- Obs B (3D flexion-plane bone-shaft consistency; twist & roll only) ---
-            # Zero pitch columns (0, 3) so hinge residuals NEVER shrink phi via fake pitch!
+            # Exclude direct pitch columns from the hinge equation.
             ip = pln_idx[j]
             if len(ip):
                 wp = w_plane[ip]
                 # R_rel_c = Mt^T @ R_rel_0 @ Ms
-                Rc = np.einsum("ij,njk,kl->nil", Mt.T, R_rel_0[ip], Ms)
+                Rc = path_th[ip].transpose(0, 2, 1) @ R_rel_0[ip] @ path_sh[ip]
                 # Backward-bend check: in SlimeVR R_x(-phi)[2, 1] = -sin(phi) < 0.
                 # Only keep frames with consistent backward knee flexion hemisphere.
                 hem = Rc[:, 2, 1] < 0.15
@@ -558,8 +935,7 @@ def _solve_one_leg_pair(
                     J[:, 1] = -a[:, 2]
                     J[:, 2] = j_dr
                     J[:, 5] = -j_dr
-                    Hj += (J * rw[:, None]).T @ J
-                    gj -= (J * rw[:, None]).T @ r_bt
+                    add(ip[hem], J, rw, r_bt)
 
                     # B-sh: r = Rc[:, 1, 0] (differential roll + shin twist)
                     c = Rc[:, :, 0]
@@ -571,17 +947,14 @@ def _solve_one_leg_pair(
                     J[:, 2] = j_dr
                     J[:, 4] = -q[:, 2]
                     J[:, 5] = -j_dr
-                    Hj += (J * rw[:, None]).T @ J
-                    gj -= (J * rw[:, None]).T @ r_bs
-
-            H_dyn_cur[j] = Hj.copy()
+                    add(ip[hem], J, rw, r_bs)
 
             # --- Obs C (soft calm upright standing gravity gauge anchor, Cauchy-robust) ---
             ist = st_idx[j]
             if st_scale > 0.0 and len(ist):
                 ws = w_stand_raw[ist] * st_scale
-                gt = g0_th[ist] @ Mt  # (m, 3): Mt^T @ g0_th
-                gs = g0_sh[ist] @ Ms  # (m, 3): Ms^T @ g0_sh
+                gt = np.einsum("ni,nij->nj", g0_th[ist], path_th[ist])  # (m, 3): Mt^T @ g0_th
+                gs = np.einsum("ni,nij->nj", g0_sh[ist], path_sh[ist])  # (m, 3): Ms^T @ g0_sh
                 c_g = np.radians(6.0)
 
                 # Thigh roll: gt[:, 0], J_th = [0, -gt[:, 2], +gt[:, 1]]
@@ -589,73 +962,86 @@ def _solve_one_leg_pair(
                 J = np.zeros((len(ist), 6), dtype=np.float64)
                 J[:, 1] = -gt[:, 2]
                 J[:, 2] = gt[:, 1]
-                Hj += (J * rw[:, None]).T @ J
-                gj -= (J * rw[:, None]).T @ gt[:, 0]
+                add(ist, J, rw, gt[:, 0], dynamic=False)
 
                 # Thigh pitch: gt[:, 2], J_th = [-gt[:, 1], +gt[:, 0], 0]
                 rw = ws * inv_g_th_p2 / (1.0 + (gt[:, 2] / c_g) ** 2)
                 J = np.zeros((len(ist), 6), dtype=np.float64)
                 J[:, 0] = -gt[:, 1]
                 J[:, 1] = gt[:, 0]
-                Hj += (J * rw[:, None]).T @ J
-                gj -= (J * rw[:, None]).T @ gt[:, 2]
+                add(ist, J, rw, gt[:, 2], dynamic=False)
 
                 # Shin roll: gs[:, 0], J_sh = [0, -gs[:, 2], +gs[:, 1]]
                 rw = ws * inv_g_sh_r2 / (1.0 + (gs[:, 0] / c_g) ** 2)
                 J = np.zeros((len(ist), 6), dtype=np.float64)
                 J[:, 4] = -gs[:, 2]
                 J[:, 5] = gs[:, 1]
-                Hj += (J * rw[:, None]).T @ J
-                gj -= (J * rw[:, None]).T @ gs[:, 0]
+                add(ist, J, rw, gs[:, 0], dynamic=False)
 
                 # Shin pitch: gs[:, 2], J_sh = [-gs[:, 1], +gs[:, 0], 0]
                 rw = ws * inv_g_sh_p2 / (1.0 + (gs[:, 2] / c_g) ** 2)
                 J = np.zeros((len(ist), 6), dtype=np.float64)
                 J[:, 3] = -gs[:, 1]
                 J[:, 4] = gs[:, 0]
-                Hj += (J * rw[:, None]).T @ J
-                gj -= (J * rw[:, None]).T @ gs[:, 2]
+                add(ist, J, rw, gs[:, 2], dynamic=False)
 
-            # --- Weak identity / warm-start prior (Zero-Evidence Hold) ---
+            # --- Weak identity / warm-start prior, independent of support ---
             # Pull toward warm-start M_init (which is I outside detected spins,
             # and Ry(delta_spin) inside detected spins so spins are not shrunk!)
             r_id_th = _so3_log(M_th_init[j].T @ Mt)
             r_id_sh = _so3_log(M_sh_init[j].T @ Ms)
             r_id = np.concatenate([r_id_th, r_id_sh])
-            Hj += np.diag(id_prec_base)
-            gj -= id_prec_base * r_id
+            if sensor_chart:
+                diag[j] += np.diag(id_prec_base)
+                rhs[j] -= id_prec_base * r_id
+            else:
+                prior = np.column_stack((np.eye(6), gauge[j]))
+                diag[j, :9, :9] += prior.T @ (id_prec_base[:, None] * prior)
+                rhs[j, :9] -= prior.T @ (id_prec_base * r_id)
 
-            # Mild Levenberg damping for rock-solid convergence
-            Hj += 1e-4 * np.eye(6, dtype=np.float64)
-            diag[j] = Hj
-            rhs[j] = gj
-
-        # --- Temporal smoothness links on SO(3) ---
-        for j in range(K - 1):
-            lp = link_prec[j]
-            Lmat = np.diag(lp)
-            r_sm_th = _so3_log(M_th[j].T @ M_th[j + 1])
-            r_sm_sh = _so3_log(M_sh[j].T @ M_sh[j + 1])
-            r_sm = np.concatenate([r_sm_th, r_sm_sh])
-            # Residual is M_j^T M_{j+1} = exp(r_sm) -> d(r_sm) = d_{j+1} - d_j
-            diag[j] += Lmat
-            diag[j + 1] += Lmat
-            off[j] = -Lmat
-            rhs[j] += lp * r_sm
-            rhs[j + 1] -= lp * r_sm
-
-        step = _solve_block_tridiag_6(diag, off, rhs)
-        # Clamp per-iteration tangent step to 25 deg for safe SO(3) Gauss-Newton
-        max_step = float(np.max(np.abs(step)))
-        if max_step > np.radians(25.0):
-            step *= np.radians(25.0) / max_step
-
-        M_th = _project_so3(np.einsum("nij,njk->nik", M_th, _so3_exp(step[:, :3])))
-        M_sh = _project_so3(np.einsum("nij,njk->nik", M_sh, _so3_exp(step[:, 3:])))
         H_dyn_final = H_dyn_cur
+        if sensor_chart:
+            diag += 1e-4 * np.eye(6)
+            off = np.empty((K - 1, 6, 6))
+            # --- Temporal smoothness links on SO(3) ---
+            for j in range(K - 1):
+                lp = link_prec[j]
+                Lmat = np.diag(lp)
+                r_sm_th = _so3_log(M_th[j].T @ M_th[j + 1])
+                r_sm_sh = _so3_log(M_sh[j].T @ M_sh[j + 1])
+                r_sm = np.concatenate([r_sm_th, r_sm_sh])
+                # Residual is M_j^T M_{j+1} = exp(r_sm) -> d(r_sm) = d_{j+1} - d_j
+                diag[j] += Lmat
+                diag[j + 1] += Lmat
+                off[j] = -Lmat
+                rhs[j] += lp * r_sm
+                rhs[j + 1] -= lp * r_sm
 
-        if max_step < np.radians(0.03):
-            break
+            step = _solve_block_tridiag_6(diag, off, rhs)
+            # Clamp per-iteration tangent step to 25 deg for safe SO(3) Gauss-Newton
+            max_step = float(np.max(np.abs(step)))
+            if max_step > np.radians(25.0):
+                step *= np.radians(25.0) / max_step
+
+            M_th = _project_so3(np.einsum("nij,njk->nik", M_th, _so3_exp(step[:, :3])))
+            M_sh = _project_so3(np.einsum("nij,njk->nik", M_sh, _so3_exp(step[:, 3:])))
+            if max_step < np.radians(0.03):
+                break
+        else:
+            step0, dc = _chain_step(diag, rhs, F, controls, opening)
+            du = np.einsum("nij,nj->ni", basis, dc)
+            max_step = max(np.max(np.abs(step0)), np.max(np.abs(du)))
+            scale = np.radians(25.0) / max(np.radians(25.0), max_step)
+            start = np.asarray(start) @ _so3_exp(scale * step0.reshape(2, 3))
+            controls += scale * dc
+            if max_step < np.radians(0.003):
+                break
+
+    if not sensor_chart:
+        u = warm + np.einsum("nij,nj->ni", basis, controls)
+        (path_th, path_sh), _, _ = _path(start, picks, f, u, basis)
+        M_th = path_th[picks]
+        M_sh = path_sh[picks]
 
     # Local data-only 3D Fisher observability per knot (strictly from dynamic hinge H_dyn)
     weak_diag = np.array(
@@ -685,7 +1071,7 @@ def _solve_one_leg_pair(
         # Smooth continuous SNR curve (3.0 deg local 10-s sigma -> 0.50; 1.2 deg -> 0.86; 45 deg -> 0.004)
         obs_th_k[j] = 1.0 / (1.0 + (sig_tw_th / 3.0) ** 2)
         obs_sh_k[j] = 1.0 / (1.0 + (sig_tw_sh / 3.0) ** 2)
-        if len(vel_idx[j]) < 4 and len(pln_idx[j]) < 6:
+        if n_vel[j] < 4 and n_plane[j] < 6:
             obs_th_k[j] = 0.0
             obs_sh_k[j] = 0.0
 
@@ -697,6 +1083,16 @@ def _solve_one_leg_pair(
         iters=n_iters,
         n_knots=K,
     )
+
+    if sensor_chart:
+        return tk, M_th, M_sh, obs_th_k, obs_sh_k, diag_info
+    turns = []
+    for side, z in enumerate((2, 5)):
+        f_s = f if f.ndim == 1 else f[:, side]
+        for k in np.flatnonzero(np.any(basis[:, z, 1::2] != 0, axis=1)):
+            i, j = picks[k:k + 2]
+            turns.append((side, i, j, np.r_[f_s[i:j], 1.0], u[k, z - 1], u[k, z]))
+    diag_info.update(_path=(path_th, path_sh), _walk=walk, _spin=spin, _turns=turns)
     return tk, M_th, M_sh, obs_th_k, obs_sh_k, diag_info
 
 
@@ -707,6 +1103,31 @@ def solve_leg_mounting_3d(
     attachment_events: list[dict[str, Any]] | None = None,
     w_dcs: np.ndarray | None = None,
     detect_strap_shifts: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[dict[str, Any]], dict[str, Any]]:
+    """Fit the physical pair trajectories, exactly held outside supported intervals."""
+    return _fit_leg_pairs(sess, R_aligned, post_dead, attachment_events, w_dcs, detect_strap_shifts, False)
+
+
+def fit_leg_observation_chart(
+    sess: dict[str, Any],
+    R_aligned: np.ndarray,
+    post_dead: np.ndarray,
+    attachment_events: list[dict[str, Any]] | None = None,
+    w_dcs: np.ndarray | None = None,
+    detect_strap_shifts: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[dict[str, Any]], dict[str, Any]]:
+    """Provisional chart for the coupled sensor fit. Never export as the final mounting."""
+    return _fit_leg_pairs(sess, R_aligned, post_dead, attachment_events, w_dcs, detect_strap_shifts, True)
+
+
+def _fit_leg_pairs(
+    sess: dict[str, Any],
+    R_aligned: np.ndarray,
+    post_dead: np.ndarray,
+    attachment_events: list[dict[str, Any]] | None = None,
+    w_dcs: np.ndarray | None = None,
+    detect_strap_shifts: bool = True,
+    sensor_chart: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[dict[str, Any]], dict[str, Any]]:
     """Solve full 3D SO(3) leg mounting corrections M_leg (N, 9, 3, 3) on slots 3..6.
 
@@ -744,22 +1165,73 @@ def solve_leg_mounting_3d(
             transitions_by_k[k].append((a, b))
             in_handle_full[(t >= a) & (t <= b), k] = True
 
-    # 2. Automatic large mid-session axial spin detection (unifies 001619 103.5 deg spin)
+    spins_by_k = {k: [] for k in transitions_by_k}
+
+    # 2. Automatic large mid-session axial spin detection
     init_twist_rad_full = np.zeros((n, 9), dtype=np.float64)
     knee_events: list[dict[str, Any]] = []
+    # All native validity checks precede decimation, even if the caller
+    # disables physical event detection or supplies only aligned samples.
+    bad = np.zeros_like(fresh_raw, dtype=bool)
+    streams = (R_aligned, sess["r_raw"]) if "r_raw" in sess else (R_aligned,)
+    for k in (3, 4, 5, 6):
+        if slot_present[k]:
+            for stream in streams:
+                r = stream[:, k]
+                valid = np.all(np.isfinite(r), axis=(1, 2))
+                valid[valid] &= np.linalg.det(r[valid]) > 0
+                bad[:, k] |= ~valid
     if detect_strap_shifts:
-        knee_delta_deg, knee_events = infer_knee_twists(sess, R_aligned)
-        for k in (3, 4, 5, 6):
-            if np.any(knee_delta_deg[:, k] != 0.0):
-                init_twist_rad_full[:, k] = np.radians(knee_delta_deg[:, k])
+        aligned = R_aligned
+        # A pre/post hinge witness must itself be usable. The detector
+        # otherwise sees apparently healthy walks during tracking pauses.
+        detector_valid = fresh_raw & ~bad & ~pause_all[:, None] & ~post_dead[:, None]
+        if w_dcs is not None:
+            detector_valid &= np.isfinite(w_dcs) & (w_dcs > 0)
+        detector = dict(sess, fresh_raw=detector_valid)
+        if np.any(bad):
+            detector["r_raw"] = sess["r_raw"].copy()
+            detector["r_raw"][bad] = np.eye(3)
+            aligned = R_aligned.copy()
+            aligned[bad] = np.eye(3)
+        knee_delta_deg, knee_events = infer_knee_twists(detector, aligned)
+        accepted_events = []
         for ev in knee_events:
             k = int(ev["tracker"])
+            pair = (k, k + 2) if k < 5 else (k - 2, k)
+            # The detector runs at ~40 Hz. Its raw spin and its time
+            # profile must both be valid on the full native grid.
+            clean_spin = True
+            for key in ("observed_entry", "observed_exit"):
+                window = ev.get(key)
+                if window is None:
+                    continue
+                a, b = window[:2]
+                sl = slice(np.searchsorted(t, a), np.searchsorted(t, b, side="right"))
+                # Even a rejected transition contaminates its window.
+                in_handle_full[sl, k] = True
+                elapsed = np.diff(t[sl])
+                clean_spin &= (
+                    len(elapsed) > 0 and not np.any(pause_all[sl] | bad_global[sl])
+                    and np.all(detector_valid[sl][:, pair])
+                    and np.all((elapsed > 0) & (elapsed < 0.15))
+                    and np.all(np.diff(sess["rc"][sl]) == 0)
+                )
+            if not clean_spin:
+                continue
+            accepted_events.append(ev)
+            times = (t >= ev["start_s"]) & (t <= ev["end_s"])
+            init_twist_rad_full[times, k] = np.radians(knee_delta_deg[times, k])
             for tr_key in ("observed_entry", "observed_exit"):
                 win = ev.get(tr_key)
                 if win is not None:
                     a, b = float(win[0]), float(win[1])
                     transitions_by_k[k].append((a, b))
                     in_handle_full[(t >= a) & (t <= b), k] = True
+                    sl = slice(np.searchsorted(t, a), np.searchsorted(t, b, side="right"))
+                    mate = k + 2 if k < 5 else k - 2
+                    transverse = _transverse_arc(t[sl], sess["r_raw"][sl, k], sess["r_raw"][sl, mate])
+                    spins_by_k[k].append((a, b, transverse))
                     t_mid = 0.5 * (a + b)
                     f_mid = min(n - 1, max(0, int(np.searchsorted(t, t_mid))))
                     shift_events.append(
@@ -772,6 +1244,7 @@ def solve_leg_mounting_3d(
                             window=[a, b],
                         )
                     )
+        knee_events = accepted_events
     diag["knee_spin_events"] = knee_events
 
     # 3. Downsample cleanly to ~50 Hz for fast SO(3) Gauss-Newton solve
@@ -795,6 +1268,7 @@ def solve_leg_mounting_3d(
     fin_R_50 = np.all(np.isfinite(R_al_50), axis=(2, 3))
     if not np.all(fin_R_50):
         R_al_50[~fin_R_50] = np.eye(3, dtype=np.float64)
+    fin_R_50 &= ~bad[idx50]
     common_ok_50 = common_ok_50 & fin_R_50[:, 0] & fin_R_50[:, 2]
 
     # Bilateral calm upright standing gate for Obs C (rejects single-leg contrapposto stance)
@@ -850,6 +1324,16 @@ def solve_leg_mounting_3d(
             continue
         valid_th = common_ok_50 & fresh_raw[idx50, th] & fin_R_50[:, th]
         valid_sh = common_ok_50 & fresh_raw[idx50, sh] & fin_R_50[:, sh]
+        clean = ~(bad_global | pause_all | post_dead)
+        for k in (th, sh):
+            clean &= fresh_raw[:, k] & ~in_handle_full[:, k] & ~bad[:, k]
+            clean &= np.all(np.isfinite(R_aligned[:, k]), axis=(1, 2))
+            if w_dcs is not None:
+                clean &= np.isfinite(w_dcs[:, k]) & (w_dcs[:, k] > 0)
+        step_ok = clean[:-1] & clean[1:] & (sess["rc"][:-1] == sess["rc"][1:])
+        step_ok &= (np.diff(t) > 0) & (np.diff(t) < 0.15)
+        interval_ok = np.logical_and.reduceat(np.r_[step_ok, False], idx50)[:-1]
+        interval_ok &= np.diff(t50) < 0.15
         tk, M_th_k, M_sh_k, obs_th_k, obs_sh_k, d_info = _solve_one_leg_pair(
             t50=t50,
             dt50=dt50,
@@ -868,25 +1352,41 @@ def solve_leg_mounting_3d(
             exclude_th=in_handle_full[idx50, th],
             exclude_sh=in_handle_full[idx50, sh],
             bilateral_stand_gate=bilateral_stand_gate,
+            interval_ok=interval_ok,
+            spin_th=spins_by_k[th],
+            spin_sh=spins_by_k[sh],
+            sensor_chart=sensor_chart,
         )
 
-        # Interpolate smooth SO(3) knots back to native frames via exact geodesic SLERP
-        M_th_full = _slerp_knots_to_times(tk, M_th_k, t)
-        M_sh_full = _slerp_knots_to_times(tk, M_sh_k, t)
-
-        # Refine transition ramps inside detected raw-spin intervals using raw arc
-        # (M_th_k already jumps cleanly across [a, b]; geodesic SLERP between a and b
-        # follows the exact shortest-arc spin without overshoot!)
+        # Geodesics are local to adjacent samples. Unsupported edges are
+        # exact copies, even if a future knot has a different estimate.
+        if "_path" in d_info:
+            walk, spin = d_info.pop("_walk"), d_info.pop("_spin")
+            pt, ps = d_info.pop("_path")
+            M_th_full = _sample_native(t, idx50, pt, walk | spin[:, 0])
+            M_sh_full = _sample_native(t, idx50, ps, walk | spin[:, 1])
+            # A multi-axis remount has a held pitch gauge. Evaluate the
+            # same factorization between 50 Hz samples, not a geodesic.
+            for side, i, j, phase, yaw, roll in d_info.pop("_turns"):
+                full = (M_th_full, M_sh_full)[side]
+                path = (pt, ps)[side]
+                sl = slice(idx50[i], idx50[j] + 1)
+                f = np.interp(t[sl], t50[i:j + 1], phase)
+                Rz = _so3_exp(f[:, None] * np.array([0.0, 0.0, roll]))
+                full[sl] = _rot_y(f * yaw) @ (path[i] @ Rz)
+        else:
+            M_th_full = _slerp_knots_to_times(tk, M_th_k, t)
+            M_sh_full = _slerp_knots_to_times(tk, M_sh_k, t)
         M_leg[:, th] = M_th_full
         M_leg[:, sh] = M_sh_full
         m_leg_deg[:, th - 3] = _extract_bone_y_twist_deg(M_th_full)
         m_leg_deg[:, sh - 3] = _extract_bone_y_twist_deg(M_sh_full)
 
         # Native-frame observability mask (local Fisher quality * validity)
-        mask_th = (fresh_raw[:, th] & (~bad_global) & (~pause_all) & (~post_dead) & (~in_handle_full[:, th])).astype(
+        mask_th = (fresh_raw[:, th] & ~bad[:, th] & (~bad_global) & (~pause_all) & (~post_dead) & (~in_handle_full[:, th])).astype(
             np.float64
         )
-        mask_sh = (fresh_raw[:, sh] & (~bad_global) & (~pause_all) & (~post_dead) & (~in_handle_full[:, sh])).astype(
+        mask_sh = (fresh_raw[:, sh] & ~bad[:, sh] & (~bad_global) & (~pause_all) & (~post_dead) & (~in_handle_full[:, sh])).astype(
             np.float64
         )
         obs_leg[:, th - 3] = np.clip(np.interp(t, tk, obs_th_k) * mask_th, 0.0, 1.0)

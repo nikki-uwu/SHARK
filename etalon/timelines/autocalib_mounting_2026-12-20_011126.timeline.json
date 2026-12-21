@@ -1,0 +1,120 @@
+{
+  "schema_version": 2,
+  "recording": "autocalib_mounting_2026-12-20_011126.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "cohort": "next_gen_v1",
+  "tags": [
+    "next_gen_v1",
+    "mounting_cal",
+    "high_quality_walk"
+  ],
+  "n_frames": 8312,
+  "duration_s": 51.012,
+  "effective_hz": 162.935,
+  "dropped_frames": 0,
+  "server_version": "v21.1.7-shark-alpha-v2-dirty",
+  "portable_jar_sha256": "71d5deceadaa7c920b83ff02098c9d113479a4a04a960d2a1d38654dc9936e41",
+  "resets": [],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "hardware_profile": {
+    "imuChip": "ICM45686",
+    "connection": "HID",
+    "hmdModel": "Quest Pro",
+    "osFamily": "Windows",
+    "filterType": "none",
+    "filterAmount": 0.0
+  },
+  "notes": "Auto-Mount before the Concrete wear recording. Two deep bends and walking. The capture ends before the gap between the two files. No reset appears inside this calibration file.",
+  "linked_pair": {
+    "relationship": "auto_mount_then_live_followup",
+    "role": "auto_mount_capture",
+    "partner_recording": "rec_2026-12-20_012334.slimebin",
+    "partner_recording_id": "rec_2026-12-20_012334",
+    "self_start_utc": "2026-12-20T00:11:26.099Z",
+    "self_end_utc": "2026-12-20T00:12:17.111Z",
+    "partner_start_utc": "2026-12-20T00:23:34.306Z",
+    "partner_end_utc": "2026-12-20T02:25:50.482Z",
+    "gap_s": 677.195,
+    "gap_direction": "self_precedes_partner",
+    "resets_in_gap": "outside_recording",
+    "notes": "V4r replay of 011126 predicts adjusted rotations for all nine trackers at the first frame of 012334 within 0.85 degrees. Body lengths match. No application timestamp appears inside either capture."
+  },
+  "artifact_windows": [],
+  "ground_truth_windows": [
+    {
+      "id": "G01_calib_continuous_mount",
+      "kind": "calib_continuous_mount",
+      "t0_s": 0,
+      "t1_s": 51.012,
+      "slots": "all",
+      "notes": "The calibration capture contains two deep bends and walking. No application time appears inside the recording."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0001",
+      "t0_s": 0.0,
+      "t1_s": 5.446,
+      "label": "standing_before_auto_mount",
+      "notes": "The headset stays near 1.64 m. The existing mounting is in use, and rigid PIP is inactive during capture."
+    },
+    {
+      "id": "S0002",
+      "t0_s": 5.446,
+      "t1_s": 9.542,
+      "label": "first_deep_bend",
+      "notes": "The headset drops to about 0.93 m. V4r replay gives about 92 and 87 degrees of knee flexion, left and right. Compare the closing bend in 012334."
+    },
+    {
+      "id": "S0003",
+      "t0_s": 9.542,
+      "t1_s": 13.0,
+      "label": "straightening_between_bends",
+      "notes": "Headset returns to about 1.64 m and both hands stay low."
+    },
+    {
+      "id": "S0004",
+      "t0_s": 13.0,
+      "t1_s": 17.2,
+      "label": "second_deep_bend",
+      "notes": "The headset falls to about 0.95 m. Replayed knee flexion is about 93 degrees left and 86 right, close to the closing bend in 012334."
+    },
+    {
+      "id": "S0005",
+      "t0_s": 17.2,
+      "t1_s": 21.5,
+      "label": "hands_rise_together",
+      "notes": "Both hands lift in front of the torso while the headset stays near standing height."
+    },
+    {
+      "id": "S0006",
+      "t0_s": 21.5,
+      "t1_s": 30.0,
+      "label": "walking_and_turns",
+      "notes": "Both shins accelerate and the wearer changes direction repeatedly."
+    },
+    {
+      "id": "S0007",
+      "t0_s": 30.0,
+      "t1_s": 36.0,
+      "label": "walking_with_higher_hands",
+      "notes": "Both hands rise toward 1.4 m and then lower as the steps continue."
+    },
+    {
+      "id": "S0008",
+      "t0_s": 36.0,
+      "t1_s": 46.0,
+      "label": "another_turn_and_several_steps",
+      "notes": "Headset travel changes direction with repeated leg motion."
+    },
+    {
+      "id": "S0009",
+      "t0_s": 46.0,
+      "t1_s": 51.012,
+      "label": "final_upright_stance",
+      "notes": "The wearer returns upright. The replayed Auto-Mount predicts all nine adjusted rotations at the first wear frame within 0.85 degrees. The 677 s gap leaves the exact application time unobserved."
+    }
+  ]
+}

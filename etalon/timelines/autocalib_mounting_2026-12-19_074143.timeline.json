@@ -1,0 +1,97 @@
+{
+  "schema_version": 2,
+  "recording": "autocalib_mounting_2026-12-19_074143.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "cohort": "next_gen_v1",
+  "tags": [
+    "next_gen_v1",
+    "mounting_cal",
+    "high_quality_walk"
+  ],
+  "n_frames": 6559,
+  "duration_s": 40.398,
+  "effective_hz": 162.339,
+  "dropped_frames": 0,
+  "server_version": "v21.1.6-shark-alpha-v2-dirty",
+  "resets": [],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "hardware_profile": {
+    "imuChip": "ICM45686",
+    "connection": "HID",
+    "hmdModel": "Quest Pro",
+    "osFamily": "Windows",
+    "filterType": "none"
+  },
+  "notes": "Closing Auto-Mount during 064735. The first upright stance still shows inward thigh roll. Open the longer recording to see the reset and its immediate effect.",
+  "linked_pair": {
+    "relationship": "auto_mount_during_live_recording",
+    "role": "auto_mount_calibration",
+    "partner_recording": "rec_2026-12-19_064735.slimebin",
+    "partner_recording_id": "rec_2026-12-19_064735",
+    "self_start_utc": "2026-12-19T06:41:43.527Z",
+    "self_end_utc": "2026-12-19T06:42:23.925Z",
+    "partner_start_utc": "2026-12-19T05:47:35.556Z",
+    "partner_end_utc": "2026-12-19T06:42:38.550Z",
+    "gap_s": 0.0,
+    "gap_direction": "overlap",
+    "resets_in_gap": "not_applicable",
+    "notes": "All 6,559 frames also occur in the wear recording at 3247.972-3288.370 s. The reset occurs later in the wear file."
+  },
+  "artifact_windows": [],
+  "ground_truth_windows": [
+    {
+      "id": "G01_continuous_auto_mount",
+      "kind": "calib_continuous_mount",
+      "slots": "all",
+      "t0_s": 0.0,
+      "t1_s": 40.398,
+      "notes": "Known calibration interval. This file ends before application."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0001",
+      "t0_s": 0,
+      "t1_s": 7.2,
+      "label": "opening_stand_at_end_of_dance",
+      "notes": "Shared with 064735 from 3247.972 s. Compare the first quiet seconds here with 064538. The old mounting is still active."
+    },
+    {
+      "id": "S0002",
+      "t0_s": 7.2,
+      "t1_s": 12,
+      "label": "deep_bend",
+      "notes": "Headset height reaches about 0.95 m and rises again."
+    },
+    {
+      "id": "S0003",
+      "t0_s": 12,
+      "t1_s": 23,
+      "label": "first_walking_pass",
+      "notes": "Upright travel along the main room axis."
+    },
+    {
+      "id": "S0004",
+      "t0_s": 23,
+      "t1_s": 26,
+      "label": "short_standing_check",
+      "notes": "Look at the thigh angles before the next steps."
+    },
+    {
+      "id": "S0005",
+      "t0_s": 26,
+      "t1_s": 39,
+      "label": "second_walking_pass",
+      "notes": "The path now includes lateral travel."
+    },
+    {
+      "id": "S0006",
+      "t0_s": 39,
+      "t1_s": 40.398,
+      "label": "end_before_application",
+      "notes": "This file stops before the reset. Jump to 3288.904 s in 064735 for application and 3289.35 s for recovery."
+    }
+  ]
+}

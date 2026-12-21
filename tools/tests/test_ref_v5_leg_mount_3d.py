@@ -61,6 +61,7 @@ for _k in (
     os.environ.setdefault(_k, "1")
 
 import numpy as np
+import pytest
 import numpy.lib.format as npfmt
 from scipy.spatial.transform import Rotation
 
@@ -735,6 +736,16 @@ def test_end_to_end_reconstruct_reference_neg9deg_rth_roll_and_roundtrip(tmp_pat
     assert np.all(np.isfinite(ref["L_mount_ref"]))
     assert np.all(np.isfinite(ref["R_meas_aligned"]))
 
+    # The supported result must survive attachment recovery and export.
+    # Both standing intervals and all software-aligned board mappings
+    # are checked in the physical chart, including nontrivial board yaw.
+    for held in (t_s < 4.5, t_s > 23.5):
+        seq = ref["L_mount_ref"][held, 3:7]
+        assert np.all(seq == seq[0])
+    yaw = opr.rot_y_mat(ref["psi_seg_rad"][:, 3:7] + np.radians(ref["yaw_drift_deg"][:, 3:7]))
+    mapped = yaw @ sess["r_raw"][:, 3:7] @ ref["L_mount_ref"][:, 3:7]
+    np.testing.assert_allclose(mapped, ref["R_meas_aligned"][:, 3:7], atol=1e-6)
+
     # Both Pass 1 and Pass 2 recover +9 deg R_TH roll correction in Reference Inspector
     p1_rth_roll = float(np.median(ref["insp_p1_mount_deg"][:, 4, 2]))
     p2_rth_roll = float(np.median(ref["insp_p2_mount_deg"][:, 4, 2]))
@@ -1097,3 +1108,651 @@ def test_proportions_crosscheck_guess_user_for_path_parity() -> None:
     ):
         assert opc._guess_user_for_path(non_user) is None, f"False user match on {non_user}"
 
+
+
+# Tier 1. Deterministic native-rate synthetic data. Each test uses one CPU
+# thread and less than 0.5 GB including the Python interpreter and imports.
+
+
+def test_joint_roll_holds_unsupported_bent_leg_and_null_directions() -> None:
+    """A fixed bent knee, stale sample and software reset cannot spend a step."""
+    fs = 150.0
+    t = np.arange(int(fs * 90) + 1) / fs
+    # The left knee stays still while the right continues flexing.
+    R = np.broadcast_to(np.eye(3), (len(t), 9, 3, 3)).copy()
+    phase = np.sin(2 * np.pi * t)
+    for th, sh in ((3, 5), (4, 6)):
+        active = ((t < 30) | (t > 60)) if th == 3 else np.ones(len(t), dtype=bool)
+        elapsed = (np.minimum(t, 30) + np.maximum(t - 60, 0)) if th == 3 else t
+        R[:, th] = _rx(np.radians(4 * phase * active)) @ _rz(np.radians(-elapsed / 12))
+        R[:, sh] = _rx(np.radians(-30 - 9 * phase * active))
+    sess, aligned, dead = _make_leg_session(90, fs, R_true=R)
+    # Both faults fall between sampled timestamps during active flexion.
+    stale = int(10 * fs) + 1
+    reset = int(20 * fs) + 1
+    sess["fresh_raw"][stale, 5] = False
+    sess["rc"][reset:] += 1
+    M = olm3d.solve_leg_mounting_3d(sess, aligned, dead, detect_strap_shifts=False)[0]
+    gap = (t > 31) & (t < 59)
+    for k in (3, 5):
+        assert np.all(M[gap, k] == M[gap, k][0])
+        assert np.all(M[stale - 1:stale + 2, k] == M[stale, k])
+        assert np.all(M[reset - 1:reset + 2, k] == M[reset, k])
+    assert np.max(np.abs(M[gap, 4] - M[gap, 4][0])) > 1e-3
+    assert np.max(np.abs(M[-1, 3] - M[0, 3])) > 1e-3
+    for th, sh in ((3, 5), (4, 6)):
+        pair = M[:, [th, sh]]
+        d = olm3d._so3_log(pair[:-1].transpose(0, 1, 3, 2) @ pair[1:])
+        assert np.max(np.abs(d[:, :, 0])) < 1e-12
+        assert np.max(np.abs(d[:, 0, 2] + d[:, 1, 2])) < 1e-12
+
+
+def _handled_session(multi_axis: bool):
+    fs = 150.0
+    t = np.arange(int(80 * fs) + 1) / fs
+    walk = ((t > 4) & (t < 30)) | ((t > 42) & (t < 75))
+    R = _walking_leg_trajectories(t, walk, freq_hz=0.85)
+    f = np.clip((t - 34) / 3, 0, 1)
+    # A pure physical spin about the shaft of an obliquely attached board
+    # is different from a remount with a second, transverse component.
+    turn = _ry(np.radians(70 * f))
+    if multi_axis:
+        R[:, 4] = R[:, 4] @ _rz(np.radians(7 * f**2)) @ turn
+    else:
+        R[:, 4] = R[:, 4] @ turn @ _rz(np.radians(-6.0))
+    return _make_leg_session(80, fs, R_true=R)
+
+
+def test_pure_turn_does_not_authorize_transverse_motion_on_tilted_board() -> None:
+    """The delivered shaft direction must remain fixed on a pure physical spin."""
+    sess, aligned, dead = _handled_session(False)
+    M, _, _, events, _ = olm3d.solve_leg_mounting_3d(sess, aligned, dead)
+    assert len(events) == 1 and events[0]["tracker"] == 4
+    active = (sess["t"] >= 32) & (sess["t"] <= 39)
+    during = M[active, 4]
+    assert np.max(np.abs(during[:, :, 1] - during[0, :, 1])) < 1e-12
+    assert np.all(M[active, 6] == M[active, 6][0])
+    turn = np.degrees(olm3d._so3_log(during[0].T @ during[-1]))
+    assert abs(turn[1] + 70) < 3
+
+
+def test_remount_may_change_differential_once_without_moving_pitch_or_mate() -> None:
+    """A corroborated multi-axis turn keeps the mate and the YXZ pitch gauge."""
+    sess, aligned, dead = _handled_session(True)
+    M, _, _, events, _ = olm3d.solve_leg_mounting_3d(sess, aligned, dead)
+    assert len(events) == 1 and events[0]["tracker"] == 4
+    active = (sess["t"] >= 32) & (sess["t"] <= 39)
+    during = M[active, 4]
+    assert np.max(np.abs(during[:, 1, 2] - during[0, 1, 2])) < 1e-12
+    assert np.all(M[active, 6] == M[active, 6][0])
+    euler = Rotation.from_matrix(during[[0, -1]]).as_euler("YXZ", degrees=True)
+    assert abs(euler[1, 2] - euler[0, 2] + 7) < 1.0
+    assert abs(euler[1, 0] - euler[0, 0] + 70) < 3
+
+    # An unobserved, labeled handling interval cannot trigger any rotation.
+    marker = [dict(tracker="R_TH", start_s=32.0, end_s=39.0)]
+    held, _, _, events, _ = olm3d.solve_leg_mounting_3d(
+        sess, aligned, dead, attachment_events=marker, detect_strap_shifts=False
+    )
+    assert not events
+    assert np.all(held[active, 4] == held[active, 4][0])
+
+
+def test_native_invalid_rotation_is_safe_on_and_between_detector_samples() -> None:
+    """Reject an invalid detector window, never step across a malformed sample."""
+    for offset in (0, 1):
+        sess, aligned, dead = _handled_session(True)
+        i = int(35.6 * 150) + offset
+        sess["r_raw"][i, 4] = np.nan
+        aligned[i, 4] = 0.0
+        M, _, _, events, _ = olm3d.solve_leg_mounting_3d(sess, aligned, dead)
+        assert np.isfinite(M).all()
+        assert all(not a <= sess["t"][i] <= b for a, b in (e["window"] for e in events))
+        for k in (4, 6):
+            assert np.all(M[i - 1:i + 2, k] == M[i, k])
+
+
+def test_sample_trajectory_jacobians_cover_flexion_and_reattachment() -> None:
+    """The fitted observation and endpoint sensitivities match their actual paths."""
+    picks = np.array([0, 3])
+    f = np.array([0.0, 0.21, 0.72, 0.0])
+    start = _rx(np.array([0.08, -0.02])) @ _rz(np.array([0.14, 0.01]))
+    for remount in (False, True):
+        basis = np.zeros((2, 6, 3))
+        if remount:
+            basis[0, 1, 0] = olm3d.STEP_LOOSE_TW_RAD
+            basis[0, 2, 1] = olm3d.STEP_LOOSE_PR_RAD
+        else:
+            basis[0, (1, 4), (0, 1)] = 0.1
+            basis[0, (2, 5), 2] = [0.07, -0.07]
+        u = basis @ np.array([0.63, -0.26, 0.13])
+        path, T, F = olm3d._path(start, picks, f, u, basis)
+        for direction in np.eye(9):
+            eps = 1e-6
+            opening = start @ olm3d._so3_exp(eps * direction[:6].reshape(2, 3))
+            du = basis @ direction[6:]
+            trial = olm3d._path(opening, picks, f, u + eps * du, basis)[0]
+            d = [olm3d._so3_log(m.transpose(0, 2, 1) @ n) / eps for m, n in zip(path, trial)]
+            observed = np.column_stack(d)
+            np.testing.assert_allclose(observed[:-1], T[:-1] @ direction, atol=1e-7)
+            np.testing.assert_allclose(observed[-1], F[0] @ direction, atol=1e-7)
+
+
+def test_reduced_chain_matches_dense_elimination_with_zero_and_partial_rank() -> None:
+    """Data after a gap informs the same state, with no free increment in the gap."""
+    rng = np.random.default_rng(42)
+    K = 5
+    rows = rng.normal(size=(K, 15, 9))
+    H = rows.transpose(0, 2, 1) @ rows
+    g = rng.normal(size=(K, 9))
+    F = np.tile(np.eye(6, 9), (K, 1, 1))
+    F[0, (1, 4), (6, 7)] = 0.35
+    F[0, (2, 5), 8] = [0.15, -0.15]
+    F[2, 1, 6] = 0.8
+    controls = rng.normal(size=(K, 3))
+    x0, step = olm3d._chain_step(H.copy(), g.copy(), F, controls)
+    A = np.eye(6 + K * 3)
+    lhs, rhs = np.zeros_like(A), np.zeros(len(A))
+    D = A[:6]
+    for k in range(K):
+        J = np.vstack((D, A[6 + 3*k:9 + 3*k]))
+        lhs += J.T @ H[k] @ J
+        rhs += J.T @ g[k]
+        D = F[k] @ J
+    lhs[6:, 6:] += np.eye(3 * K)
+    rhs[6:] -= controls.ravel()
+    np.testing.assert_allclose(np.r_[x0, step.ravel()], np.linalg.solve(lhs, rhs), atol=1e-12)
+
+
+
+@pytest.mark.parametrize("fault", ("paused_walk", "dead_walk", "bad_spin", "reset", "stale", "pause"))
+def test_handling_needs_valid_motion_witnesses_and_a_clean_transition(fault) -> None:
+    """Duplicated observations or a marker cannot authorize an unusable turn."""
+    sess, aligned, dead = _handled_session(True)
+    t = sess["t"]
+    active = (t >= 32) & (t <= 39)
+    i = int(35.6 * 150) + 1
+    if fault == "paused_walk":
+        sess["raw"]["pause_tracking"][~active] = True
+    elif fault == "dead_walk":
+        dead[~active] = True
+    elif fault == "bad_spin":
+        sess["bad_global"][i] = True
+    elif fault == "reset":
+        sess["rc"][i:] += 1
+        sess["rc_segments"].append(dict(s0=i))
+    elif fault == "stale":
+        sess["fresh_raw"][i, 4] = False
+    else:
+        sess["raw"]["pause_tracking"][i] = True
+    M, _, _, events, _ = olm3d.solve_leg_mounting_3d(sess, aligned, dead)
+    assert not events, fault
+    for k in (4, 6):
+        assert np.all(M[active, k] == M[active, k][0]), fault
+
+
+@pytest.mark.parametrize("detect", (False, True))
+def test_native_fault_with_spin_detector_disabled_holds_and_masks_confidence(detect) -> None:
+    """Both the stencil and instantaneous validity include off-grid corruption."""
+    sess, aligned, dead = _handled_session(False)
+    samples = (1501, 1801, 2101)
+    aligned[samples[0], 4] = 0.0
+    aligned[samples[1], 4] *= -1.0
+    sess["r_raw"][samples[2], 4] = np.nan
+    M, _, confidence, _, _ = olm3d.solve_leg_mounting_3d(
+        sess, aligned, dead, detect_strap_shifts=detect
+    )
+    for i in samples:
+        assert confidence[i, 1] == 0
+        for k in (4, 6):
+            assert np.all(M[i - 1:i + 2, k] == M[i, k])
+
+
+@pytest.mark.parametrize("amplitude, frequency", ((0.0, 0), (0.01, 0), (0.05, 8), (0.2, 2)))
+def test_pure_turn_rejects_spurious_second_axis_from_rounding_and_wobble(amplitude, frequency) -> None:
+    """High angular speed from vibration need not imply a changed tilt."""
+    sess, aligned, dead = _handled_session(False)
+    t = sess["t"]
+    active = (t >= 32) & (t <= 39)
+    if amplitude == 0.0:
+        sess["r_raw"] = sess["r_raw"].astype(np.float32).astype(float)
+        aligned = aligned.astype(np.float32).astype(float)
+    for k, scale in ((4, 1.0), (6, 0.25)):
+        signal = (np.sin(2 * np.pi * t * frequency) if frequency else
+                  np.random.default_rng(k).normal(size=len(t)))
+        shake = _rx(np.radians(amplitude * scale) * signal * active)
+        sess["r_raw"][:, k] = shake @ sess["r_raw"][:, k]
+        aligned[:, k] = shake @ aligned[:, k]
+    M, _, _, events, _ = olm3d.solve_leg_mounting_3d(sess, aligned, dead)
+    assert len(events) == 1
+    axis = M[active, 4, :, 1]
+    assert np.max(np.abs(axis - axis[0])) < 1e-12
+
+
+def test_final_knee_fallback_and_anchors_are_anatomical() -> None:
+    """A provisional tilt must not rotate a two-link fallback or alter PCB offsets."""
+    bo = dict(opr.DEFAULT_FULL_OFFSETS)
+    n = 4
+    physical = np.broadcast_to(np.eye(3), (n, 9, 3, 3)).copy()
+    physical[:, 3] = _rx(np.radians(21.0))
+    physical[:, 5] = _rx(np.radians(-18.0))
+    chart = physical.copy()
+    chart[:, 3] = physical[:, 3] @ _rz(np.radians([0.0, -1.0, 3.0, 7.0]))
+    chart[:, 5] = physical[:, 5] @ _ry(np.radians([0.0, 3.0, -3.0, 5.0]))
+    D = chart[:, 3:7].swapaxes(-1, -2) @ physical[:, 3:7]
+    hmd = np.tile([0.0, 1.72, 0.0], (n, 1))
+    w = np.ones((n, 9))
+    w[:, 3] = 0.01
+    u = np.zeros((n, 9, 6))
+    u[:, 2:4, 3:] = [0.020, bo["upperLegLength"] / 2, 0.044]
+    u[:, 4:6, 3:] = [0.037, bo["lowerLegLength"] / 2, 0.031]
+    expected = u.copy()
+    for k in (3, 4, 5, 6):
+        u[:, k - 1, 3:] = np.einsum("nij,nj->ni", D[:, k - 3], expected[:, k - 1, 3:])
+    for levers in (u, expected):
+        levers[:, 4:6, :3] = levers[:, 2:4, 3:]
+        levers[:, 4:6, 1] -= bo["upperLegLength"]
+    def fk(r, lever):
+        return opr.build_full_skeleton_fk(hmd, physical[:, 0], r, bo, lever)["p_imu"]
+    anchors = fk(chart, u)
+    reference = fk(physical, expected)
+    opr._bind_leg_coordinates(chart, anchors, u, bo, D)
+    np.testing.assert_allclose(chart, physical, atol=1e-12)
+    np.testing.assert_allclose(anchors, reference, atol=1e-12)
+    np.testing.assert_allclose(u, expected, atol=1e-12)
+
+    def prior(r, p, lever):
+        return opr._solve_r_body_batch_per_span(
+            r, physical[:, 0], hmd, p, w, bo,
+            opr._tracker_local_offsets_arr(bo, lever), opr._compute_neutral_couplings_per_span(r, 0, n)
+        )
+    np.testing.assert_allclose(prior(chart, anchors, u), prior(physical, reference, expected), atol=1e-10)
+
+
+def test_process_changes_only_on_observed_edges_with_supported_variance() -> None:
+    """Two bouts supply a temporal baseline but no motion across the gap."""
+    t = np.linspace(0.0, 10.0, 501)
+    w = ((t < 2) | (t > 8)) * (0.02 / olm3d.TAU_EFF_S)
+    no_spin = (([], np.zeros_like(w)), ([], np.zeros_like(w)))
+    _, f, B, _, walk, _ = olm3d._process(t, t[[0, -1]], w, np.ones(500, bool), no_spin)
+    assert not np.any(walk[(t[:-1] >= 2) & (t[:-1] < 8)])
+    assert np.all(f[(t >= 2) & (t <= 8)] == f[100])
+    variance_s = (B[0, 1, 0] / olm3d.Q_WALK_TW_RAD) ** 2
+    assert 4.0 < variance_s <= 10.0 + 1e-12
+    np.testing.assert_array_equal(B[:, 2], -B[:, 5])
+    np.testing.assert_array_equal(B[:, [0, 3]], 0)
+
+
+
+def test_sparse_flexion_cannot_grant_a_full_knot_of_variance() -> None:
+    """Compare two isolated 20 ms edges with dense support over the same 10 s."""
+    dt = np.full(500, 0.02)
+    sparse = np.zeros_like(dt)
+    sparse[[0, -1]] = 0.02
+    # 40 ms directly measured plus 1/10 * 1/10 of the intervening time.
+    expected = 0.04 + (10.0 - 0.04) * 0.1**2
+    assert abs(olm3d._observed_duration(dt, sparse) - expected) < 1e-12
+    assert abs(olm3d._observed_duration(dt, dt) - 10.0) < 1e-12
+    assert olm3d._observed_duration(dt, np.zeros_like(dt)) == 0.0
+    # Redistributing each isolated exposure in time does not create data.
+    for rate in (50, 100, 200):
+        h = np.full(10 * rate, 1 / rate)
+        measured = np.zeros_like(h)
+        count = rate // 50
+        measured[:count] = measured[-count:] = 1 / rate
+        assert abs(olm3d._observed_duration(h, measured) - expected) < 1e-12
+
+
+def test_isolated_measurements_do_not_create_a_jump_at_knot_alignment() -> None:
+    """A 12 deg twist between walks is not localized by two isolated frames."""
+    fs = 50
+    t = np.arange(100 * fs + 1) / fs
+    for shift in (-0.2, 0.0, 0.2):
+        time = t - shift
+        keep = (time < 39.9) | (time > 50.2)
+        for start in (40.005, 49.905):
+            i = np.searchsorted(time, start)
+            # Four clean samples admit one interval with both stencils.
+            keep[i:i + 4] = True
+        phase = np.sin(2 * np.pi * time)
+        R = np.broadcast_to(np.eye(3), (len(t), 9, 3, 3)).copy()
+        R[:, 3] = _rx(np.radians(4 * phase)) @ _ry(np.radians(np.where(time < 45, 0, -12)))
+        R[:, 5] = _rx(np.radians(-30 - 9 * phase))
+        sess, aligned, dead = _make_leg_session(100, fs, R_true=R)
+        sess["fresh_raw"][~keep, 5] = False
+        M = olm3d.solve_leg_mounting_3d(sess, aligned, dead, detect_strap_shifts=False)[0][:, 3]
+        gap = (time > 40.2) & (time < 49.9)
+        assert np.all(M[gap] == M[gap][0])
+        step = np.degrees(olm3d._so3_log(M[:-1].transpose(0, 2, 1) @ M[1:]))
+        # Isolated edges should not exceed the nominal one-sample walk scale.
+        isolated = (time[:-1] >= 40) & (time[:-1] <= 50)
+        bound = np.degrees(olm3d.Q_WALK_TW_RAD) / np.sqrt(fs)
+        assert np.max(np.linalg.norm(step[isolated], axis=1)) <= bound
+        assert np.degrees(olm3d._so3_log(M[0].T @ M[-1]))[1] > 6.0
+
+
+def test_leg_anatomy_cannot_change_sensor_trust_or_upper_body_fallback() -> None:
+    """A thigh crossing the upright selector must not relearn the torso or arms."""
+    fs = 50
+    n = 6 * fs
+    t = np.arange(n) / fs
+    bo = dict(opr.DEFAULT_FULL_OFFSETS)
+    bend = np.sin(np.pi * t) > 0
+    ph = np.tile([0.0, 1.68, 0.0], (n, 1))
+    R = np.broadcast_to(np.eye(3), (n, 9, 3, 3)).copy()
+    R[:, 2] = _rx(np.radians(9.0 * bend))
+    R[:, 3] = _rx(np.radians(25.0 * bend))
+    R[:, 7] = _rz(np.radians(60 + 10 * np.cos(np.pi * t)))
+    aw = np.zeros((n, 9, 3))
+    aw[:, 7, 0] = 9.0 * np.sin(2 * np.pi * 8 * t)
+    u = np.zeros((n, 10, 6))
+    u[:, 2:4, 4] = bo["upperLegLength"] / 2
+    u[:, 4:6, 4] = bo["lowerLegLength"] / 2
+    u[:, 4:6, 1] = -bo["upperLegLength"] / 2
+    D = np.broadcast_to(np.eye(3), (n, 4, 3, 3)).copy()
+    D[:, 0] = _rx(np.radians(2.0))
+    def solve(change):
+        return opr._run_stage7_dcs_core(
+            ph, R[:, 0], R.copy(), aw, u.copy(), bo, np.ones((n, 9), dtype=bool),
+            np.zeros(n, dtype=int), [dict(s0=0, s1=n)], t, t, ph, R[:, 0],
+            dict(opr.DEFAULT_DCS_PARAMS), True, np.full(n, 1 / fs), leg_delta=change
+        )
+    changed = R.copy()
+    changed[:, 3:7] = R[:, 3:7] @ D
+    before = opr._compute_neutral_couplings_per_span(R, 0, n)
+    after = opr._compute_neutral_couplings_per_span(changed, 0, n)
+    assert np.max(np.abs(before[0, 2] - after[0, 2])) > 0.01
+    base, trial = solve(None), solve(D)
+    upper = [0, 1, 2, 7, 8]
+    np.testing.assert_array_equal(base["w_dcs"], trial["w_dcs"])
+    assert np.min(base["w_dcs"][:, 7]) < 0.5
+    for key in ("R_body", "R_opt", "p_landed"):
+        np.testing.assert_array_equal(base[key][:, upper], trial[key][:, upper])
+    assert np.max(np.abs(base["R_opt"][:, 3] - trial["R_opt"][:, 3])) > 1e-3
+
+def test_opening_gauge_is_invisible_to_dynamic_rows_and_matches_dense_chain() -> None:
+    """Transport must not make the opening pitch and common roll observable."""
+    rng = np.random.default_rng(180)
+    K = 5
+    basis = np.zeros((K, 6, 3))
+    basis[:, (1, 4), (0, 1)] = 0.08
+    basis[:, (2, 5), 2] = [0.06, -0.06]
+    basis[2] = 0
+    controls = rng.normal(size=(K, 3))
+    u = np.einsum("nij,nj->ni", basis, controls)
+    _, _, F = olm3d._path([np.eye(3)] * 2, np.arange(K), np.zeros(K), u, basis)
+    G, augmented, opening = olm3d._split_opening_gauge(F)
+
+    # Build the same weighted residuals twice. The direct dense system
+    # differentiates from the opening pose and every individual control.
+    # The chain only sees the local state and this knot's three controls.
+    cols = np.eye(6 + K * 3)
+    direct = cols[:6].copy()
+    active = (np.eye(6) - G[0] @ G[0].T) @ direct
+    H = np.zeros((K, 12, 12))
+    g = np.zeros((K, 12))
+    rows, target = [], []
+    for k in range(K):
+        J = rng.normal(size=(8, 6))
+        J[:, [0, 3]] = 0
+        J[:, 5] = -J[:, 2]
+        r = rng.normal(size=len(J))
+        H[k, :6, :6] = J.T @ J
+        g[k, :6] = J.T @ r
+        rows.append(J @ active)
+        target.append(r)
+        np.testing.assert_allclose(rows[-1][:, :6] @ G[0], 0, atol=1e-14)
+        block = cols[6 + 3*k:9 + 3*k]
+        if k == 0:
+            # Isotropic zero opening prior isolates any gauge leak.
+            H[k, :9, :9] += np.eye(9)
+            rows.append(direct)
+            target.append(np.zeros(6))
+        direct = F[k] @ np.vstack((direct, block))
+        active = F[k] @ np.vstack((active, block))
+        if k + 1 < K:
+            np.testing.assert_allclose(direct[:, :6] @ G[0], G[k + 1], atol=1e-14)
+    rows.append(cols[6:])
+    target.append(-controls.ravel())
+    x, dc = olm3d._chain_step(H, g, augmented, controls, opening)
+    dense = np.linalg.lstsq(np.vstack(rows), np.concatenate(target), rcond=None)[0]
+    np.testing.assert_allclose(np.r_[x, dc.ravel()], dense, atol=1e-12)
+    np.testing.assert_allclose(G[0].T @ x, 0, atol=1e-14)
+
+
+@pytest.mark.parametrize("twist", [-5.0, 5.0])
+def test_dynamic_hinge_cannot_invent_opening_pitch_without_stance(twist) -> None:
+    """Changing Y/Z offsets must not create persistent sagittal knee flexion."""
+    fs = 50
+    duration = 270
+    t = np.arange(duration * fs + 1) / fs
+    # Both true mounts have zero YXZ pitch. The knee always bends between
+    # 19 and 41 degrees, so no standing gravity observation is available.
+    slow = np.sin(2 * np.pi * t / 450)
+    y = np.radians(twist) * slow
+    z = np.radians(2.0) * slow
+    w = np.sin(2 * np.pi * 0.8 * t)
+    phi = np.radians(30 + 11 * w)
+    thigh = _rx(np.radians(6 * w))
+    shin = thigh @ _rx(-phi)
+    observed = np.broadcast_to(np.eye(3), (len(t), 9, 3, 3)).copy()
+    observed[:, 4] = thigh @ (_ry(y) @ _rz(z)).swapaxes(-1, -2)
+    observed[:, 6] = shin @ (_ry(-0.5 * y) @ _rz(-z)).swapaxes(-1, -2)
+    sess, aligned, dead = _make_leg_session(duration, fs, R_true=observed)
+    M, _, _, events, diag = olm3d.solve_leg_mounting_3d(sess, aligned, dead, detect_strap_shifts=False)
+    assert not events and diag["right"]["stand_s"] == 0
+    pitch = np.degrees(np.arcsin(-M[:, [4, 6], 1, 2]))
+    # Expressing finite right-local Y/Z increments in YXZ can itself give
+    # a second-order pitch of order |y z|. It cannot explain whole degrees.
+    second_order = abs(twist) * np.radians(2.0)
+    assert np.max(np.abs(pitch)) < second_order
+    assert np.ptp(M[:, 4, 0, 2]) > np.radians(2.0)
+
+
+# Tier 1. Overlapping same-leg dual-spin regression tests (parallel-safe, 1 CPU
+# thread, < 0.5 GB peak RSS). Invariant: overlapping thigh and shin spin
+# windows on the same leg own independent control columns (0, 1) vs (2, 3),
+# preserve non-truncated `_turns` and per-side arc phases, keep exact YXZ
+# pitch gauge and SO(3) validity, and leave non-overlapping/disjoint cases on
+# the exact 3-column 1D-phase path.
+
+
+def _assert_so3(mats: np.ndarray, atol: float = 1e-11) -> None:
+    eye = np.broadcast_to(np.eye(3), mats.shape)
+    np.testing.assert_allclose(mats.transpose(0, 2, 1) @ mats - eye, 0.0, atol=atol)
+    np.testing.assert_allclose(np.linalg.det(mats), 1.0, atol=atol)
+
+
+@pytest.mark.parametrize(
+    "case,th_win,sh_win,left_leg",
+    [
+        ("partial_overlap", (30.0, 36.0), (33.0, 39.0), False),
+        ("co_start_end", (30.0, 36.0), (30.0, 36.0), False),
+        ("nested_shin_in_thigh", (29.0, 39.0), (32.0, 36.0), False),
+        ("nested_thigh_in_shin", (32.0, 36.0), (29.0, 39.0), True),
+    ],
+)
+def test_overlapping_same_leg_dual_remount_independent_columns_and_so3(
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    th_win: tuple[float, float],
+    sh_win: tuple[float, float],
+    left_leg: bool,
+) -> None:
+    """Overlapping thigh+shin multi-axis remounts never collide or truncate."""
+    fs = 150.0
+    duration = 80
+    t = np.arange(int(duration * fs) + 1) / fs
+    t0 = min(th_win[0], sh_win[0]) - 2.0
+    t1 = max(th_win[1], sh_win[1]) + 2.0
+    walk = ((t > 4.0) & (t < t0)) | ((t > t1) & (t < 75.0))
+    R = _walking_leg_trajectories(t, walk, freq_hz=0.85)
+    th, sh = (3, 5) if left_leg else (4, 6)
+    th_yaw, th_roll = 65.0, 7.0
+    sh_yaw, sh_roll = -55.0, -5.0
+    f_th = np.clip((t - th_win[0]) / (th_win[1] - th_win[0]), 0.0, 1.0)
+    f_sh = np.clip((t - sh_win[0]) / (sh_win[1] - sh_win[0]), 0.0, 1.0)
+    R[:, th] = R[:, th] @ _rz(np.radians(th_roll * f_th**2)) @ _ry(np.radians(th_yaw * f_th))
+    R[:, sh] = R[:, sh] @ _rz(np.radians(sh_roll * f_sh**2)) @ _ry(np.radians(sh_yaw * f_sh))
+    sess, aligned, dead = _make_leg_session(duration, fs, R_true=R)
+
+    # Supply the two overlapping transition windows directly from the detector
+    # hook (since simultaneous mate motion conservatively suppresses the raw
+    # single-board detector) and bypass mate-speed damping on `_transverse_arc`
+    # so both sides exercise the full multi-axis remount path end to end.
+    def _dual_detector(_s, _a):
+        delta = np.zeros((len(t), 9))
+        delta[:, th] = -th_yaw * f_th
+        delta[:, sh] = -sh_yaw * f_sh
+        evs = [
+            dict(
+                tracker=th,
+                start_s=float(th_win[0]),
+                end_s=float(t[-1]),
+                correction_deg=-th_yaw,
+                observed_entry=[float(th_win[0]), float(th_win[1]), 0.0, 0.0],
+                observed_exit=None,
+            ),
+            dict(
+                tracker=sh,
+                start_s=float(sh_win[0]),
+                end_s=float(t[-1]),
+                correction_deg=-sh_yaw,
+                observed_entry=[float(sh_win[0]), float(sh_win[1]), 0.0, 0.0],
+                observed_exit=None,
+            ),
+        ]
+        return delta, evs
+
+    monkeypatch.setattr(olm3d, "infer_knee_twists", _dual_detector)
+    monkeypatch.setattr(olm3d, "_transverse_arc", lambda *_a, **_kw: 0.12)
+
+    M, _, _, events, _ = olm3d.solve_leg_mounting_3d(sess, aligned, dead)
+    _assert_so3(M[:, th])
+    _assert_so3(M[:, sh])
+    ev_trackers = sorted(e["tracker"] for e in events)
+    assert ev_trackers == [th, sh], f"{case}: got events {ev_trackers}"
+
+    spin_only = (t >= min(th_win[0], sh_win[0])) & (t <= max(th_win[1], sh_win[1]))
+    drs = {}
+    for k, exp_yaw, exp_roll in ((th, th_yaw, th_roll), (sh, sh_yaw, sh_roll)):
+        during = M[spin_only, k]
+        # Exact YXZ pitch invariance through the overlapping remount window.
+        assert np.max(np.abs(during[:, 1, 2] - during[0, 1, 2])) < 1e-12, f"{case} slot {k}"
+        euler = Rotation.from_matrix(during[[0, -1]]).as_euler("YXZ", degrees=True)
+        yaw_diff = ((euler[1, 0] - euler[0, 0] + 180.0) % 360.0) - 180.0
+        dr = euler[1, 2] - euler[0, 2]
+        drs[k] = dr
+        assert abs(yaw_diff + exp_yaw) < 1.0, f"{case} slot {k} yaw {yaw_diff:.2f} vs {-exp_yaw:.2f}"
+        assert abs(dr + exp_roll) < 2.5, f"{case} slot {k} roll {dr:.2f} vs {-exp_roll:.2f}"
+    # Differential roll is directly observable from the knee hinge.
+    assert abs((drs[th] - drs[sh]) + (th_roll - sh_roll)) < 0.5, (
+        f"{case} diff roll {drs[th] - drs[sh]:.2f} vs {-(th_roll - sh_roll):.2f}"
+    )
+
+
+def test_overlapping_dual_spin_mixed_with_disjoint_spin_and_jacobians() -> None:
+    """Mixed overlap+disjoint keeps 4-col independence and exact Jacobians."""
+    t = np.arange(0.0, 40.0 + 1e-9, 0.05)
+    tk = np.array([0.0, 10.0, 20.0, 30.0, 40.0])
+    w = np.where(((t >= 1.0) & (t <= 6.0)) | ((t >= 16.0) & (t <= 24.0)) | ((t >= 34.0) & (t <= 39.0)), 0.5, 0.0)
+    interval_ok = (w[:-1] > 0) & (w[1:] > 0)
+    ang_th = np.clip((t - 8.0) / 4.0, 0.0, 1.0) * np.radians(60.0)
+    ang_sh = (
+        np.clip((t - 10.0) / 4.0, 0.0, 1.0) * np.radians(-50.0)
+        + np.clip((t - 26.0) / 4.0, 0.0, 1.0) * np.radians(40.0)
+    )
+    spins = (([(8.0, 12.0, 0.12)], ang_th), ([(10.0, 14.0, 0.12), (26.0, 30.0, 0.0)], ang_sh))
+    picks, f, basis, warm, _, _ = olm3d._process(t, tk, w, interval_ok, spins)
+    assert f.shape == (len(t), 2)
+    assert basis.shape[2] == 4
+    k_ov = int(np.searchsorted(picks, np.searchsorted(t, 8.0)))
+    k_dj = int(np.searchsorted(picks, np.searchsorted(t, 26.0)))
+    assert basis[k_ov, 1, 0] == olm3d.STEP_LOOSE_TW_RAD and basis[k_ov, 2, 1] == olm3d.STEP_LOOSE_PR_RAD
+    assert basis[k_ov, 4, 2] == olm3d.STEP_LOOSE_TW_RAD and basis[k_ov, 5, 3] == olm3d.STEP_LOOSE_PR_RAD
+    assert basis[k_dj, 4, 0] == olm3d.STEP_LOOSE_TW_RAD
+    # Disjoint shin spin must still advance its own phase when overlap=True.
+    i_dj, j_dj = picks[k_dj], picks[k_dj + 1]
+    assert 0.25 < f[(i_dj + j_dj) // 2, 1] < 0.75
+    assert np.all(f[i_dj:j_dj, 0] == 0.0)
+    # Thigh finishes at t=12 while shin runs to t=14 inside merged cluster [8, 14].
+    i_12 = int(np.searchsorted(t, 12.0))
+    i_13 = int(np.searchsorted(t, 13.0))
+    assert f[i_12, 0] == 1.0 and f[i_13, 0] == 1.0
+    assert 0.5 < f[i_13, 1] < 1.0
+
+    # Verify exact finite-difference Jacobians for 4-column dual remount.
+    start = _rx(np.array([0.05, -0.03])) @ _rz(np.array([0.11, -0.08]))
+    controls = np.zeros((len(picks), 4))
+    controls[k_ov] = [0.2, -0.15, -0.3, 0.25]
+    controls[k_dj] = [0.1, 0.0, 0.0, 0.0]
+    u = warm + np.einsum("nij,nj->ni", basis, controls)
+    (pt, ps), T, F = olm3d._path(start, picks, f, u, basis)
+    _assert_so3(pt)
+    _assert_so3(ps)
+    samples = np.searchsorted(picks, np.arange(len(t)), side="right") - 1
+    in_ov = samples == k_ov
+    before_ov = samples < k_ov
+    eps = 1e-6
+    for col in range(4):
+        dc = np.zeros_like(u)
+        dc[k_ov, :] = basis[k_ov, :, col]
+        (pt2, ps2), _, _ = olm3d._path(start, picks, f, u + eps * dc, basis)
+        for side, p0, p1 in ((0, pt, pt2), (1, ps, ps2)):
+            s = slice(3 * side, 3 * side + 3)
+            obs = olm3d._so3_log(p0.transpose(0, 2, 1) @ p1) / eps
+            np.testing.assert_allclose(obs[before_ov], 0.0, atol=1e-12)
+            np.testing.assert_allclose(obs[in_ov], T[in_ov, s, 6 + col], atol=1e-6)
+            np.testing.assert_allclose(obs[picks[k_ov + 1]], F[k_ov, s, 6 + col], atol=1e-6)
+
+    # Touching / disjoint windows must stay on the exact 3-column 1D-phase path.
+    spins_touch = (([(8.0, 12.0, 0.12)], ang_th), ([(12.0, 16.0, 0.12)], ang_sh))
+    _, f_t, b_t, _, _, _ = olm3d._process(t, tk, w, interval_ok, spins_touch)
+    assert f_t.ndim == 1 and b_t.shape[2] == 3
+
+
+def test_overlapping_dual_remount_emits_both_turns_without_truncation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`_solve_one_leg_pair` emits non-truncated `_turns` for both sides."""
+    fs = 150.0
+    duration = 80
+    t = np.arange(int(duration * fs) + 1) / fs
+    walk = ((t > 4.0) & (t < 28.0)) | ((t > 42.0) & (t < 75.0))
+    R = _walking_leg_trajectories(t, walk, freq_hz=0.85)
+    f_th = np.clip((t - 30.0) / 6.0, 0.0, 1.0)
+    f_sh = np.clip((t - 33.0) / 6.0, 0.0, 1.0)
+    R[:, 4] = R[:, 4] @ _rz(np.radians(7.0 * f_th**2)) @ _ry(np.radians(65.0 * f_th))
+    R[:, 6] = R[:, 6] @ _rz(np.radians(-5.0 * f_sh**2)) @ _ry(np.radians(-55.0 * f_sh))
+    sess, aligned, dead = _make_leg_session(duration, fs, R_true=R)
+    stride = max(1, int(round(float(sess["fs_hz"]) / 50.0)))
+    idx50 = np.unique(np.r_[np.arange(0, len(t), stride), len(t) - 1])
+    t50 = t[idx50]
+    dt50 = np.add.reduceat(sess["dt"], idx50)
+    ok = (~sess["bad_global"][idx50]) & (~sess["raw"]["pause_tracking"][idx50]) & (~dead[idx50])
+    interval_ok = np.ones(len(t50) - 1, dtype=bool)
+    interval_ok[(t50[:-1] < 40.0) & (t50[1:] > 29.0)] = False
+    _, _, _, _, _, diag = olm3d._solve_one_leg_pair(
+        t50=t50,
+        dt50=dt50,
+        R_hip=aligned[idx50, 0],
+        R_ch=aligned[idx50, 2],
+        R_th=aligned[idx50, 4],
+        R_sh=aligned[idx50, 6],
+        valid_th=ok,
+        valid_sh=ok,
+        fw_th=np.ones(len(t50)),
+        fw_sh=np.ones(len(t50)),
+        transitions_th=[(30.0, 36.0)],
+        transitions_sh=[(33.0, 39.0)],
+        init_twist_th_rad=-np.radians(65.0 * f_th[idx50]),
+        init_twist_sh_rad=np.radians(55.0 * f_sh[idx50]),
+        exclude_th=(t50 >= 30.0) & (t50 <= 36.0),
+        exclude_sh=(t50 >= 33.0) & (t50 <= 39.0),
+        interval_ok=interval_ok,
+        spin_th=[(30.0, 36.0, 0.12)],
+        spin_sh=[(33.0, 39.0, 0.12)],
+    )
+    turns = diag["_turns"]
+    assert sorted(row[0] for row in turns) == [0, 1]
+    assert turns[0][1] == turns[1][1] and turns[0][2] == turns[1][2]
+    assert np.isclose(turns[0][3][-1], 1.0) and np.isclose(turns[1][3][-1], 1.0)
+    assert np.isclose(turns[0][3][0], 0.0) and np.isclose(turns[1][3][0], 0.0)

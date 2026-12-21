@@ -76,6 +76,7 @@ from ref_cache_lookup import (  # noqa: E402
     resolve_existing_reference_cache_path,
 )
 from read_highrate_rec import HEADER_BYTES as SLIMEBIN_REC_HEADER_BYTES, REC_DTYPE as SLIMEBIN_REC_DTYPE  # noqa: E402
+from replay_calibration import recorded_calibration  # noqa: E402
 from continuous_curve_eval import build_equalize_seed_from_ref  # noqa: E402
 from plot_ref_seeded_divergence import (  # noqa: E402
     EDGE_NAMES_9,
@@ -297,7 +298,7 @@ DEFAULT_JDK_DIR = _default_jdk_dir()
 SLIMEBIN_MAGIC = b"SLIMEHR1"
 SLIMEBIN_HEADER_BYTES = 32
 SLIMEBIN_RECORD_BYTES = 776
-BUNDLE_SCHEMA_VERSION = 8
+BUNDLE_SCHEMA_VERSION = 10  # All avatars hide rejected raw PCB samples.
 EQUALIZE_SCHEMA_VERSION = 2
 DEFAULT_MAX_HZ = 30.0
 
@@ -1291,11 +1292,13 @@ def _live_pose_dump_path(
     cache_key: str,
     engine: str | None = None,
     ignore_yaw_resets: bool = False,
+    *, slimebin_path: Path | None = None,
 ) -> Path:
     _normalize_engine(engine)
     fp = _java_artifacts_fingerprint()["combined"][:12]
     iyr_tag = ".no_yaw_rst" if ignore_yaw_resets else ""
-    return VIEWER_CACHE_DIR / f"{cache_key}.java_{fp}{iyr_tag}.full.live_pose.bin"
+    cal_tag = recorded_calibration(slimebin_path).tag if slimebin_path is not None else ""
+    return VIEWER_CACHE_DIR / f"{cache_key}.java_{fp}{cal_tag}{iyr_tag}.full.live_pose.bin"
 
 
 def _stock_full_dump_path(
@@ -1381,6 +1384,7 @@ def _find_live_pose_path(
     rec_or_key: str,
     engine: str | None = None,
     ignore_yaw_resets: bool = False,
+    *, slimebin_path: Path | None = None,
 ) -> Path | None:
     """Return cached full live replay ONLY if freshly built on current Java engine artifacts."""
     eng = _normalize_engine(engine)
@@ -1394,7 +1398,7 @@ def _find_live_pose_path(
             return None
     else:
         cache_key = rec_or_key
-    cand = _live_pose_dump_path(cache_key, engine=eng, ignore_yaw_resets=ignore_yaw_resets)
+    cand = _live_pose_dump_path(cache_key, engine=eng, ignore_yaw_resets=ignore_yaw_resets, slimebin_path=slimebin_path)
     status_path = Path(str(cand) + ".status.json")
     if not cand.is_file() or not status_path.is_file():
         return None
@@ -1994,7 +1998,7 @@ def _quick_scan_slimebin(
     ref_path = _find_ref_path(src_id, stem, slimebin_path)
     preferred_events = trusted_attachment_events(slimebin_path)
     preferred_id = reference_cache_path(slimebin_path, _ref_build_cache_dir(src_id), attachment_events=preferred_events).parent.name if preferred_events else ""
-    live_path = _find_live_pose_path(cache_key, engine=eng)
+    live_path = _find_live_pose_path(cache_key, engine=eng, slimebin_path=slimebin_path)
     ref_rel: str | None = None
     if ref_path is not None:
         try:
@@ -2232,6 +2236,8 @@ def _build_etalon_cmd(
         "--stride", "1",
         "--layout", str(layout),
     ]
+    if not shark_off:
+        cmd.extend(recorded_calibration(slimebin_path).args(seeded=False))
     if shark_off:
         cmd.append("--shark-off")
     if no_leg_tweaks:
@@ -2263,6 +2269,8 @@ def _build_ref_seeded_cmd(
         "--seed-json", str(seed_json),
         "--dump-live-pose", str(dump_out_path),
     ]
+    if not shark_off:
+        cmd.extend(recorded_calibration(slimebin_path).args(seeded=True))
     if shark_off:
         cmd.append("--shark-off")
     if no_leg_tweaks:
@@ -2580,6 +2588,8 @@ BINARY_ARRAY_ORDER: tuple[tuple[str, tuple[int, ...]], ...] = (
     ("on_quats", (18, 4)),
     ("hands", (2, 8)),
     ("pcb_quats", (9, 4)),
+    ("ref_pcb_quats", (9, 4)),
+    ("on_pcb_quats", (9, 4)),
     ("ref_imu_pos", (9, 3)),
     ("on_imu_pos", (9, 3)),
     ("knee_metrics", (3,)),
@@ -2590,6 +2600,7 @@ STOCK_BINARY_ARRAY_ORDER: tuple[tuple[str, tuple[int, ...]], ...] = (
     ("stock_bones", (18, 6)),
     ("stock_quats", (18, 4)),
     ("stock_imu_pos", (9, 3)),
+    ("stock_pcb_quats", (9, 4)),
     ("stock_knee_metrics", (3,)),
 )
 
@@ -2989,7 +3000,7 @@ def _compute_online_learning_gates(
         rc_cool[i] = cool_rem > 0.0
 
     tk_ok = (i_age[:, :7] >= -0.5) & (i_age[:, :7] <= 50.0) & (hd_w_g[:, :7] >= 0.45)
-    ah_paused = (ah_code_g == 3) | (ah_code_g == 0) | (ah_code_g == 4)
+    ah_paused = (ah_code_g == 3) | (ah_code_g == 0) | (ah_code_g == 4) | (ah_code_g == 5)
     hmd_ok_m = hmd_pos_ok & (h_age <= 50.0) & (~flags_g["hmd_lost"]) & (~rc_cool)
 
     on_mount_g = np.zeros((m, 9), dtype=np.float64)
@@ -3228,6 +3239,12 @@ def _mat3_to_quat_xyzw(R: np.ndarray) -> np.ndarray:
     return q.reshape(shape + (4,)).astype(np.float32)
 
 
+def _pcb_norm(q: np.ndarray) -> np.ndarray:
+    """Zero means unusable. Match the offline raw IMU check before normalizing."""
+    norm = np.linalg.norm(q.astype(np.float64, copy=False), axis=-1)
+    return np.where(np.isfinite(norm) & (np.abs(norm - 1.0) <= 0.1), norm, 0.0)
+
+
 def _recorded_pcb_quats(path: Path, frame_indices: np.ndarray) -> np.ndarray:
     """Raw PCB attitude in room coordinates. Zero means no usable recorded orientation."""
     out = np.zeros((len(frame_indices), 9, 4), dtype=np.float32)
@@ -3251,8 +3268,8 @@ def _recorded_pcb_quats(path: Path, frame_indices: np.ndarray) -> np.ndarray:
             bit = 1 << (15 + k)
             ok = ((rec["flags"][sample] & bit) != 0)
             for quat in (raw[:, k], adj[:, k]):
-                ok &= np.isfinite(quat).all(axis=1) & (np.linalg.norm(quat, axis=1) > 0.5)
-            if np.count_nonzero(ok) < 2:
+                ok &= _pcb_norm(quat) > 0.0
+            if np.count_nonzero(ok) < 3:
                 continue
             r = q_to_mat(raw[ok, k])
             # Pure room-yaw motion leaves gravity constant in the raw housing; the two yaw factors are then ambiguous.
@@ -3262,9 +3279,55 @@ def _recorded_pcb_quats(path: Path, frame_indices: np.ndarray) -> np.ndarray:
             if not np.isfinite(residual) or residual >= 3.0:  # Same usable mount-fit bound as the reference reader.
                 continue
             q = raw_at[:, k]
-            valid = ((rec["flags"][ii] & bit) != 0) & np.isfinite(q).all(axis=1) & (np.linalg.norm(q, axis=1) > 0.5)
+            valid = ((rec["flags"][ii] & bit) != 0) & (_pcb_norm(q) > 0.0)
             out[lo:hi, k][valid] = _mat3_to_quat_xyzw(rot_y_mat(yaw) @ q_to_mat(q[valid]))
     return out
+
+
+def _heading_pcb_quats(pcb: np.ndarray, yaw_rad: np.ndarray) -> np.ndarray:
+    """Left-compose world yaw. Local mounting belongs to the bone, never the board."""
+    x, y, z, w = np.moveaxis(pcb, -1, 0)
+    half = 0.5 * np.asarray(yaw_rad, dtype=np.float64)
+    c, s = np.cos(half), np.sin(half)
+    out = np.empty_like(pcb, dtype=np.float32)
+    out[..., 0] = c * x + s * z
+    out[..., 1] = c * y + s * w
+    out[..., 2] = c * z - s * x
+    out[..., 3] = c * w - s * y
+    out[~np.isfinite(out).all(axis=-1)] = 0.0
+    return out
+
+
+def _pcb_in_gauge(
+    path: Path, frame_indices: np.ndarray, psi: np.ndarray, *,
+    fallback: np.ndarray | None = None, override_rc: int | None = None,
+) -> np.ndarray:
+    """Use the exact reference or Equalize world gauge, including transferred mounts."""
+    count = (path.stat().st_size - SLIMEBIN_REC_HEADER_BYTES) // SLIMEBIN_REC_DTYPE.itemsize
+    if count <= 0 or len(frame_indices) == 0:
+        return np.zeros((len(frame_indices), 9, 4), dtype=np.float32)
+    rec = np.memmap(path, SLIMEBIN_REC_DTYPE, mode="r", offset=SLIMEBIN_REC_HEADER_BYTES, shape=(count,))
+    raw = rec["imu"]["raw_rot"][frame_indices]
+    mask = (rec["flags"][frame_indices, None] & (1 << np.arange(15, 24))) != 0
+    norm = _pcb_norm(raw)
+    mask &= norm > 0.0
+    raw[~mask] = 0.0
+    np.divide(raw, norm[..., None], out=raw, where=mask[..., None])
+    out = _heading_pcb_quats(raw, psi)
+    if override_rc is not None and fallback is not None:
+        # RefSeededReplayRunner returns to recorded mounting outside the initial epoch.
+        other = rec["reset_counter"][frame_indices] != override_rc
+        out[other] = fallback[other]
+    return out
+
+
+def _seed_pcb_quats(path: Path, frames: np.ndarray, seed: dict[str, Any], recorded: np.ndarray) -> np.ndarray:
+    if not seed.get("use_raw_mount_override"):
+        return recorded
+    return _pcb_in_gauge(
+        path, frames, np.asarray(seed["psi_seg_rad"]), fallback=recorded,
+        override_rc=int(seed["raw_mount_override_rc"]),
+    )
 
 
 def _tracker_puck_positions(
@@ -3315,6 +3378,8 @@ def _tracker_puck_positions(
         hip_mean = np.sum(np.where(sides[..., None], hip, 0.), axis=1) / np.maximum(sides.sum(axis=1, keepdims=True), 1)
         offsets = np.concatenate([np.where(sides.any(axis=1)[:, None], hip_mean, -u_hat[:, 0, :3])[:, None],
                                   -u_hat[:, 1:2, :3], -u_hat[:, 1:8, 3:6]], axis=1)
+        # Server makeVisual uses hip sockets for axial height and spine E0 for depth.
+        offsets[:, 0, ::2] = np.where(valid[:, :1], -u_hat[:, 0, :3:2], offsets[:, 0, ::2])
         offsets[:, 2, 1] -= length[:, 2]
         learned = valid[:, [0, 1, 1, 2, 3, 4, 5, 6, 7]].copy()
         learned[:, 0] |= sides.any(axis=1)
@@ -3392,8 +3457,9 @@ def _extract_online_arrays_at_indices(
     on_quats = np.where(bad_q[..., None], np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), on_quats / np.maximum(q_nrm, 1e-6))
 
     u_hat = live.get("u_hat_live")
+    on_pcb = _heading_pcb_quats(pcb_quats, np.radians(app_yaw))
     on_imu_pos = _tracker_puck_positions(
-        on_bones, on_quats, pcb_quats, u_hat[live_idx] if u_hat is not None else None,
+        on_bones, on_quats, on_pcb, u_hat[live_idx] if u_hat is not None else None,
         None if seeded_straps else flags["edge_green"],
     )
 
@@ -3413,6 +3479,7 @@ def _extract_online_arrays_at_indices(
         "on_bones": on_bones,
         "on_quats": on_quats,
         "on_imu_pos": on_imu_pos,
+        "on_pcb_quats": on_pcb,
         "knee_metrics": knee_metrics,
     }
 
@@ -3483,14 +3550,14 @@ def _bundle_cache_key(
     r_st = ref_path.stat()
     l_st = live_path.stat()
     ref_hash = (_read_ref_meta_fast(ref_path) or {}).get("ref_algo_hash")
-    # Keep historical flat-cache bundle keys. Versioned caches also identify their options and solver.
+    # Versioned caches identify their options and solver.
     ref_identity = f"{ref_hash}:{ref_path.parent.name}:" if ref_path.parent.parent.name == ref_hash else ""
     fp = _java_artifacts_fingerprint()
     iyr_sig = ":iyr=1" if ignore_yaw_resets else ""
     sig = (
         f"v{BUNDLE_SCHEMA_VERSION}:engine=java:{cache_key}:{max_hz:.2f}:"
         f"{ref_identity}{r_st.st_size}:{r_st.st_mtime_ns}:"
-        f"{l_st.st_size}:{l_st.st_mtime_ns}:"
+        f"{live_path.name}:{l_st.st_size}:{l_st.st_mtime_ns}:"
         f"jar={fp['jar_sha256']}:et={fp['etalon_sha256']}:rs={fp['ref_seeded_sha256']}"
         f"{iyr_sig}"
     )
@@ -3515,7 +3582,7 @@ def _bundle_cache_key_live_only(
     sig = (
         f"v{BUNDLE_SCHEMA_VERSION}:engine=java:noref:{cache_key}:{max_hz:.2f}:"
         f"{b_st.st_size}:{b_st.st_mtime_ns}:"
-        f"{l_st.st_size}:{l_st.st_mtime_ns}:"
+        f"{live_path.name}:{l_st.st_size}:{l_st.st_mtime_ns}:"
         f"jar={fp['jar_sha256']}:et={fp['etalon_sha256']}:rs={fp['ref_seeded_sha256']}"
         f"{iyr_sig}"
     )
@@ -3728,11 +3795,11 @@ def _ensure_live_pose_dump_sync(
     eng = _normalize_engine(engine)
     cache_key = info["cache_key"]
     slimebin_path: Path = info["slimebin_path"]
-    live_path = _find_live_pose_path(cache_key, engine=eng, ignore_yaw_resets=ignore_yaw_resets)
+    live_path = _find_live_pose_path(cache_key, engine=eng, ignore_yaw_resets=ignore_yaw_resets, slimebin_path=slimebin_path)
     if live_path is not None:
         return live_path
     VIEWER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    out_dump = _live_pose_dump_path(cache_key, engine=eng, ignore_yaw_resets=ignore_yaw_resets)
+    out_dump = _live_pose_dump_path(cache_key, engine=eng, ignore_yaw_resets=ignore_yaw_resets, slimebin_path=slimebin_path)
     layout = 9
     if ref_path is not None:
         rm = _read_ref_meta_fast(ref_path)
@@ -3772,7 +3839,7 @@ def _build_or_load_original_bundle(
     cache_key = info["cache_key"]
     slimebin_path: Path = info["slimebin_path"]
     ref_path = _find_ref_path(info["source"], info["stem"], slimebin_path, ref_variant)
-    live_path = _find_live_pose_path(cache_key, engine=eng, ignore_yaw_resets=ignore_yaw_resets)
+    live_path = _find_live_pose_path(cache_key, engine=eng, ignore_yaw_resets=ignore_yaw_resets, slimebin_path=slimebin_path)
     if live_path is None:
         raise FileNotFoundError(f"Missing live pose dump ({eng}) for {norm_rec}")
 
@@ -3881,6 +3948,7 @@ def _build_or_load_original_bundle_locked(
             ref_t_s = np.asarray(ref_z["t_s"], dtype=np.float64)
             ref_rc = np.asarray(ref_z["rc"], dtype=np.int32)
             ref_yaw_all = np.asarray(ref_z["yaw_drift_deg"], dtype=np.float64)
+            ref_psi = ref_z["psi_seg_rad"] if "psi_seg_rad" in ref_z.files else None
             ref_obs_yaw_all = np.asarray(ref_z["obs_yaw"], dtype=np.float32)
             ref_obs_strap_all = np.asarray(ref_z["obs_strap"], dtype=np.float32)
             ref_obs_mount_all = np.asarray(ref_z["obs_mount"], dtype=np.float32)
@@ -3941,8 +4009,12 @@ def _build_or_load_original_bundle_locked(
             hands[:, :, 7] = valid_h.astype(np.float32)
 
         pcb_quats = _recorded_pcb_quats(slimebin_path, live_f[idx_sub])
+        ref_pcb = (
+            _pcb_in_gauge(slimebin_path, ref_f_idx, ref_psi[ref_f_idx] + np.radians(ref_yaw_sub))
+            if ref_psi is not None else _heading_pcb_quats(pcb_quats, np.radians(ref_yaw_sub))
+        )
         ref_imu_pos = _tracker_puck_positions(
-            ref_bones, ref_quats, pcb_quats, ref_u_hat[ref_f_idx] if ref_u_hat is not None else None, None,
+            ref_bones, ref_quats, ref_pcb, ref_u_hat[ref_f_idx] if ref_u_hat is not None else None, None,
         )
 
         mode_6t = bool(ref_meta.get("mode_6t", detected_mode_6t))
@@ -3975,6 +4047,7 @@ def _build_or_load_original_bundle_locked(
             "ref_quats": ref_quats,
             "hands": hands,
             "ref_imu_pos": ref_imu_pos,
+            "ref_pcb_quats": ref_pcb,
             "pcb_quats": pcb_quats,
         }
         arrays.update(on_dict)
@@ -4170,6 +4243,7 @@ def _build_or_load_original_bundle_locked(
         "ref_quats": on_dict["on_quats"].copy(),
         "hands": hands,
         "ref_imu_pos": on_dict["on_imu_pos"].copy(),
+        "ref_pcb_quats": on_dict["on_pcb_quats"].copy(),
         "pcb_quats": pcb_quats,
     }
     arrays.update(on_dict)
@@ -4489,6 +4563,7 @@ def _run_equalize_for_recording_tracked(
     iyr_tag = "_noyaw" if ignore_yaw_resets else ""
     eq_sig = (
         f"v{BUNDLE_SCHEMA_VERSION}:eqv{EQUALIZE_SCHEMA_VERSION}:engine=java:{cache_key}:"
+        f"{recorded_calibration(slimebin_path).tag}:"
         f"{f_start}:{int(round(clamped_dur))}:"
         f"jar={fp['jar_sha256']}:et={fp['etalon_sha256']}:rs={fp['ref_seeded_sha256']}:"
         f"{rf_size}:{rf_mtime_ns}:{seed_hash}{iyr_sig}"
@@ -4518,7 +4593,12 @@ def _run_equalize_for_recording_tracked(
 
     wall_s = 0.0
     if not can_reuse:
-        seed_json.write_text(seed_json_text, encoding="utf-8")
+        tmp_seed = seed_json.with_name(f"{seed_json.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        try:
+            tmp_seed.write_text(seed_json_text, encoding="utf-8")
+            os.replace(tmp_seed, seed_json)
+        finally:
+            tmp_seed.unlink(missing_ok=True)
         if dump_status.is_file():
             try:
                 dump_status.unlink()
@@ -4548,6 +4628,10 @@ def _run_equalize_for_recording_tracked(
 
     t0_err = wrap_deg(eq_tb["applied_yaw_deg_0"] - ref_yaw_all[int(eq_f[0])])
     max_init_err_deg = float(np.max(np.abs(t0_err)))
+    # During calibration, the seeded estimator is initialized but its output is suspended.
+    paused_at_seed = any(lo <= f_start < hi for lo, hi in recorded_calibration(slimebin_path).windows)
+    if paused_at_seed and eq_status_json is not None and "t0_max_err_deg" in eq_status_json:
+        max_init_err_deg = float(eq_status_json["t0_max_err_deg"])
 
     # Clone original arrays and patch ONLY online arrays over [eq_t_start .. eq_t_end]
     patched: dict[str, np.ndarray] = {k: np.array(v, copy=True) for k, v in base_entry["arrays"].items()}
@@ -4588,7 +4672,7 @@ def _run_equalize_for_recording_tracked(
             slimebin_path=slimebin_path,
             stand_hmd_y=float(base_entry["meta"].get("stand_hmd_y", 1.70)),
             mode_6t=bool(base_entry["meta"].get("mode_6t", False)),
-            pcb_quats=patched["pcb_quats"][patch_indices],
+            pcb_quats=_seed_pcb_quats(slimebin_path, eq_f[eq_idx], seed, patched["pcb_quats"][patch_indices]),
             seeded_straps=True,
             grid_live_data=(eq_grid_live, eq_grid_dict),
             orig_live_idx=eq_idx,
@@ -4606,6 +4690,7 @@ def _run_equalize_for_recording_tracked(
         "t_end_s": round(eq_t1, 3),
         "duration_s": round(float(eq_t1 - eq_t0), 3),
         "start_label": start_label,
+        "paused_at_seed": paused_at_seed,
         "max_init_err_deg": round(max_init_err_deg, 5),
         "raw_mount_override": bool(seed.get("use_raw_mount_override", False)),
         "raw_mount_diff_deg": float(seed.get("raw_mount_diff_deg", 0.0)),
@@ -4690,7 +4775,8 @@ def _extract_stock_arrays_at_indices(
         stock_quats / np.maximum(q_nrm, 1e-6),
     )
 
-    stock_imu_pos = _tracker_puck_positions(stock_bones, stock_quats, pcb_quats, u_hat, None)
+    stock_pcb = _heading_pcb_quats(pcb_quats, np.radians(app_yaw))
+    stock_imu_pos = _tracker_puck_positions(stock_bones, stock_quats, stock_pcb, u_hat, None)
 
     if ref_bones_at_samples is not None:
         stock_knee_metrics = _compute_knee_metrics(ref_bones_at_samples, stock_bones)
@@ -4702,6 +4788,7 @@ def _extract_stock_arrays_at_indices(
         "stock_bones": stock_bones,
         "stock_quats": stock_quats,
         "stock_imu_pos": stock_imu_pos,
+        "stock_pcb_quats": stock_pcb,
         "stock_knee_metrics": stock_knee_metrics,
     }
 
@@ -4868,7 +4955,12 @@ def run_stock_overlay_for_recording(
                     can_reuse = False
 
             if not can_reuse:
-                seed_json.write_text(seed_json_text, encoding="utf-8")
+                tmp_seed = seed_json.with_name(f"{seed_json.name}.{os.getpid()}.{time.time_ns()}.tmp")
+                try:
+                    tmp_seed.write_text(seed_json_text, encoding="utf-8")
+                    os.replace(tmp_seed, seed_json)
+                finally:
+                    tmp_seed.unlink(missing_ok=True)
                 if dump_status.is_file():
                     try:
                         dump_status.unlink()
@@ -4921,6 +5013,7 @@ def run_stock_overlay_for_recording(
                     "stock_bones": np.array(base_arrays["on_bones"], copy=True),
                     "stock_quats": np.array(base_arrays["on_quats"], copy=True),
                     "stock_imu_pos": np.array(base_arrays["on_imu_pos"], copy=True),
+                    "stock_pcb_quats": np.array(base_arrays["on_pcb_quats"], copy=True),
                     "stock_knee_metrics": np.array(base_arrays["knee_metrics"], copy=True),
                 }
 
@@ -4950,7 +5043,7 @@ def run_stock_overlay_for_recording(
                     ref_yaw_patch,
                     ref_bones_patch,
                     np.arange(len(eq_idx), dtype=np.int64),
-                    pcb_quats[patch_indices],
+                    _seed_pcb_quats(slimebin_path, eq_f[eq_idx], seed, pcb_quats[patch_indices]),
                     u_hat=stock_u_hat,
                 )
                 for k, arr in st_patch.items():
@@ -5766,10 +5859,10 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     )
                     return
 
-                live_path = _find_live_pose_path(cache_key, engine=engine, ignore_yaw_resets=ignore_yaw_resets)
+                live_path = _find_live_pose_path(cache_key, engine=engine, ignore_yaw_resets=ignore_yaw_resets, slimebin_path=slimebin_path)
                 if live_path is None:
                     VIEWER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                    out_dump = _live_pose_dump_path(cache_key, engine=engine, ignore_yaw_resets=ignore_yaw_resets)
+                    out_dump = _live_pose_dump_path(cache_key, engine=engine, ignore_yaw_resets=ignore_yaw_resets, slimebin_path=slimebin_path)
                     # Detect 6T/9T layout from ref metadata if cached, else from .meta.json / .slimebin flags
                     layout = 9
                     if ref_path is not None:

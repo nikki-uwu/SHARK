@@ -124,6 +124,52 @@ public final class EtalonReplayRunner {
     private static final int DUMP_RECORD_BYTES = 1288;
     private static final int N_DUMP_BONES = 18;
     private static final int N_IMUS = 9;
+
+    // The runners compile independently. Keep this SLIMEHR1 input guard identical in both.
+    // Replace a rejected packet only in the working buffer. Preserve its predecessor's
+    // receipt time, never borrowing an adjusted pose across a reset or disconnect.
+    private static final class ImuPacketHistory {
+        private final byte[] last = new byte[N_IMUS * 48];
+        private final long[] timeNs = new long[N_IMUS];
+        private int valid, reset;
+
+        void accept(ByteBuffer frame, int base) {
+            long now = frame.getLong(base);
+            int flags = frame.getInt(base + 16), rc = frame.getInt(base + 20);
+            if (rc != reset) valid = 0;
+            reset = rc;
+            for (int j = 0; j < N_IMUS; j++) {
+                int bit = 1 << (15 + j), slot = 48 * j, off = base + 120 + slot;
+                if ((flags & bit) == 0) {
+                    valid &= ~bit;
+                    continue;
+                }
+                double x = frame.getFloat(off), y = frame.getFloat(off + 4);
+                double z = frame.getFloat(off + 8), w = frame.getFloat(off + 12);
+                double n2 = x * x + y * y + z * z + w * w;
+                if (n2 >= 0.81 && n2 <= 1.21) {
+                    System.arraycopy(frame.array(), off, last, slot, 48);
+                    timeNs[j] = now;
+                    valid |= bit;
+                    continue;
+                }
+                flags &= ~(1 << (3 + j));
+                if ((valid & bit) != 0 && now >= timeNs[j]) {
+                    System.arraycopy(last, slot, frame.array(), off, 48);
+                    float age = frame.getFloat(off + 44);
+                    if (Float.isFinite(age) && age > -1f) frame.putFloat(off + 44, (float) (age + (now - timeNs[j]) * 1e-6));
+                } else {
+                    flags &= ~bit;
+                    Arrays.fill(frame.array(), off, off + 48, (byte) 0);
+                    frame.putFloat(off + 12, 1f);
+                    frame.putFloat(off + 28, 1f);
+                    frame.putFloat(off + 44, -1f);
+                }
+                frame.putInt(base + 16, flags);
+            }
+        }
+    }
+
     private static final int N_MOUNT_SLOTS = 7;
     private static final int TOTAL_EDGE_SLOTS = 9;
     private static final int EDGE_HIP_CHEST_DIRECT = 8;
@@ -544,6 +590,7 @@ public final class EtalonReplayRunner {
         boolean calibratedMountingMode = false;
         boolean sharkOff = false;
         boolean ignoreYawResets = false;
+        List<int[]> autoMountWindows = new ArrayList<>();
         int stride = 1;
         int layout = 9;
 
@@ -567,6 +614,15 @@ public final class EtalonReplayRunner {
                 case "--calibrated-mounting-mode" -> calibratedMountingMode = true;
                 case "--shark-off" -> sharkOff = true;
                 case "--ignore-yaw-resets" -> ignoreYawResets = true;
+                case "--auto-mount-window" -> {
+                    int start = Integer.parseInt(args[++i]);
+                    int end = Integer.parseInt(args[++i]);
+                    if (start < 0 || end <= start || (!autoMountWindows.isEmpty()
+                        && autoMountWindows.get(autoMountWindows.size() - 1)[1] > start)) {
+                        throw new IllegalArgumentException("Expected sorted disjoint Auto-Mount frame intervals");
+                    }
+                    autoMountWindows.add(new int[]{start, end});
+                }
                 case "--stride" -> stride = Integer.parseInt(args[++i]);
                 case "--layout" -> layout = Integer.parseInt(args[++i]);
                 default -> throw new IllegalArgumentException("Unknown argument: " + args[i]);
@@ -637,11 +693,14 @@ public final class EtalonReplayRunner {
                 "Usage: EtalonReplayRunner --slimebin <path> --events <events.csv> --out <out.json> "
                 + "[--dump-live-pose <out.bin>] [--dump-status-json <out.json>] "
                 + "[--trace-window <t0:t1> [--trace-hz 10.0] [--trace-out <out.csv>]] "
-                + "[--stride 1] [--layout 9|6] [--no-leg-tweaks] [--warm-start] [--shark-off] [--ignore-yaw-resets] "
+                + "[--stride 1] [--layout 9|6] [--no-leg-tweaks] [--warm-start] [--shark-off] [--ignore-yaw-resets] [--auto-mount-window startFrame endFrameExclusive] "
                 + "| --calib-eval <sessions_dir> --out <calib.json> [--heap-ballast-check] "
                 + "| --calib-windows <manifest.json> --out <out.json>"
             );
             System.exit(2);
+        }
+        if (stride != 1 && !autoMountWindows.isEmpty()) {
+            throw new IllegalArgumentException("Auto-Mount replay requires stride 1");
         }
         if (stride < 1) {
             throw new IllegalArgumentException("--stride must be >= 1, got " + stride);
@@ -669,7 +728,7 @@ public final class EtalonReplayRunner {
         Map<String, Object> report = runReplay(
             slimebinPath, recName, metaNode, resetMap, resetEventLists, matchingEvents, pre,
             stride, layout, tWallStart, dumpPosePath, dumpStatusPath, !noLegTweaks, warmStart, traceCfg,
-            calibratedMountingMode, sharkOff, ignoreYawResets
+            calibratedMountingMode, sharkOff, ignoreYawResets, autoMountWindows
         );
 
         if (outPath != null) {
@@ -969,6 +1028,7 @@ public final class EtalonReplayRunner {
             int nTotal = (int) (payloadBytes / RECORD_BYTES);
             res.nTotal = nTotal;
 
+            ImuPacketHistory packets = new ImuPacketHistory();
             int fIdx = 0;
             float[] curAdjQ = new float[N_IMUS * 4];
 
@@ -981,6 +1041,7 @@ public final class EtalonReplayRunner {
 
                 for (int b = 0; b < batch; b++, fIdx++) {
                     int base = b * RECORD_BYTES;
+                    packets.accept(bb, base);
                     long nano = bb.getLong(base);
                     if (fIdx == 0) res.t0Ns = nano;
                     res.tLastNs = nano;
@@ -1376,7 +1437,8 @@ public final class EtalonReplayRunner {
         TraceConfig traceCfg,
         boolean calibratedMountingMode,
         boolean sharkOff,
-        boolean ignoreYawResets
+        boolean ignoreYawResets,
+        List<int[]> autoMountWindows
     ) throws Throwable {
         final int[] activeSlots = (layout == 6) ? SLOTS_6T : SLOTS_9T;
         final boolean isSixTracker = (layout == 6);
@@ -1624,6 +1686,8 @@ public final class EtalonReplayRunner {
         final double[] cachedEdgeMinEig9 = new double[TOTAL_EDGE_SLOTS];
         boolean bgRefHasOmYc = false;
         boolean curPause = false;
+        int autoMountIndex = 0;
+        boolean autoMountPaused = false;
 
         final int ring1HzCap = 12;
         double[] ring1HzT = new double[ring1HzCap];
@@ -1823,6 +1887,7 @@ public final class EtalonReplayRunner {
                     throw new IOException("Short header in Pass 2");
                 }
 
+                ImuPacketHistory packets = new ImuPacketHistory();
                 int fIdx = 0;
                 while (fIdx < pre.nTotal) {
                     int batch = Math.min(chunkFrames, pre.nTotal - fIdx);
@@ -1833,6 +1898,7 @@ public final class EtalonReplayRunner {
                     ByteBuffer bb = ByteBuffer.wrap(chunk, 0, toRead).order(ByteOrder.LITTLE_ENDIAN);
 
                     for (int b = 0; b < batch; b++, fIdx++) {
+                        packets.accept(bb, b * RECORD_BYTES);
                         if (fIdx % stride != 0) continue;
                         if (causalBgWorker != null) causalBgWorker.await();
                         int base = b * RECORD_BYTES;
@@ -1847,6 +1913,22 @@ public final class EtalonReplayRunner {
                         int flags = bb.getInt(base + 16);
                         int rc = bb.getInt(base + 20);
                         boolean hmdConn = (flags & (1 << 12)) != 0;
+                        // Matched dual-sink frames span capture and solve up to the apply frame.
+                        // Keep skeleton updates and LegTweaks live. This is separate from pauseTracking.
+                        boolean autoMountApplied = false;
+                        if (!sharkOff && autoMountIndex < autoMountWindows.size()) {
+                            while (autoMountIndex < autoMountWindows.size()
+                                && fIdx >= autoMountWindows.get(autoMountIndex)[1]) {
+                                autoMountApplied = fIdx == autoMountWindows.get(autoMountIndex)[1];
+                                autoMountIndex++;
+                            }
+                            boolean paused = autoMountIndex < autoMountWindows.size()
+                                && fIdx >= autoMountWindows.get(autoMountIndex)[0];
+                            if (paused != autoMountPaused) {
+                                mgr.setPausedForAutoBone(paused);
+                                autoMountPaused = paused;
+                            }
+                        }
 
                         if (replayedFrames == 1) {
                             prevRc = rc;
@@ -1955,11 +2037,11 @@ public final class EtalonReplayRunner {
                             postureState.onPauseOrRecenter();
                             polMon.onFullReset();
                             if ("full".equalsIgnoreCase(rType) || "mounting".equalsIgnoreCase(rType)) {
-                                ah.setCalibratedMountingMode(false);
+                                ah.setCalibratedMountingMode(autoMountApplied);
                                 if (bgRefEnabled) {
-                                    bgRef.setCalibratedMountingMode(false);
+                                    bgRef.setCalibratedMountingMode(autoMountApplied);
                                 }
-                                onlineMounting.setCalibratedMountingMode(false);
+                                onlineMounting.setCalibratedMountingMode(autoMountApplied);
                                 sharedRing.onFullOrMountingReset();
                                 strap.onMountingOrFullReset(skel);
                                 if ("full".equalsIgnoreCase(rType)) {
@@ -2382,9 +2464,11 @@ public final class EtalonReplayRunner {
                             bgRef.setPausedForTrackingState(curPause);
                         }
 
+                        // The HMD guard above still runs while Auto-Mount owns the pre-pose loop.
+                        boolean runPrePose = !sharkOff && !curPause && !autoMountPaused;
                         // 2. FrontEndSignalBus + PostureAndStandingState + TrackerAccelPolarityMonitor
                         //    + OnlineTrackerPositionEstimator + HeadingActuator + OnlineMounting + BgRef
-                        if (!sharkOff && !curPause && !stab) {
+                        if (runPrePose && !stab) {
                             frontEndBus.updateFromSkeleton(skel, nowNs);
                             mgr.onSensorBindingsChanged(frontEndBus.getSlotChangedMask());
                             sharedRing.ingestFromSkeleton(skel, nowNs);
@@ -2554,14 +2638,14 @@ public final class EtalonReplayRunner {
                             }
                             ah.stepHeading(bgRes, bgRef.getSimTimeSec(nowNs), dtS);
                         }
-                        if (!sharkOff && !curPause) {
+                        if (runPrePose) {
                             if (!stab) {
                                 shiftDet.stepFromSharedRing(sharedRing, postureState, nowNs);
                             } else {
                                 shiftDet.onResetOrPause();
                             }
                         }
-                        if (!sharkOff && !curPause && !stab) {
+                        if (runPrePose && !stab) {
                             if (parallelSwap) {
                                 if (swapLastIngestNs == 0L || (nowNs - swapLastIngestNs) >= swapMinDtNs) {
                                     if (swapStartNs == 0L) swapStartNs = nowNs;
@@ -2645,7 +2729,7 @@ public final class EtalonReplayRunner {
                         // 3. Synchronous 3.5 s worker cadence
                         HeadingActuator.HeadingSnapshot curAhSnap = ah.getLastSnapshot();
                         boolean ranInferThisFrame = false;
-                        if (!sharkOff && !curPause && tS >= nextInferS) {
+                        if (runPrePose && tS >= nextInferS) {
                             while (nextInferS <= tS) {
                                 nextInferS += 3.5;
                             }
@@ -3586,6 +3670,8 @@ public final class EtalonReplayRunner {
             statusSidecar.put("server_version", jarGitHash);
             statusSidecar.put("jar_sha256", jarSha256);
             statusSidecar.put("shark_enabled", !sharkOff);
+            statusSidecar.put("auto_mount_windows", autoMountWindows);
+            statusSidecar.put("calibrated_mounting_initial", calibratedMountingMode && !sharkOff);
             statusSidecar.put("ignore_yaw_resets", ignoreYawResets);
             statusSidecar.put("ignored_yaw_resets_count", ignoredYawResetCount);
             statusSidecar.put("capture_server_version", captureVer);
@@ -3767,6 +3853,7 @@ public final class EtalonReplayRunner {
         List<double[][]> rAdjSamples = new ArrayList<>();
 
         byte[] rec = new byte[RECORD_BYTES];
+        ImuPacketHistory packets = new ImuPacketHistory();
         ByteBuffer bb = ByteBuffer.wrap(rec).order(ByteOrder.LITTLE_ENDIAN);
         try (RandomAccessFile raf = new RandomAccessFile(slimebinPath.toFile(), "r")) {
             int lo = 0, hi = pre.nTotal;
@@ -3782,6 +3869,7 @@ public final class EtalonReplayRunner {
             for (int f = lo; f < pre.nTotal; f++) {
                 raf.seek(HEADER_BYTES + (long) f * RECORD_BYTES);
                 raf.readFully(rec);
+                packets.accept(bb, 0);
                 double ts = (bb.getLong(0) - pre.t0Ns) * 1e-9;
                 if (ts > tHi) break;
                 int rc = bb.getInt(20);
@@ -4506,6 +4594,7 @@ public final class EtalonReplayRunner {
             case "CORRECTING" -> 1;
             case "MONITORING" -> 2;
             case "PAUSED_POSTURE" -> 3;
+            case "PAUSED_CALIB" -> 5;
             case "RESET" -> 4;
             default -> -1;
         };
@@ -4604,7 +4693,7 @@ public final class EtalonReplayRunner {
             off += 40;
         }
         for (int j = 0; j < N_IMUS; j++) {
-            double appDeg = curApp[j];
+            double appDeg = ah.getPausedForCalibration() ? 0.0 : curApp[j];
             double tgtDeg = curTgt[j];
             if (j < N_MOUNT_SLOTS) {
                 float yc = onlineMounting.getYawCompRad(j);
@@ -4621,7 +4710,7 @@ public final class EtalonReplayRunner {
             bb.putFloat(736 + j * 4, (float) appDeg);
             bb.putFloat(772 + j * 4, (float) tgtDeg);
         }
-        bb.putInt(808, encodeAhState(curState));
+        bb.putInt(808, encodeAhState(ah.getPausedForCalibration() ? "PAUSED_CALIB" : curState));
         int lFlags = 0;
         if (spine.isActive()) lFlags |= (1 << 0);
         if (strap.isAllGreen()) lFlags |= (1 << 1);
@@ -5193,6 +5282,7 @@ public final class EtalonReplayRunner {
                 }
             }
 
+            ImuPacketHistory packets = new ImuPacketHistory();
             int fIdx = lo;
             boolean done = false;
             boolean curCalPause = false;
@@ -5205,6 +5295,7 @@ public final class EtalonReplayRunner {
                 for (int b = 0; b < nBat; b++, fIdx++) {
                     int base = b * RECORD_BYTES;
                     long nowNs = bb.getLong(base);
+                    packets.accept(bb, base);
                     if (nowNs > endNs) {
                         done = true;
                         break;
@@ -5879,6 +5970,7 @@ public final class EtalonReplayRunner {
             PreScanResult pre = prescanSlimebin(slimebinPath, rm);
 
             byte[] rec = new byte[RECORD_BYTES];
+            ImuPacketHistory packets = new ImuPacketHistory();
             ByteBuffer bb = ByteBuffer.wrap(rec).order(ByteOrder.LITTLE_ENDIAN);
             float[] qSc = new float[4];
             boolean started = false;
@@ -5887,6 +5979,7 @@ public final class EtalonReplayRunner {
                 for (int f = 0; f < pre.nTotal; f++) {
                     raf.seek(HEADER_BYTES + (long) f * RECORD_BYTES);
                     raf.readFully(rec);
+                    packets.accept(bb, 0);
                     long nowNs = bb.getLong(0);
                     double ts = (nowNs - pre.t0Ns) * 1e-9;
                     if (ts < 24.5) continue;
@@ -5917,10 +6010,12 @@ public final class EtalonReplayRunner {
             double chestErrAt55Deg = Double.NaN;
             double maeDeg = Double.NaN;
             double maxDeg = Double.NaN;
+            packets = new ImuPacketHistory();
             try (RandomAccessFile raf = new RandomAccessFile(slimebinPath.toFile(), "r")) {
                 for (int f = 0; f < pre.nTotal; f++) {
                     raf.seek(HEADER_BYTES + (long) f * RECORD_BYTES);
                     raf.readFully(rec);
+                    packets.accept(bb, 0);
                     long nowNs = bb.getLong(0);
                     double ts = (nowNs - pre.t0Ns) * 1e-9;
                     if (ts < 55.3) continue;

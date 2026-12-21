@@ -27,6 +27,8 @@ NAMES = (
     "RIGHT_UPPER_ARM",
 )
 BIN_SECONDS = 10.0
+PCB_SIGMA_M = 0.025  # Local lever uncertainty at half observation credit.
+PCB_WALK_M_PER_SQRT_S = 0.0012
 LOSS_SCALE = 0.20**2 * 0.25
 Y_AXIS = np.array([0.0, 1.0, 0.0])
 X_CROSS = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
@@ -608,6 +610,47 @@ def _fit_arm_pcb_lever(initial, arm_blocks, center, prior, link):
     return x, G, cov
 
 
+def _bridge_quiet_hip(t, tk, zero_support, pcb, local_sigma, sigma, events, breaks):
+    """Interpolate unsupported HIP lever knots, leaving the heading fit intact.
+
+    The two endpoints must agree within one observability length. Over the
+    entire interval even the free random walk must stay within that scale.
+    A bridge is an inference, never an observation of strap movement.
+    """
+    weak = np.max(local_sigma, axis=1) > PCB_SIGMA_M
+    filled = np.zeros(len(tk), dtype=bool)
+    cuts = np.flatnonzero(np.diff(np.r_[False, weak, False])).reshape((-1, 2))
+    for a, b in cuts:
+        if a == 0 or b >= len(tk):
+            continue
+        left, right = tk[a - 1], tk[b]
+        duration = right - left
+        if (duration <= 0 or PCB_WALK_M_PER_SQRT_S * np.sqrt(duration) > PCB_SIGMA_M
+                or np.linalg.norm(pcb[b] - pcb[a - 1]) > PCB_SIGMA_M):
+            continue
+        if any(ev["tracker"] == "HIP" and ev["start_s"] <= right and
+               ev["end_s"] >= left for ev in events):
+            continue
+        if any(left <= when <= right for when in breaks):
+            continue
+        # Use the same midpoint cells as the fit. Only fresh literal zeros
+        # count, weighted by elapsed time so a high-rate burst cannot dominate.
+        lo, hi = (left + tk[a]) / 2, (tk[b - 1] + right) / 2
+        i, j = np.searchsorted(t, (lo, hi))
+        dt = np.diff(np.r_[lo, t[i:j], hi])
+        if i == 0 or np.sum(dt * zero_support[i - 1:j]) <= (hi - lo) / 2:
+            continue
+        u = ((tk[a:b] - left) / duration)[:, None]
+        pcb[a:b] = (1 - u) * pcb[a - 1] + u * pcb[b]
+        # Bound endpoint uncertainty with fully correlated errors, plus
+        # conditional random-walk variance between the two endpoints.
+        endpoint = (1 - u) * sigma[a - 1] + u * sigma[b]
+        variance = PCB_WALK_M_PER_SQRT_S**2 * duration * u * (1 - u)
+        sigma[a:b] = np.sqrt(endpoint**2 + variance)
+        filled[a:b] = True
+    return filled
+
+
 def recover_attachments(
     sess,
     spans,
@@ -625,6 +668,7 @@ def recover_attachments(
     pcb_to_prox=None,
     fit_torso_tilt=False,
     M_mount=None,
+    deferred_hip_levers=None,
 ):
     """Fit latent board positions, heading refinements, and local torso tilt.
     Updates native arrays used by downstream FK and acceleration passes.
@@ -675,6 +719,7 @@ def recover_attachments(
         state_diag = {}
         first_fit = dict(objective=[], iterations=0, stop="empty")
         final_fit = first_fit
+        hip_fit = None
         path = np.zeros((len(ids), d))
         charts = {k: _up_basis(epoch_samples[3][:, k]) for k in layout if k < 3 and len(epoch_samples[0])}
 
@@ -703,7 +748,7 @@ def recover_attachments(
                 prior[:, cols[:3]] = weight[:, None] / 0.08**2
                 heading_sd = np.radians(np.clip(sigma_deg[picks, k], 5.0, 120.0))
                 prior[:, cols[3]] = 1.0 / heading_sd**2
-                walk[cols[:3]] = 0.0012
+                walk[cols[:3]] = PCB_WALK_M_PER_SQRT_S
                 walk[cols[3]] = np.radians(0.30)
                 if k < 3:
                     native_up, _ = _split_mount(charts[k], base)
@@ -759,6 +804,35 @@ def recover_attachments(
             local_cov = np.linalg.inv(G + np.diag(weak))
             weak_h = 1.0 / np.radians(90.0) ** 2
             for k, cols in layout.items():
+                s = np.sqrt(np.maximum(0.0, np.diagonal(cov[:, cols[:, None], cols], axis1=1, axis2=2)))
+                ls = np.sqrt(np.maximum(0.0, np.diagonal(local_cov[:, cols[:, None], cols], axis1=1, axis2=2)))
+                quality = 1.0 / (1.0 + (np.max(ls[:, :3], axis=1) / PCB_SIGMA_M) ** 2)
+                rho = cov[:, cols[:3, None], cols[3:]] / (
+                    np.maximum(s[:, :3, None], 1e-10) * np.maximum(s[:, None, 3:], 1e-10)
+                )
+                correlation = np.max(np.abs(rho), axis=(1, 2)).tolist()
+                # The final pass can report an inferred board position. Keep
+                # its original fit for the pose solver and residuals below.
+                if k == 0 and deferred_hip_levers is not None:
+                    pcb = x[:, cols[:3]]
+                    zeros = np.all(sess["raw"]["imu_lin_acc"][:, 0] == 0, axis=1)
+                    breaks = list((sess.get("phys_imu_breaks_by_k") or {}).get(0, []))
+                    breaks.extend(t[1:][np.diff(t) > 0.15])  # Same gap as session discontinuity.
+                    bridged = _bridge_quiet_hip(
+                        t, tk, zeros & sess["fresh_raw"][:, 0], pcb, ls[:, :3],
+                        s[:, :3], events + inferred, breaks,
+                    )
+                    if np.any(bridged):
+                        hip_fit = path[:, cols[:3]]
+                        diagnostics["hip_lever_fit_pcb_to_proximal_m"] = x[:, cols[:3]].tolist()
+                        diagnostics["hip_lever_pose_and_residual_source"] = "unbridged_fit"
+                        x[:, cols[:3]] = pcb
+                        for j in cols[:3]:
+                            path[:, j] = np.interp(t[ids], tk, x[:, j])
+                        quality[bridged] = 0.0
+                        for j in np.flatnonzero(bridged):
+                            correlation[j] = None  # The original fit no longer applies here.
+                        diagnostics["hip_lever_bridge_knot_s"] = tk[bridged].tolist()
                 if pcb_to_prox is not None:
                     pcb_to_prox[ids, k] = path[:, cols[:3]]
                 extra_world = path[:, cols[3]]
@@ -792,14 +866,8 @@ def recover_attachments(
                         local_trim = _up_angles(local_delta[picks - start, :, 1])
                     else:
                         local_trim = np.zeros((n, 2), dtype=np.float64)
-                s = np.sqrt(np.maximum(0.0, np.diagonal(cov[:, cols[:, None], cols], axis1=1, axis2=2)))
-                ls = np.sqrt(np.maximum(0.0, np.diagonal(local_cov[:, cols[:, None], cols], axis1=1, axis2=2)))
-                quality = 1.0 / (1.0 + (np.max(ls[:, :3], axis=1) / 0.025) ** 2)
                 obs_strap[ids, k] = (
                     np.interp(t[ids], tk, quality) * sess["fresh_raw"][ids, k] * (~sess["bad_global"][ids])
-                )
-                rho = cov[:, cols[:3, None], cols[3:]] / (
-                    np.maximum(s[:, :3, None], 1e-10) * np.maximum(s[:, None, 3:], 1e-10)
                 )
                 state_diag[NAMES[k]] = dict(
                     pcb_to_proximal_m=x[:, cols[:3]].tolist(),
@@ -812,7 +880,7 @@ def recover_attachments(
                     data_only_sigma_pcb_m=ls[:, :3].tolist(),
                     sigma_angle_deg=np.degrees(s[:, 3:]).tolist(),
                     data_only_sigma_angle_deg=np.degrees(ls[:, 3:]).tolist(),
-                    max_abs_position_angle_correlation=np.max(np.abs(rho), axis=(1, 2)).tolist(),
+                    max_abs_position_angle_correlation=correlation,
                 )
 
         # ------------------------------------------------------------------
@@ -914,9 +982,15 @@ def recover_attachments(
                 D = anchors[e, endpoint].copy()
                 if virtual_waist:
                     D[1] += sess["bo"]["waistLength"]
-                u[ids, e, endpoint * 3 : endpoint * 3 + 3] = (L[:, kk].transpose(0, 2, 1) @ v[..., None])[
-                    ..., 0
-                ] + D
+                target = u[start:end, e, endpoint * 3 : endpoint * 3 + 3]
+                to_bone = L[:, kk].transpose(0, 2, 1)
+                if kk == 0 and hip_fit is not None:
+                    # Store a view into this HIP endpoint only. The other end
+                    # can still be updated independently by the knee fit.
+                    inferred = (to_bone @ v[..., None])[..., 0] + D
+                    deferred_hip_levers.append((target, inferred))
+                    v = hip_fit
+                target[:] = (to_bone @ v[..., None])[..., 0] + D
         if 2 in layout:
             u_ch[ids] = u[ids, 1, 3:]
             u_ch[ids, 1] += sess["bo"]["upperChestLength"] + sess["bo"]["chestLength"]

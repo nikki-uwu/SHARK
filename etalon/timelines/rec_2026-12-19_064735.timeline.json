@@ -1,0 +1,490 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-12-19_064735.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "cohort": "next_gen_v1",
+  "tags": [
+    "next_gen_v1",
+    "rhythmic_motion",
+    "sitting",
+    "mounting_cal"
+  ],
+  "n_frames": 538968,
+  "duration_s": 3302.994,
+  "effective_hz": 163.175,
+  "dropped_frames": 0,
+  "server_version": "v21.1.6-shark-alpha-v2-dirty",
+  "resets": [
+    {
+      "t_s": 3288.904,
+      "rc_old": 0,
+      "rc_new": 1,
+      "type": "mounting",
+      "source": "ContinuousAutoMount"
+    }
+  ],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "hardware_profile": {
+    "imuChip": "ICM45686",
+    "connection": "HID",
+    "hmdModel": "Quest Pro",
+    "osFamily": "Windows",
+    "filterType": "none"
+  },
+  "notes": "About 53 minutes of dance and other movement followed by a standing knee check and one Auto-Mount. The wearer reported deliberate leg crosses, inversions and hip wiggles. Individual crossings are not time-labeled by the wearer. Tracking stayed on. Evaluate the standing failure before calibration separately from recovery.",
+  "linked_pair": {
+    "relationship": "auto_mount_then_live_followup",
+    "role": "live_followup_after_apply",
+    "partner_recording": "autocalib_mounting_2026-12-19_064538.slimebin",
+    "partner_recording_id": "autocalib_mounting_2026-12-19_064538",
+    "self_start_utc": "2026-12-19T05:47:35.556Z",
+    "self_end_utc": "2026-12-19T06:42:38.550Z",
+    "partner_start_utc": "2026-12-19T05:45:38.127Z",
+    "partner_end_utc": "2026-12-19T05:46:07.962Z",
+    "gap_s": 87.594,
+    "gap_direction": "self_follows_partner",
+    "resets_in_gap": "outside_recording",
+    "notes": "The last Auto-Mount before the dance. The intervening gap is outside the captures."
+  },
+  "artifact_windows": [
+    {
+      "id": "A01",
+      "kind": "rf_stale_burst",
+      "slots": [
+        "L_SH"
+      ],
+      "t0_s": 567.087,
+      "t1_s": 567.237,
+      "policy": "score_rejection",
+      "notes": "Left shin packet age reached 203 ms. The recorder continued."
+    },
+    {
+      "id": "A02",
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 887.057,
+      "t1_s": 890.413,
+      "policy": "score_rejection",
+      "notes": "Controller position and rotation repeat bit for bit despite connection. Hand movement is uncertain."
+    },
+    {
+      "id": "A03",
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 1495.554,
+      "t1_s": 1498.162,
+      "policy": "score_rejection",
+      "notes": "Controller position and rotation repeat bit for bit despite connection. Hand movement is uncertain."
+    },
+    {
+      "id": "A04",
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 1821.064,
+      "t1_s": 1852.844,
+      "policy": "score_rejection",
+      "notes": "Controller position and rotation repeat bit for bit despite connection. Hand movement is uncertain."
+    },
+    {
+      "id": "A05",
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 1827.953,
+      "t1_s": 1885.048,
+      "policy": "score_rejection",
+      "notes": "Controller position and rotation repeat bit for bit despite connection. Hand movement is uncertain."
+    },
+    {
+      "id": "A06",
+      "kind": "rf_stale_burst",
+      "slots": [
+        "WAIST"
+      ],
+      "t0_s": 1828.65,
+      "t1_s": 1829.013,
+      "policy": "score_rejection",
+      "notes": "Waist packet age reached 414 ms during the low posture."
+    },
+    {
+      "id": "A07",
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 1857.86,
+      "t1_s": 1885.109,
+      "policy": "score_rejection",
+      "notes": "Controller position and rotation repeat bit for bit despite connection. Hand movement is uncertain."
+    },
+    {
+      "id": "A08",
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 1888.749,
+      "t1_s": 1914.515,
+      "policy": "score_rejection",
+      "notes": "Controller position and rotation repeat bit for bit despite connection. Hand movement is uncertain."
+    },
+    {
+      "id": "A09",
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 1892.716,
+      "t1_s": 1914.515,
+      "policy": "score_rejection",
+      "notes": "Controller position and rotation repeat bit for bit despite connection. Hand movement is uncertain."
+    },
+    {
+      "id": "A10",
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 1917.239,
+      "t1_s": 1997.534,
+      "policy": "score_rejection",
+      "notes": "Controller position and rotation repeat bit for bit despite connection. Hand movement is uncertain."
+    },
+    {
+      "id": "A11",
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 1921.368,
+      "t1_s": 1995.913,
+      "policy": "score_rejection",
+      "notes": "Controller position and rotation repeat bit for bit despite connection. Hand movement is uncertain."
+    },
+    {
+      "id": "A12",
+      "kind": "rf_stale_burst",
+      "slots": [
+        "HIP"
+      ],
+      "t0_s": 1991.126,
+      "t1_s": 1991.387,
+      "policy": "score_rejection",
+      "notes": "Hip packet age reached 315 ms."
+    },
+    {
+      "id": "A13",
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 2519.791,
+      "t1_s": 2523.164,
+      "policy": "score_rejection",
+      "notes": "Controller position and rotation repeat bit for bit despite connection. Hand movement is uncertain."
+    },
+    {
+      "id": "A14",
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 2880.871,
+      "t1_s": 2884.422,
+      "policy": "score_rejection",
+      "notes": "Controller position and rotation repeat bit for bit despite connection. Hand movement is uncertain."
+    },
+    {
+      "id": "A15",
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 3056.053,
+      "t1_s": 3058.064,
+      "policy": "score_rejection",
+      "notes": "Controller position and rotation repeat bit for bit despite connection. Hand movement is uncertain."
+    },
+    {
+      "id": "A16",
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 3056.656,
+      "t1_s": 3057.917,
+      "policy": "score_rejection",
+      "notes": "Controller position and rotation repeat bit for bit despite connection. Hand movement is uncertain."
+    },
+    {
+      "id": "A17",
+      "kind": "rf_stale_burst",
+      "slots": [
+        "L_SH"
+      ],
+      "t0_s": 3213.056,
+      "t1_s": 3213.161,
+      "policy": "score_rejection",
+      "notes": "Brief left shin staleness during the transition out of dancing. Separate from the quiet standing check."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "G01_mount_capture",
+      "kind": "calib_continuous_mount",
+      "slots": "all",
+      "t0_s": 3247.972,
+      "t1_s": 3288.37,
+      "notes": "Verified by identical timestamps in 074143. This establishes timing only. There are no independent knee markers."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0001",
+      "t0_s": 0,
+      "t1_s": 28.96,
+      "label": "dance_begins",
+      "notes": "Active legs and arms with early changes of stance."
+    },
+    {
+      "id": "S0002",
+      "t0_s": 28.96,
+      "t1_s": 30,
+      "label": "early_wide_stance",
+      "notes": "At 28.96-29.93 s the recorded knees are about 32 cm apart and the feet about 45 cm apart. Use thigh and shin angles to compare stances."
+    },
+    {
+      "id": "S0003",
+      "t0_s": 30,
+      "t1_s": 315,
+      "label": "upright_dance",
+      "notes": "Repeated movement with changes of direction. Head height stays mostly above 1.5 m."
+    },
+    {
+      "id": "S0004",
+      "t0_s": 315,
+      "t1_s": 317,
+      "label": "alternating_high_leg_movements",
+      "notes": "The right thigh, then the left, briefly passes horizontal. This is a moving pose."
+    },
+    {
+      "id": "S0005",
+      "t0_s": 317,
+      "t1_s": 361.54,
+      "label": "return_to_upright_movement",
+      "notes": "Watch the change from large leg swings to standing."
+    },
+    {
+      "id": "S0006",
+      "t0_s": 361.54,
+      "t1_s": 363.2,
+      "label": "early_inward_knee_angle",
+      "notes": "In a brief quiet stance both thighs point farther inward than the corresponding shins. Recorded knee spacing is about 20 cm."
+    },
+    {
+      "id": "S0007",
+      "t0_s": 363.2,
+      "t1_s": 654,
+      "label": "dance_resumes",
+      "notes": "Movement continues with short stops. The left shin has a brief stale packet burst near 567 s."
+    },
+    {
+      "id": "S0008",
+      "t0_s": 654,
+      "t1_s": 690.1,
+      "label": "compare_two_stances",
+      "notes": "At 654.5 and 690.0 s the knees are about 18 and 23 cm apart. The left thigh still angles inward relative to the shin in both poses."
+    },
+    {
+      "id": "S0009",
+      "t0_s": 690.1,
+      "t1_s": 1090.75,
+      "label": "sustained_rhythmic_movement",
+      "notes": "Strong leg and controller motion. The rigid PIP flag goes inactive briefly at 710.776-711.025 s with no reset."
+    },
+    {
+      "id": "S0010",
+      "t0_s": 1090.75,
+      "t1_s": 1092.68,
+      "label": "possible_crossing",
+      "notes": "In the headset frame the projected feet switch sides while the knees remain ordered. The wearer did not identify this exact moment."
+    },
+    {
+      "id": "S0011",
+      "t0_s": 1092.68,
+      "t1_s": 1304.5,
+      "label": "movement_after_crossing_candidate",
+      "notes": "Compare the quiet stance at 1095.7 s with the earlier wide stance. The left thigh-to-shin angle remains larger."
+    },
+    {
+      "id": "S0012",
+      "t0_s": 1304.5,
+      "t1_s": 1305.13,
+      "label": "lower_legs_cross_in_projection",
+      "notes": "At 21:44.500 the recorded feet reverse order by about 11 cm in the headset frame while the knees stay about 12 cm apart. The timing of deliberate crosses is unknown."
+    },
+    {
+      "id": "S0013",
+      "t0_s": 1305.13,
+      "t1_s": 1374.68,
+      "label": "return_to_rhythmic_movement",
+      "notes": "The apparent crossing is brief. Compare with the later standing check."
+    },
+    {
+      "id": "S0014",
+      "t0_s": 1374.68,
+      "t1_s": 1377.2,
+      "label": "wider_stance_with_inward_angles",
+      "notes": "At 1374.68-1377.19 s the feet are about 32 cm apart and the knees about 23 cm. The left and right inward thigh-to-shin angles are about 10.5 and 6.6 deg."
+    },
+    {
+      "id": "S0015",
+      "t0_s": 1377.2,
+      "t1_s": 1799.51,
+      "label": "dance_and_brief_stops",
+      "notes": "The inward angles recur at 1554 and 1665 s despite changes in stance."
+    },
+    {
+      "id": "S0016",
+      "t0_s": 1799.51,
+      "t1_s": 1921.374,
+      "label": "sustained_low_posture",
+      "notes": "Headset height falls to about 1.2 m with bent legs, consistent with sitting. Waist samples briefly go stale near 1829 s."
+    },
+    {
+      "id": "S0017",
+      "t0_s": 1921.374,
+      "t1_s": 1995.913,
+      "label": "both_controller_poses_repeat",
+      "notes": "Both controller streams hold exactly the same poses for about 75 s while the headset continues to move. Avoid using the hands as independent evidence here."
+    },
+    {
+      "id": "S0018",
+      "t0_s": 1995.913,
+      "t1_s": 2143.4,
+      "label": "low_posture_continues",
+      "notes": "The hands begin updating again. Leg positions vary before standing."
+    },
+    {
+      "id": "S0019",
+      "t0_s": 2143.4,
+      "t1_s": 2300,
+      "label": "back_upright",
+      "notes": "Head height returns above 1.5 m. Compare the short narrower stances around 2233 and 2272 s."
+    },
+    {
+      "id": "S0020",
+      "t0_s": 2300,
+      "t1_s": 2600,
+      "label": "second_dance_stretch",
+      "notes": "Leg and controller activity increases again."
+    },
+    {
+      "id": "S0021",
+      "t0_s": 2600,
+      "t1_s": 3208,
+      "label": "faster_leg_movement",
+      "notes": "Repeated large accelerations continue through about 3200 s. Moving knee spacing alone cannot diagnose the standing issue."
+    },
+    {
+      "id": "S0022",
+      "t0_s": 3208,
+      "t1_s": 3223,
+      "label": "slowing_down",
+      "notes": "Motion decreases. Brief stale left shin packets near 3213 s precede the standing check."
+    },
+    {
+      "id": "S0023",
+      "t0_s": 3223,
+      "t1_s": 3232,
+      "label": "asymmetric_stance",
+      "notes": "Quiet but uneven stance with the right thigh and shin at different pitches. Wait for the more symmetric pose."
+    },
+    {
+      "id": "S0024",
+      "t0_s": 3232,
+      "t1_s": 3244,
+      "label": "straightening_up",
+      "notes": "Head height rises to about 1.64 m and the recorded knees remain close together."
+    },
+    {
+      "id": "S0025",
+      "t0_s": 3244,
+      "t1_s": 3247.972,
+      "label": "knees_inward_before_auto_mount",
+      "notes": "Tracking is active. The recorded knees are about 15 cm apart. Left and right thigh rolls are +9.6 and -5.8 deg, with nearly upright shins. All four leg packet ages stay below 15 ms."
+    },
+    {
+      "id": "S0026",
+      "t0_s": 3247.972,
+      "t1_s": 3255.2,
+      "label": "auto_mount_starts",
+      "notes": "The rigid PIP flag switches off and the paired 074143 capture begins. This is not the reset."
+    },
+    {
+      "id": "S0027",
+      "t0_s": 3255.2,
+      "t1_s": 3260,
+      "label": "deep_calibration_bend",
+      "notes": "Headset height reaches about 0.95 m, then returns to standing."
+    },
+    {
+      "id": "S0028",
+      "t0_s": 3260,
+      "t1_s": 3287.46,
+      "label": "calibration_steps",
+      "notes": "Upright steps, turns and a short stop near 3272 s. The old mounting is still in effect."
+    },
+    {
+      "id": "S0029",
+      "t0_s": 3287.46,
+      "t1_s": 3288.904,
+      "label": "final_calibration_stance",
+      "notes": "The paired recording ends at 3288.370 s. The longer recording continues through application."
+    },
+    {
+      "id": "S0030",
+      "t0_s": 3288.904,
+      "t1_s": 3289.35,
+      "label": "auto_mount_applied",
+      "notes": "First frame with reset counter 1. The raw thigh orientations barely change. Adjusted left and right thigh rolls change from +9.48 and -6.02 deg to +1.17 and -0.51 deg."
+    },
+    {
+      "id": "S0031",
+      "t0_s": 3289.35,
+      "t1_s": 3289.9,
+      "label": "immediate_standing_recovery",
+      "notes": "Recorded knee spacing is about 25.4 cm. The inward deviation from the hip-to-foot line is near zero on both sides."
+    },
+    {
+      "id": "S0032",
+      "t0_s": 3289.9,
+      "t1_s": 3302.994,
+      "label": "short_follow_up",
+      "notes": "The stance becomes asymmetric, then wider. Only 14 seconds of recording follow application, too little to establish lasting recovery."
+    }
+  ],
+  "linked_calibration": {
+    "relationship": "auto_mount_during_live_recording",
+    "role": "live_recording",
+    "partner_recording": "autocalib_mounting_2026-12-19_074143.slimebin",
+    "partner_recording_id": "autocalib_mounting_2026-12-19_074143",
+    "self_start_utc": "2026-12-19T05:47:35.556Z",
+    "self_end_utc": "2026-12-19T06:42:38.550Z",
+    "partner_start_utc": "2026-12-19T06:41:43.527Z",
+    "partner_end_utc": "2026-12-19T06:42:23.925Z",
+    "gap_s": 0.0,
+    "gap_direction": "overlap",
+    "resets_in_gap": "not_applicable",
+    "notes": "All 6,559 frames also occur in the wear recording at 3247.972-3288.370 s. The reset occurs later in the wear file."
+  }
+}

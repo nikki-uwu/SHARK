@@ -1,0 +1,189 @@
+{
+  "schema_version": 2,
+  "recording": "autocalib_mounting_2026-12-20_043807.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "cohort": "next_gen_v1",
+  "tags": [
+    "next_gen_v1",
+    "high_quality_mounting",
+    "mounting_cal",
+    "controller_proximity",
+    "high_quality_walk"
+  ],
+  "n_frames": 4852,
+  "duration_s": 29.84,
+  "effective_hz": 162.588,
+  "dropped_frames": 0,
+  "server_version": "v21.1.7-shark-alpha-v2-dirty",
+  "replay_jar_sha256": "71d5deceadaa7c920b83ff02098c9d113479a4a04a960d2a1d38654dc9936e41",
+  "resets": [],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "hardware_profile": {
+    "imuChip": "ICM45686",
+    "connection": "HID",
+    "hmdModel": "Quest Pro",
+    "osFamily": "Windows",
+    "filterType": "none",
+    "filterAmount": 0.0
+  },
+  "notes": "First high-quality Auto-Mount after Concrete. Nikki reports slight rightward offset after Auto-Mount, clears with yaw reset. The capture ends before application. There are no post-apply frames or reset events in this file. Heading is positive to the right in tracking space.",
+  "linked_pair": {
+    "relationship": "successive_auto_mounts",
+    "role": "first_auto_mount",
+    "partner_recording": "autocalib_mounting_2026-12-20_043928.slimebin",
+    "partner_recording_id": "autocalib_mounting_2026-12-20_043928",
+    "self_start_utc": "2026-12-20T03:38:07.323Z",
+    "self_end_utc": "2026-12-20T03:38:37.164Z",
+    "partner_start_utc": "2026-12-20T03:39:28.387Z",
+    "partner_end_utc": "2026-12-20T03:40:07.993Z",
+    "gap_s": 51.224,
+    "gap_direction": "self_precedes_partner",
+    "resets_in_gap": "unknown",
+    "notes": "The two captures are separated by an unobserved interval. The timing of the reported yaw reset is unknown."
+  },
+  "artifact_windows": [],
+  "ground_truth_windows": [
+    {
+      "id": "G01_calib_continuous_mount",
+      "kind": "calib_continuous_mount",
+      "t0_s": 0,
+      "t1_s": 29.84,
+      "slots": "all",
+      "notes": "Entire calibration clock only. The reported post-application shift and yaw reset are outside these frames."
+    },
+    {
+      "id": "G02_quiet_stand",
+      "kind": "quiet_stand",
+      "t0_s": 3.8,
+      "t1_s": 6.3,
+      "slots": "all",
+      "notes": "Low nearly symmetric hands. Median headset heading +1.38 degrees and controller-axis estimate +1.93 degrees."
+    },
+    {
+      "id": "G03_deep_bend",
+      "kind": "deep_bend",
+      "t0_s": 8.6,
+      "t1_s": 10.3,
+      "slots": "all",
+      "notes": "Median headset height 0.963 m."
+    },
+    {
+      "id": "G04_bilateral_raise",
+      "kind": "bilateral_raise",
+      "t0_s": 13.071,
+      "t1_s": 14.047,
+      "slots": "all",
+      "notes": "Both hands above 1.30 m."
+    },
+    {
+      "id": "G05_closing_stand",
+      "kind": "closing_stand",
+      "t0_s": 28.5,
+      "t1_s": 29.84,
+      "slots": "all",
+      "notes": "Median headset heading +0.42 degrees. Right hand raised."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0001",
+      "t0_s": 0.0,
+      "t1_s": 2.0,
+      "label": "settling_into_the_opening_stance",
+      "notes": "The right hand starts high and lowers. Headset heading changes from about 10 degrees right toward the quieter pose that follows."
+    },
+    {
+      "id": "S0002",
+      "t0_s": 2.0,
+      "t1_s": 3.8,
+      "label": "both_hands_low",
+      "notes": "The legs straighten and the hands settle near hip height. The headset stays near 1.64 m."
+    },
+    {
+      "id": "S0003",
+      "t0_s": 3.8,
+      "t1_s": 6.3,
+      "label": "quiet_stand_before_bending",
+      "notes": "At 3.8-6.3 s the headset is at 1.635 m with 4.6 degrees of tilt. Heading is +1.4 degrees. The controller pair suggests +1.9 degrees with 43 cm horizontal separation and a 2 cm height difference."
+    },
+    {
+      "id": "S0004",
+      "t0_s": 6.3,
+      "t1_s": 7.999,
+      "label": "lowering_into_the_bend",
+      "notes": "The torso and both thighs tilt forward together. Headset height passes below 1.38 m at 7.429 s."
+    },
+    {
+      "id": "S0005",
+      "t0_s": 7.999,
+      "t1_s": 10.7,
+      "label": "deep_ski_like_bend",
+      "notes": "The headset stays below 1.10 m until 10.700 s. During the low hold at 8.6-10.3 s its median height is 0.963 m and heading +1.7 degrees. The hand axis suggests +4.0 degrees."
+    },
+    {
+      "id": "S0006",
+      "t0_s": 10.7,
+      "t1_s": 12.0,
+      "label": "rising_out_of_the_bend",
+      "notes": "The headset rises past 1.38 m at 11.107 s. Both legs straighten."
+    },
+    {
+      "id": "S0007",
+      "t0_s": 12.0,
+      "t1_s": 13.071,
+      "label": "short_upright_comparison",
+      "notes": "At 12.0-12.85 s the headset and controller axis both indicate a heading within one degree of forward."
+    },
+    {
+      "id": "S0008",
+      "t0_s": 13.071,
+      "t1_s": 14.047,
+      "label": "both_hands_rise_together",
+      "notes": "Both controllers exceed 1.30 m and peak near 1.78 m. Their median heights match at about 1.68 m during the raised hold."
+    },
+    {
+      "id": "S0009",
+      "t0_s": 14.047,
+      "t1_s": 16.75,
+      "label": "first_walking_arc",
+      "notes": "The hands lower and the legs begin alternating. Headset motion curves to the right. A brief left thigh packet delay reaches 70 ms near 15.75 s."
+    },
+    {
+      "id": "S0010",
+      "t0_s": 16.75,
+      "t1_s": 18.3,
+      "label": "turning_through_the_loop",
+      "notes": "The headset turns strongly while the steps continue. The hands swing separately, so their axis is a weak indication of facing here."
+    },
+    {
+      "id": "S0011",
+      "t0_s": 18.3,
+      "t1_s": 20.3,
+      "label": "crossing_the_room",
+      "notes": "At 18.3-20.3 s the headset travels about 1.20 m on a chord near -120 degrees. Median headset heading is -118 degrees. This is part of a curved path."
+    },
+    {
+      "id": "S0012",
+      "t0_s": 20.3,
+      "t1_s": 25.5,
+      "label": "return_arc",
+      "notes": "Steps continue around the loop. The wearer turns again near 24 s before slowing."
+    },
+    {
+      "id": "S0013",
+      "t0_s": 25.5,
+      "t1_s": 28.5,
+      "label": "slowing_and_dipping",
+      "notes": "The headset drops to about 1.55 m near 26 s. The right hand rises as the legs settle."
+    },
+    {
+      "id": "S0014",
+      "t0_s": 28.5,
+      "t1_s": 29.84,
+      "label": "final_quiet_stance_and_raised_right_hand",
+      "notes": "Headset height is 1.648 m and heading +0.4 degrees, about one degree left of the earlier quiet stand. The right hand is 47 cm higher, so the hand axis is unreliable here. No post-apply pose is recorded."
+    }
+  ]
+}

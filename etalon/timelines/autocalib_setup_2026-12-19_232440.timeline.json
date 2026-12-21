@@ -1,0 +1,187 @@
+{
+  "schema_version": 2,
+  "recording": "autocalib_setup_2026-12-19_232440.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "cohort": "next_gen_v1",
+  "tags": [
+    "next_gen_v1",
+    "mounting_cal",
+    "proportions_good",
+    "high_quality_walk"
+  ],
+  "n_frames": 15217,
+  "duration_s": 93.514,
+  "effective_hz": 162.717,
+  "dropped_frames": 0,
+  "server_version": "v21.1.7-shark-alpha-v2-dirty",
+  "portable_jar_sha256": "71d5deceadaa7c920b83ff02098c9d113479a4a04a960d2a1d38654dc9936e41",
+  "resets": [],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "hardware_profile": {
+    "imuChip": "ICM45686",
+    "connection": "HID",
+    "hmdModel": "Quest Pro",
+    "osFamily": "Windows",
+    "filterType": "none",
+    "filterAmount": 0.0
+  },
+  "notes": "First-Time Setup and Proportions with nine trackers and two controllers. This parallel recording ends before application. Its boneOffsets describe the previous geometry. Open wear file 232409 for the saved result and reset.",
+  "linked_pair": {
+    "relationship": "setup_during_live_recording",
+    "role": "setup_capture",
+    "partner_recording": "rec_2026-12-19_232409.slimebin",
+    "partner_recording_id": "rec_2026-12-19_232409",
+    "self_start_utc": "2026-12-19T22:24:40.160Z",
+    "self_end_utc": "2026-12-19T22:26:13.674Z",
+    "partner_start_utc": "2026-12-19T22:24:09.234Z",
+    "partner_end_utc": "2026-12-19T23:38:20.140Z",
+    "gap_s": 0.0,
+    "gap_direction": "overlap",
+    "resets_in_gap": "not_applicable",
+    "offset_in_wear_s": 30.9249542,
+    "notes": "Every setup frame matches the wear file by monotonic timestamp, headset and controller poses, raw and adjusted IMU rotations and acceleration. Add 30.9249542 s to setup time. The only recorded application is in the wear file."
+  },
+  "artifact_windows": [
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 32.613,
+      "t1_s": 34.617,
+      "policy": "score_rejection",
+      "notes": "Left controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A01"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 35.548,
+      "t1_s": 38.451,
+      "policy": "score_rejection",
+      "notes": "Right controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A02"
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "G01_calib_first_time_setup",
+      "kind": "calib_first_time_setup",
+      "t0_s": 0,
+      "t1_s": 93.514,
+      "slots": "all",
+      "notes": "Capture timing only. Setup poses recur in the wear file. No independent floor contact or optical joint measurements."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0001",
+      "t0_s": 0,
+      "t1_s": 4,
+      "label": "opening_stand",
+      "notes": "The Setup replay selects a standing anchor 3.0 s into this file, at 33.925 s on the wear clock. Headset height is 1.640 m and both hands are low."
+    },
+    {
+      "id": "S0002",
+      "t0_s": 4,
+      "t1_s": 18,
+      "label": "repeated_head_movements",
+      "notes": "The headset rises and falls between 1.61 and 1.69 m. Both controllers stay near hip level."
+    },
+    {
+      "id": "S0003",
+      "t0_s": 18,
+      "t1_s": 24,
+      "label": "side_to_side_head_turns",
+      "notes": "Headset yaw spans about -70 to +69 degrees. The controllers stay about 43 cm apart."
+    },
+    {
+      "id": "S0004",
+      "t0_s": 24,
+      "t1_s": 28,
+      "label": "final_head_movements",
+      "notes": "Head height varies by roughly 10 cm with little translation."
+    },
+    {
+      "id": "S0005",
+      "t0_s": 28,
+      "t1_s": 32,
+      "label": "lowering_into_a_deep_bend",
+      "notes": "Both thighs flex and the headset drops to about 1.05 m."
+    },
+    {
+      "id": "S0006",
+      "t0_s": 32,
+      "t1_s": 36,
+      "label": "bent_posture_and_head_turns",
+      "notes": "The left controller repeats its pose from 32.613 to 34.617 s. Use the leg signals to assess the bend."
+    },
+    {
+      "id": "S0007",
+      "t0_s": 36,
+      "t1_s": 40.5,
+      "label": "deepest_reach_and_rise",
+      "notes": "The deeper fold takes the headset to 0.87 m. The right controller briefly holds. The lowest controller heights in Setup are 21 and 35 cm, leaving the physical floor unverified."
+    },
+    {
+      "id": "S0008",
+      "t0_s": 40.5,
+      "t1_s": 54,
+      "label": "upright_weight_shifts",
+      "notes": "Small leg movements with limited horizontal headset travel."
+    },
+    {
+      "id": "S0009",
+      "t0_s": 54,
+      "t1_s": 60,
+      "label": "controller_raises",
+      "notes": "Hands rise together while headset height stays near 1.64 m."
+    },
+    {
+      "id": "S0010",
+      "t0_s": 60,
+      "t1_s": 64,
+      "label": "arms_spread",
+      "notes": "The controllers briefly separate by about 1.66 m."
+    },
+    {
+      "id": "S0011",
+      "t0_s": 64,
+      "t1_s": 70,
+      "label": "both_arms_move_vertically",
+      "notes": "Both hands move through about a metre of height while the legs stay quiet."
+    },
+    {
+      "id": "S0012",
+      "t0_s": 70,
+      "t1_s": 86,
+      "label": "walking_and_turns",
+      "notes": "Leg acceleration increases sharply and the headset repeatedly changes direction."
+    },
+    {
+      "id": "S0013",
+      "t0_s": 86,
+      "t1_s": 89,
+      "label": "steps_with_hands_raised",
+      "notes": "Both hands rise during the walk, then lower."
+    },
+    {
+      "id": "S0014",
+      "t0_s": 89,
+      "t1_s": 92,
+      "label": "short_dip_while_slowing",
+      "notes": "Headset drops briefly to about 1.54 m before returning upright."
+    },
+    {
+      "id": "S0015",
+      "t0_s": 92,
+      "t1_s": 93.514,
+      "label": "setup_ends_before_application",
+      "notes": "Open 232409 at 124.439 s. The new lengths appear 7.632 s later. They imply 158.2 cm eye height. The Setup replay yields 160.18 cm and cannot reproduce the exact live solve."
+    }
+  ]
+}

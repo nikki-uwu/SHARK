@@ -1,0 +1,1386 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-12-19_232409.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "cohort": "next_gen_v1",
+  "tags": [
+    "next_gen_v1",
+    "tracker_swap",
+    "mounting_cal",
+    "proportions_good",
+    "high_quality_walk",
+    "sitting",
+    "kneeling",
+    "rhythmic_motion",
+    "controller_proximity",
+    "feet_issue"
+  ],
+  "n_frames": 734659,
+  "duration_s": 4450.905,
+  "effective_hz": 165.058,
+  "dropped_frames": 0,
+  "server_version": "v21.1.7-shark-alpha-v2-dirty",
+  "portable_jar_sha256": "71d5deceadaa7c920b83ff02098c9d113479a4a04a960d2a1d38654dc9936e41",
+  "resets": [
+    {
+      "t_s": 132.071,
+      "event_t_s": 132.0500961,
+      "rc_old": 0,
+      "rc_new": 1,
+      "type": "mounting",
+      "source": "PhysicsProportionsV2",
+      "frame_index": 21481,
+      "frame_t_s": 132.0709551
+    }
+  ],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "hardware_profile": {
+    "imuChip": "ICM45686",
+    "connection": "HID",
+    "hmdModel": "Quest Pro",
+    "osFamily": "Windows",
+    "filterType": "none",
+    "filterAmount": 0.0
+  },
+  "notes": "Nikki reported unusually stable tracking during walking and sitting. One Proportions reset is followed by 72 minutes of wear. A left upper arm packet gap spans the late couch rise. The closing bends and walk provide comparison poses. All times start at the first frame. Replay estimates and offline P8 comparisons are labeled separately from recorded motion.",
+  "linked_pair": {
+    "relationship": "setup_during_live_recording",
+    "role": "live_recording",
+    "partner_recording": "autocalib_setup_2026-12-19_232440.slimebin",
+    "partner_recording_id": "autocalib_setup_2026-12-19_232440",
+    "self_start_utc": "2026-12-19T22:24:09.234Z",
+    "self_end_utc": "2026-12-19T23:38:20.140Z",
+    "partner_start_utc": "2026-12-19T22:24:40.160Z",
+    "partner_end_utc": "2026-12-19T22:26:13.674Z",
+    "gap_s": 0.0,
+    "gap_direction": "overlap",
+    "resets_in_gap": "not_applicable",
+    "offset_in_wear_s": 30.9249542,
+    "notes": "Every setup frame matches the wear file by monotonic timestamp, headset and controller poses, raw and adjusted IMU rotations and acceleration. Add 30.9249542 s to setup time. The only recorded application is in the wear file."
+  },
+  "artifact_windows": [
+    {
+      "kind": "adjusted_orientation_step",
+      "slots": [
+        "HIP"
+      ],
+      "t0_s": 23.407,
+      "t1_s": 23.433,
+      "policy": "score_rejection",
+      "notes": "Adjusted orientation changes about 180 degrees in one frame. Raw change is under 0.03 degrees. No recorded reset at this time.",
+      "id": "A01"
+    },
+    {
+      "kind": "adjusted_orientation_step",
+      "slots": [
+        "WAIST"
+      ],
+      "t0_s": 25.403,
+      "t1_s": 25.433,
+      "policy": "score_rejection",
+      "notes": "Adjusted orientation changes about 180 degrees in one frame. Raw change is under 0.03 degrees. No recorded reset at this time.",
+      "id": "A02"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 63.538,
+      "t1_s": 65.542,
+      "policy": "score_rejection",
+      "notes": "Left controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A03"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 66.473,
+      "t1_s": 69.376,
+      "policy": "score_rejection",
+      "notes": "Right controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A04"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "HIP"
+      ],
+      "t0_s": 201.149,
+      "t1_s": 201.333,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 233 ms.",
+      "id": "A05"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 255.611,
+      "t1_s": 255.735,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 170 ms.",
+      "id": "A06"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 434.688,
+      "t1_s": 434.897,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 256 ms.",
+      "id": "A07"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 521.555,
+      "t1_s": 552.169,
+      "policy": "score_rejection",
+      "notes": "Right controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A08"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 525.47,
+      "t1_s": 552.085,
+      "policy": "score_rejection",
+      "notes": "Left controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A09"
+    },
+    {
+      "kind": "possible_headset_off_head",
+      "slots": "all",
+      "t0_s": 527.0,
+      "t1_s": 540.002,
+      "policy": "score_rejection",
+      "notes": "Headset stays within 1.4 mm per axis at 0.817 m as the arms move and legs stay mostly upright. Head pose is unreliable as a body anchor.",
+      "id": "A10"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 570.185,
+      "t1_s": 576.495,
+      "policy": "score_rejection",
+      "notes": "Right controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A11"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 573.983,
+      "t1_s": 576.495,
+      "policy": "score_rejection",
+      "notes": "Left controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A12"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 894.517,
+      "t1_s": 894.641,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 171 ms.",
+      "id": "A13"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 895.288,
+      "t1_s": 896.758,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 1514 ms.",
+      "id": "A14"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 897.551,
+      "t1_s": 897.677,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 173 ms.",
+      "id": "A15"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "R_TH"
+      ],
+      "t0_s": 1234.589,
+      "t1_s": 1234.693,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 153 ms.",
+      "id": "A16"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 1321.111,
+      "t1_s": 1321.224,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 160 ms.",
+      "id": "A17"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 1370.871,
+      "t1_s": 1371.085,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 266 ms.",
+      "id": "A18"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "HIP"
+      ],
+      "t0_s": 1405.034,
+      "t1_s": 1405.172,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 182 ms.",
+      "id": "A19"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "R_SH"
+      ],
+      "t0_s": 1411.687,
+      "t1_s": 1411.901,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 260 ms.",
+      "id": "A20"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "R_TH"
+      ],
+      "t0_s": 1412.93,
+      "t1_s": 1413.235,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 352 ms.",
+      "id": "A21"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "R_SH"
+      ],
+      "t0_s": 1419.102,
+      "t1_s": 1419.26,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 205 ms.",
+      "id": "A22"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "L_TH"
+      ],
+      "t0_s": 1459.199,
+      "t1_s": 1459.456,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 304 ms.",
+      "id": "A23"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "CHEST"
+      ],
+      "t0_s": 1556.341,
+      "t1_s": 1556.497,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 203 ms.",
+      "id": "A24"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 1754.661,
+      "t1_s": 1823.919,
+      "policy": "score_rejection",
+      "notes": "Right controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A25"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 1754.851,
+      "t1_s": 1823.817,
+      "policy": "score_rejection",
+      "notes": "Left controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A26"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 1847.968,
+      "t1_s": 1853.595,
+      "policy": "score_rejection",
+      "notes": "Right controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A27"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 1852.095,
+      "t1_s": 1853.322,
+      "policy": "score_rejection",
+      "notes": "Left controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A28"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "L_TH"
+      ],
+      "t0_s": 1923.382,
+      "t1_s": 1923.519,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 185 ms.",
+      "id": "A29"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "R_SH"
+      ],
+      "t0_s": 2021.617,
+      "t1_s": 2021.799,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 229 ms.",
+      "id": "A30"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "R_SH"
+      ],
+      "t0_s": 2021.897,
+      "t1_s": 2022.378,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 527 ms.",
+      "id": "A31"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 2073.337,
+      "t1_s": 2078.591,
+      "policy": "score_rejection",
+      "notes": "Right controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A32"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 2073.516,
+      "t1_s": 2078.845,
+      "policy": "score_rejection",
+      "notes": "Left controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A33"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 2336.367,
+      "t1_s": 2339.051,
+      "policy": "score_rejection",
+      "notes": "Right controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A34"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "WAIST"
+      ],
+      "t0_s": 2513.921,
+      "t1_s": 2514.036,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 162 ms.",
+      "id": "A35"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 2917.741,
+      "t1_s": 2920.464,
+      "policy": "score_rejection",
+      "notes": "Right controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A36"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 2919.059,
+      "t1_s": 2921.556,
+      "policy": "score_rejection",
+      "notes": "Left controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A37"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 3708.094,
+      "t1_s": 3710.441,
+      "policy": "score_rejection",
+      "notes": "Left controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A38"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "WAIST"
+      ],
+      "t0_s": 3769.887,
+      "t1_s": 3769.998,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 160 ms.",
+      "id": "A39"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 3957.095,
+      "t1_s": 3958.683,
+      "policy": "score_rejection",
+      "notes": "Right controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A40"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 4169.181,
+      "t1_s": 4170.787,
+      "policy": "score_rejection",
+      "notes": "Right controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A41"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 4215.536,
+      "t1_s": 4224.296,
+      "policy": "score_rejection",
+      "notes": "Right controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A42"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 4226.493,
+      "t1_s": 4234.253,
+      "policy": "score_rejection",
+      "notes": "Right controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A43"
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 4242.437,
+      "t1_s": 4243.585,
+      "policy": "score_rejection",
+      "notes": "Right controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A44"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 4286.126,
+      "t1_s": 4286.252,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 170 ms.",
+      "id": "A45"
+    },
+    {
+      "kind": "rf_stale_burst",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 4287.402,
+      "t1_s": 4287.614,
+      "policy": "score_rejection",
+      "notes": "Packet age exceeds 50 ms and peaks at 260 ms.",
+      "id": "A46"
+    },
+    {
+      "kind": "imu_send_data_timeout",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 4290.638,
+      "t1_s": 4304.887,
+      "policy": "score_rejection",
+      "notes": "Last fresh left upper arm sample at 4290.584 s. Age exceeds 50 ms at 4290.638 s and peaks at 14,292 ms. The sendData bit clears at 4292.596 s while T8 stays assigned. This fits an HID timeout. Data resume at 4304.887 s. Cause unknown.",
+      "id": "A47",
+      "last_fresh_s": 4290.5844094,
+      "send_data_cleared_s": 4292.5961812,
+      "first_fresh_s": 4304.8869788
+    },
+    {
+      "kind": "controller_pose_repeat",
+      "slots": [
+        "L_UA"
+      ],
+      "t0_s": 4365.598,
+      "t1_s": 4367.886,
+      "policy": "score_rejection",
+      "notes": "Left controller position and rotation repeat bit for bit while connected. Treat hand movement as unknown.",
+      "id": "A48"
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "G01_calib_first_time_setup",
+      "kind": "calib_first_time_setup",
+      "t0_s": 30.925,
+      "t1_s": 124.439,
+      "slots": "all",
+      "notes": "All 15,217 setup frames are present. The reset occurs later."
+    },
+    {
+      "id": "G02_left_arm_signal_gap",
+      "kind": "left_arm_signal_gap",
+      "t0_s": 4290.584,
+      "t1_s": 4304.887,
+      "slots": [
+        "L_UA"
+      ],
+      "notes": "Raw left upper arm quaternion repeats until the first fresh packet. Its true orientation during the gap is unknown."
+    },
+    {
+      "id": "G03_standing_witness",
+      "kind": "standing_witness",
+      "t0_s": 4378,
+      "t1_s": 4381,
+      "slots": "all",
+      "notes": "Headset median height 1.645 m. Nikki intended to face roughly the original direction. Body yaw is unconstrained."
+    },
+    {
+      "id": "G04_first_deep_bend",
+      "kind": "first_deep_bend",
+      "t0_s": 4382.54,
+      "t1_s": 4386.1,
+      "slots": "all",
+      "notes": "Headset below 1.38 m. Chest and both thighs tilt forward together."
+    },
+    {
+      "id": "G05_second_deep_bend",
+      "kind": "second_deep_bend",
+      "t0_s": 4389.94,
+      "t1_s": 4392.81,
+      "slots": "all",
+      "notes": "Second dip below 1.38 m with bilateral thigh flexion."
+    },
+    {
+      "id": "G06_walking_witness",
+      "kind": "walking_witness",
+      "t0_s": 4394,
+      "t1_s": 4422,
+      "slots": "all",
+      "notes": "Steps and turns between the deliberate bends and the closing ski pose."
+    },
+    {
+      "id": "G07_ski_pose",
+      "kind": "ski_pose",
+      "t0_s": 4425.85,
+      "t1_s": 4428.61,
+      "slots": "all",
+      "notes": "Third deep bend, consistent with the reported ski pose."
+    },
+    {
+      "id": "G08_standing_after_walk",
+      "kind": "standing_after_walk",
+      "t0_s": 4440,
+      "t1_s": 4442,
+      "slots": "all",
+      "notes": "Median headset height 1.646 m. Compare with the opening setup stance. No independent leg or torso markers."
+    },
+    {
+      "id": "G09_short_walk_after_ski",
+      "kind": "short_walk_after_ski",
+      "slots": "all",
+      "t0_s": 4430,
+      "t1_s": 4435.1,
+      "notes": "Headset travels in opposite directions along nearly the same line. This supplies a direction check only."
+    },
+    {
+      "id": "G10_bilateral_hand_raise",
+      "kind": "bilateral_hand_raise",
+      "slots": [
+        "L_UA",
+        "R_UA"
+      ],
+      "t0_s": 4443.262,
+      "t1_s": 4445.598,
+      "notes": "Both controllers exceed 1.50 m. The recording has no direct elbow measurements."
+    },
+    {
+      "id": "G11_right_hand_only",
+      "kind": "right_hand_only",
+      "slots": [
+        "R_UA"
+      ],
+      "t0_s": 4448.693,
+      "t1_s": 4450.905,
+      "notes": "Only the right controller rises above 0.90 m in the final gesture."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0001",
+      "t0_s": 0,
+      "t1_s": 23.433,
+      "label": "standing_before_setup",
+      "notes": "The wear recording starts before the calibration. Headset height is usually near 1.64 m."
+    },
+    {
+      "id": "S0002",
+      "t0_s": 23.433,
+      "t1_s": 30.925,
+      "label": "two_changes_in_adjusted_orientation",
+      "notes": "At 23.433 s the hip turns about 180 degrees in the adjusted stream. The waist follows at 25.433 s. Raw changes stay below 0.03 degrees. No reset is logged."
+    },
+    {
+      "id": "S0003",
+      "t0_s": 30.925,
+      "t1_s": 34.925,
+      "label": "proportions_capture_begins",
+      "notes": "The parallel setup file starts here. Rigid PIP switches off. Headset height is about 1.64 m."
+    },
+    {
+      "id": "S0004",
+      "t0_s": 34.925,
+      "t1_s": 48.925,
+      "label": "repeated_head_movements",
+      "notes": "The headset rises and falls between 1.61 and 1.69 m. Both controllers stay near hip level."
+    },
+    {
+      "id": "S0005",
+      "t0_s": 48.925,
+      "t1_s": 54.925,
+      "label": "side_to_side_head_turns",
+      "notes": "Headset yaw spans about -70 to +69 degrees. The controllers stay about 43 cm apart."
+    },
+    {
+      "id": "S0006",
+      "t0_s": 54.925,
+      "t1_s": 58.925,
+      "label": "final_head_movements",
+      "notes": "Head height varies by roughly 10 cm with little translation."
+    },
+    {
+      "id": "S0007",
+      "t0_s": 58.925,
+      "t1_s": 62.925,
+      "label": "lowering_into_a_deep_bend",
+      "notes": "Both thighs flex and the headset drops to about 1.05 m."
+    },
+    {
+      "id": "S0008",
+      "t0_s": 62.925,
+      "t1_s": 66.925,
+      "label": "bent_posture_and_head_turns",
+      "notes": "Left controller pose repeats at 63.538-65.542 s. The headset keeps moving."
+    },
+    {
+      "id": "S0009",
+      "t0_s": 66.925,
+      "t1_s": 71.425,
+      "label": "deepest_reach_and_rise",
+      "notes": "Headset reaches 0.87 m. The right controller repeats near the lowest point. Neither controller verifies the floor."
+    },
+    {
+      "id": "S0010",
+      "t0_s": 71.425,
+      "t1_s": 84.925,
+      "label": "upright_weight_shifts",
+      "notes": "Small leg movements with limited horizontal headset travel."
+    },
+    {
+      "id": "S0011",
+      "t0_s": 84.925,
+      "t1_s": 90.925,
+      "label": "controller_raises",
+      "notes": "Hands rise together while headset height stays near 1.64 m."
+    },
+    {
+      "id": "S0012",
+      "t0_s": 90.925,
+      "t1_s": 94.925,
+      "label": "arms_spread",
+      "notes": "The controllers briefly separate by about 1.66 m."
+    },
+    {
+      "id": "S0013",
+      "t0_s": 94.925,
+      "t1_s": 100.925,
+      "label": "both_arms_move_vertically",
+      "notes": "Both hands move through about a metre of height while the legs stay quiet."
+    },
+    {
+      "id": "S0014",
+      "t0_s": 100.925,
+      "t1_s": 116.925,
+      "label": "walking_and_turns",
+      "notes": "Leg acceleration increases sharply and the headset repeatedly changes direction."
+    },
+    {
+      "id": "S0015",
+      "t0_s": 116.925,
+      "t1_s": 119.925,
+      "label": "steps_with_hands_raised",
+      "notes": "Both hands rise during the walk, then lower."
+    },
+    {
+      "id": "S0016",
+      "t0_s": 119.925,
+      "t1_s": 122.925,
+      "label": "short_dip_while_slowing",
+      "notes": "Headset drops briefly to about 1.54 m before returning upright."
+    },
+    {
+      "id": "S0017",
+      "t0_s": 122.925,
+      "t1_s": 124.439,
+      "label": "setup_ends_before_application",
+      "notes": "Movement slows and the paired file ends. The old mounting is still active."
+    },
+    {
+      "id": "S0018",
+      "t0_s": 124.439,
+      "t1_s": 126.443,
+      "label": "after_setup_capture",
+      "notes": "The paired file has ended. Rigid PIP stays off for another two seconds."
+    },
+    {
+      "id": "S0019",
+      "t0_s": 126.443,
+      "t1_s": 132.071,
+      "label": "waiting_for_application",
+      "notes": "Rigid PIP resumes. The reset event is logged at 132.050 s."
+    },
+    {
+      "id": "S0020",
+      "t0_s": 132.071,
+      "t1_s": 133,
+      "label": "proportions_applied",
+      "notes": "At frame 21481 the reset counter rises to one. The recorded chest-to-waist span changes from 271.45 to 203.13 mm. The applied model implies a 158.2 cm eye height and 169.0 cm full height."
+    },
+    {
+      "id": "S0021",
+      "t0_s": 133,
+      "t1_s": 224.67,
+      "label": "first_movement_after_calibration",
+      "notes": "Upright movement with frequent small changes of stance. Hip packet age briefly reaches 233 ms near 201 s."
+    },
+    {
+      "id": "S0022",
+      "t0_s": 224.67,
+      "t1_s": 227.57,
+      "label": "early_deep_bend",
+      "notes": "Headset drops to 1.03 m as both thighs bend."
+    },
+    {
+      "id": "S0023",
+      "t0_s": 227.57,
+      "t1_s": 380,
+      "label": "upright_movement_and_pauses",
+      "notes": "Both hands move, usually with the right higher. A dip near 380 s interrupts the upright interval."
+    },
+    {
+      "id": "S0024",
+      "t0_s": 380,
+      "t1_s": 521.555,
+      "label": "standing_and_short_steps",
+      "notes": "The headset travels around the room, with pauses and changing hand height."
+    },
+    {
+      "id": "S0025",
+      "t0_s": 521.555,
+      "t1_s": 527,
+      "label": "controllers_hold_and_headset_descends",
+      "notes": "Right controller pose repeats first, then left. The headset descends while the legs stay near upright."
+    },
+    {
+      "id": "S0026",
+      "t0_s": 527,
+      "t1_s": 540,
+      "label": "possible_headset_removal",
+      "notes": "Headset height holds at 0.817 m. Position varies less than 1.4 mm per axis despite large arm motions. Avoid interpreting this as a crouch."
+    },
+    {
+      "id": "S0027",
+      "t0_s": 540,
+      "t1_s": 552.169,
+      "label": "headset_moves_again",
+      "notes": "Head height rises above 1.5 m. The controllers keep reporting fixed poses until about 552 s."
+    },
+    {
+      "id": "S0028",
+      "t0_s": 552.169,
+      "t1_s": 859.03,
+      "label": "upright_steps_and_pauses",
+      "notes": "Another brief controller hold occurs near 574 s. Headset height stays mostly above 1.5 m."
+    },
+    {
+      "id": "S0029",
+      "t0_s": 859.03,
+      "t1_s": 895.24,
+      "label": "first_sustained_seat",
+      "notes": "Headset settles near 1.08 m. Both thighs are flexed past horizontal."
+    },
+    {
+      "id": "S0030",
+      "t0_s": 895.24,
+      "t1_s": 896.76,
+      "label": "right_arm_packet_gap",
+      "notes": "Right upper arm packet age peaks at 1.51 s. At 896.758 s the raw orientation changes only 0.24 degrees and the replayed elbow moves about 1 mm."
+    },
+    {
+      "id": "S0031",
+      "t0_s": 896.76,
+      "t1_s": 921.22,
+      "label": "seated_before_rising",
+      "notes": "Both thighs stay flexed as the right arm signal resumes."
+    },
+    {
+      "id": "S0032",
+      "t0_s": 921.22,
+      "t1_s": 952.501,
+      "label": "standing_with_intermittent_steps",
+      "notes": "Headset returns near 1.6 m after the first seat. Watch the waist as movement resumes."
+    },
+    {
+      "id": "S0032a",
+      "t0_s": 952.501,
+      "t1_s": 978.998,
+      "label": "waist_difference_after_standing",
+      "notes": "The replay waist correction differs from the offline P8 estimate by up to 10.7 degrees. This compares corrections, not an independently measured waist angle."
+    },
+    {
+      "id": "S0032b",
+      "t0_s": 978.998,
+      "t1_s": 1079.005,
+      "label": "quieter_upright_interval",
+      "notes": "Short steps and extended lower activity limit how often the waist can be observed."
+    },
+    {
+      "id": "S0032c",
+      "t0_s": 1079.005,
+      "t1_s": 1102.997,
+      "label": "waist_and_right_thigh_response",
+      "notes": "Renewed movement exposes lag. Relative to P8, replay corrections differ by up to 15.1 degrees at the waist and 11.6 at the right thigh."
+    },
+    {
+      "id": "S0032d",
+      "t0_s": 1102.997,
+      "t1_s": 1105.004,
+      "label": "brief_break_in_the_comparison",
+      "notes": "The gap in the comparison lasts about two seconds. Tracking continues."
+    },
+    {
+      "id": "S0032e",
+      "t0_s": 1105.004,
+      "t1_s": 1142.97,
+      "label": "waist_lag_during_renewed_movement",
+      "notes": "Waist relative to hip reaches about 12 degrees around 1110-1120 s. The first useful background update for waist and right thigh arrives at 1125.5 s in replay. The waist correction differs from P8 by up to 15.8 degrees."
+    },
+    {
+      "id": "S0032f",
+      "t0_s": 1142.97,
+      "t1_s": 1252.21,
+      "label": "waist_difference_decreases",
+      "notes": "Another usable update arrives at 1155.5 s. The earlier large difference subsides before kneeling."
+    },
+    {
+      "id": "S0033",
+      "t0_s": 1252.21,
+      "t1_s": 1265,
+      "label": "both_knees_down",
+      "notes": "The shins turn nearly horizontal while the thighs stay close to vertical. This is consistent with kneeling."
+    },
+    {
+      "id": "S0034",
+      "t0_s": 1265,
+      "t1_s": 1320,
+      "label": "shifting_while_low",
+      "notes": "Both shins stay near horizontal. The headset reaches 0.61 m at 1307.62 s."
+    },
+    {
+      "id": "S0035",
+      "t0_s": 1320,
+      "t1_s": 1339.18,
+      "label": "lower_seat_and_rise",
+      "notes": "Thighs approach horizontal and the shins become asymmetric before standing."
+    },
+    {
+      "id": "S0036",
+      "t0_s": 1339.18,
+      "t1_s": 1459.5,
+      "label": "back_upright",
+      "notes": "Watch brief packet gaps in the hip and both legs between 1405 and 1460 s."
+    },
+    {
+      "id": "S0037",
+      "t0_s": 1459.5,
+      "t1_s": 1620,
+      "label": "hands_held_high",
+      "notes": "Both hands frequently approach face height. Leg movement slows."
+    },
+    {
+      "id": "S0038",
+      "t0_s": 1620,
+      "t1_s": 1753.86,
+      "label": "more_active_steps_and_reaches",
+      "notes": "Leg acceleration increases and both hands move over a wider range."
+    },
+    {
+      "id": "S0039",
+      "t0_s": 1753.86,
+      "t1_s": 1770.32,
+      "label": "brief_low_posture",
+      "notes": "Uneven thigh flexion and headset height around 1.29 m. Both controllers begin repeating a fixed pose."
+    },
+    {
+      "id": "S0040",
+      "t0_s": 1770.32,
+      "t1_s": 1823.92,
+      "label": "walking_away_from_fixed_controllers",
+      "notes": "Headset moves up to 5.44 m from the fixed controller poses. The hand positions cannot represent the arms during that walk."
+    },
+    {
+      "id": "S0041",
+      "t0_s": 1823.92,
+      "t1_s": 1980,
+      "label": "controllers_resume",
+      "notes": "Both hands update again with short repeats near 1850 s. Upright movement slows."
+    },
+    {
+      "id": "S0042",
+      "t0_s": 1980,
+      "t1_s": 2079,
+      "label": "room_movement_and_turns",
+      "notes": "Headset spans over 3 m in one horizontal axis. A right shin packet gap near 2022 s and short controller repeats near 2074 s interrupt the movement."
+    },
+    {
+      "id": "S0043",
+      "t0_s": 2079,
+      "t1_s": 2252.99,
+      "label": "rhythmic_arm_and_leg_movement",
+      "notes": "Repeated leg accelerations and larger arm movements, interrupted by a bend around 2143 s."
+    },
+    {
+      "id": "S0044",
+      "t0_s": 2252.99,
+      "t1_s": 2262.45,
+      "label": "three_brief_dips",
+      "notes": "Headset descends three times and reaches 1.00 m on the first dip."
+    },
+    {
+      "id": "S0045",
+      "t0_s": 2262.45,
+      "t1_s": 2400,
+      "label": "upright_rhythmic_movement",
+      "notes": "Both arms and legs stay active as the headset returns near 1.64 m."
+    },
+    {
+      "id": "S0046",
+      "t0_s": 2400,
+      "t1_s": 2700,
+      "label": "stronger_repeated_motion",
+      "notes": "Both shins and arms show repeated acceleration peaks with limited horizontal travel. The exact activity was not narrated."
+    },
+    {
+      "id": "S0047",
+      "t0_s": 2700,
+      "t1_s": 2820,
+      "label": "movement_eases",
+      "notes": "Head height stays near 1.64 m as the acceleration peaks become smaller."
+    },
+    {
+      "id": "S0048",
+      "t0_s": 2820,
+      "t1_s": 2829.219,
+      "label": "second_sustained_active_stretch",
+      "notes": "Arm and leg acceleration increases again. Check the left shin during the next ten seconds."
+    },
+    {
+      "id": "S0048a",
+      "t0_s": 2829.219,
+      "t1_s": 2839.199,
+      "label": "possible_left_shin_lever_change",
+      "notes": "P8 detects a temporary change in the estimated sensor-to-knee vector. Its fitted length returns near the opening value by the final walk. There is no separate twist jump or proof that the strap moved."
+    },
+    {
+      "id": "S0048b",
+      "t0_s": 2839.199,
+      "t1_s": 3180,
+      "label": "sustained_active_movement",
+      "notes": "Leg and arm movement continues. Both controllers briefly repeat their poses near 2919 s."
+    },
+    {
+      "id": "S0049",
+      "t0_s": 3180,
+      "t1_s": 3288.5,
+      "label": "pace_slows",
+      "notes": "Hand positions drop and the wearer moves to a different part of the room."
+    },
+    {
+      "id": "S0050",
+      "t0_s": 3288.5,
+      "t1_s": 3378.04,
+      "label": "asymmetric_kneeling_posture",
+      "notes": "Left shin and right thigh are near horizontal. The earlier left arm comparison spans 3300-3600 s. During some observable poses the controller distances slightly favor less correction."
+    },
+    {
+      "id": "S0051",
+      "t0_s": 3378.04,
+      "t1_s": 3408.031,
+      "label": "upright_movement_builds_again",
+      "notes": "Back upright after kneeling. Compare the next left arm disagreement with the later packet gap."
+    },
+    {
+      "id": "S0051a",
+      "t0_s": 3408.031,
+      "t1_s": 3524.096,
+      "label": "possible_left_arm_overcorrection",
+      "notes": "Replay applies more negative left arm yaw than P8 during observed motion, peaking at about 17 degrees of disagreement near 3511 s. The controller geometry offers modest support for a smaller correction."
+    },
+    {
+      "id": "S0051b",
+      "t0_s": 3524.096,
+      "t1_s": 3533.51,
+      "label": "movement_before_the_second_kneel",
+      "notes": "Acceleration builds as the brief standing interval ends."
+    },
+    {
+      "id": "S0052",
+      "t0_s": 3533.51,
+      "t1_s": 3559.82,
+      "label": "second_asymmetric_kneel",
+      "notes": "The left shin and right thigh return to near horizontal. The headset settles near 1.15 m."
+    },
+    {
+      "id": "S0053",
+      "t0_s": 3559.82,
+      "t1_s": 3785.52,
+      "label": "steps_and_arm_swings",
+      "notes": "Vigorous motion resumes with a brief low dip near 3562 s."
+    },
+    {
+      "id": "S0054",
+      "t0_s": 3785.52,
+      "t1_s": 3813.52,
+      "label": "third_asymmetric_kneel",
+      "notes": "The same bent posture recurs with the chest farther forward."
+    },
+    {
+      "id": "S0055",
+      "t0_s": 3813.52,
+      "t1_s": 3842.83,
+      "label": "return_to_standing",
+      "notes": "Headset height returns above 1.5 m."
+    },
+    {
+      "id": "S0056",
+      "t0_s": 3842.83,
+      "t1_s": 3847.47,
+      "label": "two_deep_bends",
+      "notes": "Headset reaches 0.91 m on the first dip. Both thighs and chest tilt."
+    },
+    {
+      "id": "S0057",
+      "t0_s": 3847.47,
+      "t1_s": 3856.784,
+      "label": "upright_walking_and_pauses",
+      "notes": "Both bends end. Tracking remains active as the wearer moves upright."
+    },
+    {
+      "id": "S0057a",
+      "t0_s": 3856.784,
+      "t1_s": 3918.572,
+      "label": "earlier_left_arm_difference_returns",
+      "notes": "The difference between replay and P8 left arm yaw corrections reaches 14.2 degrees. This occurs minutes before the couch gap, with the arm still sending data."
+    },
+    {
+      "id": "S0057b",
+      "t0_s": 3918.572,
+      "t1_s": 4076.44,
+      "label": "upright_steps_and_pauses",
+      "notes": "Movement slows, then covers more of the room before the next bend."
+    },
+    {
+      "id": "S0058",
+      "t0_s": 4076.44,
+      "t1_s": 4085.47,
+      "label": "bend_before_the_couch",
+      "notes": "A brief forward bend near 4078 s is followed by a return to standing."
+    },
+    {
+      "id": "S0059",
+      "t0_s": 4085.47,
+      "t1_s": 4100,
+      "label": "late_couch_sit",
+      "notes": "Headset settles near 0.97 m and both thighs tilt past horizontal. Nikki reported resting one arm on a pillow. Through 4290.58 s the left upper arm is within 15 degrees of horizontal for 99% of frames, versus 1.5% on the right."
+    },
+    {
+      "id": "S0060",
+      "t0_s": 4100,
+      "t1_s": 4200,
+      "label": "left_arm_horizontal_and_knees_stacked",
+      "notes": "Headset turns about 48 degrees from the opening direction. Hip and waist roll about 36 degrees. Recorded knees are 156 mm apart vertically and 44 mm horizontally. The lean explains the stacked appearance. The left foot endpoint lies 97 mm below the replay floor with standing correction inactive."
+    },
+    {
+      "id": "S0061",
+      "t0_s": 4200,
+      "t1_s": 4240,
+      "label": "quiet_couch_interval",
+      "notes": "Little movement. The right controller repeats at 4215.536-4224.296 and 4226.493-4234.253 s. Nikki saw no skeleton clipping. The recorded foot endpoint alone cannot establish visible clipping or real floor contact."
+    },
+    {
+      "id": "S0062",
+      "t0_s": 4240,
+      "t1_s": 4286,
+      "label": "small_posture_change",
+      "notes": "The left upper arm settles near 80 degrees from vertical. The right arm is much closer to vertical."
+    },
+    {
+      "id": "S0063",
+      "t0_s": 4286,
+      "t1_s": 4290.584,
+      "label": "brief_left_arm_delays",
+      "notes": "Left upper arm packets briefly go stale near 4286 and 4287 s while still seated."
+    },
+    {
+      "id": "S0064",
+      "t0_s": 4290.584,
+      "t1_s": 4292.596,
+      "label": "left_upper_arm_stops_updating",
+      "notes": "Last fresh left upper arm sample at 4290.584 s. The raw rotation holds for 14.303 s as both controller positions keep updating."
+    },
+    {
+      "id": "S0065",
+      "t0_s": 4292.596,
+      "t1_s": 4301.51,
+      "label": "left_arm_data_timeout_during_rise",
+      "notes": "The sendData bit clears while T8 stays assigned. This is consistent with an HID timeout. Its cause is unknown. The headset rises past 1.38 m at 4301.513 s."
+    },
+    {
+      "id": "S0066",
+      "t0_s": 4301.51,
+      "t1_s": 4304.887,
+      "label": "standing_with_a_stale_arm",
+      "notes": "The left hand reaches 1.24 m at 4302.253 s and drops to 0.76 m at 4303.415 s. The right remains up. The frozen upper arm leaves the replay elbow 65 cm above the lowered controller."
+    },
+    {
+      "id": "S0067",
+      "t0_s": 4304.887,
+      "t1_s": 4306.399,
+      "label": "first_fresh_left_arm_packet",
+      "notes": "Raw rotation changes 76.6 degrees across the gap. Both replays predict a 399 mm elbow step while the controller moves 1 mm. Left yaw holds. The left hand peaks at 4304.892 s and lowers at 4305.426 s. Elbow output was unrecorded."
+    },
+    {
+      "id": "S0067a",
+      "t0_s": 4306.399,
+      "t1_s": 4309,
+      "label": "both_hands_rise_twice",
+      "notes": "Bilateral raises peak at 4306.399 and 4308.022 s. P8 first has usable left arm yaw evidence again near 4306.95 s."
+    },
+    {
+      "id": "S0068",
+      "t0_s": 4309,
+      "t1_s": 4342,
+      "label": "movement_after_the_arm_update",
+      "notes": "The hand lowers again. Nikki recalled visible recovery after bending. The exact avatar timing is unknown. The P8 arm estimate across the missing samples is interpolated."
+    },
+    {
+      "id": "S0069",
+      "t0_s": 4342,
+      "t1_s": 4365.509,
+      "label": "arm_raises_and_stance_changes",
+      "notes": "Both hands rise near 4345 s. The left yaw correction in replay still holds at its value from before the gap."
+    },
+    {
+      "id": "S0069a",
+      "t0_s": 4365.509,
+      "t1_s": 4378,
+      "label": "first_later_left_arm_yaw_change",
+      "notes": "The replay first changes left yaw here, about a minute after fresh packets returned. The left controller repeats from 4365.598 to 4367.886 s, after the evidence for that change."
+    },
+    {
+      "id": "S0070",
+      "t0_s": 4378,
+      "t1_s": 4382.54,
+      "label": "standing_before_deliberate_checks",
+      "notes": "Headset median height is 1.645 m at 4378-4381 s, with yaw near zero. Compare the opening setup stand."
+    },
+    {
+      "id": "S0071",
+      "t0_s": 4382.54,
+      "t1_s": 4386.1,
+      "label": "first_deliberate_bend",
+      "notes": "Headset reaches 0.98 m. Both thighs bend together. In replay, projected left and right elbows sit about 139 and 137 mm outboard of the grips at the bottom."
+    },
+    {
+      "id": "S0072",
+      "t0_s": 4386.1,
+      "t1_s": 4389.94,
+      "label": "straightening",
+      "notes": "The headset returns to about 1.65 m between bends."
+    },
+    {
+      "id": "S0073",
+      "t0_s": 4389.94,
+      "t1_s": 4392.81,
+      "label": "second_deliberate_bend",
+      "notes": "Headset reaches 1.01 m with both shins more upright than the thighs. The recorded knee separation is about 21 cm at the bottom."
+    },
+    {
+      "id": "S0074",
+      "t0_s": 4392.81,
+      "t1_s": 4422,
+      "label": "walk_and_turns",
+      "notes": "The wearer walks between the deliberate bends and the ski pose. No calibration is applied."
+    },
+    {
+      "id": "S0075",
+      "t0_s": 4422,
+      "t1_s": 4425.85,
+      "label": "upright_before_ski_pose",
+      "notes": "At 4423-4425 s the headset is near 1.65 m with median yaw near -1 degree."
+    },
+    {
+      "id": "S0076",
+      "t0_s": 4425.85,
+      "t1_s": 4428.61,
+      "label": "closing_ski_pose",
+      "notes": "Headset reaches 1.00 m. Raw thigh swing axes in all three bends agree with Setup within one degree. Replay applied no leg roll correction. No reset occurred. Physical strap motion was not directly measured."
+    },
+    {
+      "id": "S0077",
+      "t0_s": 4428.61,
+      "t1_s": 4430,
+      "label": "steps_after_the_ski_pose",
+      "notes": "The wearer straightens and takes several more steps."
+    },
+    {
+      "id": "S0077a",
+      "t0_s": 4430,
+      "t1_s": 4435.1,
+      "label": "short_walk_after_the_ski_pose",
+      "notes": "During 4430-4435.1 s the headset travels 1.21 m out and 1.31 m back. Hip heading inferred from recorded joints is within about 1.5 degrees of the travel axis on both passes."
+    },
+    {
+      "id": "S0077b",
+      "t0_s": 4435.1,
+      "t1_s": 4440,
+      "label": "final_steps",
+      "notes": "The wearer slows into the closing stance."
+    },
+    {
+      "id": "S0078",
+      "t0_s": 4440,
+      "t1_s": 4443,
+      "label": "closing_standing_check",
+      "notes": "Headset height is 1.646 m and yaw about -3 degrees. Nikki noticed a slight hip and waist mismatch. The estimated offset is 1.9 degrees here versus 2.5 early on. Recorded knees finish about 21 cm apart, with a modest inward bias."
+    },
+    {
+      "id": "S0079",
+      "t0_s": 4443,
+      "t1_s": 4443.262,
+      "label": "both_hands_rise",
+      "notes": "Both controllers rise toward headset height while the legs stay nearly upright."
+    },
+    {
+      "id": "S0079a",
+      "t0_s": 4443.262,
+      "t1_s": 4445.598,
+      "label": "both_hands_above_1_5_m",
+      "notes": "Both controllers stay above 1.50 m through 4445.598 s. The projected elbow offsets in replay are similar on both sides."
+    },
+    {
+      "id": "S0079b",
+      "t0_s": 4445.598,
+      "t1_s": 4447,
+      "label": "hands_lower",
+      "notes": "Both hands are low again by about 4446.1 s."
+    },
+    {
+      "id": "S0080",
+      "t0_s": 4447,
+      "t1_s": 4448.693,
+      "label": "final_stance",
+      "notes": "The headset stays near 1.645 m as both hands return low. No later reset appears."
+    },
+    {
+      "id": "S0080a",
+      "t0_s": 4448.693,
+      "t1_s": 4450.905,
+      "label": "right_hand_rises_alone",
+      "notes": "Only the right hand rises above 0.90 m. It ends near 1.11 m. The final two seconds are asymmetric."
+    }
+  ]
+}

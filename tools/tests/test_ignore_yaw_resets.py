@@ -351,3 +351,120 @@ def test_java_runners_ignore_yaw_resets_end_to_end(tmp_path: Path) -> None:
     assert float(np.max(np.abs(a_st_on["applied_yaw_deg"][f_mnt:]))) < 1e-4
     assert float(np.max(np.abs(a_rs_st["applied_yaw_deg"][f_yaw:f_mnt] - (-25.0)))) < 0.1
     assert float(np.max(np.abs(a_rs_st["applied_yaw_deg"][f_mnt:]))) < 1e-4
+
+
+def test_java_runners_reject_corrupt_imu_packets(tmp_path: Path) -> None:
+    """Tier 1. Both real readers must match causal packet loss. Two child JVMs, 256 MiB each."""
+    if not _srv._has_java_toolchain():
+        pytest.skip("JDK 17 or dist/slimevr.jar unavailable")
+
+    from read_highrate_rec import REC_DTYPE
+
+    controls = []
+    for corrupt in (False, True):
+        work = tmp_path / ("corrupt" if corrupt else "held")
+        work.mkdir()
+        path, seed, yaw, mount = _write_synthetic_slimebin_with_resets(work)
+        data = bytearray(path.read_bytes())
+        frames = np.frombuffer(data, dtype=REC_DTYPE, offset=32)
+        hip = frames["imu"][:, 0]
+        flags = frames["flags"]
+        hip[30]["age_ms"] = -0.02  # concurrent receipt just after the frame clock
+        hip[60]["age_ms"] = -1.0   # unknown receipt must stay unknown
+        flags[149] &= np.uint32(~(1 << 15) & 0xFFFFFFFF)
+        for start, count in ((0, 1), (31, 16), (61, 8), (yaw, 1), (150, 1), (mount, 1)):
+            rows = slice(start, start + count)
+            if corrupt:
+                hip["raw_rot"][rows] = hip["adj_rot"][rows] = [1.33, 0, 0, 0]
+                hip["lin_acc"][rows] = [120, -230, 245]
+            elif start in (31, 61):
+                hip[rows] = hip[start - 1]
+                if start == 31:
+                    hip["age_ms"][rows] = -0.02 + 10 * np.arange(1, count + 1)
+            else:
+                flags[rows] &= np.uint32(~(1 << 15) & 0xFFFFFFFF)
+                hip["raw_rot"][rows] = hip["adj_rot"][rows] = [0, 0, 0, 1]
+                hip["age_ms"][rows] = -1.0
+        path.write_bytes(data)
+        controls.append((path, seed))
+
+    def replay(seeded: bool) -> None:
+        classes, java = _srv.ensure_ref_seeded_compiled() if seeded else _srv.ensure_etalon_compiled()
+        runner = "RefSeededReplayRunner" if seeded else "EtalonReplayRunner"
+        dumps = []
+        for path, seed in controls:
+            out = path.with_suffix("." + runner + ".bin")
+            cmd = [str(java), "-Xmx256m", "-cp", f"{classes}{os.pathsep}{_srv.DEFAULT_JAR}",
+                   runner, "--slimebin", str(path), "--dump-live-pose", str(out)]
+            cmd += ["--seed-json", str(seed)] if seeded else ["--layout", "9"]
+
+            if not seeded:
+                events = path.with_suffix(".csv")
+                report = path.with_suffix(".json")
+                events.write_text(
+                    "id,recording,start,end,category,behavior,metric,threshold,note\n"
+                    f"held,{path.name},0.305,0.465,safety_wifi_dropout,hold,,,\n"
+                    f"unknown,{path.name},0.605,0.685,safety_wifi_dropout,hold,,,\n",
+                    encoding="ascii",
+                )
+                cmd += ["--events", str(events), "--out", str(report)]
+            subprocess.run(cmd, check=True, timeout=60, cwd=path.parent, capture_output=True)
+            if not seeded:
+                # After the first five 10 ms holds age exceeds 50 ms. Unknown ages stay stale.
+                results = json.loads(report.read_text(encoding="utf-8"))["events"]
+                assert [row["detail"].split()[0] for row in results] == ["staleFrames=11", "staleFrames=8"]
+            dumps.append(out.read_bytes()[32:])
+        assert len(dumps[0]) == 300 * _SLV2_DTYPE.itemsize
+        assert dumps[0] == dumps[1], runner
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(replay, [False, True]))
+
+
+@pytest.mark.parametrize("reset_type", ["mounting", "full"])
+def test_equalize_keeps_leg_mount_only_across_yaw(tmp_path: Path, reset_type: str) -> None:
+    """Tier 1, isolated, one 256 MiB JVM. A yaw tap changes room yaw while the local leg mount persists."""
+    if not _srv._has_java_toolchain():
+        pytest.skip("JDK 17 or dist/slimevr.jar unavailable")
+
+    from scipy.spatial.transform import Rotation
+    from read_highrate_rec import REC_DTYPE
+
+    path, seed_path, yaw, mount = _write_synthetic_slimebin_with_resets(tmp_path)
+    events = path.with_name(path.stem + "_resets.jsonl")
+    events.write_text(events.read_text(encoding="ascii").replace('"mounting"', json.dumps(reset_type)), encoding="ascii")
+    # Inspect the four FK orientations before optional knee corrections or joint limits.
+    meta_path = path.with_suffix(".meta.json")
+    meta = json.loads(meta_path.read_text(encoding="ascii"))
+    meta["config"] = {"toggles": {"extendedKnee": False, "enforceConstraints": False}}
+    meta_path.write_text(json.dumps(meta), encoding="ascii")
+
+    data = bytearray(path.read_bytes())
+    frames = np.frombuffer(data, dtype=REC_DTYPE, offset=32)
+    adj = frames["imu"]["adj_rot"][:, 3:7]
+    file_mount = Rotation.from_euler("x", 12, degrees=True)
+    tilt = Rotation.from_euler("z", [[6], [-6], [3], [-3]], degrees=True)
+    adj[:] = (Rotation.from_quat(adj.reshape(-1, 4)) * file_mount).as_quat().reshape(adj.shape)
+    path.write_bytes(data)
+    seed = json.loads(seed_path.read_text(encoding="ascii"))
+    right = Rotation.identity(9).as_quat()
+    right[3:7] = (file_mount * tilt).as_quat()
+    seed.update(use_raw_mount_override=True, raw_mount_override_rc=0,
+                raw_mount_left_xyzw=Rotation.from_euler("y", np.asarray(seed["psi_seg_rad"])[:, None]).as_quat().tolist(),
+                raw_mount_right_xyzw=right.tolist())
+    seed_path.write_text(json.dumps(seed), encoding="ascii")
+
+    classes, java = _srv.ensure_ref_seeded_compiled()
+    out = tmp_path / "eq.bin"
+    subprocess.run([str(java), "-Xmx256m", "-cp", f"{classes}{os.pathsep}{_srv.DEFAULT_JAR}",
+                    "RefSeededReplayRunner", "--slimebin", str(path), "--seed-json", str(seed_path),
+                    "--dump-live-pose", str(out)], cwd=tmp_path, check=True, timeout=60, capture_output=True)
+    dump = np.fromfile(out, dtype=_SLV2_DTYPE, offset=32)
+    assert len(dump) == len(frames)
+    for i in (0, yaw - 1, yaw, mount - 1, mount, len(frames) - 1):
+        expected = Rotation.from_quat(adj[i])
+        if i < mount:
+            expected = expected * tilt
+        actual = Rotation.from_quat(dump["bones"][i, 6:10, 6:10])
+        error_deg = np.degrees((actual.inv() * expected).magnitude())
+        assert np.max(error_deg) < 0.001, (i, error_deg)

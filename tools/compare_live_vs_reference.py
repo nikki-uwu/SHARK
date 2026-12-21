@@ -73,6 +73,7 @@ AH_STATE_NAMES: dict[int, str] = {
     2: "MONITORING",
     3: "PAUSED_POSTURE",
     4: "RESET",
+    5: "PAUSED_CALIB",
     -1: "OTHER",
 }
 
