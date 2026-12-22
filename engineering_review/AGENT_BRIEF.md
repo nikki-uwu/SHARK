@@ -126,6 +126,10 @@ After local checks pass, use a fresh read-only `Model: "pro"` Reviewer for meani
 
 Use the Windows PC, RTX 5090 and DGX Spark together by default. Honor Nikki's restrictions for all work, including sync and background jobs. Set `--host` explicitly when restricted. Run as many independent jobs in parallel as safely fit. Use `--max-speed` for non-timing sweeps.
 
+**Does the runtime make sense for this workload on this hardware?** Small analyses of short recordings should usually be quick on Nikki's PC and DGX Spark. When writing or reusing a script, consider how often its expensive operations run. In Python, favor vectorized NumPy or compiled routines for repeated numerical work, reuse calculations that stay the same and let free workers pick up independent jobs.
+
+Before scaling an experiment, time a representative case on the actual code path, including any unusually expensive variant. Judge the expected total against the data size, repetitions, parallelism and available CPU, GPU and memory. If the time looks disproportionate, find the bottleneck promptly, fix it and rerun the same case to check both speed and accuracy. Longer work is fine when the measured cost explains it. Use established suite timings for comparable runs.
+
 - **Plan for peak load.** Check current usage and estimate the combined peak of jobs that will overlap. Keep at least one physical PC core (two SMT threads), 5 GB RAM per host and 3 GB GPU VRAM free. On Spark use `taskset -c 1-9,11-19` to leave cores 0 and 10 for the OS and speech service on port 8002. Respect stricter runner limits.
 - **Coordinate load.** Recheck before adding jobs and during heavy runs to avoid paging. If work competes for capacity, ask the manager what's running and which job takes priority. Reduce parallelism, move work to another allowed host or queue it while other work continues.
 - **Keep monitoring internal.** Mention resource figures to Nikki only when asked or when they explain a blocker or a decision Nikki needs to make.
