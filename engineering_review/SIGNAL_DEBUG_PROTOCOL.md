@@ -10,6 +10,8 @@
 
 ## 2. Reconstruct the physical event
 
+When verification depends on what the recording can reveal about signal quality, motion, tracker placement, body dimensions or heading, use the [SHARK microscope handbook](MICROSCOPE_HANDBOOK.md). Follow the disputed quantity through the whole recording, including when live and reference agree. Show what the motion establishes locally, what other joints or earlier and later movements add, and what remains uncertain. Choose the methods and depth that could change the answer.
+
 1. **Start with the recording.** Check raw signals and metadata before, during and after the event. Distinguish genuine motion, physical contact or strap movement, dropouts, recording artifacts and intentional bad resets. Use narration and labels as clues, check them against the signals and record the cleaned narration and any new findings in the timeline.
 2. **Check the body model.** Confirm that the correct profile is saved and that the proportions actually used are consistent with the wearer and the recording. The verified `nikki`, `user1` and `user2` profiles in `etalon/user_proportions.json` are part of the reference hash. Keep them intact unless a change is requested. Consult `etalon/user_proportions_segments.json` and [the canonical audit](../results/research/CANONICAL_USER_PROPORTIONS_REPORT_20261210.md). For new users, follow Section 3 of that audit with `tools/check_user_proportions.py` to verify and save the profile.
 3. **Check the reference.** Inspect mounting rotation, local strap offset and full 3D continuity across software resets. Test the disputed quantity against an independent physical observation wherever possible. Live and reference can share an error. State what the observations constrain and what remains ambiguous.
@@ -37,6 +39,8 @@ Distinguish **Noise**, **Bad Data / Artifact**, **Unobservable Physical Limit**,
 | A new capability is needed | Record it as a separate design decision. |
 
 ## 5. Verify the effect and judge its significance
+
+For an offline reconstruction, [challenge the answer](MICROSCOPE_HANDBOOK.md#5-challenge-the-answer) with an observation kept out of the fit where possible. Before relying on a substantial investigation, have an independent reviewer look for missed evidence or an alternative explanation that could change the result. Revisit material gaps even when no code change is planned. If independent evidence runs out, state which conclusions remain conditional.
 
 Prototype an agreed fix in isolation. Prefer continuous physical control and simpler equations. Justify thresholds from the signal. Avoid timing workarounds, stacked flags and tuning to one clip. Check sibling modules for the same failure mechanism.
 
