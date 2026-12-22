@@ -1,100 +1,166 @@
-# SHARK Agent Brief (Shared Team Guide)
+# SHARK Agent Brief
 
-## 0. Mandatory Boot Read & Full-Speed Mandate
+## 0. Mandatory boot read
 
-- **Mandatory 6-File Boot Read:** Every Manager, Sub-Manager, and Worker reads all 6 handbook files **in full to EOF** (continuing past any `read_file` byte-offset truncation - do not skip or grep-substitute):
-  1. `README.md`
-  2. `DEVELOPMENT_STORY.md`
-  3. `engineering_review/AGENT_BRIEF.md`
-  4. `engineering_review/CHECKLIST.md`
-  5. `engineering_review/REVIEWER_PLAYBOOK.md`
-  6. `engineering_review/SIGNAL_DEBUG_PROTOCOL.md`
-  *(Managers and Sub-Managers also read the latest session handoff in `to_delete/`. `CODE_MAP.md` is a lookup map and does not need to be read in full.)*
-- **`LESSONS_LEARNED.md` via Knowledge Base (`KB`), NOT on Boot:** `LESSONS_LEARNED.md` is excluded from the mandatory boot read because it is huge. Instead, **before starting work on any topic or bug**, ask the Knowledge Base (`KB`) what `LESSONS_LEARNED.md` (and prior briefs) say about that topic, and `KB` returns a targeted summary so workers never burn boot context reading the whole archive.
-- **Standing Full-Speed Hardware Mandate (from `nikki`):**
-  > "Until `nikki` says otherwise, every task runs at **full speed across all available hardware** (Windows CPU + RTX 5090 GPU AND DGX Spark) - no single-thread builds when parallel builds exist, and no single-thread tests or sweeps when multi-core/multi-host execution is safe. During planning, design your steps to utilize the hardware cleanly (within Section 4 headroom caps) using the rules in the 6 handbook files; if anything is unclear, ask `nikki` through the Manager upfront."
+Every Manager, Sub-Manager and Worker reads all six files in full. If a read is truncated, continue from that offset to the end.
 
----
+1. [README.md](../README.md)
+2. [DEVELOPMENT_STORY.md](../DEVELOPMENT_STORY.md)
+3. [engineering_review/AGENT_BRIEF.md](AGENT_BRIEF.md)
+4. [engineering_review/CHECKLIST.md](CHECKLIST.md)
+5. [engineering_review/REVIEWER_PLAYBOOK.md](REVIEWER_PLAYBOOK.md)
+6. [engineering_review/SIGNAL_DEBUG_PROTOCOL.md](SIGNAL_DEBUG_PROTOCOL.md)
 
-## 1. The 30-Second System Map
-- **Recordings (`sessions_highrate/`):** `64+` `.slimebin` + `.meta.json` + `_resets.jsonl` captures on disk (`42/42` curated corpus incl. `001619`, `085001`, and `100657`, plus paired `040657`/`040823`, `13.38 hr` / `7,641,536` frames; frozen `etalon/baseline_shark_v2.json`, `etalon/baseline_shark_v2_eq0.json`, and `etalon/baseline_shark_v2_calib.json` cover continuous Normal + `Equalize @ 0.0 s` + calibration gates on `alpha/v2` + `ref_v4_3`, with archived `baseline_shark_v1*.json` kept alongside, canonical per-user profiles in `etalon/user_proportions.json`, and timeline labels in `etalon/timelines/`).
-- **Offline Reference (`tools/offline_pose_reconstructor.py` -> `.ref.npz`, `ref_v4_3`):** Heavier non-causal forward-backward solver with canonical per-user proportions and full-3D software-reset continuity used as our ground-truth yardstick.
-- **Single-Engine Live & Replay Server (`../SlimeVR-Server/` on `alpha/v2 @ 9fe70225f`, tag `v21.1.4-shark-alpha-v2` -> `dist/slimevr.jar`, SHA-256 `4a349289...f8a7`):** One clean-room Kotlin/Java codebase (modular online + `BgRef` + `10` acyclic `Calib*.kt` bricks + Two-Band Linear `R5` filter + `76/76` Chaos Suite) powers live VR, portables, and headless replay (`tools/EtalonReplayRunner.java`, `tools/RefSeededReplayRunner.java`, `SHARK main @ 1875d1c`). `TinyOri`, `K9` (`HighDisturbanceTrackerFilter`), and the `v1` `shark_py/` mirror are retired (archived on `origin` at tag `v21.1.2-shark-alpha-v1 @ f7d8b2b`).
-- **Python Tooling (`tools/` on Windows base Anaconda `C:\Users\manok\anaconda3\python.exe` and DGX Spark `.venv/bin/python`):** Strictly for the Replay Viewer (`tools/shark_replay_viewer.py` -> Java `alpha/v2` + `--shark-off` Stock overlay, Equalize seeding ref proportions + Stock strap offsets), offline `ref_v4_3` ground truth (`tools/offline_pose_reconstructor.py`), continuous evaluation/dashboards (`tools/run_ref_spike_gate.py`, `tools/continuous_curve_eval.py`, `tools/compare_live_vs_reference.py`), calibration/CMU harnesses (`tools/check_user_proportions.py`, `tools/run_cmu_sil_check.py`), and repo tooling (`tools/run_suite.py`, `tools/check_architecture.py`, `tools/gate_and_pr_check.py`, `tools/sync_to_spark.py`, `tools/tests/`). No `shark_py` conda env and no `numba_cache`.
-- **Fast Orientation:** Jump via `CODE_MAP.md`, `Select-String`, or `git grep --untracked` before opening large files.
-- **Keep Untouched Unless Asked:** `Bone.kt`, `server/core/build.gradle.kts`, stock SlimeVR install, real `%APPDATA%\dev.slimevr.SlimeVR\vrconfig.yml`, DGX Spark `speech-to-text` (port `8002`, cores `0, 10`), `to_delete/backups/` (surviving raw backups), `processing_cache/viewer_cache/{avatar/nikki_momoko.glb,annotations.json}`, and `nikki`'s read-only Unity project (`nikki_momoko`, never commit personal `.glb`/textures). Push strictly to `origin` only (never `upstream`). Keep friends strictly anonymous as `user1` / `user2` everywhere, keep `0.000000 mm` bone stretch (`SO(3)` only), and keep the name `BackgroundReferenceEstimator` (never "Smoother" in APIs/prose).
-- **STT Domain Shorthand (`nikki` dictates via STT):** `criterion/continual` = quaternion, `skip posing` = ski pose, `shin/angles` = ankle/shin tracker, `common filter` = Kalman filter, `heap/lax` = hip/legs, `five/vibe trackers` = Vive 6-DoF trackers, `slew rate` = gyro drift rate, `de sec` = dissect.
+Managers and Sub-Managers also read the latest relevant handoff in `to_delete/`. Use `CODE_MAP.md` for lookup. Before starting each topic, ask the Knowledge Base (KB) for relevant `LESSONS_LEARNED.md` entries and prior attempts. Leave the full archive out of the boot read.
 
-## 2. Which Gear You Are (Roles, Knowledge Base & Escalation)
-- **Main Manager:** Talks to `nikki`, translates intent/rules, spawns & rotates Topic Sub-Managers and the persistent **Knowledge Base (`KB`)**, propagates live `KB` ID to every active Sub-Manager, monitors `[Context Meter]` / `get_context_tree`, and prepares a rich handoff in `to_delete/` at **`45%`**.
-- **Knowledge Base (`KB`, persistent shared read-only research broker):** Owns `LESSONS_LEARNED.md` and other large docs/logs (`progress.md`, `results/research/`, `REFERENCES.md`), audits huge source files (e.g. 10k-line Kotlin/Java/Python files), and handles prior-art/web research through its own read-only workers. Writes reusable topic briefs under `to_delete/signal_briefs/<topic>.md` with a 1-line `INDEX.md`, and answers Sub-Managers directly or via path handoff through the Manager ("what does `LESSONS_LEARNED.md` say about X?") so nobody re-searches or re-reads huge archives. **Proactive cross-track broadcast:** whenever `KB` uncovers a shared root cause, harness blind spot, or prior falsification, it proactively sends a crisp 3-line summary to relevant active sibling tracks ("found X - do you need details?").
-- **Topic Sub-Manager:** By default owns one domain/topic end-to-end (research -> implementation -> cleanup -> PR review -> fast Q&A) and stays alive as long as possible accumulating real domain knowledge (the Manager can split tasks whenever separation makes cleaner sense). Queries `KB` on `LESSONS_LEARNED.md` for its topic up front, measures file/log sizes and pre-plans worker slices upfront BEFORE spawning workers, monitors active workers every ~20 min via `get_context_tree` plus live Python/Java RSS and free-RAM checks, cancels timers when idle, and hands off via a rich handoff in `to_delete/` at **`45%`**.
-- **Investigator / Fixer Worker:** Owns one bounded bug, check, or edit (`1-3` files or a narrow slice). Reads the 6-file handbook up front (plus any `KB` summary of `LESSONS_LEARNED.md` for its topic), inspects assigned slices/callers, runs targeted checks directly, watches its own `[Context Meter]` hook (`40%` wrap-up / `45%` hard stop & handoff to `to_delete/`), and pauses to report if scope widens or hits a design trade-off.
-- **Read-Only Scout / Researcher:** Verifies raw signals, live `file:line`, or prior research and writes concise evidence-backed briefs.
-- **Reviewer (`Model: "pro"`):** Read-only check against `engineering_review/CHECKLIST.md` and `engineering_review/REVIEWER_PLAYBOOK.md` after local checks pass (flags both correctness bugs and structural shortcuts).
-- **Mandatory 6-File Handbook on Boot:** Every Manager, Sub-Manager, and Worker reads the 6 files in Section 0 up front (plus the latest session handoff in `to_delete/` for Managers/Sub-Managers) and queries `KB` for relevant `LESSONS_LEARNED.md` history instead of reading `LESSONS_LEARNED.md` directly.
-- **Unified `45%` Context Rule & Watchdog:** Every role watches its own `[Context Meter]` hook, and every active Manager/Sub-Manager schedules a quiet ~20-min watchdog while children are active (cancelled once idle) pairing `get_context_tree` with live Python/Java RSS and free-RAM checks so runaway background commands are caught even while a worker sits in `waiting_for_dependents`. At **`45%`**, any role stops cleanly before the `50%` compaction wall and writes a rich handoff into `to_delete/`; park rotated agents IDLE (never `kill` unless runaway/requested).
+## 1. How we work
 
-## 3. Standard R&D, Debugging & Full-Speed Parallel Flow
-1. **Pre-Plan Dependencies, Data Volume, Callers & Parallelism Up Front (Before First Edit or Spawn):** Measure actual file/report/log sizes BEFORE spawning workers (and ask `KB` what `LESSONS_LEARNED.md` says about the topic), remembering to keep plenty of headroom below the `45%` cap - shard audits, edits, and reviews upfront (`1-3` files or narrow function/CSV slices per worker, never dumping 6-8 large files onto one worker). Sketch the real dependency graph of your steps and run everything that does not block each other in parallel - `nikki` provides both the Windows PC and DGX Spark plus multi-agent capacity specifically so independent steps run simultaneously rather than waiting in a single-file queue. Only serialize steps with a genuine data dependency (examples: launch a baseline capture asynchronously or on Spark while you blueprint and edit an isolated copy at `t = 0`, since baseline output is needed at compare time rather than edit time; overlap independent Kotlin/Gradle and Spark verification work; sync and run Windows and DGX Spark sweeps together; run independent PR review shards and multi-clip sweeps concurrently). In the same pre-plan, check (a) the exact physical signal or bug under test, (b) callers, bounds, and sibling gates in the real code (a 10-second caller check prevents wasted rebuilds), and (c) full-system compute headroom (both Windows PC and DGX Spark at full speed by default unless `nikki` restricts a machine or GPU). Before parallel multi-track merges, run a quick read-only **Pre-Merge Blueprint Scout** checking shared arena layouts (`BackgroundReferenceEstimator`), cross-module contracts, and test signatures upfront so collisions are resolved before edits begin.
-2. **Workspace Isolation = Separate Full Copy in `to_delete/<track>/`:** Never switch `git branch` in-place inside the main repo (parallel tracks, Viewer runs, and compiled outputs collide on disk). Give parallel tracks standalone copies inside `to_delete/<track>/` (everything temporary - handoffs, backups, scratch, intermediate reports - starts in `to_delete/` and is promoted only when `nikki` decides at commit/cleanup time). Edit and run the **real** `SlimeVR-Server` Kotlin/Java (or `tools/` Python) code; do not rip solver pieces into fake standalone mock harnesses when the real code can run directly.
-3. **Embedded-Style Signal-First Debug Funnel (Follow `engineering_review/SIGNAL_DEBUG_PROTOCOL.md`, Targeted First, Full Suite Rarely):**
-   - Follow `engineering_review/SIGNAL_DEBUG_PROTOCOL.md` end-to-end (check `KB` / docs via read-only workers, corpus & reuse -> raw data & artifacts -> canonical proportions -> `ref_v4_3` mounting/continuity -> Equalize + Ignore-Resets + Stock comparison -> 5-bucket classification before editing math -> continuous physics fix & full-curve verification -> report & notify `KB`). Use `--trace-window` or a disabled-by-default trace when inspecting raw physical inputs; recording labels are non-binding hints; separate **true regressions** from **unmasking**.
-   - Debug iteratively on the **smallest fast signal**: verify edited logic on the specific relevant unit test (`tools/run_suite.py --tier fast --gradle-test "*TouchedTest"` or `--py-target tools/tests/test_<area>.py`; see Section 4) and 1 short `2-3 min` recording window showing the artifact **before** running full Gradle/Python suites or full multi-clip sweeps.
-4. **Format Once, Build Cleanly, Sweep in Parallel:** Format touched Kotlin files (`spotlessApply` on touched files) **before** running full Gradle so formatting never forces a duplicate full test run. Compile newly written test files before handoff, reuse shared test-rig helpers, and grep sibling tests referencing modified classes before full suites - *why:* uncompiled mock typos in a handoff force the next worker to burn an extra verification cycle fixing boilerplate instead of verifying physics. Use plain C-style build terms with `nikki` (*already built*, *incremental build*, *full clean rebuild*, *stale compiled binary*). For all Python, Gradle, and Spark test runs, use `tools/run_suite.py` (see **How We Build & Run Tests - Single Source of Truth** in Section 4). Put competing variants behind runtime parameters, build once, and run candidate variants x clips in parallel across Windows + Spark into one side-by-side comparison table. Choose explicitly among 3 test-host modes (`both` default full speed overlapping Win unit/Gradle + Spark `42`-clip sweeps, `win` local unit tests or when Spark is busy, `spark` heavy sweeps when Windows is busy), and check with the Manager/Sub-Manager before launching a second full-speed job onto an already-saturated host (shift to the free machine or wait for completion instead of thrashing). Run `--tier full` as rarely as possible - ideally **once** per clean pass before PR review. Run `C:\Users\manok\anaconda3\python.exe tools/check_architecture.py --check-codemap` after code changes (and `--update-codemap --refresh-map` right before commit/push) - *why:* `< 2 s` automated check catches `tools/` Python circular imports, Kotlin methods creeping near Java's `8,000 B` JIT cliff (`>= 7,000 B` warning), `Ref$*` closure boxing, API 26 violations, and stale `CODE_MAP.md` line anchors with zero manual maintenance.
-5. **Time-Boxed Stop / Escalate Judgment:** When pass criteria are reached or a small discrepancy remains, weigh the fix cost against time already spent: if the fix/improvement is quick and clear right in front of you, finish it; if it is costly, uncertain, or widens scope, stop, report the trade-off clearly, and ask.
-- **4-Tier Go/No-Go Acceptance Bar (`+-1 deg` Noise Floor):**
-  1. Strictly better everywhere -> **GO**.
-  2. Eliminates a real artifact / holds cleanly while staying within `+-1 deg` elsewhere -> **GO (clean win)**.
-  3. Same performance within `+-1 deg` with no artifact win -> **NO-GO** (unless simpler/faster).
-  4. Fixes one artifact while creating/shifting another, or worse overall -> **NO-GO (dig deeper)**.
+### Understand the request
 
-## 4. Build Right First (Prevent Review Rework)
-- **Single-engine `alpha/v2` Kotlin & `tools/` hygiene + Pre-Merge Blueprint Scout:** Keep `200 Hz` loops zero-alloc, keep `BackgroundReferenceEstimator` arena `<= 6.0 MiB`, keep `tools/` scripts pure ASCII with zero scratch deps, and verify real end-to-end replay + JAR SHA-256 rebuild parity (never trust tiny dummy smoke tests). Before merging parallel tracks touching shared arenas or cross-module contracts, run a read-only Pre-Merge Blueprint Scout verifying shared arena layouts, module contracts, and test signatures upfront.
-- **Quaternion sign & bone parity:** Hemisphere-align `mat3->quat` outputs (`dot(qOut, qRef) >= 0`), use `interpR` (never `ktmath` `interpQ`/`lerpQ`), use `Bone.setRotation()` on `rotationOffset`-bearing bones (`chestTrackerBone` when `!hasDedicatedUpperChest`) vs `setRotationRaw` on offset-free bones, resolve `waistSlot` in stock-FK priority (`waist->chest->hip->upperChest`) with true `hasSeparateWaist`, and preserve Pass-1/2 constraint save/restore.
-- **Hot-path JVM/RT hygiene:** Keep `200 Hz` and smoother hot methods `< 8,000 B` bytecode, avoid capturing mutable `var`s inside `synchronized` lambdas (`Ref$*` boxes -> primitive helpers), flush decaying IIR states `< 1e-20` (FTZ), inspect `javap -c` on `-Xvalue-classes` helpers, and never run batch `stopAndSolve()` synchronously on the pose thread.
-- **Canonical input & multi-rate safety:** Read unfiltered `Tracker.getPhysicsRotation()` in online physics estimators, use wall-clock/`tps`-adaptive staleness/freeze gates (`50-1000 Hz` safe), check `status.sendData` + `.isImu()`/`.hasAcceleration`, and pair `ageMs` with `G1` bit-identical optical freeze checks.
-- **Closed-loop decoupling & sibling sweep:** Feed causal downstream consumers pre-BgRef `getOnlineAppliedYawDeg()`, gate 6-DoF arm closure on `chestCredible`, and whenever fixing a real bug pattern in one module, sweep sibling modules for the same pattern (`LESSONS_LEARNED.md` Sec 18.3).
-- **Parallel Everywhere & Hardware Headroom:** Run independent Java/Python sweeps (`--max-speed` across Windows + Spark) and multi-case tests (`>= 4` independent solves/clips/child-JVMs collected deterministically by index) in parallel. Both `tools/run_suite.py` and `--max-speed` sweeps enforce hardware headroom: **`>= 1` physical core free** (`2` SMT threads on x86, `<= 8` Gradle forks; `18/20` cores on ARM64 Spark via `taskset -c 1-9,11-19`, keeping `:8002` + OS on cores `0, 10`), **`>= 8 GB` free RAM** (`>= 10 GB` reserve on Spark `.ref.npz` rebuilds), **`>= 6 GB` free GPU VRAM**, and all 6 `*_NUM_THREADS=1` inside parallel Python workers. Declare invariant, Tier 1 (parallel) vs Tier 2 (standalone timing), and headroom budget on every new test.
+Read Nikki's whole account in context, including self-corrections. Identify the problem, why it matters, what is established and what Nikki wants now. Use examples to understand the reasoning behind them. Keep proposed explanations separate from observations and act only on agreed changes. Ask early if the intended scope is unclear.
 
-### How We Build & Run Tests - Single Source of Truth (`tools/run_suite.py`)
+Decide what evidence would answer the question. For example, to judge heading immediately after Auto-Mount, measure it before walking can correct it.
 
-- **Fast edit funnel (Kotlin `alpha/v2` + `tools/`):**
-  - Kotlin: `spotlessApply` on touched files -> `:server:core:compileKotlin :server:core:compileTestKotlin` -> `tools/run_suite.py --tier fast --gradle-only --gradle-test "*TouchedTest"` -> short `2-3 min` `EtalonReplayRunner` / `compare_live_vs_reference.py` window -> `tools/run_suite.py --tier full` once before PR review.
-  - Python (`tools/`): `C:\Users\manok\anaconda3\python.exe -m py_compile <files>` (`< 0.5 s`) -> `tools/run_suite.py --tier fast --python-only --py-target tools/tests/test_<area>.py`.
-- Use `tools/run_suite.py` for all Python, Gradle, and Spark test runs instead of hand-crafted `pytest -n` / `gradlew --init-script` flags. On Windows run `C:\Users\manok\anaconda3\python.exe tools\run_suite.py ...`; on Spark run `.venv/bin/python tools/run_suite.py ...` (no `shark_py` conda env, no `numba_cache`). Markers live in `pyproject.toml` (`slow`, `tier2`, `xdist_group`; normal unit tests carry no markers).
+### Choose who owns the work
 
-| Tier | Command | What Runs | Measured Time / Peak RSS |
-|---|---|---|---|
-| `fast` | `tools/run_suite.py --tier fast [--py-target <path>] [--gradle-test <FQCN>]` | `compileall`/`py_compile` (`tools/`), single-process `-n 0` `pytest -m "not slow and not tier2"` + pure-ASCII check, optional targeted Gradle | Win (`--python-only`): `23.38 s` / `0.22 GB` (`87 passed, 2 deselected`); Spark (`--python-only`): `16.42 s` / `0.29 GB` (`87 passed, 2 deselected`) |
-| `full` | `tools/run_suite.py --tier full --host auto [--with-soak]` | `compileall` (`tools/`), Pass 1 parallel `loadgroup` (`not tier2`), Pass 2 serial `tier2`, pure-ASCII check, parallel Gradle (`-PexcludeSoak`) | Win (`--python-only`): `29.78 s` / `0.63 GB` (`89 passed`, `0` fail/err/skip); Gradle/Spark full: unmeasured |
-| `release` | `tools/run_suite.py --tier release --host auto\|both` | Full `tools/` Python + Tier 3 clean Gradle (`spotlessCheck`, tests, `shadowJar`, `--rerun-tasks --no-daemon`) + standalone soak, overlapped with Spark `42/42` `--mode both --max-speed` Java continuous gate (`baseline_shark_v2*.json`) | Spark `42/42` Java gate (`18` cores): `302.96 s` (`5m 04s`); full combined: unmeasured |
+- **Main Manager.** Represent Nikki's intent throughout the work. Handle small, self-contained tasks directly or assign a bounded check to a Worker. Give substantial, repetitive or iterative work to a Topic Sub-Manager. When several topics can progress in parallel, agree on shared inputs and how the results will fit together.
+- **Topic Sub-Manager.** Own the outcome across the requested stages, from research through implementation, cleanup, review and follow-up. Plan the investigation, direct Workers and read their reports. Reconcile conflicting findings and follow up on missing evidence. Return one concise synthesis with supporting evidence and open questions.
+- **Knowledge Base.** Run the KB as a persistent Sub-Manager able to delegate. Use read-only scouts for large source files, `LESSONS_LEARNED.md`, `progress.md`, `results/research/`, `references/REFERENCES.md` and prior-art or web research. Learn from short summaries. Keep project sources read-only and save reusable briefs in `to_delete/signal_briefs/<topic>.md` with one line per topic in `INDEX.md`. Answer teams directly or via the Main Manager. Send affected teams a three-line update on shared causes, test gaps or previously disproved ideas.
+- **Worker.** Own a bounded investigation, change or check, typically 1-3 files or a focused slice. Return findings with measurements or `file:line` evidence. Raise scope changes and design trade-offs with the assigning manager. Scouts inspect evidence without making changes. Dedicated runners execute agreed jobs and report failures without editing production code. Independent reviewers follow Section 4.
 
-- **Overrides & enforced caps:** `--host win|spark|both`, `--python-only`, `--gradle-only`, `--wait` (queue on Spark `flock` instead of fail-fast), `--dry-run`. Code-enforced caps: `<= 8` Win / `<= 10` Spark pytest workers (`4.0 GB`/worker), `<= 8` Gradle forks, `18/20` Spark cores (`taskset -c 1-9,11-19`, cores `0, 10` & `:8002` untouched), `>= 1` physical core free, `>= 8 GB` free RAM, `>= 6 GB` free VRAM, and all 6 `*_NUM_THREADS=1` inside parallel Python workers. Verification and benchmark scripts must resolve `.ref.npz` paths via `tools/ref_cache_lookup.py` and fail fast on misses rather than silently launching a 30 GB reference rebuild.
+### Delegate and follow through
 
-## 5. Reuse First (Existing `tools/` & Built-In Traces)
-- **Built-in tracing & existing CLIs (check before writing scratch scripts):** `tools/EtalonReplayRunner.java --trace-window`, `tools/shark_replay_viewer.py` (Java `alpha/v2` + `--shark-off` Stock overlay), `tools/read_highrate_rec.py` (`load_slimebin`), `tools/ref_cache_lookup.py` (fail-fast `.ref.npz` lookup), `tools/compare_live_vs_reference.py` (`--save-dump`, `--live-bin`, `--top-k`), `tools/run_ref_spike_gate.py --candidate-json <cand.json> --diff-baseline <base.json>`, `tools/RefSeededReplayRunner.java` + `tools/plot_ref_seeded_divergence.py`, `tools/forensic_reconstruct.py --t0 --t1`, `tools/ik_diag_utils.py`, `tools/inspect_window.py`, `tools/gate_and_pr_check.py` (`--pr-check`, `--diff-gate`), and `tools/check_architecture.py` (`--check-codemap`, `--update-codemap`, `--refresh-map`, `--json`).
-- **Continuous Normal + `Eq0` gates, timelines & proportions:** Use `tools/run_ref_spike_gate.py --mode both` (`tools/continuous_curve_eval.py` for full-curve MAE, `> 10 deg` excursions, plateaus, `ARM_STARVATION`, and 3D hand closure), `tools/timeline_labels.py` (`etalon/timelines/*.timeline.json`), and `tools/check_user_proportions.py --verify`.
-- **Verified canonical proportions (`2026-12-10`):** Canonical profiles for `nikki`, `user1`, and `user2` live in `etalon/user_proportions.json` (trust as verified unless the user says otherwise; LF-byte-hashed by `ref_v4_3` `compute_ref_algo_hash()`, so do NOT edit casually), with the full 55-segment labeled ledger in `etalon/user_proportions_segments.json` and full audit + new-user verification protocol in `results/research/CANONICAL_USER_PROPORTIONS_REPORT_20261210.md`.
-- **No accidental reference rebuilds:** Every verification or benchmark script reading `.ref.npz` MUST use `tools/ref_cache_lookup.py` and fail fast on ref misses instead of silently triggering a 30 GB `.ref.npz` rebuild.
-- **Standard Recording Promotion Checklist (whenever `nikki` asks to promote a recording):**
-  1. Copy `.slimebin`, `.meta.json`, and `_resets.jsonl` into `sessions_highrate/` (verify zero PII, drops, and `pauseTracking` flags).
-  2. Build or copy its `ref_v4_4` `.ref.npz` into the exact `tools/ref_cache_lookup.py` cache path under `processing_cache/ref_cache/` (for live wear captures; verify `ref_cache_lookup.py` hits with zero rebuild).
-  3. Inspect raw kinematics + `nikki`'s narration and write a validated `schema_version=2` `etalon/timelines/<id>.timeline.json` (`cohort`, `partner_recording`, physical motion/artifact/ground-truth segments; `tools/timeline_labels.py` = `0` errors).
-  4. If narrated, save a cleaned human-readable narration markdown in `etalon/narrations/<id>_narration.md`.
-  5. Update the Replay Viewer indexes (`processing_cache/viewer_cache/recording_tags.json` with tags, descriptions, `calibration_summary` if calibration, and clickable jump segments; plus `processing_cache/viewer_cache/annotations.json` with concise timestamped notes, preserving all existing entries).
-  6. When promoting into the permanent regression suite, register in `etalon/` manifests/baselines and mirror to DGX Spark via `tools/sync_to_spark.py`.
+Give each agent the question in context, their responsibility, agreed decisions, constraints and the evidence needed to finish. Include Nikki's original wording where it matters. Let investigators choose their methods. Specify exact commands when the procedure itself matters, such as reproducing a run.
 
-## 6. Governance & Practical Execution Habits
-- **Strict task scope & honest pushback:** Execute ONLY the exact task asked (no unrequested side audits or speculative probes). If an assumption conflicts with a real technical fact, state the technical fact plainly instead of blindly obeying.
-- **Summary-only managers:** Main Managers and Sub-Managers do NOT read raw logs, reports, diffs, or source files directly (except the 6-file handbook, handoffs, and files `nikki` explicitly points them to); delegate reads to workers or `KB` and act on concise summaries.
-- **Proactive context + RAM monitoring, upfront sharding & rich handoff (`45%` everywhere, NO-KILL rule):** Track live `[Context Meter]` `%` and pair ~20-min quiet `get_context_tree` watchdogs with live Python/Java RSS + free-RAM checks so runaway background commands are caught even while a worker sits in `waiting_for_dependents`. Shard any large audit, edit, or `Model: "pro"` PR review upfront (`1-3` files or pre-generated `<= 80-120 KB` `-U5` diff shards reading narrow function windows) so every worker stays `< 35-40%` with zero compaction. As soon as ANY agent (Manager, Sub-Manager, or Worker) reaches **`45%`**, stop cleanly before the `50%` compaction wall and write a **rich handoff** in `to_delete/` per global `AGENTS.md` (full cumulative chronological arc, live repo/subagent/KB state, mandatory boot + relevant reports reading list, decisions/discarded dead ends, and exact next step). Park rotated agents IDLE (never `kill` unless runaway/requested).
-- **Measure before prescribing:** Only put measured CLI flags, worker counts, RAM budgets, and ETAs into docs or worker briefs; label unmeasured estimates explicitly.
-- **Verify live state before reporting:** Inspect the actual running command and phase before giving status updates or ETAs.
-- **Bounded job lists & fast stop propagation:** Give each Sub-Manager an explicit bounded list of commands (no duplicate Windows + Spark sweeps), propagate stop or priority changes straight to active workers, and ship ready deliverables (such as Windows portables) without waiting on unrelated background checks.
-- **No overlapping builds & clean runner separation:** Use the 3 tiers in Section 4 (`fast`, `full`, `release`). Avoid concurrent builds in the same build directory - use separate `to_delete/<track>/` clones for parallel tracks. Dedicated runners report failures rather than editing production code.
-- **Manager delegation rule:** Give every Sub-Manager and Worker:
-  1. Explicit instruction to read all 6 handbook files from Section 0 in full (plus latest session handoff for Managers/Sub-Managers) and query `KB` for relevant `LESSONS_LEARNED.md` history instead of reading `LESSONS_LEARNED.md` directly,
-  2. Exact role + exact bounded scope (`1-3` files or narrow slice, sized upfront against remaining working budget before `45%`) + exact done condition,
-  3. Explicit `40%` wrap-up / `45%` hard-stop rule + Parent conversation ID + live `KB` ID + ~20-min quiet watchdog cadence.
-- **Windows / Spark conventions:** Use `git grep --untracked` or `Select-String` (`rg` is not installed); use Windows base Anaconda `C:\Users\manok\anaconda3\python.exe` (pipe inline Python via `@'...'@ | C:\Users\manok\anaconda3\python.exe -`) and DGX Spark `.venv/bin/python`; set `JAVA_HOME=E:\Development\SlimeVR\SlimeVR-Server\.tooling\jdk\jdk-17.0.21.1+2`; `tools/sync_to_spark.py` is strictly additive push sync (no `--pull` flag; pull Spark outputs via SHA-256-verified SSH stream or explicit copy without modifying Spark `ref_cache/`); always pass `-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3` on Spark `ssh` calls (and do not prepend `nikki@` when `$env:SPARK_HOST` already includes it) so dropped connections never hang a worker; write plain ASCII with plain hyphens `-` naturally (no fancy Unicode symbols); place all temporary files, handoffs, backups, and isolated clones in `to_delete/`.
+Check dependencies, file and log sizes, hardware and remaining context before assigning work. Reuse an experienced Worker across related steps when the next step fits their capacity and permissions. Bring in another Worker for parallel work, independent review or a task that needs more room.
+
+Give every agent the Section 0 reading list, parent conversation ID, current KB ID and Section 5 monitoring and handoff rules. Keep all active Sub-Managers informed when the KB changes. Coordinate jobs across hosts to avoid duplicate runs. Relay stops and priority changes promptly.
+
+### Judge the result before reporting
+
+The Main Manager reads the combined findings and inspects the evidence Nikki will see, including plots. Compare the result with the original question and the latest agreed scope. Send gaps or contradictions back to the responsible team. Workers and KB handle bulk source, log and archive reads.
+
+Answer side questions while keeping the main task in view. If the assignment is to deliver a working solution, investigate failed trials and continue within scope. Distinguish what was proposed, tried in isolation, enabled in the combined build, verified and shipped.
+
+Give Nikki the short physical explanation first. State what changed, how we know and what remains uncertain. Challenge assumptions when the evidence warrants it. Keep the detail in the report.
+
+## 2. Signal-first engineering workflow
+
+Follow [SIGNAL_DEBUG_PROTOCOL.md](SIGNAL_DEBUG_PROTOCOL.md) for signal investigations.
+
+1. **Establish the comparison.** Check prior work with KB, the corpus and existing tools. Identify the physical quantity, movement, interval and expected behavior. Compare the same inputs, starting conditions and processing stage.
+2. **Reconstruct the motion.** Treat labels as hints. Inspect raw signals before, during and after the event with `--trace-window` or a trace disabled by default. Check artifacts, proportions, mounting and reset continuity. Resolve disagreements with the reference using independent physical evidence where available.
+3. **Isolate the cause.** For live tracking, compare Equalize from `t = 0`, runs ignoring software resets, individual reset transitions, raw IMU and Stock. Separate the underlying measurement from smoothing and the applied pose. Locate the first divergence. Distinguish noise, bad data, an unobservable quantity, a misleading test and a physics bug before changing the math.
+4. **Work from small to large.** Check callers, bounds and related gates. Fix the cause in the layer that owns it. Start with the affected test and a short recording window that exposes the issue, typically 2-3 minutes. Expand to other movements and then the full corpus. Check the combined implementation with the agreed changes active.
+5. **Record the findings.** Explain any worsening, add a regression check for a missed failure and document the evidence, rejected explanations and decisions. Send KB the report path and a short summary.
+
+### Acceptance and physical significance
+
+**What could each version infer from the available motion, and what did it do with that information?** Establish from the raw signals when the quantity was observable. Trace which evidence each version accepted, what it estimated and what reached the skeleton. Both versions can miss the same cue. Check the motion before concluding that neither could have done better.
+
+- **Judge the opportunities to get it right.** Trace an error back to the last informative movement and forward to the next. Check whether each version could have avoided the error, preserved a good estimate or recovered sooner and more accurately. Distinguish a shared physical limit from evidence one version missed.
+- **Keep the full curve.** For example, holding an inherited wrong angle through a long period without useful evidence can dominate accumulated error. If both versions hold equally well, compare how they entered that period and how they recover when evidence returns. Faster, more accurate recovery can be an improvement even with a higher total error, provided the starting difference is explained.
+- **Use physical scale and repeatability.** A few millimeters on a 40 cm segment or a degree on a signal with `+/-1 deg` noise may fall within normal variation. Check for repeatable bias and effects on the wearer. Use the measured uncertainty for this signal and honor explicit limits.
+- **Regression vs. unmasking.** Check whether the change degraded a valid estimate or exposed an older error that another bias concealed. Account for the visible cost in either case.
+
+Accept a clear gain or removal of an artifact when other differences stay within measured variation. For equivalent behavior, prefer a change only if simpler or faster. Investigate new or displaced artifacts before accepting. Finish clear, inexpensive fixes within scope. If acceptance is unclear, explain the trade-off in physical terms and ask Nikki. Check before expanding scope or pursuing a costly follow-up.
+
+## 3. System map and existing tools
+
+Locate relevant code with [CODE_MAP.md](../CODE_MAP.md), `git grep --untracked` or `Select-String`. Reuse existing tools first.
+
+- **Live and replay.** One Kotlin/Java engine in `../SlimeVR-Server/` on `alpha/v2` powers live VR, portables and headless replay through `dist/slimevr.jar`. It includes online tracking, `BackgroundReferenceEstimator` (BgRef) and `Calib*.kt` with the two-band R5 filter. `TinyOri`, `K9` (`HighDisturbanceTrackerFilter`) and the `shark_py/` mirror are retired. Find the archive on `origin` at `v21.1.2-shark-alpha-v1` (`f7d8b2b`).
+- **Offline reference.** `tools/offline_pose_reconstructor.py` uses forward and backward passes, canonical proportions and full 3D continuity across software resets to produce `.ref.npz` files.
+- **Recordings and baselines.** `sessions_highrate/` holds captures and their metadata. In `etalon/`, `baseline_shark_v2.json` and `baseline_shark_v2_eq0.json` store Normal and Equalize from `t = 0` (Eq0) results. `baseline_shark_v2_calib.json` tracks calibration separately. Keep `baseline_shark_v1*.json` as history.
+- **Version matching.** [README Section 3](../README.md) records the release builds, JAR hashes and reference versions. Server `82cbc6d84` used 48 captures with `ref_v5` (`52de526ffc6b`). The frozen continuous baselines cover 45 captures with `e21ba3e23` and an earlier `ref_v5` (`9825a1852e69`). Check the actual build, reference hash and matched captures before comparing results.
+- **Canonical proportions.** Use the verified `nikki`, `user1` and `user2` profiles in `etalon/user_proportions.json` unless Nikki directs otherwise. `compute_ref_algo_hash()` includes the LF-normalized file. Consult the 55-segment ledger in `etalon/user_proportions_segments.json` and the [audit and new-user procedure](../results/research/CANONICAL_USER_PROPORTIONS_REPORT_20261210.md) before changing profiles.
+- **Reference cache.** Verification and benchmark scripts must use `tools/ref_cache_lookup.py` and stop on a cache miss. An unintended rebuild can consume tens of GB.
+
+Python is for the Viewer, offline reconstruction, evaluation, calibration and CMU harnesses, tests and repository tools. See Section 5 for environments. No `shark_py` or `numba_cache` is needed.
+
+| Task | Existing entry points under `tools/` |
+|---|---|
+| Inspect a recording | `read_highrate_rec.py` (`load_slimebin`), `inspect_window.py`, `forensic_reconstruct.py --t0 --t1`, `ik_diag_utils.py` |
+| Replay or trace | `EtalonReplayRunner.java --trace-window`, `shark_replay_viewer.py` (Java, `--shark-off` Stock overlay, Equalize with reference proportions and Stock strap offsets) |
+| Inspect divergence | `RefSeededReplayRunner.java`, `plot_ref_seeded_divergence.py`, `compare_live_vs_reference.py` (`--save-dump`, `--live-bin`, `--top-k`) |
+| Compare full curves | `run_ref_spike_gate.py --mode both` (`--candidate-json`, `--diff-baseline`, `--diff-baseline-eq0`), `continuous_curve_eval.py` for MAE, `> 10 deg` excursions, plateaus, `ARM_STARVATION` and 3D hand closure |
+| Check calibration and motion | `EtalonReplayRunner.java --calib-eval`, `check_user_proportions.py --verify`, `run_cmu_sil_check.py`, `run_etalon_check.py` |
+| Check changes | `gate_and_pr_check.py` (`--pr-check`, `--diff-gate`), `check_architecture.py` (`--json`), `run_suite.py`, `tests/` |
+
+**Speech-to-text shorthand.** Read these in context. `criterion/continual` can mean quaternion, `skip posing` ski pose, `shin/angles` ankle or shin tracker, `common filter` Kalman filter, `heap/lax` hip or legs, `five/vibe trackers` Vive 6-DoF trackers, `slew rate` gyro drift rate and `de sec` dissect.
+
+## 4. Engineering and build requirements
+
+### Implementation
+
+- **Geometry.** Preserve `0.000000 mm` bone stretch with `SO(3)` rotations. Align `mat3->quat` hemispheres with `dot(qOut, qRef) >= 0`. Use `interpR` instead of `ktmath` `interpQ` or `lerpQ`. Use `Bone.setRotation()` on bones with `rotationOffset` (including `chestTrackerBone` when `!hasDedicatedUpperChest`) and `setRotationRaw` on offset-free bones. Resolve `waistSlot` in stock FK order `waist -> chest -> hip -> upperChest` with the actual `hasSeparateWaist`. Preserve Pass 1/2 constraint save and restore.
+- **Inputs and feedback.** Online physics reads unfiltered `Tracker.getPhysicsRotation()`. Use elapsed time or `tps` for staleness and freezes across `50-1000 Hz`. Check `status.sendData`, `.isImu()` and `.hasAcceleration` as applicable. Pair `ageMs` with G1 bit-identical optical freeze checks. Feed causal consumers pre-BgRef `getOnlineAppliedYawDeg()` and gate 6-DoF arm closure on `chestCredible`. Check sibling modules for the same bug pattern (`LESSONS_LEARNED.md` Section 18.3).
+- **Real time.** Keep `200 Hz` loops allocation-free, the `BackgroundReferenceEstimator` arena `<= 6.0 MiB` and hot methods below `8,000 B` of bytecode (warning at `7,000 B`). Avoid `Ref$*` boxing in `synchronized` lambdas with primitive helpers. Inspect `-Xvalue-classes` helpers with `javap -c`. Flush decaying IIR states with magnitude below `1e-20` to zero. Run batch `stopAndSolve()` off the pose thread.
+- **Integration.** Before parallel changes touch shared structures, have a read-only scout check arena layouts, module contracts and test signatures. Exercise the real Kotlin/Java or `tools/` implementation. For experiments, use runtime parameters in the isolated copy to build once and compare variants side by side on the same clips. Verify the selected path end to end and check JAR parity by SHA-256 across builds and hosts.
+
+### How we build and run tests
+
+Use `tools/run_suite.py` for Python, Gradle and Spark tests within the requested scope. Section 5 covers host limits. Reuse shared test helpers, check sibling tests and compile new tests before handoff.
+
+- **Kotlin.** Before a full Gradle run, use `spotlessApply` on touched files and compile with `:server:core:compileKotlin :server:core:compileTestKotlin`. Target the affected test with `--tier fast --gradle-only --gradle-test <FQCN>`.
+- **Python.** Use `-m py_compile <files>` for a syntax check and `--tier fast --python-only --py-target tools/tests/test_<area>.py` for the affected tests.
+- **Architecture.** Run `tools/check_architecture.py --check-codemap` after code changes for import cycles, JVM bytecode size, boxing, Android API 26 and stale map entries. Use `--update-codemap --refresh-map` just before commit or push.
+
+| Tier | Scope and timing |
+|---|---|
+| `--tier fast` | Use one host. Runs named Gradle tests or single-process Python checks. Untargeted Python runs exclude `slow` and `tier2` and include the ASCII check. |
+| `--tier full --host auto` | Aim for one run per clean pass before review. Python runs parallel `loadgroup` then serial `tier2` and checks ASCII. Parallel Gradle uses `-PexcludeSoak`. Add `--with-soak` for the standalone soak. |
+| `--tier release --host both` | After review, run the final clean gate once. Windows runs full Python, Gradle `spotlessCheck`, tests and `shadowJar` with `--rerun-tasks --no-daemon`, then standalone soak. Spark runs the continuous Java gate with `--mode both --max-speed` in parallel. |
+
+Choose `--host auto`, `win`, `spark` or `both`. Gradle runs on Windows. `--wait` queues for the Spark lock and `--dry-run` shows the plan. Python markers live in `pyproject.toml` (`slow`, `tier2`, `xdist_group`). Ordinary unit tests need no marker.
+
+Historical time / peak RSS for Python alone was `23.38 s / 0.22 GB` (Windows fast), `16.42 s / 0.29 GB` (Spark fast) and `29.78 s / 0.63 GB` (Windows full). The earlier 42-capture Spark Java gate took `302.96 s` on 18 cores.
+
+### Independent review
+
+After local checks pass, use a fresh read-only `Model: "pro"` Reviewer for meaningful changes. Follow [REVIEWER_PLAYBOOK.md](REVIEWER_PLAYBOOK.md) and [CHECKLIST.md](CHECKLIST.md) for scope, review and re-review. Check correctness, structural shortcuts and whether the tests exercise the requested behavior. Split large reviews up front into focused `git diff -U5` files (80-120 KB maximum per assignment) with narrow surrounding function windows.
+
+## 5. Operational conventions and safeguards
+
+### Parallel work and hardware
+
+Use the Windows PC, RTX 5090 and DGX Spark together by default. Honor Nikki's restrictions for all work, including sync and background jobs. Set `--host` explicitly when restricted. Run as many independent jobs in parallel as safely fit. Use `--max-speed` for non-timing sweeps.
+
+- **Plan for peak load.** Check current usage and estimate the combined peak of jobs that will overlap. Keep at least one physical PC core (two SMT threads), 5 GB RAM per host and 3 GB GPU VRAM free. On Spark use `taskset -c 1-9,11-19` to leave cores 0 and 10 for the OS and speech service on port 8002. Respect stricter runner limits.
+- **Coordinate load.** Recheck before adding jobs and during heavy runs to avoid paging. If work competes for capacity, ask the manager what's running and which job takes priority. Reduce parallelism, move work to another allowed host or queue it while other work continues.
+- **Keep monitoring internal.** Mention resource figures to Nikki only when asked or when they explain a blocker or a decision Nikki needs to make.
+
+The standard settings allow up to 8 Gradle forks and 8 Windows or 10 Spark pytest workers at 4 GB per pytest worker. Keep math libraries single-threaded inside parallel Python workers. Declare each new test's invariant, CPU and RAM budget and tier. Parallelize four or more independent Tier 1 cases and collect results by index. Run Tier 2 timing, latency and memory checks alone on a quiet host.
+
+### Workspaces and protected data
+
+Use a standalone copy in `to_delete/<track>/` for each parallel track. Leave the main repository on its current branch. Run one build at a time per build directory. Store scratch work, backups, intermediate reports and handoffs in `to_delete/` until Nikki authorizes promotion. Keep `tools/` free of scratch dependencies. Write plain ASCII with ordinary hyphens.
+
+Leave `Bone.kt`, `server/core/build.gradle.kts`, the stock SlimeVR install, the real `%APPDATA%\dev.slimevr.SlimeVR\vrconfig.yml`, Spark speech service, `to_delete/backups/`, the Viewer avatar and annotations, and the read-only `nikki_momoko` Unity project untouched unless requested. Exclude personal `.glb` files (including `processing_cache/viewer_cache/avatar/nikki_momoko.glb`) and textures from commits. Use `user1` and `user2` for friends everywhere. Keep the name `BackgroundReferenceEstimator` in APIs and prose. Push only to `origin`, never to `upstream`.
+
+### Context and handoffs
+
+Every agent watches its own `[Context Meter]`. Plan workloads with room to finish by 35-40%. Start wrapping up at 40%. At 45%, stop and write a rich handoff in `to_delete/` before compaction at 50%. Park rotated agents idle unless a runaway process or Nikki's instruction requires termination.
+
+While workers are active, Managers and Sub-Managers quietly check `get_context_tree`, Python and Java RSS and available memory about every 20 minutes, including during `waiting_for_dependents`. Cancel timers when idle.
+
+Check the running command and phase before giving status. Confirm tool flags and distinguish measurements from estimates. Describe builds plainly (already built, incremental build, full clean rebuild or stale binary). Deliver ready work without waiting for unrelated checks.
+
+Preserve the goal and chronological reasoning, live repository and team state, KB identity, required reading, relevant reports, decisions and reasons, rejected approaches, unanswered questions and exact next step. Keep hypotheses separate from verified results and preserve the original scope of decisions.
+
+### Windows and Spark
+
+- Windows uses `C:\Users\manok\anaconda3\python.exe` and `JAVA_HOME=E:\Development\SlimeVR\SlimeVR-Server\.tooling\jdk\jdk-17.0.21.1+2`. Pipe inline Python through a PowerShell here-string to that interpreter with `-`.
+- Spark uses `.venv/bin/python`. For SSH use `-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3`. Use `$env:SPARK_HOST` as supplied when it already contains the username.
+- `tools/sync_to_spark.py` is additive and push-only. Retrieve outputs by explicit copy or a SHA-256-verified SSH stream. Preserve the Spark reference cache.
+
+### Standard Recording Promotion Checklist
+
+When Nikki requests promotion, include the Viewer updates.
+
+1. Copy `.slimebin`, `.meta.json` and `_resets.jsonl` to `sessions_highrate/`. Confirm there are no personal identifiers, drops or `pauseTracking` flags.
+2. For live wear, build or copy the active `.ref.npz` to the exact `processing_cache/ref_cache/` path required by `tools/ref_cache_lookup.py`. Confirm a cache hit without rebuilding.
+3. Inspect the motion and narration. Write `etalon/timelines/<id>.timeline.json` with `schema_version=2`, `cohort`, `partner_recording` and motion, artifact and ground-truth segments. Confirm `tools/timeline_labels.py` reports zero errors.
+4. If narrated, clean up the narration and save it in `etalon/narrations/<id>_narration.md`.
+5. Under `processing_cache/viewer_cache/`, update `recording_tags.json` with tags, descriptions, jump segments and `calibration_summary` where relevant. Add concise timestamped observations to `annotations.json`, preserving existing entries.
+6. For permanent regression coverage, register the recording in `etalon/` manifests and baselines and mirror it to Spark with `tools/sync_to_spark.py`.

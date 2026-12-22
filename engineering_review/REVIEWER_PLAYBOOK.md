@@ -1,128 +1,108 @@
 # SlimeVR IK Engineering Reviewer Playbook
 
-Start every delegated Sub-Manager and Worker with the **6-file project handbook** (`README.md`, `DEVELOPMENT_STORY.md`, [AGENT_BRIEF.md](AGENT_BRIEF.md), [CHECKLIST.md](CHECKLIST.md), [SIGNAL_DEBUG_PROTOCOL.md](SIGNAL_DEBUG_PROTOCOL.md), and this playbook - plus the latest handoff in `to_delete/` for Managers/Sub-Managers; query `KB` for `LESSONS_LEARNED.md` instead of reading it on boot) paired with 3 concrete lines: role, exact file/recording scope (sized upfront against the remaining context window) + done condition, and `45%` stop rule / `KB` ID. Keep the **Builder** fast during initial implementation, follow the workflow practices below, and run a fresh `Model: "pro"` **Reviewer** subagent before trusting or merging meaningful changes.
+An independent reviewer answers two questions. **Is the change correct? Does the evidence show that it achieves Nikki's objective?**
 
-> **Single Source of Truth:** General everyday workflow rules (Pre-Plan, `to_delete/<track>/` isolation, real-code debugging + `Signal-First Triage`, `KB` routing, parallel-by-default sweeps, hardware headroom, summary-only managers, and `> 45%` rich handoffs / no-kill) live in [AGENT_BRIEF.md](AGENT_BRIEF.md). This playbook covers **PR review, release gates, and Gradle/Kotlin CI mechanics**.
+Use the [Agent Brief](AGENT_BRIEF.md) for the mandatory boot read, delegation, KB, build commands, hardware scheduling and handoffs. Use the [Signal Debug Protocol](SIGNAL_DEBUG_PROTOCOL.md) to investigate physical behavior and the [Checklist](CHECKLIST.md) to assess the change. This playbook covers review, re-review and release.
 
----
+## 1. When to run an independent review
 
-## 1. When to Run the Reviewer
+Use a fresh, read-only `Model: "pro"` Reviewer for multi-file changes, new features, IK or signal processing, concurrency or lock changes, performance optimizations and pre-merge review into `alpha/v2`.
 
-- **Run the Reviewer (`Model: "pro"`) for:**
-  - Any multi-file change, new feature, IK/signal-processing change, concurrency/lock edit, or performance optimization pass
-  - Pre-merge review before landing a branch into `alpha/v2`
-- **Skip the Reviewer for:**
-  - Trivial localized fixes (single-file typo/copy edit, isolated constant tweak, one-line UI styling adjustment)
-  - Exploratory scratch work during initial prototyping (keep the Builder moving fast first; review once the design stabilizes)
+Keep exploratory prototypes moving. Review once the design stabilizes, before relying on it or merging it. Trivial local edits such as a typo, an isolated cosmetic constant or one line of UI styling can skip review. A small edit that changes physical behavior still needs review.
 
----
+## 2. From the first check to release
 
-## 2. Tests Always Upfront (`Edit -> Fast <30s Local Pre-Gate -> PR Review -> Fix/Hunk Re-Review -> Single Heavy Gate`)
+Apply the stages within the requested scope. The responsible manager coordinates evidence, fixes and review for the whole change.
 
-1. **Fast `<30s` Local Pre-Gate FIRST (Format First, Targeted First, Full Suite Once):**
-   - **Format & compile tests before full suites:** Run `spotlessApply` on touched Kotlin files (and verify callers/sibling gates) **before** running full Gradle so formatting never forces a redundant full run. Compile newly written test files before handoff, reuse shared test-rig helpers, and grep sibling tests referencing modified classes before full suites - *why:* uncompiled mock typos in a handoff force the next worker to burn an extra verification cycle fixing boilerplate instead of verifying physics.
-   - **Standing `< 2 s` architecture check:** Run `C:\Users\manok\anaconda3\python.exe tools/check_architecture.py --check-codemap` after code changes (and `--update-codemap --refresh-map` right before commit/push) - *why:* `< 2 s` automated check catches `tools/` Python circular imports, Kotlin methods creeping near Java's `8,000 B` JIT cliff (`>= 7,000 B` warning), `Ref$*` closure boxing, API 26 violations, and stale `CODE_MAP.md` line anchors with zero manual maintenance.
-   - **Standard test runner:** Run all Python, Gradle, and Spark test tiers through `tools/run_suite.py` (see [AGENT_BRIEF.md](AGENT_BRIEF.md) Section 4 "How We Build & Run Tests - Single Source of Truth"). Include `--with-soak` (`PerformanceAndLeakSoakTest`) and `Round2AuditFixesTest` on posture/height/hot-path edits, plus `spotlessCheck` / `pnpm run lint`; keep `--tier full` to once per clean pass before PR review and reserve `--tier release` for the single final gate.
-   - `--calib-eval` vs `baseline_shark_v2_calib.json` + local 2-capture `compare_live_vs_reference.py` (`--max-speed` default for non-timing Java/Python gates, e.g. `043013`, `020547` for elevated-Guardian checks).
-   - **Physical-data-first failure diagnosis (MANDATORY) & non-binding labels:** Whenever a test, metric, or solver fails, NEVER diagnose solely from solver internals (`chi2`, `llGam`, `rawOff`, KPI summaries) and NEVER propose loosening a test or tweaking a prior first. Check existing segment labels first to orient quickly, ALWAYS inspect raw physical motion before/during/after the window (HMD drop, joint angles, dropouts) to establish valid data vs broken capture vs physical blind spot, record a descriptive non-binding hint label whenever a real blind spot or broken segment is uncovered (always spot-checking raw frames, since newer algorithms may solve windows that broke older ones), and ONLY THEN fix the solver or annotate/remove the test.
-   - **Promote real-bug catchers:** Good local tests that catch real bugs go into permanent JUnit / `--calib-eval` suites, declaring exact invariant, Tier 1 parallel-safe vs Tier 2 standalone timing, and core/RAM budget.
-   - **Runners never edit prod code:** `zero-read-runner` NEVER silently edits production source files; fail fast and return the failure log so fixes go through `editor -> test -> review`.
-2. **Pre-Bundled PR Review (`Model: "pro"`) Right After Pre-Gate:** Run independent `pro` PR review before Tier 3 `--rerun-tasks --no-daemon` (so the clean release gate runs only once unless review requires fixes). Supply `CHECKLIST.md`, **pre-generated per-shard `git diff -U5` files** (capped at `<= 80-120 KB` each; avoid whole-PR diffs that truncate), pre-check output (`tools/check_architecture.py --check-codemap` + `tools/gate_and_pr_check.py --pr-check`: `javap` boxing + `>= 7,000 / 8,000 B` method size, `tools/` Python cycles, pure-ASCII, API 26, test summary), and upfront style notes (`.editorconfig` `max_line_length` is overridden to `off` in `server/build.gradle.kts`; repo uses CRLF/tabs). Shard `>= 6-8`-file, cross-repo, or large-physics-file (`BackgroundReferenceEstimator.kt`, `UnifiedCalibrationSolver.kt`) diffs via Section 3; Reviewers drill **Top-1 -> Top-2 -> Top-3** runtime and tracking outliers.
-3. **Fix, Pre-Gate & `<4 min` Hunk Re-Review:** Fix every `FIX NEEDED` item, verify `ACCEPTED` trade-offs have measured numbers, re-run the fast `<30s` pre-gate, and run a fresh `Model: "pro"` Reviewer on per-file `git diff [PRE_FIX_REF]..HEAD` (+ new/edited regression tests) to catch subtle assertion or sign/window edge flaws.
-4. **Single Final Tier 3 Release Gate (Section 4):** Once pre-gate and review fixes pass, run `C:\Users\manok\anaconda3\python.exe tools/run_suite.py --tier release --host auto|both` ONCE (runs clean `--rerun-tasks --no-daemon` Gradle release/packaging + standalone Tier 2 `PerformanceAndLeakSoakTest` + full `tools/` Python suite concurrently with Spark `42/42` continuous Normal + `Eq0` Java gate); re-run only if code changes afterwards.
+1. **Reproduce the behavior.** Identify what should change, when it should change and what must remain intact. For a fix, show that the check detects the original failure. Compare the candidate under the same conditions. For a new feature, establish an independent way to tell whether it works.
+2. **Check the affected code first.** Inspect callers and sibling tests, reuse shared test helpers, format touched Kotlin with `spotlessApply` and compile new tests before handoff. Use `py_compile`, `:server:core:compileKotlin :server:core:compileTestKotlin` or `npx tsc --noEmit` as applicable. Aim for 1-10 seconds for syntax checks and under 30 seconds for the targeted check. Pass the fully qualified JUnit class name to `--gradle-test` and confirm `tests > 0` in the XML.
+3. **Prepare the candidate.** Follow [Agent Brief Section 4](AGENT_BRIEF.md#4-engineering-and-build-requirements) for `tools/run_suite.py`. Aim for one `--tier full` run per clean pass before review. Include `--with-soak` (`PerformanceAndLeakSoakTest`) and `Round2AuditFixesTest` for posture, height or hot-path edits. Include `spotlessCheck` and `pnpm run lint` where applicable. For calibration, compare `--calib-eval` with `etalon/baseline_shark_v2_calib.json` and run `compare_live_vs_reference.py` on two relevant local captures, such as `043013` and `020547` for elevated Guardian floors.
+4. **Review independently.** After local checks pass, give the reviewer the evidence in Section 3 and the assignment in Section 6. Reconcile findings across files and teams. If a necessary comparison is missing, return it to the responsible team. Keep release-only checks pending until the release run.
+5. **Fix and re-review.** Resolve every `FIX NEEDED` item and document the measured cost of each `ACCEPTED` trade-off. Repeat affected checks. Give a fresh independent `Model: "pro"` Reviewer the changed hunks and new or modified regression tests. Check assertions, signs and time-window boundaries. Aim for a focused re-review under four minutes.
+6. **Run the final release gate** in Section 4 after review fixes pass. Confirm the result on the combined build with the intended changes active. The Main Manager checks the combined evidence against the original request and follows up on any gaps before reporting completion.
 
----
+### When a check fails
 
-## 3. Zero Mechanical Retries, Fresh Line Maps & Large-Diff Sharding
+For a signal discrepancy, inspect raw motion before, during and after the event, including joint angles, headset motion and dropouts. Treat labels as clues and record newly identified blind spots or broken intervals. Establish what was observable and whether the test is valid before changing math, priors or tolerances. A solver statistic alone cannot settle the cause.
 
-- **Zero Mechanical Retries & Fresh Line Maps:**
-  - Refresh `CODE_MAP.md` line anchors and live map metadata on commits via `C:\Users\manok\anaconda3\python.exe tools/check_architecture.py --update-codemap --refresh-map`.
-  - **Search:** Always use `git grep --untracked` or `Select-String` (or `findstr`); `rg` is NOT installed on Windows.
-  - **Inline Python:** Pipe via `@'...'@ | C:\Users\manok\anaconda3\python.exe -` (never inline `pwsh -c` quotes; never assume bare `python`).
-  - **JUnit:** Exact FQCN `--tests` + assert XML `tests > 0`.
-  - **Spark sync & pulls:** `tools/sync_to_spark.py` is strictly additive push sync (no `--pull` flag); pull Spark outputs via SHA-256-verified SSH stream or explicit copy without modifying Spark `ref_cache/`.
-  - **JDK 17 & Parent ID:** Set `JAVA_HOME=E:\Development\SlimeVR\SlimeVR-Server\.tooling\jdk\jdk-17.0.21.1+2` explicitly (never scan disks for `javac.exe`) and pass exact `[PARENT_CONVERSATION_ID]` to every subagent.
-  - **Per-File Diffs & Style Notes:** Pass per-file `git diff -U5` to avoid truncation, and note upfront that `.editorconfig` `max_line_length` is overridden to `off` in `server/build.gradle.kts` (CRLF/tabs).
-  - **JAR Identity & Pre-Check Helper:** Verify `dist\slimevr.jar` by SHA-256 (not `GIT_COMMIT_HASH`) when comparing against a frozen baseline JAR (Section 4); `tools/gate_and_pr_check.py` (`--pr-check` / `--diff-gate`) automates ASCII, `javap` boxing + `> 8,000 B` bytecode size, API-26, JUnit XML `tests > 0`, and gate-JSON diff summaries.
-- **Shard `>= 6-8`-File, Cross-Repo, or Large-Physics-File Diffs (Parallel `Model: "pro"` Scouts) & Pre-Generate Byte-Budgeted `-U5` Diffs:** Shard whenever a diff modifies `>= 6-8` files, crosses repos, or touches large physics files (such as `BackgroundReferenceEstimator.kt` / `UnifiedCalibrationSolver.kt`). Before spawning reviewers, pre-generate per-shard `git diff -U5` files capped at `<= 80-120 KB` each (split by domain/lens, e.g. (1) `L1 Geometry & Coordinate Frames`, (2) `L2 Signal Processing & Control`, (3) `L3/L4 Real-Time 200 Hz Runtime, Memory & Lifecycle`, (4) `L5 Verification, GUI, API 26 & Build`) and read narrow function windows around hunks instead of loading entire large files - *why:* keeps every reviewer `< 35-40%` context with zero mid-review compaction or re-read loops.
-- **Dynamic Full-Speed Execution & Hardware Headroom:** `run_ref_spike_gate.py`, `run_etalon_check.py`, and `run_cmu_sil_check.py` auto-scale with `--max-speed` as the standing default for non-timing sweeps, and enforce RAM/VRAM/core headroom even under `--max-speed` (`>= 10 GB` RAM reserve on Spark `.ref.npz` rebuilds / `>= 8 GB` reserve on Windows, `>= 6 GB` free VRAM, `>= 1` physical core free). Across parallel runners (Gradle, Java, Python, Spark): leave **`>= 1` physical core free** (`2` SMT threads free on x86 9950X3D, `<= 8` Gradle JVM forks; `18/20` cores on ARM64 GB10 Spark via `taskset -c 1-9,11-19`, keeping `:8002` + OS on cores `0, 10`), keep **`>= 8 GB` free RAM** (`4.0 GB`/pytest worker) and **`>= 6 GB` free GPU VRAM**, and set all 6 `*_NUM_THREADS=1` inside parallel Python workers (enforced automatically by `tools/run_suite.py`).
+## 3. Prepare the evidence and divide the review
 
----
+Give every reviewer the original question, agreed scope, expected behavior, baseline and candidate identity, and the evidence relevant to their assignment. Include the point in time and processing stage at which the outcome matters.
 
-## 4. Parallel Execution Tiers, Gradle Speedups & Soak Isolation
+- **Diffs.** Generate `git diff -U5` per file or review assignment, within the [Agent Brief review limits](AGENT_BRIEF.md#independent-review). For a committed range use `git -C "[REPO_PATH]" diff -U5 [BASE_REF]..[HEAD_REF] -- <file>`. Include any relevant working-tree changes and new files outside the range. For re-review start at `[PRE_FIX_REF]`. Read narrow function windows around each hunk and follow affected callers.
+- **Large changes.** Split reviews in parallel when the change reaches roughly 6-8 files, crosses repositories or touches large physics files such as `BackgroundReferenceEstimator.kt` or `UnifiedCalibrationSolver.kt`. Divide by domain or Checklist lens. Cover all relevant lenses and assign shared interfaces explicitly.
+- **Pre-checks.** Supply `tools/check_architecture.py --check-codemap` and `tools/gate_and_pr_check.py --pr-check` output. Include Python import cycles, `javap` boxing and method sizes, API 26, ASCII and JUnit results. Include relevant benchmarks (`BenchE1`, `IkHotPathBench`, soak), replay traces, plots and `--diff-gate` comparisons. Refresh `CODE_MAP.md` with `--update-codemap --refresh-map` before commit or push.
+- **Repository conventions.** Use the Windows Python, JDK 17, search and Spark transfer instructions in the Agent Brief. The server uses CRLF and tabs. `server/build.gradle.kts` overrides `.editorconfig` and sets `max_line_length` to `off`. Respect these settings when reviewing style.
 
-- **Hardware Headroom Ceiling (ALL Parallel Runners - Gradle, Java, Python, Spark):**
-  - **CPU:** Always leave **`>= 1` physical core free** (`2` SMT threads free on x86 9950X3D; keep Gradle `maxParallelForks <= 8` so CPU-latency checks never starve; `18/20` cores on ARM64 GB10 Spark via `taskset -c 1-9,11-19`, keeping `:8002` + OS on cores `0, 10`).
-  - **Full-Speed Both-Machine Default:** Unless `nikki` restricts a machine or GPU, overlap syncing and building on Windows and DGX Spark **in parallel** (never wait sequentially for build 1 before starting build 2) and split multi-clip sweeps across both machines.
-  - **RAM & VRAM:** Keep **`>= 8 GB` free RAM** (`4.0 GB`/pytest worker) and **`>= 6 GB` free GPU VRAM**.
-  - **BLAS/OMP Hygiene:** Set all 6 `*_NUM_THREADS=1` (`OMP`, `OPENBLAS`, `MKL`, `NUMBA`, `TORCH`, `VECLIB_MAXIMUM`) inside parallel Python workers to prevent `N x 32` oversubscription.
-- **Parallel Everywhere (Across Classes AND Inside Multi-Case Tests):**
-  - Never run `>= 4` independent solves, capture sweeps, floor/seed sweeps, or child JVMs sequentially on 1 thread (e.g., `PhysicsProportionsCalibratorTest` 51-case sweep, `BatchHeapLimit128MTest` 9 child JVMs); parallelize internally and collect results deterministically by index before asserting.
-  - `tools/run_suite.py` invokes `tools/gradle_parallel_tests.init.gradle.kts` (`SlimeVR-Server/server/core/build.gradle.kts` stays 100% untouched; capped at `<= 8` forks respecting `1 physical core free` on x86 SMT & ARM64).
-- **Standard Test Runner:** See [AGENT_BRIEF.md](AGENT_BRIEF.md) Section 4 ("How We Build & Run Tests - Single Source of Truth") for the `fast` / `full` / `release` commands, worker caps, and measured Windows/Spark timings.
-- **Tier Semantics Enforced by `tools/run_suite.py`:**
-  - **Tier 1 (98% of tests - pure logic, physics, sweeps, `--calib-eval`, CMU SIL, Spark):** Warm cached incremental Gradle (`-PexcludeSoak`, `<= 8` forks) + parallel `pytest` (`--dist loadgroup -m "not tier2"`).
-  - **Tier 2 (Timing/RSS/Latency tests ONLY - `@pytest.mark.tier2`, `PerformanceAndLeakSoakTest`, `IkHotPathBench`):** Runs standalone / serial (`-n 0 -m tier2` and standalone soak) on a quiet CPU so `< 30.0 us/tick`, RSS deltas, and `p95`/`p99` wall-clock budgets stay honest.
-  - **Tier 3 (Single Final Release/Packaging Gate ONLY - once after PR review):** Runs ONE clean `--rerun-tasks --no-daemon` release build (`spotlessCheck` + parallel tests + `shadowJar`; format touched files with `spotlessApply` beforehand) to guarantee zero stale incremental bytecode and exact `GIT_COMMIT_HASH` (`server/desktop/build.gradle.kts` `generateBuildConfig` does not track `.git/HEAD`), followed immediately by standalone Tier 2 `PerformanceAndLeakSoakTest` and concurrent Spark `42/42` continuous Normal + `Eq0` Java gate.
-- **Verify `dist\slimevr.jar` by SHA-256 (not `GIT_COMMIT_HASH`):** Incremental `generateBuildConfig` can leave stale commit hashes on dirty JARs; always check SHA-256 (`Get-FileHash`) when comparing against a frozen baseline JAR.
+## 4. Execution tiers and release evidence
 
----
+Use [Agent Brief Section 5](AGENT_BRIEF.md#5-operational-conventions-and-safeguards) for host selection, parallelism and capacity. Overlap independent work across hosts while keeping timing measurements isolated.
 
-## 5. Sub-Manager Dispatch, Isolated Builds & 3-Role Contract
+- **Tier 1. Parallel checks.** Use incremental Gradle with `-PexcludeSoak` and pytest `--dist loadgroup -m "not tier2"`. Run independent physics checks, calibration, CMU SIL and replay sweeps in parallel where safe. The runner uses `tools/gradle_parallel_tests.init.gradle.kts` so `server/core/build.gradle.kts` stays untouched.
+- **Tier 2. Isolated measurements.** Run `@pytest.mark.tier2` tests serially (`-n 0 -m tier2`). Run `PerformanceAndLeakSoakTest` and `IkHotPathBench` separately on a quiet host. Check the `< 30.0 us/tick` budget, memory growth, `p95` and `p99` latency without contention.
+- **Tier 3. Final release.** Run `tools/run_suite.py --tier release --host both` once after review when both hosts are allowed. The two-host run combines full Python checks, a clean Gradle run (`spotlessCheck`, parallel tests, `shadowJar`, `--rerun-tasks --no-daemon`), standalone soak and the Spark Java Normal and Eq0 gate. With `--host auto`, check the selected hosts in the runner plan. If Nikki restricts a host, explicitly select the permitted host and identify any outstanding checks. Repeat the clean gate if the code changes afterwards.
 
-Follow [AGENT_BRIEF.md](AGENT_BRIEF.md) for general delegation, `KB` routing, `to_delete/<track>/` isolation, pre-planning, stop/escalate judgment, and `> 45%` rich handoffs / no-kill rules. Build/review-specific mechanics:
+Verify `dist\slimevr.jar` by SHA-256 (`Get-FileHash` on Windows). Incremental `generateBuildConfig` in `server/desktop/build.gradle.kts` can leave `GIT_COMMIT_HASH` stale because it does not track `.git/HEAD`. Match the JAR, reference hash, replay modes and captures using [Agent Brief Section 3](AGENT_BRIEF.md#3-system-map-and-existing-tools) and Checklist L5.2. Report matched baseline results separately from additional captures.
 
-- **Pre-Merge Blueprint Scout (Multi-Track Merges):** Before parallel multi-track merges, run a quick read-only scout (`scout-mapper`) verifying shared arena layouts (`BackgroundReferenceEstimator`), cross-module contracts, and affected test signatures upfront so layout, contract, and signature collisions are resolved before edits start.
-- **No Overlapping Builds:** Never run concurrent builds in the same `SlimeVR-Server/server/core/build/` (or shared repo) directory. Prefer sequential builds for coupled changes, or give parallel tracks their own standalone clone in `to_delete/<track>/`. Only use edit-only delegation for known pre-located edits in parallel within one folder - never debug failing tests or runtime behavior blind.
-- **Fast Syntax/Compile Gate First:** Run the 1-10 s syntax/compile check (`py_compile`, `:server:core:compileKotlin :server:core:compileTestKotlin`, `npx tsc --noEmit`) before the `< 30 s` pre-gate (Section 2).
+## 5. Build and review roles
 
-### 3-Role `define_subagent` Contract
+Reuse an experienced Worker across investigation, edits and verification when permissions and context allow. The following assignments are available when the work benefits from separation. Keep review independent.
 
-- `scout-mapper` (read-only): locates symbols, callers/consumers, and `file:start-end` ranges via `CODE_MAP.md`, `git grep --untracked`, or `Select-String`; never edits.
-- `surgical-editor` (`EDIT-ONLY` or isolated `to_delete/<track>/` clone): reads target functions + callers/consumers and applies clean edits; `EDIT-ONLY` applies only known pre-located edits with zero build calls.
-- `zero-read-runner` (serialized run-only): executes exact supplied build/test commands without unnecessary source reads and **NEVER silently edits production source files** - on failure, fails fast and returns exit code, key metrics, and failing log lines so fixes follow `editor -> test -> review`.
-- `self` subagents: open-ended reasoning, physics research, multi-part orchestration, or `Model: "pro"` Engineering Reviews (Section 6).
+| Assignment | Use |
+|---|---|
+| `scout-mapper` | Read-only mapping of symbols, callers, consumers and `file:start-end` ranges. Before parallel changes share an arena or interface, check layouts, module contracts and test signatures. |
+| `surgical-editor` | Inspect target functions and callers, then edit in an isolated copy. Use `EDIT-ONLY` when the exact edits and locations are known. Skip builds in that role. |
+| `zero-read-runner` | Run the supplied commands in order without unnecessary source reads. On failure, return the exit code, relevant metrics and failing lines to the editor. Leave production code untouched. |
+| `self` | Open-ended investigation, physics research or orchestration. Use a separate read-only `Model: "pro"` instance for independent review. |
 
----
+Serialize coupled builds in a shared directory. Use separate `to_delete/<track>/` copies for parallel builds. In a shared folder, limit parallel edits to known, independent changes in separate locations. Assign diagnosis to someone who can inspect the code and evidence.
 
-## 6. Fresh `pro` Reviewer Subagent Invocation Template
+## 6. Independent reviewer assignment
 
-Copy and customize the bracketed fields (scoping to a single shard/lens whenever sharding `>= 6-8` modified files, cross-repo diffs, or large physics files like `BackgroundReferenceEstimator.kt` / `UnifiedCalibrationSolver.kt`) when invoking a `Model: "pro"` Reviewer subagent:
+Fill in the bracketed fields for each reviewer. Give all reviewers the same objective, even when they inspect different parts of the change.
 
 ```text
-You are an independent Engineering Reviewer (`Model: "pro"`). Do NOT modify source files.
-Parent caller conversationId for `send_message`: `[PARENT_CONVERSATION_ID]`.
-Review [SCOPE / LENS ASSIGNMENT] for [BRANCH / COMMIT RANGE / PR DESCRIPTION] against:
-- `E:\Development\SlimeVR\Inverse Kinematic Heading Recovery\engineering_review\CHECKLIST.md`
+You are a fresh, independent, read-only Engineering Reviewer (Model "pro").
+Parent conversation ID [PARENT_CONVERSATION_ID]. Current KB [KB_ID].
+Follow engineering_review/AGENT_BRIEF.md Sections 0, 1 and 5 for the mandatory
+reading, coordination and handoff.
 
-Windows & style notes:
-- Pipe inline Python via `@'...'@ | C:\Users\manok\anaconda3\python.exe -` (never inline `pwsh -c` quotes or bare `python`).
-- `rg` is NOT installed on Windows; use `git grep --untracked`, PowerShell `Select-String`, or `findstr`.
-- `.editorconfig` `max_line_length` is overridden to `off` in `server/build.gradle.kts` (repo uses CRLF and tabs); do not flag long lines or CRLF/tabs.
+Original objective and agreed scope [QUESTION AND DECISIONS]
+Expected outcome and what must remain intact [BEHAVIOR, CONDITIONS AND STAGE]
+Change under review [REPO, BRANCH, BASELINE AND CANDIDATE]
+Your responsibility [FILES, INTERFACES AND CHECKLIST LENSES]
+Inputs [DIFF PATH, PRE-CHECKS, TESTS, BENCHMARKS AND TRACES]
+Review the changed hunks and relevant callers. Apply the server style settings
+from Section 3 of this playbook.
 
-Inputs to inspect:
-1. Inspect the pre-generated per-shard `git diff -U5` file (`<= 80-120 KB`, `[SHARD_DIFF_PATH]`, or per-file `git -C "[REPO_PATH]" diff -U5 [BASE_REF]..[HEAD_REF] -- <file>`) plus narrow surrounding function windows around modified hunks so context stays `< 35-40%` with zero compaction (avoid reading whole large files).
-2. Review attached pre-check (`javap` boxing, pure-ASCII, API 26, test summary), benchmark (`BenchE1` / `IkHotPathBench` / `PerformanceAndLeakSoakTest`), and trace (`run_ref_spike_gate` / `run_etalon_check` / `run_cmu_sil_check` / `compare_live_vs_reference`) outputs.
+1. Use engineering_review/CHECKLIST.md. Assess each applicable item in the
+   assigned lenses (1-5) as PASS, N/A, ACCEPTED (trade-off + measured cost)
+   or FIX NEEDED. Cite file:line and measured evidence.
+2. Check whether the implementation and tests demonstrate the requested
+   outcome under the stated conditions. Flag missing evidence for applicable
+   claims and identify the check that would resolve each gap.
+   For signal changes, assess whether the team followed engineering_review/SIGNAL_DEBUG_PROTOCOL.md.
+   Use L5.1, L5.7, L5.10 and L5.11 to judge what reached the wearer and why.
+3. Check correctness and simplicity. Flag unnecessary state, wrappers,
+   duplicated solvers and substitute tests that bypass the real path.
+4. Inspect the three largest runtime latency and allocation outliers and three
+   largest tracking anomalies individually where applicable. Use the
+   measurements and raw motion to explain each cause and its impact.
+5. Check ASCII in changed files, permanent docs for scratch links, attribution,
+   verified citations, licensing (including NC/NC-ND), Android API 26,
+   Spotless and packaged Electron file:// assets where applicable.
 
-Required workflow:
-1. Audit every applicable question across assigned Lenses (1-5) of `CHECKLIST.md`, assigning one status per lens/item: `PASS`, `N/A`, `ACCEPTED (trade-off + measured cost)`, or `FIX NEEDED`.
-2. Check **structural simplicity and end-to-end honesty**: flag ugly shortcuts or over-engineering (mega-structs passed to unrelated helpers, bloated glue wrappers, unnecessary standalone solver clones, or toy smoke tests substituting for real end-to-end replay/rebuild verification), not only correctness bugs.
-3. Drill the Top-1 -> Top-2 -> Top-3 runtime latency/allocation outliers AND Top-1 -> Top-2 -> Top-3 continuous tracking spikes/anomalies individually using physical-data-first inspection (verify raw physical motion before/during/after any failure - HMD drop, joint angles, dropouts - before classifying solver bug vs broken data vs physical blind spot; treat recording segment labels as non-binding hints to spot-check against raw frames).
-4. Verify zero non-ASCII bytes in changed lines, zero temporary-scratch directory links in permanent docs, clean attribution with zero unverified external links/citations (and zero `NC`/`NC-ND` assets), and `:server:core` Android API 26 / Spotless / Electron `file://` compliance where touched.
-
-Return to `[PARENT_CONVERSATION_ID]` via `send_message` a concise report (keep parent context slim):
-- **Lens Status Table:** Assigned lens overall status + 1-line rationale each.
-- **Outlier Drill (Runtime + Tracking):** Top-1 / Top-2 / Top-3 classification and measured impact.
-- **Actionable Items ONLY:** List every `FIX NEEDED` and `ACCEPTED` item with `file:line`, checklist ID (e.g. `L3.2`), concrete defect/cost, and exact fix/guard needed. Omit passing boilerplate.
+Send the parent a concise report via send_message.
+- State what the evidence establishes about the objective and any gap.
+- Give a compact table of assigned lens statuses with one reason each.
+- Summarize the outlier findings and measured effects.
+- For each FIX NEEDED or ACCEPTED item give the checklist ID, file:line,
+  defect or trade-off, measured impact and necessary action. Identify any
+  measurement still missing.
 ```
 
----
+## 7. Maintain the review
 
-## 7. Living Maintenance Rule
+When a new failure mechanism, verification gap or proven optimization has wider relevance, refine an existing Checklist question or add one with its origin (`[commit_sha]` or `[capture_id]`). Preserve the reasoning and put the specific reproducer in a permanent unit, soak or continuous replay test. Promote useful local checks into JUnit or `--calib-eval` as appropriate.
 
-Whenever live testing, Spark verification, or code review catches a **genuinely new bug class, verification trap, or winning optimization trick**:
-
-1. Append **one crisp question bullet** (or refine an existing bullet) in `CHECKLIST.md` with its 1-tag origin (`[commit_sha]` or `[capture_id]`).
-2. Add a permanent **regression test** (unit, soak, or continuous replay gate) covering that exact failure mode so the check stays automated.
-3. Keep `CHECKLIST.md` around ~120-200 lines by merging overlapping bullets whenever new lessons are added.
-4. Keep `CHECKLIST.md` and `REVIEWER_PLAYBOOK.md` strictly pure ASCII (`0` bytes > 127) with plain hyphens `-`.
+Merge overlapping questions to keep the Checklist around 120-200 lines. Keep both review files in plain ASCII with ordinary hyphens.
