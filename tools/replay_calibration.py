@@ -10,7 +10,16 @@ from typing import NamedTuple
 
 import numpy as np
 
-from read_highrate_rec import HEADER_BYTES, REC_DTYPE
+from read_highrate_rec import (
+    HEADER_BYTES,
+    MAGIC_V1,
+    MAGIC_V2,
+    REC_DTYPE_V1,
+    REC_DTYPE_V2,
+    RECORD_BYTES_V1,
+    RECORD_BYTES_V2,
+    parse_slimebin_header,
+)
 
 
 class CalibrationContext(NamedTuple):
@@ -39,12 +48,20 @@ def _rows(p: Path, meta: dict) -> np.ndarray:
     if meta.get("finished") is not True or meta.get("binFile") != p.name:
         raise ValueError("Missing or unfinished capture")
     count = int(meta["framesWritten"])
-    if count < 1 or p.stat().st_size != HEADER_BYTES + count * REC_DTYPE.itemsize:
+    if count < 1:
         raise ValueError("Capture size mismatch")
     with p.open("rb") as f:
-        if f.read(8) != b"SLIMEHR1":
-            raise ValueError("Unsupported capture")
-    return np.memmap(p, REC_DTYPE, mode="r", offset=HEADER_BYTES)
+        hdr = f.read(HEADER_BYTES)
+    if hdr == MAGIC_V1.ljust(HEADER_BYTES, b"\0"):
+        rec_bytes, dtype = RECORD_BYTES_V1, REC_DTYPE_V1
+    elif hdr == MAGIC_V2.ljust(HEADER_BYTES, b"\0"):
+        rec_bytes, dtype = RECORD_BYTES_V2, REC_DTYPE_V2
+    else:
+        info = parse_slimebin_header(hdr)
+        rec_bytes, dtype = int(info["record_bytes"]), info["dtype"]
+    if p.stat().st_size != HEADER_BYTES + count * rec_bytes:
+        raise ValueError("Capture size mismatch")
+    return np.memmap(p, dtype, mode="r", offset=HEADER_BYTES, shape=(count,))
 
 
 @lru_cache(maxsize=128)

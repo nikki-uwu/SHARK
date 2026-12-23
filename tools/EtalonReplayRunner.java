@@ -115,9 +115,14 @@ import java.util.logging.Level;
  */
 public final class EtalonReplayRunner {
 
-    private static final String MAGIC = "SLIMEHR1";
+    private static final String MAGIC_V1 = "SLIMEHR1";
+    private static final String MAGIC_V2 = "SLIMEHR2";
     private static final int HEADER_BYTES = 32;
-    private static final int RECORD_BYTES = 776;
+    private static final int RECORD_BYTES_V1 = 776;
+    private static final int RECORD_BYTES_V2 = 884;
+    private static final int IMU_BYTES_V1 = 48;
+    private static final int IMU_BYTES_V2 = 52;
+    private static final int HR_FLAG_OPTICAL_OPENVR_BASE = 26;
     private static final String DUMP_MAGIC = "SLIMELV2";
     private static final int DUMP_VERSION = 2;
     private static final int DUMP_HEADER_BYTES = 32;
@@ -125,21 +130,117 @@ public final class EtalonReplayRunner {
     private static final int N_DUMP_BONES = 18;
     private static final int N_IMUS = 9;
 
-    // The runners compile independently. Keep this SLIMEHR1 input guard identical in both.
+    // The runners compile independently. Keep this SLIMEHR1/SLIMEHR2 layout and input guard identical in both.
+    private static final class RecordLayout {
+        static final RecordLayout V1 = new RecordLayout(false);
+        static final RecordLayout V2 = new RecordLayout(true);
+
+        final boolean isV2;
+        final int recordBytes;
+        final int nativeBase;
+        final int nativeStride;
+        final int nativeLinVelOff;
+        final int nativeAngVelOff;
+        final int nativeAgeOff;
+        final int imuBase;
+        final int imuStride;
+        final int imuAgeOff;
+        final int imuAccelAgeOff;
+        final int prePosOff;
+        final int postPosOff;
+        final int pipDeltasOff;
+        final int seqOff;
+        final int droppedOff;
+
+        private RecordLayout(boolean isV2) {
+            this.isV2 = isV2;
+            this.recordBytes = isV2 ? RECORD_BYTES_V2 : RECORD_BYTES_V1;
+            this.nativeBase = 24;
+            this.nativeStride = isV2 ? 56 : 32;
+            this.nativeLinVelOff = isV2 ? 28 : -1;
+            this.nativeAngVelOff = isV2 ? 40 : -1;
+            this.nativeAgeOff = isV2 ? 52 : 28;
+            this.imuBase = isV2 ? 192 : 120;
+            this.imuStride = isV2 ? IMU_BYTES_V2 : IMU_BYTES_V1;
+            this.imuAgeOff = 44;
+            this.imuAccelAgeOff = isV2 ? 48 : -1;
+            this.prePosOff = isV2 ? 660 : 552;
+            this.postPosOff = isV2 ? 744 : 636;
+            this.pipDeltasOff = isV2 ? 828 : 720;
+            this.seqOff = isV2 ? 876 : 768;
+            this.droppedOff = isV2 ? 880 : 772;
+        }
+
+        int nativeOff(int slot) {
+            return nativeBase + slot * nativeStride;
+        }
+
+        int imuOff(int slot) {
+            return imuBase + slot * imuStride;
+        }
+
+        static RecordLayout parseHeader(byte[] hdr) {
+            ByteBuffer hbb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN);
+            String magic = new String(hdr, 0, 8, StandardCharsets.US_ASCII);
+            int ver = hbb.getInt(8);
+            int recB = hbb.getInt(12);
+            int nNat = hbb.getInt(16);
+            int nImu = hbb.getInt(20);
+            int nOut = hbb.getInt(24);
+            if (nNat == 3 && nImu == 9 && nOut == 7) {
+                if (MAGIC_V1.equals(magic) && ver == 1 && recB == RECORD_BYTES_V1) {
+                    return V1;
+                }
+                if (MAGIC_V2.equals(magic) && ver == 2 && recB == RECORD_BYTES_V2) {
+                    return V2;
+                }
+            }
+            throw new IllegalArgumentException(String.format(
+                "Unsupported header magic=%s ver=%d rec=%d nat=%d imu=%d out=%d",
+                magic, ver, recB, nNat, nImu, nOut));
+        }
+
+        static RecordLayout readFromFile(Path path) throws IOException {
+            byte[] hdr = new byte[HEADER_BYTES];
+            try (RandomAccessFile raf = new RandomAccessFile(path.toFile(), "r")) {
+                long fileLen = raf.length();
+                if (fileLen < HEADER_BYTES) {
+                    throw new IllegalArgumentException("Invalid or empty .slimebin: " + path + " (bytes=" + fileLen + ")");
+                }
+                raf.readFully(hdr);
+                RecordLayout layout = parseHeader(hdr);
+                if (fileLen < HEADER_BYTES + layout.recordBytes) {
+                    throw new IllegalArgumentException("Invalid or empty .slimebin: " + path + " (bytes=" + fileLen + ")");
+                }
+                return layout;
+            }
+        }
+    }
+
     // Replace a rejected packet only in the working buffer. Preserve its predecessor's
     // receipt time, never borrowing an adjusted pose across a reset or disconnect.
     private static final class ImuPacketHistory {
-        private final byte[] last = new byte[N_IMUS * 48];
+        private final RecordLayout layout;
+        private final byte[] last;
         private final long[] timeNs = new long[N_IMUS];
         private int valid, reset;
+
+        ImuPacketHistory(RecordLayout layout) {
+            this.layout = layout;
+            this.last = new byte[N_IMUS * layout.imuStride];
+        }
 
         void accept(ByteBuffer frame, int base) {
             long now = frame.getLong(base);
             int flags = frame.getInt(base + 16), rc = frame.getInt(base + 20);
             if (rc != reset) valid = 0;
             reset = rc;
+            int stride = layout.imuStride;
+            int imuBase = base + layout.imuBase;
+            int ageOff = layout.imuAgeOff;
+            int accelAgeOff = layout.imuAccelAgeOff;
             for (int j = 0; j < N_IMUS; j++) {
-                int bit = 1 << (15 + j), slot = 48 * j, off = base + 120 + slot;
+                int bit = 1 << (15 + j), slot = stride * j, off = imuBase + slot;
                 if ((flags & bit) == 0) {
                     valid &= ~bit;
                     continue;
@@ -148,22 +249,30 @@ public final class EtalonReplayRunner {
                 double z = frame.getFloat(off + 8), w = frame.getFloat(off + 12);
                 double n2 = x * x + y * y + z * z + w * w;
                 if (n2 >= 0.81 && n2 <= 1.21) {
-                    System.arraycopy(frame.array(), off, last, slot, 48);
+                    System.arraycopy(frame.array(), off, last, slot, stride);
                     timeNs[j] = now;
                     valid |= bit;
                     continue;
                 }
                 flags &= ~(1 << (3 + j));
                 if ((valid & bit) != 0 && now >= timeNs[j]) {
-                    System.arraycopy(last, slot, frame.array(), off, 48);
-                    float age = frame.getFloat(off + 44);
-                    if (Float.isFinite(age) && age > -1f) frame.putFloat(off + 44, (float) (age + (now - timeNs[j]) * 1e-6));
+                    System.arraycopy(last, slot, frame.array(), off, stride);
+                    double dtMs = (now - timeNs[j]) * 1e-6;
+                    float age = frame.getFloat(off + ageOff);
+                    if (Float.isFinite(age) && age > -1f) frame.putFloat(off + ageOff, (float) (age + dtMs));
+                    if (accelAgeOff >= 0) {
+                        float accelAge = frame.getFloat(off + accelAgeOff);
+                        if (Float.isFinite(accelAge) && accelAge > -1f) {
+                            frame.putFloat(off + accelAgeOff, (float) (accelAge + dtMs));
+                        }
+                    }
                 } else {
                     flags &= ~bit;
-                    Arrays.fill(frame.array(), off, off + 48, (byte) 0);
+                    Arrays.fill(frame.array(), off, off + stride, (byte) 0);
                     frame.putFloat(off + 12, 1f);
                     frame.putFloat(off + 28, 1f);
-                    frame.putFloat(off + 44, -1f);
+                    frame.putFloat(off + ageOff, -1f);
+                    if (accelAgeOff >= 0) frame.putFloat(off + accelAgeOff, -1f);
                 }
                 frame.putInt(base + 16, flags);
             }
@@ -222,6 +331,8 @@ public final class EtalonReplayRunner {
     private static final MethodHandle MH_TRACKER_SET_ROT;
     private static final MethodHandle MH_TRACKER_SET_ACC;
     private static final VarHandle VH_TRACKER_LAST_TICK;
+    private static final VarHandle VH_TRACKER_LAST_ACCEL_TICK;
+    private static final VarHandle VH_TRACKER_LAST_ACCEL_WALL_TICK;
     private static final MethodHandle MH_SKEL_UPDATE_TRANSFORMS;
     private static final MethodHandle MH_SKEL_UPDATE_COMPUTED_TRACKERS;
     private static final MethodHandle MH_RESETS_SET_MOUNTING;
@@ -235,6 +346,8 @@ public final class EtalonReplayRunner {
             MH_TRACKER_SET_ROT = pub.unreflect(findByPrefix(Tracker.class, "setRotation-"));
             MH_TRACKER_SET_ACC = pub.unreflect(findByPrefix(Tracker.class, "setAcceleration-"));
             VH_TRACKER_LAST_TICK = privTracker.findVarHandle(Tracker.class, "lastDataTickNs", long.class);
+            VH_TRACKER_LAST_ACCEL_TICK = privTracker.findVarHandle(Tracker.class, "lastAccelTickNs", long.class);
+            VH_TRACKER_LAST_ACCEL_WALL_TICK = privTracker.findVarHandle(Tracker.class, "lastAccelTickWallNs", long.class);
 
             Method updTrans = HumanSkeleton.class.getDeclaredMethod("updateTransforms");
             updTrans.setAccessible(true);
@@ -361,6 +474,7 @@ public final class EtalonReplayRunner {
     }
 
     static final class PreScanResult {
+        RecordLayout layout;
         int nTotal;
         long t0Ns;
         long tLastNs;
@@ -985,13 +1099,12 @@ public final class EtalonReplayRunner {
         PreScanResult res = new PreScanResult();
         File file = path.toFile();
         long fileLen = file.length();
-        if (fileLen < HEADER_BYTES + RECORD_BYTES) {
+        if (fileLen < HEADER_BYTES) {
             throw new IllegalArgumentException("Invalid or empty .slimebin: " + path + " (bytes=" + fileLen + ")");
         }
 
         final int chunkFrames = 4096;
         byte[] hdr = new byte[HEADER_BYTES];
-        byte[] chunk = new byte[chunkFrames * RECORD_BYTES];
 
         final int lag = 3;
         final int lagBuf = lag + 1;
@@ -1012,35 +1125,33 @@ public final class EtalonReplayRunner {
         try (BufferedInputStream bis = new BufferedInputStream(new FileInputStream(file), 1 << 20)) {
             int rHdr = readFully(bis, hdr, 0, HEADER_BYTES);
             if (rHdr != HEADER_BYTES) throw new IOException("Short header");
-            ByteBuffer hbb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN);
-            String magic = new String(hdr, 0, 8, StandardCharsets.US_ASCII);
-            int ver = hbb.getInt(8);
-            int recB = hbb.getInt(12);
-            int nNat = hbb.getInt(16);
-            int nImu = hbb.getInt(20);
-            int nOut = hbb.getInt(24);
-            if (!MAGIC.equals(magic) || ver != 1 || recB != RECORD_BYTES || nNat != 3 || nImu != 9 || nOut != 7) {
-                throw new IllegalArgumentException(String.format(
-                    "Unsupported header magic=%s ver=%d rec=%d nat=%d imu=%d out=%d", magic, ver, recB, nNat, nImu, nOut));
+            RecordLayout hrLayout = RecordLayout.parseHeader(hdr);
+            int recBytes = hrLayout.recordBytes;
+            if (fileLen < HEADER_BYTES + recBytes) {
+                throw new IllegalArgumentException("Invalid or empty .slimebin: " + path + " (bytes=" + fileLen + ")");
             }
+            res.layout = hrLayout;
+            byte[] chunk = new byte[chunkFrames * recBytes];
 
             long payloadBytes = fileLen - HEADER_BYTES;
-            int nTotal = (int) (payloadBytes / RECORD_BYTES);
+            int nTotal = (int) (payloadBytes / recBytes);
             res.nTotal = nTotal;
 
-            ImuPacketHistory packets = new ImuPacketHistory();
+            int lHandPosOff = hrLayout.nativeOff(1);
+            int rHandPosOff = hrLayout.nativeOff(2);
+            ImuPacketHistory packets = new ImuPacketHistory(hrLayout);
             int fIdx = 0;
             float[] curAdjQ = new float[N_IMUS * 4];
 
             while (fIdx < nTotal) {
                 int batch = Math.min(chunkFrames, nTotal - fIdx);
-                int toRead = batch * RECORD_BYTES;
+                int toRead = batch * recBytes;
                 int got = readFully(bis, chunk, 0, toRead);
                 if (got != toRead) throw new IOException("Unexpected EOF at frame " + fIdx);
                 ByteBuffer bb = ByteBuffer.wrap(chunk, 0, toRead).order(ByteOrder.LITTLE_ENDIAN);
 
                 for (int b = 0; b < batch; b++, fIdx++) {
-                    int base = b * RECORD_BYTES;
+                    int base = b * recBytes;
                     packets.accept(bb, base);
                     long nano = bb.getLong(base);
                     if (fIdx == 0) res.t0Ns = nano;
@@ -1051,18 +1162,18 @@ public final class EtalonReplayRunner {
                         res.hasPauseFrames = true;
                     }
                     if (!res.anyLHandConn && (flags & (1 << 13)) != 0) {
-                        float lx = bb.getFloat(base + 56);
-                        float ly = bb.getFloat(base + 60);
-                        float lz = bb.getFloat(base + 64);
+                        float lx = bb.getFloat(base + lHandPosOff);
+                        float ly = bb.getFloat(base + lHandPosOff + 4);
+                        float lz = bb.getFloat(base + lHandPosOff + 8);
                         if (Float.isFinite(lx) && Float.isFinite(ly) && Float.isFinite(lz)
                             && (lx * lx + ly * ly + lz * lz) > 1e-8f) {
                             res.anyLHandConn = true;
                         }
                     }
                     if (!res.anyRHandConn && (flags & (1 << 14)) != 0) {
-                        float rx = bb.getFloat(base + 88);
-                        float ry = bb.getFloat(base + 92);
-                        float rz = bb.getFloat(base + 96);
+                        float rx = bb.getFloat(base + rHandPosOff);
+                        float ry = bb.getFloat(base + rHandPosOff + 4);
+                        float rz = bb.getFloat(base + rHandPosOff + 8);
                         if (Float.isFinite(rx) && Float.isFinite(ry) && Float.isFinite(rz)
                             && (rx * rx + ry * ry + rz * rz) > 1e-8f) {
                             res.anyRHandConn = true;
@@ -1107,7 +1218,7 @@ public final class EtalonReplayRunner {
                     int slotCur = segFrameCnt % lagBuf;
                     boolean needLagMat = (segFrameCnt % lag) == 0;
                     for (int j = 0; j < N_IMUS; j++) {
-                        int o = base + 120 + j * 48;
+                        int o = base + hrLayout.imuOff(j);
                         float qax = bb.getFloat(o + 16);
                         float qay = bb.getFloat(o + 20);
                         float qaz = bb.getFloat(o + 24);
@@ -1879,29 +1990,31 @@ public final class EtalonReplayRunner {
                 swapThread.start();
             }
 
+            final RecordLayout hrLayout = pre.layout;
+            final int recBytes = hrLayout.recordBytes;
             final int chunkFrames = 4096;
-            byte[] chunk = new byte[chunkFrames * RECORD_BYTES];
+            byte[] chunk = new byte[chunkFrames * recBytes];
             try (BufferedInputStream bis = new BufferedInputStream(new FileInputStream(slimebinPath.toFile()), 1 << 20)) {
                 byte[] skipHdr = new byte[HEADER_BYTES];
                 if (readFully(bis, skipHdr, 0, HEADER_BYTES) != HEADER_BYTES) {
                     throw new IOException("Short header in Pass 2");
                 }
 
-                ImuPacketHistory packets = new ImuPacketHistory();
+                ImuPacketHistory packets = new ImuPacketHistory(hrLayout);
                 int fIdx = 0;
                 while (fIdx < pre.nTotal) {
                     int batch = Math.min(chunkFrames, pre.nTotal - fIdx);
-                    int toRead = batch * RECORD_BYTES;
+                    int toRead = batch * recBytes;
                     if (readFully(bis, chunk, 0, toRead) != toRead) {
                         throw new IOException("Unexpected EOF in Pass 2 at frame " + fIdx);
                     }
                     ByteBuffer bb = ByteBuffer.wrap(chunk, 0, toRead).order(ByteOrder.LITTLE_ENDIAN);
 
                     for (int b = 0; b < batch; b++, fIdx++) {
-                        packets.accept(bb, b * RECORD_BYTES);
+                        packets.accept(bb, b * recBytes);
                         if (fIdx % stride != 0) continue;
                         if (causalBgWorker != null) causalBgWorker.await();
-                        int base = b * RECORD_BYTES;
+                        int base = b * recBytes;
                         replayedFrames++;
 
                         long nowNs = bb.getLong(base);
@@ -2196,9 +2309,10 @@ public final class EtalonReplayRunner {
                         }
 
                         // Native devices
-                        float hpx = bb.getFloat(base + 24), hpy = bb.getFloat(base + 28), hpz = bb.getFloat(base + 32);
-                        float hqx = bb.getFloat(base + 36), hqy = bb.getFloat(base + 40), hqz = bb.getFloat(base + 44), hqw = bb.getFloat(base + 48);
-                        float hAge = bb.getFloat(base + 52);
+                        int hOff = base + hrLayout.nativeOff(0);
+                        float hpx = bb.getFloat(hOff), hpy = bb.getFloat(hOff + 4), hpz = bb.getFloat(hOff + 8);
+                        float hqx = bb.getFloat(hOff + 12), hqy = bb.getFloat(hOff + 16), hqz = bb.getFloat(hOff + 20), hqw = bb.getFloat(hOff + 24);
+                        float hAge = bb.getFloat(hOff + hrLayout.nativeAgeOff);
                         if (hasAutomountWindows) {
                             hmdPos3[0] = hpx; hmdPos3[1] = hpy; hmdPos3[2] = hpz;
                             hmdRot4[0] = hqx; hmdRot4[1] = hqy; hmdRot4[2] = hqz; hmdRot4[3] = hqw;
@@ -2207,17 +2321,20 @@ public final class EtalonReplayRunner {
                         normQuatXyzwInto(hqx, hqy, hqz, hqw, qScratch);
                         float hnx = qScratch[0], hny = qScratch[1], hnz = qScratch[2], hnw = qScratch[3];
                         setTrackerPose(headTracker, hpx, hpy, hpz, hnw, hnx, hny, hnz, hmdConn, hAge, nowNs);
+                        if (hrLayout.isV2) setTrackerOptical(headTracker, bb, hOff, hrLayout, flags, 0);
                         double hmdAgeMs = hmdConn ? observedAgeMs(hAge) : 1e9;
 
                         boolean swapHasL = false;
                         float swapLhX = 0f, swapLhY = 0f, swapLhZ = 0f;
                         if (lHandTracker != null) {
                             boolean lc = (flags & (1 << 13)) != 0;
-                            float lpx = bb.getFloat(base + 56), lpy = bb.getFloat(base + 60), lpz = bb.getFloat(base + 64);
-                            float lAge = bb.getFloat(base + 84);
-                            normQuatXyzwInto(bb.getFloat(base + 68), bb.getFloat(base + 72), bb.getFloat(base + 76), bb.getFloat(base + 80), qScratch);
+                            int lOff = base + hrLayout.nativeOff(1);
+                            float lpx = bb.getFloat(lOff), lpy = bb.getFloat(lOff + 4), lpz = bb.getFloat(lOff + 8);
+                            float lAge = bb.getFloat(lOff + hrLayout.nativeAgeOff);
+                            normQuatXyzwInto(bb.getFloat(lOff + 12), bb.getFloat(lOff + 16), bb.getFloat(lOff + 20), bb.getFloat(lOff + 24), qScratch);
                             setTrackerPose(lHandTracker, lpx, lpy, lpz,
                                 qScratch[3], qScratch[0], qScratch[1], qScratch[2], lc, lAge, nowNs);
+                            if (hrLayout.isV2) setTrackerOptical(lHandTracker, bb, lOff, hrLayout, flags, 1);
                             if (lc) {
                                 swapHasL = true;
                                 swapLhX = lpx; swapLhY = lpy; swapLhZ = lpz;
@@ -2227,11 +2344,13 @@ public final class EtalonReplayRunner {
                         float swapRhX = 0f, swapRhY = 0f, swapRhZ = 0f;
                         if (rHandTracker != null) {
                             boolean rcHand = (flags & (1 << 14)) != 0;
-                            float rpx = bb.getFloat(base + 88), rpy = bb.getFloat(base + 92), rpz = bb.getFloat(base + 96);
-                            float rAge = bb.getFloat(base + 116);
-                            normQuatXyzwInto(bb.getFloat(base + 100), bb.getFloat(base + 104), bb.getFloat(base + 108), bb.getFloat(base + 112), qScratch);
+                            int rOff = base + hrLayout.nativeOff(2);
+                            float rpx = bb.getFloat(rOff), rpy = bb.getFloat(rOff + 4), rpz = bb.getFloat(rOff + 8);
+                            float rAge = bb.getFloat(rOff + hrLayout.nativeAgeOff);
+                            normQuatXyzwInto(bb.getFloat(rOff + 12), bb.getFloat(rOff + 16), bb.getFloat(rOff + 20), bb.getFloat(rOff + 24), qScratch);
                             setTrackerPose(rHandTracker, rpx, rpy, rpz,
                                 qScratch[3], qScratch[0], qScratch[1], qScratch[2], rcHand, rAge, nowNs);
+                            if (hrLayout.isV2) setTrackerOptical(rHandTracker, bb, rOff, hrLayout, flags, 2);
                             if (rcHand) {
                                 swapHasR = true;
                                 swapRhX = rpx; swapRhY = rpy; swapRhZ = rpz;
@@ -2244,11 +2363,12 @@ public final class EtalonReplayRunner {
                         int polFreshMask = 0;
                         final boolean polActive = polMon.getEnabled();
                         for (int j = 0; j < N_IMUS; j++) {
-                            int o = base + 120 + j * 48;
+                            int o = base + hrLayout.imuOff(j);
                             float qrx = bb.getFloat(o + 0), qry = bb.getFloat(o + 4), qrz = bb.getFloat(o + 8), qrw = bb.getFloat(o + 12);
                             float qax = bb.getFloat(o + 16), qay = bb.getFloat(o + 20), qaz = bb.getFloat(o + 24), qaw = bb.getFloat(o + 28);
                             float ax = bb.getFloat(o + 32), ay = bb.getFloat(o + 36), az = bb.getFloat(o + 40);
-                            float iAge = bb.getFloat(o + 44);
+                            float iAge = bb.getFloat(o + hrLayout.imuAgeOff);
+                            float iAccAge = hrLayout.isV2 ? bb.getFloat(o + hrLayout.imuAccelAgeOff) : Float.NaN;
                             boolean iConn = (flags & (1 << (15 + j))) != 0;
 
                             if (hasAutomountWindows) {
@@ -2281,9 +2401,11 @@ public final class EtalonReplayRunner {
 
                             boolean activeImu = !isSixTracker || (j != 1 && j != 7 && j != 8);
                             double ageVal = iConn ? observedAgeMs(iAge) : 1e9;
+                            double accAgeVal = hrLayout.isV2 ? (iConn ? observedAgeMs(iAccAge) : 1e9) : ageVal;
                             if (activeImu && iConn) {
                                 polConnMask |= (1 << j);
-                                if (qRawValid && aRawValid && ageVal <= IkDefaults.hardPacketAgeMs(imuSkel[j])) {
+                                double polLimit = IkDefaults.hardPacketAgeMs(imuSkel[j]);
+                                if (qRawValid && aRawValid && ageVal <= polLimit && accAgeVal <= polLimit) {
                                     polFreshMask |= (1 << j);
                                 }
                             }
@@ -2376,13 +2498,23 @@ public final class EtalonReplayRunner {
                             }
                             IkMath.INSTANCE.quatToMat3(anx, any, anz, anw, rAdj, j * 9);
 
-                            setImuTracker(imuSkel[j], anw, anx, any, anz,
-                                (float) awx, (float) awy, (float) awz, iConn, iAge, nowNs);
+                            if (hrLayout.isV2) {
+                                setImuTracker(imuSkel[j], anw, anx, any, anz,
+                                    (float) awx, (float) awy, (float) awz, iConn, iAge, iAccAge, nowNs);
+                            } else {
+                                setImuTracker(imuSkel[j], anw, anx, any, anz,
+                                    (float) awx, (float) awy, (float) awz, iConn, iAge, nowNs);
+                            }
                             if (imuSkel[j].getAccelPolarityOp() != polOp) imuSkel[j].setAccelPolarityOp(polOp);
                             if (imuSkel[j].getAccelPolarityTrusted() != polTrusted) imuSkel[j].setAccelPolarityTrusted(polTrusted);
 
-                            setImuTracker(imuRaw[j], rnw, rnx, rny, rnz,
-                                ax, ay, az, iConn, iAge, nowNs);
+                            if (hrLayout.isV2) {
+                                setImuTracker(imuRaw[j], rnw, rnx, rny, rnz,
+                                    ax, ay, az, iConn, iAge, iAccAge, nowNs);
+                            } else {
+                                setImuTracker(imuRaw[j], rnw, rnx, rny, rnz,
+                                    ax, ay, az, iConn, iAge, nowNs);
+                            }
                         }
 
                         if (isSixTracker) {
@@ -2491,7 +2623,7 @@ public final class EtalonReplayRunner {
                                         double cp = curCosPsi[j], sp = curSinPsi[j];
                                         double awxNew, awyNew, awzNew;
                                         if (newOp == 0) {
-                                            int oPol = base + 120 + j * 48;
+                                            int oPol = base + hrLayout.imuOff(j);
                                             double ax0 = (double) bb.getFloat(oPol + 32);
                                             double ay0 = (double) bb.getFloat(oPol + 36);
                                             double az0 = (double) bb.getFloat(oPol + 40);
@@ -2521,7 +2653,15 @@ public final class EtalonReplayRunner {
                                             aWorld[4] = awyNew;
                                             aWorld[5] = awzNew;
                                         }
-                                        MH_TRACKER_SET_ACC.invokeExact(imuSkel[j], (float) awxNew, (float) awyNew, (float) awzNew);
+                                        if (hrLayout.isV2) {
+                                            long savedAccTick = (long) VH_TRACKER_LAST_ACCEL_TICK.getVolatile(imuSkel[j]);
+                                            long savedAccWall = (long) VH_TRACKER_LAST_ACCEL_WALL_TICK.getVolatile(imuSkel[j]);
+                                            MH_TRACKER_SET_ACC.invokeExact(imuSkel[j], (float) awxNew, (float) awyNew, (float) awzNew);
+                                            VH_TRACKER_LAST_ACCEL_WALL_TICK.setVolatile(imuSkel[j], savedAccWall);
+                                            VH_TRACKER_LAST_ACCEL_TICK.setVolatile(imuSkel[j], savedAccTick);
+                                        } else {
+                                            MH_TRACKER_SET_ACC.invokeExact(imuSkel[j], (float) awxNew, (float) awyNew, (float) awzNew);
+                                        }
                                         frontEndBus.resetSlot(j);
                                         if (j == 0 && !sepWaist) {
                                             frontEndBus.resetSlot(1);
@@ -3852,14 +3992,16 @@ public final class EtalonReplayRunner {
         List<double[][]> rRawSamples = new ArrayList<>();
         List<double[][]> rAdjSamples = new ArrayList<>();
 
-        byte[] rec = new byte[RECORD_BYTES];
-        ImuPacketHistory packets = new ImuPacketHistory();
+        RecordLayout hrLayout = pre.layout;
+        int recBytes = hrLayout.recordBytes;
+        byte[] rec = new byte[recBytes];
+        ImuPacketHistory packets = new ImuPacketHistory(hrLayout);
         ByteBuffer bb = ByteBuffer.wrap(rec).order(ByteOrder.LITTLE_ENDIAN);
         try (RandomAccessFile raf = new RandomAccessFile(slimebinPath.toFile(), "r")) {
             int lo = 0, hi = pre.nTotal;
             while (lo < hi) {
                 int mid = (lo + hi) >>> 1;
-                raf.seek(HEADER_BYTES + (long) mid * RECORD_BYTES);
+                raf.seek(HEADER_BYTES + (long) mid * recBytes);
                 raf.readFully(rec, 0, 8);
                 double ts = (bb.getLong(0) - pre.t0Ns) * 1e-9;
                 if (ts < tLo) lo = mid + 1;
@@ -3867,7 +4009,7 @@ public final class EtalonReplayRunner {
             }
             double lastKept = -1e9;
             for (int f = lo; f < pre.nTotal; f++) {
-                raf.seek(HEADER_BYTES + (long) f * RECORD_BYTES);
+                raf.seek(HEADER_BYTES + (long) f * recBytes);
                 raf.readFully(rec);
                 packets.accept(bb, 0);
                 double ts = (bb.getLong(0) - pre.t0Ns) * 1e-9;
@@ -3879,7 +4021,7 @@ public final class EtalonReplayRunner {
                 double[][] rr = new double[N_IMUS][9];
                 double[][] ra = new double[N_IMUS][9];
                 for (int j = 0; j < N_IMUS; j++) {
-                    int o = 120 + j * 48;
+                    int o = hrLayout.imuOff(j);
                     quatToMat3Norm(bb.getFloat(o), bb.getFloat(o + 4), bb.getFloat(o + 8), bb.getFloat(o + 12), rr[j]);
                     quatToMat3Norm(bb.getFloat(o + 16), bb.getFloat(o + 20), bb.getFloat(o + 24), bb.getFloat(o + 28), ra[j]);
                 }
@@ -4366,6 +4508,26 @@ public final class EtalonReplayRunner {
         return prev > 0L && Math.abs(stamp - prev) <= toleranceNs ? prev : stamp;
     }
 
+    private static long accelReceiptNs(Tracker t, boolean connected, long nowNs, float accelAgeMs) {
+        if (!connected || observedAgeMs(accelAgeMs) >= 1e9) return 0L;
+        long stamp = nowNs - Math.round(accelAgeMs * 1_000_000.0);
+        long prev = (long) VH_TRACKER_LAST_ACCEL_TICK.getVolatile(t);
+        long toleranceNs = (long) Math.ceil(Math.ulp(accelAgeMs) * 1_000_000.0);
+        return prev > 0L && Math.abs(stamp - prev) <= toleranceNs ? prev : stamp;
+    }
+
+    private static void setTrackerOptical(
+        Tracker t, ByteBuffer bb, int natOff, RecordLayout hrLayout, int flags, int slot
+    ) {
+        if (!hrLayout.isV2) return;
+        boolean optOpenVr = (flags & (1 << (HR_FLAG_OPTICAL_OPENVR_BASE + slot))) != 0;
+        int lvOff = natOff + hrLayout.nativeLinVelOff;
+        int avOff = natOff + hrLayout.nativeAngVelOff;
+        t.setOpticalOpenVrActive(optOpenVr);
+        t.setRawOpticalLinearVelocity(bb.getFloat(lvOff), bb.getFloat(lvOff + 4), bb.getFloat(lvOff + 8));
+        t.setRawOpticalAngularVelocity(bb.getFloat(avOff), bb.getFloat(avOff + 4), bb.getFloat(avOff + 8));
+    }
+
     private static void setTrackerPose(
         Tracker t, float px, float py, float pz,
         float qw, float qx, float qy, float qz,
@@ -4390,6 +4552,17 @@ public final class EtalonReplayRunner {
         VH_TRACKER_LAST_TICK.setVolatile(t, tick);
     }
 
+    private static void setImuTracker(
+        Tracker t, float qw, float qx, float qy, float qz,
+        float ax, float ay, float az,
+        boolean connected, float ageMs, float accelAgeMs, long nowNs
+    ) throws Throwable {
+        long accTick = accelReceiptNs(t, connected, nowNs, accelAgeMs);
+        setImuTracker(t, qw, qx, qy, qz, ax, ay, az, connected, ageMs, nowNs);
+        VH_TRACKER_LAST_ACCEL_WALL_TICK.setVolatile(t, Long.MIN_VALUE);
+        VH_TRACKER_LAST_ACCEL_TICK.setVolatile(t, accTick);
+    }
+
     private static void setCalibImuTracker(
         Tracker t, float qw, float qx, float qy, float qz,
         float ax, float ay, float az,
@@ -4397,7 +4570,7 @@ public final class EtalonReplayRunner {
     ) throws Throwable {
         float alx = 0f, aly = 0f, alz = 0f;
         if (ax != 0f || ay != 0f || az != 0f) {
-            // SLIMEHR1 lin_acc is world-frame (q_raw * a_local); calib trackers have allowReset=true
+            // SLIMEHR1/SLIMEHR2 lin_acc is world-frame (q_raw * a_local); calib trackers have allowReset=true
             // so Tracker.getAcceleration() re-applies q_raw. Un-rotate by q_raw^-1 = (qw, -qx, -qy, -qz).
             double iw = qw, ix = -qx, iy = -qy, iz = -qz;
             double tx = 2.0 * (iy * az - iz * ay);
@@ -4408,6 +4581,17 @@ public final class EtalonReplayRunner {
             alz = (float) (az + iw * tz + (ix * ty - iy * tx));
         }
         setImuTracker(t, qw, qx, qy, qz, alx, aly, alz, connected, ageMs, nowNs);
+    }
+
+    private static void setCalibImuTracker(
+        Tracker t, float qw, float qx, float qy, float qz,
+        float ax, float ay, float az,
+        boolean connected, float ageMs, float accelAgeMs, long nowNs
+    ) throws Throwable {
+        long accTick = accelReceiptNs(t, connected, nowNs, accelAgeMs);
+        setCalibImuTracker(t, qw, qx, qy, qz, ax, ay, az, connected, ageMs, nowNs);
+        VH_TRACKER_LAST_ACCEL_WALL_TICK.setVolatile(t, Long.MIN_VALUE);
+        VH_TRACKER_LAST_ACCEL_TICK.setVolatile(t, accTick);
     }
 
     private static void fillHighConfSlew(HeadingActuator ah, boolean[] tmp7, boolean[] out9) {
@@ -5240,12 +5424,12 @@ public final class EtalonReplayRunner {
         long startNs;
         long endNs;
         int nTotal;
+        RecordLayout hrLayout = RecordLayout.readFromFile(slimebinPath);
+        int recBytes = hrLayout.recordBytes;
         byte[] tsBuf = new byte[8];
         ByteBuffer tsBb = ByteBuffer.wrap(tsBuf).order(ByteOrder.LITTLE_ENDIAN);
         try (RandomAccessFile raf = new RandomAccessFile(slimebinPath.toFile(), "r")) {
-            byte[] hdr = new byte[HEADER_BYTES];
-            raf.readFully(hdr);
-            nTotal = (int) ((raf.length() - HEADER_BYTES) / RECORD_BYTES);
+            nTotal = (int) ((raf.length() - HEADER_BYTES) / recBytes);
             raf.seek(HEADER_BYTES);
             raf.readFully(tsBuf);
             t0Ns = tsBb.getLong(0);
@@ -5257,7 +5441,7 @@ public final class EtalonReplayRunner {
         try (RandomAccessFile raf = new RandomAccessFile(slimebinPath.toFile(), "r")) {
             while (lo < hi) {
                 int mid = (lo + hi) >>> 1;
-                raf.seek(HEADER_BYTES + (long) mid * RECORD_BYTES);
+                raf.seek(HEADER_BYTES + (long) mid * recBytes);
                 raf.readFully(tsBuf);
                 if (tsBb.getLong(0) < startNs) lo = mid + 1;
                 else hi = mid;
@@ -5269,9 +5453,9 @@ public final class EtalonReplayRunner {
         float[] qScratch = new float[4];
         float[] qImuFlat = new float[N_IMUS * 4];
         final int chunkFrames = 2048;
-        byte[] chunk = new byte[chunkFrames * RECORD_BYTES];
+        byte[] chunk = new byte[chunkFrames * recBytes];
         try (BufferedInputStream bis = new BufferedInputStream(new FileInputStream(slimebinPath.toFile()), 1 << 20)) {
-            long toSkip = HEADER_BYTES + (long) lo * RECORD_BYTES;
+            long toSkip = HEADER_BYTES + (long) lo * recBytes;
             while (toSkip > 0L) {
                 long sk = bis.skip(toSkip);
                 if (sk <= 0L) {
@@ -5282,18 +5466,18 @@ public final class EtalonReplayRunner {
                 }
             }
 
-            ImuPacketHistory packets = new ImuPacketHistory();
+            ImuPacketHistory packets = new ImuPacketHistory(hrLayout);
             int fIdx = lo;
             boolean done = false;
             boolean curCalPause = false;
             while (fIdx < nTotal && !done) {
                 int batch = Math.min(chunkFrames, nTotal - fIdx);
-                int got = readFully(bis, chunk, 0, batch * RECORD_BYTES);
-                int nBat = got / RECORD_BYTES;
+                int got = readFully(bis, chunk, 0, batch * recBytes);
+                int nBat = got / recBytes;
                 if (nBat <= 0) break;
-                ByteBuffer bb = ByteBuffer.wrap(chunk, 0, nBat * RECORD_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+                ByteBuffer bb = ByteBuffer.wrap(chunk, 0, nBat * recBytes).order(ByteOrder.LITTLE_ENDIAN);
                 for (int b = 0; b < nBat; b++, fIdx++) {
-                    int base = b * RECORD_BYTES;
+                    int base = b * recBytes;
                     long nowNs = bb.getLong(base);
                     packets.accept(bb, base);
                     if (nowNs > endNs) {
@@ -5317,27 +5501,33 @@ public final class EtalonReplayRunner {
                         }
                     }
                     boolean hmdConn = (flags & (1 << 12)) != 0;
-                    float hpx = bb.getFloat(base + 24), hpy = bb.getFloat(base + 28), hpz = bb.getFloat(base + 32);
-                    normQuatXyzwInto(bb.getFloat(base + 36), bb.getFloat(base + 40), bb.getFloat(base + 44), bb.getFloat(base + 48), qScratch);
-                    setTrackerPose(rig.head, hpx, hpy, hpz, qScratch[3], qScratch[0], qScratch[1], qScratch[2], hmdConn, bb.getFloat(base + 52), nowNs);
+                    int hOff = base + hrLayout.nativeOff(0);
+                    float hpx = bb.getFloat(hOff), hpy = bb.getFloat(hOff + 4), hpz = bb.getFloat(hOff + 8);
+                    normQuatXyzwInto(bb.getFloat(hOff + 12), bb.getFloat(hOff + 16), bb.getFloat(hOff + 20), bb.getFloat(hOff + 24), qScratch);
+                    setTrackerPose(rig.head, hpx, hpy, hpz, qScratch[3], qScratch[0], qScratch[1], qScratch[2], hmdConn, bb.getFloat(hOff + hrLayout.nativeAgeOff), nowNs);
+                    if (hrLayout.isV2) setTrackerOptical(rig.head, bb, hOff, hrLayout, flags, 0);
                     double hr11 = 1.0 - 2.0 * (qScratch[0] * qScratch[0] + qScratch[2] * qScratch[2]);
 
                     if (rig.lHand != null) {
                         boolean lc = (flags & (1 << 13)) != 0;
-                        normQuatXyzwInto(bb.getFloat(base + 68), bb.getFloat(base + 72), bb.getFloat(base + 76), bb.getFloat(base + 80), qScratch);
-                        setTrackerPose(rig.lHand, bb.getFloat(base + 56), bb.getFloat(base + 60), bb.getFloat(base + 64),
-                            qScratch[3], qScratch[0], qScratch[1], qScratch[2], lc, bb.getFloat(base + 84), nowNs);
+                        int lOff = base + hrLayout.nativeOff(1);
+                        normQuatXyzwInto(bb.getFloat(lOff + 12), bb.getFloat(lOff + 16), bb.getFloat(lOff + 20), bb.getFloat(lOff + 24), qScratch);
+                        setTrackerPose(rig.lHand, bb.getFloat(lOff), bb.getFloat(lOff + 4), bb.getFloat(lOff + 8),
+                            qScratch[3], qScratch[0], qScratch[1], qScratch[2], lc, bb.getFloat(lOff + hrLayout.nativeAgeOff), nowNs);
+                        if (hrLayout.isV2) setTrackerOptical(rig.lHand, bb, lOff, hrLayout, flags, 1);
                     }
 
                     if (rig.rHand != null) {
                         boolean rcH = (flags & (1 << 14)) != 0;
-                        normQuatXyzwInto(bb.getFloat(base + 100), bb.getFloat(base + 104), bb.getFloat(base + 108), bb.getFloat(base + 112), qScratch);
-                        setTrackerPose(rig.rHand, bb.getFloat(base + 88), bb.getFloat(base + 92), bb.getFloat(base + 96),
-                            qScratch[3], qScratch[0], qScratch[1], qScratch[2], rcH, bb.getFloat(base + 116), nowNs);
+                        int rOff = base + hrLayout.nativeOff(2);
+                        normQuatXyzwInto(bb.getFloat(rOff + 12), bb.getFloat(rOff + 16), bb.getFloat(rOff + 20), bb.getFloat(rOff + 24), qScratch);
+                        setTrackerPose(rig.rHand, bb.getFloat(rOff), bb.getFloat(rOff + 4), bb.getFloat(rOff + 8),
+                            qScratch[3], qScratch[0], qScratch[1], qScratch[2], rcH, bb.getFloat(rOff + hrLayout.nativeAgeOff), nowNs);
+                        if (hrLayout.isV2) setTrackerOptical(rig.rHand, bb, rOff, hrLayout, flags, 2);
                     }
 
                     for (int j = 0; j < N_IMUS; j++) {
-                        int o = base + 120 + j * 48;
+                        int o = base + hrLayout.imuOff(j);
                         boolean ic = (flags & (1 << (15 + j))) != 0;
                         normQuatXyzwInto(bb.getFloat(o + 0), bb.getFloat(o + 4), bb.getFloat(o + 8), bb.getFloat(o + 12), qScratch);
                         int qiOff = j * 4;
@@ -5345,8 +5535,15 @@ public final class EtalonReplayRunner {
                         qImuFlat[qiOff + 1] = qScratch[1];
                         qImuFlat[qiOff + 2] = qScratch[2];
                         qImuFlat[qiOff + 3] = qScratch[3];
-                        setCalibImuTracker(rig.imus[j], qScratch[3], qScratch[0], qScratch[1], qScratch[2],
-                            bb.getFloat(o + 32), bb.getFloat(o + 36), bb.getFloat(o + 40), ic, bb.getFloat(o + 44), nowNs);
+                        if (hrLayout.isV2) {
+                            setCalibImuTracker(rig.imus[j], qScratch[3], qScratch[0], qScratch[1], qScratch[2],
+                                bb.getFloat(o + 32), bb.getFloat(o + 36), bb.getFloat(o + 40), ic,
+                                bb.getFloat(o + hrLayout.imuAgeOff), bb.getFloat(o + hrLayout.imuAccelAgeOff), nowNs);
+                        } else {
+                            setCalibImuTracker(rig.imus[j], qScratch[3], qScratch[0], qScratch[1], qScratch[2],
+                                bb.getFloat(o + 32), bb.getFloat(o + 36), bb.getFloat(o + 40), ic,
+                                bb.getFloat(o + hrLayout.imuAgeOff), nowNs);
+                        }
                     }
                     visitor.onFrame(nowNs, ts, hmdConn, hpy, hr11, qImuFlat);
                     fedFrames++;
@@ -5969,15 +6166,18 @@ public final class EtalonReplayRunner {
             Map<Integer, ResetRecord> rm = loadResetsJsonl(slimebinPath, om);
             PreScanResult pre = prescanSlimebin(slimebinPath, rm);
 
-            byte[] rec = new byte[RECORD_BYTES];
-            ImuPacketHistory packets = new ImuPacketHistory();
+            RecordLayout hrLayout = pre.layout;
+            int recBytes = hrLayout.recordBytes;
+            int hOff0 = hrLayout.nativeOff(0);
+            byte[] rec = new byte[recBytes];
+            ImuPacketHistory packets = new ImuPacketHistory(hrLayout);
             ByteBuffer bb = ByteBuffer.wrap(rec).order(ByteOrder.LITTLE_ENDIAN);
             float[] qSc = new float[4];
             boolean started = false;
             int fed = 0;
             try (RandomAccessFile raf = new RandomAccessFile(slimebinPath.toFile(), "r")) {
                 for (int f = 0; f < pre.nTotal; f++) {
-                    raf.seek(HEADER_BYTES + (long) f * RECORD_BYTES);
+                    raf.seek(HEADER_BYTES + (long) f * recBytes);
                     raf.readFully(rec);
                     packets.accept(bb, 0);
                     long nowNs = bb.getLong(0);
@@ -5990,15 +6190,23 @@ public final class EtalonReplayRunner {
                     }
                     int flags = bb.getInt(16);
                     boolean hmdConn = (flags & (1 << 12)) != 0;
-                    float hpx = bb.getFloat(24), hpy = bb.getFloat(28), hpz = bb.getFloat(32);
-                    normQuatXyzwInto(bb.getFloat(36), bb.getFloat(40), bb.getFloat(44), bb.getFloat(48), qSc);
-                    setTrackerPose(rig.head, hpx, hpy, hpz, qSc[3], qSc[0], qSc[1], qSc[2], hmdConn, bb.getFloat(52), nowNs);
+                    float hpx = bb.getFloat(hOff0), hpy = bb.getFloat(hOff0 + 4), hpz = bb.getFloat(hOff0 + 8);
+                    normQuatXyzwInto(bb.getFloat(hOff0 + 12), bb.getFloat(hOff0 + 16), bb.getFloat(hOff0 + 20), bb.getFloat(hOff0 + 24), qSc);
+                    setTrackerPose(rig.head, hpx, hpy, hpz, qSc[3], qSc[0], qSc[1], qSc[2], hmdConn, bb.getFloat(hOff0 + hrLayout.nativeAgeOff), nowNs);
+                    if (hrLayout.isV2) setTrackerOptical(rig.head, bb, hOff0, hrLayout, flags, 0);
                     for (int k = 0; k < N_IMUS; k++) {
-                        int o = 120 + k * 48;
+                        int o = hrLayout.imuOff(k);
                         boolean ic = (flags & (1 << (15 + k))) != 0;
                         normQuatXyzwInto(bb.getFloat(o + 0), bb.getFloat(o + 4), bb.getFloat(o + 8), bb.getFloat(o + 12), qSc);
-                        setCalibImuTracker(rig.imus[k], qSc[3], qSc[0], qSc[1], qSc[2],
-                            bb.getFloat(o + 32), bb.getFloat(o + 36), bb.getFloat(o + 40), ic, bb.getFloat(o + 44), nowNs);
+                        if (hrLayout.isV2) {
+                            setCalibImuTracker(rig.imus[k], qSc[3], qSc[0], qSc[1], qSc[2],
+                                bb.getFloat(o + 32), bb.getFloat(o + 36), bb.getFloat(o + 40), ic,
+                                bb.getFloat(o + hrLayout.imuAgeOff), bb.getFloat(o + hrLayout.imuAccelAgeOff), nowNs);
+                        } else {
+                            setCalibImuTracker(rig.imus[k], qSc[3], qSc[0], qSc[1], qSc[2],
+                                bb.getFloat(o + 32), bb.getFloat(o + 36), bb.getFloat(o + 40), ic,
+                                bb.getFloat(o + hrLayout.imuAgeOff), nowNs);
+                        }
                     }
                     cal.tickFromSkeleton(rig.skel, nowNs);
                     fed++;
@@ -6010,24 +6218,31 @@ public final class EtalonReplayRunner {
             double chestErrAt55Deg = Double.NaN;
             double maeDeg = Double.NaN;
             double maxDeg = Double.NaN;
-            packets = new ImuPacketHistory();
+            packets = new ImuPacketHistory(hrLayout);
             try (RandomAccessFile raf = new RandomAccessFile(slimebinPath.toFile(), "r")) {
                 for (int f = 0; f < pre.nTotal; f++) {
-                    raf.seek(HEADER_BYTES + (long) f * RECORD_BYTES);
+                    raf.seek(HEADER_BYTES + (long) f * recBytes);
                     raf.readFully(rec);
                     packets.accept(bb, 0);
                     long nowNs = bb.getLong(0);
                     double ts = (nowNs - pre.t0Ns) * 1e-9;
                     if (ts < 55.3) continue;
                     int flags = bb.getInt(16);
-                    normQuatXyzwInto(bb.getFloat(36), bb.getFloat(40), bb.getFloat(44), bb.getFloat(48), qSc);
+                    normQuatXyzwInto(bb.getFloat(hOff0 + 12), bb.getFloat(hOff0 + 16), bb.getFloat(hOff0 + 20), bb.getFloat(hOff0 + 24), qSc);
                     double hYaw = IkMath.INSTANCE.hmdYawRad(qSc[0], qSc[1], qSc[2], qSc[3]) * RAD_TO_DEG;
                     for (int k = 0; k < N_IMUS; k++) {
-                        int o = 120 + k * 48;
+                        int o = hrLayout.imuOff(k);
                         boolean ic = (flags & (1 << (15 + k))) != 0;
                         normQuatXyzwInto(bb.getFloat(o + 0), bb.getFloat(o + 4), bb.getFloat(o + 8), bb.getFloat(o + 12), qSc);
-                        setCalibImuTracker(rig.imus[k], qSc[3], qSc[0], qSc[1], qSc[2],
-                            bb.getFloat(o + 32), bb.getFloat(o + 36), bb.getFloat(o + 40), ic, bb.getFloat(o + 44), nowNs);
+                        if (hrLayout.isV2) {
+                            setCalibImuTracker(rig.imus[k], qSc[3], qSc[0], qSc[1], qSc[2],
+                                bb.getFloat(o + 32), bb.getFloat(o + 36), bb.getFloat(o + 40), ic,
+                                bb.getFloat(o + hrLayout.imuAgeOff), bb.getFloat(o + hrLayout.imuAccelAgeOff), nowNs);
+                        } else {
+                            setCalibImuTracker(rig.imus[k], qSc[3], qSc[0], qSc[1], qSc[2],
+                                bb.getFloat(o + 32), bb.getFloat(o + 36), bb.getFloat(o + 40), ic,
+                                bb.getFloat(o + hrLayout.imuAgeOff), nowNs);
+                        }
                     }
                     Quaternion qCh = rig.imus[2].getRotation();
                     double chYaw = IkMath.INSTANCE.hmdYawRad(qCh.getX(), qCh.getY(), qCh.getZ(), qCh.getW()) * RAD_TO_DEG;

@@ -25,7 +25,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from compare_live_vs_reference import load_live_pose_bin
-from read_highrate_rec import HEADER_BYTES, REC_DTYPE
+from read_highrate_rec import memmap_slimebin
 from replay_calibration import recorded_calibration
 from run_etalon_check import (
     DEFAULT_JAR, DEFAULT_RUNNER_JAVA, DEFAULT_SESSIONS_DIR, DEFAULT_SLIMEVR_DIR,
@@ -152,7 +152,7 @@ def main() -> None:
             subprocess.run(cmd, check=True, cwd=dest, stdout=subprocess.DEVNULL)
             status = json.loads(info.read_text("utf-8"))
             pose = load_live_pose_bin(dump, gate_mode=True)
-            raw = np.memmap(path, REC_DTYPE, mode="r", offset=HEADER_BYTES)
+            raw, _ = memmap_slimebin(path)
             require(status["jar_sha256"].lower() == digest and status["shark_enabled"]
                     and np.array_equal(pose["frame_idx"], np.arange(len(raw)))
                     and np.array_equal(pose["rc"], raw["reset_counter"])

@@ -19,6 +19,8 @@ from typing import Any, Sequence
 import numpy as np
 from numpy.lib import format as npfmt
 
+from read_highrate_rec import HEADER_BYTES, parse_slimebin_header
+
 SLIMEHR1_MAGIC = b"SLIMEHR1"
 SLIMEHR1_HEADER_BYTES = 32
 SLIMEHR1_RECORD_BYTES = 776
@@ -84,15 +86,22 @@ def slimebin_boundary_fingerprint(bin_path: Path) -> dict[str, Any] | None:
     """Read header + first/last frame `(n_frames, dur_s, rc, flags)` in 2 seeks."""
     try:
         size = int(bin_path.stat().st_size)
-        if size < SLIMEHR1_HEADER_BYTES + SLIMEHR1_RECORD_BYTES:
+        if size < HEADER_BYTES:
             return None
-        if (size - SLIMEHR1_HEADER_BYTES) % SLIMEHR1_RECORD_BYTES != 0:
-            return None
-        n_frames = (size - SLIMEHR1_HEADER_BYTES) // SLIMEHR1_RECORD_BYTES
         with bin_path.open("rb") as f:
-            hdr = f.read(SLIMEHR1_HEADER_BYTES)
-            if len(hdr) != SLIMEHR1_HEADER_BYTES or hdr[:8] != SLIMEHR1_MAGIC:
+            hdr = f.read(HEADER_BYTES)
+            if len(hdr) != HEADER_BYTES:
                 return None
+            try:
+                hdr_info = parse_slimebin_header(hdr)
+            except ValueError:
+                return None
+            rec_bytes = int(hdr_info["record_bytes"])
+            if size < HEADER_BYTES + rec_bytes:
+                return None
+            if (size - HEADER_BYTES) % rec_bytes != 0:
+                return None
+            n_frames = (size - HEADER_BYTES) // rec_bytes
             rec0 = f.read(24)
             if len(rec0) != 24:
                 return None
@@ -100,7 +109,7 @@ def slimebin_boundary_fingerprint(bin_path: Path) -> dict[str, Any] | None:
             if n_frames == 1:
                 nano1, flags1, rc1 = nano0, flags0, rc0
             else:
-                f.seek(SLIMEHR1_HEADER_BYTES + (n_frames - 1) * SLIMEHR1_RECORD_BYTES)
+                f.seek(HEADER_BYTES + (n_frames - 1) * rec_bytes)
                 rec1 = f.read(24)
                 if len(rec1) != 24:
                     return None

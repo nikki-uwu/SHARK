@@ -75,7 +75,11 @@ from ref_cache_lookup import (  # noqa: E402
     ref_meta_matches_input,
     resolve_existing_reference_cache_path,
 )
-from read_highrate_rec import HEADER_BYTES as SLIMEBIN_REC_HEADER_BYTES, REC_DTYPE as SLIMEBIN_REC_DTYPE  # noqa: E402
+from read_highrate_rec import (  # noqa: E402
+    HEADER_BYTES as SLIMEBIN_REC_HEADER_BYTES,
+    REC_DTYPE as SLIMEBIN_REC_DTYPE,
+    parse_slimebin_header,
+)
 from replay_calibration import recorded_calibration  # noqa: E402
 from continuous_curve_eval import build_equalize_seed_from_ref  # noqa: E402
 from plot_ref_seeded_divergence import (  # noqa: E402
@@ -298,6 +302,36 @@ DEFAULT_JDK_DIR = _default_jdk_dir()
 SLIMEBIN_MAGIC = b"SLIMEHR1"
 SLIMEBIN_HEADER_BYTES = 32
 SLIMEBIN_RECORD_BYTES = 776
+
+
+def _inspect_viewer_slimebin(slimebin_path: Path) -> dict[str, Any] | None:
+    """Inspect a SLIMEHR1/SLIMEHR2 header (allowing all-zero header in legacy synthetic tests)."""
+    try:
+        size = slimebin_path.stat().st_size
+        if size < SLIMEBIN_REC_HEADER_BYTES:
+            return None
+        with slimebin_path.open("rb") as f:
+            hdr = f.read(SLIMEBIN_REC_HEADER_BYTES)
+        if len(hdr) != SLIMEBIN_REC_HEADER_BYTES:
+            return None
+        if hdr == bytes(SLIMEBIN_REC_HEADER_BYTES):
+            rec_bytes = SLIMEBIN_REC_DTYPE.itemsize
+            return {
+                "format": "SLIMEHR1",
+                "version": 1,
+                "header_bytes": SLIMEBIN_REC_HEADER_BYTES,
+                "record_bytes": rec_bytes,
+                "dtype": SLIMEBIN_REC_DTYPE,
+                "n_frames": max(0, (size - SLIMEBIN_REC_HEADER_BYTES) // rec_bytes),
+                "file_size": int(size),
+            }
+        info = parse_slimebin_header(hdr)
+        rec_bytes = int(info["record_bytes"])
+        info["n_frames"] = max(0, (size - SLIMEBIN_REC_HEADER_BYTES) // rec_bytes)
+        info["file_size"] = int(size)
+        return info
+    except (OSError, ValueError):
+        return None
 BUNDLE_SCHEMA_VERSION = 10  # All avatars hide rejected raw PCB samples.
 EQUALIZE_SCHEMA_VERSION = 2
 DEFAULT_MAX_HZ = 30.0
@@ -1455,15 +1489,16 @@ def _detect_topology(slimebin_path: Path, meta_obj: dict[str, Any] | None) -> tu
     if slot_present is None:
         # Fallback: sample up to 16 evenly spaced frames from .slimebin flags (bits 15..23)
         try:
-            size = slimebin_path.stat().st_size
-            n_frames = max(0, (size - SLIMEBIN_HEADER_BYTES) // SLIMEBIN_RECORD_BYTES)
+            sb_info = _inspect_viewer_slimebin(slimebin_path)
+            n_frames = int(sb_info["n_frames"]) if sb_info is not None else 0
+            rec_bytes = int(sb_info["record_bytes"]) if sb_info is not None else SLIMEBIN_RECORD_BYTES
             if n_frames > 0:
                 acc = 0
                 n_samp = min(16, n_frames)
                 with slimebin_path.open("rb") as f:
                     for i in range(n_samp):
                         fi = int(round(i * (n_frames - 1) / max(1, n_samp - 1))) if n_samp > 1 else 0
-                        f.seek(SLIMEBIN_HEADER_BYTES + fi * SLIMEBIN_RECORD_BYTES + 16)
+                        f.seek(SLIMEBIN_REC_HEADER_BYTES + fi * rec_bytes + 16)
                         raw_u = f.read(4)
                         if len(raw_u) == 4:
                             acc |= struct.unpack("<I", raw_u)[0]
@@ -1967,23 +2002,24 @@ def _quick_scan_slimebin(
     stem = slimebin_path.stem
     norm_rec = stem if source_info["legacy_unprefixed"] else f"{src_id}/{stem}"
     cache_key = stem if source_info["legacy_unprefixed"] else f"{src_id}__{stem}"
-    size = slimebin_path.stat().st_size
-    n_frames = max(0, (size - SLIMEBIN_HEADER_BYTES) // SLIMEBIN_RECORD_BYTES)
+    sb_info = _inspect_viewer_slimebin(slimebin_path)
+    size = int(sb_info["file_size"]) if sb_info is not None else slimebin_path.stat().st_size
+    n_frames = int(sb_info["n_frames"]) if sb_info is not None else 0
+    rec_bytes = int(sb_info["record_bytes"]) if sb_info is not None else SLIMEBIN_RECORD_BYTES
     t0_ns = 0
     t1_ns = 0
     duration_s = 0.0
     hz = 0.0
-    if size >= SLIMEBIN_HEADER_BYTES + SLIMEBIN_RECORD_BYTES:
+    if sb_info is not None and n_frames >= 1:
         with slimebin_path.open("rb") as f:
-            hdr = f.read(SLIMEBIN_HEADER_BYTES)
-            if hdr[:8] == SLIMEBIN_MAGIC:
-                t0_ns = struct.unpack("<q", f.read(8))[0]
-                if n_frames > 1:
-                    f.seek(SLIMEBIN_HEADER_BYTES + (n_frames - 1) * SLIMEBIN_RECORD_BYTES)
-                    t1_ns = struct.unpack("<q", f.read(8))[0]
-                    duration_s = max(0.0, (t1_ns - t0_ns) * 1e-9)
-                    if duration_s > 0.0:
-                        hz = (n_frames - 1) / duration_s
+            f.seek(SLIMEBIN_REC_HEADER_BYTES)
+            t0_ns = struct.unpack("<q", f.read(8))[0]
+            if n_frames > 1:
+                f.seek(SLIMEBIN_REC_HEADER_BYTES + (n_frames - 1) * rec_bytes)
+                t1_ns = struct.unpack("<q", f.read(8))[0]
+                duration_s = max(0.0, (t1_ns - t0_ns) * 1e-9)
+                if duration_s > 0.0:
+                    hz = (n_frames - 1) / duration_s
     resets = _parse_resets_jsonl(slimebin_path, t0_ns)
     meta_obj = _read_companion_meta_json(slimebin_path)
     slot_present, topology, replay_layout, mode_6t = _detect_topology(slimebin_path, meta_obj)
@@ -2486,11 +2522,8 @@ def _load_live_pose_bin_for_viewer_online(
     """Single-open memmap loader for Viewer SHARK bundles: 30 Hz bones/u_hat + light 50 Hz gate columns."""
     p, magic, ver, has_v2, n_frames, layout, stride, dtype = _parse_live_pose_bin_header(dump_path)
     idx = np.asarray(live_idx, dtype=np.int64)
-    has_slimebin = bool(
-        slimebin_path is not None
-        and slimebin_path.is_file()
-        and (slimebin_path.stat().st_size - SLIMEBIN_REC_HEADER_BYTES) >= SLIMEBIN_REC_DTYPE.itemsize
-    )
+    sb_info_check = _inspect_viewer_slimebin(slimebin_path) if (slimebin_path is not None and slimebin_path.is_file()) else None
+    has_slimebin = bool(sb_info_check is not None and int(sb_info_check["n_frames"]) >= 1)
     grid_live = _compute_learning_gate_grid_indices(
         n_frames,
         float(t_s_full[0]) if n_frames > 0 else 0.0,
@@ -2779,13 +2812,13 @@ def _compute_online_learning_gates(
     # Load pre-heading kinematics from .slimebin via memmap (fallback to live bone quats if unavailable)
     use_slimebin = False
     if slimebin_path is not None and slimebin_path.is_file():
-        sz = slimebin_path.stat().st_size
-        n_sb = max(0, (sz - SLIMEBIN_REC_HEADER_BYTES) // SLIMEBIN_REC_DTYPE.itemsize)
-        if n_sb > 0:
+        sb_info = _inspect_viewer_slimebin(slimebin_path)
+        n_sb = int(sb_info["n_frames"]) if sb_info is not None else 0
+        if sb_info is not None and n_sb > 0:
             sb_idx = np.clip(live_f_g, 0, n_sb - 1)
             mm = np.memmap(
                 slimebin_path,
-                dtype=SLIMEBIN_REC_DTYPE,
+                dtype=sb_info["dtype"],
                 mode="r",
                 offset=SLIMEBIN_REC_HEADER_BYTES,
                 shape=(n_sb,),
@@ -3248,10 +3281,11 @@ def _pcb_norm(q: np.ndarray) -> np.ndarray:
 def _recorded_pcb_quats(path: Path, frame_indices: np.ndarray) -> np.ndarray:
     """Raw PCB attitude in room coordinates. Zero means no usable recorded orientation."""
     out = np.zeros((len(frame_indices), 9, 4), dtype=np.float32)
-    count = (path.stat().st_size - SLIMEBIN_REC_HEADER_BYTES) // SLIMEBIN_REC_DTYPE.itemsize
-    if count <= 0 or len(frame_indices) == 0:
+    sb_info = _inspect_viewer_slimebin(path)
+    count = int(sb_info["n_frames"]) if sb_info is not None else 0
+    if sb_info is None or count <= 0 or len(frame_indices) == 0:
         return out
-    rec = np.memmap(path, SLIMEBIN_REC_DTYPE, mode="r", offset=SLIMEBIN_REC_HEADER_BYTES, shape=(count,))
+    rec = np.memmap(path, sb_info["dtype"], mode="r", offset=SLIMEBIN_REC_HEADER_BYTES, shape=(count,))
     rc = rec["reset_counter"]
     bounds = np.r_[0, np.flatnonzero(rc[1:] != rc[:-1]) + 1, count]
     for start, end in zip(bounds[:-1], bounds[1:]):
@@ -3259,7 +3293,7 @@ def _recorded_pcb_quats(path: Path, frame_indices: np.ndarray) -> np.ndarray:
         if hi <= lo:
             continue
         ii = frame_indices[lo:hi]
-        # SLIMEHR1 stores raw and adjusted quaternions, but not getWorldHeadingFix().
+        # SLIMEHR1/SLIMEHR2 store raw and adjusted quaternions, but not getWorldHeadingFix().
         # Fit its room yaw per reset epoch, allowing the separate local mount to vary by tracker.
         sample = np.linspace(start, end - 1, min(512, end - start), dtype=np.int64)
         raw, adj = rec["imu"]["raw_rot"][sample], rec["imu"]["adj_rot"][sample]
@@ -3303,10 +3337,11 @@ def _pcb_in_gauge(
     fallback: np.ndarray | None = None, override_rc: int | None = None,
 ) -> np.ndarray:
     """Use the exact reference or Equalize world gauge, including transferred mounts."""
-    count = (path.stat().st_size - SLIMEBIN_REC_HEADER_BYTES) // SLIMEBIN_REC_DTYPE.itemsize
-    if count <= 0 or len(frame_indices) == 0:
+    sb_info = _inspect_viewer_slimebin(path)
+    count = int(sb_info["n_frames"]) if sb_info is not None else 0
+    if sb_info is None or count <= 0 or len(frame_indices) == 0:
         return np.zeros((len(frame_indices), 9, 4), dtype=np.float32)
-    rec = np.memmap(path, SLIMEBIN_REC_DTYPE, mode="r", offset=SLIMEBIN_REC_HEADER_BYTES, shape=(count,))
+    rec = np.memmap(path, sb_info["dtype"], mode="r", offset=SLIMEBIN_REC_HEADER_BYTES, shape=(count,))
     raw = rec["imu"]["raw_rot"][frame_indices]
     mask = (rec["flags"][frame_indices, None] & (1 << np.arange(15, 24))) != 0
     norm = _pcb_norm(raw)
@@ -3620,18 +3655,15 @@ def _extract_hands_from_slimebin(slimebin_path: Path, frame_indices: np.ndarray)
     hands[:, :, 6] = 1.0
     if n == 0:
         return hands
-    try:
-        size = slimebin_path.stat().st_size
-        n_rec = max(0, (size - SLIMEBIN_REC_HEADER_BYTES) // SLIMEBIN_REC_DTYPE.itemsize)
-    except OSError:
-        return hands
-    if n_rec <= 0:
+    sb_info = _inspect_viewer_slimebin(slimebin_path)
+    n_rec = int(sb_info["n_frames"]) if sb_info is not None else 0
+    if sb_info is None or n_rec <= 0:
         return hands
     mm = None
     try:
         mm = np.memmap(
             slimebin_path,
-            dtype=SLIMEBIN_REC_DTYPE,
+            dtype=sb_info["dtype"],
             mode="r",
             offset=SLIMEBIN_REC_HEADER_BYTES,
             shape=(n_rec,),

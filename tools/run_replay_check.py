@@ -43,10 +43,8 @@ if str(TOOLS_DIR) not in sys.path:
 from read_highrate_rec import (  # noqa: E402
     HEADER_BYTES,
     IMU_NAMES,
-    MAGIC,
     NATIVE_NAMES,
-    REC_DTYPE,
-    RECORD_BYTES,
+    parse_slimebin_header,
 )
 
 CORE_REPLAY_SUITES = [
@@ -131,16 +129,16 @@ def analyze_slimebin(bin_path: Path, chunk_records: int = 65536) -> dict[str, An
 
     with bin_path.open("rb") as f:
         hdr = f.read(HEADER_BYTES)
-        magic, ver, rec_bytes, n_nat, n_imu, n_out, _ = struct.unpack_from("<8s6i", hdr, 0)
-        if magic != MAGIC:
-            raise ValueError(f"Invalid magic {magic!r} in {bin_path}")
-        if ver != 1 or rec_bytes != RECORD_BYTES or n_nat != 3 or n_imu != 9 or n_out != 7:
-            raise ValueError(
-                f"Unsupported header in {bin_path}: ver={ver}, rec_bytes={rec_bytes}, nat={n_nat}, imu={n_imu}, out={n_out}"
-            )
+        try:
+            hdr_info = parse_slimebin_header(hdr)
+        except ValueError as exc:
+            raise ValueError(f"{exc} in {bin_path}") from exc
+        rec_bytes = int(hdr_info["record_bytes"])
+        rec_dtype = hdr_info["dtype"]
+        is_v2 = int(hdr_info["version"]) >= 2
         payload_bytes = fsize - HEADER_BYTES
-        n_frames = payload_bytes // RECORD_BYTES
-        trailing_bytes = payload_bytes % RECORD_BYTES
+        n_frames = payload_bytes // rec_bytes
+        trailing_bytes = payload_bytes % rec_bytes
         if n_frames == 0:
             raise ValueError(f"Recording contains 0 records: {bin_path}")
 
@@ -159,6 +157,7 @@ def analyze_slimebin(bin_path: Path, chunk_records: int = 65536) -> dict[str, An
         dropped_max = 0
         pause_frames = 0
         rigid_pip_frames = 0
+        optical_openvr_frames = np.zeros(3, dtype=np.int64)
 
         update_hits = np.zeros(12, dtype=np.int64)
         age_gt50_hits = np.zeros(12, dtype=np.int64)
@@ -185,8 +184,8 @@ def analyze_slimebin(bin_path: Path, chunk_records: int = 65536) -> dict[str, An
 
         for c0 in range(0, n_frames, chunk_records):
             cnt = min(chunk_records, n_frames - c0)
-            raw = f.read(cnt * RECORD_BYTES)
-            arr = np.frombuffer(raw, dtype=REC_DTYPE)
+            raw = f.read(cnt * rec_bytes)
+            arr = np.frombuffer(raw, dtype=rec_dtype)
 
             nt = arr["nano_time"].astype(np.int64)
             if t0_nano is None:
@@ -212,6 +211,8 @@ def analyze_slimebin(bin_path: Path, chunk_records: int = 65536) -> dict[str, An
             fl = arr["flags"]
             rigid_pip_frames += int(np.sum((fl >> 24) & 1))
             pause_frames += int(np.sum((fl >> 25) & 1))
+            for k_opt in range(3):
+                optical_openvr_frames[k_opt] += int(np.sum((fl >> (26 + k_opt)) & 1))
 
             nat_age = arr["native"]["age_ms"]
             imu_age = arr["imu"]["age_ms"]
@@ -365,7 +366,7 @@ def analyze_slimebin(bin_path: Path, chunk_records: int = 65536) -> dict[str, An
         }
         for c0 in range(0, n_frames, chunk_records):
             cnt = min(chunk_records, n_frames - c0)
-            arr = np.frombuffer(f.read(cnt * RECORD_BYTES), dtype=REC_DTYPE)
+            arr = np.frombuffer(f.read(cnt * rec_bytes), dtype=rec_dtype)
             r11 = _quat_y_up_component(arr["imu"]["adj_rot"].astype(np.float64))
             hy = arr["native"]["pos"][:, 0, 1].astype(np.float64)
             c_dict = _classify_posture_chunk(r11, hy, y_stand_m)
@@ -410,6 +411,9 @@ def analyze_slimebin(bin_path: Path, chunk_records: int = 65536) -> dict[str, An
     return {
         "file": str(bin_path),
         "name": bin_path.name,
+        "format": str(hdr_info["format"]),
+        "version": int(hdr_info["version"]),
+        "record_bytes": rec_bytes,
         "size_mb": round(fsize / (1024.0 * 1024.0), 2),
         "trailing_bytes": int(trailing_bytes),
         "n_frames": int(n_frames),
@@ -429,6 +433,11 @@ def analyze_slimebin(bin_path: Path, chunk_records: int = 65536) -> dict[str, An
         "dropped_frames": int(dropped_max),
         "rigid_pip_active_pct": round(100.0 * rigid_pip_frames / n_frames, 2),
         "pause_tracking_pct": round(100.0 * pause_frames / n_frames, 2),
+        "optical_openvr_active_pct": (
+            {NATIVE_NAMES[i]: round(100.0 * float(optical_openvr_frames[i]) / n_frames, 2) for i in range(3)}
+            if is_v2
+            else None
+        ),
         "meta": {
             "present": meta is not None,
             "server_version": meta.get("serverVersion") if meta else None,
@@ -471,9 +480,10 @@ def format_report(rep: dict[str, Any]) -> str:
     pos = rep["posture_pct"]
     hmd = rep["hmd_glitches"]
 
+    fmt_tag = f" [{rep['format']} v{rep['version']}, {rep['record_bytes']}B]" if "format" in rep else ""
     lines = [
         f"==============================================================================",
-        f"SlimeVR Replay Check: {rep['name']} ({rep['size_mb']:.2f} MB)",
+        f"SlimeVR Replay Check: {rep['name']} ({rep['size_mb']:.2f} MB){fmt_tag}",
         f"==============================================================================",
         (
             f"Frames     : {rep['n_frames']:,d} | dur={rep['duration_s']:.2f}s ({rep['duration_min']:.2f}m) "

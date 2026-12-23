@@ -39,12 +39,17 @@ from typing import Any
 import numpy as np
 from numpy.lib import format as npfmt
 
+from read_highrate_rec import (
+    HEADER_BYTES,
+    RECORD_BYTES_V1,
+    RECORD_BYTES_V2,
+    parse_slimebin_header,
+)
 from ref_cache_lookup import compute_input_content_sig
 
 MAGIC = b"SLIMEHR1"
 FORMAT_VERSION = 1
-HEADER_BYTES = 32
-RECORD_BYTES = 776
+RECORD_BYTES = RECORD_BYTES_V1
 N_NATIVE = 3
 N_IMU = 9
 N_OUT_JOINTS = 7
@@ -95,17 +100,26 @@ NON_PER_FRAME_REF_KEYS = frozenset({
     "bone_expected_lens",
 })
 
-# Minimal structured dtype matching the leading 24 bytes and trailing 8 bytes of a 776 B SLIMEHR1 record.
-_SCAN_RECORD_DTYPE = np.dtype([
-    ("nano_time", "<i8"),
-    ("wall_ms", "<i8"),
-    ("flags", "<u4"),
-    ("reset_counter", "<i4"),
-    ("_body", "V744"),
-    ("seq_num", "<i4"),
-    ("dropped_frames", "<i4"),
-])
-assert _SCAN_RECORD_DTYPE.itemsize == RECORD_BYTES
+# Minimal structured dtypes matching leading 24 B and trailing 8 B of SLIMEHR1 (776 B) / SLIMEHR2 (884 B).
+def _make_scan_dtype(rec_bytes: int) -> np.dtype[Any]:
+    return np.dtype([
+        ("nano_time", "<i8"),
+        ("wall_ms", "<i8"),
+        ("flags", "<u4"),
+        ("reset_counter", "<i4"),
+        ("_body", f"V{rec_bytes - 32}"),
+        ("seq_num", "<i4"),
+        ("dropped_frames", "<i4"),
+    ])
+
+
+_SCAN_RECORD_DTYPE = _make_scan_dtype(RECORD_BYTES_V1)
+_SCAN_RECORD_DTYPE_BY_SIZE: dict[int, np.dtype[Any]] = {
+    RECORD_BYTES_V1: _SCAN_RECORD_DTYPE,
+    RECORD_BYTES_V2: _make_scan_dtype(RECORD_BYTES_V2),
+}
+assert _SCAN_RECORD_DTYPE_BY_SIZE[RECORD_BYTES_V1].itemsize == RECORD_BYTES_V1
+assert _SCAN_RECORD_DTYPE_BY_SIZE[RECORD_BYTES_V2].itemsize == RECORD_BYTES_V2
 
 
 # ---------------------------------------------------------------------------
@@ -295,52 +309,46 @@ def _finite_float_list(arr: np.ndarray, default: float = 0.0) -> list[float]:
 
 
 # ---------------------------------------------------------------------------
-# Streaming SLIMEHR1 Reader & Writer
+# Streaming SLIMEHR1 / SLIMEHR2 Reader & Writer
 # ---------------------------------------------------------------------------
 
-def _validate_slimebin_header(header: bytes, path: Path) -> None:
+def _validate_slimebin_header(header: bytes, path: Path) -> dict[str, Any]:
     if len(header) != HEADER_BYTES:
-        raise ValueError(f"Short SLIMEHR1 header ({len(header)} B): {path}")
-    magic, ver, rec_bytes, n_nat, n_imu, n_out, _ = struct.unpack_from("<8s6i", header, 0)
-    if magic != MAGIC:
-        raise ValueError(f"Invalid magic {magic!r} (expected {MAGIC!r}): {path}")
-    if (
-        ver != FORMAT_VERSION
-        or rec_bytes != RECORD_BYTES
-        or n_nat != N_NATIVE
-        or n_imu != N_IMU
-        or n_out != N_OUT_JOINTS
-    ):
-        raise ValueError(
-            f"Unsupported SLIMEHR1 header in {path}: "
-            f"ver={ver}, rec_bytes={rec_bytes}, nat={n_nat}, imu={n_imu}, out={n_out}"
-        )
+        raise ValueError(f"Short slimebin header ({len(header)} B): {path}")
+    try:
+        return parse_slimebin_header(header)
+    except ValueError as exc:
+        raise ValueError(f"{exc}: {path}") from exc
 
 
 def scan_slimebin_index(bin_path: Path, chunk_frames: int = 65536) -> dict[str, Any]:
     """Stream-scan `.slimebin` header, `nano_time`, and `reset_counter` in low RAM."""
     st = bin_path.stat()
-    if st.st_size < HEADER_BYTES + RECORD_BYTES:
+    if st.st_size < HEADER_BYTES:
         raise ValueError(f"Recording too short ({st.st_size} B): {bin_path}")
-
-    n_frames = (st.st_size - HEADER_BYTES) // RECORD_BYTES
-    trailing_bytes = (st.st_size - HEADER_BYTES) % RECORD_BYTES
-
-    nano_time = np.empty(n_frames, dtype=np.int64)
-    flags = np.empty(n_frames, dtype=np.uint32)
-    reset_counter = np.empty(n_frames, dtype=np.int32)
 
     with bin_path.open("rb") as f:
         header = f.read(HEADER_BYTES)
-        _validate_slimebin_header(header, bin_path)
+        hdr_info = _validate_slimebin_header(header, bin_path)
+        rec_bytes = int(hdr_info["record_bytes"])
+        if st.st_size < HEADER_BYTES + rec_bytes:
+            raise ValueError(f"Recording too short ({st.st_size} B): {bin_path}")
+
+        scan_dtype = _SCAN_RECORD_DTYPE_BY_SIZE[rec_bytes]
+        n_frames = (st.st_size - HEADER_BYTES) // rec_bytes
+        trailing_bytes = (st.st_size - HEADER_BYTES) % rec_bytes
+
+        nano_time = np.empty(n_frames, dtype=np.int64)
+        flags = np.empty(n_frames, dtype=np.uint32)
+        reset_counter = np.empty(n_frames, dtype=np.int32)
 
         pos = 0
         while pos < n_frames:
             cnt = min(chunk_frames, n_frames - pos)
-            raw = f.read(cnt * RECORD_BYTES)
-            if len(raw) != cnt * RECORD_BYTES:
+            raw = f.read(cnt * rec_bytes)
+            if len(raw) != cnt * rec_bytes:
                 raise IOError(f"Unexpected EOF reading {bin_path} at frame {pos}")
-            arr = np.frombuffer(raw, dtype=_SCAN_RECORD_DTYPE)
+            arr = np.frombuffer(raw, dtype=scan_dtype)
             nano_time[pos : pos + cnt] = arr["nano_time"]
             flags[pos : pos + cnt] = arr["flags"]
             reset_counter[pos : pos + cnt] = arr["reset_counter"]
@@ -348,6 +356,9 @@ def scan_slimebin_index(bin_path: Path, chunk_frames: int = 65536) -> dict[str, 
 
     return {
         "header": header,
+        "format": hdr_info["format"],
+        "version": int(hdr_info["version"]),
+        "record_bytes": rec_bytes,
         "n_frames": int(n_frames),
         "trailing_bytes": int(trailing_bytes),
         "file_size": int(st.st_size),
@@ -372,6 +383,9 @@ def stream_write_slimebin_slice(
     if src_path.resolve() == dst_path.resolve():
         raise ValueError(f"Refusing to overwrite input file: {src_path}")
 
+    hdr_info = _validate_slimebin_header(header, src_path)
+    rec_bytes = int(hdr_info["record_bytes"])
+
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dst_path.with_suffix(f".tmp_{os.getpid()}.slimebin")
     hasher = hashlib.sha256()
@@ -388,11 +402,11 @@ def stream_write_slimebin_slice(
             fout.write(header)
             hasher.update(header)
 
-            fin.seek(HEADER_BYTES + f_start * RECORD_BYTES)
+            fin.seek(HEADER_BYTES + f_start * rec_bytes)
             rem = n_slice
             while rem > 0:
                 cnt = min(chunk_frames, rem)
-                nbytes = cnt * RECORD_BYTES
+                nbytes = cnt * rec_bytes
                 buf = fin.read(nbytes)
                 if len(buf) != nbytes:
                     raise IOError(
@@ -400,11 +414,11 @@ def stream_write_slimebin_slice(
                     )
                 if written == 0:
                     first_nano, first_wall = struct.unpack_from("<qq", buf, 0)
-                    first_dropped = struct.unpack_from("<i", buf, RECORD_BYTES - 4)[0]
+                    first_dropped = struct.unpack_from("<i", buf, rec_bytes - 4)[0]
                 if rem == cnt:
-                    last_off = (cnt - 1) * RECORD_BYTES
+                    last_off = (cnt - 1) * rec_bytes
                     last_nano = struct.unpack_from("<q", buf, last_off)[0]
-                    last_dropped = struct.unpack_from("<i", buf, last_off + RECORD_BYTES - 4)[0]
+                    last_dropped = struct.unpack_from("<i", buf, last_off + rec_bytes - 4)[0]
 
                 fout.write(buf)
                 hasher.update(buf)
@@ -537,7 +551,16 @@ def _input_signature(bin_path: Path) -> dict[str, Any]:
     }
 
 
-def _default_meta_skeleton() -> dict[str, Any]:
+def _default_meta_skeleton(header_info: dict[str, Any] | None = None) -> dict[str, Any]:
+    if header_info is not None:
+        return {
+            "format": str(header_info["format"]),
+            "version": int(header_info["version"]),
+            "headerBytes": int(header_info["header_bytes"]),
+            "recordBytes": int(header_info["record_bytes"]),
+            "serverVersion": "unknown",
+            "minEmitIntervalMs": 5.0,
+        }
     return {
         "format": "SLIMEHR1",
         "version": FORMAT_VERSION,
@@ -1200,7 +1223,7 @@ def slice_recording(
     orig_meta: dict[str, Any] = (
         json.loads(src_meta_path.read_text(encoding="utf-8"))
         if src_meta_path.is_file()
-        else _default_meta_skeleton()
+        else _default_meta_skeleton(idx_data)
     )
     orig_resets = load_companion_resets(src_bin)
 
@@ -1286,6 +1309,10 @@ def slice_recording(
                     else 0.0
                 )
                 slice_dropped = max(0, int(bin_info["last_dropped"] - bin_info["first_dropped"]))
+                slice_meta["format"] = str(idx_data["format"])
+                slice_meta["version"] = int(idx_data["version"])
+                slice_meta["headerBytes"] = HEADER_BYTES
+                slice_meta["recordBytes"] = int(idx_data["record_bytes"])
                 slice_meta["binFile"] = slice_bin_path.name
                 slice_meta["resetsFile"] = slice_resets_path.name
                 slice_meta["startWallMs"] = int(bin_info["first_wall_ms"])
@@ -1388,7 +1415,7 @@ def slice_recording(
 def _build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description=(
-            "Stream-slice a SLIMEHR1 .slimebin recording (+ .meta.json, _resets.jsonl, "
+            "Stream-slice a SLIMEHR1/SLIMEHR2 .slimebin recording (+ .meta.json, _resets.jsonl, "
             "and optional unbroken .ref.npz) using Nikki's 10 min / <= 15 min tail rule."
         )
     )
