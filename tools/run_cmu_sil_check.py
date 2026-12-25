@@ -950,9 +950,8 @@ def _rss_mb() -> float:
         return -1.0
 
 
-RESERVE_RAM_GB = 10.0
-RESERVE_RAM_MAX_SPEED_GB = 8.0
-RESERVE_VRAM_GB = 6.0
+RESERVE_RAM_GB = 5.0
+RESERVE_VRAM_GB = 3.0
 ESTIMATED_RAM_PER_WORKER_GB = 1.0
 
 
@@ -1039,16 +1038,10 @@ def compute_safe_worker_cap(
     n_tasks: int = 1,
     max_speed: bool = False,
 ) -> tuple[int, str]:
-    """Resolve worker count via CPU + RAM + VRAM scaling; RAM/VRAM caps apply in all modes.
+    """Wait for one worker to fit, then apply memory, CPU and requested limits.
 
-    Safe default (max_speed=False):
-      - CPU: max(1, cpus - 4) on Windows SMT, >= 2 cores free on Linux/Spark (no taskset double-subtract).
-      - RAM: capped to keep >= 10.0 GB physical RAM free.
-      - VRAM: capped when < 6.0 GB GPU VRAM remains free on Windows.
-    Max-speed (max_speed=True):
-      - CPU: leaves >= 1 physical core free (max(1, cpus - 2) on Windows SMT, >= 2 on Linux/Spark).
-      - RAM: still capped to keep >= 8.0 GB physical RAM free.
-      - VRAM: still capped when < 6.0 GB GPU VRAM remains free on Windows.
+    Max speed changes only the Windows CPU cap. Spark keeps two cores free.
+    Unified-memory systems may not report a separate VRAM figure.
     """
     n_tasks_eff = max(1, int(n_tasks))
     logical_cpus = os.cpu_count() or 1
@@ -1068,12 +1061,6 @@ def compute_safe_worker_cap(
         need_reserve = max(0, 2 - already_reserved)
         cpu_cap = max(1, effective_cpus - need_reserve)
 
-    free_gb, total_gb = get_memory_gb()
-    ram_text = f"free_ram={free_gb:.1f}/{total_gb:.1f} GB" if free_gb is not None else "free_ram=unknown"
-    free_vram_gb = _probe_free_vram_gb() if os.name == "nt" else None
-    vram_text = f", free_vram={free_vram_gb:.1f} GB" if free_vram_gb is not None else ""
-    eff_reserve_ram = max(8.0, RESERVE_RAM_MAX_SPEED_GB) if max_speed else max(10.0, RESERVE_RAM_GB)
-
     if requested is not None:
         workers = max(1, min(int(requested), cpu_cap, n_tasks_eff))
         mode_tag = f"override(requested={int(requested)})"
@@ -1081,21 +1068,22 @@ def compute_safe_worker_cap(
         workers = min(cpu_cap, n_tasks_eff)
         mode_tag = "max-speed" if max_speed else "safe"
 
-    ram_note = ""
-    if free_gb is not None:
-        usable_ram_gb = max(0.0, float(free_gb) - eff_reserve_ram)
-        ram_cap = max(1, int(usable_ram_gb // ESTIMATED_RAM_PER_WORKER_GB))
-        workers = max(1, min(workers, ram_cap))
-        ram_note = f", reserve={eff_reserve_ram:.1f}GB, ram_cap={ram_cap}"
+    while True:
+        free_gb, total_gb = get_memory_gb()
+        free_vram_gb = _probe_free_vram_gb()
+        if free_gb is not None and (free_vram_gb is None or free_vram_gb >= RESERVE_VRAM_GB):
+            ram_cap = int((free_gb - RESERVE_RAM_GB) // ESTIMATED_RAM_PER_WORKER_GB)
+            if ram_cap >= 1:
+                break
+        time.sleep(5)
 
-    vram_note = ""
-    if free_vram_gb is not None and free_vram_gb < RESERVE_VRAM_GB:
-        workers = 1
-        vram_note = f", vram_cap=1(<{RESERVE_VRAM_GB:.1f}GB)"
-
-    workers = max(1, min(workers, n_tasks_eff))
-    note = f"mode={mode_tag}, cpu_cap={cpu_cap}/{effective_cpus}, {ram_text}{ram_note}{vram_text}{vram_note}"
-    return workers, note
+    ram_text = f"free_ram={free_gb:.1f} GB" if total_gb is None else f"free_ram={free_gb:.1f}/{total_gb:.1f} GB"
+    vram_text = f", free_vram={free_vram_gb:.1f} GB" if free_vram_gb is not None else ""
+    note = (
+        f"mode={mode_tag}, cpu_cap={cpu_cap}/{effective_cpus}, {ram_text}, "
+        f"reserve={RESERVE_RAM_GB:.1f}GB, ram_cap={ram_cap}{vram_text}"
+    )
+    return min(workers, ram_cap), note
 
 
 # ---------------------------------------------------------------------------
@@ -1581,17 +1569,14 @@ def main() -> None:
         type=int,
         default=None,
         help=(
-            "Explicit worker ceiling (still bounded by CPU/RAM/VRAM guardrails: "
-            ">= 1 physical core free on Windows / >= 2 on Linux/Spark, >= 10.0 GB RAM free default / >= 8.0 GB --max-speed, >= 6.0 GB VRAM free)."
+            "Explicit worker ceiling. Wait until a worker fits with "
+            f"{RESERVE_RAM_GB:g} GB RAM and {RESERVE_VRAM_GB:g} GB reported VRAM left free."
         ),
     )
     parser.add_argument(
         "--max-speed",
         action="store_true",
-        help=(
-            "Use higher Windows CPU cap (effective_cpus-2, >= 1 physical core free; >= 2 cores free on Linux/Spark) "
-            "while still enforcing >= 8.0 GB RAM free and >= 6.0 GB VRAM free."
-        ),
+        help="Use the higher Windows CPU cap (one physical core free). Linux/Spark keeps two cores free.",
     )
     parser.add_argument(
         "--json-out",

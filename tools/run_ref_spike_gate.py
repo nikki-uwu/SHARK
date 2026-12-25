@@ -267,10 +267,9 @@ _SHORT_MAP_CAUSE: dict[str, int] = {
 }
 _BONE_NAME_TO_IDX: dict[str, int] = {b: i for i, b in enumerate(BONE_NAMES)}
 
-# Cross-platform resource guardrail defaults (enforced in both default and --max-speed modes).
-# Strictly keep >= 10.0 GB RAM free on default (>= 8.0 GB on --max-speed) and >= 6.0 GB VRAM free.
-RESERVE_RAM_GB = 10.0
-RESERVE_VRAM_GB = 10.0
+# Memory reserves apply in both CPU modes.
+RESERVE_RAM_GB = 5.0
+RESERVE_VRAM_GB = 3.0
 DEFAULT_PER_WORKER_RAM_GB = {
     "cache": 5.0,
     "scan": 4.0,
@@ -413,25 +412,16 @@ def compute_safe_worker_cap(
     reserve_vram_gb: float = RESERVE_VRAM_GB,
     resources: dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Compute safe parallel worker count respecting CPU, RAM, and GPU VRAM headroom.
+    """Return a capacity snapshot. Zero means no worker fits at present.
 
-    When `max_speed` is False (default):
-      - CPU: leaves >= 2 physical cores free (`max(1, effective_cpus - 4)` on Windows SMT,
-        strictly `>= 2` physical cores free on Linux/Spark without double-subtracting taskset).
-      - RAM: reserves >= max(10.0, reserve_ram_gb) GB free and caps workers from peak RAM estimates.
-      - VRAM: if `nvidia-smi` reports numeric free VRAM, reserves >= max(6.0, reserve_vram_gb) GB free.
-
-    When `max_speed` is True:
-      - CPU: still leaves >= 1 physical core free (`max(1, effective_cpus - 2)` on Windows SMT,
-        strictly `>= 2` cores free on Linux/Spark without double-subtracting taskset).
-      - RAM: ALWAYS enforces >= max(8.0, reserve_ram_gb) GB free (never bypassed).
-      - VRAM: ALWAYS enforces >= 6.0 GB free VRAM (never bypassed).
+    Max speed changes only the Windows CPU cap. Spark keeps two cores free.
+    Apply the same memory floors to both modes and honor larger caller reserves.
     """
     res = resources if resources is not None else get_system_resources()
     os_name = str(res.get("os_name", os.name))
     logical_cpus = max(1, int(res.get("logical_cpus") or 1))
     effective_cpus = max(1, int(res.get("effective_cpus") or logical_cpus))
-    n_tasks_eff = max(1, int(n_tasks))
+    n_tasks_eff = max(0, int(n_tasks))
 
     if os_name == "nt":
         cpu_cap = max(1, effective_cpus - 2) if max_speed else max(1, effective_cpus - 4)
@@ -441,12 +431,8 @@ def compute_safe_worker_cap(
         need_reserve = max(0, 2 - already_reserved)
         cpu_cap = max(1, effective_cpus - need_reserve)
 
-    eff_reserve_ram = max(8.0, float(reserve_ram_gb)) if max_speed else max(10.0, float(reserve_ram_gb))
-    eff_reserve_vram = (
-        6.0
-        if (max_speed and float(reserve_vram_gb) == RESERVE_VRAM_GB)
-        else max(6.0, float(reserve_vram_gb))
-    )
+    eff_reserve_ram = max(RESERVE_RAM_GB, float(reserve_ram_gb))
+    eff_reserve_vram = max(RESERVE_VRAM_GB, float(reserve_vram_gb))
 
     target = cpu_cap if requested is None else max(1, int(requested))
     workers = min(target, cpu_cap, n_tasks_eff)
@@ -457,7 +443,7 @@ def compute_safe_worker_cap(
     total_vram_gb = res.get("total_vram_gb")
 
     usable_ram_gb: float | None = None
-    ram_cap: int | None = None
+    ram_cap = 0
     usable_vram_gb: float | None = None
     vram_cap: int | None = None
 
@@ -466,37 +452,30 @@ def compute_safe_worker_cap(
 
     if avail_ram_gb is not None:
         usable_ram_gb = max(0.0, float(avail_ram_gb) - eff_reserve_ram)
-        if per_worker_ram_gb is None and bin_sizes_mb:
-            top_sizes = sorted((float(x) for x in bin_sizes_mb), reverse=True)
-            best_w = 1
-            for cand_w in range(workers, 0, -1):
-                active_sizes = top_sizes[: min(cand_w, len(top_sizes))]
-                peak_sum = sum(_estimate_worker_peak_ram_gb(phase, mb) for mb in active_sizes)
-                if peak_sum <= usable_ram_gb:
-                    best_w = cand_w
+        if workers and per_worker_ram_gb is None and bin_sizes_mb:
+            # The largest recordings can overlap. Budget for their combined peak.
+            peaks = [_estimate_worker_peak_ram_gb(phase, mb) for mb in sorted(bin_sizes_mb, reverse=True)[:workers]]
+            peak_sum = 0.0
+            for peak in peaks:
+                if peak_sum + peak > usable_ram_gb:
                     break
-            ram_cap = best_w
-            est_ram_per_worker = round(
-                sum(_estimate_worker_peak_ram_gb(phase, mb) for mb in top_sizes[:best_w])
-                / max(1, min(best_w, len(top_sizes))),
-                2,
-            )
+                peak_sum += peak
+                ram_cap += 1
+            est_ram_per_worker = peak_sum / ram_cap if ram_cap else peaks[0]
         else:
-            ram_cap = max(1, int(usable_ram_gb // max(0.25, est_ram_per_worker)))
-        workers = min(workers, ram_cap)
+            ram_cap = int(usable_ram_gb // max(0.25, est_ram_per_worker))
+    workers = min(workers, ram_cap)
 
     if avail_vram_gb is not None:
         usable_vram_gb = max(0.0, float(avail_vram_gb) - eff_reserve_vram)
         if per_worker_vram_gb > 0.0:
-            vram_cap = max(1, int(usable_vram_gb // float(per_worker_vram_gb)))
+            vram_cap = int(usable_vram_gb // float(per_worker_vram_gb))
         elif float(avail_vram_gb) < eff_reserve_vram:
-            # Protect interactive GPU workloads/games when < eff_reserve_vram remains free.
-            vram_cap = 1
+            vram_cap = 0
         else:
             vram_cap = cpu_cap
         workers = min(workers, vram_cap)
 
-    workers = max(1, min(workers, n_tasks_eff))
     info = {
         "os_name": os_name,
         "logical_cpus": logical_cpus,
@@ -3628,7 +3607,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--max-speed",
         action="store_true",
-        help="Use higher CPU cap while still keeping >= 1 physical core free (>= 2 on Linux/Spark), >= 8.0 GB RAM free, and >= 6.0 GB VRAM free.",
+        help=(
+            "Use the higher Windows CPU cap. Wait until a worker fits with "
+            f"{RESERVE_RAM_GB:g} GB RAM and {RESERVE_VRAM_GB:g} GB reported VRAM left free."
+        ),
     )
     ap.add_argument("--top-k", type=int, default=12, help="Top-K anomaly windows retained per recording.")
     ap.add_argument("--cache-only", action="store_true", help="Pre-cache and verify .ref.npz files only.")
@@ -3773,28 +3755,21 @@ def main(argv: list[str] | None = None) -> int:
     cur_hash = compute_ref_algo_hash()
 
     t_wall0 = time.perf_counter()
-    n_cache_workers, cache_res_info = compute_safe_worker_cap(
-        requested=args.workers,
-        n_tasks=len(rec_paths_work),
-        phase="cache",
-        max_speed=bool(args.max_speed),
-        bin_sizes_mb=bin_sizes_mb,
-    )
-    ram_s = (
-        f"ram={cache_res_info['avail_ram_gb']:.1f}/{cache_res_info['total_ram_gb']:.1f}GB"
-        if cache_res_info["avail_ram_gb"] is not None
-        else "ram=unknown"
-    )
-    vram_s = (
-        f"vram={cache_res_info['avail_vram_gb']:.1f}/{cache_res_info['total_vram_gb']:.1f}GB"
-        if cache_res_info["avail_vram_gb"] is not None
-        else "vram=n/a"
-    )
+
+    def _wait_for_workers(phase: str, sizes_mb: list[float]) -> tuple[int, dict[str, Any]]:
+        # Check each actual pool independently, including Normal and Eq0.
+        while True:
+            workers, info = compute_safe_worker_cap(
+                requested=args.workers, n_tasks=len(sizes_mb), phase=phase,
+                max_speed=bool(args.max_speed), bin_sizes_mb=sizes_mb,
+            )
+            if workers > 0 or not sizes_mb:
+                return workers, info
+            time.sleep(5)
+
     print(
         f"[RefSpikeGate] Mode={mode_name} | Recordings={len(rec_paths)} | "
-        f"ref_algo_hash={cur_hash[:12]} | cache_workers={n_cache_workers} "
-        f"(cpu_cap={cache_res_info['cpu_cap']}/{cache_res_info['effective_cpus']}, "
-        f"{ram_s}, {vram_s}, max_speed={args.max_speed})"
+        f"ref_algo_hash={cur_hash[:12]} | max_speed={args.max_speed}"
     )
 
     # Phase 1: Pre-cache & verify all .ref.npz files (warm header/selective fast-path; cold rebuilds keep max_tasks_per_child=1)
@@ -3861,8 +3836,13 @@ def main(argv: list[str] | None = None) -> int:
         else None
     )
 
+    size_by_path = {str(p): size for p, size in zip(rec_paths_work, bin_sizes_mb)}
+    if not verify_tasks and not cold_tasks:
+        # Cached headers need no pool, even when no new worker would fit.
+        _, cache_res_info = _wait_for_workers("cache", [])
+
     if verify_tasks:
-        n_ver_w = max(1, min(n_cache_workers, len(verify_tasks)))
+        n_ver_w, cache_res_info = _wait_for_workers("cache", [size_by_path[t[0]] for t in verify_tasks])
         ex = ProcessPoolExecutor(
             max_workers=n_ver_w,
             max_tasks_per_child=1,
@@ -3909,7 +3889,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if cold_tasks:
-        n_cold_w = max(1, min(n_cache_workers, len(cold_tasks)))
+        n_cold_w, cache_res_info = _wait_for_workers("cache", [size_by_path[t[0]] for t in cold_tasks])
         ex = ProcessPoolExecutor(
             max_workers=n_cold_w,
             max_tasks_per_child=1,
@@ -4144,13 +4124,6 @@ def main(argv: list[str] | None = None) -> int:
             DEFAULT_REF_SEEDED_CLASS_CACHE,
             javac_path,
         )
-    n_scan_workers, scan_res_info = compute_safe_worker_cap(
-        requested=args.workers,
-        n_tasks=len(rec_paths_work),
-        phase="scan",
-        max_speed=bool(args.max_speed),
-        bin_sizes_mb=bin_sizes_mb,
-    )
     phase2_pin_cpus = usable_pin_cpus
 
     clip_items = [
@@ -4158,29 +4131,30 @@ def main(argv: list[str] | None = None) -> int:
         for p in rec_paths_work
     ]
 
-    topo_desc = ""
-    if topo["asymmetric"]:
-        plan = build_spark_partitioned_plan(
-            clip_items,
-            big_cpus=topo["big_cpus"],
-            little_cpus=topo["little_cpus"],
-            max_workers=n_scan_workers,
-            long_frame_thresh=LONG_CLIP_FRAME_THRESH,
-        )
-        topo_desc = (
-            f" | spark_lpt=big({plan['big_workers']}w/{len(plan['big_cpus'])}c,"
-            f"{len(plan['big_items'])}clips)+lit({plan['lit_workers']}w/{len(plan['little_cpus'])}c,"
-            f"{len(plan['lit_items'])}clips)[free>={topo['free_cores_total']}]"
-        )
-    else:
-        plan = None
-
     engine_src_desc = f"engine=java jar={jar_path}"
 
     slimevr_git = git_info(DEFAULT_SLIMEVR_DIR)
     ik_repo_git = git_info(PROJ_ROOT)
 
     def _run_phase2_for_mode(replay_mode: str) -> dict[str, Any]:
+        n_scan_workers, scan_res_info = _wait_for_workers("scan", bin_sizes_mb)
+        topo_desc = ""
+        if topo["asymmetric"]:
+            plan = build_spark_partitioned_plan(
+                clip_items,
+                big_cpus=topo["big_cpus"],
+                little_cpus=topo["little_cpus"],
+                max_workers=n_scan_workers,
+                long_frame_thresh=LONG_CLIP_FRAME_THRESH,
+            )
+            topo_desc = (
+                f" | spark_lpt=big({plan['big_workers']}w/{len(plan['big_cpus'])}c,"
+                f"{len(plan['big_items'])}clips)+lit({plan['lit_workers']}w/{len(plan['little_cpus'])}c,"
+                f"{len(plan['lit_items'])}clips)[free>={topo['free_cores_total']}]"
+            )
+        else:
+            plan = None
+
         print(
             f"[RefSpikeGate] Phase 2 Live-vs-Reference Scan (mode={replay_mode}): layout={args.layout}T stride={args.stride} "
             f"workers={n_scan_workers} (ram_cap={scan_res_info['ram_cap']}, "
@@ -4459,6 +4433,7 @@ def main(argv: list[str] | None = None) -> int:
             "struct_ok": struct_ok,
             "gate_clean": gate_clean,
             "summary": summary_dict,
+            "scan_res_info": scan_res_info,
             "corpus_kpis": corpus_kpis,
             "scan_results": scan_results,
             "diff_report": diff_report,
@@ -4488,7 +4463,7 @@ def main(argv: list[str] | None = None) -> int:
             "ik_repo_git": ik_repo_git,
             "resource_guardrails": {
                 "cache": cache_res_info,
-                "scan": scan_res_info,
+                "scan": prim["scan_res_info"],
             },
             "summary": prim["summary"],
             "corpus_kpis": prim["corpus_kpis"],

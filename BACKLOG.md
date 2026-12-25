@@ -1,5 +1,17 @@
 # SHARK backlog
 
+## ref_v5 arm evidence during deep ski bends (Dec 22, 2026)
+
+Investigate deep ski holds classified as lying by the posture check in `tools/forensic_reconstruct.py` near line 1647. In the Dec 20 Auto-Mount recordings, the affected windows are 5.52-8.23 s and 12.67-15.14 s in `062741`, and 5.18-7.83 s in `072519`. The two-second margin in `tools/arm_hmm_v4_4.py` extends the exclusion into the surrounding transitions.
+
+Check matched upright-to-ski swings, returns and genuine lying cases separately. Clearing the posture flag alone still left the short recordings below the arm estimator's speed and acceleration thresholds. Distinguish evidence for local mounting from evidence for a room yaw update. Verify any change on held-out motion while preserving genuine lying protection.
+
+## Independent foot contacts during no-step bends (Dec 22, 2026)
+
+Test whether a stationary site for each supported foot and separate heights against one shared floor improve mounting and tracker offsets during verified no-step bends. In ref_v5, `tools/offline_pose_reconstructor.py` uses stance cues and reanchors integrated positions to moving forward kinematics. Auto-Mount and Proportions already use soft horizontal anchors in R2 and a support-weighted mean height in R3 (`CalibCoresets.kt`, `CalibMapResiduals.kt`). Equal and opposite height errors can cancel in that mean.
+
+Compare both routes on the two bends in `062741`, then predict walking swings and turns with the attachments held fixed. Distinguish the stationary contact point from a moving ankle. Allow heel lift, roll, pivots, slip and real steps. Check both legs independently before treating apparent lift as evidence of mounting error.
+
 ## Deterministic incremental builds
 
 The direct-call release can reuse stale native code after a cross-file physics edit. A manager-only rebuild measured 88-124 s. Finish the content-hash build guard and the source, incremental-build, full-rebuild and compiled-run commands.

@@ -42,7 +42,8 @@ SPARK_SSH_OPTS = [
     "-o", "ServerAliveCountMax=3",
 ]
 PYTEST_WORKER_GB = 4.0
-MIN_FREE_RAM_GB = 8.0
+MIN_FREE_RAM_GB = 5.0
+MIN_FREE_VRAM_GB = 3.0
 WIN_PYTEST_CEILING = 8
 ARM_PYTEST_CEILING = 10
 SPIKE_GATE_ARGS = [
@@ -80,16 +81,34 @@ def free_ram_gb() -> float:
         st = _MemStatus(dwLength=ctypes.sizeof(_MemStatus))
         if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
             return st.ullAvailPhys / (1024.0 ** 3)
-        return 16.0
+        return 0.0
     try:
         mem_kb = {
             parts[0][:-1]: int(parts[1])
             for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines()
             if len(parts := line.split()) >= 2 and parts[0].endswith(":")
         }
-        return mem_kb.get("MemAvailable", mem_kb.get("MemFree", 16 * 1024 * 1024)) / (1024.0 ** 2)
+        return mem_kb.get("MemAvailable", mem_kb.get("MemFree", 0)) / (1024.0 ** 2)
     except OSError:
-        return 16.0
+        return 0.0
+
+
+def _probe_free_vram_gb() -> float | None:
+    """Use the host RAM budget alone if the GPU reports no separate VRAM."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None
+    try:
+        proc = subprocess.run(
+            [smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    values = [int(line.strip()) for line in proc.stdout.splitlines() if line.strip().isdigit()]
+    return max(values) / 1024.0 if values else None
 
 
 def compute_workers(
@@ -110,7 +129,9 @@ def compute_workers(
     is_arm = ("arm" in arch) or ("aarch64" in arch)
     req_free = max(1, int(free_cores))
     avail_gb = free_ram_gb()
-    ram_cap = max(1, int((avail_gb - min_free_ram_gb) // worker_gb)) if avail_gb > min_free_ram_gb else 1
+    vram_gb = _probe_free_vram_gb()
+    usable_gb = max(0.0, avail_gb - max(MIN_FREE_RAM_GB, min_free_ram_gb))
+    ram_cap = int(usable_gb // worker_gb)
 
     if is_arm and os.name != "nt":
         phys = logical
@@ -131,7 +152,9 @@ def compute_workers(
         core_cap = max(1, eff_phys - need_extra_free)
         ceiling = WIN_PYTEST_CEILING
 
-    workers = max(1, min(ceiling, core_cap, ram_cap))
+    workers = min(ceiling, core_cap, ram_cap)
+    if vram_gb is not None and vram_gb < MIN_FREE_VRAM_GB:
+        workers = 0
     return workers, {
         "arch": arch,
         "is_arm": is_arm,
@@ -143,8 +166,18 @@ def compute_workers(
         "ram_cap": ram_cap,
         "free_ram_gb": round(avail_gb, 2),
         "worker_gb": worker_gb,
-        "min_free_ram_gb": min_free_ram_gb,
+        "min_free_ram_gb": max(MIN_FREE_RAM_GB, min_free_ram_gb),
+        "free_vram_gb": vram_gb,
     }
+
+
+def _wait_for_pytest_workers(free_cores: int) -> int:
+    """Recheck locally at dispatch, after any Spark lock or prior test pass."""
+    while True:
+        workers, _ = compute_workers(free_cores)
+        if workers > 0:
+            return workers
+        time.sleep(5)
 
 
 def resolve_python(repo_root: Path) -> str:
@@ -386,6 +419,8 @@ def run_local_python(args: argparse.Namespace, repo_root: Path, workers: int, is
     if rc != 0:
         return rc
 
+    if not args.dry_run:
+        workers = _wait_for_pytest_workers(args.free_cores)
     if args.tier == "fast":
         pytest_cmd = (
             [py, "-m", "pytest", *serial_xdist, "--durations=10", *targets]
@@ -417,6 +452,8 @@ def run_local_python(args: argparse.Namespace, repo_root: Path, workers: int, is
     if rc1 not in allow_tgt:
         return rc1
 
+    if not args.dry_run:
+        _wait_for_pytest_workers(args.free_cores)
     p2 = [py, "-m", "pytest", *serial_xdist, "--durations=10", "-m", "tier2", *targets]
     rc2 = run_step("Python Pass 2 (serial tier2)", wrap_arm_taskset(p2, is_arm), cwd=repo_root, env=env, dry_run=args.dry_run, allow_exit_codes=(0, 5))
     if rc2 not in (0, 5):

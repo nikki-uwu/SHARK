@@ -1,0 +1,15 @@
+# Preserve study files and checksum inputs across line-ending settings.
+scripts/tree/** -text
+results/data/tree/** -text
+scripts/*.csv -text
+results/data/*.csv -text
+results/data/*.sha256 -text
+SHARK_IMU_MICROSCOPE.md -text
+results/*.md -text
+*.png -text
+*.zip -text
+*.xz -text
+viewer/*.html -text
+results/data/source-captures/** -text
+scripts/auto-mount/** -text
+results/auto-mount/** -text
