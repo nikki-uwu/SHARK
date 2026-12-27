@@ -1,0 +1,135 @@
+{
+  "schema_version": 2,
+  "recording": "autocalib_mounting_2026-12-27_042708.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "cohort": "next_gen_v1",
+  "tags": [
+    "next_gen_v1",
+    "mounting_cal",
+    "high_quality_walk"
+  ],
+  "n_frames": 7595,
+  "duration_s": 39.64,
+  "effective_hz": 191.599,
+  "dropped_frames": 0,
+  "server_version": "a8ccfce53",
+  "resets": [],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "hardware_profile": {
+    "imuChip": "ICM45686",
+    "connection": "HID",
+    "hmdModel": "Quest Pro",
+    "osFamily": "Windows",
+    "filterType": "none",
+    "filterAmount": 0.0,
+    "physicalPlacement": {
+      "WAIST_offset": "Intentionally ~1.5 cm left toward the left shoulder (half a tracker width); chest ok, hip ok, legs/arms/ankles normal",
+      "reportedEyeHeightCm": 161.0
+    }
+  },
+  "notes": "Next-Gen v1 Continuous Auto-Mount capture on SlimeVR-Server a8ccfce53 (slimevr.jar SHA-256 57CFC1D2AC5490CBB38BC350A5C23482FDDF8C94D0229BEE7F35639E3A0C0A04; SLIMEHR2 v2, 9T HID ICM45686 + Quest Pro, filtering OFF, 0 drops, 0 pauses, 0 resets inside file). Cleanest optical/IMU profile: full 89.96 Hz optical rate (max age 19.52 ms, 0 freezes, 0 jumps), 0 IMU RF bursts > 100 ms, 0 headset reseat, 0 floor touches. Recorded concurrently inside rec_2026-12-27_042342 (t=205.626..245.267 s, 7595/7595 exact nano_time matches), starting 3.673 s after HmdRecenterGuard recenter_shift (201.953 s) and inheriting 042358 applied proportions (waistLength=0.2589, hipsWidth=0.2631, shouldersWidth=0.2677 m). Choreography: opening quiet stand, 1 deep ski pose (0.9619 m), walk both ways (6.80 m: -180 deg CW then +211.6 deg CCW & return), reposition, stand still & UI Apply. Applied 1.545 s after end at rc=3 (t=246.812 s in 042342), reproducing the same right-leg inward/left bias (R_TH +6.4 / R_SH +10.1 deg CCW vs HMD).",
+  "linked_pair": {
+    "relationship": "parallel_automount_inside_live_wear",
+    "role": "auto_mount_calibration",
+    "partner_recording": "rec_2026-12-27_042342.slimebin",
+    "partner_recording_id": "rec_2026-12-27_042342",
+    "setup_partner_recording": "autocalib_setup_2026-12-27_042358.slimebin",
+    "setup_partner_recording_id": "autocalib_setup_2026-12-27_042358",
+    "self_start_utc": "2026-12-27T03:27:08.312Z",
+    "self_end_utc": "2026-12-27T03:27:47.952Z",
+    "partner_start_utc": "2026-12-27T03:23:42.682Z",
+    "partner_end_utc": "2026-12-27T03:29:04.667Z",
+    "offset_in_partner_s": 205.626,
+    "end_in_partner_s": 245.267,
+    "apply_reset_in_partner_s": 246.812,
+    "notes": "Parallel dual-sink Auto-Mount recording inside rec_2026-12-27_042342 (t=205.626..245.267 s, 7595/7595 exact nano_time matches). Applied 1.545 s after end at rc=3 (t=246.812 s in 042342)."
+  },
+  "artifact_windows": [],
+  "ground_truth_windows": [
+    {
+      "id": "G01_opening_quiet_stand",
+      "t0_s": 1.41,
+      "t1_s": 5.45,
+      "kind": "quiet_stand_anchor",
+      "slots": "all",
+      "notes": "Gyro-gated opening quiet stand (4.04 s, hmdY=1.6195 m +- 2.6 mm, yaw=+0.4 deg, pitch=+4.6 deg)."
+    },
+    {
+      "id": "G02_ski_pose_1",
+      "t0_s": 5.45,
+      "t1_s": 10.77,
+      "kind": "ski_pose_squat",
+      "slots": "all",
+      "notes": "Single deep ski pose (hmdY < 1.30 m 6.66..9.57 s, min 0.9619 m at 8.83 s, CHEST 66.0 deg, L/R_TH 71.6/67.5 deg)."
+    },
+    {
+      "id": "G03_walk_both_ways",
+      "t0_s": 13.5,
+      "t1_s": 26.8,
+      "kind": "calib_walk_loop",
+      "slots": "all",
+      "notes": "Bidirectional room walk (6.80 m path, 0.52 m/s med, 1.00 m/s max): CW/right turn (-180.0 deg, 13.5..17.68 s) then CCW/left reversal (+211.6 deg, 17.68..21.10 s) and return to center (21.10..26.80 s)."
+    },
+    {
+      "id": "G04_closing_stand_still",
+      "t0_s": 35.57,
+      "t1_s": 39.64,
+      "kind": "quiet_stand_anchor",
+      "slots": "all",
+      "notes": "Closing calm stand (35.57..36.93 s hmdY=1.6267 m and 39.10..39.64 s hmdY=1.6183 m) with brief glance at 37.5..38.8 s prior to UI Apply."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S01_opening_stand",
+      "t0_s": 0.0,
+      "t1_s": 5.45,
+      "label": "mount_stand_calm",
+      "notes": "Lower right hand from UI (0.0..1.4 s) then gyro-gated quiet opening stand (1.41..5.45 s, hmdY=1.6195 m, yaw=+0.4 deg)."
+    },
+    {
+      "id": "S02_ski_pose_1",
+      "t0_s": 5.45,
+      "t1_s": 10.77,
+      "label": "mount_ski_squat",
+      "notes": "Single deep ski pose (min 0.9619 m at 8.83 s, CHEST 66.0 deg, L/R_TH 71.6/67.5 deg)."
+    },
+    {
+      "id": "S03_post_ski_stand",
+      "t0_s": 10.77,
+      "t1_s": 13.5,
+      "label": "mount_stand_calm",
+      "notes": "Gyro-gated upright stand after ski pose (2.73 s, hmdY=1.6260 m, yaw=-0.7 deg)."
+    },
+    {
+      "id": "S04_walk_cw_right",
+      "t0_s": 13.5,
+      "t1_s": 17.68,
+      "label": "mount_walk_turn_cw",
+      "notes": "Walk way #1: clockwise/right turning walk (2.23 m, 0.53 m/s med, yaw +0.1 -> -180.0 deg)."
+    },
+    {
+      "id": "S05_walk_ccw_left_and_return",
+      "t0_s": 17.68,
+      "t1_s": 26.8,
+      "label": "mount_walk_turn_ccw",
+      "notes": "Walk way #2: immediate CCW/left reversal (17.68..21.10 s, 1.95 m, yaw -180.0 -> +31.6 deg) and return loop to center (21.10..26.80 s, 2.61 m)."
+    },
+    {
+      "id": "S06_reposition_shuffle",
+      "t0_s": 26.8,
+      "t1_s": 35.0,
+      "label": "mount_reposition",
+      "notes": "Small centering steps (1.18 m, yaw -15.0 -> -36.5 -> -1.1 deg) and brief downward glance (33..34 s, pitch -25.6 deg)."
+    },
+    {
+      "id": "S07_stand_still_apply_ui",
+      "t0_s": 35.0,
+      "t1_s": 39.64,
+      "label": "mount_stop_ui",
+      "notes": "Stand still (35.57..36.93 s hmdY=1.6267 m; brief glance 37.5..38.8 s; closing stand 39.10..39.64 s) and trigger Auto-Mount Apply (rc=3 fires 1.545 s later in 042342)."
+    }
+  ]
+}

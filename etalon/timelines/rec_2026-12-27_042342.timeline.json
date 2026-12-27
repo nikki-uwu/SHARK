@@ -1,0 +1,243 @@
+{
+  "schema_version": 2,
+  "recording": "rec_2026-12-27_042342.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "cohort": "next_gen_v1",
+  "tags": [
+    "next_gen_v1",
+    "proportions_good",
+    "mounting_cal",
+    "high_quality_walk"
+  ],
+  "n_frames": 61665,
+  "duration_s": 321.985,
+  "effective_hz": 191.515,
+  "dropped_frames": 0,
+  "server_version": "a8ccfce53",
+  "resets": [
+    {
+      "t_s": 101.681,
+      "reset_counter": 1,
+      "type": "mounting",
+      "source": "PhysicsProportionsV2"
+    },
+    {
+      "t_s": 147.617,
+      "reset_counter": 2,
+      "type": "yaw",
+      "source": "TapDetection"
+    },
+    {
+      "t_s": 201.953,
+      "type": "recenter_shift",
+      "source": "HmdRecenterGuard",
+      "deltaYawDeg": 1.277,
+      "dpM": 1.18,
+      "shiftedImuCount": 9
+    },
+    {
+      "t_s": 246.812,
+      "reset_counter": 3,
+      "type": "mounting",
+      "source": "ContinuousAutoMount"
+    },
+    {
+      "t_s": 304.055,
+      "reset_counter": 4,
+      "type": "yaw",
+      "source": "TapDetection"
+    }
+  ],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "hardware_profile": {
+    "imuChip": "ICM45686",
+    "connection": "HID",
+    "hmdModel": "Quest Pro",
+    "osFamily": "Windows",
+    "filterType": "none",
+    "filterAmount": 0.0,
+    "physicalPlacement": {
+      "WAIST_offset": "Intentionally ~1.5 cm left toward the left shoulder (half a tracker width); chest ok, hip ok, legs/arms/ankles normal",
+      "reportedEyeHeightCm": 161.0
+    }
+  },
+  "notes": "Next-Gen v1 5.37-min live verification capture on SlimeVR-Server a8ccfce53 (slimevr.jar SHA-256 57CFC1D2AC5490CBB38BC350A5C23482FDDF8C94D0229BEE7F35639E3A0C0A04; SLIMEHR2 v2, 9T HID ICM45686 + Quest Pro, filtering OFF, 0 drops, 0 pauses, 89.64 Hz optical rate, 0 freezes > 200 ms, zero headset reseat). Encloses BOTH parallel autocalib_setup_2026-12-27_042358 (15.465..91.887 s, 14653/14653 exact frames, applied at rc=1 t=101.681 s) and parallel autocalib_mounting_2026-12-27_042708 (205.626..245.267 s, 7595/7595 exact frames, applied at rc=3 t=246.812 s), separated by Yaw Reset #1 (rc=2 t=147.617 s, visual front), a 13.27 m bidirectional room walk (157..192.5 s), and an HmdRecenterGuard recenter_shift (t=201.953 s, dp=1.180 m, deltaYaw=+1.277 deg), ending with Yaw Reset #2 (rc=4 t=304.055 s, visual front). Physical placement: waist tracker intentionally ~1.5 cm left toward left shoulder; chest/hip/legs/arms/ankles normal. Nikki visual report confirmed by live adj_rot: calibration looked better overall EXCEPT right leg angled left/inward after both Setup Apply (R_TH +7.2 / R_SH +9.9 deg CCW at 126..133 s) and Auto-Mount Apply (R_TH +6.4 / R_SH +10.1 deg CCW at 248..252 s), while Yaw Resets #1 and #2 snapped all 7 body/leg trackers to -0.2..+0.9 deg visual front. Proportions feel: waist too long (waistLength=0.2589 m), hips wider than usual (hipsWidth=0.2631 m vs shouldersWidth=0.2677 m), arms look best (UA=0.3136, LA=0.3040 m).",
+  "linked_pair": {
+    "relationship": "live_wear_with_parallel_setup_and_parallel_automount",
+    "role": "live_wear_session",
+    "partner_recording": "autocalib_setup_2026-12-27_042358.slimebin",
+    "partner_recording_id": "autocalib_setup_2026-12-27_042358",
+    "followup_partner_recording": "autocalib_mounting_2026-12-27_042708.slimebin",
+    "followup_partner_recording_id": "autocalib_mounting_2026-12-27_042708",
+    "self_start_utc": "2026-12-27T03:23:42.682Z",
+    "self_end_utc": "2026-12-27T03:29:04.667Z",
+    "partner_start_utc": "2026-12-27T03:23:58.150Z",
+    "partner_end_utc": "2026-12-27T03:25:14.571Z",
+    "followup_start_utc": "2026-12-27T03:27:08.312Z",
+    "followup_end_utc": "2026-12-27T03:27:47.952Z",
+    "setup_offset_s": 15.465,
+    "setup_end_s": 91.887,
+    "automount_offset_s": 205.626,
+    "automount_end_s": 245.267,
+    "notes": "Contains autocalib_setup_2026-12-27_042358 at t=15.465..91.887 s (applied rc=1 at 101.681 s) and autocalib_mounting_2026-12-27_042708 at t=205.626..245.267 s (applied rc=3 at 246.812 s)."
+  },
+  "artifact_windows": [
+    {
+      "id": "A01_hip_rf_stale_bursts",
+      "t0_s": 36.15,
+      "t1_s": 125.44,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "Two brief isolated HIP RF imu_age_ms > 100 ms bursts with zero drops: 36.160..36.271 s (23 frames, max 213.0 ms, inside embedded setup squat #1) and 125.392..125.433 s (9 frames, max 143.6 ms)."
+    },
+    {
+      "id": "A02_hmd_recenter_shift",
+      "t0_s": 201.8,
+      "t1_s": 202.1,
+      "slots": "all",
+      "policy": "exclude_clean_curve",
+      "kind": "recenter_shift",
+      "notes": "SteamVR/Guardian optical origin recenter at 201.851..201.861 s (dp=1.180 m, deltaYaw=+1.277 deg across HEAD/L_HAND/R_HAND), caught and logged by HmdRecenterGuard at 201.953 s (shiftedImuCount=9)."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "G01_post_setup_apply_right_leg_bias_check",
+      "t0_s": 126.0,
+      "t1_s": 133.5,
+      "kind": "standing_alignment_check",
+      "slots": "all",
+      "notes": "Quiet upright stand after Setup Apply (rc=1): live adj_rot shows right leg angled left/inward (R_TH +7.2 deg, R_SH +9.9 deg CCW vs HMD; L_TH +0.9, L_SH -0.3, CHEST +0.8 deg)."
+    },
+    {
+      "id": "G02_yaw_reset_1_visual_front_and_tpose",
+      "t0_s": 147.8,
+      "t1_s": 155.84,
+      "kind": "visual_front_and_tpose_gt",
+      "slots": "all",
+      "notes": "Visual-front anchor immediately after Yaw Reset #1 (rc=2 at 147.617 s: all 7 body/leg trackers -0.2..+0.9 deg vs HMD during 148..152 s) and clean 2.69 s standing T-pose (153.14..155.84 s, dHxz=1.714 m)."
+    },
+    {
+      "id": "G03_room_walk_both_ways",
+      "t0_s": 157.0,
+      "t1_s": 192.5,
+      "kind": "calib_walk_loop",
+      "slots": "all",
+      "notes": "Active room walk both ways (13.27 m XZ path, 0.41 m/s med, 0.82 m/s max, yaw -40.1..+51.5 deg)."
+    },
+    {
+      "id": "G04_post_automount_apply_and_tpose",
+      "t0_s": 247.5,
+      "t1_s": 269.09,
+      "kind": "standing_alignment_and_tpose_gt",
+      "slots": "all",
+      "notes": "Post-Auto-Mount Apply (rc=3 at 246.812 s) quiet stand (248..252 s) reproducing exact same right-leg bias (R_TH +6.4 deg, R_SH +10.1 deg CCW vs HMD) followed by 8.39 s standing T-pose (260.70..269.09 s, dHxz=1.708 m)."
+    },
+    {
+      "id": "G05_yaw_reset_2_visual_front",
+      "t0_s": 304.2,
+      "t1_s": 312.0,
+      "kind": "visual_front_anchor",
+      "slots": "all",
+      "notes": "Visual-front anchor immediately after Yaw Reset #2 (rc=4 at 304.055 s): calm stand (hmdY=1.632 m) with all 7 body/leg trackers at -0.1..+0.2 deg vs HMD."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S0001",
+      "t0_s": 0.0,
+      "t1_s": 15.465,
+      "label": "pre_setup_stand_and_ui",
+      "notes": "Pre-setup standing, brief downward glance (2..5.5 s), and UI prep (hmdY=1.621-1.624 m)."
+    },
+    {
+      "id": "S0002",
+      "t0_s": 15.465,
+      "t1_s": 91.887,
+      "label": "embedded_setup_042358",
+      "notes": "Parallel autocalib_setup_2026-12-27_042358 (14653/14653 exact frames): head circles, look L/R, 2 ski poses, arm curls/elbows up + 2 T-poses, hip moves, walk circles CW+CCW, stop."
+    },
+    {
+      "id": "S0003",
+      "t0_s": 91.887,
+      "t1_s": 101.681,
+      "label": "post_setup_wait_and_apply",
+      "notes": "Post-setup stand and UI interaction culminating in PhysicsProportionsV2 Apply rc=1 at t=101.681 s."
+    },
+    {
+      "id": "S0004",
+      "t0_s": 101.681,
+      "t1_s": 147.617,
+      "label": "post_apply_right_leg_check_and_yr1",
+      "notes": "Standing inspection & downward leg checks (120..124, 134..139 s) confirming right leg angled left/inward (R_TH +7.2, R_SH +9.9 deg), ending with chest-tap Yaw Reset #1 (rc=2) at t=147.617 s."
+    },
+    {
+      "id": "S0005",
+      "t0_s": 147.617,
+      "t1_s": 157.0,
+      "label": "post_yr1_front_hold_and_tpose",
+      "notes": "Post-Yaw-Reset #1 visual-front hold (all trackers -0.2..+0.9 deg) and clean 2.69 s standing T-pose (153.14..155.84 s, dHxz=1.714 m)."
+    },
+    {
+      "id": "S0006",
+      "t0_s": 157.0,
+      "t1_s": 192.5,
+      "label": "room_walk_both_ways",
+      "notes": "Walking around the room both ways (13.27 m XZ path, 0.41 m/s med, 0.82 m/s max, yaw -40.1..+51.5 deg)."
+    },
+    {
+      "id": "S0007",
+      "t0_s": 192.5,
+      "t1_s": 205.626,
+      "label": "pre_automount_ui_and_recenter",
+      "notes": "Downward glance (192..196 s), calm stand, and HmdRecenterGuard recenter_shift at t=201.953 s (dp=1.180 m, deltaYaw=+1.277 deg, shiftedImuCount=9)."
+    },
+    {
+      "id": "S0008",
+      "t0_s": 205.626,
+      "t1_s": 245.267,
+      "label": "embedded_automount_042708",
+      "notes": "Parallel autocalib_mounting_2026-12-27_042708 (7595/7595 exact frames): opening stand, 1 ski pose, walk both ways CW+CCW (6.80 m), reposition, stand still & Apply UI."
+    },
+    {
+      "id": "S0009",
+      "t0_s": 245.267,
+      "t1_s": 259.5,
+      "label": "post_automount_apply_check",
+      "notes": "ContinuousAutoMount Apply rc=3 at t=246.812 s and quiet standing inspection reproducing the same right-leg inward bias (R_TH +6.4, R_SH +10.1 deg)."
+    },
+    {
+      "id": "S0010",
+      "t0_s": 259.5,
+      "t1_s": 270.0,
+      "label": "post_automount_tpose_check",
+      "notes": "Long clean 8.39 s standing T-pose check (260.70..269.09 s, dHxz=1.708 m, lhY/rhY=1.424/1.441 m)."
+    },
+    {
+      "id": "S0011",
+      "t0_s": 270.0,
+      "t1_s": 279.0,
+      "label": "post_automount_short_walk",
+      "notes": "Short walking check (3.80 m XZ path, 0.44 m/s med, 0.80 m/s max)."
+    },
+    {
+      "id": "S0012",
+      "t0_s": 279.0,
+      "t1_s": 304.055,
+      "label": "right_leg_check_and_yr2",
+      "notes": "Downward leg inspection (282..291 s, pitch -44.7 deg), calm visual-front stance (R_TH +7.2, R_SH +11.8 deg), and chest-tap Yaw Reset #2 (rc=4) at t=304.055 s."
+    },
+    {
+      "id": "S0013",
+      "t0_s": 304.055,
+      "t1_s": 321.985,
+      "label": "post_yr2_front_hold_and_stop",
+      "notes": "Post-Yaw-Reset #2 visual-front hold (304..312 s, all trackers -0.1..+0.2 deg), brief A-pose (312.5..316 s, dHxz=1.35 m), and closing quiet stand / UI stop (318..321.98 s)."
+    }
+  ]
+}

@@ -1,0 +1,187 @@
+{
+  "schema_version": 2,
+  "recording": "autocalib_setup_2026-12-27_042358.slimebin",
+  "user": "nikki",
+  "topology": "9T",
+  "cohort": "next_gen_v1",
+  "tags": [
+    "next_gen_v1",
+    "proportions_good",
+    "mounting_cal",
+    "high_quality_walk"
+  ],
+  "n_frames": 14653,
+  "duration_s": 76.421,
+  "effective_hz": 191.74,
+  "dropped_frames": 0,
+  "server_version": "a8ccfce53",
+  "resets": [],
+  "pause_tracking_frames": 0,
+  "long_pause_justified": false,
+  "hardware_profile": {
+    "imuChip": "ICM45686",
+    "connection": "HID",
+    "hmdModel": "Quest Pro",
+    "osFamily": "Windows",
+    "filterType": "none",
+    "filterAmount": 0.0,
+    "physicalPlacement": {
+      "WAIST_offset": "Intentionally ~1.5 cm left toward the left shoulder (half a tracker width); chest ok, hip ok, legs/arms/ankles normal",
+      "reportedEyeHeightCm": 161.0
+    }
+  },
+  "notes": "Next-Gen v1 First-Time Setup capture on SlimeVR-Server a8ccfce53 (slimevr.jar SHA-256 57CFC1D2AC5490CBB38BC350A5C23482FDDF8C94D0229BEE7F35639E3A0C0A04; SLIMEHR2 v2, 9T HID ICM45686 + Quest Pro, filtering OFF, 0 drops, 0 pauses, 0 resets). Full 90.01 Hz optical rate across HEAD/L_HAND/R_HAND (max age 16.1 ms, 0 freezes, 0 jumps, zero headset reseat, zero floor touches, 1 brief HIP RF blip 213.0 ms at 20.70 s). Recorded concurrently inside rec_2026-12-27_042342 (t=15.465..91.887 s, 14653/14653 exact nano_time matches) and applied 9.795 s later at rc=1 (t=101.681 s in 042342). Physical placement: waist tracker intentionally ~1.5 cm left toward left shoulder; chest/hip/legs/arms/ankles normal. Nikki feedback: calibration looked better overall except right leg angled left/inward (R_TH +7.2 / R_SH +9.9 deg CCW post-Apply in 042342); proportions feel: body/waist too long (waistLength=0.2589 m), hips wider than usual (hipsWidth=0.2631 m vs shouldersWidth=0.2677 m), arms look best (UA=0.3136, LA=0.3040 m).",
+  "linked_pair": {
+    "relationship": "parallel_setup_inside_live_wear",
+    "role": "first_time_setup_calibration",
+    "partner_recording": "rec_2026-12-27_042342.slimebin",
+    "partner_recording_id": "rec_2026-12-27_042342",
+    "secondary_partner_recording": "autocalib_mounting_2026-12-27_042708.slimebin",
+    "secondary_partner_recording_id": "autocalib_mounting_2026-12-27_042708",
+    "self_start_utc": "2026-12-27T03:23:58.150Z",
+    "self_end_utc": "2026-12-27T03:25:14.571Z",
+    "partner_start_utc": "2026-12-27T03:23:42.682Z",
+    "partner_end_utc": "2026-12-27T03:29:04.667Z",
+    "offset_in_partner_s": 15.465,
+    "end_in_partner_s": 91.887,
+    "apply_reset_in_partner_s": 101.681,
+    "notes": "Parallel dual-sink setup recording inside rec_2026-12-27_042342 (t=15.465..91.887 s, 14653/14653 exact nano_time matches). Applied 9.795 s after end at rc=1 (t=101.681 s in 042342)."
+  },
+  "artifact_windows": [
+    {
+      "id": "A01_hip_rf_stale_burst",
+      "t0_s": 20.69,
+      "t1_s": 20.81,
+      "slots": [
+        "HIP"
+      ],
+      "policy": "score_rejection",
+      "kind": "rf_stale_burst",
+      "notes": "Single brief HIP RF imu_age_ms > 100 ms burst (20.695..20.806 s, 23 frames, max 213.0 ms, 0 drops) during ski pose #1 bottom hold."
+    }
+  ],
+  "ground_truth_windows": [
+    {
+      "id": "G01_opening_quiet_stand",
+      "t0_s": 0.0,
+      "t1_s": 1.46,
+      "kind": "quiet_stand_anchor",
+      "slots": "all",
+      "notes": "Gyro-gated opening quiet stand (hmdY=1.6242 m +- 0.7 mm, yaw=+2.2 deg, pitch=+7.4 deg, zero headset reseat)."
+    },
+    {
+      "id": "G02_ski_poses_1_and_2",
+      "t0_s": 18.61,
+      "t1_s": 28.25,
+      "kind": "ski_pose_squat",
+      "slots": "all",
+      "notes": "Two clean deep ski poses: #1 (19.60..21.90 s < 1.30 m, min 0.9840 m at 21.07 s) and #2 (24.57..26.97 s < 1.30 m, min 0.9953 m at 25.99 s)."
+    },
+    {
+      "id": "G03_arm_curls_and_tposes",
+      "t0_s": 29.4,
+      "t1_s": 43.2,
+      "kind": "arm_curls_and_tpose_gt",
+      "slots": [
+        "CHEST",
+        "L_UA",
+        "R_UA"
+      ],
+      "notes": "Full 90 Hz clean arm calibration block: bilateral curls/elbows up (29.4..35.0 s, 40.2..43.2 s) and two T-poses (35.47..36.93 s dHxz=1.660 m; 38.15..39.59 s dHxz=1.672 m)."
+    },
+    {
+      "id": "G04_walk_circles_both_ways",
+      "t0_s": 58.0,
+      "t1_s": 71.0,
+      "kind": "calib_walk_loop",
+      "slots": "all",
+      "notes": "Continuous bidirectional room walk circles (6.90 m path, 0.56 m/s med): CW/right circle (-339.7 deg, 58.0..65.07 s) then CCW/left circle (+337.7 deg, 65.07..71.0 s)."
+    }
+  ],
+  "segments": [
+    {
+      "id": "S01_opening_stand",
+      "t0_s": 0.0,
+      "t1_s": 1.46,
+      "label": "setup_stand_calm",
+      "notes": "Opening gyro-gated quiet stand (hmdY=1.6242 m, yaw=+2.2 deg, pitch=+7.4 deg)."
+    },
+    {
+      "id": "S02_head_circles",
+      "t0_s": 1.46,
+      "t1_s": 13.2,
+      "label": "head_circles",
+      "notes": "Standing head circles (yaw -29.5..+25.2 deg, pitch -10.0..+41.1 deg, roll -10.9..+9.4 deg, body still < 6 dps)."
+    },
+    {
+      "id": "S03_look_left_right",
+      "t0_s": 13.2,
+      "t1_s": 17.76,
+      "label": "head_yaw_turns",
+      "notes": "Horizontal look left (+67.5 deg at 14.54 s) and look right (-65.6 deg at 16.75 s), 133.1 deg span with flat pitch."
+    },
+    {
+      "id": "S04_pre_ski1_stand",
+      "t0_s": 17.76,
+      "t1_s": 18.61,
+      "label": "setup_stand_calm",
+      "notes": "Brief gyro-gated upright stand before ski pose #1 (hmdY=1.6179 m)."
+    },
+    {
+      "id": "S05_ski_pose_1",
+      "t0_s": 18.61,
+      "t1_s": 23.16,
+      "label": "setup_ski_squat",
+      "notes": "Deep ski pose #1 (min 0.9840 m at 21.07 s, CHEST 62.8 deg, L/R_TH 71.9/68.1 deg; brief HIP RF blip 213.0 ms at 20.70 s)."
+    },
+    {
+      "id": "S06_between_skis_stand",
+      "t0_s": 23.16,
+      "t1_s": 23.55,
+      "label": "setup_stand_calm",
+      "notes": "Brief upright stand between ski poses (hmdY=1.6242 m)."
+    },
+    {
+      "id": "S07_ski_pose_2",
+      "t0_s": 23.55,
+      "t1_s": 28.25,
+      "label": "setup_ski_squat",
+      "notes": "Deep ski pose #2 (min 0.9953 m at 25.99 s, CHEST 61.1 deg, L/R_TH 73.0/68.8 deg)."
+    },
+    {
+      "id": "S08_post_ski_stand",
+      "t0_s": 28.25,
+      "t1_s": 29.4,
+      "label": "setup_stand_calm",
+      "notes": "Stand up upright after ski poses (hmdY=1.624 m, yaw=+0.9 deg)."
+    },
+    {
+      "id": "S09_arms_curls_elbows_tposes",
+      "t0_s": 29.4,
+      "t1_s": 43.2,
+      "label": "arm_curls_tposes_overhead",
+      "notes": "Arm movements in front / bilateral curls / elbows up (29.4..35.0 s and 40.2..43.2 s, hands up to 1.81 m, no reseat) and two clean T-poses (35.47..36.93 s dHxz=1.660 m; 38.15..39.59 s dHxz=1.672 m)."
+    },
+    {
+      "id": "S10_hip_moves",
+      "t0_s": 43.2,
+      "t1_s": 57.5,
+      "label": "torso_hip_circles",
+      "notes": "Standing hip/waist/torso circles and sways (CHEST 12-18 deg, WAIST 13-21 deg, HIP 10-17 deg, hands together in front)."
+    },
+    {
+      "id": "S11_walk_circles_both_ways",
+      "t0_s": 57.5,
+      "t1_s": 71.0,
+      "label": "setup_walk_loops",
+      "notes": "Walk circles both ways (6.90 m path, 0.56 m/s med): CW/right circle (-339.7 deg, 58.0..65.07 s) then CCW/left circle (+337.7 deg, 65.07..71.0 s)."
+    },
+    {
+      "id": "S12_stop_and_closing_stand",
+      "t0_s": 71.0,
+      "t1_s": 76.421,
+      "label": "setup_stop_ui",
+      "notes": "Stop walking, brief downward glance (71..72 s), UI stop gesture, and closing calm stand (75.17..76.42 s, hmdY=1.629-1.631 m)."
+    }
+  ]
+}
