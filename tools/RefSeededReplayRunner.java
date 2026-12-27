@@ -621,6 +621,16 @@ public final class RefSeededReplayRunner {
         return prev > 0L && Math.abs(stamp - prev) <= toleranceNs ? prev : stamp;
     }
 
+    // Converts RAW OpenVR (+Z) controller quaternion [x, y, z, w] to canonical HalfHorizontal (-Z)
+    // via right-multiplication by Ry(180) = (w=0, x=0, y=1, z=0), matching live SteamVR controllers.
+    private static void rightMultiplyHalfHorizontalXyzwInPlace(float[] q) {
+        float x = q[0], y = q[1], z = q[2], w = q[3];
+        q[0] = -z;
+        q[1] = w;
+        q[2] = x;
+        q[3] = -y;
+    }
+
     private static void setTrackerOptical(
         Tracker t, ByteBuffer bb, int natOff, RecordLayout hrLayout, int flags, int slot
     ) {
@@ -1597,6 +1607,9 @@ public final class RefSeededReplayRunner {
                         int lOff = base + hrLayout.nativeOff(1);
                         float lAge = bb.getFloat(lOff + hrLayout.nativeAgeOff);
                         normQuatXyzwInto(bb.getFloat(lOff + 12), bb.getFloat(lOff + 16), bb.getFloat(lOff + 20), bb.getFloat(lOff + 24), qScratch);
+                        if (hrLayout.isV2 && (flags & (1 << (HR_FLAG_OPTICAL_OPENVR_BASE + 1))) != 0) {
+                            rightMultiplyHalfHorizontalXyzwInPlace(qScratch);
+                        }
                         setTrackerPose(lHandTracker, bb.getFloat(lOff), bb.getFloat(lOff + 4), bb.getFloat(lOff + 8),
                             qScratch[3], qScratch[0], qScratch[1], qScratch[2], lc, lAge, nowNs);
                         if (hrLayout.isV2) setTrackerOptical(lHandTracker, bb, lOff, hrLayout, flags, 1);
@@ -1606,6 +1619,9 @@ public final class RefSeededReplayRunner {
                         int rOff = base + hrLayout.nativeOff(2);
                         float rAge = bb.getFloat(rOff + hrLayout.nativeAgeOff);
                         normQuatXyzwInto(bb.getFloat(rOff + 12), bb.getFloat(rOff + 16), bb.getFloat(rOff + 20), bb.getFloat(rOff + 24), qScratch);
+                        if (hrLayout.isV2 && (flags & (1 << (HR_FLAG_OPTICAL_OPENVR_BASE + 2))) != 0) {
+                            rightMultiplyHalfHorizontalXyzwInPlace(qScratch);
+                        }
                         setTrackerPose(rHandTracker, bb.getFloat(rOff), bb.getFloat(rOff + 4), bb.getFloat(rOff + 8),
                             qScratch[3], qScratch[0], qScratch[1], qScratch[2], rcHand, rAge, nowNs);
                         if (hrLayout.isV2) setTrackerOptical(rHandTracker, bb, rOff, hrLayout, flags, 2);

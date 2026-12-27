@@ -205,6 +205,7 @@ def _prepare_span_accel_v44(
     nat_conn_all = sess["raw"]["native_connected"]
     nat_pos_all = sess["raw"]["native_pos"]
     nat_rot_all = sess["raw"].get("native_rot")
+    opt_ovr_all = sess["raw"].get("optical_openvr_active")
     fresh_raw = sess["fresh_raw"]
     bad_global = sess["bad_global"]
 
@@ -352,6 +353,17 @@ def _prepare_span_accel_v44(
         K_ctrl = X_ctrl_d2[:, 3:12].reshape(n_sub, 3, 3)
         w_ctrl = _world_omega_from_R(R_ctrl_so3, t_sub)
 
+        n_opt_valid = int(np.sum(valid_opt))
+        if (
+            opt_ovr_all is not None
+            and opt_ovr_all.ndim == 2
+            and opt_ovr_all.shape[1] > nc_i
+            and n_opt_valid > 0
+        ):
+            n_opt_ovr_true = int(np.sum(opt_ovr_all[s0:s1, nc_i].astype(bool) & valid_opt))
+        else:
+            n_opt_ovr_true = 0
+
         arms_acc[arm_k] = {
             "valid": True,
             "valid_pos": valid_pos,
@@ -366,6 +378,8 @@ def _prepare_span_accel_v44(
             "phi_tri_deg": phi_tri_deg,
             "a_arm_norm_raw": a_arm_norm_raw,
             "fresh_arm": fresh_arm,
+            "n_opt_valid": n_opt_valid,
+            "n_opt_ovr_true": n_opt_ovr_true,
         }
 
     return {
@@ -380,9 +394,11 @@ def _estimate_r_el_ctrl_yaw_invariant(
     arm_k: int,
     d_eff: float,
     l_la: float,
+    ctrl_z_sign: float = -1.0,
 ) -> np.ndarray:
     """Pass A: 100% yaw-invariant vertical-Y Cauchy IRLS for controller->elbow vector r_el_ctrl."""
-    r_prior = d_eff * np.array([0.0, 0.48, -0.877268], dtype=np.float64)
+    z_sign = 1.0 if ctrl_z_sign > 0.0 else -1.0
+    r_prior = d_eff * np.array([0.0, 0.48, z_sign * 0.877268], dtype=np.float64)
     K_list = []
     y_list = []
     for sp_a in acc_spans:
@@ -994,9 +1010,15 @@ def solve_arm_controller_yaw_chains_v44(
 
             arm_breaks_glob = sorted(float(tb) for tb in (sess.get("phys_imu_breaks_by_k") or {}).get(arm_k, []))
 
-            # Pass A: Pure yaw-invariant controller->elbow lever calibration
+            # Pass A: Pure yaw-invariant controller->elbow lever calibration.
+            # SLIMEHR2 records raw OpenVR (+Z) controller quaternions (optical_openvr_active=True),
+            # whereas legacy SLIMEHR1 recorded HalfHorizontal (-Z). Match the prior Z sign cleanly.
+            ch_acc_spans = [acc_spans[idx_sp] for idx_sp in ch_sps]
+            n_ovr_tot = sum(int(sp_a["arms"][arm_k].get("n_opt_ovr_true", 0)) for sp_a in ch_acc_spans)
+            n_val_tot = sum(int(sp_a["arms"][arm_k].get("n_opt_valid", 0)) for sp_a in ch_acc_spans)
+            ctrl_z_sign = 1.0 if (n_val_tot > 0 and 2 * n_ovr_tot > n_val_tot) else -1.0
             r_el_ctrl_a = _estimate_r_el_ctrl_yaw_invariant(
-                [acc_spans[idx_sp] for idx_sp in ch_sps], arm_k, d_eff_init, l_la
+                ch_acc_spans, arm_k, d_eff_init, l_la, ctrl_z_sign=ctrl_z_sign
             )
 
             delta_hw_arm: list[float] = []

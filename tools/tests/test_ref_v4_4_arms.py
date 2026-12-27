@@ -906,3 +906,46 @@ def test_ref_v4_4_files_pure_ascii_and_no_fixb_hook() -> None:
     runner_src = (TOOLS_DIR / "RefSeededReplayRunner.java").read_text(encoding="ascii")
     assert "seedCalibratedArmCh2" not in runner_src, "Uncommitted FixB hook must stay removed"
     assert "seedStrapsFromPostMountReference" in runner_src, "Bug #2 Ry(-m) strap conversion must stay intact"
+
+
+def test_v44_slimehr2_raw_openvr_plus_z_vs_slimehr1_minus_z_prior_and_recovery() -> None:
+    """SLIMEHR2 (optical_openvr_active=True) selects +Z r_prior; SLIMEHR1 (False/absent) selects -Z."""
+    d_eff = 0.40
+    l_la = 0.285
+
+    # Empty acc_spans triggers fallback directly to r_prior, exposing exact Z sign
+    empty_span = [{"arms": {7: {"valid": False}, 8: {"valid": False}}}]
+    r_m = ah44._estimate_r_el_ctrl_yaw_invariant(empty_span, 7, d_eff, l_la, ctrl_z_sign=-1.0)
+    r_p = ah44._estimate_r_el_ctrl_yaw_invariant(empty_span, 7, d_eff, l_la, ctrl_z_sign=+1.0)
+    assert r_m[2] < -0.30 and r_p[2] > +0.30
+    assert abs(r_m[2] + r_p[2]) < 1e-12
+    assert abs(r_m[1] - r_p[1]) < 1e-12
+
+    # End-to-end synthetic check: rotate controller frame by Ry(180) (RAW OpenVR +Z)
+    # and mark optical_openvr_active=True; Pass A + Pass B must recover true arm yaw cleanly.
+    true_l, true_r = -18.0, -11.0
+    sess, sps, arr = _build_v44_kinematic_session(
+        dur_s=26.0, fs=100.0, true_phi_l_deg=true_l, true_phi_r_deg=true_r, chest_yaw_corrupt_deg=0.0
+    )
+    # Right-multiply native_rot[:, 1:3] by Ry(180): [x, y, z, w] -> [-z, w, x, -y]
+    q_hh = sess["raw"]["native_rot"][:, 1:3].copy()
+    q_raw = np.empty_like(q_hh)
+    q_raw[..., 0] = -q_hh[..., 2]
+    q_raw[..., 1] = q_hh[..., 3]
+    q_raw[..., 2] = q_hh[..., 0]
+    q_raw[..., 3] = -q_hh[..., 1]
+    sess["raw"]["native_rot"][:, 1:3] = q_raw
+    sess["raw"]["optical_openvr_active"] = np.ones((len(sess["t"]), 3), dtype=bool)
+
+    solved = ah44.solve_arm_controller_yaw_chains_v44(
+        sess, sps, [[0]], arr["R_al"], arr["aw_al"], arr["yaw_out"], arr["sig_out"],
+        arr["obs_y"], arr["u_hat"], arr["post_up"], arr["post_sit"],
+        arr["post_kneel"], arr["post_lie"], _v44_helpers(),
+        obs_mount_clean=arr["obs_mnt"], d_eff_out=arr["d_eff_out"],
+    )
+    assert bool(solved[0, 0]) and bool(solved[0, 1])
+    sl = slice(400, 2200)
+    err_l = float(np.median(np.abs(wrap_deg(arr["yaw_out"][sl, 7] - true_l))))
+    err_r = float(np.median(np.abs(wrap_deg(arr["yaw_out"][sl, 8] - true_r))))
+    assert err_l < 2.5, f"SLIMEHR2 L_UA yaw recovery failed: med_err={err_l:.2f} deg"
+    assert err_r < 2.5, f"SLIMEHR2 R_UA yaw recovery failed: med_err={err_r:.2f} deg"
