@@ -33,5 +33,5 @@ Raw `SLIMEHR2` kinematics match every phase cleanly and confirm zero optical gli
 
 ## 3. Signal Quality Verdict
 
-- **Cleanest possible signal profile:** Full `89.96 Hz` unique-pose optical rate across `HEAD`, `L_HAND`, and `R_HAND` (`dt p50 = 10.46 ms`, max `age_ms = 19.52 ms`, **`0` optical freezes**, **`0` optical jumps**).
-- **RF & Reseat:** `0` dropped frames, `0` `pauseTracking`, **`0` IMU RF staleness bursts > 100 ms**, `0` floor touches (`min hand Y = 0.592 m`), and **zero headset reseat** (`hmdY = 1.618-1.627 m` across matched-pitch stands).
+- **Cleanest possible signal profile:** Full `89.96 Hz` unique-pose optical rate across `HEAD`, `L_HAND`, and `R_HAND` (`dt p50 = 10.49 ms`, max `age_ms = 19.52 ms`, **`0` optical freezes**, **`0` optical jumps**).
+- **RF & Reseat:** `0` dropped frames, `0` `pauseTracking`, **`0` IMU RF staleness bursts > 100 ms**, `0` floor touches (`min hand Y = 0.590 m`, `L 0.5895 m` / `R 0.6085 m`), and **zero headset reseat** (`hmdY = 1.618-1.627 m` across matched-pitch stands).
