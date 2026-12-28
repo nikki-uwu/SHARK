@@ -1,8 +1,12 @@
 """Optional blind IMU-to-segment Auto-ID decoupled from core Stage R5 regimes.
 
 Pure NumPy/SciPy, standard ASCII. Consumes R1..R4 body_3_5hz without mutating
-any upstream arrays. Fixes _lr_penalty to use lr_th primary / lr_sh fallback
-and penalize any non-coherent permutation (including mixed/cross swaps).
+any upstream arrays. Direct calls to run_r5_regimes_and_autoid default
+run_autoid=False; pipeline/CLI (pipeline_r1_r7.py, pipeline_r1_r12.py,
+run_calibration.py) retain the historical advisory default True.
+Evaluates both thigh (lr_th) and shin (lr_sh) L/R coherence whenever
+observable (so ankle-only swaps are penalized), and requires margin > 0
+for 2-movable-sensor ties instead of forcing identified=True.
 """
 from __future__ import annotations
 
@@ -367,6 +371,49 @@ def _compute_ref_right_local(
     return v_med / vn
 
 
+def _compute_lr_penalty(
+    assign: dict[str, str],
+    best_tree_assign: dict[str, str],
+    lr_th: dict[str, Any],
+    lr_sh: dict[str, Any],
+    *,
+    penalty_per_pair: float = 0.35,
+) -> float:
+    """Penalize L/R orientation inversions on BOTH thigh and shin whenever observable.
+
+    Evaluates thigh and shin independently so an ankle-only swap is still
+    penalized even when thigh lateral direction is observable.
+    """
+    pen = 0.0
+    if lr_th.get("observable") and "L_TH" in assign and "R_TH" in assign:
+        if lr_th["width_m"] > 0.0:
+            ok_th = (
+                assign["L_TH"] == best_tree_assign["L_TH"]
+                and assign["R_TH"] == best_tree_assign["R_TH"]
+            )
+        else:
+            ok_th = (
+                assign["L_TH"] == best_tree_assign["R_TH"]
+                and assign["R_TH"] == best_tree_assign["L_TH"]
+            )
+        if not ok_th:
+            pen += penalty_per_pair
+    if lr_sh.get("observable") and "L_SH" in assign and "R_SH" in assign:
+        if lr_sh["width_m"] > 0.0:
+            ok_sh = (
+                assign["L_SH"] == best_tree_assign["L_SH"]
+                and assign["R_SH"] == best_tree_assign["R_SH"]
+            )
+        else:
+            ok_sh = (
+                assign["L_SH"] == best_tree_assign["R_SH"]
+                and assign["R_SH"] == best_tree_assign["L_SH"]
+            )
+        if not ok_sh:
+            pen += penalty_per_pair
+    return pen
+
+
 def run_blind_autoid(
     r1_r4: dict[str, Any],
     *,
@@ -589,31 +636,7 @@ def run_blind_autoid(
     def _lr_penalty(assign: dict[str, str]) -> float:
         if not lr_observable:
             return 0.0
-        if lr_th["observable"] and "L_TH" in assign and "R_TH" in assign:
-            if lr_th["width_m"] > 0.0:
-                ok_dir = (
-                    assign["L_TH"] == best_tree_assign["L_TH"]
-                    and assign["R_TH"] == best_tree_assign["R_TH"]
-                )
-            else:
-                ok_dir = (
-                    assign["L_TH"] == best_tree_assign["R_TH"]
-                    and assign["R_TH"] == best_tree_assign["L_TH"]
-                )
-            return 0.0 if ok_dir else 0.35
-        if lr_sh["observable"] and "L_SH" in assign and "R_SH" in assign:
-            if lr_sh["width_m"] > 0.0:
-                ok_dir = (
-                    assign["L_SH"] == best_tree_assign["L_SH"]
-                    and assign["R_SH"] == best_tree_assign["R_SH"]
-                )
-            else:
-                ok_dir = (
-                    assign["L_SH"] == best_tree_assign["R_SH"]
-                    and assign["R_SH"] == best_tree_assign["L_SH"]
-                )
-            return 0.0 if ok_dir else 0.35
-        return 0.0
+        return _compute_lr_penalty(assign, best_tree_assign, lr_th, lr_sh)
 
     scored = sorted(
         [(c_val + _lr_penalty(assign), c_val, assign) for c_val, assign in candidates],
@@ -650,8 +673,13 @@ def run_blind_autoid(
 
     n_exact = sum(1 for s in active_imu_slots if best_assign.get(s) == s)
 
+    if len(movable_slots) == 2:
+        identified = bool(len(scored) > 1 and margin > 0.0)
+    else:
+        identified = bool(margin >= 0.01)
+
     return {
-        "identified": bool(margin >= 0.01 or len(movable_slots) <= 2),
+        "identified": identified,
         "active_slots": active_imu_slots,
         "movable_slots": movable_slots,
         "pinned_slots": pinned_slots,
