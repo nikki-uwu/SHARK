@@ -35,6 +35,7 @@ from typing import Any
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve, eigh
 
+from calibration_bones import merged_bones
 from leg_mount_p8_adapter import P8_TAU_EFF_S, eval_p8_dynamic_pair
 from r3_filter_bank import d2_uniform_chunked
 from r8_body_legs_solve import (
@@ -128,6 +129,7 @@ def _shallow_clone_r8_ctx(ctx: dict[str, Any]) -> dict[str, Any]:
         "ch_rot_scale_S",
         "ch_sqrt_rot_scale_S",
         "p_c7_H",
+        "p_hip_ank_H",
         "r3_roll_scale_L",
         "sw_kn_L",
         "sw_kn_R",
@@ -327,20 +329,7 @@ def _run_band2_strap_polish(
     quiet_stand_w = np.asarray(r5["quiet_stand_w"], dtype=np.float64)
     quiet_base = quiet_stand_w > _BCLS_QUIET_W_MIN
 
-    bones = dict(r8_out["bones_m"])
-    if calibrated_bones_m is not None:
-        bones.update({k: float(v) for k, v in calibrated_bones_m.items() if np.isfinite(v)})
-    if r9_out is not None:
-        for side in ("L", "R"):
-            if r9_out.get(side, {}).get("solved", False):
-                if calibrated_bones_m is None:
-                    bones["upperArmLength"] = float(r9_out[side]["upper_arm_m"])
-                    bones["lowerArmLength"] = float(r9_out[side]["lower_arm_m"])
-                    bones["shouldersWidth"] = float(r9_out[side]["shoulders_width_m"])
-                    bones["shouldersDistance"] = float(r9_out[side]["shoulders_distance_m"])
-                else:
-                    bones.setdefault("upperArmLength", float(r9_out[side]["upper_arm_m"]))
-                break
+    bones = merged_bones(r8_out, r9_out or {}, calibrated_bones_m)
 
     def _seg_ok(key: str) -> np.ndarray:
         if segment_mask is None:
@@ -650,7 +639,7 @@ def _compute_r8_data_and_prior_hessians(
             r6_mode=opt.get("r6_mode", "default"),
             optical_tau_s=opt.get("optical_tau_s", 0.0),
             schedule_mode=opt.get("schedule_mode", "decoupled_v32"),
-            use_ch_rot_scale=opt.get("use_ch_rot_scale", False),
+            use_ch_rot_scale=opt.get("use_ch_rot_scale", True),
             p1_iso_u_ridge_m=opt.get("p1_iso_u_ridge_m", 0.25),
             p2a_lock_torso_tilt=opt.get("p2a_lock_torso_tilt", True),
             p2a_torso_hinge_mode=opt.get("p2a_torso_hinge_mode", "pt_sag_plus_whinge"),
@@ -661,16 +650,19 @@ def _compute_r8_data_and_prior_hessians(
             segment_mask=segment_mask,
             init_state=r8_out,
         )
-        pin_fl0 = (
-            ctx["mode"] == "fts"
-            and bool(opt.get("enforce_floor_zero", True))
-            and bool(r8_out.get("floor_enforced_zero", False))
-        )
+        pin_fl0 = False  # Guardian y = 0 is strictly read-only; never pin y_floor = 0
         _apply_r8_pins(
             ctx,
-            fix_fts_foot_shift_m=opt.get("fix_fts_foot_shift_m", -0.05),
+            fix_fts_foot_shift_m=opt.get("fix_fts_foot_shift_m", 0.0),
             pin_init_fl0=pin_fl0,
         )
+        if (not ctx["lock_cal_bones"]) and str(opt.get("schedule_mode", "decoupled_v32")) == "decoupled_v32":
+            w_used = r8_out.get("bones_m", {}).get("hipsWidth")
+            if w_used is not None and math.isfinite(float(w_used)):
+                whp_col = int(ctx["idx_map"]["bones_start"]) + 5
+                ctx["lb"][whp_col] = float(w_used)
+                ctx["ub"][whp_col] = float(w_used)
+                ctx["x0"][whp_col] = float(w_used)
 
     if use_svf_unif and "w_S_unif" in ctx and "sqrt_wS_unif" in ctx:
         ctx["w_S_bal"] = ctx["w_S_unif"]
@@ -746,9 +738,15 @@ def _compute_r8_data_and_prior_hessians(
         for sk in ("left", "right"):
             pr = eval_p8_dynamic_pair(ctx, x, sk, fast_cache=None, compute_hessian=True)
             if pr.get("available", False):
-                p8_obs_dyn_by_side[sk] = float(pr["obs_dyn"])
-                if float(pr["obs_dyn"]) > 1e-6 and "H_emb" in pr:
-                    H_p8 = scale_tau * np.asarray(pr["H_emb"], dtype=np.float64)
+                obs_dyn = float(np.clip(float(pr["obs_dyn"]), 0.0, 1.0))
+                p8_obs_dyn_by_side[sk] = obs_dyn
+                if obs_dyn > 1e-6 and "H_emb" in pr:
+                    # Match P8 shrink_mult = 1 + (0.25 / obs_dyn)^2: obs_dyn is a 1-sigma
+                    # observability amplitude in [0, 1], so effective Fisher info scales as
+                    # obs_dyn^2 (1.0 identically on fully observed captures, smoothly -> 0
+                    # on under-excited captures).
+                    obs_scale = obs_dyn * obs_dyn
+                    H_p8 = (scale_tau * obs_scale) * np.asarray(pr["H_emb"], dtype=np.float64)
                     H_data = H_data + H_p8
                     H_data_dyn = H_data_dyn + H_p8
         H_data = 0.5 * (H_data + H_data.T)
@@ -912,15 +910,20 @@ def _compute_arm_local_obs(
     *,
     sigma_local_thresh_deg: float,
     gamma_local_min: float,
-) -> tuple[dict[str, float], dict[str, float], dict[str, bool]]:
-    """Compute symmetric pure-data local S2S observability for L_UA/R_UA in BOTH FTS & AM."""
+) -> tuple[dict[str, float], dict[str, float], dict[str, bool], dict[str, float]]:
+    """Compute pure-data local S2S observability for L_UA/R_UA and R9->CHEST yaw Fisher."""
     sig_out: dict[str, float] = {}
     gam_out: dict[str, float] = {}
     obs_out: dict[str, bool] = {}
+    ch_info_by_side: dict[str, float] = {}
     if r9_out is None:
-        return sig_out, gam_out, obs_out
+        return sig_out, gam_out, obs_out, ch_info_by_side
 
     var_ref = _REF_MOUNT_SIGMA_RAD ** 2
+    eps_da = 1e-5
+    R_dy_p = _rot_y_mat(-eps_da)
+    R_dy_m = _rot_y_mat(+eps_da)
+
     for side in ("L", "R"):
         a = r9_out.get(side, {})
         if not a.get("available", False) or not a.get("solved", False):
@@ -961,17 +964,169 @@ def _compute_arm_local_obs(
         else:
             sig_deg = 999.0
             gamma = 0.0
+        n_clean_geom = int(a.get("n_clean_geom", 0))
         amb = bool(z2_ambig.get(slot, False))
         ok = bool(
             (sig_deg <= sigma_local_thresh_deg)
             and (gamma >= gamma_local_min)
             and (not amb)
-            and (int(a.get("n_clean_geom", 0)) >= 12)
+            and (n_clean_geom >= 12)
         )
         sig_out[slot] = float(sig_deg)
         gam_out[slot] = float(gamma)
         obs_out[slot] = ok
-    return sig_out, gam_out, obs_out
+
+        # Real physical R9 shoulder-axis CHEST yaw Fisher (pure data, zero prior leakage):
+        # perturb alphaMount_CHEST via local chest-Y rotation on R_ch_G and K_ch_w_15,
+        # then Schur-marginalize all free arm nuisances (phi, dy, dx, dz, bones, g, drift).
+        if n_clean_geom >= 12 and ("R_ch_G" in ctx) and ("K_ch_w_15" in ctx):
+            R_ch_orig = ctx["R_ch_G"]
+            K_ch_orig = ctx["K_ch_w_15"]
+
+            def _eval_ch_pert(R_dy: np.ndarray) -> np.ndarray:
+                ctx_p = dict(ctx)
+                R_ch_p = np.einsum("tij,jk->tik", R_ch_orig, R_dy)
+                ctx_p["R_ch_G"] = R_ch_p
+                ctx_p["u_ch_x_G"] = R_ch_p[:, :, 0]
+                ctx_p["K_ch_w_15"] = np.einsum("tij,jk->tik", K_ch_orig, R_dy)
+                return _eval_arm_residuals_core(ctx_p, x, return_details=False)
+
+            j_ch = (_eval_ch_pert(R_dy_p) - _eval_ch_pert(R_dy_m)) / (2.0 * eps_da)
+            J_aug = np.column_stack([j_ch, J])
+            H_aug = J_aug.T @ (J_aug * w_data[:, None])
+            H_aug = 0.5 * (H_aug + H_aug.T)
+            aug_pin = np.concatenate([[False], arm_pin])
+            info_ch_s, _ = _schur_scalar_info(H_aug, 0, pinned_mask=aug_pin, ridge=1e-7)
+            if np.isfinite(info_ch_s) and info_ch_s > 0.0:
+                ch_info_by_side[side] = float(info_ch_s)
+
+    return sig_out, gam_out, obs_out, ch_info_by_side
+
+
+
+_HIP_SOCKET_SYM_SIGMA_M = 0.015
+_HIP_SOCKET_MAX_Z_SIGMA_M = 0.080
+_HIP_SOCKET_MIN_DIAG_INFO = 100.0
+
+
+def _compute_hip_socket_local_yaw_info(
+    fim: dict[str, Any],
+    r8_out: dict[str, Any],
+    *,
+    sigma_hip_sym_m: float = _HIP_SOCKET_SYM_SIGMA_M,
+) -> tuple[float, dict[str, Any]]:
+    """Conditional pinned bilateral hip-socket yaw Fisher info for HIP local_s2s_obs.
+
+    Evaluates v_dz of q_dz = u_HIP_RTH.z - u_HIP_LTH.z on H_data_dyn + H_drift_prior
+    with (phi, dy, dxz, psi0) pinned at solved values (exact lower-body counterpart
+    to R9 -> R12 for CHEST). Requires both ( HIP, L_TH) and (HIP, R_TH) edges
+    present and independently data-excited. Contributes strictly to HIP local variance
+    (zero bleed into H_data_dyn or sigma_global_deg).
+    """
+    im = fim["idx_map"]
+    active_imus = fim["active_imus"]
+    n_p = int(fim["n_params"])
+    u_slices = im.get("u_slices", {})
+    hw_m = float(r8_out.get("bones_m", {}).get("hipsWidth", 0.0))
+    base_diag: dict[str, Any] = {
+        "available": False,
+        "hip_socket_assumption": "anatomical_pelvis_symmetry",
+        "sigma_hip_sym_m": float(sigma_hip_sym_m),
+        "hips_width_m": hw_m,
+        "sig_z_L_m": None,
+        "sig_z_R_m": None,
+        "diag_z_L": None,
+        "diag_z_R": None,
+        "sig_dz_m": None,
+        "sigma_sock_deg": None,
+        "hip_socket_yaw_info": 0.0,
+        "excited_L": False,
+        "excited_R": False,
+        "reason": "missing_edges",
+    }
+    if (
+        "HIP" not in active_imus
+        or ("HIP", "L_TH") not in u_slices
+        or ("HIP", "R_TH") not in u_slices
+    ):
+        return 0.0, base_diag
+    if not np.isfinite(hw_m) or hw_m <= 0.05:
+        base_diag["reason"] = "invalid_hips_width"
+        return 0.0, base_diag
+
+    fim_ctx = fim["ctx"]
+    H_dyn_phys = fim["H_data_dyn"] + fim["H_drift_prior"]
+    pinned_base = (
+        np.asarray(fim_ctx["ub"], dtype=np.float64)
+        - np.asarray(fim_ctx["lb"], dtype=np.float64)
+    ) <= 1e-12
+    # Note: hip_socket_yaw_info is conditional on (phi, dy, dxz, psi0) pinned,
+    # evaluating pure bilateral hip-socket Z asymmetry information for HIP local_s2s_obs.
+    p_phi = pinned_base.copy()
+    for ii in range(len(active_imus)):
+        p_phi[im["phi_start"] + ii] = True
+        p_phi[im["dy_start"] + ii] = True
+        p_phi[im["dxz_start"] + 2 * ii : im["dxz_start"] + 2 * ii + 2] = True
+    p_phi[int(im["psi0"])] = True
+
+    ul_s = int(u_slices[("HIP", "L_TH")][0])
+    ur_s = int(u_slices[("HIP", "R_TH")][0])
+    if bool(p_phi[ul_s + 2]) or bool(p_phi[ur_s + 2]):
+        base_diag["reason"] = "pinned_socket_z"
+        return 0.0, base_diag
+    diag_z_L = float(fim["H_data_dyn"][ul_s + 2, ul_s + 2])
+    diag_z_R = float(fim["H_data_dyn"][ur_s + 2, ur_s + 2])
+    base_diag["diag_z_L"] = diag_z_L
+    base_diag["diag_z_R"] = diag_z_R
+
+    q_l = np.zeros(n_p, dtype=np.float64)
+    q_l[ul_s + 2] = 1.0
+    q_r = np.zeros(n_p, dtype=np.float64)
+    q_r[ur_s + 2] = 1.0
+    v_z_L, sing_L = _schur_query_variance(H_dyn_phys, q_l, pinned_mask=p_phi, ridge=1e-7)
+    v_z_R, sing_R = _schur_query_variance(H_dyn_phys, q_r, pinned_mask=p_phi, ridge=1e-7)
+
+    sig_z_L = math.sqrt(max(0.0, float(v_z_L))) if (not sing_L and np.isfinite(v_z_L)) else float("inf")
+    sig_z_R = math.sqrt(max(0.0, float(v_z_R))) if (not sing_R and np.isfinite(v_z_R)) else float("inf")
+    base_diag["sig_z_L_m"] = float(sig_z_L) if np.isfinite(sig_z_L) else None
+    base_diag["sig_z_R_m"] = float(sig_z_R) if np.isfinite(sig_z_R) else None
+
+    excited_L = bool(
+        (not sing_L)
+        and np.isfinite(sig_z_L)
+        and (sig_z_L <= _HIP_SOCKET_MAX_Z_SIGMA_M)
+        and (diag_z_L >= _HIP_SOCKET_MIN_DIAG_INFO)
+    )
+    excited_R = bool(
+        (not sing_R)
+        and np.isfinite(sig_z_R)
+        and (sig_z_R <= _HIP_SOCKET_MAX_Z_SIGMA_M)
+        and (diag_z_R >= _HIP_SOCKET_MIN_DIAG_INFO)
+    )
+    base_diag["excited_L"] = excited_L
+    base_diag["excited_R"] = excited_R
+    if not (excited_L and excited_R):
+        base_diag["reason"] = "under_excited_socket"
+        return 0.0, base_diag
+
+    q_dz = np.zeros(n_p, dtype=np.float64)
+    q_dz[ur_s + 2] = 1.0
+    q_dz[ul_s + 2] = -1.0
+    v_dz, sing_dz = _schur_query_variance(H_dyn_phys, q_dz, pinned_mask=p_phi, ridge=1e-7)
+    if sing_dz or (not np.isfinite(v_dz)) or v_dz < 0.0:
+        base_diag["reason"] = "singular"
+        return 0.0, base_diag
+
+    denom = float(v_dz) + float(sigma_hip_sym_m) ** 2
+    info_hip_sock = (hw_m * hw_m) / max(denom, 1e-12)
+    base_diag.update({
+        "available": True,
+        "sig_dz_m": float(math.sqrt(max(0.0, float(v_dz)))),
+        "sigma_sock_deg": float(math.degrees(math.sqrt(denom) / hw_m)),
+        "hip_socket_yaw_info": float(info_hip_sock),
+        "reason": "ok",
+    })
+    return float(info_hip_sock), base_diag
 
 
 # ---------------------------------------------------------------------------
@@ -986,6 +1141,8 @@ def run_r12_strap_offsets_obs(
     prior_straps_m: dict[str, dict[str, np.ndarray]] | None = None,
     calibrated_bones_m: dict[str, float] | None = None,
     segment_mask: dict[str, np.ndarray] | None = None,
+    attachment_stale_at_end: dict[str, bool] | None = None,
+    slip_warnings: list[Any] | None = None,
     sigma_local_thresh_deg: float = 18.0,
     sigma_global_thresh_deg: float = 9.0,
     gamma_local_min: float = 0.35,
@@ -1029,10 +1186,25 @@ def run_r12_strap_offsets_obs(
     # alphaMount = phi_i - psi0 - dy_i (orthogonal to [-1 (psi0), +1..+1 (dy_i)] nullspace!)
     # Evaluated on H_data + drift smoothness ONLY (zero psi0/phi/dy priors).
     var_ref = _REF_MOUNT_SIGMA_RAD ** 2
+    stale_map: dict[str, bool] = {
+        str(k): bool(v) for k, v in (attachment_stale_at_end or {}).items()
+    }
     local_sigma_deg: dict[str, float] = {}
     local_gamma: dict[str, float] = {}
     local_s2s_obs: dict[str, bool] = {}
     nuisance_singular = False
+
+    # Symmetric pure-data observability for arms + R9 shoulder-axis CHEST yaw Fisher
+    arm_sig, arm_gam, arm_obs, r9_ch_info_by_side = _compute_arm_local_obs(
+        r9_out, z2_ambig,
+        sigma_local_thresh_deg=sigma_local_thresh_deg,
+        gamma_local_min=gamma_local_min,
+    )
+    r9_ch_info_total = float(sum(r9_ch_info_by_side.values()))
+
+    # Conditional pinned bilateral hip-socket yaw Fisher for HIP local_s2s_obs ONLY
+    # (zero bleed into H_data_dyn or sigma_global_deg).
+    hip_sock_info, hip_sock_diag = _compute_hip_socket_local_yaw_info(fim, r8_out)
 
     for i, s in enumerate(active_imus):
         q_L = np.zeros(n_p, dtype=np.float64)
@@ -1040,6 +1212,14 @@ def run_r12_strap_offsets_obs(
         q_L[psi_idx] = -1.0
         q_L[im["dy_start"] + i] = -1.0
         var_L, is_sing = _schur_query_variance(H_data_phys, q_L, pinned_mask=pinned_r8, ridge=1e-7)
+        if s == "CHEST" and r9_ch_info_total > 1e-12:
+            info_r8 = (1.0 / var_L) if (np.isfinite(var_L) and var_L > 1e-18) else 0.0
+            var_L = 1.0 / (info_r8 + r9_ch_info_total)
+            is_sing = False
+        elif s == "HIP" and hip_sock_info > 1e-12:
+            info_r8 = (1.0 / var_L) if (np.isfinite(var_L) and var_L > 1e-18) else 0.0
+            var_L = 1.0 / (info_r8 + hip_sock_info)
+            is_sing = False
         if is_sing:
             nuisance_singular = True
         sig_deg = math.sqrt(max(0.0, var_L)) * _RAD2DEG if np.isfinite(var_L) else 999.0
@@ -1051,18 +1231,14 @@ def run_r12_strap_offsets_obs(
             (sig_deg <= sigma_local_thresh_deg)
             and (gamma >= gamma_local_min)
             and (not amb)
+            and (not stale_map.get(s, False))
             and (fim["n_eff_lower"] > 0.0)
         )
 
-    # Symmetric pure-data observability for arms (closes v2's armsSolved AM bypass!)
-    arm_sig, arm_gam, arm_obs = _compute_arm_local_obs(
-        r9_out, z2_ambig,
-        sigma_local_thresh_deg=sigma_local_thresh_deg,
-        gamma_local_min=gamma_local_min,
-    )
     local_sigma_deg.update(arm_sig)
     local_gamma.update(arm_gam)
-    local_s2s_obs.update(arm_obs)
+    for arm_s, arm_ok in arm_obs.items():
+        local_s2s_obs[arm_s] = bool(arm_ok and (not stale_map.get(arm_s, False)))
 
     # Global body-to-room yaw observability from DYNAMIC-ONLY H_data_dyn (+ drift physics)
     # (SVF_HEAD_CHEST + IMU SVFs + P8 dynamic leg FIM or R6_KNEE; zero static R1/R2/R3,
@@ -1166,6 +1342,7 @@ def run_r12_strap_offsets_obs(
             "gamma_local": local_gamma[s],
             "local_s2s_obs": local_s2s_obs[s],
             "z2_ambiguous": bool(z2_ambig.get(s, False)),
+            "attachment_stale_at_end": bool(stale_map.get(s, False)),
         }
     if r9_out is not None:
         for side in ("L", "R"):
@@ -1182,6 +1359,7 @@ def run_r12_strap_offsets_obs(
                     "gamma_local": local_gamma.get(s, 0.0),
                     "local_s2s_obs": local_s2s_obs.get(s, False),
                     "z2_ambiguous": bool(z2_ambig.get(s, False)),
+                    "attachment_stale_at_end": bool(stale_map.get(s, False)),
                 }
 
     tau_opt = abs(float(r8_out.get("options", {}).get("optical_tau_s", 0.0)))
@@ -1207,6 +1385,8 @@ def run_r12_strap_offsets_obs(
         "shin_visual_preview_m": strap_res["shin_visual_preview_m"],
         # Dual Observability & TSVD Export
         "local_s2s_obs": local_s2s_obs,
+        "attachment_stale_at_end": dict(stale_map),
+        "slip_warnings": list(slip_warnings or []),
         "local_sigma_deg": local_sigma_deg,
         "local_gamma": local_gamma,
         "local_obs_count": int(sum(1 for v in local_s2s_obs.values() if v)),
@@ -1233,7 +1413,7 @@ def run_r12_strap_offsets_obs(
         "psi_body0_export_rad": float(psi_body0_export_rad),
         "psi_body0_export_deg": float(_wrap_deg(psi_body0_export_rad * _RAD2DEG)),
         "local_mounts_verified": local_mounts_verified,
-        "bones_m_export": dict(r8_out["bones_m"]),
+        "bones_m_export": merged_bones(r8_out, r9_out or {}, calibrated_bones_m),
         "eye_height_m_export": float(r8_out["eye_height_m"]),
         "y_floor_m_export": float(r8_out["y_floor_m"]),
         "raw_y_floor_m": float(r8_out.get("raw_y_floor_m", r8_out["y_floor_m"])),
@@ -1241,8 +1421,13 @@ def run_r12_strap_offsets_obs(
         "floor_enforced_zero": bool(r8_out.get("floor_enforced_zero", False)),
         "floor_status": str(r8_out.get("floor_status", "FREE_FLOOR_DISABLED")),
         "floor_height_warning": bool(r8_out.get("floor_height_warning", False)),
-        "suggested_floor_offset_m": float(r8_out.get("suggested_floor_offset_m", 0.0)),
+        "suggested_floor_offset_m": (
+            float(r8_out["suggested_floor_offset_m"])
+            if r8_out.get("suggested_floor_offset_m") is not None
+            else None
+        ),
         "floor_warning_message": str(r8_out.get("floor_warning_message", "")),
+        "floor_sensitivity": r8_out.get("floor_sensitivity"),
         "deep_25p_sole_y_cm": r8_out.get("deep_25p_sole_y_cm", None),
         "fim_diagnostics": {
             "g_ac_by_channel": fim["g_ac_by_channel"],
@@ -1253,6 +1438,11 @@ def run_r12_strap_offsets_obs(
             "n_eff_svf": fim["n_eff_svf"],
             "svf_unif_used": fim["svf_unif_used"],
             "p8_leg_fim_used": fim["p8_leg_fim_used"],
+            "r9_chest_yaw_info_by_side": r9_ch_info_by_side,
+            "r9_chest_yaw_info_total": r9_ch_info_total,
+            "hip_socket_yaw_info": float(hip_sock_info),
+            "hip_socket_assumption": "anatomical_pelvis_symmetry",
+            "hip_socket_diagnostics": hip_sock_diag,
             "p8_obs_dyn_by_side": fim["p8_obs_dyn_by_side"],
             "h_data_trace": float(np.trace(H_data)),
             "h_data_dyn_trace": float(np.trace(H_data_dyn)),

@@ -1,8 +1,14 @@
-# Unified Proportions & Mounting Calibration Prototype (`v3.4`)
+# Unified Proportions & Mounting Calibration (`v4.0`)
 
-Offline Python reference implementation of SHARK's decoupled multi-pass calibration solver (`R1..R12` + `P8` 3D leg mounting) for joint body proportions (`FTS`), mounting azimuth/tilt (`AM`), 3D strap lever arms, mid-session slip rejection, flip verification, and Fisher observability export.
+Offline Python reference implementation of SHARK's decoupled multi-pass calibration solver (`R1..R12`, standalone `10 Hz` `knee_solver.py`, and two-pass `Untwist + Refit` `P8` 3D leg mounting) for joint body proportions (`FTS`), mounting azimuth/tilt (`AM`), 3D strap lever arms, mid-session slip rejection, flip verification, and Fisher observability export.
 
-This folder is the clean, verified reference baseline prepared for future Phase-3 physics work and eventual porting into `SlimeVR-Server`'s Kotlin `Calib*.kt` bricks (`alpha/v2`). For full evolution history, verification tables, honest falsifications, and independent review trail, see [PROTOTYPE_V34_BUILD_REPORT.md](PROTOTYPE_V34_BUILD_REPORT.md), the research report [UNIFIED_PROPORTIONS_AND_MOUNTING_V34_20261225.md](../results/research/UNIFIED_PROPORTIONS_AND_MOUNTING_V34_20261225.md), and the companion offline forensic workbook [SHARK_IMU_MICROSCOPE_GEMINI.md](../SHARK_IMU_Microscope/gemini-version/SHARK_IMU_MICROSCOPE_GEMINI.md).
+This folder (`unified_proportions_and_mounting/`, renamed from `_v3_4`) contains the `25`-module `v4.0` solver verified by `final.sha`. For prior `v3.4` evolution history, verification tables, honest falsifications, and independent review trail, see [PROTOTYPE_V34_BUILD_REPORT.md](PROTOTYPE_V34_BUILD_REPORT.md), the research report [UNIFIED_PROPORTIONS_AND_MOUNTING_V34_20261225.md](../results/research/UNIFIED_PROPORTIONS_AND_MOUNTING_V34_20261225.md), and the companion offline forensic workbook [SHARK_IMU_MICROSCOPE_GEMINI.md](../SHARK_IMU_Microscope/gemini-version/SHARK_IMU_MICROSCOPE_GEMINI.md).
+
+## What Changed in `v4.0`
+
+- **Standalone `10 Hz` knee solver (`knee_solver.py`):** Solves thigh/ankle board-frame levers `(u_th_board, u_an_board)` and relative boot yaw `dphi_rad` directly on all valid paired `10 Hz` (`svf4`) frames via global 24-angle linear-LS scan plus Cauchy `least_squares` refinement. Wired into `r8_body_legs_solve.py` Pass 1 only (keeping `SVF_{TH}_{SH}` scaled off and ankle heading/drift/levers synced from `knee_solver.py`).
+- **Two-pass `Untwist + Refit` leg mounting (`leg_evidence.py`):** Pass 1 fits the twist-immune thigh-side bend plane plus upright gravity with ankle axial yaw frozen, locks ankle axial yaw from quiet standing (or straightest valid non-seated frames when standing support is sparse), unwinds ankle axial twist frame-by-frame around the Pass 1 ankle shaft (`+Y`), and runs Pass 2 full 1-DOF refit starting from Pass 1. `COS_POWER = 2.0` stays unchanged as `motion()`'s default for `R11`/`R12` parity.
+- **Additional promoted solver modules:** `calibration_bones.py` (merged bone helper), `floor_sensitivity.py` (read-only free-floor diagnostic), `pelvis_motion.py` (moving-pelvis helper), and `shoulder_inertia.py` (arm inertia helper).
 
 ---
 
@@ -18,16 +24,16 @@ This folder is the clean, verified reference baseline prepared for future Phase-
 
 ## Quick Start & CLI Usage
 
-Requires Python `3.11+` (`C:\Users\manok\anaconda3\python.exe` on Windows) with `numpy` and `scipy`, plus the two permanent repository dependencies [offline_leg_mount_3d.py](../tools/offline_leg_mount_3d.py) and [user_proportions.json](../etalon/user_proportions.json).
+Requires Python `3.11+` (`python` or `py -3` on Windows) with `numpy` and `scipy`, plus the two permanent repository dependencies [offline_leg_mount_3d.py](../tools/offline_leg_mount_3d.py) and [user_proportions.json](../etalon/user_proportions.json).
 
 ### Run Calibration (`run_calibration.py`)
 
 ```powershell
 # First-Time Setup (FTS): solve bone proportions + mounting + straps + observability
-C:\Users\manok\anaconda3\python.exe unified_proportions_and_mounting_v3_4\run_calibration.py <path\to\capture.slimebin> --mode fts
+python unified_proportions_and_mounting\run_calibration.py <path\to\capture.slimebin> --mode fts
 
 # Auto-Mount (AM): hold bone proportions fixed and solve mounting + straps + observability
-C:\Users\manok\anaconda3\python.exe unified_proportions_and_mounting_v3_4\run_calibration.py <path\to\capture.slimebin> --mode am [--props-json <bones.json> | --canonical --user nikki] [--tau] [--out-json <result.json>]
+python unified_proportions_and_mounting\run_calibration.py <path\to\capture.slimebin> --mode am [--props-json <bones.json> | --canonical --user nikki] [--tau] [--out-json <result.json>]
 ```
 
 CLI options:
@@ -39,7 +45,7 @@ CLI options:
 ### Run Unit Invariants (`tests/run_unit_invariants.py`)
 
 ```powershell
-C:\Users\manok\anaconda3\python.exe unified_proportions_and_mounting_v3_4\tests\run_unit_invariants.py [--out-json <invariants.json>]
+py -3 unified_proportions_and_mounting\tests\run_unit_invariants.py [--out-json <invariants.json>]
 ```
 
 Runs all 14 algebraic, geometric, numerical, and import-isolation invariants (`14/14 PASS` when local `sessions_highrate/` captures are present; gracefully `SKIP`s capture-dependent checks on a fresh clone without local captures; writes no files unless `--out-json` is passed).
@@ -89,8 +95,17 @@ Inside **Stage R8** (`schedule_mode="decoupled_v32"`, `_solve_ctx_decoupled_v32`
 | [r5_regimes_autoid.py](r5_regimes_autoid.py) | Scale-free continuous motion regimes (`stand_anchor`, stillness, drop fraction) and blind Auto-ID |
 | [r6_pose_balance.py](r6_pose_balance.py) | DenseWeight `cKDTree` pose-space balancing and band-specific filter-tail / derivative masks |
 | [r7_coarse_search.py](r7_coarse_search.py) | Scale-free 72-bin full-circle `S^1` coarse heading initialization and excitation check |
-| [r8_body_legs_solve.py](r8_body_legs_solve.py) | Decoupled body/legs NLLS solver (`decoupled_v32`), `SVF` drift gate, shared `bartlett_lag2_inflation` |
-| [leg_mount_p8_adapter.py](leg_mount_p8_adapter.py) | Read-only adapter to [offline_leg_mount_3d.py](../tools/offline_leg_mount_3d.py) (`P8` solve, fast `R11` cache, `R12` `6x6` `H_dyn`) |
+| [r8_body_legs_solve.py](r8_body_legs_solve.py) | Decoupled body/legs NLLS solver (`decoupled_v32`), Pass 1 `knee_solver.py` wiring, `SVF` drift gate, shared `bartlett_lag2_inflation` |
+| [knee_solver.py](knee_solver.py) | Standalone `10 Hz` two-tracker knee offset and relative-yaw solver (24-angle global scan + Cauchy refinement) |
+| [leg_evidence.py](leg_evidence.py) | Two-pass `Untwist + Refit` 3D leg mounting solver with mandatory safety guards and `COS_POWER = 2.0` default |
+| [leg_mount_p8_adapter.py](leg_mount_p8_adapter.py) | Read-only adapter to [offline_leg_mount_3d.py](../tools/offline_leg_mount_3d.py) (`P8` solve via `leg_evidence.py`, fast `R11` cache, `R12` `6x6` `H_dyn`) |
+| [calibration_bones.py](calibration_bones.py) | Shared helper for merging calibrated/solved bone dictionaries |
+| [floor_sensitivity.py](floor_sensitivity.py) | Read-only free-floor movement sensitivity diagnostic |
+| [pelvis_motion.py](pelvis_motion.py) | Moving-pelvis helper used by `r8_body_legs_solve.py` |
+| [shoulder_inertia.py](shoulder_inertia.py) | Shoulder/arm inertia helper used by `r9_arms_solve.py` |
+| [autoid_optional.py](autoid_optional.py) | Optional Auto-ID helper module |
+| [gap_filler.py](gap_filler.py) | Local Whittaker / rotation gap interpolation on the `100 Hz` preconditioning grid |
+| [final.sha](final.sha) | Alphabetical SHA-256 manifest of all `25` top-level `.py` modules (LF line endings) |
 | [r9_arms_solve.py](r9_arms_solve.py) | Decoupled L/R arm solver (`1.5 Hz` `ARM_CHA`, `pos_scale=1.0` polish, central-FD, `ARM_CHA` Fisher drift gate) |
 | [r10_bad_segment_reject.py](r10_bad_segment_reject.py) | Bout outlier rejection plus `SVF` GLR/CUSUM yaw-slip and upright `g_pcb` tilt-slip attribution |
 | [r11_flip_check.py](r11_flip_check.py) | 180-deg basin flip audit and escape with `P8` + `w_S_unif` parity and cached contexts |

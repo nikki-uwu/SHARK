@@ -1,4 +1,4 @@
-"""Prototype v3.1 Stage R6: Pose-Space Balancing & Band-Specific Tail Masks.
+"""Isolated R6 candidate: Pose-Space Balancing & Band-Specific Tail Masks.
 
 Consumes R1..R4 and R5 outputs additively without modifying any R1..R4 arrays:
 - Programmatically verifies each band's exact 2-pass 8-pole zero-phase SOS impulse-response
@@ -26,7 +26,7 @@ import numpy as np
 from scipy import signal as ssig
 from scipy.spatial import cKDTree
 
-from r2_precond import contiguous_runs
+from r2_precond import HALF_WIN_S, contiguous_runs
 from r3_filter_bank import BANDS, _BAND_SPECS, _build_band_sos
 
 _EPS = 1e-12
@@ -266,9 +266,9 @@ def build_band_masks(
         ("th_sh_R_body", "body_3_5hz", "R_TH", "R_SH", True, True),
         ("chest_ua_L_arm", "arm_1_5hz", "CHEST", "L_UA", True, True),
         ("chest_ua_R_arm", "arm_1_5hz", "CHEST", "R_UA", True, True),
-        # Arm Ch A: UA filt_ok & CTRL filt_ok & CTRL obs_ok (NO tail wipe from CTRL blips!)
-        ("arm_L_ch_a", "arm_1_5hz", "L_UA", "L_CTRL", False, True),
-        ("arm_R_ch_a", "arm_1_5hz", "R_UA", "R_CTRL", False, True),
+        # Arm acceleration uses both upper-arm and controller second derivatives.
+        ("arm_L_ch_a", "arm_1_5hz", "L_UA", "L_CTRL", True, True),
+        ("arm_R_ch_a", "arm_1_5hz", "R_UA", "R_CTRL", True, True),
     ):
         res = _pair(band, sa, sb, require_a_obs=ra, require_b_obs=rb)
         paired[f"{key}_ok"] = res["ok"]
@@ -484,9 +484,18 @@ def _build_lower_cloud(
     ok = mg[torso]["obs_ok"].copy()
     if _has_sensor_data(geom["HEAD"], mg["HEAD"]):
         ok &= mg["HEAD"]["obs_ok"]
-    for leg in ("L_TH", "R_TH", "L_SH", "R_SH"):
-        if _has_sensor_data(geom[leg], mg[leg]):
-            ok &= mg[leg]["obs_ok"]
+    has_leg_l = _has_sensor_data(geom["L_TH"], mg["L_TH"]) and _has_sensor_data(geom["L_SH"], mg["L_SH"])
+    has_leg_r = _has_sensor_data(geom["R_TH"], mg["R_TH"]) and _has_sensor_data(geom["R_SH"], mg["R_SH"])
+    if has_leg_l or has_leg_r:
+        ok_leg_l = (mg["L_TH"]["obs_ok"] & mg["L_SH"]["obs_ok"]) if has_leg_l else np.zeros(n, dtype=bool)
+        ok_leg_r = (mg["R_TH"]["obs_ok"] & mg["R_SH"]["obs_ok"]) if has_leg_r else np.zeros(n, dtype=bool)
+        ok &= (ok_leg_l | ok_leg_r)
+    else:
+        ok_leg_l = np.ones(n, dtype=bool)
+        ok_leg_r = np.ones(n, dtype=bool)
+        for leg in ("L_TH", "R_TH", "L_SH", "R_SH"):
+            if _has_sensor_data(geom[leg], mg[leg]):
+                ok &= mg[leg]["obs_ok"]
 
     # R_s[1, :] == R_s.T @ e_y_world is exact boot-yaw-invariant and antipodal-safe.
     R_torso_up = geom[torso]["R_so3"][:, 1, :]
@@ -498,7 +507,10 @@ def _build_lower_cloud(
 
     feats = np.column_stack([drop_f, R_torso_up[:, 0], R_torso_up[:, 1], R_torso_up[:, 2], th_l, th_r])
 
-    pl_max = np.maximum(r5["planted_L_w"], r5["planted_R_w"])
+    pl_max = np.maximum(
+        np.where(ok_leg_l, r5["planted_L_w"], 0.0),
+        np.where(ok_leg_r, r5["planted_R_w"], 0.0),
+    )
     s_raw = np.maximum.reduce([pl_max, 0.35 * r5["walk_swing_w"], 0.25 * r5["bend_exc_w"]])
     s_w = np.where(ok, np.clip(s_raw, 0.0, 1.0), 0.0)
     meta = {
@@ -559,9 +571,8 @@ def _build_arm_cloud(
 
     Geometry comes strictly from 40 Hz BW geom (zero 1.5 Hz arc shortening). Uses
     per-sensor gravity-aligned local-up R_UA[1, :] for exact invariance to arbitrary
-    independent per-IMU boot yaws prior to R7. Validity is gated on arm_1_5hz paired
-    Ch A mask (UA filt_ok & CTRL filt_ok & CTRL obs_ok) built AFTER tail trimming so
-    1-tick controller blips never punch 2.2 s holes.
+    independent per-IMU boot yaws prior to R7. Geometry needs only measured poses.
+    The separate 1.5 Hz pair mask stays strict for acceleration comparisons.
     """
     geom = r1_r4["copies"]["geom"]
     mg = bm["masks"]["geom"]
@@ -572,9 +583,21 @@ def _build_arm_cloud(
     ):
         return None
 
-    ch_a_key = f"arm_{side}_ch_a_ok"
-    ok_arm = bm["paired"].get(ch_a_key, np.zeros(len(r1_r4["t_grid_s"]), dtype=bool))
-    ok = ok_arm & mg["HEAD"]["obs_ok"] & mg[ua_slot]["obs_ok"] & mg[ctrl_slot]["obs_ok"]
+    ok = mg["HEAD"]["obs_ok"] & mg[ua_slot]["obs_ok"] & mg[ctrl_slot]["obs_ok"]
+    # A reacquisition can be in a different optical frame. Keep the clean
+    # side of a loss and normal file boundaries. A bridge does not break
+    # support. Only reconnects on this arm invoke the R2 FIR horizon.
+    radius = int(np.ceil(HALF_WIN_S / bm["dt_s"])) + 2
+    for slot in (ua_slot, ctrl_slot):
+        connected = geom[slot]["chunk_ok"]
+        for first, last in contiguous_runs(connected):
+            if first <= 1:
+                continue  # native stream may start one tick after the file
+            if last < len(connected) - 1 and last-first < round(2 * HALF_WIN_S * bm["fs_hz"]):
+                ok[first:last] = False  # no full FIR window between hard losses
+            else:
+                ok[first:min(first + radius, last)] = False
+
     if int(np.sum(ok)) < 10:
         return None
 
@@ -695,6 +718,69 @@ def _build_strap_cloud(
 # ---------------------------------------------------------------------------
 # Section 4: Public R6 entry point
 # ---------------------------------------------------------------------------
+def _preserve_other_pairs(
+    name: str, result: dict[str, Any], bm: dict[str, Any], r1_r4: dict[str, Any]
+) -> None:
+    """A missing density feature cannot veto an independently observed joint.
+
+    Use a typical weight from this recording where the shared pose descriptor
+    is absent. Neither missing sensor values nor synthetic poses enter the KDE.
+    R7, R8 and R12 still independently check both ends of each actual edge.
+    """
+    if name not in ("svf_body", "strap", "lower"):
+        return
+    band = "strap_4_2hz" if name == "strap" else "body_3_5hz"
+    masks = bm["masks"][band]
+    edges = [("HIP", "L_TH"), ("HIP", "R_TH"), ("L_TH", "L_SH"), ("R_TH", "R_SH")]
+    if name != "lower":
+        if np.any(masks["WAIST"]["deriv_ok"]):
+            edges.extend([("CHEST", "WAIST"), ("WAIST", "HIP")])
+        else:
+            edges.append(("CHEST", "HIP"))
+        if name == "svf_body":
+            edges.append(("HEAD", "CHEST"))
+        else:
+            edges.extend([("CHEST", "L_UA"), ("CHEST", "R_UA")])
+
+    def usable(slot: str) -> bool:
+        return (not r1_r4.get("polarity", {}).get(slot, {}).get("quarantined", False)
+                and bool(r1_r4.get("input_stats", {}).get(slot, {}).get("has_acceleration", True)))
+
+    valid = result["valid_mask"]
+    extra = np.zeros_like(valid)
+    for left, right in edges:
+        if usable(left) and usable(right):
+            extra |= masks[left]["deriv_ok"] & masks[right]["deriv_ok"]
+    extra &= ~valid
+    if name == "lower":
+        # R7 can match a knee without a measured headset or pelvis.
+        # Neither invent lower-body poses nor override R5's activity score.
+        geom = bm["masks"]["geom"]
+        extra &= ~(geom["HEAD"]["obs_ok"] & geom["HIP"]["obs_ok"])
+    result["pair_only_mask"] = extra
+    if not extra.any():
+        return
+    w = result["w_bal"]
+    # All unclassified samples share at most one inverse-density unit and
+    # receive at most the median weight of a classified sample. No fake
+    # observation or pose is added to the main density calculation.
+    dt = bm["dt_s"]
+    mass = float(extra.sum()) * dt
+    unit = dt / (mass + _DEFAULT_RHO_FLOOR_S)
+    if np.any(valid):
+        unit = min(unit, float(np.median(w[valid])))
+    w[extra] = unit
+    result["rho_s"][extra] = mass
+    result["s_w"][extra] = 1.0
+    result["available"] = True
+    result["dt_s"] = dt
+    valid[extra] = True
+    total = float(w.sum())
+    eff = total * total / max(float(w @ w), _EPS)
+    result.update(n_valid=int(valid.sum()), sum_w_s=total, n_eff=eff,
+                  n_eff_frac=eff / int(valid.sum()), n_eff_time_s=eff * result["dt_s"])
+
+
 def run_r6_pose_balance(
     r1_r4: dict[str, Any],
     r5: dict[str, Any],
@@ -735,6 +821,7 @@ def run_r6_pose_balance(
                 "s_w": np.zeros(len(t_grid), dtype=np.float64),
                 "meta": {},
             }
+            _preserve_other_pairs(name, subsystems[name], bm, r1_r4)
             continue
         feats, s_w, meta = built
         res = denseweight_ckdtree(
@@ -748,6 +835,7 @@ def run_r6_pose_balance(
         res["available"] = res["n_valid"] > 0
         res["s_w"] = s_w
         res["meta"] = meta
+        _preserve_other_pairs(name, res, bm, r1_r4)
         subsystems[name] = res
 
     return {

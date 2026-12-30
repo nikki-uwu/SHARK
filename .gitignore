@@ -10,6 +10,13 @@ to_delete/
 backups/
 processing_cache/
 
+# Generated SHARK v4.0 viewer caches and exported artifacts
+unified_proportions_and_mounting/viewer/cache/
+unified_proportions_and_mounting/viewer/data/
+unified_proportions_and_mounting/viewer/models/
+unified_proportions_and_mounting/viewer/signals/
+unified_proportions_and_mounting/viewer/movement-data.js
+
 # Personal local notes
 NIKKI_LISTEN_STORY_AND_REFLECTION.txt
 

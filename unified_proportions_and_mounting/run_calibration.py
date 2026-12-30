@@ -1,4 +1,4 @@
-"""Standalone CLI runner for SHARK Unified Proportions & Mounting v3.4 (R1-R12).
+"""Standalone CLI runner for SHARK Unified Proportions & Mounting v4.0 (R1-R12).
 
 Runs the offline unified calibration pipeline on a SLIMEHR1 or SLIMEHR2 .slimebin
 capture in either:
@@ -142,6 +142,7 @@ def _build_export_payload(
                 "gamma_local": float(m.get("gamma_local", float("nan"))),
                 "local_s2s_obs": bool(m.get("local_s2s_obs", False)),
                 "z2_ambiguous": bool(m.get("z2_ambiguous", False)),
+                "attachment_stale_at_end": bool(m.get("attachment_stale_at_end", False)),
             }
 
     return _to_json_safe(
@@ -156,13 +157,15 @@ def _build_export_payload(
             "openvr_pose_lead_tau": out.get("openvr_pose_lead_tau"),
             "summary": out.get("summary", {}),
             "timings_s": out.get("timings_s", {}),
-            "bones_m": r8_f.get("bones_m", {}),
+            "bones_m": out.get("bones_m") or r8_f.get("bones_m", {}),
             "floor": {
                 "y_floor_m": r8_f.get("y_floor_m"),
                 "raw_y_floor_m": r8_f.get("raw_y_floor_m", r8_f.get("y_floor_m")),
                 "floor_status": r8_f.get("floor_status"),
                 "floor_height_warning": r8_f.get("floor_height_warning"),
                 "suggested_floor_offset_m": r8_f.get("suggested_floor_offset_m"),
+                "floor_warning_message": r8_f.get("floor_warning_message", ""),
+                "floor_sensitivity": r8_f.get("floor_sensitivity"),
             },
             "observability": {
                 "global_heading_status": r12.get("global_heading_status"),
@@ -180,6 +183,8 @@ def _build_export_payload(
                 "svf_slips": r10.get("svf_slips", []),
                 "gpcb_slips": r10.get("gpcb_slips", []),
                 "rejected_bouts": r10.get("rejected_bouts", []),
+                "slip_warnings": r10.get("slip_warnings", []),
+                "attachment_stale_at_end": r10.get("attachment_stale_at_end", {}),
             },
             "r11": {
                 "n_escapes": r11.get("n_escapes", 0),
@@ -202,7 +207,7 @@ def _print_summary(
     r12 = out.get("r12") or {}
     timings = out.get("timings_s") or {}
 
-    print("=== SHARK Unified Proportions & Mounting v3.4 ===")
+    print("=== SHARK Unified Proportions & Mounting v4.0 ===")
     print(f"Capture               : {slimebin_path}")
     print(
         f"Format / Duration     : {meta.get('format', 'unknown')} / "
@@ -210,7 +215,10 @@ def _print_summary(
     )
     print(f"Mode                  : {cli_mode} (solver={summ.get('mode', cli_mode)})")
     print(f"Bone Source           : {bone_source}")
-    print(f"OpenVR Lead Tau       : {'ON' if use_tau else 'OFF (tau=0 default)'}")
+    print(f"Global optical shift  : {'ON' if use_tau else 'OFF'}")
+    print(f"Local HEAD-CHEST lead : {1e3 * summ.get('local_hc_tau_s', 0.0):+.1f} ms")
+    if summ.get("lying_only_clip", False):
+        print("No standing reference. Local confidence does not verify a standing mount.")
     if use_tau and isinstance(out.get("openvr_pose_lead_tau"), dict):
         tinfo = out["openvr_pose_lead_tau"]
         print(
@@ -267,7 +275,7 @@ def _print_summary(
             )
 
     if cli_mode == "fts":
-        bones = r8_f.get("bones_m") or {}
+        bones = out.get("bones_m") or r8_f.get("bones_m") or {}
         if isinstance(bones, dict) and bones:
             print("")
             print("--- Solved Bone Lengths (FTS, m) ---")
@@ -288,7 +296,7 @@ def _print_summary(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run SHARK Unified Proportions & Mounting v3.4 (R1-R12) on a .slimebin capture."
+        description="Run SHARK Unified Proportions & Mounting v4.0 (R1-R12) on a .slimebin capture."
     )
     parser.add_argument(
         "slimebin",

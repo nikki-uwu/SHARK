@@ -51,6 +51,7 @@ def run_pipeline_r1_r7(
     )
     t_r7 = time.perf_counter() - t3
 
+    out["accel_bias"] = dict(out.get("accel_bias", {}))
     out["r5"] = r5
     out["r6"] = r6
     out["r7"] = r7

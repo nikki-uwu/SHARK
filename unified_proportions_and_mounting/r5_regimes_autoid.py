@@ -46,10 +46,11 @@ from r1_loader import IMU_SENSORS, compute_omega_from_R
 from r2_precond import contiguous_runs
 
 # Single-line difference between v3.4 (False = Git f5a1e52) and v3.5 (True = Fix B)
-_LEGACY_IN_PLACE_BEND_RELAXATION = False
+_LEGACY_IN_PLACE_BEND_RELAXATION = True
 
 _EPS = 1e-9
 _MIN_HEIGHT_SCALE_M = 0.80
+_REF_DROP_HEIGHT_M = 1.60  # Shift-invariant reference stature scale for drop_frac / hand_drop_frac
 _MAX_POSTURE_GAP_S = 0.35
 
 # Gemini monotonic Gaussian shank-pendulum likelihood scales (4.2 Hz strap data)
@@ -421,7 +422,8 @@ def _compute_hmd_kinematics(r1_r4: dict[str, Any]) -> dict[str, Any]:
         y_high_m = float(np.percentile(pos[fin_pos, 1], 95))
     else:
         y_high_m = 0.0
-    height_scale_m = max(y_high_m, _MIN_HEIGHT_SCALE_M)
+    # Constant shift-invariant scale so drop_frac and hand_drop_frac do not depend on y_floor=0
+    height_scale_m = _REF_DROP_HEIGHT_M
 
     head_y = np.where(fin_pos, pos[:, 1], np.nan)
     drop_frac = np.where(fin_pos, (y_high_m - pos[:, 1]) / height_scale_m, 0.0)

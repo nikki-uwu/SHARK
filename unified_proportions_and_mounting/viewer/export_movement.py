@@ -1,0 +1,175 @@
+"""Export the viewer's R5 scores and unpinned post-R8 stance check from V2."""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import math
+from pathlib import Path
+
+from viewer_pipeline import AM_IDS, DEFAULT_IDS, HERE, solve
+from viewer_stance import run_pivot_motion, combine_stance
+import numpy as np
+
+
+CONTEXT_SCORES = (
+    "planted_L_w",
+    "planted_R_w",
+    "body_still_w",
+    "quiet_stand_w",
+    "walk_swing_w",
+    "bend_exc_w",
+    "non_seated_w",
+    "chest_sag_guard_w",
+)
+GEMINI_SCORES = (
+    "foot_contact_L_w",
+    "foot_contact_R_w",
+    "ankle_still_L_w",
+    "ankle_still_R_w",
+    "support_with_motion_L_w",
+    "support_with_motion_R_w",
+    "stance_posture_w",
+)
+REFERENCE = (
+    "i0",
+    "t0_s",
+    "hmd_yaw_stand_deg",
+    "y_stand_hmd_m",
+    "y_high_m",
+    "anchor_score",
+    "used_fallback",
+    "body_omega_rms_dps",
+    "hmd_yaw_rate_dps",
+    "hand_drop_frac",
+    "head_tilt_deg",
+    "drop_frac",
+)
+AUTO = ("identified", "n_active", "n_exact_match", "margin")
+
+
+def packed(a) -> str:
+    return base64.b64encode(np.asarray(a, dtype="<f8").tobytes()).decode("ascii")
+
+
+def small(obj: dict, keys: tuple[str, ...]) -> dict:
+    out = {}
+    for key in keys:
+        v = obj.get(key)
+        if isinstance(v, np.generic):
+            v = v.item()
+        out[key] = None if isinstance(v, float) and not math.isfinite(v) else v
+    return out
+
+
+def extract(key, pipe):
+    mode, scale_source = ("am", "meta") if key in AM_IDS else ("setup", "none")
+    r5 = pipe["r5"]
+    n = len(r5["t_grid_s"])
+    anchor = r5["stand_anchor"]
+    ref = small(anchor, REFERENCE)
+    clean_ref = small(r5["stand_anchor_clean"], REFERENCE) if "stand_anchor_clean" in r5 else None
+    auto = small(r5["auto_id"], AUTO) if r5["auto_id"] is not None else None
+    clean_t0_str = f"{clean_ref['t0_s']:.2f}s" if clean_ref else "n/a"
+    print(
+        f"{key} ({mode}/{scale_source}) N={n} t0={ref['t0_s']:.2f}s"
+        f" clean_t0={clean_t0_str}"
+        f" auto_id={auto}",
+        flush=True,
+    )
+    ref["anchor_score_ts"] = packed(anchor["anchor_score_ts"])
+
+    out = {
+        "t": packed(r5["t_grid_s"]),
+        "stand_anchor": ref,
+        "auto_id": auto,
+        **{k: packed(r5[k]) for k in CONTEXT_SCORES},
+        **{k: packed(r5[k]) for k in GEMINI_SCORES},
+    }
+    if clean_ref is not None:
+        out["stand_anchor_clean"] = clean_ref
+
+    # Walk motion (no 0.35 HMD-only floor)
+    wm_ok = np.asarray(r5["walk_motion_valid"], dtype=bool)
+    out["walk_motion_w"] = packed(np.where(wm_ok, r5["walk_motion_w"], np.nan))
+
+    # Local velocity-canceling support curves from merged R5
+    for side in ("L", "R"):
+        lv = np.asarray(r5[f"pivot_valid_{side}"], dtype=bool)
+        out[f"shank_still_{side}_w"] = packed(np.where(lv, r5[f"shank_still_{side}_w"], np.nan))
+        for mname in ("support", "pivot_fixed", "rolling"):
+            out[f"{mname}_{side}_w"] = packed(np.where(lv, r5[f"{mname}_{side}_w"], np.nan))
+
+    # Do not mutate the pipeline shared by all tab exporters.
+    geo = run_pivot_motion(pipe, pipe["r8_final"])
+    comb = combine_stance({**pipe, "r5_motion": geo})
+    geo_counts = {}
+    for side in ("L", "R"):
+        gv = np.asarray(geo[f"pivot_valid_{side}"], dtype=bool)
+        cv = np.asarray(comb[f"valid_{side}"], dtype=bool)
+        geo_counts[side] = int(np.sum(gv))
+        out[f"source_{side}"] = packed(comb[f"source_{side}"])
+        for mname in ("support", "pivot_fixed", "rolling"):
+            out[f"geo_{mname}_{side}_w"] = packed(np.where(gv, geo[f"{mname}_{side}_w"], np.nan))
+            out[f"stance_{mname}_{side}_w"] = packed(np.where(cv, comb[f"{mname}_{side}_w"], np.nan))
+    shd = np.asarray(comb["shared_height_disagreement"], dtype=np.float64)
+    out["shared_height_disagreement"] = packed(shd)
+    pct_l = 100.0 * geo_counts["L"] / max(1, n)
+    pct_r = 100.0 * geo_counts["R"] / max(1, n)
+    shd_n = int(np.sum(shd > 0.5))
+    print(
+        f"  2nd-pass geo {key}: geo_L={geo_counts['L']}/{n} ({pct_l:.1f}%)"
+        f" geo_R={geo_counts['R']}/{n} ({pct_r:.1f}%)"
+        f" shared_height_disagreement={shd_n} ticks",
+        flush=True,
+    )
+    if key in DEFAULT_IDS and min(pct_l, pct_r) <= 90:
+        raise ValueError(f"{key} lost second-pass geometry coverage")
+    return out
+
+
+def export_for_viewer(key, pipe, out_dir):
+    records = {key: extract(key, pipe)}
+    text = "Object.assign(window.sharkMovement, " + json.dumps(
+        records, separators=(",", ":"), allow_nan=False
+    ) + ");\n"
+    (out_dir / "movement.js").write_text(text, encoding="ascii")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Export movement-data.js from SHARK v4.0 merged R5.")
+    ap.add_argument("--out", default=str(HERE / "movement-data.js"), help="Output JS file path.")
+    args = ap.parse_args()
+    captures = {key: extract(key, solve(key)) for key in DEFAULT_IDS}
+    text = """// Generated by export_movement.py from unified_proportions_and_mounting merged R5 (r8_final geometry).
+(() => {
+  'use strict';
+  const records = """ + json.dumps(captures, separators=(",", ":"), allow_nan=False) + """;
+  window.sharkMovement = records;
+  function decode(text) {
+    if (Uint8Array.fromBase64) return new Float64Array(Uint8Array.fromBase64(text).buffer);
+    const raw = atob(text), bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = raw.charCodeAt(i);
+    return new Float64Array(bytes.buffer);
+  }
+  window.loadMovement = async id => {
+    if (!Object.hasOwn(records, id)) throw new Error('Unknown recording ' + id);
+    const r = records[id];
+    if (typeof r.t === 'string') {
+      for (const key of Object.keys(r)) {
+        if (typeof r[key] === 'string') r[key] = decode(r[key]);
+      }
+      r.stand_anchor.anchor_score_ts = decode(r.stand_anchor.anchor_score_ts);
+    }
+    return r;
+  };
+})();
+"""
+    dest = Path(args.out)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text, encoding="utf-8")
+    print("Wrote", dest, dest.stat().st_size, "bytes", flush=True)
+
+
+if __name__ == "__main__":
+    main()

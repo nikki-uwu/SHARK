@@ -22,6 +22,8 @@ from typing import Any
 import numpy as np
 
 from r1_loader import IMU_SENSORS
+from r2_precond import (OPT_JUMP_OM_HEAD_DPS, OPT_JUMP_V_HEAD, OPT_JUMP_PAD_S,
+                        dedup_strict_time)
 from r3_filter_bank import d2_uniform_chunked
 
 _EPS = 1e-12
@@ -80,6 +82,32 @@ def _weighted_circ_mean_rad(angles: np.ndarray, weights: np.ndarray) -> float:
     if c * c + s * s <= _EPS:
         return 0.0
     return float(math.atan2(s, c))
+
+
+def _weighted_circ_mode_median_rad(angles: np.ndarray, weights: np.ndarray) -> float:
+    """Robust circular mode + weighted circular median resisting asymmetric gaze skew."""
+    w = np.asarray(weights, dtype=np.float64)
+    a = np.asarray(angles, dtype=np.float64)
+    ok = np.isfinite(a) & np.isfinite(w) & (w > 0.0)
+    if not np.any(ok):
+        return 0.0
+    aw = np.asarray(_wrap_rad(a[ok]), dtype=np.float64)
+    ww = w[ok]
+    if aw.size < 20:
+        return _weighted_circ_mean_rad(aw, ww)
+    # 72-bin (5 deg) smoothed circular histogram finds the dominant upright torso mode
+    bins = np.linspace(-math.pi, math.pi, 73)
+    hist, _ = np.histogram(aw, bins=bins, weights=ww)
+    hist_smooth = 0.25 * np.roll(hist, -1) + 0.5 * hist + 0.25 * np.roll(hist, 1)
+    k0 = int(np.argmax(hist_smooth))
+    mu = 0.5 * float(bins[k0] + bins[k0 + 1])
+    # Global weighted circular median unwrapped around the dominant mode
+    rel = np.asarray(_wrap_rad(aw - mu), dtype=np.float64)
+    order = np.argsort(rel, kind="mergesort")
+    cw = np.cumsum(ww[order])
+    idx = int(np.searchsorted(cw, 0.5 * cw[-1]))
+    med_rel = float(rel[order[min(idx, order.size - 1)]])
+    return float(_wrap_rad(mu + med_rel))
 
 
 def _is_sensor_usable_for_r7(r1_r4: dict[str, Any], sensor: str, band: str) -> tuple[bool, str]:
@@ -163,6 +191,14 @@ def _edge_weights(
             continue
         w_full = np.asarray(sc["w_bal"], dtype=np.float64)
         w = np.where(np.isfinite(w_full[ok_mask]) & (w_full[ok_mask] > 0.0), w_full[ok_mask], 0.0)
+        # The controller determines pose density, but is not part of
+        # the chest-to-arm accelerometer pair. Cap unknown-pose mass.
+        if (not is_optical_anchor and name in ("arm_L", "arm_R")
+                and np.any(w == 0) and np.any(w > 0)):
+            dt = float(r6["dt_s"])
+            missing = w == 0
+            limit = dt / (dt * missing.sum() + 0.0375)
+            w[missing] = min(float(np.median(w[w > 0])), limit)
         sw = float(np.sum(w))
         sw2 = float(np.sum(w * w))
         n_eff = (sw * sw) / sw2 if sw2 > _EPS else 0.0
@@ -552,12 +588,86 @@ def _sync_s1_graph(
     return phi_rel, comp_map, disconnected
 
 
+def _optical_frame_status(r1_r4: dict[str, Any], r6: dict[str, Any]) -> str:
+    """Check R2-flagged HMD jumps on native times, before the padded gap.
+
+    One timestamped increment of cumulative world rotation is the rotation
+    vector between successive poses. Its Y component measures a yaw step.
+    A real turn may be fast. A room reorientation affects all visible
+    optical sources together, even across a short raw interruption.
+    """
+    if not r1_r4.get("input_stats", {}).get("HEAD", {}).get("jump", 0):
+        return "no_head_jump"
+
+    def changes(s):
+        raw = r1_r4.get("raw", {}).get(s)
+        if not raw:
+            return None
+        idx, ts = dedup_strict_time(raw["t_real_s"], None, raw["real_mask"])
+        if len(ts) < 2:
+            return None
+        return (ts[1:], np.diff(ts), np.diff(raw["rot_xyz_deg"][idx, 1]),
+                np.diff(raw["pos_xyz_m"][idx], axis=0))
+
+    head = changes("HEAD")
+    if head is None:
+        return "missing_jump_evidence"
+    hands = [d for d in (changes("L_CTRL"), changes("R_CTRL")) if d is not None]
+    times, dt, yaw, pos = head
+    # Require both a native jump and a change too large for one output tick.
+    rapid = np.abs(yaw) > OPT_JUMP_OM_HEAD_DPS * np.maximum(dt, r6["dt_s"])
+    d = np.linalg.norm(pos, axis=1)
+    status = "head_jump_below_yaw_limit"
+    for i in np.flatnonzero(rapid | (d > OPT_JUMP_V_HEAD * dt)):
+        rotation, translation = [], []
+        for ht, hdt, hy, hp in hands:
+            j = int(np.argmin(np.abs(ht - times[i])))
+            if abs(ht[j] - times[i]) > OPT_JUMP_PAD_S or hdt[j] > 2 * OPT_JUMP_PAD_S:
+                continue
+            rotation.append(abs(hy[j] - yaw[i]) < 0.5 * abs(yaw[i]))
+            translation.append(np.linalg.norm(hp[j] - pos[i]) < 0.5 * d[i])
+        if rapid[i]:
+            if rotation and all(rotation):
+                return "shared_yaw_jump"
+            if not rotation or abs(yaw[i]) >= 20.0:
+                return "unconfirmed_yaw_jump"
+            status = "inconsistent_optical_step"
+        elif translation and all(translation):
+            status = "shared_position_jump"
+    return status
+
+
+def _bend_graph_status(
+    ref: str, main_comp: list[str], edges: list[dict[str, Any]],
+    hc: dict[str, Any] | None,
+) -> str:
+    """A disconnected component has a free yaw even when its own edges are strong."""
+    required = {"CHEST", "L_TH", "R_TH"}
+    if not required.issubset(main_comp):
+        return "missing_or_disconnected_bend_imu"
+    if not (hc and hc["strong"] and hc["usable"] and hc["graph_weight"] > 0):
+        return "weak_head_chest_anchor"
+    reached = {ref}
+    while True:
+        before = len(reached)
+        for e in edges:
+            if e["strong"] and e["usable"] and e["graph_weight"] > 0:
+                if e["sa"] in reached or e["sb"] in reached:
+                    reached.update((e["sa"], e["sb"]))
+        if required.issubset(reached):
+            return "anchored"
+        if len(reached) == before:
+            return "weak_bend_path"
+
+
 def _estimate_psi_body0_and_yaw_travel(
     r1_r4: dict[str, Any],
     r5: dict[str, Any],
     r6: dict[str, Any],
     phi_init_rad: dict[str, float],
     active_imus: list[str],
+    *,
+    bend_graph: str = "unchecked_graph",
 ) -> dict[str, Any]:
     """Estimate global torso heading psi_body0 (glance-safe) and torso yaw travel."""
     geom = r1_r4["copies"]["geom"]
@@ -577,7 +687,15 @@ def _estimate_psi_body0_and_yaw_travel(
             "torso_yaw_range_deg": 0.0,
             "torso_yaw_cum_deg": 0.0,
             "hmd_horiz_travel_m": 0.0,
+            "hmd_horiz_span_m": 0.0,
             "hmd_horiz_travel_frac": 0.0,
+            "hmd_horiz_span_frac": 0.0,
+            "gaze_seed_deg": float(_wrap_deg(hmd_yaw_stand_rad * _RAD2DEG)),
+            "flex_seed_deg": None,
+            "used_flex_seed": False,
+            "forward_seed_source": "stand_fallback",
+            "forward_seed_reason": "no_torso_or_head",
+            "bend_shared_samples": 0,
             "stand_diff_deg": 0.0,
             "n_calm_agree": 0,
         }
@@ -641,13 +759,57 @@ def _estimate_psi_body0_and_yaw_travel(
     if int(np.sum(calm_hmd)) >= 20:
         w_calm = np.exp(-0.5 * (hmd_w_dps[calm_hmd] / 10.0) ** 2)
         diff_cand = _wrap_rad(hmd_yaw[calm_hmd] - yaw_rel_body[calm_hmd])
-        psi_body0_rad = _weighted_circ_mean_rad(diff_cand, w_calm)
+        psi_body0_rad = _weighted_circ_mode_median_rad(diff_cand, w_calm)
         stand_diff_deg = float(_wrap_deg((psi_body0_rad - hmd_yaw_stand_rad) * _RAD2DEG))
     else:
         psi_body0_rad = float(_wrap_rad(hmd_yaw_stand_rad))
         stand_diff_deg = 0.0
 
+    # A quiet gaze can point at a menu. During a corroborated, sustained
+    # knee bend the trunk inclines forwards while each thigh's upper pole
+    # inclines backwards. Undo the whole segment turn first. This yields
+    # three estimates of standing forward, with no stride-direction prior.
+    gaze_seed = float(psi_body0_rad)
+    flex_deg = None
+    reason = bend_graph
+    n_shared = 0
+    slots = (("CHEST", -1.0), ("L_TH", 1.0), ("R_TH", 1.0))
+    if bend_graph == "anchored":
+        joint = ok_h.copy()
+        for slot, _ in slots:
+            joint &= mg[slot]["obs_ok"]
+        keep = (joint & (r5["bend_exc_w"] > 0.5) & (r5["non_seated_w"] > 0.5)
+                & (r5["chest_sag_guard_w"] > 0.5) & (r5["diagnostics"]["drop_frac"] > 0.10))
+        n_shared = int(np.sum(keep))
+        if not joint[i0]:
+            reason = "unobserved_standing_reference"
+        elif n_shared < 50:
+            reason = "insufficient_joint_bend"
+        else:
+            directions = []
+            for slot, sign in slots:
+                R = geom[slot]["R_so3"]
+                hv = sign * np.mean(R[keep, 1, :], axis=0) @ R[i0].T @ _rot_y_mat(phi_init_rad[slot]).T
+                if not np.all(np.isfinite(hv)) or np.hypot(hv[0], hv[2]) < 0.25:
+                    reason = "insufficient_tilt"
+                    break
+                directions.append(math.atan2(-hv[0], -hv[2]))
+            if len(directions) == len(slots):
+                same = np.asarray(directions)
+                mean = _weighted_circ_mean_rad(same, np.ones(len(slots)))
+                reason = "bend_directions_disagree"
+                if np.max(np.abs(_wrap_rad(same - mean))) <= math.radians(20):
+                    flex_deg = float(np.degrees(mean))
+                    reason = "corroborated_bend"
+                    psi_body0_rad = float(_wrap_rad(mean))
+
     return {
+        "forward_seed_source": "corroborated_bend" if flex_deg is not None else "gaze_only_weak",
+        "forward_seed_reason": reason,
+        "bend_shared_samples": n_shared,
+        "gaze_seed_deg": float(np.degrees(gaze_seed)),
+        "flex_seed_deg": flex_deg,
+        "used_flex_seed": bool(psi_body0_rad != gaze_seed),
         "psi_body0_rad": float(_wrap_rad(psi_body0_rad)),
         "psi_body0_deg": float(_wrap_deg(psi_body0_rad * _RAD2DEG)),
         "hmd_yaw_stand_deg": float(_wrap_deg(hmd_yaw_stand_rad * _RAD2DEG)),
@@ -767,6 +929,14 @@ def run_r7_coarse_search(
         K_i = _get_d2(band, sa)[idx]
         K_j = _get_d2(band, sb)[idx]
 
+        # Walking makes the neck joint acceleration observable even when
+        # stationary-head pose weight is zero. Keep the existing weak-motion
+        # path unless the chest itself carries horizontal excitation.
+        if sa == "HEAD" and sb == "CHEST":
+            power = np.mean(a_j[:, 0]**2 + a_j[:, 2]**2)
+            if power >= min_avg_pow:
+                w, n_eff, w_src = np.full(len(idx), 1.0 / len(idx)), float(len(idx)), "uniform_head_dynamics"
+
         # Guard against any non-finite sample slipping through
         fin = (
             np.all(np.isfinite(a_i), axis=1)
@@ -868,7 +1038,13 @@ def run_r7_coarse_search(
     )
 
     # --- Global torso heading & dual observability gates ---
-    yaw_stats = _estimate_psi_body0_and_yaw_travel(r1_r4, r5, r6, phi_init_rad, active_imus)
+    hc = edges_by_name.get("HEAD-CHEST")
+    frame_status = _optical_frame_status(r1_r4, r6)
+    jump = frame_status in ("shared_yaw_jump", "unconfirmed_yaw_jump", "missing_jump_evidence")
+    yaw_stats = _estimate_psi_body0_and_yaw_travel(
+        r1_r4, r5, r6, phi_init_rad, active_imus,
+        bend_graph="optical_yaw_discontinuity" if jump else _bend_graph_status(ref_imu, main_comp, imu_edges, hc),
+    )
 
     # Local S2S observability per IMU
     weak_edges = [e["edge"] for e in edges if not e["strong"]]
@@ -901,7 +1077,6 @@ def run_r7_coarse_search(
     }
 
     # Global room-yaw observability (catches short prefixes like 005400_0_32s!)
-    hc = edges_by_name.get("HEAD-CHEST")
     hc_ok = bool(hc is not None and hc["usable"])
     hc_horiz_rms = float(math.sqrt(max(hc["horiz_pow_i"], 0.0))) if hc_ok else 0.0
     hc_r2 = float(hc["r2"]) if hc_ok else 0.0
@@ -914,13 +1089,17 @@ def run_r7_coarse_search(
     # 2) Non-trivial HEAD-CHEST S^1 heading identifiability (R^2 >= 0.15, dimensionless
     #    basin margin >= 0.015, normalized FIM curvature >= 0.05) -- avoids brittle meter
     #    or weighted-quiet RMS cutoffs that penalize calm captures like 040657!
-    # 3) Torso yaw excitation >= 35 deg OR substantial HMD horizontal travel (>= 0.60 * H)
-    # 4) StandAnchor-vs-calm-HMD agreement within 20 deg (guards opening glances)
+    # 3) Torso yaw excitation >= 35 deg OR substantial HMD translation that has BOTH
+    #    cumulative travel >= 0.60 * H AND real spatial span >= 0.25 * H (prevents
+    #    in-place fidgeting/lying-flat jitter like rec_100657 from faking translation).
+    # 4) stand_diff_deg is retained as diagnostic telemetry only (NOT a hard veto),
+    #    because a single-instant OVR-menu glance during stand_anchor must not kill a
+    #    dynamically well-observed room-yaw calibration.
     torso_turn_ok = bool(yaw_stats["torso_yaw_range_deg"] >= 35.0)
     hc_exc_ok = bool(hc_ok and hc_r2 >= 0.15 and hc_margin >= 0.015 and hc_fim >= 0.05)
-    hmd_travel_ok = bool(yaw_stats["hmd_horiz_travel_frac"] >= 0.60 or yaw_stats["hmd_horiz_span_frac"] >= 0.25)
+    hmd_travel_ok = bool(yaw_stats["hmd_horiz_travel_frac"] >= 0.60 and yaw_stats["hmd_horiz_span_frac"] >= 0.25)
     stand_agree_ok = bool(abs(yaw_stats["stand_diff_deg"]) <= 20.0)
-    global_ok = bool(has_opt_anchor and hc_exc_ok and (torso_turn_ok or hmd_travel_ok) and stand_agree_ok)
+    global_ok = bool(has_opt_anchor and hc_exc_ok and (torso_turn_ok or hmd_travel_ok) and not jump)
 
     reasons_unobs: list[str] = []
     if not has_opt_anchor:
@@ -929,10 +1108,12 @@ def run_r7_coarse_search(
         reasons_unobs.append("weak_head_chest_horiz_excitation")
     if not (torso_turn_ok or hmd_travel_ok):
         reasons_unobs.append("low_torso_yaw_and_travel")
-    if not stand_agree_ok:
-        reasons_unobs.append("stand_anchor_hmd_mismatch")
 
+    if jump:
+        reasons_unobs.append(frame_status)
+    yaw_stats["optical_frame_status"] = frame_status
     global_room_yaw_obs = {
+        "optical_frame_status": frame_status,
         "observable": global_ok,
         "reasons": reasons_unobs,
         "n_optical_anchors": len(room_votes),
@@ -950,6 +1131,7 @@ def run_r7_coarse_search(
         "hmd_horiz_travel_frac": float(yaw_stats["hmd_horiz_travel_frac"]),
         "hmd_horiz_span_frac": float(yaw_stats["hmd_horiz_span_frac"]),
         "stand_diff_deg": float(yaw_stats["stand_diff_deg"]),
+        "stand_agree_diag_ok": stand_agree_ok,
     }
 
     # Lower-damper gain hint (neutral default; R8 may refine from knee flexion excitation)

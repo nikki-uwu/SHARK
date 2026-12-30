@@ -1,0 +1,32 @@
+#analysisTabs {flex-wrap:wrap}
+#kneeTools {border-top:1px solid var(--line)}
+#kneeTools .kn-choices {display:grid; gap:4px; margin:9px 0 16px}
+#kneeTools .kn-bands {grid-template-columns:repeat(3,minmax(0,1fr))}
+#kneeTools .kn-bands button {padding-inline:4px; white-space:nowrap}
+#kneeTools button:not(.active):not(:hover) {background:var(--quiet); border-color:transparent}
+#knShowPlane {width:100%; color:var(--accent)}
+#kneeTools p {font-size:12px; color:var(--muted); line-height:1.55; margin:9px 4px}
+#kneeLegend b {color:var(--text)}
+#kneeAnalysis {flex:1; min-height:0; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin}
+#kneeAnalysis:focus-visible {outline:1px solid var(--accent)}
+#knCharts {display:grid; gap:var(--gutter); grid-template-columns:repeat(2,minmax(0,1fr))}
+#knPlanes {grid-column:1/-1}
+.kn-column {min-width:0; display:grid; grid-template-rows:repeat(3,clamp(340px,43vh,560px)); gap:var(--gutter); container-type:inline-size}
+.kn-column section {display:flex; flex-direction:column; min-width:0; background:var(--card); border:1px solid var(--line); border-radius:9px; overflow:hidden}
+.kn-column header {display:flex; align-items:center; flex-wrap:wrap; gap:4px 12px; padding:8px 11px; border-bottom:1px solid var(--line); background:var(--quiet); font-size:12px; color:var(--muted)}
+.kn-column h3 {margin-right:auto; font-size:13px; font-weight:600; color:var(--text)}
+.kn-column header span {display:flex; align-items:center; gap:6px; white-space:nowrap}
+.kn-guide:before {content:""; width:19px; border-top:2px dashed var(--muted)}
+.kn-column output {display:block; border-top:1px solid var(--line); padding:6px 12px; font-size:12px; font-variant-numeric:tabular-nums; color:var(--muted); min-height:29px}
+.kn-plot {position:relative; flex:1; min-height:0}
+.kn-plot canvas {position:absolute; inset:0; width:100%; height:100%; cursor:crosshair}
+.kn-plot i {position:absolute; width:11px; height:11px; transform:translate(-50%,-50%); pointer-events:none; border:2px solid var(--cursor); box-shadow:0 0 0 1px var(--card); border-radius:50%}
+@container (max-width:365px) {
+  .kn-column header .kn-count {display:none}
+  .kn-column header {font-size:11px; gap:4px 8px; padding:6px 8px}
+  .kn-column output {font-size:11px; padding:6px 8px}
+}
+@media (max-width:1160px) {
+  .kn-column header {font-size:11px; gap:4px 10px; padding:6px 8px}
+  .kn-column output {font-size:11px}
+}

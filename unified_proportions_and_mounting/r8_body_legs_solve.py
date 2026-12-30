@@ -31,12 +31,47 @@ import time
 from typing import Any
 
 import numpy as np
+from scipy.ndimage import uniform_filter1d
 from scipy.sparse import lil_matrix
 
-from r3_filter_bank import d2_uniform_chunked
+from pelvis_motion import moving_pelvis
+from r3_filter_bank import _apply_sos_chunked, _build_band_sos, d2_uniform_chunked
 
 _EPS = 1e-12
 _RAD2DEG = 180.0 / math.pi
+
+
+def _nan_safe_spline_interp(t_grid: np.ndarray, y: np.ndarray, t_q: np.ndarray) -> np.ndarray:
+    from scipy.interpolate import CubicSpline
+
+    fin = np.isfinite(y)
+    out = np.full(t_q.shape, np.nan, dtype=np.float64)
+    if int(np.sum(fin)) < 4:
+        if int(np.sum(fin)) >= 2:
+            out[:] = np.interp(t_q, t_grid[fin], y[fin])
+        return out
+    cs = CubicSpline(t_grid[fin], y[fin], bc_type="natural", extrapolate=True)
+    vals = cs(t_q)
+    idx_n = np.clip(np.round(np.interp(t_q, t_grid, np.arange(t_grid.size))).astype(np.int64), 0, t_grid.size - 1)
+    vals[~fin[idx_n]] = np.nan
+    return vals
+
+
+def _nan_safe_slerp_mat3(t_grid: np.ndarray, R_arr: np.ndarray, t_q: np.ndarray) -> np.ndarray:
+    """Exact SO(3) Slerp interpolation over finite rotation matrices (matching pipeline_r1_r12)."""
+    from scipy.spatial.transform import Rotation, Slerp
+
+    fin = np.all(np.isfinite(R_arr), axis=(1, 2))
+    out = np.repeat(np.eye(3, dtype=np.float64)[None, :, :], t_q.size, axis=0)
+    if int(np.sum(fin)) < 2:
+        if int(np.sum(fin)) == 1:
+            out[:] = R_arr[fin][0]
+        return out
+    t_f = t_grid[fin]
+    t_qc = np.clip(t_q, t_f[0], t_f[-1])
+    slp = Slerp(t_f, Rotation.from_matrix(R_arr[fin]))
+    out[:] = slp(t_qc).as_matrix()
+    return out
 _DEG2RAD = math.pi / 180.0
 
 BODY_IMUS = ("CHEST", "WAIST", "HIP", "L_TH", "R_TH", "L_SH", "R_SH")
@@ -67,8 +102,36 @@ _DEFAULT_R3_COM_SINTH = 0.02
 _DEFAULT_R3_DIFF_SINTH = 0.10
 _DEFAULT_R8_DRIFT_BOUND_RAD = 1.2
 _DEFAULT_SPINE_COPL_SIGMA_RAD = 0.065
-_DEFAULT_FOOT_SHIFT_M = -0.045
-_DEFAULT_H_ANK_RATIO = 0.125  # hAnk = 0.125 * lowerLegLength (matches live v2)
+_DEFAULT_FOOT_SHIFT_M = 0.0
+_DEFAULT_BASE_R2_M = 0.040  # diag_ll_blowup: zero-prior sweet spot (0/31 UB, LL bias -0.85 cm)
+_DEFAULT_H_AK_M = 0.062  # Fixed FTS ankle-to-sole height (breaks exact [h_ak, -y_fl] nullspace)
+_DEFAULT_L_HP_M = 0.042  # Fixed FTS pelvis vertical offset (avoids 9T collapse and 6T runaway)
+_DEFAULT_D_SP_M = 0.0    # Fixed FTS 0.6154/0.3846 spine split (breaks 6T exact nullspace and 9T WA/CH trade-off)
+_HIPS_WIDTH_MIN_M = 0.10
+_HIPS_WIDTH_MAX_M = 0.45
+_HIPS_WIDTH_MIN_ROWS = 20
+# Dedicated full-band 4.5 Hz butter2x2 rigid-body pelvis-thigh band with normalized
+# 10-DOF bilateral symmetric pelvis parameterization (u_L = u_mid - half_w * x_hip,
+# u_R = u_mid + half_w * x_hip), uniform-grid 1.0 s bilateral sliding residual envelope,
+# active-frame lower-quantile scale p25(E_env) / kappa_25 on E_meas > 0.15 m/s^2,
+# Beaton-Tukey biweight IRLS (c = 4.685 * s, sig_floor = 0), equal X/Y/Z weights per
+# instant, zero forced priors, and zero R5/HEAD walking-mask dependency.
+_HIPS_WIDTH_LP_HZ = 4.5
+_HIPS_WIDTH_ENV_WIN_S = 1.00
+_HIPS_WIDTH_ACT_THRESH_MPS2 = 0.15
+_HIPS_WIDTH_KAPPA_25 = 1.6045  # Empirical butter2x2 4.5 Hz, 1.0 s 6-axis bilateral @ 100 Hz
+_HIPS_WIDTH_TUKEY_K = 4.685
+_HIPS_WIDTH_TUKEY_SIG_FLOOR = 0.0
+_HIPS_WIDTH_TUKEY_N_ITER = 30
+_HIPS_WIDTH_TUKEY_RLX_MULT = 1.35
+_HIPS_WIDTH_TUKEY_MAX_ATTEMPTS = 4
+_HIPS_WIDTH_CAUCHY_INIT_C = 1.5  # Row-coupled 3D Cauchy IRLS warm-start scale (m/s^2)
+_HIPS_WIDTH_COND_MAX = 35.0
+_HIPS_WIDTH_MIN_NEFF = 200
+_HIPS_WIDTH_MIN_TUKEY_POS = 80
+_HIPS_WIDTH_MIN_BILAT_ROWS = 40
+_HIPS_WIDTH_MIN_ACT_ROWS = 80
+_DEFAULT_H_ANK_RATIO = 0.125  # hAnk = 0.125 * lowerLegLength (AM fallback when h_ank absent)
 _VALID_DRIFT_MODELS = ("linear_short", "spline_t0", "spline_old", "zero")
 _VALID_R2_YAW_MODES = ("coupled", "decouple_free", "decouple_soft")
 _VALID_R6_MODES = ("default", "bend_only", "walk_only", "walk_preferred", "downweight_walk_05", "off")
@@ -92,7 +155,10 @@ _DEFAULT_GTOL = 1e-7
 _DEFAULT_DRIFT_GATE_H_RATIO = 1.0
 _DEFAULT_DRIFT_GATE_DC = 0.75
 _DEFAULT_DRIFT_GATE_MIN_SPAN_DEG = 2.5
+_DEFAULT_DRIFT_GATE_ALPHA = 0.01
+_DEFAULT_DRIFT_PRIOR_RELAX_ALPHA = 1e-4
 _DEFAULT_DRIFT_EMP_SIG_FLOOR_MPS2 = 0.15
+_VALID_HEAD_OPTICAL_LEAD_MODES = ("off", "head_svf", "head_r8")
 _DEFAULT_DRIFT_KNOT_SPACING_S = 40.0
 _DEFAULT_DRIFT_KNOT_MAX = 21
 _DEFAULT_DRIFT_QBI_DT_REF_S = 40.0
@@ -240,50 +306,20 @@ def _curved_spine_deltas_rad(
     R_ch: np.ndarray,
     damper_gain: np.ndarray | float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Vectorized exact match to CalibrationSig28.computeRawDeltasRad.
+    """Lumbar-only smooth spine curvature (ribcage CHEST-WAIST pitches rigidly).
 
-    Returns (d_nk, d_ch, d_wa) in radians, shape (M,).
+    Returns (d_nk, d_ch, d_wa) in radians, shape (M,), with d_nk = d_ch = 0.
     """
-    wa_ch_11 = np.sum(R_wa[:, :, 1] * R_ch[:, :, 1], axis=1)
-    wa_ch_21 = np.sum(R_wa[:, :, 2] * R_ch[:, :, 1], axis=1)
-    flex_thor_deg = np.degrees(np.arctan2(-wa_ch_21, wa_ch_11))
-
+    z = np.zeros(R_ch.shape[0], dtype=np.float64)
     hp_wa_11 = np.sum(R_hp[:, :, 1] * R_wa[:, :, 1], axis=1)
     hp_wa_21 = np.sum(R_hp[:, :, 2] * R_wa[:, :, 1], axis=1)
     flex_lumb_deg = np.degrees(np.arctan2(-hp_wa_21, hp_wa_11))
 
-    ch_hmd_11 = np.sum(R_ch[:, :, 1] * R_hmd[:, :, 1], axis=1)
-    ch_hmd_21 = np.sum(R_ch[:, :, 2] * R_hmd[:, :, 1], axis=1)
-    ext_cerv_deg = np.degrees(np.arctan2(ch_hmd_21, ch_hmd_11))
-
-    tot_spine_deg = flex_thor_deg + flex_lumb_deg
-    th_ch_deg = np.degrees(np.arctan2(R_ch[:, 1, 2], R_ch[:, 1, 1]))
     th_wa_deg = np.degrees(np.arctan2(R_wa[:, 1, 2], R_wa[:, 1, 1]))
-    th_hmd_deg = np.degrees(np.arctan2(R_hmd[:, 1, 2], R_hmd[:, 1, 1]))
-
-    g_fwd = _smoothstep((th_ch_deg - 24.0) / 36.0)
     g_wa = _smoothstep((th_wa_deg - 22.0) / 36.0)
-    w_round = _sigmoid((tot_spine_deg - 28.0) / 7.5)
-    eff_curve = _softplus((tot_spine_deg - 8.0) / 3.0) * 3.0
-
-    raw_ch = g_fwd * (0.09 * eff_curve * (1.0 - w_round) + w_round * 0.27 * eff_curve)
-    d_ch_deg = 14.5 * np.tanh(raw_ch / 14.5)
-
-    raw_wa = g_wa * (
-        0.04 * _softplus((flex_lumb_deg - 10.0) / 3.0) * 3.0
-        + 0.05 * w_round * _softplus((flex_lumb_deg - 15.0) / 3.0) * 3.0
-    )
+    raw_wa = g_wa * 0.05 * _softplus((flex_lumb_deg - 10.0) / 3.0) * 3.0
     d_wa_deg = 5.0 * np.tanh(raw_wa / 5.0)
-
-    g_deep = _smoothstep((th_ch_deg - 55.0) / 45.0)
-    raw_nk = g_deep * w_round * (
-        0.10 * _softplus(ext_cerv_deg / 4.0) * 4.0
-        + 0.14 * _softplus((th_hmd_deg - 30.0) / 4.0) * 4.0
-    )
-    d_nk_deg = 14.0 * np.tanh(raw_nk / 14.0)
-
-    dg = damper_gain
-    return (d_nk_deg * _DEG2RAD) * dg, (d_ch_deg * _DEG2RAD) * dg, (d_wa_deg * _DEG2RAD) * dg
+    return z, z, (d_wa_deg * _DEG2RAD) * damper_gain
 
 
 def _slerp_mat3_batch(R0: np.ndarray, R1: np.ndarray, alpha: float) -> np.ndarray:
@@ -323,6 +359,346 @@ def _slerp_mat3_batch(R0: np.ndarray, R1: np.ndarray, alpha: float) -> np.ndarra
         I + sa * K + om * np.einsum("tij,tjk->tik", K, K),
     )
     return np.einsum("tij,tjk->tik", R0, R_step)
+
+
+def _waist_without_tracker(r_hp: np.ndarray, r_ch: np.ndarray) -> np.ndarray:
+    """Parameter-free missing-waist orientation (flex_w68).
+
+    Fixed 0.68 upright blend, then follow chest flexion only in a forward bend
+    (22..58 deg chest pitch around the blended X axis).
+    """
+    mixed = _slerp_mat3_batch(r_hp, r_ch, 0.68)
+    pitch = np.degrees(np.arcsin(np.clip(r_ch[:, 1, 2], -1.0, 1.0)))
+    gain = _smoothstep((pitch - 22.0) / 36.0)
+    y = mixed[:, :, 1].copy()
+    z = mixed[:, :, 2].copy()
+    target = r_ch[:, :, 1]
+    angle = gain * np.arcsin(np.clip(np.sum(z * target, axis=1), -1.0, 1.0))
+    ca = np.cos(angle)[:, None]
+    sa = np.sin(angle)[:, None]
+    mixed[:, :, 1] = ca * y + sa * z
+    mixed[:, :, 2] = ca * z - sa * y
+    return mixed
+
+
+def _whp_sliding_rms_env(
+    sq_obs: np.ndarray,
+    idx_obs: np.ndarray,
+    n_tot: int,
+    k_win: int,
+    den: np.ndarray,
+) -> np.ndarray:
+    """Compute uniform-grid sliding RMS envelope mapped back to observed sample indices."""
+    buf = np.zeros(n_tot, dtype=np.float64)
+    buf[idx_obs] = sq_obs
+    return np.sqrt(np.maximum(uniform_filter1d(buf, size=k_win, mode="nearest")[idx_obs] / den, 0.0))
+
+
+def _bartlett_cov_mat(
+    S_obs: np.ndarray,
+    idx_obs: np.ndarray,
+    n_tot: int,
+    lag_L: int,
+) -> np.ndarray:
+    """Newey-West / Bartlett long-run covariance Omega on the uniform time grid."""
+    d = int(S_obs.shape[1])
+    buf = np.zeros((n_tot, d), dtype=np.float64)
+    buf[idx_obs] = S_obs
+    Om = buf.T @ buf
+    L = min(int(lag_L), n_tot - 2)
+    if L <= 0:
+        return Om
+    for lag in range(1, L + 1):
+        w = 1.0 - float(lag) / float(L + 1)
+        gl = buf[lag:].T @ buf[:-lag]
+        Om += w * (gl + gl.T)
+    return 0.5 * (Om + Om.T)
+
+
+def _solve_c3d_init_edge(
+    A3: np.ndarray,
+    b3: np.ndarray,
+    sw: np.ndarray,
+    c: float = _HIPS_WIDTH_CAUCHY_INIT_C,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Row-coupled 3D Cauchy IRLS warm-start for one 6-DOF SCoRE edge."""
+    if len(b3) < 30:
+        return None
+    Af = (A3 * sw[:, None, None]).reshape(-1, 6)
+    bf = (b3 * sw[:, None]).reshape(-1)
+    H0 = Af.T @ Af
+    ev0 = np.linalg.eigvalsh(H0)
+    if (not np.all(np.isfinite(ev0))) or float(ev0[0]) <= 1e-10:
+        return None
+    u = np.linalg.solve(H0, Af.T @ bf)
+    for _ in range(20):
+        rm = np.einsum("mki,i->mk", A3, u) - b3
+        rn = np.linalg.norm(rm, axis=1)
+        wm = (1.0 / (1.0 + (rn / c) ** 2)) * (sw * sw)
+        Aw = (A3 * np.sqrt(wm)[:, None, None]).reshape(-1, 6)
+        bw = (b3 * np.sqrt(wm)[:, None]).reshape(-1)
+        H = Aw.T @ Aw
+        if float(np.linalg.eigvalsh(H)[0]) <= 1e-10:
+            break
+        u_new = np.linalg.solve(H, Aw.T @ bw)
+        if float(np.linalg.norm(u_new - u)) < 1e-8:
+            u = u_new
+            break
+        u = u_new
+    return u[:3], u[3:]
+
+
+def _estimate_hips_width_strap_score(
+    ctx: dict[str, Any],
+    x_cur: np.ndarray,
+    x0_fallback_m: float,
+) -> tuple[float, dict[str, Any]]:
+    """Estimate bilateral symmetric hipsWidth = 2 * half_w on full-band 4.5 Hz butter2x2.
+
+    Parameterizes u_L = u_mid - half_w * x_hip and u_R = u_mid + half_w * x_hip in the
+    10-DOF vector theta = [u_mid(3), half_w(1), u_cL(3), u_cR(3)] using exact Pass 1
+    headings/drift, zero PRIOR_U_ISO ridge, equal X/Y/Z weights per instant, a uniform-grid
+    1.0 s bilateral sliding residual envelope, active-frame lower-quantile scale
+    p25(E_env) / kappa_25 on E_meas > 0.15 m/s^2, Beaton-Tukey biweight IRLS (k = 4.685,
+    sig_floor = 0), and Newey-West / Bartlett autocorrelation-aware sandwich covariance.
+    Falls back cleanly to x0_fallback_m when edges are missing, under-excited, singular,
+    or outside [_HIPS_WIDTH_MIN_M, _HIPS_WIDTH_MAX_M].
+    """
+    fb_val = float(np.clip(float(x0_fallback_m), _HIPS_WIDTH_MIN_M, _HIPS_WIDTH_MAX_M))
+    base_meta: dict[str, Any] = {
+        "hips_width_source": "x0_fallback",
+        "hips_width_svf_m": None,
+        "hips_width_n_rows": {"L": 0, "R": 0},
+        "hips_width_sigma_m": None,
+        "hips_width_sigma_formal_m": None,
+        "hips_width_fallback_reason": None,
+        "hips_width_used_m": fb_val,
+        "hips_width_cond10": None,
+        "hips_width_r2_u": None,
+        "hips_width_w0_pct": None,
+        "hips_width_relaxed": False,
+        "hips_width_n_rlx": 0,
+        "hips_width_du_m": None,
+        "hips_width_u_mid_m": None,
+        "hips_width_n_active": 0,
+        "hips_width_n_eff": 0,
+        "hips_width_s_scale": None,
+        "hips_width_c_cutoff": None,
+    }
+    swd = ctx.get("strap_whp_data")
+    if not swd or ctx.get("mS", 0) <= 0:
+        base_meta["hips_width_fallback_reason"] = "strap_whp_data_unavailable"
+        return fb_val, base_meta
+    a_d = swd["a_S"]
+    k_d = swd["kt_S"]
+    dok_d = swd["deriv_ok_S"]
+    if ("HIP" not in a_d) or ("L_TH" not in a_d) or ("R_TH" not in a_d):
+        base_meta["hips_width_fallback_reason"] = "missing_hip_or_thigh_imu"
+        return fb_val, base_meta
+    if (("HIP", "L_TH") not in ctx["edge_obs_S"]) or (("HIP", "R_TH") not in ctx["edge_obs_S"]):
+        base_meta["hips_width_fallback_reason"] = "missing_hip_thigh_edges"
+        return fb_val, base_meta
+
+    im = ctx["idx_map"]
+    r_right = _compute_r_right(ctx, x_cur)
+    sig_r5 = float(_svf_edge_sigma(ctx, "HIP"))
+    inv_r5 = 1.0 / max(sig_r5, 1e-6)
+    sqrt_wS = np.asarray(ctx.get("sqrt_wS_orig", ctx["sqrt_wS"]), dtype=np.float64)
+    idx_S = np.asarray(ctx["idx_S"], dtype=np.int64)
+    t_grid = np.asarray(ctx["t_grid_s"], dtype=np.float64)
+    n_tot = int(len(t_grid))
+    dt_s = float(ctx["dt_s"])
+
+    obs_L = np.asarray(ctx["edge_obs_S"][("HIP", "L_TH")], dtype=bool)
+    obs_R = np.asarray(ctx["edge_obs_S"][("HIP", "R_TH")], dtype=bool)
+    n_rows = {
+        "L": int(np.sum(obs_L & dok_d["HIP"] & dok_d["L_TH"] & (sqrt_wS > 0.0))),
+        "R": int(np.sum(obs_R & dok_d["HIP"] & dok_d["R_TH"] & (sqrt_wS > 0.0))),
+    }
+    obs_b = obs_L & obs_R & dok_d["HIP"] & dok_d["L_TH"] & dok_d["R_TH"] & (sqrt_wS > 0.0)
+    n_bilat = int(np.sum(obs_b))
+    base_meta["hips_width_n_rows"] = n_rows
+    if n_bilat < _HIPS_WIDTH_MIN_BILAT_ROWS:
+        base_meta["hips_width_fallback_reason"] = f"too_few_bilat_rows_{n_bilat}"
+        return fb_val, base_meta
+
+    Ry_cache: dict[str, np.ndarray] = {}
+    for s in ("HIP", "L_TH", "R_TH"):
+        i_s = ctx["slot_idx"][s]
+        ang_s = float(x_cur[im["phi_start"] + i_s]) - _eval_drift(ctx, i_s, ctx["b_S"], x_cur)
+        c = np.cos(ang_s)
+        sn = np.sin(ang_s)
+        R = np.zeros((len(ang_s), 3, 3), dtype=np.float64)
+        R[:, 0, 0] = c
+        R[:, 0, 2] = sn
+        R[:, 1, 1] = 1.0
+        R[:, 2, 0] = -sn
+        R[:, 2, 2] = c
+        Ry_cache[s] = R
+
+    KH = np.einsum("tij,tjk,kl->til", Ry_cache["HIP"][obs_b], k_d["HIP"][obs_b], r_right["HIP"])
+    KL = np.einsum("tij,tjk,kl->til", Ry_cache["L_TH"][obs_b], k_d["L_TH"][obs_b], r_right["L_TH"])
+    KR = np.einsum("tij,tjk,kl->til", Ry_cache["R_TH"][obs_b], k_d["R_TH"][obs_b], r_right["R_TH"])
+    aH = np.einsum("tij,tj->ti", Ry_cache["HIP"][obs_b], a_d["HIP"][obs_b])
+    aL = np.einsum("tij,tj->ti", Ry_cache["L_TH"][obs_b], a_d["L_TH"][obs_b])
+    aR = np.einsum("tij,tj->ti", Ry_cache["R_TH"][obs_b], a_d["R_TH"][obs_b])
+    bL = aL - aH
+    bR = aR - aH
+    sw0 = sqrt_wS[obs_b] * inv_r5
+    if not (
+        np.all(np.isfinite(KH)) and np.all(np.isfinite(KL)) and np.all(np.isfinite(KR))
+        and np.all(np.isfinite(bL)) and np.all(np.isfinite(bR)) and np.all(np.isfinite(sw0))
+    ):
+        base_meta["hips_width_fallback_reason"] = "non_finite_design"
+        return fb_val, base_meta
+
+    AL6 = np.concatenate([KH, -KL], axis=2)
+    AR6 = np.concatenate([KH, -KR], axis=2)
+    initL = _solve_c3d_init_edge(AL6, bL, sw0, c=_HIPS_WIDTH_CAUCHY_INIT_C)
+    initR = _solve_c3d_init_edge(AR6, bR, sw0, c=_HIPS_WIDTH_CAUCHY_INIT_C)
+    if initL is None or initR is None:
+        base_meta["hips_width_fallback_reason"] = "cauchy_init_failed"
+        return fb_val, base_meta
+
+    uLp0, uLc0 = initL
+    uRp0, uRc0 = initR
+    th_cur = np.concatenate([
+        0.5 * (uLp0 + uRp0),
+        np.array([0.5 * float(uRp0[0] - uLp0[0])], dtype=np.float64),
+        uLc0,
+        uRc0,
+    ])
+
+    z3 = np.zeros((n_bilat, 3, 3), dtype=np.float64)
+    kx = KH[:, :, 0:1]
+    A10L = np.concatenate([KH, -kx, -KL, z3], axis=2)
+    A10R = np.concatenate([KH, +kx, z3, -KR], axis=2)
+
+    idx_obs = idx_S[obs_b]
+    k_win = max(5, int(round(_HIPS_WIDTH_ENV_WIN_S / max(dt_s, 1e-4))))
+    lag_L = max(10, int(round(_HIPS_WIDTH_ENV_WIN_S / max(dt_s, 1e-4))))
+    mf = np.zeros(n_tot, dtype=np.float64)
+    mf[idx_obs] = 1.0
+    den = np.maximum(uniform_filter1d(mf, size=k_win, mode="nearest"), 1e-6)[idx_obs]
+    e_meas_sq = 0.5 * (np.sum(bL * bL, axis=1) + np.sum(bR * bR, axis=1))
+    emb = _whp_sliding_rms_env(e_meas_sq, idx_obs, n_tot, k_win, den)
+    act_b = emb > _HIPS_WIDTH_ACT_THRESH_MPS2
+    n_active = int(np.sum(act_b))
+    base_meta["hips_width_n_active"] = n_active
+
+    k_eff = _HIPS_WIDTH_TUKEY_K
+    relaxed = False
+    n_rlx = 0
+    w_tuk = np.ones(n_bilat, dtype=np.float64)
+    s_last = 0.0
+    c_last = 0.0
+    cond_last = 0.0
+    n_eff = 0
+    H_last: np.ndarray | None = None
+
+    for _att in range(_HIPS_WIDTH_TUKEY_MAX_ATTEMPTS):
+        th_a = th_cur.copy()
+        ok_att = True
+        for _ in range(_HIPS_WIDTH_TUKEY_N_ITER):
+            rL = np.einsum("mki,i->mk", A10L, th_a) - bL
+            rR = np.einsum("mki,i->mk", A10R, th_a) - bR
+            env = _whp_sliding_rms_env(
+                0.5 * (np.sum(rL * rL, axis=1) + np.sum(rR * rR, axis=1)),
+                idx_obs,
+                n_tot,
+                k_win,
+                den,
+            )
+            sub = env[act_b] if n_active >= _HIPS_WIDTH_MIN_ACT_ROWS else env
+            s_last = max(float(np.percentile(sub, 25)) / _HIPS_WIDTH_KAPPA_25, 1e-4)
+            c_last = max(k_eff * s_last, _HIPS_WIDTH_TUKEY_SIG_FLOOR)
+            u_t = env / max(c_last, 1e-12)
+            w_tuk = np.where(u_t < 1.0, (1.0 - u_t * u_t) ** 2, 0.0)
+            if int(np.sum(w_tuk > 0.0)) < _HIPS_WIDTH_MIN_TUKEY_POS:
+                ok_att = False
+                break
+            sw = sw0 * np.sqrt(w_tuk)
+            AfL = (A10L * sw[:, None, None]).reshape(-1, 10)
+            bfL = (bL * sw[:, None]).reshape(-1)
+            AfR = (A10R * sw[:, None, None]).reshape(-1, 10)
+            bfR = (bR * sw[:, None]).reshape(-1)
+            H = (AfL.T @ AfL) + (AfR.T @ AfR)
+            g = (AfL.T @ bfL) + (AfR.T @ bfR)
+            ev = np.linalg.eigvalsh(H)
+            if (not np.all(np.isfinite(ev))) or float(ev[0]) <= 1e-10:
+                ok_att = False
+                break
+            th_n = np.linalg.solve(H, g)
+            cond_last = float(ev[-1] / ev[0])
+            H_last = H
+            n_eff = int(np.sum(w_tuk > 1e-3))
+            if float(np.linalg.norm(th_n - th_a)) < 1e-8:
+                th_a = th_n
+                break
+            th_a = th_n
+
+        if ok_att and cond_last <= _HIPS_WIDTH_COND_MAX and n_eff >= _HIPS_WIDTH_MIN_NEFF:
+            th_cur = th_a
+            break
+        k_eff *= _HIPS_WIDTH_TUKEY_RLX_MULT
+        relaxed = True
+        n_rlx += 1
+        th_cur = th_a
+
+    if (H_last is None) or (not np.all(np.isfinite(th_cur))):
+        base_meta["hips_width_fallback_reason"] = "tukey_10dof_failed"
+        return fb_val, base_meta
+
+    half_w = float(th_cur[3])
+    norm_m = 2.0 * half_w
+    u_mid = th_cur[:3]
+    du_m = np.array([norm_m, 0.0, 0.0], dtype=np.float64)
+
+    rL = np.einsum("mki,i->mk", A10L, th_cur) - bL
+    rR = np.einsum("mki,i->mk", A10R, th_cur) - bR
+    r2_u = 0.5 * (
+        1.0 - float(np.sum(rL * rL)) / max(float(np.sum(bL * bL)), 1e-12)
+        + 1.0 - float(np.sum(rR * rR)) / max(float(np.sum(bR * bR)), 1e-12)
+    )
+    sw2 = (sw0 * sw0) * w_tuk
+    S_obs = sw2[:, None] * (
+        np.einsum("mki,mk->mi", A10L, rL) + np.einsum("mki,mk->mi", A10R, rR)
+    )
+    Om = _bartlett_cov_mat(S_obs, idx_obs, n_tot, lag_L)
+    Hinv = np.linalg.inv(H_last)
+    cov10 = Hinv @ Om @ Hinv
+    sig_e = 2.0 * math.sqrt(max(float(cov10[3, 3]), 0.0))
+    sig_f = 2.0 * math.sqrt(max(float(Hinv[3, 3]), 0.0))
+    w0_pct = float(np.mean(w_tuk == 0.0)) * 100.0
+
+    meta_common = {
+        "hips_width_svf_m": norm_m if math.isfinite(norm_m) else None,
+        "hips_width_n_rows": n_rows,
+        "hips_width_sigma_m": sig_e if math.isfinite(sig_e) else None,
+        "hips_width_sigma_formal_m": sig_f if math.isfinite(sig_f) else None,
+        "hips_width_cond10": cond_last if math.isfinite(cond_last) else None,
+        "hips_width_r2_u": r2_u if math.isfinite(r2_u) else None,
+        "hips_width_w0_pct": w0_pct if math.isfinite(w0_pct) else None,
+        "hips_width_relaxed": bool(relaxed),
+        "hips_width_n_rlx": int(n_rlx),
+        "hips_width_du_m": [float(v) for v in du_m] if np.all(np.isfinite(du_m)) else None,
+        "hips_width_u_mid_m": [float(v) for v in u_mid] if np.all(np.isfinite(u_mid)) else None,
+        "hips_width_n_active": n_active,
+        "hips_width_n_eff": n_eff,
+        "hips_width_s_scale": s_last if math.isfinite(s_last) else None,
+        "hips_width_c_cutoff": c_last if math.isfinite(c_last) else None,
+    }
+    if (not math.isfinite(norm_m)) or norm_m < _HIPS_WIDTH_MIN_M or norm_m > _HIPS_WIDTH_MAX_M:
+        base_meta.update(meta_common)
+        base_meta["hips_width_fallback_reason"] = f"out_of_range_{norm_m:.4f}m"
+        return fb_val, base_meta
+
+    return norm_m, {
+        "hips_width_source": str(swd.get("source", "whp_4dof_T2_45_100")),
+        "hips_width_fallback_reason": None,
+        "hips_width_used_m": norm_m,
+        **meta_common,
+    }
 
 
 def _build_spline_basis(
@@ -526,24 +902,289 @@ def _compute_varpro_c_xz(
     return c_at, c_ep
 
 
-def _get_r_stand(pipe: dict[str, Any], active_imus: list[str], i0: int) -> dict[str, np.ndarray]:
-    """Standing reference rotation R_raw0[s] at stand_anchor i0 (fallback to nearest valid)."""
+_R_STAND_MEAN_SHIFT_SIGMA_DEG = 2.0
+_R_STAND_MEAN_SHIFT_ITERS = 10
+_R_STAND_MEDIAN_ITERS = 10
+_R_STAND_MIN_CALM_S = 1.0
+
+
+def _is_lying_only_clip(r5: dict[str, Any]) -> bool:
+    diag5 = r5.get("diagnostics") or {}
+    clean5 = r5.get("clean") or {}
+    return bool(diag5.get("lying_only_clip", False) or clean5.get("lying_only_clip", False))
+
+
+def _resolve_r_stand_anchor(
+    pipe: dict[str, Any],
+    n_grid: int,
+    fallback_i0: int,
+) -> tuple[int, str, bool, Any]:
+    r5 = pipe.get("r5") or {}
+    lying_only = _is_lying_only_clip(r5)
+    sa_leg = r5.get("stand_anchor") or {}
+    sa_cln = r5.get("stand_anchor_clean")
+    use_clean = (
+        (not lying_only)
+        and isinstance(sa_cln, dict)
+        and ("i0" in sa_cln)
+        and (not bool(sa_cln.get("used_fallback", False)))
+    )
+    if use_clean:
+        i0_cand = int(sa_cln["i0"])
+        if 0 <= i0_cand < n_grid:
+            score_ts = sa_cln.get("anchor_score_ts")
+            if score_ts is None:
+                score_ts = sa_leg.get("anchor_score_ts")
+            return i0_cand, "stand_anchor_clean", False, score_ts
+    i0_fb = int(np.clip(int(fallback_i0), 0, max(0, n_grid - 1)))
+    return i0_fb, "stand_anchor", lying_only, sa_leg.get("anchor_score_ts")
+
+
+def _build_calm_upright_mask(pipe: dict[str, Any], n_grid: int) -> np.ndarray:
+    r5 = pipe.get("r5") or {}
+    if n_grid <= 0 or _is_lying_only_clip(r5):
+        return np.zeros(max(0, n_grid), dtype=bool)
+    m_geom = ((pipe.get("r6") or {}).get("band_masks") or {}).get("masks", {}).get("geom", {})
+    if "HEAD" in m_geom and "obs_ok" in m_geom["HEAD"]:
+        head_ok = np.asarray(m_geom["HEAD"]["obs_ok"], dtype=bool)
+        if head_ok.shape != (n_grid,):
+            head_ok = np.ones(n_grid, dtype=bool)
+    else:
+        head_ok = np.ones(n_grid, dtype=bool)
+
+    diag5 = r5.get("diagnostics") or {}
+    for qs_key, ns_key in (
+        ("quiet_stand_clean_w", "non_seated_clean_w"),
+        ("quiet_stand_w", "non_seated_w"),
+    ):
+        if qs_key not in r5:
+            continue
+        qs = np.asarray(r5[qs_key], dtype=np.float64)
+        if qs.shape != (n_grid,):
+            continue
+        base = head_ok & np.isfinite(qs) & (qs >= 0.50)
+        if ns_key in r5:
+            ns = np.asarray(r5[ns_key], dtype=np.float64)
+            if ns.shape == (n_grid,):
+                base &= np.isfinite(ns) & (ns >= 0.80)
+        if "drop_frac" in diag5:
+            df = np.asarray(diag5["drop_frac"], dtype=np.float64)
+            if df.shape == (n_grid,):
+                base &= np.isfinite(df) & (df <= 0.06) & (df >= -0.06)
+        return base
+    return np.zeros(n_grid, dtype=bool)
+
+
+def _mean_shift_s2_up(
+    U: np.ndarray,
+    sigma_deg: float = _R_STAND_MEAN_SHIFT_SIGMA_DEG,
+) -> np.ndarray | None:
+    """Gaussian Mean Shift mode on S^2 initialized from Weiszfeld spherical median."""
+    U_arr = np.asarray(U, dtype=np.float64)
+    if U_arr.ndim != 2 or U_arr.shape[1] != 3 or U_arr.shape[0] == 0:
+        return None
+    norms = np.linalg.norm(U_arr, axis=1)
+    keep = np.isfinite(norms) & (norms > 1e-9)
+    if not np.any(keep):
+        return None
+    U_unit = U_arr[keep] / norms[keep, None]
+    m0 = np.mean(U_unit, axis=0)
+    n0 = float(np.linalg.norm(m0))
+    if not math.isfinite(n0) or n0 < 1e-9:
+        return None
+    mu = m0 / n0
+
+    for _ in range(_R_STAND_MEDIAN_ITERS):
+        dots = np.clip(U_unit @ mu, -1.0, 1.0)
+        d = np.sqrt(np.maximum(2.0 * (1.0 - dots), 1e-12))
+        m_new = (1.0 / d) @ U_unit
+        nm = float(np.linalg.norm(m_new))
+        if not math.isfinite(nm) or nm < 1e-12:
+            break
+        mu = m_new / nm
+
+    sigma_rad = math.radians(float(sigma_deg))
+    inv_2sig2 = 0.5 / (sigma_rad * sigma_rad)
+    for _ in range(_R_STAND_MEAN_SHIFT_ITERS):
+        cos_th = np.clip(U_unit @ mu, -1.0, 1.0)
+        theta = np.arccos(cos_th)
+        w = np.exp(-(theta * theta) * inv_2sig2)
+        m_new = w @ U_unit
+        nm = float(np.linalg.norm(m_new))
+        if not math.isfinite(nm) or nm < 1e-12:
+            break
+        mu_next = m_new / nm
+        if float(np.dot(mu_next, mu)) > 1.0 - 1e-14:
+            mu = mu_next
+            break
+        mu = mu_next
+    return mu
+
+
+def _align_up_minimal_world(
+    R_raw0: np.ndarray,
+    mu_sensor: np.ndarray,
+) -> tuple[np.ndarray, float]:
+    """Minimal-angle SO(3) world-frame tilt aligning R_raw0 @ mu_sensor to +Y (yaw-invariant)."""
+    R0 = np.asarray(R_raw0, dtype=np.float64)
+    v = R0 @ np.asarray(mu_sensor, dtype=np.float64)
+    vn = float(np.linalg.norm(v))
+    if not math.isfinite(vn) or vn < 1e-12:
+        return R0.copy(), 0.0
+    v = v / vn
+    c = float(np.clip(v[1], -1.0, 1.0))
+    s = float(math.hypot(float(v[0]), float(v[2])))
+    if s < 1e-12:
+        if c >= 0.0:
+            return R0.copy(), 0.0
+        R_flip = np.diag([1.0, -1.0, -1.0]).astype(np.float64)
+        return R_flip @ R0, 180.0
+    kx = -float(v[2]) / s
+    kz = float(v[0]) / s
+    K = np.array(
+        [[0.0, -kz, 0.0], [kz, 0.0, -kx], [0.0, kx, 0.0]],
+        dtype=np.float64,
+    )
+    R_tilt = np.eye(3, dtype=np.float64) + s * K + (1.0 - c) * (K @ K)
+    return R_tilt @ R0, float(math.degrees(math.atan2(s, c)))
+
+
+def _get_r_stand_with_meta(
+    pipe: dict[str, Any],
+    active_imus: list[str],
+    i0: int,
+    segment_mask: dict[str, np.ndarray] | None = None,
+    *,
+    anchor_source: str | None = None,
+    score_ts: Any = None,
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """Standing reference rotation R_stand[s] via yaw anchor i0 + S^2 Gaussian Mean Shift upright mode."""
     geom = pipe["copies"]["geom"]
     m_geom = pipe["r6"]["band_masks"]["masks"]["geom"]
-    out: dict[str, np.ndarray] = {}
+    r5 = pipe.get("r5") or {}
+    if score_ts is None:
+        score_ts = (r5.get("stand_anchor") or {}).get("anchor_score_ts")
+    dt_s = float((pipe.get("r6") or {}).get("dt_s", 0.01))
+    n_min_calm = max(1, int(round(_R_STAND_MIN_CALM_S / max(dt_s, 1e-6))))
+    lying_only = _is_lying_only_clip(r5)
+
+    n_grid = 0
     for s in active_imus:
-        R = geom[s]["R_so3"]
-        ok = m_geom[s]["obs_ok"]
-        if ok[i0]:
-            out[s] = R[i0].copy()
-        else:
-            idx = np.where(ok)[0]
-            if idx.size == 0:
-                out[s] = np.eye(3, dtype=np.float64)
+        if s in geom and "R_so3" in geom[s]:
+            n_grid = int(len(geom[s]["R_so3"]))
+            break
+    calm_base = np.zeros(n_grid, dtype=bool) if lying_only else _build_calm_upright_mask(pipe, n_grid)
+
+    out: dict[str, np.ndarray] = {}
+    per_slot_meta: dict[str, dict[str, Any]] = {}
+    for s in active_imus:
+        R = np.asarray(geom[s]["R_so3"], dtype=np.float64)
+        ok = np.asarray(m_geom[s]["obs_ok"], dtype=bool)
+        fin = np.all(np.isfinite(R), axis=(1, 2))
+        ok_fin = ok & fin
+
+        seg_ok: np.ndarray | None = None
+        stable = (segment_mask or {}).get("REFERENCE_" + s)
+        if stable is not None:
+            st_arr = np.asarray(stable, dtype=bool)
+            if st_arr.shape == ok_fin.shape:
+                seg_ok = st_arr
+
+        j_yaw = int(np.clip(int(i0), 0, max(0, ok_fin.size - 1)))
+        R_raw0: np.ndarray | None = None
+        if seg_ok is not None and (not bool(seg_ok[j_yaw]) or not bool(ok_fin[j_yaw])):
+            usable = ok_fin & seg_ok
+            if np.any(usable):
+                if score_ts is not None and len(score_ts) == ok_fin.size:
+                    sc = np.asarray(score_ts, dtype=np.float64)
+                    usable_sc = usable & np.isfinite(sc)
+                    if np.any(usable_sc):
+                        j_yaw = int(np.argmax(np.where(usable_sc, sc, -np.inf)))
+                    else:
+                        idx_u = np.where(usable)[0]
+                        j_yaw = int(idx_u[np.argmin(np.abs(idx_u - i0))])
+                else:
+                    idx_u = np.where(usable)[0]
+                    j_yaw = int(idx_u[np.argmin(np.abs(idx_u - i0))])
+                R_raw0 = R[j_yaw].copy()
+
+        if R_raw0 is None:
+            if ok_fin.size > 0 and bool(ok_fin[j_yaw]):
+                R_raw0 = R[j_yaw].copy()
             else:
-                j = int(idx[np.argmin(np.abs(idx - i0))])
-                out[s] = R[j].copy()
-    return out
+                idx = np.where(ok_fin)[0]
+                if idx.size == 0:
+                    R_raw0 = np.eye(3, dtype=np.float64)
+                else:
+                    j_yaw = int(idx[np.argmin(np.abs(idx - i0))])
+                    R_raw0 = R[j_yaw].copy()
+
+        if lying_only:
+            out[s] = R_raw0
+            per_slot_meta[s] = {
+                "yaw_idx": int(j_yaw),
+                "n_calm": 0,
+                "tilt_corr_deg": 0.0,
+                "fallback": "lying_only_clip",
+            }
+            continue
+
+        slot_calm = calm_base & ok_fin
+        if seg_ok is not None:
+            slot_calm = slot_calm & seg_ok
+        n_calm = int(np.sum(slot_calm))
+        if n_calm < n_min_calm:
+            out[s] = R_raw0
+            per_slot_meta[s] = {
+                "yaw_idx": int(j_yaw),
+                "n_calm": n_calm,
+                "tilt_corr_deg": 0.0,
+                "fallback": "insufficient_calm",
+            }
+            continue
+
+        # Local-up unit vector in sensor frame: R_so3^T @ [0, 1, 0] == row 1 of R_so3
+        mu = _mean_shift_s2_up(R[slot_calm, 1, :])
+        if mu is None:
+            out[s] = R_raw0
+            per_slot_meta[s] = {
+                "yaw_idx": int(j_yaw),
+                "n_calm": n_calm,
+                "tilt_corr_deg": 0.0,
+                "fallback": "degenerate_u",
+            }
+            continue
+
+        R_stand_s, tilt_corr_deg = _align_up_minimal_world(R_raw0, mu)
+        out[s] = R_stand_s
+        per_slot_meta[s] = {
+            "yaw_idx": int(j_yaw),
+            "n_calm": n_calm,
+            "tilt_corr_deg": float(tilt_corr_deg),
+            "fallback": None,
+        }
+
+    meta = {
+        "anchor_source": str(anchor_source or "stand_anchor"),
+        "i0": int(i0),
+        "lying_only_clip": bool(lying_only),
+        "method": "s2_gaussian_mean_shift",
+        "sigma_deg": float(_R_STAND_MEAN_SHIFT_SIGMA_DEG),
+        "n_min_calm": int(n_min_calm),
+        "per_slot": per_slot_meta,
+    }
+    return out, meta
+
+
+def _get_r_stand(
+    pipe: dict[str, Any],
+    active_imus: list[str],
+    i0: int,
+    segment_mask: dict[str, np.ndarray] | None = None,
+) -> dict[str, np.ndarray]:
+    """Standing reference rotation R_stand[s] at yaw anchor i0 (R10 REFERENCE_<slot> aware)."""
+    r_stand, _ = _get_r_stand_with_meta(pipe, active_imus, i0, segment_mask=segment_mask)
+    return r_stand
 
 
 # ---------------------------------------------------------------------------
@@ -645,8 +1286,9 @@ def _build_problem_context(
     r2_global_yaw_mode: str = "coupled",
     r6_mode: str = "default",
     optical_tau_s: float = 0.0,
+    head_optical_lead_mode: str = "head_r8",
     schedule_mode: str = "decoupled_v32",
-    use_ch_rot_scale: bool = False,
+    use_ch_rot_scale: bool = True,
     p1_iso_u_ridge_m: float | None = _DEFAULT_P1_ISO_U_RIDGE_M,
     p2a_lock_torso_tilt: bool = True,
     p2a_torso_hinge_mode: str = "pt_sag_plus_whinge",
@@ -696,8 +1338,16 @@ def _build_problem_context(
     has_leg_l = has_chest and has_hip and ("L_TH" in slot_idx) and ("L_SH" in slot_idx)
     has_leg_r = has_chest and has_hip and ("R_TH" in slot_idx) and ("R_SH" in slot_idx)
 
-    # R_stand and stand-relative rotations rt_i(t) = R_raw(t) @ R_stand^T
-    R_stand = _get_r_stand(pipe, active_imus, i0)
+    # R_stand (yaw anchor at stand_anchor_clean when valid + S^2 Gaussian Mean Shift upright mode)
+    i0_rstand, rstand_anchor_src, _rstand_lying, rstand_score_ts = _resolve_r_stand_anchor(pipe, n_grid, i0)
+    R_stand, r_stand_meta = _get_r_stand_with_meta(
+        pipe,
+        active_imus,
+        i0_rstand,
+        segment_mask=segment_mask,
+        anchor_source=rstand_anchor_src,
+        score_ts=rstand_score_ts,
+    )
 
     # Optional R10 segment mask helper (per sensor or channel boolean array over n_grid)
     def _seg_ok(key: str) -> np.ndarray:
@@ -735,22 +1385,82 @@ def _build_problem_context(
         out[keep] = (rel[keep] / kept_mean) / corr_n
         return out
 
+    if head_optical_lead_mode not in _VALID_HEAD_OPTICAL_LEAD_MODES:
+        raise ValueError(f"Unknown head_optical_lead_mode: {head_optical_lead_mode!r}")
+
+    # Resolve HEAD-only optical lead tau and 4-point spline/Slerp bracket masks
+    # BEFORE idx_L / idx_H / idx_S row selection so zero unsupported bracket queries
+    # enter any residual block and R1..R7 / public FK remain untouched.
+    tau_h_eff = 0.0
+    if head_optical_lead_mode != "off" and not bool(pipe.get("openvr_pipe_shifted", False)):
+        tau_info = pipe.get("openvr_pose_lead_tau") or {}
+        head_det = (tau_info.get("details") or {}).get("HEAD")
+        if head_det is None or bool(head_det.get("used", True)):
+            tau_h_eff = float((tau_info.get("tau_s_by_slot") or {}).get("HEAD", 0.0))
+
+    def _shift_bracket_ok(ok_mask: np.ndarray, tau_s: float) -> np.ndarray:
+        t_q_raw = t_grid + tau_s
+        in_b = (t_q_raw >= t_grid[0] - 1e-9) & (t_q_raw <= t_grid[-1] + 1e-9)
+        t_q = np.clip(t_q_raw, t_grid[0], t_grid[-1])
+        idx_f = np.interp(t_q, t_grid, np.arange(n_grid, dtype=np.float64))
+        i_fl = np.floor(idx_f).astype(np.int64)
+        i_ce = np.ceil(idx_f).astype(np.int64)
+        i_m1 = np.clip(i_fl - 1, 0, n_grid - 1)
+        i_0 = np.clip(i_fl, 0, n_grid - 1)
+        i_1 = np.clip(i_ce, 0, n_grid - 1)
+        i_p2 = np.clip(i_ce + 1, 0, n_grid - 1)
+        sup_ok = (
+            (i_fl >= 1)
+            & (i_ce <= n_grid - 2)
+            & ok_mask[i_m1]
+            & ok_mask[i_0]
+            & ok_mask[i_1]
+            & ok_mask[i_p2]
+        )
+        return in_b & sup_ok
+
+    head_geom_ok_raw = np.asarray(m_geom["HEAD"]["obs_ok"], dtype=bool)
+    head_dok_raw = np.asarray(m_body["HEAD"]["deriv_ok"], dtype=bool)
+    r1_shift_ok_full: np.ndarray | None = None
+    hc_shift_ok_full: np.ndarray | None = None
+    if head_optical_lead_mode == "head_r8" and abs(tau_h_eff) >= 1e-12 and n_grid >= 4:
+        r1_shift_ok_full = _shift_bracket_ok(head_geom_ok_raw, tau_h_eff)
+    if head_optical_lead_mode in ("head_svf", "head_r8") and abs(tau_h_eff) >= 1e-12 and n_grid >= 4:
+        hc_shift_ok_full = _shift_bracket_ok(head_dok_raw, tau_h_eff)
+    head_geom_ok_eff = (head_geom_ok_raw & r1_shift_ok_full) if r1_shift_ok_full is not None else head_geom_ok_raw
+    head_dok_eff = (head_dok_raw & hc_shift_ok_full) if hc_shift_ok_full is not None else head_dok_raw
+
     sub_lower = r6["subsystems"]["lower"]
     w_lower_raw = np.asarray(sub_lower["w_bal"], dtype=np.float64) if sub_lower["available"] else np.zeros(n_grid)
-    ok_lower_base = m_geom["HEAD"]["obs_ok"] & _seg_ok("HEAD")
+    ok_lower_base = head_geom_ok_eff & _seg_ok("HEAD")
+    leg_slot_set = ("L_TH", "R_TH", "L_SH", "R_SH")
     for s in active_imus:
-        ok_lower_base &= m_geom[s]["obs_ok"] & _seg_ok(s)
+        if s not in leg_slot_set:
+            ok_lower_base &= m_geom[s]["obs_ok"] & _seg_ok(s)
+    left_leg_obs_ok = (
+        m_geom["L_TH"]["obs_ok"] & m_geom["L_SH"]["obs_ok"] & _seg_ok("L_TH") & _seg_ok("L_SH")
+    ) if has_leg_l else np.zeros(n_grid, dtype=bool)
+    right_leg_obs_ok = (
+        m_geom["R_TH"]["obs_ok"] & m_geom["R_SH"]["obs_ok"] & _seg_ok("R_TH") & _seg_ok("R_SH")
+    ) if has_leg_r else np.zeros(n_grid, dtype=bool)
+    if has_leg_l or has_leg_r:
+        ok_lower_base &= (left_leg_obs_ok | right_leg_obs_ok)
+    else:
+        for s in active_imus:
+            if s in leg_slot_set:
+                ok_lower_base &= m_geom[s]["obs_ok"] & _seg_ok(s)
     w_lower_full = _norm_r6_weights(w_lower_raw, ok_lower_base)
     idx_L = np.where(w_lower_full > 0.0)[0]
 
-    # Head-torso R1 mask over ALL clean R6 head frames
+    # Head-torso R1 mask over ALL clean R6 head frames (isolated R1_HEAD + corroborated HEAD)
     sub_head = r6["subsystems"]["head"]
     w_head_raw = np.asarray(sub_head["w_bal"], dtype=np.float64) if sub_head["available"] else np.zeros(n_grid)
     ok_head_base = (
         has_chest
-        & m_geom["HEAD"]["obs_ok"]
+        & head_geom_ok_eff
         & m_geom["CHEST"]["obs_ok"]
         & _seg_ok("HEAD")
+        & _seg_ok("R1_HEAD")
         & _seg_ok("CHEST")
     )
     w_head_full = _norm_r6_weights(w_head_raw, ok_head_base) if has_chest else np.zeros(n_grid)
@@ -758,7 +1468,7 @@ def _build_problem_context(
 
     # SVF body edges (strictly non-quarantined IMUs + optical HEAD-CHEST)
     svf_edges: list[tuple[str, str]] = []
-    if has_chest and int(np.sum(m_body["HEAD"]["deriv_ok"] & m_body["CHEST"]["deriv_ok"])) >= 20:
+    if has_chest and int(np.sum(head_dok_eff & m_body["CHEST"]["deriv_ok"])) >= 20:
         svf_edges.append(("HEAD", "CHEST"))
     for p, c in _BODY_SVF_CANDIDATES:
         if p in slot_idx and c in slot_idx:
@@ -774,7 +1484,9 @@ def _build_problem_context(
     w_svf_comb_raw = np.maximum(w_svf_raw, 0.5 * w_lower_raw)
     any_edge_ok = np.zeros(n_grid, dtype=bool)
     for p, c in svf_edges:
-        edge_ok = m_body[p]["deriv_ok"] & m_body[c]["deriv_ok"] & _seg_ok(p) & _seg_ok(c) & _seg_ok(f"SVF_{p}_{c}")
+        p_dok = head_dok_eff if p == "HEAD" else m_body[p]["deriv_ok"]
+        c_dok = head_dok_eff if c == "HEAD" else m_body[c]["deriv_ok"]
+        edge_ok = p_dok & c_dok & _seg_ok(p) & _seg_ok(c) & _seg_ok(f"SVF_{p}_{c}")
         any_edge_ok |= edge_ok
     w_svf_eff = _norm_r6_weights(w_svf_comb_raw, any_edge_ok)
     idx_S = np.where(w_svf_eff > 0.0)[0]
@@ -841,33 +1553,122 @@ def _build_problem_context(
     w_L: dict[str, np.ndarray] = {}
     a_S: dict[str, np.ndarray] = {}
     kt_S: dict[str, np.ndarray] = {}
+    a_H_hip: np.ndarray | None = None
+    kt_H_hip: np.ndarray | None = None
+    hip_acc_ok_H: np.ndarray | None = None
     edge_obs_S: dict[tuple[str, str], np.ndarray] = {}
+    accel_bias = pipe.get("accel_bias") or (pipe.get("r1_r4") or {}).get("accel_bias") or {}
+    imu_y_bias_mps2: dict[str, float] = {}
 
+    eye3 = np.eye(3, dtype=np.float64)
     for s in active_imus:
         R_g = geom[s]["R_so3"]
         Rt_all = np.einsum("tij,kj->tik", R_g, R_stand[s])  # R_raw @ R_stand.T
-        rt_L[s] = Rt_all[idx_L]
-        if idx_H.size > 0 and s in TORSO_IMUS:
-            rt_H[s] = Rt_all[idx_H]
+        rt_l_s = Rt_all[idx_L].copy()
         w_all = _compute_world_omega_from_so3(R_g, geom[s]["chunk_ok"], dt_s)
-        w_L[s] = w_all[idx_L]
+        w_l_s = w_all[idx_L].copy()
+        if s in leg_slot_set and idx_L.size > 0:
+            bad_l = ~(m_geom[s]["obs_ok"][idx_L] & np.all(np.isfinite(rt_l_s), axis=(1, 2)) & np.all(np.isfinite(w_l_s), axis=1))
+            if np.any(bad_l):
+                rt_l_s[bad_l] = eye3
+                w_l_s[bad_l] = 0.0
+        rt_L[s] = rt_l_s
+        w_L[s] = w_l_s
+        if idx_H.size > 0 and (s in TORSO_IMUS or s in leg_slot_set):
+            rt_h_s = Rt_all[idx_H].copy()
+            if s in leg_slot_set:
+                bad_h = ~(m_geom[s]["obs_ok"][idx_H] & np.all(np.isfinite(rt_h_s), axis=(1, 2)))
+                if np.any(bad_h):
+                    rt_h_s[bad_h] = eye3
+            rt_H[s] = rt_h_s
 
         # MANDATORY: unprojected R_lin strictly for d^2/dt^2!
         R_lin = body_b[s]["R_lin"]
         K_raw = d2_uniform_chunked(R_lin, body_b[s]["chunk_ok"], dt=dt_s)
         kt_S[s] = np.einsum("tij,kj->tik", K_raw[idx_S], R_stand[s])
-        a_S[s] = np.asarray(body_b[s]["lin_acc"], dtype=np.float64)[idx_S]
+        a_raw = np.asarray(body_b[s]["lin_acc"], dtype=np.float64)
+        s_bias = accel_bias.get(s) if isinstance(accel_bias, dict) else None
+        val_by = s_bias.get("applied_y", 0.0) if isinstance(s_bias, dict) else 0.0
+        try:
+            b_y_s = float(val_by)
+            if not math.isfinite(b_y_s):
+                b_y_s = 0.0
+        except (TypeError, ValueError):
+            b_y_s = 0.0
+        imu_y_bias_mps2[s] = b_y_s
+        a_S[s] = a_raw[idx_S].copy()
+        if s == "HIP" and idx_H.size > 0:
+            kt_H_hip = np.einsum("tij,kj->tik", K_raw[idx_H], R_stand[s])
+            a_H_hip = a_raw[idx_H]
+            hip_acc_ok_H = np.asarray(m_body[s]["deriv_ok"][idx_H] & _seg_ok(s)[idx_H], dtype=bool)
 
-    # Optical HEAD data
+    # Optical HEAD data (tau_h_eff and r1_shift_ok_full/hc_shift_ok_full resolved before row selection)
     p_hmd_L = np.asarray(geom["HEAD"]["pos_xyz_m"], dtype=np.float64)[idx_L]
     R_hmd_L = geom["HEAD"]["R_so3"][idx_L]
     p_hmd_H = np.asarray(geom["HEAD"]["pos_xyz_m"], dtype=np.float64)[idx_H]
     R_hmd_H = geom["HEAD"]["R_so3"][idx_H]
+    r8_hc_tau_s = 0.0
+    r8_r1_tau_s = 0.0
+    r8_hmd_oob_H = np.zeros(len(idx_H), dtype=bool)
+    hc_shift_ok_S: np.ndarray | None = None
+
+    if r1_shift_ok_full is not None:
+        r8_r1_tau_s = tau_h_eff
+        p_hmd_full = np.asarray(geom["HEAD"]["pos_xyz_m"], dtype=np.float64)
+        R_hmd_full = np.asarray(geom["HEAD"]["R_so3"], dtype=np.float64)
+        if len(idx_H) > 0:
+            t_q_H = np.clip(t_grid[idx_H] + tau_h_eff, t_grid[0], t_grid[-1])
+            p_hmd_H = np.column_stack([_nan_safe_spline_interp(t_grid, p_hmd_full[:, j], t_q_H) for j in range(3)])
+            R_hmd_H = _nan_safe_slerp_mat3(t_grid, R_hmd_full, t_q_H)
+            r8_hmd_oob_H = (
+                (~r1_shift_ok_full[idx_H])
+                | (~np.all(np.isfinite(p_hmd_H), axis=1))
+                | (~np.all(np.isfinite(R_hmd_H), axis=(1, 2)))
+            )
+            if np.any(r8_hmd_oob_H):
+                p_hmd_H = p_hmd_H.copy()
+                p_hmd_H[r8_hmd_oob_H] = 0.0
+                R_hmd_H = R_hmd_H.copy()
+                R_hmd_H[r8_hmd_oob_H] = eye3
+        if len(idx_L) > 0:
+            t_q_L = np.clip(t_grid[idx_L] + tau_h_eff, t_grid[0], t_grid[-1])
+            p_hmd_L_s = np.column_stack([_nan_safe_spline_interp(t_grid, p_hmd_full[:, j], t_q_L) for j in range(3)])
+            R_hmd_L_s = _nan_safe_slerp_mat3(t_grid, R_hmd_full, t_q_L)
+            bad_l_h = (
+                (~r1_shift_ok_full[idx_L])
+                | (~np.all(np.isfinite(p_hmd_L_s), axis=1))
+                | (~np.all(np.isfinite(R_hmd_L_s), axis=(1, 2)))
+            )
+            if np.any(bad_l_h):
+                p_hmd_L_s[bad_l_h] = 0.0
+                R_hmd_L_s[bad_l_h] = eye3
+            p_hmd_L = p_hmd_L_s
+            R_hmd_L = R_hmd_L_s
+
     if ("HEAD", "CHEST") in svf_edges:
         R_lin_hmd = body_b["HEAD"]["R_lin"]
         K_hmd_raw = d2_uniform_chunked(R_lin_hmd, body_b["HEAD"]["chunk_ok"], dt=dt_s)
-        kt_S["HEAD"] = K_hmd_raw[idx_S]
-        a_S["HEAD"] = np.asarray(body_b["HEAD"]["lin_acc"], dtype=np.float64)[idx_S]
+        a_hmd_raw = np.asarray(body_b["HEAD"]["lin_acc"], dtype=np.float64)
+        if hc_shift_ok_full is not None and len(idx_S) > 0:
+            r8_hc_tau_s = tau_h_eff
+            t_q_S = np.clip(t_grid[idx_S] + tau_h_eff, t_grid[0], t_grid[-1])
+            a_h_shift = np.empty((len(idx_S), 3), dtype=np.float64)
+            for j in range(3):
+                a_h_shift[:, j] = _nan_safe_spline_interp(t_grid, a_hmd_raw[:, j], t_q_S)
+            K_h_shift = np.empty((len(idx_S), 3, 3), dtype=np.float64)
+            for j in range(3):
+                for l in range(3):
+                    K_h_shift[:, j, l] = _nan_safe_spline_interp(t_grid, K_hmd_raw[:, j, l], t_q_S)
+            fin_ok = np.all(np.isfinite(a_h_shift), axis=1) & np.all(np.isfinite(K_h_shift), axis=(1, 2))
+            hc_shift_ok_S = hc_shift_ok_full[idx_S] & fin_ok
+            if np.any(~fin_ok):
+                a_h_shift[~fin_ok] = 0.0
+                K_h_shift[~fin_ok] = 0.0
+            kt_S["HEAD"] = K_h_shift
+            a_S["HEAD"] = a_h_shift
+        else:
+            kt_S["HEAD"] = K_hmd_raw[idx_S]
+            a_S["HEAD"] = a_hmd_raw[idx_S].copy()
 
     for p, c in svf_edges:
         edge_obs_S[(p, c)] = (
@@ -877,6 +1678,32 @@ def _build_problem_context(
             & _seg_ok(c)[idx_S]
             & _seg_ok(f"SVF_{p}_{c}")[idx_S]
         )
+    if ("HEAD", "CHEST") in edge_obs_S and hc_shift_ok_S is not None:
+        edge_obs_S[("HEAD", "CHEST")] = edge_obs_S[("HEAD", "CHEST")] & hc_shift_ok_S
+    if ("HEAD", "CHEST") in edge_obs_S and "HEAD" in geom and len(idx_S) > 0:
+        p_hd_s = np.asarray(geom["HEAD"]["pos_xyz_m"], dtype=np.float64)[idx_S]
+        hd_fin = np.all(np.isfinite(p_hd_s), axis=1)
+        hand_near = np.zeros(len(idx_S), dtype=bool)
+        for h_slot in ("L_CTRL", "R_CTRL"):
+            if h_slot not in geom:
+                continue
+            h_d = geom[h_slot]
+            p_hs_full = np.asarray(h_d.get("pos_xyz_m", np.zeros((0, 3))), dtype=np.float64)
+            if p_hs_full.shape != (n_grid, 3):
+                continue
+            p_hs_s = p_hs_full[idx_S]
+            h_obs_full = h_d.get("observed_mask")
+            if h_obs_full is not None and len(h_obs_full) == n_grid:
+                h_obs = np.asarray(h_obs_full, dtype=bool)[idx_S]
+            else:
+                h_obs = np.ones(len(idx_S), dtype=bool)
+            ok_pair = hd_fin & h_obs & np.all(np.isfinite(p_hs_s), axis=1)
+            if np.any(ok_pair):
+                dist = np.linalg.norm(p_hs_s[ok_pair] - p_hd_s[ok_pair], axis=1)
+                near_idx = np.flatnonzero(ok_pair)[dist < 0.25]
+                hand_near[near_idx] = True
+        if np.any(hand_near):
+            edge_obs_S[("HEAD", "CHEST")] = edge_obs_S[("HEAD", "CHEST")] & (~hand_near)
 
     # Regime weights on idx_L (clipped [0, 1])
     t_L = t_grid[idx_L]
@@ -896,12 +1723,35 @@ def _build_problem_context(
     walk_swing_L = np.clip(np.asarray(r5["walk_swing_w"], dtype=np.float64)[idx_L], 0.0, 1.0)
     bend_exc_L = np.clip(np.asarray(r5.get("bend_exc_w", np.zeros(n_grid)), dtype=np.float64)[idx_L], 0.0, 1.0)
     chest_sag_guard_L = np.clip(np.asarray(r5["chest_sag_guard_w"], dtype=np.float64)[idx_L], 0.0, 1.0)
+    # Clean sit/lie/chair/couch/kneel-aware posture gates strictly for Pass 2A torso priors
+    # (PT_sag, PT_whinge, PT_qlean). Legacy non_seated_L / planted_* stay untouched for Pass 2B.
+    non_seated_clean_L = np.clip(
+        np.asarray(r5.get("non_seated_clean_w", r5["non_seated_w"]), dtype=np.float64)[idx_L],
+        0.0,
+        1.0,
+    )
+    bend_exc_clean_L = np.clip(
+        np.asarray(r5.get("bend_exc_clean_w", r5.get("bend_exc_w", np.zeros(n_grid))), dtype=np.float64)[idx_L],
+        0.0,
+        1.0,
+    )
+    chest_sag_guard_clean_L = np.clip(
+        np.asarray(r5.get("chest_sag_guard_clean_w", r5["chest_sag_guard_w"]), dtype=np.float64)[idx_L],
+        0.0,
+        1.0,
+    )
 
-    # Channel masks for R10 isolation (LEG_L / LEG_R / KNEE_L / KNEE_R)
-    leg_L_mask = _seg_ok("LEG_L")[idx_L] & _seg_ok("L_TH")[idx_L] & _seg_ok("L_SH")[idx_L]
-    leg_R_mask = _seg_ok("LEG_R")[idx_L] & _seg_ok("R_TH")[idx_L] & _seg_ok("R_SH")[idx_L]
-    knee_L_mask = _seg_ok("KNEE_L")[idx_L] & leg_L_mask
-    knee_R_mask = _seg_ok("KNEE_R")[idx_L] & leg_R_mask
+    # Channel masks for R10 isolation + per-leg sensor availability (KNEE_L/R decoupled from LEG_L/R!)
+    leg_L_obs_L = left_leg_obs_ok[idx_L] if has_leg_l else np.zeros(len(idx_L), dtype=bool)
+    leg_R_obs_L = right_leg_obs_ok[idx_L] if has_leg_r else np.zeros(len(idx_L), dtype=bool)
+    leg_L_mask = _seg_ok("LEG_L")[idx_L] & leg_L_obs_L
+    leg_R_mask = _seg_ok("LEG_R")[idx_L] & leg_R_obs_L
+    pivot_L_mask = _seg_ok("R2_LEG_L")[idx_L]
+    pivot_R_mask = _seg_ok("R2_LEG_R")[idx_L]
+    floor_L_mask = leg_L_mask & _seg_ok("R3_FLOOR_L")[idx_L]
+    floor_R_mask = leg_R_mask & _seg_ok("R3_FLOOR_R")[idx_L]
+    knee_L_mask = _seg_ok("KNEE_L")[idx_L] & leg_L_obs_L
+    knee_R_mask = _seg_ok("KNEE_R")[idx_L] & leg_R_obs_L
 
     # Rate-invariant symmetric per-leg walking check for r6_mode="walk_preferred"
     dt_eff = float(np.median(np.diff(t_grid))) if n_grid >= 2 else float(dt_s)
@@ -916,21 +1766,32 @@ def _build_problem_context(
     else:
         r6_mode_effective = str(r6_mode)
 
-    # Stance episodes for VarPro horizontal pivots c_{L,R}_xz
-    ep_L, n_ep_L = _compute_stance_episodes(planted_L_L, t_L) if has_leg_l else (np.zeros(0, np.int64), 0)
-    ep_R, n_ep_R = _compute_stance_episodes(planted_R_L, t_L) if has_leg_r else (np.zeros(0, np.int64), 0)
+    # Stance episodes for VarPro horizontal pivots c_{L,R}_xz (per-leg guarded so single-leg dropout splits cleanly)
+    pl_L_ep_in = np.where(leg_L_mask, planted_L_L, 0.0)
+    pl_R_ep_in = np.where(leg_R_mask, planted_R_L, 0.0)
+    ep_L, n_ep_L = _compute_stance_episodes(pl_L_ep_in * pivot_L_mask, t_L) if has_leg_l else (np.zeros(0, np.int64), 0)
+    ep_R, n_ep_R = _compute_stance_episodes(pl_R_ep_in * pivot_R_mask, t_L) if has_leg_r else (np.zeros(0, np.int64), 0)
     # Head-neck R1 episodes: require planted & non-seated & low HMD horizontal drift,
     # and cap episode duration to 3.0 s so walking/steps/sitting never poison R1_HEAD.
+    head_dbl_eps: list[np.ndarray] = []
     if idx_H.size > 0:
         t_H = t_grid[idx_H]
         ns_H = np.clip(np.asarray(r5["non_seated_w"], dtype=np.float64)[idx_H], 0.0, 1.0)
-        pl_H = np.maximum(
-            np.clip(np.asarray(r5["planted_L_w"], dtype=np.float64)[idx_H], 0.0, 1.0),
-            np.clip(np.asarray(r5["planted_R_w"], dtype=np.float64)[idx_H], 0.0, 1.0),
-        )
+        pl_L_H = np.clip(np.asarray(r5["planted_L_w"], dtype=np.float64)[idx_H], 0.0, 1.0)
+        pl_R_H = np.clip(np.asarray(r5["planted_R_w"], dtype=np.float64)[idx_H], 0.0, 1.0)
+        pl_H = np.maximum(pl_L_H, pl_R_H)
         v_xz_H = np.abs(np.asarray(r5["diagnostics"]["v_xz_mps"], dtype=np.float64)[idx_H])
         v_xz_H = np.where(np.isfinite(v_xz_H), v_xz_H, 0.0)
-        h_ok = (ns_H > 0.5) & (pl_H > 0.5) & (v_xz_H < 0.35)
+        v_y_raw = np.asarray(r5["diagnostics"]["v_y_mps"], dtype=np.float64)[idx_H]
+        v_y_fin = np.isfinite(v_y_raw)
+        v_y_H = np.where(v_y_fin, np.abs(v_y_raw), np.inf)
+        drop_raw = np.asarray(r5["diagnostics"].get("drop_frac", np.zeros(n_grid)), dtype=np.float64)[idx_H]
+        drop_fin = np.isfinite(drop_raw)
+        drop_H = np.where(drop_fin, drop_raw, np.inf)
+        h_base = (ns_H > 0.5) & (pl_H > 0.5) & (v_xz_H < 0.35) & (~r8_hmd_oob_H)
+        # Keep R1_HEAD consistent with XZ-only moving_pelvis by excluding vertical knee-squat drops.
+        h_upright = h_base & v_y_fin & (v_y_H < 0.25) & drop_fin & (drop_H < 0.09)
+        h_ok = h_upright if int(np.sum(h_upright)) >= 30 else h_base
         raw_ep_H, raw_n_H = _compute_stance_episodes(h_ok.astype(np.float64), t_H, thresh=0.5, max_gap_s=0.30)
         # Split long continuous head episodes into <= 3.0 s windows (matches CalibCoresets headEpGroups)
         head_ep = np.full(len(idx_H), -1, dtype=np.int64)
@@ -947,6 +1808,21 @@ def _build_problem_context(
                 head_ep[k_i] = cur_ep
             cur_ep += 1
         n_ep_H = cur_ep
+        # Precompute episodes eligible for double-planted leg-estimated pelvis displacement:
+        # require BOTH legs obs_ok + unmasked on every row of the episode AND >= 80% double-planted.
+        if has_leg_l and has_leg_r and n_ep_H > 0:
+            both_legs_ok_H = (
+                left_leg_obs_ok[idx_H]
+                & right_leg_obs_ok[idx_H]
+                & _seg_ok("LEG_L")[idx_H]
+                & _seg_ok("LEG_R")[idx_H]
+            )
+            dbl_pl_H = (pl_L_H > 0.5) & (pl_R_H > 0.5)
+            for e_i in range(n_ep_H):
+                all_e = np.where(head_ep == e_i)[0]
+                if all_e.size >= 5 and bool(np.all(both_legs_ok_H[all_e])):
+                    if int(np.sum(dbl_pl_H[all_e])) >= 0.8 * all_e.size:
+                        head_dbl_eps.append(all_e)
     else:
         head_ep, n_ep_H = np.zeros(0, np.int64), 0
 
@@ -957,20 +1833,19 @@ def _build_problem_context(
     v_xz_L = np.where(np.isfinite(v_xz_L), v_xz_L, 0.0)
     v_y_L = np.where(np.isfinite(v_y_L), v_y_L, 0.0)
     tau_lag_s = 0.012
-    s_walk = (v_xz_L ** 2) / (v_xz_L ** 2 + 0.25 ** 2)
-    s_single = _sigmoid((0.55 - np.minimum(planted_L_L, planted_R_L)) / 0.06) if (has_leg_l and has_leg_r) else np.ones(len(idx_L))
-    s_walk_rock = s_walk * s_single
-    sin_l = np.sqrt(np.maximum(0.0, 1.0 - np.clip(rt_L["L_SH"][:, 1, 1], -1.0, 1.0) ** 2)) if "L_SH" in rt_L else np.zeros(len(idx_L))
-    sin_r = np.sqrt(np.maximum(0.0, 1.0 - np.clip(rt_L["R_SH"][:, 1, 1], -1.0, 1.0) ** 2)) if "R_SH" in rt_L else np.zeros(len(idx_L))
-    sp_sum = planted_L_L + planted_R_L
-    sin_sh = np.where(sp_sum > 1e-6, (planted_L_L * sin_l + planted_R_L * sin_r) / np.maximum(sp_sum, 1e-6), np.maximum(sin_l, sin_r))
-    rock_var = (0.025 * s_walk_rock) ** 2 + (0.080 * sin_sh * s_walk_rock) ** 2
-    base_r2 = 0.016 if has_waist else 0.018
+    s_single = _sigmoid((0.55 - np.minimum(pl_L_ep_in, pl_R_ep_in)) / 0.06) if (has_leg_l and has_leg_r) else np.ones(len(idx_L))
+    sin_l = np.where(leg_L_mask, np.sqrt(np.maximum(0.0, 1.0 - np.clip(rt_L["L_SH"][:, 1, 1], -1.0, 1.0) ** 2)), 0.0) if "L_SH" in rt_L else np.zeros(len(idx_L))
+    sin_r = np.where(leg_R_mask, np.sqrt(np.maximum(0.0, 1.0 - np.clip(rt_L["R_SH"][:, 1, 1], -1.0, 1.0) ** 2)), 0.0) if "R_SH" in rt_L else np.zeros(len(idx_L))
+    sp_sum = pl_L_ep_in + pl_R_ep_in
+    sin_sh = np.where(sp_sum > 1e-6, (pl_L_ep_in * sin_l + pl_R_ep_in * sin_r) / np.maximum(sp_sum, 1e-6), np.maximum(sin_l, sin_r))
+    base_r2 = _DEFAULT_BASE_R2_M
     base_r3 = 0.013 if has_waist else 0.015
-    sin_th_l = np.sqrt(np.maximum(0.0, 1.0 - np.clip(rt_L["L_TH"][:, 1, 1], -1.0, 1.0) ** 2)) if "L_TH" in rt_L else np.zeros(len(idx_L))
-    sin_th_r = np.sqrt(np.maximum(0.0, 1.0 - np.clip(rt_L["R_TH"][:, 1, 1], -1.0, 1.0) ** 2)) if "R_TH" in rt_L else np.zeros(len(idx_L))
+    sin_th_l = np.where(leg_L_mask, np.sqrt(np.maximum(0.0, 1.0 - np.clip(rt_L["L_TH"][:, 1, 1], -1.0, 1.0) ** 2)), 0.0) if "L_TH" in rt_L else np.zeros(len(idx_L))
+    sin_th_r = np.where(leg_R_mask, np.sqrt(np.maximum(0.0, 1.0 - np.clip(rt_L["R_TH"][:, 1, 1], -1.0, 1.0) ** 2)), 0.0) if "R_TH" in rt_L else np.zeros(len(idx_L))
     sin_th_max_L = np.maximum(sin_th_l, sin_th_r)
-    sigma_r2_L = np.sqrt(base_r2 ** 2 + (tau_lag_s * v_xz_L) ** 2 + rock_var)
+    sgl_var = (0.040 * s_single) ** 2 + (0.080 * sin_sh * s_single) ** 2
+    flex_var = (0.030 * sin_sh) ** 2 + (0.030 * sin_th_max_L) ** 2
+    sigma_r2_L = np.sqrt(base_r2 ** 2 + (tau_lag_s * v_xz_L) ** 2 + sgl_var + flex_var)
     sigma_r3_L = np.sqrt(base_r3 ** 2 + (tau_lag_s * v_y_L) ** 2)
     sigma_r3_com_L = np.sqrt(sigma_r3_L ** 2 + (_DEFAULT_R3_COM_SINTH * sin_th_max_L) ** 2)
     sigma_r3_diff_L = np.sqrt(sigma_r3_L ** 2 + (_DEFAULT_R3_DIFF_SINTH * sin_th_max_L) ** 2)
@@ -994,8 +1869,7 @@ def _build_problem_context(
     idx_map["psi0"] = ptr
     ptr += 1
     if not has_waist:
-        idx_map["w6t"] = ptr
-        ptr += 1
+        idx_map["w6t"] = -1  # flex_w68: parameter-free missing-waist curve (zero w6t param/bounds/prior)
     else:
         idx_map["w6t"] = -1
     if allow_coronal_bow:
@@ -1035,8 +1909,8 @@ def _build_problem_context(
     ub = np.full(n_params, +1e6, dtype=np.float64)
     if not lock_cal_bones:
         bs = idx_map["bones_start"]
-        lb[bs:bs + 9] = [0.02, 0.03, 0.25, -0.10, 0.015, 0.16, 0.20, 0.18, 0.025]
-        ub[bs:bs + 9] = [0.25, 0.16, 0.85, +0.10, 0.085, 0.36, 0.60, 0.56, 0.110]
+        lb[bs:bs + 9] = [0.02, 0.03, 0.25, _DEFAULT_D_SP_M, _DEFAULT_L_HP_M, _HIPS_WIDTH_MIN_M, 0.20, 0.18, _DEFAULT_H_AK_M]
+        ub[bs:bs + 9] = [0.25, 0.16, 0.85, _DEFAULT_D_SP_M, _DEFAULT_L_HP_M, _HIPS_WIDTH_MAX_M, 0.60, 0.56, _DEFAULT_H_AK_M]
         if use_coupled_foot_shift:
             lb[bs + 9] = -0.10
             ub[bs + 9] = +0.02
@@ -1046,9 +1920,6 @@ def _build_problem_context(
     ub[idx_map["y_floor"]] = y_stand_hmd_m + 1.5
     lb[idx_map["psi0"]] = -20.0
     ub[idx_map["psi0"]] = +20.0
-    if idx_map["w6t"] >= 0:
-        lb[idx_map["w6t"]] = 0.54
-        ub[idx_map["w6t"]] = 0.82
     if idx_map["coronal_bow_rad"] >= 0:
         lim_b = 8.0 * _DEG2RAD
         lb[idx_map["coronal_bow_rad"]] = -lim_b
@@ -1109,31 +1980,30 @@ def _build_problem_context(
     if not lock_cal_bones:
         bs = idx_map["bones_start"]
         l_sp0 = init_bones["upperChestLength"] + init_bones["chestLength"] + init_bones["waistLength"]
-        l_ch0 = init_bones["upperChestLength"] + init_bones["chestLength"]
         l_ll0 = init_bones["lowerLegLength"]
-        h_ank0 = _DEFAULT_H_ANK_RATIO * l_ll0
-        l_ti0 = l_ll0 - h_ank0
+        h_ank0 = _DEFAULT_H_AK_M
+        l_ti0 = max(0.05, l_ll0 - h_ank0)
         x0[bs:bs + 9] = [
             init_bones["headShift"],
             init_bones["neckLength"],
             l_sp0,
-            l_ch0 - 0.6154 * l_sp0,
-            init_bones["hipLength"],
-            init_bones["hipsWidth"],
+            _DEFAULT_D_SP_M,
+            _DEFAULT_L_HP_M,
+            float(np.clip(init_bones["hipsWidth"], _HIPS_WIDTH_MIN_M, _HIPS_WIDTH_MAX_M)),
             init_bones["upperLegLength"],
             l_ti0,
             h_ank0,
         ]
         if use_coupled_foot_shift:
             x0[bs + 9] = _DEFAULT_FOOT_SHIFT_M
+        h_init = float(init_bones["neckLength"] + l_sp0 + _DEFAULT_L_HP_M + init_bones["upperLegLength"] + l_ti0 + h_ank0)
+    else:
+        h_init = _eye_height_from_bones(init_bones)
 
     # Free y_floor initialized from standing headset minus initial stature (not 1.62 m!)
-    h_init = _eye_height_from_bones(init_bones)
     x0[idx_map["y_floor"]] = float(np.clip(y_stand_hmd_m - h_init, lb[idx_map["y_floor"]] + 0.1, ub[idx_map["y_floor"]] - 0.1))
     psi0_init = float(r7["psi_body0_rad"])
     x0[idx_map["psi0"]] = psi0_init
-    if idx_map["w6t"] >= 0:
-        x0[idx_map["w6t"]] = 0.68
     for i, s in enumerate(active_imus):
         x0[idx_map["phi_start"] + i] = float(r7["phi_init_rad"].get(s, 0.0))
         x0[idx_map["dy_start"] + i] = 0.0
@@ -1173,8 +2043,77 @@ def _build_problem_context(
     else:
         seg_low_info = np.zeros(0, dtype=bool)
         seg_info_frac = np.zeros(0, dtype=np.float64)
+    # Precompute dedicated full-band 4.5 Hz butter2x2 rigid-body pelvis-thigh arrays
+    # for bilateral 10-DOF Beaton-Tukey hipsWidth (FTS only; leaves strap_4_2hz
+    # untouched for all other edges and Stage R12).
+    strap_whp_data: dict[str, Any] | None = None
+    geom_b = (pipe.get("copies") or {}).get("geom")
+    strap_b = (pipe.get("copies") or {}).get("strap_4_2hz")
+    m_strap = ((r6.get("band_masks") or {}).get("masks") or {}).get("strap_4_2hz")
+    if (
+        (not lock_cal_bones)
+        and (geom_b is not None or strap_b is not None)
+        and m_strap is not None
+        and len(idx_S) > 0
+        and ("HIP" in R_stand)
+        and ("L_TH" in R_stand)
+        and ("R_TH" in R_stand)
+        and (("HIP", "L_TH") in edge_obs_S)
+        and (("HIP", "R_TH") in edge_obs_S)
+    ):
+        sw_a: dict[str, np.ndarray] = {}
+        sw_kt: dict[str, np.ndarray] = {}
+        sw_dok: dict[str, np.ndarray] = {}
+        use_geom = geom_b is not None and all(
+            (s in geom_b) and ("R_lin" in geom_b[s]) and ("lin_acc" in geom_b[s]) and ("chunk_ok" in geom_b[s])
+            for s in ("HIP", "L_TH", "R_TH")
+        )
+        if use_geom:
+            sos_whp = _build_band_sos("butter2x2", _HIPS_WIDTH_LP_HZ, 1.0 / dt_s)
+            for s in ("HIP", "L_TH", "R_TH"):
+                if s not in m_strap:
+                    sw_a = {}
+                    break
+                R_in = np.asarray(geom_b[s]["R_lin"], dtype=np.float64)
+                a_in = np.asarray(geom_b[s]["lin_acc"], dtype=np.float64)
+                cok = np.asarray(geom_b[s]["chunk_ok"], dtype=bool)
+                n_all = len(a_in)
+                packed = np.concatenate([R_in.reshape(n_all, 9), a_in], axis=1)
+                pf = _apply_sos_chunked(packed, cok, sos_whp, _HIPS_WIDTH_LP_HZ)
+                K_st = d2_uniform_chunked(pf[:, :9].reshape(n_all, 3, 3), cok, dt=dt_s)
+                a_f_S = pf[idx_S, 9:12].copy()
+                kt_S_s = np.einsum("tij,kj->tik", K_st[idx_S], R_stand[s])
+                dok_s = (
+                    np.asarray(m_strap[s]["deriv_ok"][idx_S], dtype=bool)
+                    & cok[idx_S]
+                    & np.all(np.isfinite(a_f_S), axis=1)
+                    & np.all(np.isfinite(kt_S_s), axis=(1, 2))
+                )
+                sw_kt[s] = kt_S_s
+                sw_a[s] = a_f_S
+                sw_dok[s] = dok_s
+            if sw_a:
+                strap_whp_data = {
+                    "a_S": sw_a,
+                    "kt_S": sw_kt,
+                    "deriv_ok_S": sw_dok,
+                    "source": "whp_4dof_T2_45_100",
+                }
+        elif strap_b is not None:
+            for s in ("HIP", "L_TH", "R_TH"):
+                if s not in strap_b or s not in m_strap:
+                    sw_a = {}
+                    break
+                K_st = d2_uniform_chunked(strap_b[s]["R_lin"], strap_b[s]["chunk_ok"], dt=dt_s)
+                sw_kt[s] = np.einsum("tij,kj->tik", K_st[idx_S], R_stand[s])
+                sw_a[s] = np.asarray(strap_b[s]["lin_acc"], dtype=np.float64)[idx_S].copy()
+                sw_dok[s] = np.asarray(m_strap[s]["deriv_ok"][idx_S], dtype=bool)
+            if sw_a:
+                strap_whp_data = {"a_S": sw_a, "kt_S": sw_kt, "deriv_ok_S": sw_dok, "source": "strap_4_2hz_score"}
+
     ctx: dict[str, Any] = {
         "mode": mode,
+        "strap_whp_data": strap_whp_data,
         "lock_cal_bones": lock_cal_bones,
         "explicit_h_ank_m": explicit_h_ank_m,
         "init_bones": init_bones,
@@ -1193,6 +2132,8 @@ def _build_problem_context(
         "has_leg_l": has_leg_l,
         "has_leg_r": has_leg_r,
         "R_stand": R_stand,
+        "r_stand_meta": r_stand_meta,
+        "geom_knee": {s: geom[s] for s in ("L_TH", "R_TH", "L_SH", "R_SH") if s in geom},
         "idx_L": idx_L,
         "idx_H": idx_H,
         "idx_S": idx_S,
@@ -1234,16 +2175,27 @@ def _build_problem_context(
         "walk_swing_L": walk_swing_L,
         "bend_exc_L": bend_exc_L,
         "chest_sag_guard_L": chest_sag_guard_L,
+        "non_seated_clean_L": non_seated_clean_L,
+        "bend_exc_clean_L": bend_exc_clean_L,
+        "chest_sag_guard_clean_L": chest_sag_guard_clean_L,
         "leg_L_mask": leg_L_mask,
+        "pivot_L_mask": pivot_L_mask,
+        "floor_L_mask": floor_L_mask,
         "leg_R_mask": leg_R_mask,
+        "pivot_R_mask": pivot_R_mask,
+        "floor_R_mask": floor_R_mask,
         "knee_L_mask": knee_L_mask,
         "knee_R_mask": knee_R_mask,
+        "a_H_hip": a_H_hip,
+        "kt_H_hip": kt_H_hip,
+        "hip_acc_ok_H": hip_acc_ok_H,
         "ep_L": ep_L,
         "n_ep_L": n_ep_L,
         "ep_R": ep_R,
         "n_ep_R": n_ep_R,
         "head_ep": head_ep,
         "n_ep_H": n_ep_H,
+        "head_dbl_eps": head_dbl_eps,
         "sigma_r2_L": sigma_r2_L,
         "sigma_r3_L": sigma_r3_L,
         "sigma_r3_com_L": sigma_r3_com_L,
@@ -1291,6 +2243,10 @@ def _build_problem_context(
         "r6_walk_s_L": float(r6_walk_s_L),
         "r6_walk_s_R": float(r6_walk_s_R),
         "optical_tau_s": float(optical_tau_s),
+        "head_optical_lead_mode": str(head_optical_lead_mode),
+        "r8_hc_tau_s": float(r8_hc_tau_s),
+        "r8_r1_tau_s": float(r8_r1_tau_s),
+        "imu_y_bias_mps2": dict(imu_y_bias_mps2),
         "schedule_mode": str(schedule_mode),
         "use_ch_rot_scale": bool(use_ch_rot_scale),
         "eff_ch_rot_scale": bool(use_ch_rot_scale and schedule_mode == "decoupled_v32"),
@@ -1309,10 +2265,10 @@ def _build_problem_context(
             "obs_ok_full": {s: m_geom[s]["obs_ok"] for s in active_imus},
             "seg_ok_full": {
                 s: (
-                    _seg_ok(s) & _seg_ok("LEG_L") & _seg_ok("KNEE_L")
+                    _seg_ok(s) & _seg_ok("KNEE_L")
                     if s in ("L_TH", "L_SH")
                     else (
-                        _seg_ok(s) & _seg_ok("LEG_R") & _seg_ok("KNEE_R")
+                        _seg_ok(s) & _seg_ok("KNEE_R")
                         if s in ("R_TH", "R_SH")
                         else _seg_ok(s)
                     )
@@ -1326,6 +2282,7 @@ def _build_problem_context(
         "hc_yaw_obs": True,
         # Frozen outer-loop buffers
         "p_c7_H": np.zeros((mH, 3), dtype=np.float64),
+        "p_hip_ank_H": np.zeros((mH, 3), dtype=np.float64),
         "r3_roll_scale_L": np.ones(mL, dtype=np.float64),
         "sw_kn_L": np.ones(mL, dtype=np.float64),
         "sw_kn_R": np.ones(mL, dtype=np.float64),
@@ -1349,9 +2306,9 @@ def _build_problem_context(
     if mL > 0 and has_chest:
         rt_ch = rt_L["CHEST"]
         c_ch0 = np.clip(rt_ch[:, 1, 1], -1.0, 1.0)
-        gate_sag = np.clip((np.sqrt(np.maximum(0.0, 1.0 - c_ch0 * c_ch0)) - 0.18) / 0.18, 0.0, 1.0)
+        gate_sag = np.clip((np.sqrt(np.maximum(0.0, 1.0 - c_ch0 * c_ch0)) - 0.18) / 0.18, 0.0, 1.0) * non_seated_clean_L
         if use_chest_sag_guard:
-            gate_sag = gate_sag * chest_sag_guard_L
+            gate_sag = gate_sag * chest_sag_guard_clean_L
         sag_neff = float(np.sum(w_L_bal * gate_sag * gate_sag))
         ctx["sag_norm_inv"] = 1.0 / math.sqrt(max(1.0, sag_neff))
         tw_neff = float(np.sum(w_L_bal))
@@ -1365,7 +2322,7 @@ def _build_problem_context(
                 ctx["copl_norm_inv"][sl] = 1.0 / math.sqrt(max(1.0, float(np.sum(w_L_bal * wp * wp))))
 
         # Symmetric-bend pitch-hinge & Q_lean normalization + SO(3)-invariant planarity gate
-        sym_be = _smoothstep((bend_exc_L - 0.20) / 0.15) * _smoothstep((chest_sag_guard_L - 0.45) / 0.15)
+        sym_be = _smoothstep((bend_exc_clean_L - 0.20) / 0.15) * _smoothstep((chest_sag_guard_clean_L - 0.45) / 0.15)
         for sl in TORSO_IMUS:
             if sl not in rt_L:
                 continue
@@ -1383,7 +2340,7 @@ def _build_problem_context(
             gq = sym_be * _smoothstep((sin_sl - 0.16) / 0.14)
             neff_q = float(np.sum(w_L_bal * gq * gq))
             ctx["qlean_norm_inv"][sl] = 1.0 / math.sqrt(max(1.0, neff_q))
-            sel_q = (bend_exc_L > 0.25) & (chest_sag_guard_L > 0.5) & (sin_sl > 0.18) & (w_L_bal > 0.0)
+            sel_q = (bend_exc_clean_L > 0.25) & (chest_sag_guard_clean_L > 0.5) & (sin_sl > 0.18) & (w_L_bal > 0.0)
             if int(np.sum(sel_q)) >= 10:
                 uxz = rt_L[sl][sel_q][:, [0, 2], 1]
                 wq = np.sqrt(w_L_bal[sel_q])
@@ -1393,7 +2350,16 @@ def _build_problem_context(
 
     # Bilateral calm straight-stance gravity Obs C weights for r6_only leg mode
     if mL > 0 and all(s in rt_L for s in ("HIP", "CHEST", "L_TH", "R_TH", "L_SH", "R_SH")):
-        R_g_L = {s: geom[s]["R_so3"][idx_L] for s in ("HIP", "CHEST", "L_TH", "R_TH", "L_SH", "R_SH")}
+        both_leg_ok_L = leg_L_mask & leg_R_mask
+        R_g_L = {}
+        for s in ("HIP", "CHEST", "L_TH", "R_TH", "L_SH", "R_SH"):
+            rg_s = geom[s]["R_so3"][idx_L]
+            if s in leg_slot_set:
+                bad_rg = ~(m_geom[s]["obs_ok"][idx_L] & np.all(np.isfinite(rg_s), axis=(1, 2)))
+                if np.any(bad_rg):
+                    rg_s = rg_s.copy()
+                    rg_s[bad_rg] = eye3
+            R_g_L[s] = rg_s
         ry_min_L = np.minimum.reduce([R_g_L[s][:, 1, 1] for s in R_g_L])
         q_up_L = _smoothstep((ry_min_L - 0.955) / 0.030)
         spd_L = np.maximum.reduce([np.linalg.norm(w_L[s], axis=1) for s in ("L_TH", "R_TH", "L_SH", "R_SH")])
@@ -1401,7 +2367,7 @@ def _build_problem_context(
         phi_l_d = np.degrees(np.arccos(np.clip(np.sum(R_g_L["L_TH"][:, :, 1] * R_g_L["L_SH"][:, :, 1], axis=1), -1.0, 1.0)))
         phi_r_d = np.degrees(np.arccos(np.clip(np.sum(R_g_L["R_TH"][:, :, 1] * R_g_L["R_SH"][:, :, 1], axis=1), -1.0, 1.0)))
         q_phi_L = (1.0 - _smoothstep((phi_l_d - 10.0) / 3.0)) * (1.0 - _smoothstep((phi_r_d - 10.0) / 3.0))
-        w_bi = non_seated_L * q_up_L * q_w_L * q_phi_L * leg_L_mask * leg_R_mask
+        w_bi = np.where(both_leg_ok_L, non_seated_L * q_up_L * q_w_L * q_phi_L, 0.0)
         w_bi_sum = float(np.sum(w_bi))
         if w_bi_sum > 1e-6:
             w_bi_n = w_bi / w_bi_sum
@@ -1533,7 +2499,6 @@ def _update_frozen_weights(ctx: dict[str, Any], x: np.ndarray) -> None:
     r_right = _compute_r_right(ctx, x)
     _, _, l_ch_tot, l_wa, l_hip, _, _, _, _, _ = _unpack_bones_from_x(ctx, x)
     im = ctx["idx_map"]
-    w6t = float(x[im["w6t"]]) if im["w6t"] >= 0 else 0.68
 
     # 0. ref_v5-style rotational-lever precision downweight on SVF_HEAD_CHEST
     if ctx.get("eff_ch_rot_scale", False):
@@ -1544,14 +2509,53 @@ def _update_frozen_weights(ctx: dict[str, Any], x: np.ndarray) -> None:
         ctx["ch_rot_scale_S"] = np.ones(ctx["mS"], dtype=np.float64)
         ctx["ch_sqrt_rot_scale_S"] = np.ones(ctx["mS"], dtype=np.float64)
 
-    # 1. Head torso counter-sway p_c7_H
+    # 1. Head torso counter-sway p_c7_H (+ double-planted leg-estimated pelvis motion)
     if ctx["mH"] > 0 and ctx["has_chest"]:
         rW_H = _eval_slot_world_rots(ctx, x, r_right, ctx["rt_H"], ctx["b_H"], ("CHEST", "WAIST", "HIP"))
         pc7 = l_ch_tot * rW_H["CHEST"][:, :, 1]
         if "HIP" in rW_H:
-            r_wa_h = rW_H["WAIST"] if "WAIST" in rW_H else _slerp_mat3_batch(rW_H["HIP"], rW_H["CHEST"], w6t)
+            r_wa_h = rW_H["WAIST"] if "WAIST" in rW_H else _waist_without_tracker(rW_H["HIP"], rW_H["CHEST"])
             pc7 = pc7 + l_wa * r_wa_h[:, :, 1] + l_hip * rW_H["HIP"][:, :, 1]
-        ctx["p_c7_H"] = pc7
+        p_hip_ank_H = np.zeros((ctx["mH"], 3), dtype=np.float64)
+        if (
+            ctx["mL"] > 0
+            and ctx["has_leg_l"]
+            and ctx["has_leg_r"]
+            and "HIP" in rW_H
+            and _blk_scale(ctx, "R1_HEAD") != 0.0
+        ):
+            legs_mp = _eval_slot_world_rots(
+                ctx, x, r_right, ctx["rt_L"], ctx["b_L"], ("L_TH", "L_SH", "R_TH", "R_SH")
+            )
+            hw_mp, th_mp, ti_mp, _, fs_mp = _unpack_bones_from_x(ctx, x)[5:]
+            hip_acc_xz = None
+            hip_ok = ctx.get("hip_acc_ok_H")
+            if ctx.get("a_H_hip") is not None and ctx.get("kt_H_hip") is not None:
+                i_hp = ctx["slot_idx"]["HIP"]
+                ang_hp = float(x[im["phi_start"] + i_hp]) - _eval_drift(ctx, i_hp, ctx["b_H"], x)
+                u_mids = []
+                for ec_hp in ("L_TH", "R_TH"):
+                    sl_u = im["u_slices"].get(("HIP", ec_hp))
+                    if sl_u is not None:
+                        u_mids.append(x[sl_u[0]:sl_u[0] + 3])
+                u_mid_b = np.mean(u_mids, axis=0) if u_mids else np.zeros(3, dtype=np.float64)
+                a_hp_rt = ctx["a_H_hip"] + ctx["kt_H_hip"] @ (r_right["HIP"] @ u_mid_b)
+                hip_acc_xz = _rot_y_vec_batch(ang_hp, a_hp_rt)[:, [0, 2]]
+            p_hip_ank_H = moving_pelvis(
+                ctx,
+                legs_mp,
+                rW_H["HIP"],
+                th_mp,
+                ti_mp,
+                hw_mp,
+                fs_mp,
+                _PLANTED_EP_THRESH,
+                hip_acc_xz=hip_acc_xz,
+                hip_ok=hip_ok,
+                dt_s=ctx["dt_s"],
+            )
+        ctx["p_hip_ank_H"] = p_hip_ank_H
+        ctx["p_c7_H"] = pc7 + p_hip_ank_H
 
     # 2. R3 hip roll scale
     if ctx["mL"] > 0 and ctx["has_hip"]:
@@ -1622,13 +2626,12 @@ def _eval_r1_head(
     R_hmd_h = ctx["R_hmd_H"]
     if ctx["r1_head_coupled"] or ctx.get("r1_curved_bones", False):
         im = ctx["idx_map"]
-        w6t = float(x[im["w6t"]]) if im["w6t"] >= 0 else 0.68
         r_right = _compute_r_right(ctx, x)
         rW_H = _eval_slot_world_rots(ctx, x, r_right, ctx["rt_H"], ctx["b_H"], ("CHEST", "WAIST", "HIP"))
         r_ch = rW_H["CHEST"]
         if "HIP" in rW_H:
             r_hp = rW_H["HIP"]
-            r_wa_h = rW_H["WAIST"] if "WAIST" in rW_H else _slerp_mat3_batch(r_hp, r_ch, w6t)
+            r_wa_h = rW_H["WAIST"] if "WAIST" in rW_H else _waist_without_tracker(r_hp, r_ch)
             d_nk, d_ch, d_wa = _curved_spine_deltas_rad(R_hmd_h, r_hp, r_wa_h, r_ch, 1.0)
             c_nk, s_nk = np.cos(d_nk)[:, None], np.sin(d_nk)[:, None]
             c_ch, s_ch = np.cos(d_ch)[:, None], np.sin(d_ch)[:, None]
@@ -1640,12 +2643,13 @@ def _eval_r1_head(
                 - l_ch_tot * (r_ch[:, :, 1] * c_ch + r_ch[:, :, 2] * s_ch)
                 - l_wa * (r_wa_h[:, :, 1] * c_wa + r_wa_h[:, :, 2] * s_wa)
                 - l_hip * r_hp[:, :, 1]
+                - ctx["p_hip_ank_H"]
             )
         else:
             pc7 = l_ch_tot * r_ch[:, :, 1]
             if "WAIST" in rW_H:
                 pc7 = pc7 + l_wa * rW_H["WAIST"][:, :, 1]
-            p_nk_h = ctx["p_hmd_H"] - pc7 + (-l_neck) * R_hmd_h[:, :, 1] + l_head * R_hmd_h[:, :, 2]
+            p_nk_h = ctx["p_hmd_H"] - pc7 - ctx["p_hip_ank_H"] + (-l_neck) * R_hmd_h[:, :, 1] + l_head * R_hmd_h[:, :, 2]
     else:
         p_nk_h = ctx["p_hmd_H"] - ctx["p_c7_H"] + (-l_neck) * R_hmd_h[:, :, 1] + l_head * R_hmd_h[:, :, 2]
     w_h = ctx["w_H_bal"]
@@ -1671,13 +2675,15 @@ def _r3_per_side_weights(ctx: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
     Single stance (other=0): w_this = sqrt(w_L * pl_this) * roll_scale.
     Equal double stance (1,1): w_L^2 + w_R^2 = w_L (prevents 2x R3 energy inflation!).
     """
-    pl_L = np.where(ctx["leg_L_mask"], ctx["planted_L_L"], 0.0) if ctx["has_leg_l"] else np.zeros(ctx["mL"], dtype=np.float64)
-    pl_R = np.where(ctx["leg_R_mask"], ctx["planted_R_L"], 0.0) if ctx["has_leg_r"] else np.zeros(ctx["mL"], dtype=np.float64)
+    fl_L = ctx.get("floor_L_mask", ctx["leg_L_mask"])
+    fl_R = ctx.get("floor_R_mask", ctx["leg_R_mask"])
+    pl_L = np.where(fl_L, ctx["planted_L_L"], 0.0) if ctx["has_leg_l"] else np.zeros(ctx["mL"], dtype=np.float64)
+    pl_R = np.where(fl_R, ctx["planted_R_L"], 0.0) if ctx["has_leg_r"] else np.zeros(ctx["mL"], dtype=np.float64)
     pl_tot = np.maximum(pl_L + pl_R, 1e-9)
     eff_L = (pl_L * pl_L) / pl_tot
     eff_R = (pl_R * pl_R) / pl_tot
-    w3_L = ctx["sqrt_wL"] * np.sqrt(eff_L) * ctx["r3_roll_scale_L"] * ctx["leg_L_mask"]
-    w3_R = ctx["sqrt_wL"] * np.sqrt(eff_R) * ctx["r3_roll_scale_L"] * ctx["leg_R_mask"]
+    w3_L = ctx["sqrt_wL"] * np.sqrt(eff_L) * ctx["r3_roll_scale_L"] * fl_L
+    w3_R = ctx["sqrt_wL"] * np.sqrt(eff_R) * ctx["r3_roll_scale_L"] * fl_R
     return w3_L, w3_R
 
 
@@ -1696,8 +2702,10 @@ def _r3_orth_apply(
     When fix_r3_partial_ds=True, matches _r3_per_side_weights identically for all
     (pl_L, pl_R) whenever sigma_com == sigma_diff.
     """
-    pl_L = np.where(ctx["leg_L_mask"], ctx["planted_L_L"], 0.0) if ctx["has_leg_l"] else np.zeros(ctx["mL"], dtype=np.float64)
-    pl_R = np.where(ctx["leg_R_mask"], ctx["planted_R_L"], 0.0) if ctx["has_leg_r"] else np.zeros(ctx["mL"], dtype=np.float64)
+    fl_L = ctx.get("floor_L_mask", ctx["leg_L_mask"])
+    fl_R = ctx.get("floor_R_mask", ctx["leg_R_mask"])
+    pl_L = np.where(fl_L, ctx["planted_L_L"], 0.0) if ctx["has_leg_l"] else np.zeros(ctx["mL"], dtype=np.float64)
+    pl_R = np.where(fl_R, ctx["planted_R_L"], 0.0) if ctx["has_leg_r"] else np.zeros(ctx["mL"], dtype=np.float64)
     pl_sum = pl_L + pl_R
     if ctx["fix_r3_partial_ds"]:
         pl2_sum = pl_L * pl_L + pl_R * pl_R
@@ -1756,9 +2764,12 @@ def _eval_torso_prior_block(
     c_ch0 = np.clip(rt_ch[:, 1, 1], -1.0, 1.0)
     sc_sag = _blk_scale(ctx, "PT_sag")
     if sc_sag != 0.0:
-        gate_sag = np.clip((np.sqrt(np.maximum(0.0, 1.0 - c_ch0 * c_ch0)) - 0.18) / 0.18, 0.0, 1.0)
+        gate_sag = (
+            np.clip((np.sqrt(np.maximum(0.0, 1.0 - c_ch0 * c_ch0)) - 0.18) / 0.18, 0.0, 1.0)
+            * ctx["non_seated_clean_L"]
+        )
         if ctx["use_chest_sag_guard"]:
-            gate_sag = gate_sag * ctx["chest_sag_guard_L"]
+            gate_sag = gate_sag * ctx["chest_sag_guard_clean_L"]
         sag_sc = (1.0 / 0.065) * ctx["sag_norm_inv"] * sc_sag
         out.append(("PT_sag", rW_L["CHEST"][:, 1, 0] * (ctx["sqrt_wL"] * gate_sag * sag_sc)))
 
@@ -1834,7 +2845,7 @@ def _eval_torso_prior_block(
     if has_bs:
         sc_wh = _blk_scale(ctx, "PT_whinge")
         if sc_wh != 0.0:
-            sym_be = _smoothstep((ctx["bend_exc_L"] - 0.20) / 0.15) * _smoothstep((ctx["chest_sag_guard_L"] - 0.45) / 0.15)
+            sym_be = _smoothstep((ctx["bend_exc_clean_L"] - 0.20) / 0.15) * _smoothstep((ctx["chest_sag_guard_clean_L"] - 0.45) / 0.15)
             wh_parts: list[np.ndarray] = []
             for sl in TORSO_IMUS:
                 if sl not in rW_L:
@@ -1857,7 +2868,7 @@ def _eval_torso_prior_block(
 
         sc_ql = _blk_scale(ctx, "PT_qlean")
         if sc_ql != 0.0:
-            sym_be = _smoothstep((ctx["bend_exc_L"] - 0.20) / 0.15) * _smoothstep((ctx["chest_sag_guard_L"] - 0.45) / 0.15)
+            sym_be = _smoothstep((ctx["bend_exc_clean_L"] - 0.20) / 0.15) * _smoothstep((ctx["chest_sag_guard_clean_L"] - 0.45) / 0.15)
             ql_parts: list[np.ndarray] = []
             for sl in TORSO_IMUS:
                 if sl not in rW_L:
@@ -1900,14 +2911,13 @@ def _eval_lower_block(
 
     l_head, l_neck, l_ch_tot, l_wa, l_hip, w_hip, l_th, l_ti, h_ank, foot_shift = _unpack_bones_from_x(ctx, x)
     y_floor = float(x[im["y_floor"]])
-    w6t = float(x[im["w6t"]]) if im["w6t"] >= 0 else 0.68
     cor_bow = float(x[im["coronal_bow_rad"]]) if im["coronal_bow_rad"] >= 0 else 0.0
     d_r2 = float(x[im["d_r2"]]) if im["d_r2"] >= 0 else 0.0
 
     rW_L = _eval_slot_world_rots(ctx, x, r_right, ctx["rt_L"], ctx["b_L"], ctx["active_imus"])
     r_ch = rW_L["CHEST"]
     r_hp = rW_L["HIP"]
-    r_wa = rW_L["WAIST"] if "WAIST" in rW_L else _slerp_mat3_batch(r_hp, r_ch, w6t)
+    r_wa = rW_L["WAIST"] if "WAIST" in rW_L else _waist_without_tracker(r_hp, r_ch)
 
     if do_r2_r3:
         d_nk, d_ch, d_wa = _curved_spine_deltas_rad(ctx["R_hmd_L"], r_hp, r_wa, r_ch, 1.0)
@@ -1926,9 +2936,9 @@ def _eval_lower_block(
         )
 
     p_sole_y: dict[str, np.ndarray] = {}
-    for side, th, sh, sign_h, planted, ep_id, n_ep, leg_ok, kn_ok in (
-        ("L", "L_TH", "L_SH", -0.5, ctx["planted_L_L"], ctx["ep_L"], ctx["n_ep_L"], ctx["leg_L_mask"], ctx["knee_L_mask"]),
-        ("R", "R_TH", "R_SH", +0.5, ctx["planted_R_L"], ctx["ep_R"], ctx["n_ep_R"], ctx["leg_R_mask"], ctx["knee_R_mask"]),
+    for side, th, sh, sign_h, planted, ep_id, n_ep, leg_ok, piv_ok, kn_ok in (
+        ("L", "L_TH", "L_SH", -0.5, ctx["planted_L_L"], ctx["ep_L"], ctx["n_ep_L"], ctx["leg_L_mask"], ctx.get("pivot_L_mask", ctx["leg_L_mask"]), ctx["knee_L_mask"]),
+        ("R", "R_TH", "R_SH", +0.5, ctx["planted_R_L"], ctx["ep_R"], ctx["n_ep_R"], ctx["leg_R_mask"], ctx.get("pivot_R_mask", ctx["leg_R_mask"]), ctx["knee_R_mask"]),
     ):
         if th not in rW_L or sh not in rW_L:
             continue
@@ -1940,21 +2950,21 @@ def _eval_lower_block(
             if cor_bow != 0.0:
                 lat_sh = (-1.0 if side == "L" else +1.0) * math.sin(cor_bow) * l_ti * r_sh[:, :, 0]
                 ax_sh = math.cos(cor_bow) * l_ti * r_sh[:, :, 1]
-                p_ank = p_knee - ax_sh + lat_sh - foot_shift * r_sh[:, :, 2]
+                p_ank_joint = p_knee - ax_sh + lat_sh
             else:
-                p_ank = p_knee - l_ti * r_sh[:, :, 1] - foot_shift * r_sh[:, :, 2]
-            p_sole = p_ank.copy()
-            p_sole[:, 1] -= h_ank
-            p_sole_y[side] = p_sole[:, 1]
+                p_ank_joint = p_knee - l_ti * r_sh[:, :, 1]
+            p_ank = p_ank_joint - foot_shift * r_sh[:, :, 2]
+            p_sole_y[side] = p_ank_joint[:, 1] - h_ank
 
+            r2_ok = leg_ok & piv_ok
             p_ank_r2_xz = _apply_r2_global_yaw_xz(p_ank[:, [0, 2]], p_nk_xz, d_r2)
-            w_ep = ctx["w_L_bal"] * planted * leg_ok.astype(np.float64) / np.maximum(ctx["sigma_r2_L"] ** 2, 1e-12)
+            w_ep = ctx["w_L_bal"] * planted * r2_ok.astype(np.float64) / np.maximum(ctx["sigma_r2_L"] ** 2, 1e-12)
             c_at, c_ep = _compute_varpro_c_xz(p_ank_r2_xz, w_ep, ep_id, n_ep)
             if side == "L":
                 episodes_L = c_ep
             else:
                 episodes_R = c_ep
-            active_r2 = (ep_id >= 0) & leg_ok
+            active_r2 = (ep_id >= 0) & r2_ok
             raw_r2 = (p_ank_r2_xz - c_at) / ctx["sigma_r2_L"][:, None]
             w_r2 = np.where(active_r2, ctx["sqrt_wL"] * np.sqrt(planted), 0.0)
             sc_r2 = _blk_scale(ctx, f"R2_LEG_{side}")
@@ -2022,14 +3032,16 @@ def _eval_lower_block(
             sig_r3_meta = ctx["sigma_r3_L"]
         sc_r3_l = _blk_scale(ctx, "R3_FLOOR_L")
         sc_r3_r = _blk_scale(ctx, "R3_FLOOR_R")
+        fl_L = ctx.get("floor_L_mask", ctx["leg_L_mask"])
+        fl_R = ctx.get("floor_R_mask", ctx["leg_R_mask"])
         if has_l and sc_r3_l != 0.0:
-            m_r3_L = {"raw_whitened": np.where(ctx["leg_L_mask"], raw_r3_L, 0.0), "w_bal": (w3_L * sc_r3_l) ** 2, "t_s": ctx["t_L"], "sigma": sig_r3_meta, "is_data": True}
+            m_r3_L = {"raw_whitened": np.where(fl_L, raw_r3_L, 0.0), "w_bal": (w3_L * sc_r3_l) ** 2, "t_s": ctx["t_L"], "sigma": sig_r3_meta, "is_data": True}
             if ctx["fix_r3_partial_ds"] and use_orth_r3 and has_r:
                 m_r3_L["sigma_com"] = ctx["sigma_r3_com_L"]
                 m_r3_L["sigma_diff"] = ctx["sigma_r3_diff_L"]
             items.append(("R3_FLOOR_L", r3_L_vec * sc_r3_l, m_r3_L if return_meta else None))
         if has_r and sc_r3_r != 0.0:
-            m_r3_R = {"raw_whitened": np.where(ctx["leg_R_mask"], raw_r3_R, 0.0), "w_bal": (w3_R * sc_r3_r) ** 2, "t_s": ctx["t_L"], "sigma": sig_r3_meta, "is_data": True}
+            m_r3_R = {"raw_whitened": np.where(fl_R, raw_r3_R, 0.0), "w_bal": (w3_R * sc_r3_r) ** 2, "t_s": ctx["t_L"], "sigma": sig_r3_meta, "is_data": True}
             if ctx["fix_r3_partial_ds"] and use_orth_r3 and has_l:
                 m_r3_R["sigma_com"] = ctx["sigma_r3_com_L"]
                 m_r3_R["sigma_diff"] = ctx["sigma_r3_diff_L"]
@@ -2107,39 +3119,18 @@ def _eval_small_priors(
                 _emit("PRIOR_HIP_WIDTH_R5", np.array([((x[ur_s] - x[ul_s]) - w_hip) / 0.10]))
 
     if bm in ("all", "block3_bones") and _blk_scale(ctx, "PRIOR_BONES") != 0.0:
-        prior_list: list[float] = []
-        if not ctx["lock_cal_bones"]:
-            bs = im["bones_start"]
-            l_hd, l_nk, l_sp, d_sp, l_hp, w_hp, l_th_b, l_ti_b, h_ak_b = x[bs:bs + 9]
-            l_ll = max(0.20, l_ti_b + h_ak_b)
-            h_est = max(0.80, l_nk + l_sp + l_hp + l_th_b + l_ll)
-            sig_d_spl = 0.018 if ctx["has_waist"] else 0.005
-            prior_list.extend([
-                (h_est - ctx["y_stand_hmd_m"]) / 0.45,
-                (l_hd - 0.115) / 0.08,
-                (l_nk / h_est - _ANAT_RATIOS["neck"]) / 0.015,
-                (l_sp / h_est - _ANAT_RATIOS["spine"]) / 0.042,
-                d_sp / sig_d_spl,
-                (l_hp / h_est - _ANAT_RATIOS["hip"]) / 0.006,
-                (w_hp / h_est - _ANAT_RATIOS["hips_width"]) / 0.0095,
-                (l_th_b / h_est - _ANAT_RATIOS["thigh"]) / 0.028,
-                (l_ll / h_est - _ANAT_RATIOS["lower_leg"]) / 0.028,
-                (h_ak_b / l_ll - _DEFAULT_H_ANK_RATIO) / 0.025,
-                (l_ll / max(l_th_b, 0.15) - (_ANAT_RATIOS["lower_leg"] / _ANAT_RATIOS["thigh"])) / 0.065,
-            ])
-            if ctx["use_coupled_foot_shift"]:
-                prior_list.append((float(x[bs + 9]) - _DEFAULT_FOOT_SHIFT_M) / 0.030)
-        _emit("PRIOR_BONES", np.array(prior_list, dtype=np.float64))
+        # Zero forced proportion priors in FTS: generic SlimeVR ratios stay in x0 only,
+        # structural constants (h_ak=0.062, l_hp=0.042, d_sp=0.0) are fixed, and w_hp
+        # comes from Pass 1 strap_4_2hz pure SCoRE ||u_HIP_R_TH - u_HIP_L_TH||.
+        _emit("PRIOR_BONES", np.zeros(0, dtype=np.float64))
 
     psi0 = float(x[im["psi0"]])
-    w6t = float(x[im["w6t"]]) if im["w6t"] >= 0 else 0.68
     cor_bow = float(x[im["coronal_bow_rad"]]) if im["coronal_bow_rad"] >= 0 else 0.0
     if _blk_scale(ctx, "PRIOR_GAUGE") != 0.0:
         gauge_list: list[float] = []
         if bm in ("all", "block1_heading"):
             gauge_list.append(_wrap_rad(psi0 - ctx["psi0_init"]) / 1.50)
-        if bm in ("all", "block2_mounts") and im["w6t"] >= 0:
-            gauge_list.append((w6t - 0.68) / 0.045)
+        # Missing waist uses parameter-free flex_w68 (no w6t parameter or prior).
         if bm in ("all", "block3_bones"):
             if im["coronal_bow_rad"] >= 0:
                 gauge_list.append(cor_bow / (3.0 * _DEG2RAD))
@@ -2150,8 +3141,6 @@ def _eval_small_priors(
 
     if has_bs and _blk_scale(ctx, "PRIOR_GAUGE_BONES") != 0.0:
         gb_list: list[float] = []
-        if im["w6t"] >= 0:
-            gb_list.append((w6t - 0.68) / 0.045)
         if im["coronal_bow_rad"] >= 0:
             gb_list.append(cor_bow / (3.0 * _DEG2RAD))
         if im["d_r2"] >= 0 and ctx["r2_global_yaw_mode"] == "decouple_soft":
@@ -2384,19 +3373,45 @@ def _eval_ry_ang_S(ctx: dict[str, Any], x: np.ndarray) -> dict[str, np.ndarray]:
     }
 
 
+def _build_svf_outer_sw(
+    ctx: dict[str, Any],
+    slices: dict[str, tuple[int, int]] | None,
+) -> dict[str, np.ndarray]:
+    """Return per-SVF-block per-tick outer sqrt-weights matching _eval_svf_edge."""
+    if slices is None:
+        return {}
+    out: dict[str, np.ndarray] = {}
+    for p, c in ctx["svf_edges"]:
+        nm = f"SVF_{p}_{c}"
+        if nm not in slices:
+            continue
+        obs = ctx["edge_obs_S"][(p, c)]
+        if p == "HEAD" and ctx.get("eff_ch_rot_scale", False):
+            sw_hc = ctx["sqrt_wS"] * ctx["ch_sqrt_rot_scale_S"]
+        else:
+            sw_hc = ctx["sqrt_wS"]
+        sc_svf = _blk_scale(ctx, nm)
+        out[nm] = np.where(obs, sw_hc, 0.0) * sc_svf
+    return out
+
+
 def _irls_weights_and_cost(
     r: np.ndarray,
     loss: str,
     f_scale: float,
     slices: dict[str, tuple[int, int]] | None = None,
     iso_cauchy_svf: bool = False,
+    ctx: dict[str, Any] | None = None,
+    svf_outer_sw: dict[str, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, float]:
     """Return IRLS weights and robust cost.
 
     Applies Huber/Cauchy strictly to data channels; keeps MAP PRIOR_* blocks
     quadratic (w = 1.0) so Gaussian priors never flatten and allow dy/dxz runaway.
     When iso_cauchy_svf=True, applies loss to the 3D vector norm ||r||_2 on SVF_*
-    channels for exact SO(2) rigidity (finite at ||r|| = 0).
+    channels for exact SO(2) rigidity (finite at ||r|| = 0). When svf_outer_sw
+    or ctx is provided, evaluates SVF_* isotropic loss on the un-diluted physical
+    residual using per-tick f_eff = sw_t * c_svf while preserving exact outer w_t.
     """
     z = (r / f_scale) ** 2
     if loss == "soft_l1":
@@ -2409,6 +3424,14 @@ def _irls_weights_and_cost(
     else:
         return np.ones_like(r), float(0.5 * np.sum(r * r))
 
+    sw_map: dict[str, np.ndarray] | None = None
+    if iso_cauchy_svf and slices is not None:
+        if svf_outer_sw is not None:
+            sw_map = svf_outer_sw
+        elif ctx is not None:
+            sw_map = _build_svf_outer_sw(ctx, slices)
+    c_svf = 3.0 if loss == "cauchy" else (2.0 if loss == "soft_l1" else float(f_scale))
+
     cost_adj = 0.0
     if slices is not None:
         fs2 = f_scale * f_scale
@@ -2418,14 +3441,29 @@ def _irls_weights_and_cost(
                 c_vec[rs:re] = 0.5 * (r[rs:re] * r[rs:re])
             elif iso_cauchy_svf and nm.startswith("SVF_") and (re > rs) and ((re - rs) % 3 == 0):
                 r3 = r[rs:re].reshape(-1, 3)
-                z3 = np.sum(r3 * r3, axis=1) / fs2
-                if loss == "soft_l1":
-                    sq3 = np.sqrt(1.0 + z3)
-                    w3 = 1.0 / sq3
-                    c3 = fs2 * (sq3 - 1.0)
+                r3_n2 = np.sum(r3 * r3, axis=1)
+                sw_t = sw_map.get(nm) if sw_map is not None else None
+                if sw_t is not None and sw_t.shape[0] == r3.shape[0]:
+                    pos = sw_t > 1e-12
+                    f_eff = np.where(pos, sw_t * c_svf, 1.0)
+                    fs2_t = f_eff * f_eff
+                    z3 = np.where(pos, r3_n2 / fs2_t, 0.0)
+                    if loss == "soft_l1":
+                        sq3 = np.sqrt(1.0 + z3)
+                        w3 = np.where(pos, 1.0 / sq3, 1.0)
+                        c3 = np.where(pos, fs2_t * (sq3 - 1.0), 0.5 * r3_n2)
+                    else:
+                        w3 = np.where(pos, 1.0 / (1.0 + z3), 1.0)
+                        c3 = np.where(pos, 0.5 * fs2_t * np.log1p(z3), 0.5 * r3_n2)
                 else:
-                    w3 = 1.0 / (1.0 + z3)
-                    c3 = 0.5 * fs2 * np.log1p(z3)
+                    z3 = r3_n2 / fs2
+                    if loss == "soft_l1":
+                        sq3 = np.sqrt(1.0 + z3)
+                        w3 = 1.0 / sq3
+                        c3 = fs2 * (sq3 - 1.0)
+                    else:
+                        w3 = 1.0 / (1.0 + z3)
+                        c3 = 0.5 * fs2 * np.log1p(z3)
                 w[rs:re] = np.repeat(w3, 3)
                 cost_adj += float(np.sum(c3)) - float(np.sum(c_vec[rs:re]))
     return w, float(np.sum(c_vec) + cost_adj)
@@ -2591,8 +3629,7 @@ def _accumulate_block_normal_eqs(
         if do_r2_r3:
             r_ch_0 = rW_0["CHEST"]
             r_hp_0 = rW_0["HIP"]
-            w6t_0 = float(x[im["w6t"]]) if im["w6t"] >= 0 else 0.68
-            r_wa_0 = rW_0["WAIST"] if "WAIST" in rW_0 else _slerp_mat3_batch(r_hp_0, r_ch_0, w6t_0)
+            r_wa_0 = rW_0["WAIST"] if "WAIST" in rW_0 else _waist_without_tracker(r_hp_0, r_ch_0)
             d_nk_0, d_ch_0, d_wa_0 = _curved_spine_deltas_rad(ctx["R_hmd_L"], r_hp_0, r_wa_0, r_ch_0, 1.0)
             l_hd0, l_nk0, l_ch0, l_wa0, l_hp0, w_hp0, l_th0, l_ti0, h_ak0, fs0 = _unpack_bones_from_x(ctx, x)
             cbow0 = float(x[im["coronal_bow_rad"]]) if im["coronal_bow_rad"] >= 0 else 0.0
@@ -2608,8 +3645,8 @@ def _accumulate_block_normal_eqs(
                 - l_hp0 * r_hp_0[:, :, 1]
             )
             for side, th, sh, sign_h, planted, ep_id, n_ep, leg_ok in (
-                ("L", "L_TH", "L_SH", -0.5, ctx["planted_L_L"], ctx["ep_L"], ctx["n_ep_L"], ctx["leg_L_mask"]),
-                ("R", "R_TH", "R_SH", +0.5, ctx["planted_R_L"], ctx["ep_R"], ctx["n_ep_R"], ctx["leg_R_mask"]),
+                ("L", "L_TH", "L_SH", -0.5, ctx["planted_L_L"], ctx["ep_L"], ctx["n_ep_L"], ctx["leg_L_mask"] & ctx.get("pivot_L_mask", ctx["leg_L_mask"])),
+                ("R", "R_TH", "R_SH", +0.5, ctx["planted_R_L"], ctx["ep_R"], ctx["n_ep_R"], ctx["leg_R_mask"] & ctx.get("pivot_R_mask", ctx["leg_R_mask"])),
             ):
                 if th not in rW_0 or sh not in rW_0:
                     continue
@@ -2636,7 +3673,6 @@ def _accumulate_block_normal_eqs(
             rr_p = _compute_r_right(ctx, xp)
             l_hd, l_nk, l_ch_t, l_wa, l_hp, w_hp, l_th, l_ti, h_ak, fs = _unpack_bones_from_x(ctx, xp)
             y_fl = float(xp[y_floor_col])
-            w6t = float(xp[im["w6t"]]) if im["w6t"] >= 0 else 0.68
             cbow = float(xp[im["coronal_bow_rad"]]) if im["coronal_bow_rad"] >= 0 else 0.0
             d_r2 = float(xp[im["d_r2"]]) if im["d_r2"] >= 0 else 0.0
             rW = dict(rW_0)
@@ -2648,7 +3684,7 @@ def _accumulate_block_normal_eqs(
                 rW[s] = _rot_y_mat_batch(ang[s], ctx["rt_L"][s] @ rr_p[s])
             r_ch = rW["CHEST"]
             r_hp = rW["HIP"]
-            r_wa = rW["WAIST"] if "WAIST" in rW else _slerp_mat3_batch(r_hp, r_ch, w6t)
+            r_wa = rW["WAIST"] if "WAIST" in rW else _waist_without_tracker(r_hp, r_ch)
             if do_r2_r3:
                 d_nk, d_ch, d_wa = _curved_spine_deltas_rad(ctx["R_hmd_L"], r_hp, r_wa, r_ch, 1.0)
                 c_nk, s_nk = np.cos(d_nk)[:, None], np.sin(d_nk)[:, None]
@@ -2667,8 +3703,8 @@ def _accumulate_block_normal_eqs(
             p_sole_y: dict[str, np.ndarray] = {}
             p_ank_xz_out: dict[str, np.ndarray] = {}
             for side, th, sh, sign_h, planted, ep_id, n_ep, leg_ok, kn_ok in (
-                ("L", "L_TH", "L_SH", -0.5, ctx["planted_L_L"], ctx["ep_L"], ctx["n_ep_L"], ctx["leg_L_mask"], ctx["knee_L_mask"]),
-                ("R", "R_TH", "R_SH", +0.5, ctx["planted_R_L"], ctx["ep_R"], ctx["n_ep_R"], ctx["leg_R_mask"], ctx["knee_R_mask"]),
+                ("L", "L_TH", "L_SH", -0.5, ctx["planted_L_L"], ctx["ep_L"], ctx["n_ep_L"], ctx["leg_L_mask"] & ctx.get("pivot_L_mask", ctx["leg_L_mask"]), ctx["knee_L_mask"]),
+                ("R", "R_TH", "R_SH", +0.5, ctx["planted_R_L"], ctx["ep_R"], ctx["n_ep_R"], ctx["leg_R_mask"] & ctx.get("pivot_R_mask", ctx["leg_R_mask"]), ctx["knee_R_mask"]),
             ):
                 if th not in rW or sh not in rW:
                     continue
@@ -2678,10 +3714,11 @@ def _accumulate_block_normal_eqs(
                     if cbow != 0.0:
                         lat_sh = (-1.0 if side == "L" else +1.0) * math.sin(cbow) * l_ti * r_sh[:, :, 0]
                         ax_sh = math.cos(cbow) * l_ti * r_sh[:, :, 1]
-                        p_ak = p_kn - ax_sh + lat_sh - fs * r_sh[:, :, 2]
+                        p_ak_joint = p_kn - ax_sh + lat_sh
                     else:
-                        p_ak = p_kn - l_ti * r_sh[:, :, 1] - fs * r_sh[:, :, 2]
-                    p_sole_y[side] = p_ak[:, 1] - h_ak
+                        p_ak_joint = p_kn - l_ti * r_sh[:, :, 1]
+                    p_ak = p_ak_joint - fs * r_sh[:, :, 2]
+                    p_sole_y[side] = p_ak_joint[:, 1] - h_ak
                     p_ak_xz = _apply_r2_global_yaw_xz(p_ak[:, [0, 2]], p_nk_xz, d_r2)
                     p_ank_xz_out[side] = p_ak_xz
                     w_ep = ctx["w_L_bal"] * planted * leg_ok.astype(np.float64) / np.maximum(ctx["sigma_r2_L"] ** 2, 1e-12)
@@ -3020,7 +4057,10 @@ def _run_boxed_lm(
 
     r, det = _eval_residuals_core(ctx, x, return_details=True)
     slices = det["slices"]
-    w, cost = _irls_weights_and_cost(r, loss, f_scale, slices=slices, iso_cauchy_svf=ctx["iso_cauchy_svf"])
+    svf_outer_sw = _build_svf_outer_sw(ctx, slices)
+    w, cost = _irls_weights_and_cost(
+        r, loss, f_scale, slices=slices, iso_cauchy_svf=ctx["iso_cauchy_svf"], svf_outer_sw=svf_outer_sw,
+    )
 
     for _it in range(max_iter):
         H = np.zeros((n_p, n_p), dtype=np.float64)
@@ -3055,14 +4095,18 @@ def _run_boxed_lm(
             if step_norm < xtol * (1.0 + float(np.linalg.norm(x))):
                 r_chk = _eval_residuals_core(ctx, x_new, return_details=False)
                 nfev += 1
-                _, cost_chk = _irls_weights_and_cost(r_chk, loss, f_scale, slices=slices, iso_cauchy_svf=ctx["iso_cauchy_svf"])
+                _, cost_chk = _irls_weights_and_cost(
+                    r_chk, loss, f_scale, slices=slices, iso_cauchy_svf=ctx["iso_cauchy_svf"], svf_outer_sw=svf_outer_sw,
+                )
                 ctx["_last_g_inf"] = last_g_inf
                 if cost_chk < cost:
                     return x_new, nfev
                 return x, nfev
             r_new = _eval_residuals_core(ctx, x_new, return_details=False)
             nfev += 1
-            w_new, cost_new = _irls_weights_and_cost(r_new, loss, f_scale, slices=slices, iso_cauchy_svf=ctx["iso_cauchy_svf"])
+            w_new, cost_new = _irls_weights_and_cost(
+                r_new, loss, f_scale, slices=slices, iso_cauchy_svf=ctx["iso_cauchy_svf"], svf_outer_sw=svf_outer_sw,
+            )
             if cost_new < cost:
                 rel_impr = (cost - cost_new) / max(1.0, cost)
                 x = x_new
@@ -3167,7 +4211,7 @@ def _build_jac_sparsity(ctx: dict[str, Any], slices: dict[str, tuple[int, int]],
         ur_s, _ = im["u_slices"][("HIP", "R_TH")]
         hw_cols = [ul_s, ur_s] + ([im["bones_start"] + 5] if not ctx["lock_cal_bones"] else [])
         _mark("PRIOR_HIP_WIDTH_R5", hw_cols)
-    _mark("PRIOR_BONES", bone_cols)
+    _mark("PRIOR_BONES", list(bone_cols))
     _mark("PRIOR_GAUGE", [im["psi0"]] + ([im["w6t"]] if im["w6t"] >= 0 else []) + ([im["coronal_bow_rad"]] if im["coronal_bow_rad"] >= 0 else []) + ([im["d_r2"]] if im["d_r2"] >= 0 else []))
     _mark("PRIOR_DY", range(im["dy_start"], im["dy_start"] + ctx["k_imu"]))
     _mark("PRIOR_DXZ", range(im["dxz_start"], im["dxz_start"] + 2 * ctx["k_imu"]))
@@ -3256,7 +4300,7 @@ def _extract_state_dict(ctx: dict[str, Any], x: np.ndarray) -> dict[str, Any]:
         "foot_shift_m": foot_shift,
         "h_ank_m": h_ank,
         "l_ti_m": l_ti,
-        "w6t": float(x[im["w6t"]]) if im["w6t"] >= 0 else 0.68,
+        "w6t": 0.68,
         "coronal_bow_rad": float(x[im["coronal_bow_rad"]]) if im["coronal_bow_rad"] >= 0 else 0.0,
         "d_r2_rad": float(x[im["d_r2"]]) if im["d_r2"] >= 0 else 0.0,
         "d_r2_deg": float(x[im["d_r2"]] * _RAD2DEG) if im["d_r2"] >= 0 else 0.0,
@@ -3339,13 +4383,12 @@ def _compute_deep_25p_sole_y_cm(ctx: dict[str, Any], x: np.ndarray) -> float | N
     im = ctx["idx_map"]
     l_head, l_neck, l_ch_tot, l_wa, l_hip, w_hip, l_th, l_ti, h_ank, foot_shift = _unpack_bones_from_x(ctx, x)
     y_floor = float(x[im["y_floor"]])
-    w6t = float(x[im["w6t"]]) if im["w6t"] >= 0 else 0.68
     cor_bow = float(x[im["coronal_bow_rad"]]) if im["coronal_bow_rad"] >= 0 else 0.0
     r_right = _compute_r_right(ctx, x)
     rW_L = _eval_slot_world_rots(ctx, x, r_right, ctx["rt_L"], ctx["b_L"], ctx["active_imus"])
     r_ch = rW_L["CHEST"]
     r_hp = rW_L["HIP"]
-    r_wa = rW_L["WAIST"] if "WAIST" in rW_L else _slerp_mat3_batch(r_hp, r_ch, w6t)
+    r_wa = rW_L["WAIST"] if "WAIST" in rW_L else _waist_without_tracker(r_hp, r_ch)
     d_nk, d_ch, d_wa = _curved_spine_deltas_rad(ctx["R_hmd_L"], r_hp, r_wa, r_ch, 1.0)
     c_nk, s_nk = np.cos(d_nk)[:, None], np.sin(d_nk)[:, None]
     c_ch, s_ch = np.cos(d_ch)[:, None], np.sin(d_ch)[:, None]
@@ -3363,8 +4406,8 @@ def _compute_deep_25p_sole_y_cm(ctx: dict[str, Any], x: np.ndarray) -> float | N
         return None
     vals: list[np.ndarray] = []
     for side, th, sh, sign_h, pl, lmsk in (
-        ("L", "L_TH", "L_SH", -0.5, ctx["planted_L_L"], ctx["leg_L_mask"]),
-        ("R", "R_TH", "R_SH", +0.5, ctx["planted_R_L"], ctx["leg_R_mask"]),
+        ("L", "L_TH", "L_SH", -0.5, ctx["planted_L_L"], ctx.get("floor_L_mask", ctx["leg_L_mask"])),
+        ("R", "R_TH", "R_SH", +0.5, ctx["planted_R_L"], ctx.get("floor_R_mask", ctx["leg_R_mask"])),
     ):
         if th not in rW_L or sh not in rW_L:
             continue
@@ -3377,10 +4420,10 @@ def _compute_deep_25p_sole_y_cm(ctx: dict[str, Any], x: np.ndarray) -> float | N
         if cor_bow != 0.0:
             lat_sh = (-1.0 if side == "L" else +1.0) * math.sin(cor_bow) * l_ti * r_sh[:, :, 0]
             ax_sh = math.cos(cor_bow) * l_ti * r_sh[:, :, 1]
-            p_ank = p_knee - ax_sh + lat_sh - foot_shift * r_sh[:, :, 2]
+            p_ank_joint = p_knee - ax_sh + lat_sh
         else:
-            p_ank = p_knee - l_ti * r_sh[:, :, 1] - foot_shift * r_sh[:, :, 2]
-        vals.append((p_ank[:, 1] - h_ank) - y_floor)
+            p_ank_joint = p_knee - l_ti * r_sh[:, :, 1]
+        vals.append((p_ank_joint[:, 1] - h_ank) - y_floor)
     if not vals:
         return None
     all_v = np.concatenate(vals)
@@ -3513,7 +4556,7 @@ def _apply_block_pins(
                     b0 = im["drift_start"] + i * n_fk
                     _pin_range(b0, b0 + n_fk)
     elif block_mode == "block2_mounts":
-        # Free: (dy_i, dx_i, dz_i, w6t)
+        # Free: (dy_i, dx_i, dz_i)
         for j in bone_cols:
             _pin(j)
         _pin(im["y_floor"])
@@ -3552,6 +4595,8 @@ def _compute_svf_drift_gate(
     dc_thresh: float = _DEFAULT_DRIFT_GATE_DC,
     min_span_deg: float = _DEFAULT_DRIFT_GATE_MIN_SPAN_DEG,
     emp_sig_floor_mps2: float = _DEFAULT_DRIFT_EMP_SIG_FLOOR_MPS2,
+    use_df_chi2: bool = False,
+    chi2_alpha: float = _DEFAULT_DRIFT_GATE_ALPHA,
     loss: str = "cauchy",
     f_scale: float = 2.5,
 ) -> tuple[np.ndarray, dict[str, dict[str, Any]]]:
@@ -3561,8 +4606,11 @@ def _compute_svf_drift_gate(
     the shared masked Bartlett lag-2 autocorrelation factor (floored at
     emp_sig_floor_mps2). Unpins dpsi_s strictly per-slot (FIX-3 marginal, zero
     neighbor cross-unlock) when H_svf / H_prior >= h_ratio_thresh AND
-    svf_dC >= dc_thresh AND 1-step MAP est_span_deg >= min_span_deg.
+    svf_dC >= dc_thresh_eff AND 1-step MAP est_span_deg >= min_span_deg.
+    When use_df_chi2=True, dc_thresh_eff = max(dc_thresh, 0.5 * chi2.isf(chi2_alpha, max(1, df_eff)))
+    using the exact penalized Bayesian effective DOF df_eff = tr((H_s + H_p)^-1 H_s).
     """
+    from scipy.stats import chi2 as _chi2
     k_imu = ctx["k_imu"]
     n_fk = ctx["n_free_k"]
     im = ctx["idx_map"]
@@ -3615,7 +4663,7 @@ def _compute_svf_drift_gate(
                 rms_act = math.sqrt(float(np.sum(a_w * e2) / w_sum))
                 rw_d = rw[::corr_n]
                 g_ac = bartlett_lag2_inflation(rw_d.ravel(), rw_d.shape[0])
-                sig_eff = float(np.clip(rms_act * math.sqrt(g_ac), emp_sig_floor_mps2, sig_nom))
+                sig_eff = float(np.clip(rms_act * math.sqrt(g_ac), emp_sig_floor_mps2, 0.50))
                 w_svf_cal[rs:re] *= (sig_nom / sig_eff) ** 2
 
         n_p = ctx["n_params"]
@@ -3649,10 +4697,14 @@ def _compute_svf_drift_gate(
             H_sch = 0.5 * (H_sch + H_sch.T)
             d_step = np.linalg.solve(H_sch + H_pd + 1e-9 * np.eye(d_all.size), g_sch)
             dc_joint = float(max(0.0, 0.5 * float(g_sch @ d_step)))
+            df_joint = float(max(1.0, np.trace(np.linalg.solve(H_sch + H_pd + 1e-12 * np.eye(d_all.size), H_sch))))
+            p_joint = float(_chi2.sf(2.0 * dc_joint, df_joint))
         except np.linalg.LinAlgError:
             H_sch = H_dd
             g_sch = g_d
             dc_joint = 0.0
+            df_joint = 1.0
+            p_joint = 1.0
 
         t_grid_s = ctx["t_grid_s"]
         dur_s = max(0.0, float(t_grid_s[-1] - t_grid_s[0])) if len(t_grid_s) >= 2 else 0.0
@@ -3669,18 +4721,27 @@ def _compute_svf_drift_gate(
                 dc_val = 0.5 * float(gs[0] * gs[0]) / max(hs_val + hp_val, 1e-12)
                 r_map_rps = math.sqrt(max(2.0 * dc_val, 0.0) / max(hs_val + hp_val, 1e-12))
                 est_span_deg = float(r_map_rps * dur_s * _RAD2DEG)
+                df_eff = float(hs_val / max(hs_val + hp_val, 1e-12))
+                df_chi = max(1.0, df_eff)
+                p_val = float(_chi2.sf(2.0 * dc_val, df_chi))
+                dc_thresh_eff = float(max(dc_thresh, 0.5 * float(_chi2.isf(chi2_alpha, df_chi)))) if use_df_chi2 else float(dc_thresh)
                 entry = {
                     "active": bool(
                         (ratio >= h_ratio_thresh)
-                        and (dc_val >= dc_thresh)
+                        and (dc_val >= dc_thresh_eff)
                         and (est_span_deg >= min_span_deg)
                     ),
                     "h_svf": hs_val,
                     "h_prior": hp_val,
                     "h_ratio": ratio,
                     "svf_dC": dc_val,
+                    "dc_thresh_eff": dc_thresh_eff,
+                    "df_eff": df_eff,
+                    "p_val": p_val,
                     "est_span_deg": est_span_deg,
                     "svf_dC_joint": dc_joint,
+                    "df_joint": df_joint,
+                    "p_joint": p_joint,
                 }
             else:
                 # Project spline knots onto pure linear drift rate mode (rad/s) for scale-invariant ratio
@@ -3697,28 +4758,73 @@ def _compute_svf_drift_gate(
                 try:
                     d_map = np.linalg.solve(Hs + Hp + 1e-12 * np.eye(n_fk), gs)
                     dc_val = max(0.0, 0.5 * float(gs @ d_map))
+                    df_eff = float(max(0.0, np.trace(np.linalg.solve(Hs + Hp + 1e-12 * np.eye(n_fk), Hs))))
                     full_d = np.zeros(len(ctx["knot_t"]), dtype=np.float64)
                     full_d[ctx["free_cols"]] = d_map
                     est_span_deg = float(np.ptp(full_d) * _RAD2DEG)
                 except np.linalg.LinAlgError:
                     dc_val = 0.0
+                    df_eff = 1.0
                     est_span_deg = 0.0
+                df_chi = max(1.0, df_eff)
+                p_val = float(_chi2.sf(2.0 * dc_val, df_chi))
+                dc_thresh_eff = float(max(dc_thresh, 0.5 * float(_chi2.isf(chi2_alpha, df_chi)))) if use_df_chi2 else float(dc_thresh)
                 ratio = ratio_rate
                 entry = {
                     "active": bool(
                         (ratio >= h_ratio_thresh)
-                        and (dc_val >= dc_thresh)
+                        and (dc_val >= dc_thresh_eff)
                         and (est_span_deg >= min_span_deg)
                     ),
                     "h_svf": hs_rate,
                     "h_prior": hp_rate,
                     "h_ratio": ratio,
                     "svf_dC": dc_val,
+                    "dc_thresh_eff": dc_thresh_eff,
+                    "df_eff": df_eff,
+                    "p_val": p_val,
                     "est_span_deg": est_span_deg,
                     "svf_dC_joint": dc_joint,
+                    "df_joint": df_joint,
+                    "p_joint": p_joint,
                 }
             active[i] = entry["active"]
             report[s] = entry
+
+        if n_fk > 1:
+            pin_phi_ch_eff = not bool(ctx.get("hc_yaw_obs", True))
+            unlocked_imu = {
+                s for i, s in enumerate(ctx["active_imus"])
+                if active[i] and not (s == "CHEST" and pin_phi_ch_eff)
+            }
+            if len(unlocked_imu) >= 2:
+                adj: dict[str, list[str]] = {s: [] for s in ctx["active_imus"]}
+                for p, c in ctx["svf_edges"]:
+                    if p != "HEAD" and c != "HEAD" and p in adj and c in adj:
+                        adj[p].append(c)
+                        adj[c].append(p)
+
+                def _bfs_imu(start: str, skip: str | None = None) -> set[str]:
+                    vis = {start}
+                    stk = [start]
+                    while stk:
+                        cur = stk.pop()
+                        for nb in adj[cur]:
+                            if nb != skip and nb not in vis:
+                                vis.add(nb)
+                                stk.append(nb)
+                    return vis
+
+                for i, s in enumerate(ctx["active_imus"]):
+                    if active[i] or len(adj[s]) < 2 or (s == "CHEST" and pin_phi_ch_eff):
+                        continue
+                    if float(report[s].get("h_ratio", 0.0)) < h_ratio_thresh:
+                        continue
+                    u_comp = unlocked_imu & _bfs_imu(s)
+                    if len(u_comp) >= 2 and not u_comp.issubset(_bfs_imu(next(iter(u_comp)), skip=s)):
+                        active[i] = True
+                        report[s]["active"] = True
+                        report[s]["unlocked_by_bridge"] = True
     finally:
         ctx["lb"] = saved_lb
         ctx["ub"] = saved_ub
@@ -3927,6 +5033,10 @@ def _compute_hc_yaw_info(ctx: dict[str, Any], x: np.ndarray) -> float:
     if obs is None or int(np.sum(obs)) < 10:
         return 0.0
     im = ctx["idx_map"]
+    if ctx.get("eff_ch_rot_scale", False):
+        ch_sc = _compute_ch_rot_scale_S(ctx, x, _compute_r_right(ctx, x))
+        ctx["ch_rot_scale_S"] = ch_sc
+        ctx["ch_sqrt_rot_scale_S"] = np.sqrt(np.clip(ch_sc, 0.0, 1.0))
     r_vec, det = _eval_residuals_core(ctx, x, return_details=True)
     if "SVF_HEAD_CHEST" not in det["slices"]:
         return 0.0
@@ -3934,7 +5044,9 @@ def _compute_hc_yaw_info(ctx: dict[str, Any], x: np.ndarray) -> float:
     corr_n = max(1, int(round(_EFF_CORR_TIME_S / max(float(ctx["dt_s"]), 1e-6))))
     raw_d = raw_hc[::corr_n]
     g_ac = bartlett_lag2_inflation(raw_d.ravel(), raw_d.shape[0])
-    w_vec, _ = _irls_weights_and_cost(r_vec, "cauchy", 2.5, slices=det["slices"], iso_cauchy_svf=ctx["iso_cauchy_svf"])
+    w_vec, _ = _irls_weights_and_cost(
+        r_vec, "cauchy", 2.5, slices=det["slices"], iso_cauchy_svf=ctx["iso_cauchy_svf"], ctx=ctx,
+    )
     w_vec = w_vec / g_ac
     n_p = ctx["n_params"]
     ic = ctx["slot_idx"]["CHEST"]
@@ -4074,6 +5186,10 @@ def _apply_v32_pins(
         _pin_range(im["dy_start"], im["dy_start"] + k_imu)
         _pin_range(im["dxz_start"], im["dxz_start"] + 2 * k_imu)
         _pin_range(im["u_start"], im["u_end"])
+        if (not ctx["lock_cal_bones"]) and ("HEAD", "CHEST") in im["u_slices"]:
+            hc0, hc1 = im["u_slices"][("HEAD", "CHEST")]
+            lb[hc0:hc1] = lb_perm[hc0:hc1]
+            ub[hc0:hc1] = ub_perm[hc0:hc1]
         if n_fk > 0:
             _pin_range(im["drift_start"], im["drift_end"])
         if pin_y_floor_zero:
@@ -4096,12 +5212,16 @@ def _solve_ctx_decoupled_v32(
     max_passes: int = _DEFAULT_DECOUPLED_MAX_PASSES,
     drift_gate_h_ratio: float = _DEFAULT_DRIFT_GATE_H_RATIO,
     drift_gate_dc: float = _DEFAULT_DRIFT_GATE_DC,
+    drift_gate_use_df_chi2: bool = True,
+    drift_gate_alpha: float = _DEFAULT_DRIFT_GATE_ALPHA,
+    drift_prior_relax_on_strong: bool = True,
 ) -> tuple[np.ndarray, int, list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any]]:
     """Decoupled v3.2 architecture: Pass 1 (dyn) -> Pass 2A (mounts) -> Pass 2B (bones) -> [Pass 3]."""
     im = ctx["idx_map"]
     lb_perm = ctx["lb"].copy()
     ub_perm = ctx["ub"].copy()
     orig_r1_coupled = bool(ctx["r1_head_coupled"])
+    orig_eff_ch_rot = bool(ctx.get("eff_ch_rot_scale", False))
     x_cur = np.clip(x_start.copy(), lb_perm, ub_perm)
     if ctx.get("p2a_lock_torso_tilt", True):
         for i, s in enumerate(ctx["active_imus"]):
@@ -4116,19 +5236,79 @@ def _solve_ctx_decoupled_v32(
     drift_report: dict[str, dict[str, Any]] = {}
     conv_log: list[dict[str, Any]] = []
     pin_phi_ch = False
-    floor_enforced_zero = bool(pin_init_fl0)
+    floor_enforced_zero = False
     floor_height_warning = False
     suggested_floor_offset_m = 0.0
     floor_warning_message = ""
-    floor_status = "FREE_FLOOR_AM" if ctx["mode"] == "auto_mount" else "FREE_FLOOR_DISABLED"
-    raw_y_floor_m = float(init_state.get("raw_y_floor_m", x_cur[ifl])) if (pin_init_fl0 and init_state is not None) else float(x_cur[ifl])
-    free_eye_height_m = float(init_state.get("free_eye_height_m", _eye_height_from_bones(ctx["init_bones"]))) if (pin_init_fl0 and init_state is not None) else float("nan")
+    floor_status = "FREE_FLOOR_AM" if ctx["mode"] == "auto_mount" else "FLOOR_OK"
+    raw_y_floor_m = float(x_cur[ifl])
+    free_eye_height_m = float(_eye_height_from_bones(ctx["init_bones"])) if ctx["lock_cal_bones"] else float("nan")
+    x0_whp_fallback = float(x_cur[im["bones_start"] + 5]) if (not ctx["lock_cal_bones"]) else float(ctx["init_bones"]["hipsWidth"])
+    hw_meta: dict[str, Any] = {
+        "hips_width_source": "locked_cal_bones" if ctx["lock_cal_bones"] else "x0_fallback",
+        "hips_width_svf_m": None,
+        "hips_width_n_rows": {"L": 0, "R": 0},
+        "hips_width_sigma_m": None,
+        "hips_width_sigma_formal_m": None,
+        "hips_width_fallback_reason": None,
+        "hips_width_used_m": x0_whp_fallback,
+    }
     p1_scales = {
         "*": 0.0,
         "SVF_*": 1.0,
         "PRIOR_U_ISO": 1.0 if (ctx.get("p1_iso_u_ridge_m") is not None) else 0.0,
         "PRIOR_DRIFT": 1.0,
     }
+    from knee_solver import solve_knee_offsets_10hz
+
+    gk = ctx.get("geom_knee", {})
+    si_all = ctx["slot_idx"]
+    knee_standalone: dict[str, dict[str, Any]] = {}
+    knee_solved_legs: list[tuple[str, str, str, int, int, dict[str, Any]]] = []
+    for side_k, th_k, sh_k in (("L", "L_TH", "L_SH"), ("R", "R_TH", "R_SH")):
+        if th_k in gk and sh_k in gk and th_k in si_all and sh_k in si_all and (th_k, sh_k) in im["u_slices"]:
+            i_th_k, i_sh_k = int(si_all[th_k]), int(si_all[sh_k])
+            dphi_0 = float(x_cur[im["phi_start"] + i_sh_k] - x_cur[im["phi_start"] + i_th_k])
+            k_res = solve_knee_offsets_10hz(gk[th_k], gk[sh_k], float(ctx["dt_s"]), dphi_init=dphi_0)
+            knee_standalone[side_k] = k_res
+            if k_res.get("available", False):
+                p1_scales[f"SVF_{th_k}_{sh_k}"] = 0.0
+                knee_solved_legs.append((side_k, th_k, sh_k, i_th_k, i_sh_k, k_res))
+    ctx["knee_standalone"] = knee_standalone
+
+    def _pin_knee_p1(xc: np.ndarray) -> None:
+        for _, th_k, sh_k, _, i_sh_k, _ in knee_solved_legs:
+            us_k, ue_k = im["u_slices"][(th_k, sh_k)]
+            for j in range(us_k, ue_k):
+                v = float(xc[j])
+                ctx["lb"][j] = ctx["ub"][j] = v
+            j_phi = im["phi_start"] + i_sh_k
+            v_phi = float(xc[j_phi])
+            ctx["lb"][j_phi] = ctx["ub"][j_phi] = v_phi
+            if n_fk > 0:
+                b_sh = im["drift_start"] + i_sh_k * n_fk
+                xc[b_sh:b_sh + n_fk] = 0.0
+                ctx["lb"][b_sh:b_sh + n_fk] = 0.0
+                ctx["ub"][b_sh:b_sh + n_fk] = 0.0
+
+    def _sync_knee_p1(xc: np.ndarray) -> None:
+        for side_k, th_k, sh_k, i_th_k, i_sh_k, k_res in knee_solved_legs:
+            xc[im["phi_start"] + i_sh_k] = float(_wrap_rad(xc[im["phi_start"] + i_th_k] + k_res["dphi_rad"]))
+            if n_fk > 0:
+                b_sh = im["drift_start"] + i_sh_k * n_fk
+                b_th = im["drift_start"] + i_th_k * n_fk
+                xc[b_sh:b_sh + n_fk] = xc[b_th:b_th + n_fk] if bool(drift_active[i_th_k]) else 0.0
+        if knee_solved_legs:
+            rr_k = _compute_r_right(ctx, xc)
+            for side_k, th_k, sh_k, _, _, k_res in knee_solved_legs:
+                us_k, ue_k = im["u_slices"][(th_k, sh_k)]
+                u_th_b = rr_k[th_k].T @ (ctx["R_stand"][th_k] @ k_res["u_th_board"])
+                u_an_b = rr_k[sh_k].T @ (ctx["R_stand"][sh_k] @ k_res["u_an_board"])
+                u_cat = np.concatenate((u_th_b, u_an_b))
+                clipped = bool(np.any((u_cat < lb_perm[us_k:ue_k]) | (u_cat > ub_perm[us_k:ue_k])))
+                k_res["perm_bound_clipped"] = clipped
+                xc[us_k:ue_k] = np.clip(u_cat, lb_perm[us_k:ue_k], ub_perm[us_k:ue_k])
+        ctx["_pass1_x_synced"] = xc.copy()
     hinge_mode = str(ctx.get("p2a_torso_hinge_mode", "pt_sag_plus_whinge"))
     p2a_torso_scales = {
         "*": 0.0,
@@ -4156,7 +5336,8 @@ def _solve_ctx_decoupled_v32(
         "R2_LEG_R": 1.0,
         "R3_FLOOR_L": 1.0,
         "R3_FLOOR_R": 1.0,
-        "PRIOR_BONES": 1.0,
+        "SVF_HEAD_CHEST": 1.0,
+        "PRIOR_BONES": 0.0,
         "PRIOR_GAUGE_BONES": 1.0,
     }
 
@@ -4179,6 +5360,7 @@ def _solve_ctx_decoupled_v32(
             ctx["p1_hc_yaw_info"] = hc_info
             pin_phi_ch = bool(("HEAD", "CHEST") not in ctx["svf_edges"] or hc_info < hc_thresh)
             _apply_v32_pins(ctx, lb_perm, ub_perm, xc, "p1_heading", drift_active=np.zeros(k_imu, dtype=bool), pin_phi_ch=pin_phi_ch)
+            _pin_knee_p1(xc)
             xc, nfa = _solve_ctx_two_stage(ctx, xc, max_nfev)
             nf += nfa
             hc_info_post = _compute_hc_yaw_info(ctx, xc)
@@ -4189,7 +5371,16 @@ def _solve_ctx_decoupled_v32(
                 ctx, xc, lb_perm, ub_perm,
                 h_ratio_thresh=drift_gate_h_ratio,
                 dc_thresh=drift_gate_dc,
+                use_df_chi2=drift_gate_use_df_chi2,
+                chi2_alpha=drift_gate_alpha,
             )
+            for _, _, sh_k, _, i_sh_k, _ in knee_solved_legs:
+                drift_active[i_sh_k] = False
+                if n_fk > 0:
+                    b_sh = im["drift_start"] + i_sh_k * n_fk
+                    xc[b_sh:b_sh + n_fk] = 0.0
+                if sh_k in drift_report:
+                    drift_report[sh_k]["active"] = False
             if pin_phi_ch and "CHEST" in ctx["slot_idx"]:
                 i_ch = int(ctx["slot_idx"]["CHEST"])
                 drift_active[i_ch] = False
@@ -4199,26 +5390,55 @@ def _solve_ctx_decoupled_v32(
                 if "CHEST" in drift_report:
                     drift_report["CHEST"]["active"] = False
                     drift_report["CHEST"]["pinned_by_hc_yaw_obs"] = True
+            p_joint_dr = float(next(iter(drift_report.values())).get("p_joint", 1.0)) if drift_report else 1.0
+            relax_dpm_ok = bool(
+                ctx.get("eff_drift_mode") == "spline_t0"
+                and n_fk > 1
+                and np.any(drift_active)
+                and ((not drift_prior_relax_on_strong) or (p_joint_dr < _DEFAULT_DRIFT_PRIOR_RELAX_ALPHA))
+            )
             if np.any(drift_active):
                 _apply_v32_pins(ctx, lb_perm, ub_perm, xc, "p1_heading", drift_active=drift_active, pin_phi_ch=pin_phi_ch)
-                xc, nfd = _solve_ctx_two_stage(ctx, xc, max_nfev)
+                _pin_knee_p1(xc)
+                saved_dpm = float(ctx["r8_drift_rate_prior_dpm"])
+                if relax_dpm_ok:
+                    ctx["r8_drift_rate_prior_dpm"] = 4.5
+                try:
+                    xc, nfd = _solve_ctx_two_stage(ctx, xc, max_nfev)
+                finally:
+                    ctx["r8_drift_rate_prior_dpm"] = saved_dpm
                 nf += nfd
         else:
             _apply_v32_pins(ctx, lb_perm, ub_perm, xc, "p1_heading", drift_active=drift_active, pin_phi_ch=pin_phi_ch)
+            _pin_knee_p1(xc)
             xc = np.clip(xc, ctx["lb"], ctx["ub"])
             _update_frozen_weights(ctx, xc)
             it_b = max(10, int(max_nfev) // 2)
-            xc, nfb = _run_boxed_lm(
-                ctx,
-                xc,
-                loss="cauchy",
-                f_scale=2.5,
-                max_iter=it_b,
-                ftol=1e-9,
-                xtol=1e-8,
-                gtol=float(ctx.get("gtol", _DEFAULT_GTOL)),
+            saved_dpm = float(ctx["r8_drift_rate_prior_dpm"])
+            p_joint_dr = float(next(iter(drift_report.values())).get("p_joint", 1.0)) if drift_report else 1.0
+            relax_dpm_ok = bool(
+                ctx.get("eff_drift_mode") == "spline_t0"
+                and n_fk > 1
+                and np.any(drift_active)
+                and ((not drift_prior_relax_on_strong) or (p_joint_dr < _DEFAULT_DRIFT_PRIOR_RELAX_ALPHA))
             )
+            if relax_dpm_ok:
+                ctx["r8_drift_rate_prior_dpm"] = 4.5
+            try:
+                xc, nfb = _run_boxed_lm(
+                    ctx,
+                    xc,
+                    loss="cauchy",
+                    f_scale=2.5,
+                    max_iter=it_b,
+                    ftol=1e-9,
+                    xtol=1e-8,
+                    gtol=float(ctx.get("gtol", _DEFAULT_GTOL)),
+                )
+            finally:
+                ctx["r8_drift_rate_prior_dpm"] = saved_dpm
             nf += int(nfb)
+        _sync_knee_p1(xc)
         return xc, nf, float(ctx.get("_last_g_inf", 0.0))
 
     def _run_pass2a(x_in: np.ndarray) -> tuple[np.ndarray, int, float, float, dict[str, Any]]:
@@ -4285,55 +5505,31 @@ def _solve_ctx_decoupled_v32(
         return xc, nf, g_inf_out, max_u_err, leg_diag
 
     def _run_pass2b(cycle_idx: int, x_in: np.ndarray) -> tuple[np.ndarray, int, float]:
-        nonlocal raw_y_floor_m, free_eye_height_m, floor_enforced_zero, floor_height_warning
-        nonlocal suggested_floor_offset_m, floor_warning_message, floor_status
+        nonlocal hw_meta
         xc = x_in.copy()
+        if not ctx["lock_cal_bones"]:
+            bs_i = im["bones_start"]
+            w_hp_use, hw_meta = _estimate_hips_width_strap_score(ctx, xc, x0_whp_fallback)
+            lb_perm[bs_i + 5] = w_hp_use
+            ub_perm[bs_i + 5] = w_hp_use
+            xc[bs_i + 5] = w_hp_use
         ctx["block_mode"] = "all"
         ctx["block_scales"] = p2b_scales
-        ctx["w_S_bal"] = ctx["w_S_bal_orig"]
-        ctx["sqrt_wS"] = ctx["sqrt_wS_orig"]
+        ctx["w_S_bal"] = ctx["w_S_unif"]
+        ctx["sqrt_wS"] = ctx["sqrt_wS_unif"]
         ctx["w_L_bal"] = ctx["w_L_bal_orig"]
         ctx["sqrt_wL"] = ctx["sqrt_wL_orig"]
         ctx["r1_head_coupled"] = bool(ctx.get("p2b_r1_head_coupled", False))
+        ctx["eff_ch_rot_scale"] = False
         nf = 0
         try:
-            if pin_init_fl0 or (floor_enforced_zero and cycle_idx > 0):
-                xc[ifl] = 0.0
-                _apply_v32_pins(ctx, lb_perm, ub_perm, xc, "p2b_bones", pin_y_floor_zero=True)
-                xc, nfb = _solve_ctx_two_stage(ctx, xc, max_nfev)
-                nf += nfb
-                if cycle_idx == 0 and pin_init_fl0:
-                    floor_enforced_zero = True
-                    floor_status = "FLOOR_OK"
-            else:
-                _apply_v32_pins(ctx, lb_perm, ub_perm, xc, "p2b_bones", pin_y_floor_zero=False)
-                xc, nfb = _solve_ctx_two_stage(ctx, xc, max_nfev)
-                nf += nfb
-                if cycle_idx == 0:
-                    raw_y_floor_m = float(xc[ifl])
-                    st_f = _extract_state_dict(ctx, xc)
-                    free_eye_height_m = float(st_f["eye_height_m"])
-                    if ctx["mode"] == "fts" and enforce_floor_zero and init_state is None:
-                        if abs(raw_y_floor_m) < float(floor_warn_thresh_m):
-                            xc_fl = xc.copy()
-                            xc_fl[ifl] = 0.0
-                            _apply_v32_pins(ctx, lb_perm, ub_perm, xc_fl, "p2b_bones", pin_y_floor_zero=True)
-                            xc, nff = _solve_ctx_two_stage(ctx, xc_fl, max_nfev)
-                            nf += nff
-                            floor_enforced_zero = True
-                            floor_status = "FLOOR_OK"
-                        else:
-                            floor_status = "FLOOR_HEIGHT_SUSPECT"
-                            floor_height_warning = True
-                            suggested_floor_offset_m = raw_y_floor_m
-                            floor_warning_message = (
-                                f"Headset floor height appears off by {raw_y_floor_m * 100.0:+.1f} cm; "
-                                "re-run headset floor calibration before trusting standing height."
-                            )
-                    else:
-                        floor_status = "FREE_FLOOR_AM" if ctx["mode"] == "auto_mount" else "FREE_FLOOR_DISABLED"
+            # Solve Pass 2B ONCE per cycle with y_floor completely free (never pin y_floor=0).
+            _apply_v32_pins(ctx, lb_perm, ub_perm, xc, "p2b_bones", pin_y_floor_zero=False)
+            xc, nfb = _solve_ctx_two_stage(ctx, xc, max_nfev)
+            nf += nfb
         finally:
             ctx["r1_head_coupled"] = orig_r1_coupled
+            ctx["eff_ch_rot_scale"] = orig_eff_ch_rot
         return xc, nf, float(ctx.get("_last_g_inf", 0.0))
 
     def _delta_stats(x_old: np.ndarray, x_new: np.ndarray, u_old: dict, u_new: dict) -> dict[str, float]:
@@ -4417,25 +5613,62 @@ def _solve_ctx_decoupled_v32(
                 break
             if cycle_idx >= 1 and ds["max_d_bone_mm"] <= _DEFAULT_V32_L_TOL_MM:
                 break
+
+        # Read-only post-convergence floor check: body proportions are solved ONCE with
+        # y_floor completely free. Guardian y = 0 is strictly a diagnostic reference.
+        raw_y_floor_m = float(x_cur[ifl])
+        st_f = _extract_state_dict(ctx, x_cur)
+        free_eye_height_m = float(st_f["eye_height_m"])
+        floor_enforced_zero = False
+        if ctx["mode"] == "fts" and (not ctx["lock_cal_bones"]):
+            _apply_v32_pins(ctx, lb_perm, ub_perm, x_cur, "p2b_bones", pin_y_floor_zero=False)
+            ctx["floor_probe"] = {
+                "x_free": x_cur.copy(),
+                "lb_free": ctx["lb"].copy(),
+                "ub_free": ctx["ub"].copy(),
+                "block_scales": dict(p2b_scales),
+                "r1_head_coupled": bool(ctx.get("p2b_r1_head_coupled", False)),
+                "max_nfev": int(min(max_nfev, 100)),
+                "floor_warn_thresh_m": float(floor_warn_thresh_m),
+                "raw_y_floor_m": float(raw_y_floor_m),
+                "use_w_S_unif": True,
+            }
+            if abs(raw_y_floor_m) >= float(floor_warn_thresh_m):
+                floor_status = "FLOOR_HEIGHT_SUSPECT"
+                floor_height_warning = True
+                suggested_floor_offset_m = raw_y_floor_m
+                floor_warning_message = (
+                    f"Headset floor height appears off by {raw_y_floor_m * 100.0:+.1f} cm; "
+                    "body proportions were solved free of the headset floor origin. "
+                    "Re-run headset floor calibration before trusting standing height."
+                )
+            else:
+                floor_status = "FLOOR_OK"
+                floor_height_warning = False
+                suggested_floor_offset_m = 0.0
+                floor_warning_message = ""
+        else:
+            floor_status = "FREE_FLOOR_AM" if ctx["mode"] == "auto_mount" else "FREE_FLOOR_DISABLED"
+            floor_height_warning = False
+            suggested_floor_offset_m = 0.0
+            floor_warning_message = ""
     finally:
         ctx["lb"] = lb_perm.copy()
         ctx["ub"] = ub_perm.copy()
         ctx["block_scales"] = None
         ctx["r1_head_coupled"] = orig_r1_coupled
+        ctx["eff_ch_rot_scale"] = orig_eff_ch_rot
         _set_block_context(ctx, "all")
 
-    if floor_enforced_zero:
-        ctx["lb"][ifl] = 0.0
-        ctx["ub"][ifl] = 0.0
-        ctx["x0"][ifl] = 0.0
     floor_info = {
         "raw_y_floor_m": raw_y_floor_m,
         "free_eye_height_m": free_eye_height_m,
-        "floor_enforced_zero": floor_enforced_zero,
+        "floor_enforced_zero": False,
         "floor_status": floor_status,
         "floor_height_warning": floor_height_warning,
         "suggested_floor_offset_m": suggested_floor_offset_m,
         "floor_warning_message": floor_warning_message,
+        "hips_width_meta": hw_meta,
     }
     return x_cur, total_nfev, conv_log, drift_report, floor_info
 
@@ -4462,12 +5695,13 @@ def run_r8_body_legs_solve(
     r2_global_yaw_mode: str = "coupled",
     r6_mode: str = "default",
     optical_tau_s: float = 0.0,
+    head_optical_lead_mode: str = "head_r8",
     enforce_floor_zero: bool = True,
     floor_warn_thresh_m: float = 0.075,
-    fix_fts_foot_shift_m: float | None = -0.05,
+    fix_fts_foot_shift_m: float | None = 0.0,
     decoupled_r8: bool = True,
     schedule_mode: str = "decoupled_v32",
-    use_ch_rot_scale: bool = False,
+    use_ch_rot_scale: bool = True,
     p1_iso_u_ridge_m: float | None = _DEFAULT_P1_ISO_U_RIDGE_M,
     p2a_lock_torso_tilt: bool = True,
     p2a_torso_hinge_mode: str = "pt_sag_plus_whinge",
@@ -4479,6 +5713,9 @@ def run_r8_body_legs_solve(
     decoupled_max_passes: int = _DEFAULT_DECOUPLED_MAX_PASSES,
     drift_gate_h_ratio: float = _DEFAULT_DRIFT_GATE_H_RATIO,
     drift_gate_dc: float = _DEFAULT_DRIFT_GATE_DC,
+    drift_gate_use_df_chi2: bool = True,
+    drift_gate_alpha: float = _DEFAULT_DRIFT_GATE_ALPHA,
+    drift_prior_relax_on_strong: bool = True,
     segment_mask: dict[str, np.ndarray] | None = None,
     init_state: dict[str, Any] | None = None,
     max_nfev: int = 80,
@@ -4489,9 +5726,14 @@ def run_r8_body_legs_solve(
     - "decoupled_v32" (default when decoupled_r8=True): Pass 1 (pure SVF dynamics,
       psi0 pinned, isotropic u_rt ridge, ch_rot_scale) -> Pass 2A (torso zero-sum dy
       & gravity-locked tilt + P8 Ry-invariant 3D legs, u_rt bit-exact invariant) ->
-      Pass 2B (proportions & 2-step floor gate, optional r1_head_coupled) -> [Pass 3].
+      Pass 2B (free-floor proportions with zero bone priors, fixed h_ak/l_hp/d_sp,
+      and strap_4_2hz SCoRE hipsWidth) -> [Pass 3].
     - "as_is_v31" (decoupled_r8=True): earlier 3-block decoupled solver.
     - "legacy_coupled" (or decoupled_r8=False): original coupled two-stage solver.
+
+    enforce_floor_zero is retained strictly for API compatibility. Guardian y = 0
+    is now strictly a read-only offset check: FTS proportions are solved once with
+    y_floor free and are never pinned or re-solved onto Guardian y = 0.
     """
     if knee_hinge_mode not in ("olsson_sym", "v2_r6", "off"):
         raise ValueError(f"Unknown knee_hinge_mode: {knee_hinge_mode}")
@@ -4525,6 +5767,7 @@ def run_r8_body_legs_solve(
         r2_global_yaw_mode=r2_global_yaw_mode,
         r6_mode=r6_mode,
         optical_tau_s=optical_tau_s,
+        head_optical_lead_mode=head_optical_lead_mode,
         schedule_mode=eff_sched,
         use_ch_rot_scale=use_ch_rot_scale,
         p1_iso_u_ridge_m=p1_iso_u_ridge_m,
@@ -4539,13 +5782,8 @@ def run_r8_body_legs_solve(
     )
 
     ifl = ctx["idx_map"]["y_floor"]
-    pin_init_fl0 = (
-        ctx["mode"] == "fts"
-        and enforce_floor_zero
-        and init_state is not None
-        and bool(init_state.get("floor_enforced_zero", False))
-    )
-    _apply_r8_pins(ctx, fix_fts_foot_shift_m=fix_fts_foot_shift_m, pin_init_fl0=pin_init_fl0)
+    pin_init_fl0 = False  # Guardian y = 0 is strictly a read-only offset check; never pin y_floor = 0
+    _apply_r8_pins(ctx, fix_fts_foot_shift_m=fix_fts_foot_shift_m, pin_init_fl0=False)
     lb_expected = ctx["lb"].copy()
     ub_expected = ctx["ub"].copy()
 
@@ -4553,6 +5791,15 @@ def run_r8_body_legs_solve(
     floor_height_warning = False
     suggested_floor_offset_m = 0.0
     floor_warning_message = ""
+    hips_width_meta: dict[str, Any] = {
+        "hips_width_source": "locked_cal_bones" if ctx["lock_cal_bones"] else "x0_fallback",
+        "hips_width_svf_m": None,
+        "hips_width_n_rows": {"L": 0, "R": 0},
+        "hips_width_sigma_m": None,
+        "hips_width_sigma_formal_m": None,
+        "hips_width_fallback_reason": None,
+        "hips_width_used_m": float(ctx["init_bones"]["hipsWidth"]) if ctx["lock_cal_bones"] else float(ctx["x0"][ctx["idx_map"]["bones_start"] + 5]),
+    }
 
     if eff_sched == "decoupled_v32":
         x_opt, total_nfev, conv_log, drift_report, fl_info = _solve_ctx_decoupled_v32(
@@ -4561,23 +5808,30 @@ def run_r8_body_legs_solve(
             max_nfev,
             enforce_floor_zero=enforce_floor_zero,
             floor_warn_thresh_m=floor_warn_thresh_m,
-            pin_init_fl0=pin_init_fl0,
+            pin_init_fl0=False,
             init_state=init_state,
             b2_w_cap=b2_w_cap,
             max_passes=decoupled_max_passes,
             drift_gate_h_ratio=drift_gate_h_ratio,
             drift_gate_dc=drift_gate_dc,
+            drift_gate_use_df_chi2=drift_gate_use_df_chi2,
+            drift_gate_alpha=drift_gate_alpha,
+            drift_prior_relax_on_strong=drift_prior_relax_on_strong,
         )
         raw_y_floor_m = float(fl_info["raw_y_floor_m"])
         free_eye_height_m = float(fl_info["free_eye_height_m"])
-        floor_enforced_zero = bool(fl_info["floor_enforced_zero"])
+        floor_enforced_zero = False
         floor_status = str(fl_info["floor_status"])
         floor_height_warning = bool(fl_info["floor_height_warning"])
         suggested_floor_offset_m = float(fl_info["suggested_floor_offset_m"])
         floor_warning_message = str(fl_info["floor_warning_message"])
-        if floor_enforced_zero:
-            lb_expected[ifl] = 0.0
-            ub_expected[ifl] = 0.0
+        hips_width_meta = dict(fl_info["hips_width_meta"])
+        if not ctx["lock_cal_bones"]:
+            whp_col = int(ctx["idx_map"]["bones_start"]) + 5
+            w_used = float(hips_width_meta["hips_width_used_m"])
+            lb_expected[whp_col] = w_used
+            ub_expected[whp_col] = w_used
+            ctx["x0"][whp_col] = w_used
     else:
         def _run_solver(x_start: np.ndarray) -> tuple[np.ndarray, int, list[dict[str, Any]], dict[str, dict[str, Any]]]:
             if eff_sched == "as_is_v31":
@@ -4593,42 +5847,26 @@ def run_r8_body_legs_solve(
             x_s, nf_s = _solve_ctx_two_stage(ctx, x_start, max_nfev)
             return x_s, nf_s, [], {}
 
-        # Step 1: free-floor solve (Y-translation invariant), or pinned floor=0 re-polish
+        # Single free-floor solve (Y-translation invariant); never pin y_floor = 0
         x_free, total_nfev, conv_log, drift_report = _run_solver(ctx["x0"])
-        raw_y_floor_m = float(init_state.get("raw_y_floor_m", x_free[ifl])) if pin_init_fl0 else float(x_free[ifl])
+        raw_y_floor_m = float(x_free[ifl])
         state_free = _extract_state_dict(ctx, x_free)
-        free_eye_height_m = float(init_state.get("free_eye_height_m", state_free["eye_height_m"])) if pin_init_fl0 else float(state_free["eye_height_m"])
-
-        # Step 2: gated FTS floor=0 enforcement with honest wrong-floor warning
-        if pin_init_fl0:
-            x_opt = x_free
-            floor_enforced_zero = True
-            floor_status = "FLOOR_OK"
-        elif ctx["mode"] == "fts" and enforce_floor_zero and init_state is None:
-            if abs(raw_y_floor_m) < float(floor_warn_thresh_m):
-                ctx["lb"][ifl] = 0.0
-                ctx["ub"][ifl] = 0.0
-                ctx["x0"][ifl] = 0.0
-                lb_expected[ifl] = 0.0
-                ub_expected[ifl] = 0.0
-                x_opt, nfev_fl0, conv_log_fl0, drift_report_fl0 = _run_solver(x_free)
-                total_nfev += int(nfev_fl0)
-                if conv_log_fl0:
-                    conv_log = conv_log_fl0
-                    drift_report = drift_report_fl0
-                floor_enforced_zero = True
-                floor_status = "FLOOR_OK"
-            else:
-                x_opt = x_free
+        free_eye_height_m = float(state_free["eye_height_m"])
+        x_opt = x_free
+        floor_enforced_zero = False
+        if ctx["mode"] == "fts":
+            if abs(raw_y_floor_m) >= float(floor_warn_thresh_m):
                 floor_status = "FLOOR_HEIGHT_SUSPECT"
                 floor_height_warning = True
                 suggested_floor_offset_m = raw_y_floor_m
                 floor_warning_message = (
                     f"Headset floor height appears off by {raw_y_floor_m * 100.0:+.1f} cm; "
-                    "re-run headset floor calibration before trusting standing height."
+                    "body proportions were solved free of the headset floor origin. "
+                    "Re-run headset floor calibration before trusting standing height."
                 )
+            else:
+                floor_status = "FLOOR_OK"
         else:
-            x_opt = x_free
             floor_status = "FREE_FLOOR_AM" if ctx["mode"] == "auto_mount" else "FREE_FLOOR_DISABLED"
 
     ctx["block_scales"] = None
@@ -4656,11 +5894,24 @@ def run_r8_body_legs_solve(
         "floor_height_warning": floor_height_warning,
         "suggested_floor_offset_m": suggested_floor_offset_m,
         "floor_warning_message": floor_warning_message,
+        "hips_width_source": str(hips_width_meta["hips_width_source"]),
+        "hips_width_svf_m": hips_width_meta["hips_width_svf_m"],
+        "hips_width_n_rows": dict(hips_width_meta["hips_width_n_rows"]),
+        "hips_width_sigma_m": hips_width_meta["hips_width_sigma_m"],
+        "hips_width_sigma_formal_m": hips_width_meta["hips_width_sigma_formal_m"],
+        "hips_width_fallback_reason": hips_width_meta["hips_width_fallback_reason"],
+        "hips_width_meta": dict(hips_width_meta),
         "deep_25p_sole_y_cm": deep_25p_sole_y_cm,
         "decoupled_convergence_log": conv_log,
         "drift_gate_report": drift_report,
         "hc_yaw_obs": bool(ctx.get("hc_yaw_obs", True)),
         "hc_yaw_info": float(ctx.get("p1_hc_yaw_info", 0.0)),
+        "r8_head_tau_mode": str(ctx.get("head_optical_lead_mode", "head_svf")),
+        "r8_hc_tau_s": float(ctx.get("r8_hc_tau_s", 0.0)),
+        "r8_r1_tau_s": float(ctx.get("r8_r1_tau_s", 0.0)),
+        "imu_y_bias_mps2": dict(ctx.get("imu_y_bias_mps2", {})),
+        "r_stand_meta": dict(ctx.get("r_stand_meta", {})),
+        "knee_standalone": dict(ctx.get("knee_standalone", {})),
         "active_imus": list(ctx["active_imus"]),
         "svf_edges": list(ctx["svf_edges"]),
         "r6_mode_effective": str(ctx["r6_mode_effective"]),
@@ -4702,6 +5953,10 @@ def run_r8_body_legs_solve(
             "decoupled_max_passes": int(decoupled_max_passes),
             "drift_gate_h_ratio": float(drift_gate_h_ratio),
             "drift_gate_dc": float(drift_gate_dc),
+            "drift_gate_use_df_chi2": bool(drift_gate_use_df_chi2),
+            "drift_gate_alpha": float(drift_gate_alpha),
+            "drift_prior_relax_on_strong": bool(drift_prior_relax_on_strong),
+            "head_optical_lead_mode": str(head_optical_lead_mode),
         },
         **state,
         "episodes_L": det_opt["episodes_L"],
@@ -4771,8 +6026,9 @@ def build_r8_eval_ctx(
     r2_global_yaw_mode: str = "coupled",
     r6_mode: str = "default",
     optical_tau_s: float = 0.0,
+    head_optical_lead_mode: str = "head_r8",
     schedule_mode: str = "decoupled_v32",
-    use_ch_rot_scale: bool = False,
+    use_ch_rot_scale: bool = True,
     p1_iso_u_ridge_m: float | None = _DEFAULT_P1_ISO_U_RIDGE_M,
     p2a_lock_torso_tilt: bool = True,
     p2a_torso_hinge_mode: str = "pt_sag_plus_whinge",
@@ -4809,6 +6065,7 @@ def build_r8_eval_ctx(
         r2_global_yaw_mode=opt.get("r2_global_yaw_mode", r2_global_yaw_mode),
         r6_mode=opt.get("r6_mode", r6_mode),
         optical_tau_s=opt.get("optical_tau_s", optical_tau_s),
+        head_optical_lead_mode=opt.get("head_optical_lead_mode", head_optical_lead_mode),
         schedule_mode=opt.get("schedule_mode", schedule_mode),
         use_ch_rot_scale=opt.get("use_ch_rot_scale", use_ch_rot_scale),
         p1_iso_u_ridge_m=opt.get("p1_iso_u_ridge_m", p1_iso_u_ridge_m),
@@ -4821,16 +6078,19 @@ def build_r8_eval_ctx(
         segment_mask=eff_mask,
         init_state=state_dict,
     )
-    pin_fl0 = (
-        ctx["mode"] == "fts"
-        and bool(opt.get("enforce_floor_zero", True))
-        and bool(state_dict.get("floor_enforced_zero", False))
-    )
+    pin_fl0 = False  # Guardian y = 0 is strictly read-only; never pin y_floor = 0
     _apply_r8_pins(
         ctx,
-        fix_fts_foot_shift_m=opt.get("fix_fts_foot_shift_m", -0.05),
+        fix_fts_foot_shift_m=opt.get("fix_fts_foot_shift_m", 0.0),
         pin_init_fl0=pin_fl0,
     )
+    if (not ctx["lock_cal_bones"]) and str(opt.get("schedule_mode", schedule_mode)) == "decoupled_v32":
+        w_used = state_dict.get("bones_m", {}).get("hipsWidth")
+        if w_used is not None and math.isfinite(float(w_used)):
+            whp_col = int(ctx["idx_map"]["bones_start"]) + 5
+            ctx["lb"][whp_col] = float(w_used)
+            ctx["ub"][whp_col] = float(w_used)
+            ctx["x0"][whp_col] = float(w_used)
     return ctx
 
 
@@ -4857,8 +6117,9 @@ def evaluate_r8_residuals(
     r2_global_yaw_mode: str = "coupled",
     r6_mode: str = "default",
     optical_tau_s: float = 0.0,
+    head_optical_lead_mode: str = "head_r8",
     schedule_mode: str = "decoupled_v32",
-    use_ch_rot_scale: bool = False,
+    use_ch_rot_scale: bool = True,
     p1_iso_u_ridge_m: float | None = _DEFAULT_P1_ISO_U_RIDGE_M,
     p2a_lock_torso_tilt: bool = True,
     p2a_torso_hinge_mode: str = "pt_sag_plus_whinge",
@@ -4959,7 +6220,6 @@ def compute_body_fk(
     l_ti = float(r8_out["l_ti_m"])
     foot_shift = float(r8_out["foot_shift_m"])
     cor_bow = float(r8_out.get("coronal_bow_rad", 0.0))
-    w6t = float(r8_out.get("w6t", 0.68))
     psi0 = float(r8_out["psi_body0_rad"])
     knot_t = np.asarray(r8_out["drift_knots_t_s"], dtype=np.float64)
     R_stand = r8_out["state_meta"]["R_stand"]
@@ -4983,7 +6243,7 @@ def compute_body_fk(
     if "CHEST" in R_world and "HIP" in R_world:
         r_ch = R_world["CHEST"]
         r_hp = R_world["HIP"]
-        r_wa = R_world["WAIST"] if "WAIST" in R_world else _slerp_mat3_batch(r_hp, r_ch, w6t)
+        r_wa = R_world["WAIST"] if "WAIST" in R_world else _waist_without_tracker(r_hp, r_ch)
         R_world["WAIST_EFF"] = r_wa
 
         d_nk, d_ch, d_wa = _curved_spine_deltas_rad(R_hmd, r_hp, r_wa, r_ch, 1.0)
@@ -5012,11 +6272,12 @@ def compute_body_fk(
             if cor_bow != 0.0:
                 lat_sh = (-1.0 if side == "L" else +1.0) * math.sin(cor_bow) * l_ti * r_sh[:, :, 0]
                 ax_sh = math.cos(cor_bow) * l_ti * r_sh[:, :, 1]
-                p_ank = p_knee - ax_sh + lat_sh - foot_shift * r_sh[:, :, 2]
+                p_ank_joint = p_knee - ax_sh + lat_sh
             else:
-                p_ank = p_knee - l_ti * r_sh[:, :, 1] - foot_shift * r_sh[:, :, 2]
+                p_ank_joint = p_knee - l_ti * r_sh[:, :, 1]
+            p_ank = p_ank_joint - foot_shift * r_sh[:, :, 2]
             p_sole = p_ank.copy()
-            p_sole[:, 1] -= h_ank
+            p_sole[:, 1] = p_ank_joint[:, 1] - h_ank
             joints[f"hip_{side}"] = p_hip_s
             joints[f"knee_{side}"] = p_knee
             joints[f"ankle_{side}"] = p_ank

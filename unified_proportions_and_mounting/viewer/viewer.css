@@ -1,0 +1,255 @@
+:root, #skeleton {
+  color-scheme:dark;
+  --bg:#10142c; --card:#151934; --panel:#232945; --line:#394265;
+  --text:#eaedff; --muted:#b7c3e3; --accent:#77e6ce; --active:#143d42; --strong:#44d6b3;
+  --hover:#303a60; --grid:#333d5d; --label:#a6b6d6; --quiet:#1b2140; --cursor:#ffdf7b;
+  --x:#69dfc8; --y:#ffad7b; --z:#9cbcff; --single:#b4a1ff;
+  --raw-x:#a6d9fc; --raw-y:#ffd29b; --raw-z:#99e5bd;
+  --native-x:#5489b2; --native-y:#c48069; --native-z:#459882;
+  --speed:#9fe6d2; --native-speed:#d28f7b;
+  --good:#acd5cd; --bridge:#ffc576; --drop:#ff8c9a; --caution:#c9a7ff;
+}
+:root {
+  --nav:clamp(182px,11vw,215px); --gutter:10px;
+}
+:root[data-theme=light] {
+  color-scheme:light;
+  --bg:#eef2f6; --card:#fff; --panel:#f0f3f8; --line:#cad3e1;
+  --text:#182941; --muted:#4b6179; --accent:#007765; --active:#d9f6ec; --strong:#12a586;
+  --hover:#dfe8f3; --grid:#dce4ef; --label:#516680; --quiet:#f4f7fb; --cursor:#b97400;
+  --x:#008975; --y:#cc591b; --z:#4063d2; --single:#734ace;
+  --raw-x:#205c8a; --raw-y:#964b28; --raw-z:#08664c;
+  --native-x:#7aa7c5; --native-y:#cc9071; --native-z:#70b39a;
+  --speed:#086353; --native-speed:#be785f;
+  --good:#387563; --bridge:#bd6709; --drop:#cf2640; --caution:#7933bf;
+}
+* {box-sizing:border-box}
+[hidden] {display:none!important}
+html,body {margin:0; width:100%; height:100%; overflow:hidden}
+body {display:flex; background:var(--bg); color:var(--text); font:13px/1.3 "Segoe UI",system-ui,sans-serif; -webkit-user-select:none; user-select:none; font-variant-numeric:tabular-nums}
+svg {display:block}
+button,select,input {font:inherit; color:inherit; accent-color:var(--accent); cursor:pointer}
+button,select {
+  display:inline-flex; align-items:center; justify-content:center; gap:5px; background:var(--panel);
+  border:1px solid color-mix(in srgb,var(--line),var(--text) 12%); height:30px;
+  padding:0 9px; font-size:12px; font-weight:600; border-radius:6px; white-space:nowrap; flex-shrink:0;
+}
+button:disabled,select:disabled {opacity:.55; cursor:default}
+button:hover:not(:disabled), select:hover:not(:disabled) {background:var(--hover); border-color:var(--muted)}
+button.active, button.active:hover:not(:disabled) {background:var(--active); border-color:var(--strong); color:var(--accent)}
+button:focus-visible,select:focus-visible,input:focus-visible,#viewport:focus-visible {outline:2px solid var(--accent); outline-offset:1px}
+button svg {fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round}
+h1,h2,h3 {margin:0}
+input[type=checkbox] {width:14px; height:14px; margin:0}
+label {display:flex; align-items:center; gap:7px; cursor:pointer}
+label:hover {color:var(--accent)}
+#rail {display:flex; flex-direction:column; width:var(--nav); background:var(--card); border-right:1px solid var(--line); flex-shrink:0}
+.brand {display:flex; align-items:center; gap:8px; padding:16px 12px; border-bottom:1px solid var(--line)}
+.brand>svg {color:var(--accent)}
+h1 {font-size:15px; letter-spacing:1.6px; font-weight:750; line-height:1.1}
+h1 span {display:block; font-size:13px; letter-spacing:.1px; color:var(--muted); font-weight:600; margin-top:3px}
+#theme {margin-left:auto; width:30px; padding:0}
+.moon, [data-theme=light] .sun {display:none}
+[data-theme=light] .moon {display:block}
+.library,#viewport {min-height:0; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; scrollbar-color:color-mix(in srgb,var(--line),var(--muted) 30%) transparent}
+.library>section {padding:16px 10px}
+.library h2 {text-transform:uppercase; font-weight:700; font-size:11px; color:var(--muted); letter-spacing:1.05px; margin:0 4px}
+#recordings h3 {font-size:12px; margin:15px 4px 5px; font-weight:600}
+#recordings h3.six-trackers {font-size:11.5px; margin-inline:2px}
+#recordings button {width:100%; height:34px; padding:0 7px; justify-content:space-between; margin:2px 0}
+#recordings button b {font-weight:600}
+#recordings button time {font:11.5px Consolas,monospace; color:var(--muted)}
+#recordings button.active time {color:var(--accent)}
+#recordings button:not(.active):not(:hover) {background:var(--quiet); border-color:transparent}
+.channels {border-top:1px solid var(--line)}
+.sensorHeading {display:flex; align-items:center; gap:2px; margin-bottom:9px}
+.sensorHeading h2 {margin-right:auto}
+button.link {font-size:12px; height:21px; padding:0 4px; background:none; border:none; color:var(--accent)}
+#sensorList label {height:29px; padding:0 6px; border-radius:5px; gap:9px; font-size:13px; font-weight:500}
+#sensorList label:hover {background:var(--quiet)}
+#sensorList label:has(input:not(:checked)) {color:var(--muted)}
+.sensorGroup + .sensorGroup {margin-top:7px; padding-top:7px; border-top:1px solid var(--line)}
+main {
+  display:grid; min-width:0; flex:1; height:100%; padding:var(--gutter); gap:var(--gutter);
+  grid-template-columns:minmax(0,1fr) clamp(266px,21vw,510px);
+  grid-template-rows:minmax(0,1fr) auto; position:relative;
+}
+#signals {display:flex; flex-direction:column; min-width:0; min-height:0}
+#toolbar {flex-shrink:0}
+.heading,.legend {display:flex; align-items:center; flex-wrap:wrap; gap:9px}
+.heading {padding:2px 3px 0}
+#analysisTabs {display:flex; align-items:center; gap:4px; margin-right:5px}
+#analysisTabs button {height:32px; border:none; border-radius:4px 4px 0 0; padding:0 9px;
+  background:transparent; color:var(--muted); font-size:14px; letter-spacing:-.1px}
+#analysisTabs button:hover {background:var(--quiet); color:var(--text)}
+#analysisTabs [aria-selected=true] {background:var(--quiet); color:var(--text); box-shadow:inset 0 -2px var(--strong)}
+#bands {display:flex; gap:5px}
+#bands button {height:32px; font-size:12px; padding:0 11px}
+#bands button span {font-weight:500; opacity:.9}
+.native {font-size:12px; font-weight:550; margin-left:auto; gap:4px}
+.native input {margin-right:2px}
+.biasToggle {font-size:12px; font-weight:550; gap:4px; white-space:nowrap}
+.biasToggle input {margin-right:2px}
+#toolbar:has(#offsetsTab[aria-selected=true]) .biasToggle {margin-left:auto}
+.legend {padding:11px 4px; color:var(--muted); font-size:12px; gap:16px}
+.legend>span, #axes, #axes span {display:flex; align-items:center; gap:5px}
+#axes {gap:7px; font-weight:600; padding-right:12px; border-right:1px solid var(--line)}
+.x {color:var(--raw-x)} .y {color:var(--raw-y)} .z {color:var(--raw-z)}
+.values .scalar {color:var(--speed)}
+#axes .nativeKey.x {color:var(--native-x)}
+#axes .nativeKey.y {color:var(--native-y)}
+#axes .nativeKey.z {color:var(--native-z)}
+#axes .nativeKey:before {border-top-width:3px}
+#axes small {font-size:inherit; font-weight:500; color:var(--muted)}
+#toolbar:has(#native:not(:checked)) #axes .nativeKey {display:none}
+#axes span:before {display:block; content:""; width:14px; border-top:2px solid currentColor}
+.swatch {height:11px; width:11px; border:1px solid color-mix(in srgb,currentColor,transparent 30%); border-radius:2px; background:color-mix(in srgb,currentColor,transparent 72%)}
+.ok {color:var(--good)} .bridge {color:var(--bridge)} .drop {color:var(--drop)} .caution {color:var(--caution)}
+.swatch.ok {background:transparent}
+#viewport {position:relative; flex:1; overflow-x:hidden}
+#movement {position:relative; flex:1; min-height:0; overflow:auto; background:var(--card); border:1px solid var(--line); border-radius:10px}
+#movement:focus-visible {outline:1px solid var(--accent)}
+#waterfall {display:grid; grid-template-columns:clamp(180px,12.5vw,220px) minmax(0,1fr); height:100%; min-height:402px}
+#motionLabels {display:grid; grid-template-rows:repeat(9,minmax(0,1fr)); margin-bottom:25px; background:var(--quiet); border-right:1px solid var(--line)}
+.scoreRow {display:flex; align-items:center; gap:8px; padding:0 11px; border-bottom:1px solid var(--line); min-width:0}
+.scoreRow .scoreName {display:block; font-size:12px; font-weight:600; color:var(--text); line-height:1.2}
+.scoreRow small {display:block; font-size:11px; color:var(--label); margin-top:3px; white-space:nowrap}
+.scoreRow output {margin-left:auto; font:600 13px Consolas, monospace; color:var(--row)}
+#motionCursor {width:1px; background:var(--cursor); position:absolute; inset:0 auto 25px 0; pointer-events:none}
+#motionCursor b {position:absolute; display:block; width:7px; height:7px; top:0; left:-3px; border:1px solid var(--card); border-radius:50%; background:var(--row)}
+#motionLegend .refKey,#motionLegend .cursorKey {height:13px; display:inline-block; margin:0 2px}
+#motionLegend .refKey {border-left:2px dashed var(--accent)}
+#motionLegend .cursorKey {border-left:2px solid var(--cursor)}
+#standInfo {border-top:1px solid var(--line)}
+#standInfo dl {margin:12px 4px 0; font-size:12px}
+#standInfo dl>div {display:flex; justify-content:space-between; align-items:baseline; gap:4px; flex-wrap:wrap; margin-top:9px}
+#standInfo dt {color:var(--muted)}
+#standInfo dd {margin:0; font-weight:600}
+#standTime {color:var(--accent)}
+#identity {padding-top:16px; margin-top:16px; border-top:1px solid var(--line)}
+#identityResult {margin:8px 4px 0; font-size:12px; color:var(--muted)}
+#plots {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--gutter); margin-right:2px}
+#skeleton,.sensor-card,#transport {background:var(--card); border:1px solid var(--line); border-radius:10px; min-height:0; min-width:0; overflow:hidden}
+.sensor-card {display:flex; flex-direction:column; position:relative}
+.sensor-card:hover {border-color:color-mix(in srgb,var(--line),var(--label) 55%)}
+.sensor-title {display:flex; align-items:center; gap:6px; height:33px; padding:0 12px; background:var(--quiet); border-bottom:1px solid var(--line); flex-shrink:0}
+.sensor-title h3 {font-size:14px; letter-spacing:-.15px}
+.status {display:flex; align-items:center; margin-left:auto; font-size:11.5px; font-weight:550; gap:6px}
+.status:before {display:block; content:""; width:6px; height:6px; border-radius:50%; background:currentColor}
+.plot {position:relative; min-height:0; flex:1; cursor:crosshair; touch-action:none; overflow:hidden}
+.trace {display:block; position:absolute; width:100%; height:100%}
+.plot:active {cursor:col-resize}
+.selection {position:absolute; top:0; bottom:0; pointer-events:none; background:color-mix(in srgb,var(--accent),transparent 82%); border-inline:1px solid var(--strong)}
+.playhead {position:absolute; top:0; bottom:20px; width:1px; pointer-events:none;
+  background:repeating-linear-gradient(transparent 0 22px, var(--cursor) 22px calc(var(--lane) - 4px),transparent calc(var(--lane) - 4px) var(--lane))}
+.playhead:before {display:block; content:""; position:absolute; top:19px; left:-3px; border-top:5px solid var(--cursor); border-left:3.5px solid transparent; border-right:3.5px solid transparent}
+.readouts {position:absolute; pointer-events:none; inset:0}
+.values {position:absolute; display:flex; gap:9px; right:12px; font:11.5px/16px Consolas,monospace}
+.values b {font-weight:500}
+.empty {color:var(--muted); display:grid; place-items:center; min-height:200px}
+.guide {margin-left:auto; color:var(--label); font-size:11.5px}
+@media(max-width:1250px){.guide {display:none}}
+#transport {grid-column:1/-1; padding:10px 12px; display:flex; flex-direction:column; gap:8px}
+#overview {--strip-height:27px; height:var(--strip-height); position:relative; cursor:crosshair; touch-action:none; border-radius:4px; overflow:hidden; background:var(--panel)}
+#overview:has(#knTimeScale:not([hidden])) {height:calc(var(--strip-height) + 12px)}
+#knTimeScale {position:absolute; inset:auto 0 0; height:10px; pointer-events:none}
+#segments,#highlight,#marker {position:absolute; top:0; bottom:0; pointer-events:none}
+#segments {display:flex; inset:0 0 auto; height:var(--strip-height); align-items:stretch}
+.segment {display:flex; align-items:center; justify-content:center; border-right:2px solid var(--card); line-height:var(--strip-height); overflow:hidden; white-space:nowrap; font-size:12px; font-weight:650; color:var(--card); pointer-events:auto}
+.segment span {overflow:hidden; text-align:center; text-overflow:ellipsis; padding:0 3px}
+.segment span.hide {visibility:hidden}
+#highlight {box-shadow:0 0 0 100vw color-mix(in srgb,var(--bg),transparent 48%),inset 0 0 0 1px var(--card); border:2px solid var(--text)}
+#marker {background:var(--cursor); box-shadow:0 0 0 1px #111633; width:3px; margin-left:-1px}
+.jumpRow,#presets,#playback {display:flex; gap:6px; align-items:center; min-width:0}
+#presets {flex:1; overflow-x:auto; scrollbar-width:thin}
+#presets button,#copy {height:27px; font-size:12px}
+#interval {font:12px Consolas,monospace; white-space:nowrap; color:var(--muted); margin:0 9px}
+#copy {color:var(--muted); min-width:116px}
+#playback {gap:12px}
+#play {min-width:84px; background:var(--active); color:var(--accent); border-color:var(--strong)}
+#play:hover {filter:brightness(1.13)}
+#play .icon {display:block; width:10px; border-left:9px solid; border-block:6px solid transparent}
+#play.playing .icon {height:12px; width:9px; border-inline:3px solid; border-block:0}
+#slider {flex:1; min-width:0}
+#timestamp {font-size:15px; font-weight:700; min-width:65px; text-align:right}
+#phase {color:var(--accent); font-weight:600; min-width:100px}
+#loading {position:absolute; inset:0; display:grid; place-items:center; color:var(--muted); background:var(--bg); font-size:15px; z-index:20}
+@media (max-width:1390px) {
+  :root {--gutter:8px}
+  .legend {gap:10px; font-size:11.5px}
+  #analysisTabs {gap:2px; margin-right:0}
+  #analysisTabs button {font-size:13px; padding-inline:7px}
+  .scoreRow {gap:4px; padding-inline:8px}
+  #bands button {padding:0 8px; gap:4px}
+  #copy span,.native span {display:none}
+  #copy {min-width:0}
+  .values {gap:6px; font-size:11px}
+}
+@media (max-width:1160px) {
+  :root {--nav:165px; --gutter:6px}
+  .heading {gap:6px}
+  #analysisTabs button {font-size:12px; padding-inline:5px}
+  #standInfo dl {font-size:11px}
+  #bands {gap:3px}
+  #bands button {padding:0 6px; font-size:11.5px}
+  .native {margin-left:2px}
+  .legend {gap:7px; padding:8px 3px}
+  #axes {gap:6px; padding-right:7px}
+  .library>section {padding:12px 6px}
+  .brand {padding:12px 7px}
+  #recordings button {padding:0 5px}
+  .sensor-title {padding:0 7px}
+  .sensor-title h3 {font-size:13px}
+  .values {font-size:10px; right:6px; gap:4px}
+  #interval {display:none}
+}
+@media (max-height:840px) {
+  .library>section {padding-top:10px; padding-bottom:10px}
+  #recordings button {height:29px; margin:1px 0}
+  #recordings h3 {margin-top:8px}
+  #sensorList label {height:25px}
+  .sensorGroup + .sensorGroup {margin-top:5px; padding-top:5px}
+  #transport {gap:6px; padding:7px 10px}
+  #overview {--strip-height:24px}
+  .legend {padding-block:8px}
+}
+@media (max-height:735px) {
+  .brand {padding-block:8px}
+  #sensorList label {height:23px}
+  #recordings button {height:26px}
+  .sensorGroup + .sensorGroup {margin-top:3px; padding-top:3px}
+  .library>section {padding-block:7px}
+}
+@media (max-width:1000px) {
+  main {grid-template-columns:minmax(0,1fr) 248px}
+  :root {--nav:154px}
+  .brand svg {width:21px}
+  .brand {gap:5px}
+  #recordings button {padding:0 4px; font-size:11px}
+  #recordings button time {font-size:10px}
+  .legend {font-size:10px}
+  #axes span:before {width:8px}
+}
+@media (max-width:980px) {
+  #analysisTabs {width:100%}
+  #waterfall {grid-template-columns:162px minmax(0,1fr)}
+  .scoreRow {padding-inline:6px}
+  .scoreRow .scoreName,.scoreRow small {font-size:10.5px}
+  .scoreRow output {font-size:11.5px}
+}
+
+
+#footNotes {margin:16px 3px 0; border-top:1px solid var(--line); padding-top:14px}
+#footNotes h2 {margin:0}
+#footNotes p {color:var(--muted); font-size:12px; line-height:1.55; margin:9px 0}
+#motionDisplay {margin-left:auto;max-width:230px}
+#waterfall {min-height:440px}
+#motionLabels {grid-template-rows:repeat(var(--tracks,10),minmax(0,1fr))}
+#motionCursor b[hidden] {display:none}
+
+#extraLibrary {margin:12px 0 0}
+#extraLibrary label {font-size:11.5px; font-weight:600; color:var(--muted); margin:0 3px 6px}
+#otherSetups {width:100%; padding:0 3px; font-size:11.5px; font-variant-numeric:tabular-nums}
+#otherSetups.picked {color:var(--accent); background:var(--active); border-color:var(--strong)}
+#otherSetups option {background:var(--card); color:var(--text)}
+#loading {align-content:center; gap:12px; padding:24px; text-align:center}

@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SHARK Microscope</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23151934'/%3E%3Cpath d='M3 22Q14 7 24 6Q18 17 29 22L17 20L11 24Z' fill='%2377e6ce'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="viewer.css">
+  <link rel="stylesheet" href="skeleton.css">
+  <link rel="stylesheet" href="evidence.css">
+  <link rel="stylesheet" href="offsets.css">
+  <link rel="stylesheet" href="accel-bias.css">
+  <link rel="stylesheet" href="knee.css">
+  <script defer src="data.js"></script>
+  <script defer src="data/accel-bias.js"></script>
+  <script defer src="data/accel-bias-hist.js"></script>
+  <script defer src="movement-data.js"></script>
+  <script defer src="movement.js"></script>
+  <script defer src="skeleton.js"></script>
+  <script defer src="evidence.js"></script>
+  <script defer src="offsets.js"></script>
+  <script defer src="accel-bias.js"></script>
+  <script defer src="knee-plane.js"></script>
+  <script defer src="knee.js"></script>
+  <script defer src="viewer.js"></script>
+</head>
+<body>
+  <aside id="rail">
+    <div class="brand">
+      <svg viewBox="0 0 36 36" width="30" height="30" aria-hidden="true">
+        <path d="M2 25Q14 6 29 5C22 14 25 21 34 25Q25 23 19 26T2 25Z" fill="currentColor"/>
+        <path d="M0 29Q8 33 17 30T35 29" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+      </svg>
+      <h1>SHARK<span>Microscope</span></h1>
+      <button id="theme" title="Switch to light mode" aria-label="Switch to light mode">
+        <svg viewBox="0 0 24 24" aria-hidden="true" width="18" height="18">
+          <g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19"/></g>
+          <path class="moon" d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/>
+        </svg>
+      </button>
+    </div>
+    <div class="library">
+      <section id="recordings">
+        <h2>Recordings</h2>
+        <h3>27 Dec 2026</h3>
+        <button data-id="042358" class="active"><b>Proportions</b><time>04:23:58</time></button>
+        <button data-id="042708"><b>Auto-Mount</b><time>04:27:08</time></button>
+        <h3>26 Dec 2026</h3>
+        <button data-id="223204"><b>Proportions</b><time>22:32:04</time></button>
+        <button data-id="225949"><b>Auto-Mount</b><time>22:59:49</time></button>
+        <h3 class="six-trackers">Proportions &middot; 6 trackers</h3>
+        <button data-id="060210" title="User 1 &middot; 2 Dec 2026 06:02:10 &middot; Source interval 27.0–79.0 s"><b>User 1</b><time datetime="PT27S">from 27 s</time></button>
+        <button data-id="235908" title="User 2 &middot; 1 Dec 2026 23:59:08 &middot; Source interval 15.9–87.8 s"><b>User 2</b><time datetime="PT15.9S">from 15.9 s</time></button>
+        <div id="extraLibrary" hidden>
+          <label for="otherSetups">Other Setup recordings</label>
+          <select id="otherSetups" title="Calculate a recording once, then reopen it from the local cache">
+            <option value="" disabled selected>Choose a recording</option>
+          </select>
+        </div>
+      </section>
+      <section class="channels">
+        <div class="sensorHeading"><h2>Sensors</h2>
+          <button type="button" class="link" id="selectAll">All</button>
+          <button type="button" class="link" id="clearAll">None</button>
+        </div>
+        <div id="sensorList"></div>
+      </section>
+      <section id="evidenceTools" hidden>
+        <h2>Fit or estimate</h2>
+        <div id="evidenceGroups" aria-label="Sample groups"></div>
+        <div id="evidenceFront" hidden>
+          <h2>Initial body front</h2>
+          <p id="frontSource"></p>
+          <p id="frontDetail"></p>
+        </div>
+      </section>
+      <section id="offsetsTools" hidden></section>
+      <section id="accelBiasTools" hidden></section>
+      <section id="kneeTools" hidden>
+        <h2>Acceleration at</h2>
+        <div class="kn-choices" role="group" aria-label="Tracker for both acceleration plots">
+          <button data-part="ankle" aria-pressed="true" class="active">Ankle</button>
+          <button data-part="thigh" aria-pressed="false">Thigh</button>
+        </div>
+        <h2>Color points by</h2>
+        <div class="kn-choices" role="group" aria-label="Color points by">
+          <button data-color="movement" aria-pressed="true" class="active">Movement</button>
+          <button data-color="time" aria-pressed="false">Time</button>
+        </div>
+        <h2>Filter band</h2>
+        <div class="kn-choices kn-bands" role="group" aria-label="Filter band">
+          <button type="button" data-band="10" aria-pressed="true" class="active">10 Hz</button>
+          <button type="button" data-band="20" aria-pressed="false">20 Hz</button>
+          <button type="button" data-band="full" aria-pressed="false">Full</button>
+        </div>
+        <button type="button" id="knShowPlane" aria-controls="knPlanes" disabled>See fitted plane &#8595;</button>
+        <p id="knColorHelp"></p>
+        <p id="knExplanation"></p>
+        <p>Negative speed marks straightening. Positive speed marks bending.</p>
+      </section>
+      <section id="standInfo" hidden>
+        <h2>Standing reference</h2>
+        <dl>
+          <div><dt>Time</dt><dd id="standTime"></dd></div>
+          <div><dt>Headset height</dt><dd id="standHeight"></dd></div>
+          <div><dt>Headset yaw</dt><dd id="standYaw"></dd></div>
+          <div><dt>Score</dt><dd id="standScore"></dd></div>
+        </dl>
+        <div id="footNotes">
+          <h2>Foot evidence</h2>
+          <p id="footHelp"></p>
+          <p>Foot pin only changes the display. These scores use unpinned motion.</p>
+        </div>
+        <div id="identity" hidden>
+          <h2>Tracker ID</h2>
+          <p id="identityResult"></p>
+        </div>
+      </section>
+    </div>
+  </aside>
+  <main>
+    <div id="signals">
+      <div id="toolbar">
+        <div class="heading">
+          <div id="analysisTabs" role="tablist" aria-label="Microscope view">
+            <button type="button" role="tab" id="rawTab" aria-selected="true" aria-controls="viewport">Raw data</button>
+            <button type="button" role="tab" id="motionTab" aria-selected="false" aria-controls="movement" tabindex="-1">Movement &#183; R5</button>
+            <button type="button" role="tab" id="evidenceTab" aria-selected="false" aria-controls="evidence" tabindex="-1">Used samples</button>
+            <button type="button" role="tab" id="offsetsTab" aria-selected="false" aria-controls="offsets" tabindex="-1">Offsets</button>
+            <button type="button" role="tab" id="accelBiasTab" aria-selected="false" aria-controls="accelBias" tabindex="-1">Accel bias</button>
+            <button type="button" role="tab" id="kneeTab" aria-selected="false" aria-controls="kneeAnalysis" tabindex="-1">Knee analysis</button>
+          </div>
+          <span id="evidenceVersion" hidden>unified_proportions_and_mounting</span>
+          <select aria-label="Movement view" id="motionDisplay" hidden>
+            <option value="stance_">Feet &#183; combined stance</option>
+            <option value="">Feet &#183; before geometry</option>
+            <option value="shank_">Feet &#183; shank likelihood</option>
+            <option value="geo_">Feet &#183; geometry only</option>
+            <option value="context">Body &#183; original R5</option>
+          </select>
+          <div class="group" id="bands" aria-label="Signal copy">
+            <button type="button" data-band="geom" class="active" title="100 Hz grid, no additional low-pass filter">100 Hz</button>
+            <button type="button" data-band="body" title="Body &#183; 3.5 Hz low-pass">Body <span>3.5 Hz</span></button>
+            <button type="button" data-band="arm" title="Arms &#183; 1.5 Hz low-pass">Arms <span>1.5 Hz</span></button>
+            <button type="button" data-band="strap" title="Strap &#183; 4.2 Hz low-pass">Strap <span>4.2 Hz</span></button>
+          </div>
+          <label class="native" title="The wider lines trace native values. Zoom in for dots at actual sample times."><input id="native" type="checkbox" checked> Native <span>samples</span></label>
+          <label class="biasToggle" id="biasToggleWrap" title="Subtract each IMU's estimated constant world +Y acceleration bias from 100 Hz and filtered traces. Native samples are never modified."><input id="compensateBias" type="checkbox" checked> Compensate accel bias</label>
+        </div>
+        <div class="legend" id="rawLegend">
+          <div id="axes">
+            <small class="nativeKey">Native</small>
+            <span class="nativeKey x">X</span><span class="nativeKey y">Y</span><span class="nativeKey z">Z</span>
+            <small>Processed</small>
+            <span class="x">X</span><span class="y">Y</span><span class="z">Z</span>
+          </div>
+          <span title="Observed and safe for derivatives"><i class="swatch ok"></i>Observed</span>
+          <span title="Estimated in SHARK v4.0 to support filtering. Excluded from derivative observations."><i class="swatch bridge"></i>Bridged</span>
+          <span title="Excluded for this signal copy"><i class="swatch drop"></i>Discarded</span>
+          <span title="Observed sample excluded from derivative calculations"><i class="swatch caution"></i>Derivative unsafe</span>
+          <span class="guide">Drag to zoom &#183; Double-click to reset</span>
+        </div>
+        <div class="legend" id="evidenceLegend" hidden>
+          <span title="Each row is scaled to its own peak in the full recording. Zoom in to separate individual 10 ms ticks.">Low <i class="heatRamp"></i> High per row</span>
+          <span title="Zero after a motion or fit criterion"><i class="eviZero"></i>Zero</span>
+          <span title="Measurement, derivative or fault exclusion"><i class="eviExcluded"></i>Excluded</span>
+          <span title="No equation at this tick, for example between 50 Hz knee evaluations"><i class="eviSkip"></i>Not sampled</span>
+          <span title="R5 standing reference used for this fit"><i class="eviStand"></i><span id="evStandTime">Standing reference</span></span>
+          <span class="guide">Drag to zoom &#183; Double-click to reset</span>
+        </div>
+        <div class="legend" id="offsetsLegend" hidden></div>
+        <div class="legend" id="accelBiasLegend" hidden></div>
+        <div class="legend" id="kneeLegend" hidden>
+          <b>Both knees</b><span>10 Hz acceleration &#183; Full recording fit</span>
+          <span class="guide">Hover over a point to follow that instant across the plots and skeleton</span>
+        </div>
+        <div class="legend" id="motionLegend" hidden>
+          <span>Estimates &#183; 0 to 1</span>
+          <span><i class="refKey"></i>Standing reference</span>
+          <span><i class="cursorKey"></i>Current time</span>
+          <span class="guide">Drag to zoom &#183; Double-click to reset</span>
+        </div>
+      </div>
+      <div id="viewport" tabindex="0" role="tabpanel" aria-labelledby="rawTab">
+        <div id="plots"></div>
+        <div class="empty" id="empty" hidden>Select a sensor on the left.</div>
+      </div>
+      <div id="evidence" tabindex="0" role="tabpanel" aria-labelledby="evidenceTab" hidden>
+        <div id="evState" class="empty" role="status">Loading sample weights&#8230;</div>
+        <div id="evChart" hidden>
+          <div id="evHeader">
+            <h2 id="evGroup"></h2>
+            <span id="evScope"></span>
+          </div>
+          <div id="evScroll">
+            <div id="evMap">
+              <div id="evLabels"></div>
+              <div class="plot">
+                <canvas class="trace" role="img" aria-label="Sample use over time"></canvas>
+                <div class="selection" hidden></div>
+                <div id="evPointer"></div>
+                <div id="evCursor"></div>
+              </div>
+            </div>
+          </div>
+          <div id="evDetail">
+            <div id="evReadout"><time id="evTime"></time><b id="evName"></b><span id="evKind"></span><strong id="evValue"></strong></div>
+            <div id="evReason"></div>
+            <div id="evPurpose"></div>
+          </div>
+        </div>
+      </div>
+      <div id="offsets" tabindex="0" role="tabpanel" aria-labelledby="offsetsTab" hidden></div>
+      <div id="accelBias" tabindex="0" role="tabpanel" aria-labelledby="accelBiasTab" hidden></div>
+      <div id="kneeAnalysis" tabindex="0" role="tabpanel" aria-labelledby="kneeTab" hidden>
+        <div id="knState" class="empty" role="status">Loading knee data&#8230;</div>
+        <div id="knCharts" hidden><div id="knPlanes"></div></div>
+        <template id="knColumn">
+          <div class="kn-column">
+            <section>
+              <header><h3></h3><span class="kn-count"></span><span class="kn-guide"></span></header>
+              <div class="kn-plot"><canvas role="img"></canvas><i hidden></i></div>
+              <output></output>
+            </section>
+            <section>
+              <header title="How far the lower leg turns around its own length"><h3></h3><span>+ inward</span></header>
+              <div class="kn-plot"><canvas role="img"></canvas><i hidden></i></div>
+              <output></output>
+            </section>
+            <section>
+              <header title="How far the ankle points outside the thigh’s bend plane"><h3></h3><span>+ inward</span></header>
+              <div class="kn-plot"><canvas role="img"></canvas><i hidden></i></div>
+              <output></output>
+            </section>
+          </div>
+        </template>
+      </div>
+      <div id="movement" tabindex="0" role="tabpanel" aria-labelledby="motionTab" hidden>
+        <div id="waterfall">
+          <div id="motionLabels"></div>
+          <div class="plot">
+            <canvas class="trace" role="img" aria-label="R5 scores on a shared zero to one scale"></canvas>
+            <div class="selection" hidden></div>
+            <div id="motionCursor"></div>
+          </div>
+        </div>
+        <div class="empty" id="movementState" role="status" hidden></div>
+      </div>
+    </div>
+    <section id="skeleton" aria-label="3D skeleton and proportions"></section>
+    <section id="transport" aria-label="Playback and interval">
+      <div id="overview" title="Drag to select any interval, click to seek">
+        <div id="segments"></div>
+        <div id="knTimeScale" hidden aria-label="Elapsed time from start to end of the full recording"></div>
+        <div id="highlight"><div></div></div>
+        <div id="marker"></div>
+      </div>
+      <div class="jumpRow">
+        <div id="presets"></div>
+        <span id="interval"></span>
+        <button id="copy" title="Copy recording, interval, cursor, filter and visible sensors">
+          <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H3v12h2"/></svg><span>Copy to agent</span>
+        </button>
+      </div>
+      <div id="playback">
+        <button id="play"><span class="icon"></span><span id="playText">Play</span></button>
+        <input type="range" min="0" max="1" value="0" step="1" id="slider" aria-label="Recording time">
+        <output id="timestamp">0.00 s</output>
+        <span id="phase"></span>
+      </div>
+    </section>
+    <div id="loading" role="status">Opening recording&#8230;</div>
+  </main>
+</body>
+</html>

@@ -461,6 +461,8 @@ def _compute_flexion_polarity(
     pipe: dict[str, Any],
     r8_out: dict[str, Any],
     r9_out: dict[str, Any] | None = None,
+    *,
+    segment_mask: dict[str, np.ndarray] | None = None,
 ) -> dict[str, Any]:
     """Compute per-slot anatomical flexion-polarity score and ok flag.
 
@@ -487,16 +489,43 @@ def _compute_flexion_polarity(
     m_geom = pipe["r6"]["band_masks"]["masks"]["geom"]
 
     ok_hmd = np.asarray(m_geom["HEAD"]["obs_ok"], dtype=bool)
-    non_seated = np.clip(np.asarray(pipe["r5"]["non_seated_w"], dtype=np.float64), 0.0, 1.0)
+    y_hmd = np.asarray(pipe["copies"]["geom"]["HEAD"]["pos_xyz_m"], dtype=np.float64)[:, 1].copy()
+    tau_h_loc = float(r8_out.get("r8_r1_tau_s", 0.0))
+    if (
+        abs(tau_h_loc) >= 1e-12
+        and not bool(pipe.get("openvr_pipe_shifted", False))
+        and n >= 4
+    ):
+        from scipy.spatial.transform import Rotation, Slerp
+
+        t_q_raw = t_grid + tau_h_loc
+        oob_h = (t_q_raw < t_grid[0] - 1e-9) | (t_q_raw > t_grid[-1] + 1e-9)
+        t_q = np.clip(t_q_raw, t_grid[0], t_grid[-1])
+        fin_y = np.isfinite(y_hmd)
+        if int(np.sum(fin_y)) >= 2:
+            y_hmd = np.interp(t_q, t_grid[fin_y], y_hmd[fin_y])
+        fin_r = np.all(np.isfinite(R_hmd), axis=(1, 2))
+        if int(np.sum(fin_r)) >= 2:
+            t_fr = t_grid[fin_r]
+            slp_h = Slerp(t_fr, Rotation.from_matrix(R_hmd[fin_r]))
+            R_hmd = slp_h(np.clip(t_q, t_fr[0], t_fr[-1])).as_matrix()
+        ok_hmd = ok_hmd & (~oob_h) & np.isfinite(y_hmd) & np.all(np.isfinite(R_hmd), axis=(1, 2))
+
+    r5 = pipe["r5"]
+    non_seated = np.clip(
+        np.asarray(r5.get("non_seated_clean_w", r5["non_seated_w"]), dtype=np.float64),
+        0.0,
+        1.0,
+    )
     # Use clean standing-to-squat frames (non-seated) where HMD is valid
     hmd_fwd_xz, hmd_fwd_n = _norm_xz(-R_hmd[:, :, 2])
     hmd_back_xz = -hmd_fwd_xz
     base_ok = ok_hmd & (hmd_fwd_n > 0.25)
 
-    # Squat / forward-bend excitation mask from HMD drop
-    y_hmd = np.asarray(pipe["copies"]["geom"]["HEAD"]["pos_xyz_m"], dtype=np.float64)[:, 1]
+    # Squat / forward-bend excitation mask from HMD drop (constant shift-invariant stature scale)
     y_stand = float(r8_out.get("y_stand_hmd_m", float(np.percentile(y_hmd[ok_hmd], 90)) if np.any(ok_hmd) else 1.6))
-    drop_frac = (y_stand - y_hmd) / max(y_stand, 0.5)
+    _ref_drop_height_m = 1.60
+    drop_frac = (y_stand - y_hmd) / _ref_drop_height_m
     bend_mask = base_ok & (non_seated > 0.3) & (drop_frac > 0.12)
 
     sin_12 = math.sin(12.0 * _DEG2RAD)
@@ -519,7 +548,25 @@ def _compute_flexion_polarity(
         seg_fwd_xz, seg_n = _norm_xz(-Rs[:, :, 2])
         ant_align = np.sum(seg_fwd_xz * hmd_fwd_xz, axis=1)
 
-        exc_b = obs & bend_mask & (np.abs(fwd_proj) > sin_12)
+        front = hmd_fwd_xz
+        front_n = hmd_fwd_n
+        if s == "HIP":
+            if all(slot in R_world for slot in ("CHEST", "L_TH", "R_TH")):
+                # Alternative front from chest-local right and world vertical
+                # so HIP pitch check stays invariant to HMD sideways gaze.
+                axis = np.cross(np.array([0.0, 1.0, 0.0]), R_world["CHEST"][:, :, 0])
+                front, front_n = _norm_xz(axis)
+                fwd_proj = np.sum(Rs[:, :, 1] * front, axis=1)
+        exc_b = obs & bend_mask & np.isfinite(front_n) & (front_n > 0.25) & np.isfinite(fwd_proj) & (np.abs(fwd_proj) > sin_12)
+        if s == "HIP":
+            # A head drop alone can be a pelvic tuck. Test hip pitch only when
+            # independent chest and both thigh axes support a forward bend.
+            for slot, direction in (("CHEST", 1.0), ("L_TH", -1.0), ("R_TH", -1.0)):
+                if slot not in R_world:
+                    exc_b[:] = False
+                    break
+                proj = np.sum(R_world[slot][:, :, 1] * front, axis=1)
+                exc_b &= _slot_obs(slot) & np.isfinite(proj) & (direction * proj > sin_12)
         n_exc = int(np.sum(exc_b))
         if n_exc >= 15:
             pitch_score = float(np.median(fwd_proj[exc_b]))
@@ -661,12 +708,31 @@ def _compute_flexion_polarity(
             p_sh = ctx["p_neck_G"] + (0.5 * sign * w_sh) * ctx["u_ch_x_G"] - d_sh * ctx["u_ch_y_G"]
             p_el = p_sh - l_ua * r_ua[:, :, 1]
             f_vec = ctx["p_ctrl_G"] - p_el
-            fh = f_vec / np.maximum(np.linalg.norm(f_vec, axis=1), 1e-9)[:, None]
+            f_norm = np.linalg.norm(f_vec, axis=1)
+            good_arm = (
+                np.all(np.isfinite(r_ua), axis=(1, 2))
+                & np.all(np.isfinite(f_vec), axis=1)
+                & np.isfinite(f_norm)
+                & (f_norm > 1e-6)
+            )
+            idx_g = ctx.get("idx_G")
+            if idx_g is not None:
+                if segment_mask is not None and f"ARM_{side}" in segment_mask:
+                    sm_a = np.asarray(segment_mask[f"ARM_{side}"], dtype=bool)
+                    if sm_a.shape[0] == n:
+                        good_arm &= sm_a[idx_g]
+                cfm = pipe.get("ctrl_fault_mask")
+                cs = f"{side}_CTRL"
+                if isinstance(cfm, dict) and cs in cfm:
+                    cm = np.asarray(cfm[cs], dtype=bool)
+                    if cm.shape[0] == n:
+                        good_arm &= cm[idx_g]
+            fh = np.where(good_arm[:, None], f_vec / np.maximum(f_norm, 1e-6)[:, None], 0.0)
             cos_el = np.clip(np.sum((-r_ua[:, :, 1]) * fh, axis=1), -1.0, 1.0)
             flex_deg = np.degrees(np.arccos(cos_el))
-            bent = (flex_deg >= 40.0) & (flex_deg <= 140.0)
-            n_b = int(np.sum(bent))
             fwd_dot = np.sum((-r_ua[:, :, 2]) * fh, axis=1)
+            bent = good_arm & np.isfinite(flex_deg) & np.isfinite(fwd_dot) & (flex_deg >= 40.0) & (flex_deg <= 140.0)
+            n_b = int(np.sum(bent))
             sc_arm = float(np.median(fwd_dot[bent])) if n_b >= 15 else float("nan")
             bad_arm = (n_b >= 15) and (sc_arm < -0.15)
             per_slot[ua_slot] = {
@@ -1271,7 +1337,7 @@ def run_r11_flip_check(
                 min_flip_delta_by_slot[s] = dn
 
     # 4. Anatomical flexion-polarity check on settled FK
-    flex_pol = _compute_flexion_polarity(pipe, cur_r8, cur_r9)
+    flex_pol = _compute_flexion_polarity(pipe, cur_r8, cur_r9, segment_mask=eff_seg_mask)
 
     # 5. Honest z2_ambiguous flags (forces local_s2s_obs = False in R12)
     z2_ambiguous: dict[str, bool] = {}
