@@ -195,6 +195,7 @@ def _check_javap(classes_dir: Path, class_filter: str | None, max_bytes: int, re
         cur_method = "<init>"
         max_off = -1
         cur_box = 0
+        in_switch = False
         for ln in proc.stdout.splitlines():
             if ln.startswith("  ") and not ln.startswith("    ") and "(" in ln and ln.rstrip().endswith(";"):
                 if max_off >= max_bytes:
@@ -204,6 +205,10 @@ def _check_javap(classes_dir: Path, class_filter: str | None, max_bytes: int, re
                 cur_method = ln.strip().split("(")[0].split()[-1]
                 max_off = -1
                 cur_box = 0
+                in_switch = False
+            elif in_switch:
+                if ln.strip() == "}":
+                    in_switch = False
             else:
                 m_off = re.match(r"^\s+(\d+):\s+", ln)
                 if m_off:
@@ -212,6 +217,8 @@ def _check_javap(classes_dir: Path, class_filter: str | None, max_bytes: int, re
                         max_off = off
                     if BOXING_PAT.search(ln):
                         cur_box += 1
+                    if re.search(r":\s+(?:lookup|table)switch\b.*\{", ln):
+                        in_switch = True
         if max_off >= max_bytes:
             huge.append(f"{cf.stem}.{cur_method} ({max_off} B)")
         if cur_box > 0:

@@ -272,16 +272,19 @@ def extract_band_from_pipe(pipe: dict[str, Any], slot: str, band: str) -> dict[s
     dt = float(pipe["r6"]["dt_s"])
     g = pipe["copies"]["geom"][slot]
     ck = np.asarray(g["chunk_ok"], dtype=bool)
+    obs_m = np.asarray(g["observed_mask"], dtype=bool)
     if band == "10hz":
-        return filter_sensor_stream(
+        out_10 = filter_sensor_stream(
             np.asarray(g["R_lin"], dtype=np.float64),
             np.asarray(g["lin_acc"], dtype=np.float64),
             ck,
-            np.asarray(g["observed_mask"], bool) & np.asarray(g["deriv_observed_mask"], bool),
+            obs_m & np.asarray(g["deriv_observed_mask"], bool),
             dt,
             "10hz",
             R_so3=np.asarray(g["R_so3"], dtype=np.float64),
         )
+        out_10["observed_mask"] = obs_m
+        return out_10
     d = pipe["copies"][band][slot]
     R_lin = np.asarray(d["R_lin"], dtype=np.float64)
     a = np.asarray(d["lin_acc"], dtype=np.float64)
@@ -296,7 +299,16 @@ def extract_band_from_pipe(pipe: dict[str, Any], slot: str, band: str) -> dict[s
         & np.all(np.isfinite(R2), axis=(1, 2))
         & np.all(np.isfinite(a), axis=1)
     )
-    return {"R_lin": R_lin, "R_so3": R_so3, "R1": R1, "R2": R2, "a": a, "ok": ok, "chunk_ok": ck}
+    return {
+        "R_lin": R_lin,
+        "R_so3": R_so3,
+        "R1": R1,
+        "R2": R2,
+        "a": a,
+        "ok": ok,
+        "chunk_ok": ck,
+        "observed_mask": obs_m,
+    }
 
 
 def compute_alignment_metrics(meas_y: np.ndarray, fit_y: np.ndarray) -> dict[str, Any]:
@@ -778,6 +790,10 @@ def solve_stage0_knees(
             np.all(np.isfinite(st["R_so3"]), axis=(1, 2))
             & np.all(np.isfinite(sa["R_so3"]), axis=(1, 2))
         )
+        if "observed_mask" in st:
+            ok_so3 = ok_so3 & np.asarray(st["observed_mask"], dtype=bool)
+        if "observed_mask" in sa:
+            ok_so3 = ok_so3 & np.asarray(sa["observed_mask"], dtype=bool)
         bp = _compute_knee_bend_plane_normal(
             st["R_so3"], sa["R_so3"], dphi_k, ok_so3, bend_m, stand_m, dt
         )

@@ -638,7 +638,7 @@ def _inv5_slerp_and_slimehr1_fallback(mods: dict[str, Any], canon_bones: dict[st
 
     # Part A: Slerp SO(3) orthogonality & unprojected R_lin on 005400
     r14_005400 = p14.run_pipeline_r1_r4(str(CAP_005400))
-    est = p12._estimate_openvr_pose_lead_tau(r14_005400)
+    est = p12._estimate_head_chest_pose_lead_tau(r14_005400)
     r14_shifted = p12._shift_optical_tau_in_pipe(r14_005400, est["tau_s_by_slot"])
 
     max_ortho_err = 0.0
@@ -668,7 +668,7 @@ def _inv5_slerp_and_slimehr1_fallback(mods: dict[str, Any], canon_bones: dict[st
                     R = rlin[fin]
                     r_lin_max_ortho = max(r_lin_max_ortho, float(np.max(np.abs(np.einsum("tji,tjk->tik", R, R) - I3[None, :, :]))))
 
-    # Part B: SLIMEHR1 (225542) use_openvr_pose_lead_tau=True bit-exact fallback to tau=0
+    # Part B: SLIMEHR1 (225542) velocity-free HEAD-CHEST lead estimator contract
     out_f = p12.run_pipeline_r1_r12(str(CAP_225542), calibrated_bones_m=canon_bones, scale_source="canon", use_openvr_pose_lead_tau=False)
     out_t = p12.run_pipeline_r1_r12(str(CAP_225542), calibrated_bones_m=canon_bones, scale_source="canon", use_openvr_pose_lead_tau=True)
     x_diff = float(np.max(np.abs(
@@ -686,16 +686,29 @@ def _inv5_slerp_and_slimehr1_fallback(mods: dict[str, Any], canon_bones: dict[st
                     - np.asarray(out_f["r9_final"][side]["state_vector"])
                 ))),
             )
-    fallback_max_diff = max(x_diff, psi_diff, arm_diff)
-    hr1_tau_avail = bool((out_t.get("openvr_pose_lead_tau") or {}).get("available", False))
+    tau_diff = max(x_diff, psi_diff, arm_diff)
+    hr1_tau_info = out_t.get("openvr_pose_lead_tau") or {}
+    hr1_tau_avail = bool(hr1_tau_info.get("available", False))
+    hr1_tau_map = hr1_tau_info.get("tau_s_by_slot") or {}
+    hr1_tau_head = float(hr1_tau_map.get("HEAD", float("nan")))
+    hr1_tau_ctrls_zero = (
+        float(hr1_tau_map.get("L_CTRL", float("nan"))) == 0.0
+        and float(hr1_tau_map.get("R_CTRL", float("nan"))) == 0.0
+    )
+    hr1_state_finite = bool(
+        np.all(np.isfinite(np.asarray(out_t["r8_final"]["state_vector"])))
+        and np.isfinite(float(out_t["r8_final"]["psi_body0_deg"]))
+    )
 
     passed = (
         (n_checked > 0)
         and (max_ortho_err < 1e-13)
         and (min_det > 1.0 - 1e-12)
         and (r_lin_max_ortho > 1e-3)
-        and (hr1_tau_avail is False)
-        and (fallback_max_diff == 0.0)
+        and (hr1_tau_avail is True)
+        and bool(np.isfinite(hr1_tau_head) and (-0.080 < hr1_tau_head < 0.080))
+        and hr1_tau_ctrls_zero
+        and hr1_state_finite
     )
     return {
         "pass": passed,
@@ -704,7 +717,9 @@ def _inv5_slerp_and_slimehr1_fallback(mods: dict[str, Any], canon_bones: dict[st
         "slerp_min_det_R": min_det,
         "r_lin_max_abs_RTR_minus_I_unprojected": r_lin_max_ortho,
         "slimehr1_225542_tau_available": hr1_tau_avail,
-        "slimehr1_225542_tau_true_vs_false_max_diff": fallback_max_diff,
+        "slimehr1_225542_tau_head_s": hr1_tau_head,
+        "slimehr1_225542_tau_ctrls_zero": hr1_tau_ctrls_zero,
+        "slimehr1_225542_tau_true_vs_false_max_diff": tau_diff,
     }
 
 
