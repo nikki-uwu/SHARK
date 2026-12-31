@@ -35,6 +35,7 @@ from scipy.ndimage import uniform_filter1d
 from scipy.sparse import lil_matrix
 
 from pelvis_motion import moving_pelvis
+from r7_coarse_search import _is_lying_only_clip, _resolve_r_stand_anchor
 from r3_filter_bank import _apply_sos_chunked, _build_band_sos, d2_uniform_chunked
 
 _EPS = 1e-12
@@ -908,38 +909,6 @@ _R_STAND_MEDIAN_ITERS = 10
 _R_STAND_MIN_CALM_S = 1.0
 
 
-def _is_lying_only_clip(r5: dict[str, Any]) -> bool:
-    diag5 = r5.get("diagnostics") or {}
-    clean5 = r5.get("clean") or {}
-    return bool(diag5.get("lying_only_clip", False) or clean5.get("lying_only_clip", False))
-
-
-def _resolve_r_stand_anchor(
-    pipe: dict[str, Any],
-    n_grid: int,
-    fallback_i0: int,
-) -> tuple[int, str, bool, Any]:
-    r5 = pipe.get("r5") or {}
-    lying_only = _is_lying_only_clip(r5)
-    sa_leg = r5.get("stand_anchor") or {}
-    sa_cln = r5.get("stand_anchor_clean")
-    use_clean = (
-        (not lying_only)
-        and isinstance(sa_cln, dict)
-        and ("i0" in sa_cln)
-        and (not bool(sa_cln.get("used_fallback", False)))
-    )
-    if use_clean:
-        i0_cand = int(sa_cln["i0"])
-        if 0 <= i0_cand < n_grid:
-            score_ts = sa_cln.get("anchor_score_ts")
-            if score_ts is None:
-                score_ts = sa_leg.get("anchor_score_ts")
-            return i0_cand, "stand_anchor_clean", False, score_ts
-    i0_fb = int(np.clip(int(fallback_i0), 0, max(0, n_grid - 1)))
-    return i0_fb, "stand_anchor", lying_only, sa_leg.get("anchor_score_ts")
-
-
 def _build_calm_upright_mask(pipe: dict[str, Any], n_grid: int) -> np.ndarray:
     r5 = pipe.get("r5") or {}
     if n_grid <= 0 or _is_lying_only_clip(r5):
@@ -1339,7 +1308,7 @@ def _build_problem_context(
     has_leg_r = has_chest and has_hip and ("R_TH" in slot_idx) and ("R_SH" in slot_idx)
 
     # R_stand (yaw anchor at stand_anchor_clean when valid + S^2 Gaussian Mean Shift upright mode)
-    i0_rstand, rstand_anchor_src, _rstand_lying, rstand_score_ts = _resolve_r_stand_anchor(pipe, n_grid, i0)
+    i0_rstand, rstand_anchor_src, _rstand_lying, rstand_score_ts = _resolve_r_stand_anchor(r5, n_grid, i0)
     R_stand, r_stand_meta = _get_r_stand_with_meta(
         pipe,
         active_imus,

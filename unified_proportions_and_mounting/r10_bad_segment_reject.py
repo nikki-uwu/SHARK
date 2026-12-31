@@ -2410,7 +2410,9 @@ def run_r10_bad_segment_reject(
     if r9_out is not None:
         for side in ("L", "R"):
             arm_d = r9_out.get(side, {})
-            if arm_d.get("solved", False):
+            # Provisional residuals can expose a local bad bout even when
+            # the full-clip wrist failed and no arm dimensions were exported.
+            if arm_d.get("available", arm_d.get("solved", False)):
                 for ch_name, ch_data in arm_d.get("residuals", {}).get("channels", {}).items():
                     if ch_data.get("is_data", True):
                         all_channels[ch_name] = ch_data
@@ -2555,7 +2557,8 @@ def run_r10_bad_segment_reject(
         if np.any(bad_vw):
             r8_mask_triggered = True
 
-    i0 = int(pipe.get("r5", {}).get("stand_anchor", {}).get("i0", 0))
+    # Test the reference used by the solve. Slip survivor selection stays independent.
+    i0 = int(r8_out.get("r_stand_meta", {}).get("i0", pipe.get("r5", {}).get("stand_anchor", {}).get("i0", 0)))
     if 0 <= i0 < n_grid:
         for s in _GPCB_BODY_SLOTS:
             ref_key = "REFERENCE_" + s

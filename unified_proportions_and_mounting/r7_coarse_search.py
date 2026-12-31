@@ -660,6 +660,38 @@ def _bend_graph_status(
             return "weak_bend_path"
 
 
+def _is_lying_only_clip(r5: dict[str, Any]) -> bool:
+    diag5 = r5.get("diagnostics") or {}
+    clean5 = r5.get("clean") or {}
+    return bool(diag5.get("lying_only_clip", False) or clean5.get("lying_only_clip", False))
+
+
+def _resolve_r_stand_anchor(
+    r5: dict[str, Any],
+    n_grid: int,
+    fallback_i0: int,
+) -> tuple[int, str, bool, Any]:
+    """Select the yaw epoch only. Drift time, height and slip retention are separate."""
+    lying_only = _is_lying_only_clip(r5)
+    sa_leg = r5.get("stand_anchor") or {}
+    sa_cln = r5.get("stand_anchor_clean")
+    use_clean = (
+        (not lying_only)
+        and isinstance(sa_cln, dict)
+        and ("i0" in sa_cln)
+        and (not bool(sa_cln.get("used_fallback", False)))
+    )
+    if use_clean:
+        i0_cand = int(sa_cln["i0"])
+        if 0 <= i0_cand < n_grid:
+            score_ts = sa_cln.get("anchor_score_ts")
+            if score_ts is None:
+                score_ts = sa_leg.get("anchor_score_ts")
+            return i0_cand, "stand_anchor_clean", False, score_ts
+    i0_fb = int(np.clip(int(fallback_i0), 0, max(0, n_grid - 1)))
+    return i0_fb, "stand_anchor", lying_only, sa_leg.get("anchor_score_ts")
+
+
 def _estimate_psi_body0_and_yaw_travel(
     r1_r4: dict[str, Any],
     r5: dict[str, Any],
@@ -674,8 +706,9 @@ def _estimate_psi_body0_and_yaw_travel(
     mg = r6["band_masks"]["masks"]["geom"]
     t = np.asarray(r1_r4["t_grid_s"], dtype=np.float64)
     n = len(t)
-    sa = r5.get("stand_anchor", {})
-    i0 = int(np.clip(sa.get("i0", 0), 0, max(0, n - 1)))
+    legacy = r5.get("stand_anchor", {})
+    i0, source, _, _ = _resolve_r_stand_anchor(r5, n, legacy.get("i0", 0))
+    sa = r5.get(source) or legacy
     hmd_yaw_stand_rad = float(sa.get("hmd_yaw_stand_rad", math.radians(float(sa.get("hmd_yaw_stand_deg", 0.0)))))
 
     torso_candidates = [s for s in ("HIP", "WAIST", "CHEST") if s in active_imus and s in phi_init_rad]

@@ -1045,7 +1045,11 @@ def _build_arm_context(
     t_grid = np.asarray(pipe["t_grid_s"], dtype=np.float64)
     n_grid = len(t_grid)
     dt_s = float(r6["dt_s"])
-    i0 = int(r5["stand_anchor"]["i0"])
+    # R8 can move the chest reference when the nominal stand was masked.
+    # The arm shares its physical yaw epoch, independently of the drift origin.
+    stand_meta = r8_out.get("r_stand_meta", {})
+    chest_meta = stand_meta.get("per_slot", {}).get("CHEST", {})
+    i0 = int(chest_meta.get("yaw_idx", stand_meta.get("i0", r5["stand_anchor"]["i0"])))
     t0_s = float(r5["stand_anchor"]["t0_s"])
 
     # Presence & quarantine checks
@@ -1155,6 +1159,17 @@ def _build_arm_context(
     R_stand_ch = np.asarray(r8_out["state_meta"]["R_stand"]["CHEST"], dtype=np.float64)
     # World angular velocities from R_so3 ONLY (zero SteamVR ang_vel!)
     w_ua_all = _compute_world_omega_from_so3(R_ua_geom_all, np.asarray(geom[ua_slot]["chunk_ok"], dtype=bool), dt_s)
+    ok_yaw = (
+        m_geom[ua_slot]["obs_ok"] & np.all(np.isfinite(R_ua_geom_all), axis=(1, 2))
+        & _seg_ok(ua_slot) & _seg_ok("REFERENCE_" + ua_slot)
+        & m_geom["CHEST"]["obs_ok"] & _seg_ok("REFERENCE_CHEST")
+    )
+    yaw_ref = int(i0)
+    if not (0 <= i0 < n_grid and ok_yaw[i0]):
+        valid = np.flatnonzero(ok_yaw)
+        if not valid.size:
+            return "no_shared_arm_yaw_reference"
+        i0 = int(valid[np.argmin(np.abs(valid - i0))])
     r_stand_ua_meta: dict[str, Any] = {"tier": "legacy_i0", "chosen_idx": int(i0)}
     if c1c_calm_hang_r_stand_ua:
         p_nk_all = np.asarray(fk["joints_m"]["neck"], dtype=np.float64)
@@ -1168,11 +1183,30 @@ def _build_arm_context(
             w_ua_dps_all,
             rel_y_all,
             i0,
-            ok_i0=m_geom[ua_slot]["obs_ok"],
+            ok_i0=ok_yaw,
             shared_yaw=bool(c1c_shared_yaw),
         )
     else:
-        R_stand_ua = _get_r_stand_single(R_ua_geom_all, m_geom[ua_slot]["obs_ok"], i0)
+        R_stand_ua = _get_r_stand_single(R_ua_geom_all, ok_yaw, i0)
+
+    # A missing arm sample can put the nearest valid tick across a turn.
+    # Transport its heading back with the measured chest rotation, retaining tilt.
+    if yaw_ref != i0 and (c1c_shared_yaw or not c1c_calm_hang_r_stand_ua):
+        if not (
+            0 <= yaw_ref < n_grid
+            and m_geom["CHEST"]["obs_ok"][yaw_ref]
+            and _seg_ok("REFERENCE_CHEST")[yaw_ref]
+        ):
+            return "undefined_arm_yaw_transport"
+        chest = fk["R_world"]["CHEST"]
+        if not (np.all(np.isfinite(chest[i0])) and np.all(np.isfinite(chest[yaw_ref]))):
+            return "undefined_arm_yaw_transport"
+        turn = chest[i0] @ chest[yaw_ref].T
+        a, b = turn[0, 2] - turn[2, 0], turn[0, 0] + turn[2, 2]
+        if not np.isfinite(a + b) or math.hypot(a, b) <= np.finfo(float).eps:
+            return "undefined_arm_yaw_transport"
+        R_stand_ua = _rot_y_mat(-math.atan2(a, b)) @ R_stand_ua
+    r_stand_ua_meta["yaw_reference_idx"] = yaw_ref
 
     # Stand-relative UA rotation on idx_G
     rt_ua_G = np.einsum("tij,kj->tik", R_ua_geom_all[idx_G], R_stand_ua)
@@ -2754,6 +2788,85 @@ def _compute_w_sh_extra_sigma(sig_w_data_m: float) -> float | None:
     return _W_SH_PRIOR_SIG_M / math.sqrt(max(ratio * ratio - 1.0, 1e-6))
 
 
+def _forearm_evidence(
+    ctx: dict[str, Any], x: np.ndarray, p_sh: np.ndarray, p_el: np.ndarray, grip: np.ndarray,
+) -> dict[str, Any]:
+    """Does the wrist predict articulated motion better than a fixed endpoint?
+
+    A moving hand seen from the upper arm must trace the same 3D arc from
+    position and from rotation. Compare closure to the measured excursion
+    of each ray, so a large unrelated motion cannot create its own evidence.
+    Transfer the grip fitted in each half to the other, conditional on the
+    solved shoulder and arm. No body ratios or length bounds enter this test.
+    """
+    used = ctx["w_G"] > 0.0
+    w = ctx["w_G"][used]
+    if w.size < 2 or not np.all(np.isfinite(w)):
+        return {"ok": False, "reason": "no_wrist_motion" if w.size < 2 else "nonfinite_forearm_evidence"}
+    w_sum = float(np.sum(w))
+    if not np.isfinite(w_sum) or w_sum <= 0.0:
+        return {"ok": False, "reason": "nonfinite_forearm_evidence"}
+    w = w / w_sum
+    w3 = w[:, None]
+    phi = float(x[ctx["idx_map"]["phi"]])
+    board = _rot_y_mat_batch(phi - _eval_drift(ctx, x), ctx["R_ua_raw_G"])[used]
+    ctrl = ctx["R_ctrl_G"][used]
+    wrist = ctx["p_ctrl_G"][used]
+    el = p_el[used]
+    sh = p_sh[used]
+    if not (
+        np.isfinite(phi)
+        and np.all(np.isfinite(board))
+        and np.all(np.isfinite(ctrl))
+        and np.all(np.isfinite(wrist))
+        and np.all(np.isfinite(el))
+        and np.all(np.isfinite(sh))
+        and np.all(np.isfinite(grip))
+    ):
+        return {"ok": False, "reason": "nonfinite_forearm_evidence"}
+    ray = wrist - el
+
+    def power(v: np.ndarray) -> float:
+        return float(np.sum(w3 * v * v))
+
+    def excursion(v: np.ndarray) -> float:
+        return power(v - np.sum(w3 * v, axis=0))
+
+    # Keep position-only evidence separate. A smaller spread alone does not prove a joint.
+    radius = np.linalg.norm(ray, axis=1, keepdims=True)
+    shoulder_radius = np.linalg.norm(wrist - sh, axis=1, keepdims=True)
+    radius_spread = excursion(radius)
+    shoulder_spread = excursion(shoulder_radius)
+    result = {"radius_spread_m2": radius_spread, "shoulder_spread_m2": shoulder_spread}
+    if not (np.isfinite(radius_spread) and np.isfinite(shoulder_spread)):
+        return dict(result, ok=False, reason="nonfinite_forearm_evidence")
+    if not ctx["use_varpro_grip"]:
+        return dict(result, ok=False, reason="unobserved_wrist_rotation")
+
+    observed = np.einsum("tji,tj->ti", board, ray)
+    modeled = np.einsum("tji,tj->ti", board, -(ctrl @ grip))
+    local_grip = -np.einsum("tji,tj->ti", ctrl, ray)
+    before, after = np.array_split(np.arange(len(w)), 2)
+    transferred = np.empty_like(ray)
+    for train, test in ((before, after), (after, before)):
+        other_grip = np.average(local_grip[train], axis=0, weights=w[train])
+        transferred[test] = local_grip[test] - other_grip
+
+    measured = excursion(observed)
+    predicted = excursion(modeled)
+    residual = power(observed - modeled)
+    transfer = power(transferred)
+    if not (np.isfinite(measured) and np.isfinite(predicted) and np.isfinite(residual) and np.isfinite(transfer)):
+        return dict(result, ok=False, reason="nonfinite_forearm_evidence",
+                    measured_m2=measured, predicted_m2=predicted,
+                    closure_m2=residual, transfer_m2=transfer)
+    supported = max(residual, transfer) < min(measured, predicted)
+    return dict(result, ok=bool(supported),
+                reason="ok" if supported else "unresolved_forearm_motion",
+                measured_m2=measured, predicted_m2=predicted,
+                closure_m2=residual, transfer_m2=transfer)
+
+
 def _summarize_arm(
     ctx: dict[str, Any],
     x: np.ndarray,
@@ -2794,6 +2907,7 @@ def _summarize_arm(
 
     # Metrics (weighted RMS in physical units)
     p_sh, p_el, _ = _eval_sh_el_kinematics(ctx, x)
+    forearm = _forearm_evidence(ctx, x, p_sh, p_el, g)
     w_m = ctx["w_G"]
     w_m_sum = max(float(np.sum(w_m)), 1e-12)
     ch = det["channels"]
@@ -2863,8 +2977,9 @@ def _summarize_arm(
         "ua_slot": ctx["ua_slot"],
         "ctrl_slot": ctx["ctrl_slot"],
         "available": True,
-        "solved": True,
-        "reason": "ok",
+        "solved": forearm["ok"],
+        "reason": forearm["reason"],
+        "forearm_evidence": forearm,
         "mode": ctx["mode"],
         "phi_rad": float(_wrap_rad(phi)),
         "phi_deg": float(_wrap_rad(phi) * _RAD2DEG),
@@ -3978,13 +4093,37 @@ def run_r9_arms_solve(
             else None
         )
         if arms_out["L"]["solved"] and arms_out["R"]["solved"]:
+            mut_ctx_keys = (
+                "lb", "ub", "pos_scale", "w_G", "sqrt_wG", "ok_cha_G",
+                "n_clean_geom", "n_clean_cha", "w_elev_G", "w_sta_G",
+                "w_bend_G", "w_c1a_G", "w_carry_G", "inv_sig_carry_G",
+                "g_varpro_fixed", "recovery_edge",
+            )
+            saved_ctxs = {
+                s: {
+                    k: (v.copy() if isinstance(v, np.ndarray) else v)
+                    for k, v in ctx_s.items()
+                    if k in mut_ctx_keys
+                }
+                for s in ("L", "R")
+                for ctx_s in (arms_out[s].get("state_meta", {}).get("ctx"),)
+                if ctx_s is not None
+            }
             bilat_arms = _run_bilateral_pass2_and_polish(
                 arms_out,
                 max_polish_iter=max_pol,
                 bilateral_width_obs=bilat_w_obs,
             )
-            arms_out["L"] = bilat_arms["L"]
-            arms_out["R"] = bilat_arms["R"]
+            # A failed joint polish cannot contaminate the independent side.
+            if all(bilat_arms[s]["solved"] for s in ("L", "R")):
+                arms_out = bilat_arms
+            else:
+                for side in ("L", "R"):
+                    if side in saved_ctxs:
+                        arms_out[side]["state_meta"]["ctx"].update(saved_ctxs[side])
+                    arms_out[side] = _run_single_arm_w_fisher_refine(
+                        arms_out[side], max_polish_iter=max_pol,
+                    )
         else:
             for side in ("L", "R"):
                 if arms_out[side]["solved"]:
@@ -3992,6 +4131,15 @@ def run_r9_arms_solve(
                         arms_out[side], max_polish_iter=max_pol,
                     )
 
+    # R10 may still isolate a local failure and re-run R9. Keep its residual
+    # channels, but never export a failed wrist fit as a bone or mounting.
+    for side, arm in arms_out.items():
+        if arm["available"] and not arm["solved"]:
+            unavailable = _empty_arm_result(side, mode, arm["reason"], arm["wall_s"])
+            unavailable.update(available=True, forearm_evidence=arm["forearm_evidence"],
+                               residuals=arm["residuals"], arm_rms_cm=arm["arm_rms_cm"],
+                               el_3d_rms_cm=arm["el_3d_rms_cm"])
+            arms_out[side] = unavailable
     arms_present = [s for s in ("L", "R") if arms_out[s]["available"]]
     arms_solved = [s for s in ("L", "R") if arms_out[s]["solved"]]
     top_residuals = {

@@ -1324,7 +1324,9 @@ def run_r12_strap_offsets_obs(
 
     # Separate reporting: AM - Anchor room yaw vs AM - MC local mount azimuth
     # Local mount contrast matches q_L = phi - psi0 - dy identically!
-    hmd_yaw_stand_rad = float(pipe["r5"]["stand_anchor"]["hmd_yaw_stand_rad"])
+    anchor_source = r8_out.get("r_stand_meta", {}).get("anchor_source", "stand_anchor")
+    yaw_stand = pipe["r5"].get(anchor_source) or pipe["r5"]["stand_anchor"]
+    hmd_yaw_stand_rad = float(yaw_stand["hmd_yaw_stand_rad"])
     psi_body0_rad = float(r8_out["psi_body0_rad"])
     am_minus_anchor_deg = _wrap_deg((psi_body0_rad - hmd_yaw_stand_rad) * _RAD2DEG)
     am_minus_mc_local_deg = {

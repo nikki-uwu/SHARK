@@ -4,9 +4,9 @@ Pure NumPy/SciPy, standard ASCII. Consumes R1..R4 body_3_5hz without mutating
 any upstream arrays. Direct calls to run_r5_regimes_and_autoid default
 run_autoid=False; pipeline/CLI (pipeline_r1_r7.py, pipeline_r1_r12.py,
 run_calibration.py) retain the historical advisory default True.
-Evaluates both thigh (lr_th) and shin (lr_sh) L/R coherence whenever
-observable (so ankle-only swaps are penalized), and requires margin > 0
-for 2-movable-sensor ties instead of forcing identified=True.
+The hips determine side through the two thigh joints. The knees pair each
+ankle with a thigh. A tracker cannot decide its own role by an isolated
+acceleration that disagrees with every possible joint.
 """
 from __future__ import annotations
 
@@ -292,13 +292,14 @@ def _estimate_head_to_ref_psi(
     ref_slot: str,
     slot_to_tid: dict[str, str],
     pair_fit: dict[tuple[str, str], dict[str, Any]],
-) -> float:
+) -> float | None:
+    """A missing path cannot establish which way is right in the HIP frame."""
     if "CHEST" not in slot_to_tid:
-        return 0.0
+        return None
     t_ch = slot_to_tid["CHEST"]
     pf_hc = pair_fit.get(("HEAD", t_ch))
     if pf_hc is None:
-        return 0.0
+        return None
     psi_h_c = pf_hc["psi_r_to_c"]
     if ref_slot == "CHEST":
         return psi_h_c
@@ -311,24 +312,26 @@ def _estimate_head_to_ref_psi(
         pf_ch = pair_fit.get((t_ch, slot_to_tid["HIP"]))
         if pf_ch is not None:
             return psi_h_c + pf_ch["psi_r_to_c"]
-    return psi_h_c
+    return None
 
 
 def _compute_ref_right_local(
     body: dict[str, dict[str, Any]],
     ref_tid: str,
-    psi_head_to_ref: float,
+    psi_head_to_ref: float | None,
     anchor_i0: int | None,
     win_mask: np.ndarray,
     grid_hz: float,
-) -> np.ndarray:
+) -> np.ndarray | None:
+    if psi_head_to_ref is None:
+        return None
     ok_both = (
         np.asarray(body["HEAD"]["observed_mask"], dtype=bool)
         & np.asarray(body[ref_tid]["observed_mask"], dtype=bool)
         & win_mask
     )
     if not np.any(ok_both):
-        return np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        return None
 
     n = len(ok_both)
     if anchor_i0 is not None and 0 <= anchor_i0 < n:
@@ -348,13 +351,13 @@ def _compute_ref_right_local(
     fn = np.linalg.norm(fwd_xz, axis=1, keepdims=True)
     ok_f = fn[:, 0] > 1e-4
     if not np.any(ok_f):
-        return np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        return None
     fwd_m = np.median(fwd_xz[ok_f] / fn[ok_f], axis=0)
     e_right_room = np.cross(fwd_m, np.array([0.0, 1.0, 0.0], dtype=np.float64))
     e_right_room[1] = 0.0
     ern = float(np.linalg.norm(e_right_room))
     if ern < 1e-6:
-        return np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        return None
     e_right_room /= ern
 
     cp, sp = math.cos(psi_head_to_ref), math.sin(psi_head_to_ref)
@@ -367,7 +370,7 @@ def _compute_ref_right_local(
     v_med = np.median(v_loc, axis=0)
     vn = float(np.linalg.norm(v_med))
     if vn < 1e-6:
-        return np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        return None
     return v_med / vn
 
 
@@ -375,15 +378,10 @@ def _compute_lr_penalty(
     assign: dict[str, str],
     best_tree_assign: dict[str, str],
     lr_th: dict[str, Any],
-    lr_sh: dict[str, Any],
     *,
     penalty_per_pair: float = 0.35,
 ) -> float:
-    """Penalize L/R orientation inversions on BOTH thigh and shin whenever observable.
-
-    Evaluates thigh and shin independently so an ankle-only swap is still
-    penalized even when thigh lateral direction is observable.
-    """
+    """Only direct hip joints measure hip width. Knee edges pair the ankles."""
     pen = 0.0
     if lr_th.get("observable") and "L_TH" in assign and "R_TH" in assign:
         if lr_th["width_m"] > 0.0:
@@ -398,20 +396,41 @@ def _compute_lr_penalty(
             )
         if not ok_th:
             pen += penalty_per_pair
-    if lr_sh.get("observable") and "L_SH" in assign and "R_SH" in assign:
-        if lr_sh["width_m"] > 0.0:
-            ok_sh = (
-                assign["L_SH"] == best_tree_assign["L_SH"]
-                and assign["R_SH"] == best_tree_assign["R_SH"]
-            )
-        else:
-            ok_sh = (
-                assign["L_SH"] == best_tree_assign["R_SH"]
-                and assign["R_SH"] == best_tree_assign["L_SH"]
-            )
-        if not ok_sh:
-            pen += penalty_per_pair
     return pen
+
+
+def _isolated_acceleration(
+    nodes: list[str],
+    movable: list[str],
+    pair_fit: dict[tuple[str, str], dict[str, Any]],
+    acc: dict[str, np.ndarray],
+    K: dict[str, np.ndarray],
+    ok: dict[str, np.ndarray],
+) -> np.ndarray:
+    """Find unsupported motion before choosing which joints form the tree."""
+    closest = np.full((len(nodes), len(ok[nodes[0]])), np.inf)
+    for i, a in enumerate(nodes):
+        for j in range(i + 1, len(nodes)):
+            b = nodes[j]
+            pf = pair_fit.get((a, b))
+            if pf is None:
+                continue
+            shared = ok[a] & ok[b]
+            pa = acc[a][shared] + K[a][shared] @ pf["u_r"]
+            pb = acc[b][shared] + K[b][shared] @ pf["u_c"]
+            yaw = Rotation.from_euler("y", pf["psi_r_to_c"])
+            err = np.sum((yaw.apply(pa) - pb) ** 2, axis=1)
+            for k in (i, j):
+                closest[k, shared] = np.minimum(closest[k, shared], err)
+
+    # A missing partner is no evidence for or against any assignment.
+    closest[np.isposinf(closest)] = 0.0
+    total_error = closest.sum(axis=0)
+    # Challenge times when one IMU disagrees at even its best joint more
+    # than all peers combined. Coherent motion elsewhere can be arbitrarily
+    # energetic without providing evidence for that IMU's assignment.
+    suspect = closest > total_error - closest
+    return np.any(suspect[[s in movable for s in nodes]], axis=0)
 
 
 def run_blind_autoid(
@@ -423,13 +442,36 @@ def run_blind_autoid(
 ) -> dict[str, Any]:
     """Single-filtered, R4-aware blind IMU-to-segment Auto-ID on body_3_5hz."""
     t = r1_r4["t_grid_s"]
-    body = r1_r4["copies"]["body_3_5hz"]
-    pol = r1_r4.get("polarity", {})
 
     win_mask = np.ones(len(t), dtype=bool)
     if t_win_s is not None:
         win_mask = (t >= float(t_win_s[0])) & (t <= float(t_win_s[1]))
 
+    answer = _identify(r1_r4, win_mask, anchor_i0, shuffle_seed)
+    isolated = answer.pop("_isolated", None)
+    if isolated is None or not np.any(isolated):
+        return answer
+
+    # Repeat the complete search with identical withheld times for every
+    # competitor. Never promote a runner-up or break a tie by deleting data.
+    check = _identify(r1_r4, win_mask & ~isolated, anchor_i0, shuffle_seed, confirm=True)
+    answer["withheld_samples"] = int(np.sum(isolated))
+    answer["confirmation_margin"] = check["margin"]
+    if (not check["identified"]
+            or check["movable_slots"] != answer["movable_slots"]
+            or check["opt_present"] != answer["opt_present"]
+            or check["perm_slot_to_tracker"] != answer["perm_slot_to_tracker"]):
+        answer["identified"] = False
+        answer["reason"] = "assignment_depends_on_isolated_motion"
+    return answer
+
+
+def _identify(
+    r1_r4: dict[str, Any], win_mask: np.ndarray, anchor_i0: int | None,
+    shuffle_seed: int | None, *, confirm: bool = False,
+) -> dict[str, Any]:
+    body = r1_r4["copies"]["body_3_5hz"]
+    pol = r1_r4.get("polarity", {})
     active_imu_slots: list[str] = []
     pinned_slots: dict[str, str] = {}
     movable_slots: list[str] = []
@@ -607,36 +649,25 @@ def run_blind_autoid(
     lr_sh = {"observable": False, "width_m": 0.0, "snr": 0.0, "n_turn": 0}
     grid_hz = float(r1_r4["meta"]["grid_hz"])
 
-    ref_slot = (
-        "HIP"
-        if ("HIP" in best_tree_assign and "HIP" not in pinned_slots)
-        else ("CHEST" if "CHEST" in best_tree_assign else "")
-    )
+    ref_slot = "HIP" if "HIP" in movable_set else ""
     if ref_slot and "HEAD" in opt_present:
         ref_tid = best_tree_assign[ref_slot]
         psi_h_to_ref = _estimate_head_to_ref_psi(ref_slot, best_tree_assign, pair_fit)
         e_right_loc = _compute_ref_right_local(body, ref_tid, psi_h_to_ref, anchor_i0, win_mask, grid_hz)
-        if "L_TH" in best_tree_assign and "R_TH" in best_tree_assign:
+        if e_right_loc is not None and "L_TH" in best_tree_assign and "R_TH" in best_tree_assign:
             lr_th = _estimate_lr_width_irls(
                 ref_tid, best_tree_assign["L_TH"], best_tree_assign["R_TH"],
                 pair_fit, acc_map, K_map, ok_map, e_right_loc,
             )
-        if "L_SH" in best_tree_assign and "R_SH" in best_tree_assign:
-            lr_sh = _estimate_lr_width_irls(
-                ref_tid, best_tree_assign["L_SH"], best_tree_assign["R_SH"],
-                pair_fit, acc_map, K_map, ok_map, e_right_loc,
-            )
 
-    # lr_th primary, lr_sh fallback for orientation coherence
-    lr_primary = lr_th if lr_th["observable"] else (lr_sh if lr_sh["observable"] else lr_th)
-    lr_observable = bool(lr_th["observable"] or lr_sh["observable"])
-    lr_snr = float(max(lr_th["snr"], lr_sh["snr"]))
-    lr_width_m = float(lr_primary["width_m"])
+    lr_observable = bool(lr_th["observable"])
+    lr_snr = float(lr_th["snr"])
+    lr_width_m = float(lr_th["width_m"])
 
     def _lr_penalty(assign: dict[str, str]) -> float:
         if not lr_observable:
             return 0.0
-        return _compute_lr_penalty(assign, best_tree_assign, lr_th, lr_sh)
+        return _compute_lr_penalty(assign, best_tree_assign, lr_th)
 
     scored = sorted(
         [(c_val + _lr_penalty(assign), c_val, assign) for c_val, assign in candidates],
@@ -678,7 +709,7 @@ def run_blind_autoid(
     else:
         identified = bool(margin >= 0.01)
 
-    return {
+    result = {
         "identified": identified,
         "active_slots": active_imu_slots,
         "movable_slots": movable_slots,
@@ -709,6 +740,11 @@ def run_blind_autoid(
         "cost_matrix_rows": list(movable_slots),
         "cost_matrix_cols": list(tracker_slots),
     }
+    if identified and not confirm:
+        result["_isolated"] = _isolated_acceleration(
+            all_nodes, movable_slots, pair_fit, acc_map, K_map, ok_map,
+        )
+    return result
 
 
 def run_blind_autoid_window(
