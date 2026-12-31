@@ -321,7 +321,7 @@ def _evidence(z):
         return mask.astype(float)
 
     y = dict(
-        source="SHARK v4.0 - unified_proportions_and_mounting",
+        source="SHARK v4.1 - unified_proportions_and_mounting",
         source_id=solver_id(),
         recording=z["recording"],
         file_sha256=z["file_sha"],

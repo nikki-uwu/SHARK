@@ -195,7 +195,8 @@ def place_trackers(id, d, pos, p, q):
              'independentPivotLengths_m':{},'pivotLength_m':float(d['l_ti'])}
     for j,side in enumerate('LR'):
         arm_key='T'+str(j+7)
-        p[arm_key]=p['shoulder'+side]+apply_rot(d['R'][:,7+j],d['offsets'][7+j])
+        if 'shoulder'+side in p:
+            p[arm_key]=p['shoulder'+side]+apply_rot(d['R'][:,7+j],d['offsets'][7+j])
         ankle_key='T'+str(j+5)
         if not fitted:
             # There is no independent bend study for this wear. Only draw R12.
@@ -265,20 +266,27 @@ def pose(id,d,b,pinned):
                 foot[:]=foot.mean(0)
             p['pivot'+s][a:z]=p['pivot'+s][a:z].mean(0)
         p['controller'+s]=d['optP'][:,j+1]
-        arm=d['arms'][s]
-        chest=M[:,2]
-        axis=_apply_ksta_lag_batch(d['R'][:,7+j],chest[:,:,1],float(arm['k_sta']))
-        ctx=dict(sign=2*j-1,u_ch_x_G=chest[:,:,0],u_ch_y_G=chest[:,:,1],u_ch_z_G=chest[:,:,2])
-        motion=_eval_scurve_delta(ctx,axis,**arm['scurve_m'])
-        p['shoulder'+s]=(p['neck']+(j-.5)*b['shouldersWidth']*chest[:,:,0]
-                         -b['shouldersDistance']*chest[:,:,1]+arm['shoulders_z_m']*chest[:,:,2]+motion)
-        p['elbow'+s]=p['shoulder'+s]-b['upperArmLength']*axis
-        grip_vec=apply_rot(q['controller'+s],-arm['g_ctrl_to_el_m'])
-        p['pred'+s]=p['elbow'+s]+grip_vec
-        p['wrist'+s]=p['elbow'+s]+b['lowerArmLength']*unit(grip_vec)
         bones.extend([('hip','hip'+s),('hip'+s,'knee'+s),('knee'+s,'pivot'+s),
-                      ('pivot'+s,'ankle'+s),('ankle'+s,'foot'+s),('neck','shoulder'+s),
-                      ('shoulder'+s,'elbow'+s),('elbow'+s,'wrist'+s)])
+                      ('pivot'+s,'ankle'+s),('ankle'+s,'foot'+s)])
+        arm=d['arms'].get(s) if isinstance(d.get('arms'),dict) else None
+        if isinstance(arm,dict) and arm.get('solved'):
+            chest=M[:,2]
+            k_sta=arm.get('k_sta')
+            axis=_apply_ksta_lag_batch(d['R'][:,7+j],chest[:,:,1],float(0.0 if k_sta is None else k_sta))
+            ctx=dict(sign=2*j-1,u_ch_x_G=chest[:,:,0],u_ch_y_G=chest[:,:,1],u_ch_z_G=chest[:,:,2])
+            scurve=arm.get('scurve_m')
+            motion=_eval_scurve_delta(ctx,axis,**scurve) if isinstance(scurve,dict) and scurve else 0.0
+            sh_z=arm.get('shoulders_z_m')
+            sh_z_val=0.0 if sh_z is None else float(sh_z)
+            p['shoulder'+s]=(p['neck']+(j-.5)*b['shouldersWidth']*chest[:,:,0]
+                             -b['shouldersDistance']*chest[:,:,1]+sh_z_val*chest[:,:,2]+motion)
+            p['elbow'+s]=p['shoulder'+s]-b['upperArmLength']*axis
+            g_el=arm.get('g_ctrl_to_el_m')
+            g_el_vec=np.zeros(3,dtype=float) if g_el is None else np.asarray(g_el,dtype=float)
+            grip_vec=apply_rot(q['controller'+s],-g_el_vec)
+            p['pred'+s]=p['elbow'+s]+grip_vec
+            p['wrist'+s]=p['elbow'+s]+b['lowerArmLength']*unit(grip_vec)
+            bones.extend([('neck','shoulder'+s),('shoulder'+s,'elbow'+s),('elbow'+s,'wrist'+s)])
     return pack_pose(d,p,q,bones,floor,records,place_trackers(id,d,pos,p,q))
 
 

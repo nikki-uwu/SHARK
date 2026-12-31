@@ -3,6 +3,30 @@
   'use strict';
   const base = document.currentScript.src;
   const roots = new Map(), prepared = new Map();
+  window.sharkMovement = window.sharkMovement || Object.create(null);
+  function decodeF64(text) {
+    if (Uint8Array.fromBase64) return new Float64Array(Uint8Array.fromBase64(text).buffer);
+    const raw = atob(text), bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = raw.charCodeAt(i);
+    return new Float64Array(bytes.buffer);
+  }
+  window.loadMovement = async id => {
+    const store = window.sharkMovement;
+    if (!store || !Object.hasOwn(store, id)) throw new Error('Unknown recording ' + id);
+    const r = store[id];
+    if (typeof r.t === 'string') {
+      for (const key of Object.keys(r)) {
+        if (typeof r[key] === 'string') r[key] = decodeF64(r[key]);
+      }
+      if (r.stand_anchor && typeof r.stand_anchor.anchor_score_ts === 'string') {
+        r.stand_anchor.anchor_score_ts = decodeF64(r.stand_anchor.anchor_score_ts);
+      }
+      if (r.stand_anchor_clean && typeof r.stand_anchor_clean.anchor_score_ts === 'string') {
+        r.stand_anchor_clean.anchor_score_ts = decodeF64(r.stand_anchor_clean.anchor_score_ts);
+      }
+    }
+    return r;
+  };
   window.sharkAsset = (id, name) => new URL(name, roots.get(id) || base).href;
 
   // Keep file:// entirely offline. On localhost, publish one snapshot for all tabs.

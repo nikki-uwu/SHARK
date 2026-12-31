@@ -246,7 +246,8 @@ window.createMovementView = function (repaint) {
         g.fillStyle=fill;g.fill(path);
       }
     });
-    const ref=active.stand_anchor.i0;
+    const cleanRef=active.stand_anchor_clean?.i0;
+    const ref=Number.isFinite(cleanRef)?cleanRef:active.stand_anchor.i0;
     if(ref>=first && ref<=last) {
       const xx=x(ref);
       g.strokeStyle=palette.accent;g.fillStyle=palette.accent;

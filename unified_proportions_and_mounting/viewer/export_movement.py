@@ -130,7 +130,7 @@ def extract(key, pipe):
 
 def export_for_viewer(key, pipe, out_dir):
     records = {key: extract(key, pipe)}
-    text = "Object.assign(window.sharkMovement, " + json.dumps(
+    text = "window.sharkMovement=window.sharkMovement||{};Object.assign(window.sharkMovement, " + json.dumps(
         records, separators=(",", ":"), allow_nan=False
     ) + ");\n"
     (out_dir / "movement.js").write_text(text, encoding="ascii")
@@ -145,24 +145,26 @@ def main() -> None:
 (() => {
   'use strict';
   const records = """ + json.dumps(captures, separators=(",", ":"), allow_nan=False) + """;
-  window.sharkMovement = records;
+  Object.assign(window.sharkMovement = window.sharkMovement || {}, records);
   function decode(text) {
     if (Uint8Array.fromBase64) return new Float64Array(Uint8Array.fromBase64(text).buffer);
     const raw = atob(text), bytes = new Uint8Array(raw.length);
     for (let i = 0; i < bytes.length; i++) bytes[i] = raw.charCodeAt(i);
     return new Float64Array(bytes.buffer);
   }
-  window.loadMovement = async id => {
-    if (!Object.hasOwn(records, id)) throw new Error('Unknown recording ' + id);
-    const r = records[id];
-    if (typeof r.t === 'string') {
-      for (const key of Object.keys(r)) {
-        if (typeof r[key] === 'string') r[key] = decode(r[key]);
+  if (typeof window.loadMovement !== 'function') {
+    window.loadMovement = async id => {
+      if (!Object.hasOwn(window.sharkMovement, id)) throw new Error('Unknown recording ' + id);
+      const r = window.sharkMovement[id];
+      if (typeof r.t === 'string') {
+        for (const key of Object.keys(r)) {
+          if (typeof r[key] === 'string') r[key] = decode(r[key]);
+        }
+        r.stand_anchor.anchor_score_ts = decode(r.stand_anchor.anchor_score_ts);
       }
-      r.stand_anchor.anchor_score_ts = decode(r.stand_anchor.anchor_score_ts);
-    }
-    return r;
-  };
+      return r;
+    };
+  }
 })();
 """
     dest = Path(args.out)

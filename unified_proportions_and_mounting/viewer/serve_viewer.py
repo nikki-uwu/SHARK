@@ -20,8 +20,9 @@ from viewer_pipeline import AM_IDS, DEFAULT_IDS, USER_IDS, HERE, PROJECT, RECORD
 CACHE = PROJECT / "to_delete" / "shark_microscope_viewer_cache"
 LOCKS = {key: threading.Lock() for key in RECORDINGS}
 TYPES = {".html": "text/html", ".css": "text/css", ".js": "text/javascript"}
+OPTIONAL_JS = frozenset({"data/accel-bias.js", "data/accel-bias-hist.js", "movement-data.js"})
 STATIC = {p.name for p in HERE.iterdir() if p.suffix in TYPES and p.is_file()}
-STATIC.update({"data/accel-bias.js", "data/accel-bias-hist.js"})
+STATIC.update(OPTIONAL_JS)
 
 
 def payloads(key):
@@ -169,6 +170,11 @@ class Handler(BaseHTTPRequestHandler):
         else:
             source = (HERE / name).resolve()
             if not source.is_relative_to(HERE) or not source.is_file():
+                if name in OPTIONAL_JS:
+                    stub = b"// Optional offline bundle absent in localhost mode.\n"
+                    self.headers_for("application/javascript", len(stub))
+                    self.wfile.write(stub)
+                    return
                 return self.reply({"error": "Missing asset"}, 404)
         with source.open("rb") as stream:
             self.headers_for(TYPES[source.suffix], os.fstat(stream.fileno()).st_size, cached=cached)
