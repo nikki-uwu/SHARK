@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from viewer_pipeline import AM_IDS, DEFAULT_IDS, FINAL, HERE, RECORDINGS, solve, solver_id
+from viewer_pipeline import AM_IDS, DEFAULT_IDS, FINAL, HERE, RECORDINGS, VIEWER_CACHE_DIR, solve, solver_id
 
 import numpy as np
 import leg_evidence
@@ -570,7 +570,7 @@ def _evidence(z):
         a,
     )
     rows = group("knees", "R8 \u00b7 Knee mounting")
-    for side, d in z["p8"].items():
+    for side, d in (z.get("p8") or {}).items():
         ix = grid(d["t"])
         th = side + "_TH"
         sh = side + "_SH"
@@ -1017,8 +1017,8 @@ def export_for_viewer(key, pipe, out_dir):
     evidence = _evidence(snapshot)
     rows = {r["id"]: r for group in evidence["groups"] for r in group["rows"]}
     offsets = {k: evidence[k] for k in ("n", "dt", "t0", "source", "source_id", "reasons")}
-    cache = snapshot["ctx"]["_p8_cache"]
-    ix = cache["idx50"]
+    cache = snapshot["ctx"].get("_p8_cache")
+    ix = cache["idx50"] if cache is not None else None
     rotations = R8.compute_body_fk(pipe, pipe["r8_final"])["R_world"]
     x_p1 = snapshot["ctx"].get("_pass1_x_synced", snapshot["pass1"])
     for side in "LR":
@@ -1037,10 +1037,14 @@ def export_for_viewer(key, pipe, out_dir):
                 "max": float(np.max(w_syn)) if np.any(w_syn > 0) else 0.0,
             }
         result = project(snapshot["ctx"], x_p1, side, row, evidence["n"], pipe)
-        leg = snapshot["p8"][side]
-        paired = (cache["clean_full"][th] & cache["clean_full"][sh])[ix]
-        result["planeFit"] = plane_cloud(evidence["n"], side, ix,
-            rotations[th][ix], rotations[sh][ix], paired, leg["plane"], leg["vel"])
+        p8_map = snapshot.get("p8") or {}
+        if cache is not None and side in p8_map:
+            leg = p8_map[side]
+            paired = (cache["clean_full"][th] & cache["clean_full"][sh])[ix]
+            result["planeFit"] = plane_cloud(evidence["n"], side, ix,
+                rotations[th][ix], rotations[sh][ix], paired, leg["plane"], leg["vel"])
+        else:
+            result["planeFit"] = None
         result["sensitivity"] = sensitivity(pipe, side, row["w"])
         offsets[side] = result
     directory = Path(out_dir) / "data"
@@ -1049,14 +1053,23 @@ def export_for_viewer(key, pipe, out_dir):
     _write(directory / f"{key}.offsets.js", "SHARK_OFFSETS", key, offsets)
 
 
-def _export(key):
-    export_for_viewer(key, solve(key, capture=True), HERE)
-    print(f"{key}: Used samples and Offsets saved", flush=True)
+def _export(args):
+    key, out_dir = args
+    export_for_viewer(key, solve(key, capture=True), out_dir)
+    print(f"{key}: Used samples and Offsets saved -> {Path(out_dir) / 'data'}", flush=True)
 
 
 if __name__ == "__main__":
-    ids = list(dict.fromkeys(sys.argv[1:] or DEFAULT_IDS))
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("ids", nargs="*")
+    ap.add_argument("--export", action="store_true", help="Compatibility flag for isolated viewer export")
+    ap.add_argument("--out-dir", type=str, default=str(VIEWER_CACHE_DIR))
+    ns = ap.parse_args()
+    ids = list(dict.fromkeys(ns.ids or DEFAULT_IDS))
     if any(key not in RECORDINGS for key in ids):
         raise SystemExit("Expected Setup or default recording IDs: " + ", ".join(RECORDINGS))
-    with ProcessPoolExecutor(max_workers=len(ids)) as pool:
-        list(pool.map(_export, ids))
+    out_dir = Path(ns.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with ProcessPoolExecutor(max_workers=max(1, len(ids))) as pool:
+        list(pool.map(_export, [(k, str(out_dir)) for k in ids]))

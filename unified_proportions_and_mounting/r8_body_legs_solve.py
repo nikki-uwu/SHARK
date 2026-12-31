@@ -3091,7 +3091,24 @@ def _eval_svf_edge(
         wb_hc = ctx["w_S_bal"]
     sc_svf = _blk_scale(ctx, f"SVF_{p}_{c}")
     r_flat = (raw_e * np.where(obs, sw_hc, 0.0)[:, None]).ravel() * sc_svf
-    meta = {"raw_whitened": np.where(obs[:, None], raw_e, 0.0), "w_bal": np.where(obs, wb_hc * (sc_svf * sc_svf), 0.0), "t_s": ctx["t_S"], "sigma": sig_r5, "is_data": True} if return_meta else None
+    if return_meta:
+        if p == "HEAD":
+            ap_w_m = a_neck_h
+        else:
+            ap_w_m = ap_w
+        e_mag_p = np.sum(ap_w_m * ap_w_m, axis=1)
+        e_mag_c = np.sum(ac_w * ac_w, axis=1)
+        sig_drive = np.sqrt(0.5 * (e_mag_p + e_mag_c))
+        meta = {
+            "raw_whitened": np.where(obs[:, None], raw_e, 0.0),
+            "drive_mps2": np.where(obs, sig_drive, 0.0),
+            "w_bal": np.where(obs, wb_hc * (sc_svf * sc_svf), 0.0),
+            "t_s": ctx["t_S"],
+            "sigma": sig_r5,
+            "is_data": True,
+        }
+    else:
+        meta = None
     return r_flat, meta
 
 
@@ -5137,7 +5154,7 @@ def _apply_v32_pins(
                 if drift_active is None or not bool(drift_active[i]):
                     b0 = im["drift_start"] + i * n_fk
                     _pin_range(b0, b0 + n_fk)
-    elif sub_mode == "p2a_torso":
+    if sub_mode == "p2a_torso":
         for j in bone_cols:
             _pin(j)
         _pin(im["y_floor"])
@@ -5151,8 +5168,15 @@ def _apply_v32_pins(
         _pin_range(im["u_start"], im["u_end"])
         if n_fk > 0:
             _pin_range(im["drift_start"], im["drift_end"])
+        lb_locked_slots = set(ctx.get("_lb_locked_slots") or ())
+        if lb_locked_slots:
+            _pin(im["psi0"])
         for i, s in enumerate(ctx["active_imus"]):
-            if s in TORSO_IMUS:
+            if s in lb_locked_slots:
+                _pin(im["dy_start"] + i)
+                _pin(im["dxz_start"] + 2 * i)
+                _pin(im["dxz_start"] + 2 * i + 1)
+            elif s in TORSO_IMUS:
                 if ctx.get("p2a_lock_torso_tilt", True):
                     _pin(im["dxz_start"] + 2 * i, 0.0)
                     _pin(im["dxz_start"] + 2 * i + 1, 0.0)
@@ -5260,6 +5284,8 @@ def _solve_ctx_decoupled_v32(
         "PRIOR_DRIFT": 1.0,
     }
     from knee_solver import solve_knee_offsets_10hz
+    from leg_mount_p8_adapter import decompose_ry_exp_dxz
+    from lower_body_solver import run_lower_body_stages_1_to_5
 
     gk = ctx.get("geom_knee", {})
     si_all = ctx["slot_idx"]
@@ -5276,7 +5302,224 @@ def _solve_ctx_decoupled_v32(
                 knee_solved_legs.append((side_k, th_k, sh_k, i_th_k, i_sh_k, k_res))
     ctx["knee_standalone"] = knee_standalone
 
+    # Run decoupled lower-body solver Stages 1-5 on locked Stage 0 knees
+    pipe_ref = ctx.get("_pipe_ref")
+    seg_mask_ref = ctx.get("_segment_mask_ref")
+    lb_res: dict[str, Any] = {"available": False, "obs": {}, "obs_reasons": {}, "locked_params": {}}
+    if pipe_ref is not None and knee_standalone:
+        lb_res = run_lower_body_stages_1_to_5(
+            pipe_ref,
+            knee_standalone,
+            segment_mask=seg_mask_ref,
+        )
+    ctx["lower_body_result"] = lb_res
+    lb_obs = dict(lb_res.get("obs", {}))
+    lb_lp = dict(lb_res.get("locked_params", {}))
+    lb_slots_req = ("HIP", "L_TH", "R_TH", "L_SH", "R_SH")
+    lb_edges_req = (("HIP", "L_TH"), ("HIP", "R_TH"), ("L_TH", "L_SH"), ("R_TH", "R_SH"))
+    lb_mount_locked = bool(
+        lb_res.get("available")
+        and lb_obs.get("lower_body_mount_locked", False)
+        and all(s in si_all for s in lb_slots_req)
+        and all(e in im["u_slices"] for e in lb_edges_req)
+    )
+    lb_hips_width_locked = bool(
+        lb_res.get("available")
+        and lb_obs.get("hips_width_locked", False)
+        and (not ctx["lock_cal_bones"])
+        and lb_lp.get("hips_width_m") is not None
+    )
+    lb_upper_leg_locked = bool(
+        lb_res.get("available")
+        and lb_obs.get("upper_leg_locked", False)
+        and (not ctx["lock_cal_bones"])
+        and lb_lp.get("upper_leg_m") is not None
+    )
+    lb_lower_leg_locked = bool(
+        lb_res.get("available")
+        and lb_obs.get("lower_leg_locked", False)
+        and (not ctx["lock_cal_bones"])
+        and lb_lp.get("lower_leg_rot_m") is not None
+    )
+    lb_yaw_slots: tuple[str, ...] = lb_slots_req if lb_mount_locked else ()
+    # Lock ONLY M_hip (HIP dy/dx/dz); p8 (leg_evidence.py) owns M_th and M_an for L_TH/R_TH/L_SH/R_SH!
+    lb_locked_slots: tuple[str, ...] = ("HIP",) if lb_mount_locked else ()
+    lb_locked_edges: tuple[tuple[str, str], ...] = lb_edges_req if lb_mount_locked else ()
+    ctx["_lb_locked_slots"] = lb_locked_slots
+    ctx["_lb_locked_edges"] = lb_locked_edges
+    lb_locks = {
+        "available": bool(lb_res.get("available")),
+        "obs": lb_obs,
+        "obs_reasons": dict(lb_res.get("obs_reasons", {})),
+        "mount_locked": lb_mount_locked,
+        "hips_width_locked": lb_hips_width_locked,
+        "upper_leg_locked": lb_upper_leg_locked,
+        "lower_leg_locked": lb_lower_leg_locked,
+        "locked_slots": list(lb_locked_slots),
+        "locked_yaw_slots": list(lb_yaw_slots),
+        "locked_edges": [list(e) for e in lb_locked_edges],
+        "p8_owns_leg_mounts": True,
+        "hips_width_m": float(lb_lp["hips_width_m"]) if lb_hips_width_locked else None,
+        "upper_leg_m": float(lb_lp["upper_leg_m"]) if lb_upper_leg_locked else None,
+        "lower_leg_rot_m": float(lb_lp["lower_leg_rot_m"]) if lb_lower_leg_locked else None,
+        "u_mid_pelv_m": lb_lp["u_mid_pelv_m"].copy() if (lb_mount_locked and "u_mid_pelv_m" in lb_lp) else None,
+        "u_mid_board_m": lb_lp["u_mid_board_m"].copy() if (lb_mount_locked and "u_mid_board_m" in lb_lp) else None,
+    }
+    ctx["lower_body_locks"] = lb_locks
+
+    # Freeze locked lower-body SVF edges in Pass 1 (only torso edges solve against HIP)
+    if lb_mount_locked:
+        for p_e, c_e in lb_locked_edges:
+            p1_scales[f"SVF_{p_e}_{c_e}"] = 0.0
+
+    # Lock lower-body bone lengths cleanly inside lb_perm/ub_perm (zero clamping!)
+    if not ctx["lock_cal_bones"]:
+        bs_lb = im["bones_start"]
+        if lb_hips_width_locked:
+            w_val = float(lb_lp["hips_width_m"])
+            lb_perm[bs_lb + 5] = ub_perm[bs_lb + 5] = x_cur[bs_lb + 5] = w_val
+            hw_meta = {
+                "hips_width_source": "lower_body_solver_stage4",
+                "hips_width_svf_m": w_val,
+                "hips_width_n_rows": {
+                    "L": int(lb_res.get("stage4", {}).get("primary", {}).get("n", 0)),
+                    "R": int(lb_res.get("stage4", {}).get("primary", {}).get("n", 0)),
+                },
+                "hips_width_sigma_m": None,
+                "hips_width_sigma_formal_m": None,
+                "hips_width_fallback_reason": None,
+                "hips_width_used_m": w_val,
+            }
+        if lb_upper_leg_locked:
+            ul_val = float(lb_lp["upper_leg_m"])
+            lb_perm[bs_lb + 6] = ub_perm[bs_lb + 6] = x_cur[bs_lb + 6] = ul_val
+        if lb_lower_leg_locked:
+            ll_rot_val = float(lb_lp["lower_leg_rot_m"])
+            lb_perm[bs_lb + 7] = ub_perm[bs_lb + 7] = x_cur[bs_lb + 7] = ll_rot_val
+
+    def _apply_lb_state_at_phi_hip(xc: np.ndarray, phi_hip_val: float) -> None:
+        if not lb_mount_locked:
+            return
+        psi0_v = float(xc[im["psi0"]])
+        dphi_rel = lb_lp["dphi_rel_rad"]
+        B_map = lb_lp["B_by_slot"]
+        u_anat_map = lb_lp["u_edges_anat"]
+        # Lock shared relative yaws for all 5 lower-body slots (HIP + L/R TH/SH).
+        for sl in lb_yaw_slots:
+            i_s = int(si_all[sl])
+            phi_s = float(_wrap_rad(phi_hip_val + float(dphi_rel[sl])))
+            xc[im["phi_start"] + i_s] = phi_s
+            if n_fk > 0:
+                b_s = im["drift_start"] + i_s * n_fk
+                xc[b_s:b_s + n_fk] = 0.0
+        # Lock ONLY M_hip (HIP dy/dx/dz); p8 owns M_th and M_an for L_TH/R_TH/L_SH/R_SH!
+        for sl in lb_locked_slots:
+            i_s = int(si_all[sl])
+            phi_s = float(_wrap_rad(phi_hip_val + float(dphi_rel[sl])))
+            Q_s = _rot_y_mat(phi_s - psi0_v) @ (ctx["R_stand"][sl] @ B_map[sl])
+            alpha_s, dx_s, dz_s = decompose_ry_exp_dxz(Q_s)
+            dy_s = float(_wrap_rad(alpha_s))
+            xc[im["dy_start"] + i_s] = dy_s
+            xc[im["dxz_start"] + 2 * i_s] = dx_s
+            xc[im["dxz_start"] + 2 * i_s + 1] = dz_s
+            j_dy = im["dy_start"] + i_s
+            j_dx = im["dxz_start"] + 2 * i_s
+            j_dz = j_dx + 1
+            lb_perm[j_dy] = min(lb_perm[j_dy], dy_s)
+            ub_perm[j_dy] = max(ub_perm[j_dy], dy_s)
+            lb_perm[j_dx] = min(lb_perm[j_dx], dx_s)
+            ub_perm[j_dx] = max(ub_perm[j_dx], dx_s)
+            lb_perm[j_dz] = min(lb_perm[j_dz], dz_s)
+            ub_perm[j_dz] = max(ub_perm[j_dz], dz_s)
+        for p_e, c_e in lb_locked_edges:
+            us_e, ue_e = im["u_slices"][(p_e, c_e)]
+            u_cat = np.concatenate((u_anat_map[(p_e, c_e)][0], u_anat_map[(p_e, c_e)][1]))
+            xc[us_e:ue_e] = u_cat
+            lb_perm[us_e:ue_e] = np.minimum(lb_perm[us_e:ue_e], u_cat)
+            ub_perm[us_e:ue_e] = np.maximum(ub_perm[us_e:ue_e], u_cat)
+
+    def _pin_lb_p1(xc: np.ndarray) -> None:
+        if not lb_mount_locked:
+            return
+        for sl in lb_yaw_slots:
+            i_s = int(si_all[sl])
+            j_phi = im["phi_start"] + i_s
+            ctx["lb"][j_phi] = ctx["ub"][j_phi] = float(xc[j_phi])
+            if n_fk > 0:
+                b_s = im["drift_start"] + i_s * n_fk
+                xc[b_s:b_s + n_fk] = 0.0
+                ctx["lb"][b_s:b_s + n_fk] = 0.0
+                ctx["ub"][b_s:b_s + n_fk] = 0.0
+        for sl in lb_locked_slots:
+            i_s = int(si_all[sl])
+            for j in (
+                im["dy_start"] + i_s,
+                im["dxz_start"] + 2 * i_s,
+                im["dxz_start"] + 2 * i_s + 1,
+            ):
+                v = float(xc[j])
+                ctx["lb"][j] = ctx["ub"][j] = v
+        for p_e, c_e in lb_locked_edges:
+            us_e, ue_e = im["u_slices"][(p_e, c_e)]
+            for j in range(us_e, ue_e):
+                v = float(xc[j])
+                ctx["lb"][j] = ctx["ub"][j] = v
+
+    def _optimize_shared_phi_hip(xc: np.ndarray) -> float:
+        """Optimize the single shared room yaw phi_hip linking locked lower body to torso."""
+        if not lb_mount_locked:
+            return 0.0
+        # Find torso edge directly attached to HIP
+        conn_edge = None
+        for cand_p in ("WAIST", "CHEST"):
+            if (cand_p, "HIP") in ctx["svf_edges"]:
+                conn_edge = (cand_p, "HIP")
+                break
+        if conn_edge is None:
+            return float(xc[im["phi_start"] + int(si_all["HIP"])])
+        i_hip = int(si_all["HIP"])
+        phi_hip_cur = float(xc[im["phi_start"] + i_hip])
+        rr_base = _compute_r_right(ctx, xc)
+        sig_e = _svf_edge_sigma(ctx, conn_edge[0])
+        p_e, c_e = conn_edge
+        us_e, ue_e = im["u_slices"][conn_edge]
+        obs_e = ctx["edge_obs_S"][conn_edge]
+        w_e = ctx["w_S_unif"]
+        if not np.any(obs_e & (w_e > 0)):
+            return phi_hip_cur
+        up_rt = rr_base[p_e] @ xc[us_e:us_e + 3]
+        uc_rt = rr_base[c_e] @ xc[us_e + 3:ue_e]
+        ap_rt = (ctx["a_S"][p_e] + ctx["kt_S"][p_e] @ up_rt)[obs_e]
+        ac_rt = (ctx["a_S"][c_e] + ctx["kt_S"][c_e] @ uc_rt)[obs_e]
+        wb = w_e[obs_e]
+        ang_p = float(xc[im["phi_start"] + int(si_all[p_e])]) - _eval_drift(ctx, int(si_all[p_e]), ctx["b_S"], xc)
+        ap_w = _rot_y_vec_batch(ang_p[obs_e], ap_rt)
+        f_sc = 2.5 * sig_e
+
+        def _obj(phi_try: float) -> float:
+            ac_w = _rot_y_vec_batch(float(phi_try), ac_rt)
+            r = ap_w - ac_w
+            r2 = np.sum(r * r, axis=1)
+            return float(np.sum(wb * np.log1p(r2 / (f_sc * f_sc))))
+
+        grid = np.linspace(-np.pi, np.pi, 36, endpoint=False)
+        vals = [_obj(float(g)) for g in grid]
+        best_g = float(grid[int(np.argmin(vals))])
+        # Include current value in comparison
+        if _obj(phi_hip_cur) < min(vals):
+            best_g = phi_hip_cur
+        from scipy.optimize import minimize_scalar
+        res_1d = minimize_scalar(_obj, bounds=(best_g - 0.25, best_g + 0.25), method="bounded")
+        phi_best = float(_wrap_rad(float(res_1d.x)))
+        if _obj(phi_best) < _obj(phi_hip_cur):
+            _apply_lb_state_at_phi_hip(xc, phi_best)
+            return phi_best
+        return phi_hip_cur
+
     def _pin_knee_p1(xc: np.ndarray) -> None:
+        if lb_mount_locked:
+            _pin_lb_p1(xc)
+            return
         for _, th_k, sh_k, _, i_sh_k, _ in knee_solved_legs:
             us_k, ue_k = im["u_slices"][(th_k, sh_k)]
             for j in range(us_k, ue_k):
@@ -5292,6 +5535,11 @@ def _solve_ctx_decoupled_v32(
                 ctx["ub"][b_sh:b_sh + n_fk] = 0.0
 
     def _sync_knee_p1(xc: np.ndarray) -> None:
+        if lb_mount_locked:
+            phi_hip_now = float(xc[im["phi_start"] + int(si_all["HIP"])])
+            _apply_lb_state_at_phi_hip(xc, phi_hip_now)
+            ctx["_pass1_x_synced"] = xc.copy()
+            return
         for side_k, th_k, sh_k, i_th_k, i_sh_k, k_res in knee_solved_legs:
             xc[im["phi_start"] + i_sh_k] = float(_wrap_rad(xc[im["phi_start"] + i_th_k] + k_res["dphi_rad"]))
             if n_fk > 0:
@@ -5309,6 +5557,10 @@ def _solve_ctx_decoupled_v32(
                 k_res["perm_bound_clipped"] = clipped
                 xc[us_k:ue_k] = np.clip(u_cat, lb_perm[us_k:ue_k], ub_perm[us_k:ue_k])
         ctx["_pass1_x_synced"] = xc.copy()
+
+    # Initialize locked lower-body state cleanly at R7's initial phi_hip
+    if lb_mount_locked:
+        _apply_lb_state_at_phi_hip(x_cur, float(x_cur[im["phi_start"] + int(si_all["HIP"])]))
     hinge_mode = str(ctx.get("p2a_torso_hinge_mode", "pt_sag_plus_whinge"))
     p2a_torso_scales = {
         "*": 0.0,
@@ -5363,6 +5615,12 @@ def _solve_ctx_decoupled_v32(
             _pin_knee_p1(xc)
             xc, nfa = _solve_ctx_two_stage(ctx, xc, max_nfev)
             nf += nfa
+            if lb_mount_locked:
+                _optimize_shared_phi_hip(xc)
+                _apply_v32_pins(ctx, lb_perm, ub_perm, xc, "p1_heading", drift_active=np.zeros(k_imu, dtype=bool), pin_phi_ch=pin_phi_ch)
+                _pin_knee_p1(xc)
+                xc, nfa2 = _solve_ctx_two_stage(ctx, xc, max(20, max_nfev // 2))
+                nf += nfa2
             hc_info_post = _compute_hc_yaw_info(ctx, xc)
             ctx["p1_hc_yaw_info"] = hc_info_post
             pin_phi_ch = bool(pin_phi_ch or ("HEAD", "CHEST") not in ctx["svf_edges"] or hc_info_post < hc_thresh)
@@ -5374,6 +5632,15 @@ def _solve_ctx_decoupled_v32(
                 use_df_chi2=drift_gate_use_df_chi2,
                 chi2_alpha=drift_gate_alpha,
             )
+            if lb_mount_locked:
+                for sl_lb in lb_yaw_slots:
+                    i_lb = int(si_all[sl_lb])
+                    drift_active[i_lb] = False
+                    if n_fk > 0:
+                        b_lb = im["drift_start"] + i_lb * n_fk
+                        xc[b_lb:b_lb + n_fk] = 0.0
+                    if sl_lb in drift_report:
+                        drift_report[sl_lb]["active"] = False
             for _, _, sh_k, _, i_sh_k, _ in knee_solved_legs:
                 drift_active[i_sh_k] = False
                 if n_fk > 0:
@@ -5460,7 +5727,11 @@ def _solve_ctx_decoupled_v32(
         g_inf_t = float(ctx.get("_last_g_inf", 0.0))
         max_u_err = _restore_u_rt(ctx, xc, u_rt_locked, lb_perm, ub_perm)
 
-        # 2) Legs sub-step (independent of torso psi0!)
+        # 2) Legs sub-step: ALWAYS run p8 (Untwist + Refit in leg_evidence.py) intact for M_th & M_an!
+        #    When lower-body solver is active, refresh Stage 3 (M_hip ONLY) using p8's M_th[0,:]
+        #    and re-express locked board-frame offsets through M_hip and p8's M_th/M_an.
+        nonlocal lb_res, lb_obs, lb_lp, lb_mount_locked, lb_hips_width_locked, lb_upper_leg_locked, lb_lower_leg_locked
+        nonlocal lb_locked_slots, lb_yaw_slots, lb_locked_edges, lb_locks, hw_meta
         leg_diag: dict[str, Any] = {}
         leg_mode = str(ctx.get("p2a_leg_mode", "p8_3d"))
         if leg_mode == "p8_3d":
@@ -5495,6 +5766,109 @@ def _solve_ctx_decoupled_v32(
                 xc[im["dxz_start"] + 2 * i_s + 1] = dz_c
                 xc[im["dy_start"] + i_s] = float(np.clip(dy_new, lb_perm[im["dy_start"] + i_s], ub_perm[im["dy_start"] + i_s]))
             g_inf_out = g_inf_t
+
+            # Refresh lower-body Stage 3 (M_hip ONLY) & locked board-frame offsets using p8's exact M_th/M_an.
+            if pipe_ref is not None and knee_standalone and all(s in si for s in ("L_TH", "R_TH", "L_SH", "R_SH")):
+                rr_p8 = _compute_r_right(ctx, xc)
+                p8_M_by_slot = {
+                    sl: (ctx["R_stand"][sl].T @ rr_p8[sl]).T
+                    for sl in ("L_TH", "R_TH", "L_SH", "R_SH")
+                    if sl in rr_p8
+                }
+                if len(p8_M_by_slot) == 4:
+                    lb_res = run_lower_body_stages_1_to_5(
+                        pipe_ref,
+                        knee_standalone,
+                        segment_mask=seg_mask_ref,
+                        p8_M_by_slot=p8_M_by_slot,
+                    )
+                    ctx["lower_body_result"] = lb_res
+                    lb_obs = dict(lb_res.get("obs", {}))
+                    lb_lp = dict(lb_res.get("locked_params", {}))
+                    lb_mount_locked = bool(
+                        lb_res.get("available")
+                        and lb_obs.get("lower_body_mount_locked", False)
+                        and all(s in si_all for s in lb_slots_req)
+                        and all(e in im["u_slices"] for e in lb_edges_req)
+                    )
+                    lb_hips_width_locked = bool(
+                        lb_res.get("available")
+                        and lb_obs.get("hips_width_locked", False)
+                        and (not ctx["lock_cal_bones"])
+                        and lb_lp.get("hips_width_m") is not None
+                    )
+                    lb_upper_leg_locked = bool(
+                        lb_res.get("available")
+                        and lb_obs.get("upper_leg_locked", False)
+                        and (not ctx["lock_cal_bones"])
+                        and lb_lp.get("upper_leg_m") is not None
+                    )
+                    lb_lower_leg_locked = bool(
+                        lb_res.get("available")
+                        and lb_obs.get("lower_leg_locked", False)
+                        and (not ctx["lock_cal_bones"])
+                        and lb_lp.get("lower_leg_rot_m") is not None
+                    )
+                    lb_yaw_slots = lb_slots_req if lb_mount_locked else ()
+                    lb_locked_slots = ("HIP",) if lb_mount_locked else ()
+                    lb_locked_edges = lb_edges_req if lb_mount_locked else ()
+                    ctx["_lb_locked_slots"] = lb_locked_slots
+                    ctx["_lb_locked_edges"] = lb_locked_edges
+                    lb_locks = {
+                        "available": bool(lb_res.get("available")),
+                        "obs": lb_obs,
+                        "obs_reasons": dict(lb_res.get("obs_reasons", {})),
+                        "mount_locked": lb_mount_locked,
+                        "hips_width_locked": lb_hips_width_locked,
+                        "upper_leg_locked": lb_upper_leg_locked,
+                        "lower_leg_locked": lb_lower_leg_locked,
+                        "locked_slots": list(lb_locked_slots),
+                        "locked_yaw_slots": list(lb_yaw_slots),
+                        "locked_edges": [list(e) for e in lb_locked_edges],
+                        "p8_owns_leg_mounts": True,
+                        "hips_width_m": float(lb_lp["hips_width_m"]) if lb_hips_width_locked else None,
+                        "upper_leg_m": float(lb_lp["upper_leg_m"]) if lb_upper_leg_locked else None,
+                        "lower_leg_rot_m": float(lb_lp["lower_leg_rot_m"]) if lb_lower_leg_locked else None,
+                        "u_mid_pelv_m": lb_lp["u_mid_pelv_m"].copy() if (lb_mount_locked and "u_mid_pelv_m" in lb_lp) else None,
+                        "u_mid_board_m": lb_lp["u_mid_board_m"].copy() if (lb_mount_locked and "u_mid_board_m" in lb_lp) else None,
+                    }
+                    ctx["lower_body_locks"] = lb_locks
+                    if not ctx["lock_cal_bones"]:
+                        bs_lb2 = im["bones_start"]
+                        if lb_hips_width_locked:
+                            w_v = float(lb_lp["hips_width_m"])
+                            lb_perm[bs_lb2 + 5] = ub_perm[bs_lb2 + 5] = xc[bs_lb2 + 5] = w_v
+                            hw_meta = {
+                                "hips_width_source": "lower_body_solver_stage4",
+                                "hips_width_svf_m": w_v,
+                                "hips_width_n_rows": {
+                                    "L": int(lb_res.get("stage4", {}).get("primary", {}).get("n", 0)),
+                                    "R": int(lb_res.get("stage4", {}).get("primary", {}).get("n", 0)),
+                                },
+                                "hips_width_sigma_m": None,
+                                "hips_width_sigma_formal_m": None,
+                                "hips_width_fallback_reason": None,
+                                "hips_width_used_m": w_v,
+                            }
+                        if lb_upper_leg_locked:
+                            ul_v = float(lb_lp["upper_leg_m"])
+                            lb_perm[bs_lb2 + 6] = ub_perm[bs_lb2 + 6] = xc[bs_lb2 + 6] = ul_v
+                        if lb_lower_leg_locked:
+                            ll_v = float(lb_lp["lower_leg_rot_m"])
+                            lb_perm[bs_lb2 + 7] = ub_perm[bs_lb2 + 7] = xc[bs_lb2 + 7] = ll_v
+                    if lb_mount_locked:
+                        # Update ONLY HIP's M_hip; keep p8's exact dy/dx/dz for L_TH/R_TH/L_SH/R_SH!
+                        phi_hip_cur = float(xc[im["phi_start"] + int(si_all["HIP"])])
+                        _apply_lb_state_at_phi_hip(xc, phi_hip_cur)
+                        # Refresh u_rt_locked for the 4 lower-body edges so _restore_u_rt keeps them exact.
+                        rr_after = _compute_r_right(ctx, xc)
+                        for p_e, c_e in lb_locked_edges:
+                            us_e, ue_e = im["u_slices"][(p_e, c_e)]
+                            u_rt_locked[(p_e, c_e)] = (
+                                rr_after[p_e] @ xc[us_e:us_e + 3],
+                                rr_after[c_e] @ xc[us_e + 3:ue_e],
+                            )
+                        leg_diag["lb_refreshed_with_p8"] = True
         else:
             ctx["block_scales"] = p2a_leg_r6_scales
             _apply_v32_pins(ctx, lb_perm, ub_perm, xc, "p2a_legs_r6")
@@ -5509,10 +5883,20 @@ def _solve_ctx_decoupled_v32(
         xc = x_in.copy()
         if not ctx["lock_cal_bones"]:
             bs_i = im["bones_start"]
-            w_hp_use, hw_meta = _estimate_hips_width_strap_score(ctx, xc, x0_whp_fallback)
-            lb_perm[bs_i + 5] = w_hp_use
-            ub_perm[bs_i + 5] = w_hp_use
-            xc[bs_i + 5] = w_hp_use
+            if lb_hips_width_locked:
+                w_hp_use = float(lb_lp["hips_width_m"])
+                lb_perm[bs_i + 5] = ub_perm[bs_i + 5] = xc[bs_i + 5] = w_hp_use
+            else:
+                w_hp_use, hw_meta = _estimate_hips_width_strap_score(ctx, xc, x0_whp_fallback)
+                lb_perm[bs_i + 5] = w_hp_use
+                ub_perm[bs_i + 5] = w_hp_use
+                xc[bs_i + 5] = w_hp_use
+            if lb_upper_leg_locked:
+                ul_use = float(lb_lp["upper_leg_m"])
+                lb_perm[bs_i + 6] = ub_perm[bs_i + 6] = xc[bs_i + 6] = ul_use
+            if lb_lower_leg_locked:
+                ll_use = float(lb_lp["lower_leg_rot_m"])
+                lb_perm[bs_i + 7] = ub_perm[bs_i + 7] = xc[bs_i + 7] = ll_use
         ctx["block_mode"] = "all"
         ctx["block_scales"] = p2b_scales
         ctx["w_S_bal"] = ctx["w_S_unif"]
@@ -5802,22 +6186,28 @@ def run_r8_body_legs_solve(
     }
 
     if eff_sched == "decoupled_v32":
-        x_opt, total_nfev, conv_log, drift_report, fl_info = _solve_ctx_decoupled_v32(
-            ctx,
-            ctx["x0"],
-            max_nfev,
-            enforce_floor_zero=enforce_floor_zero,
-            floor_warn_thresh_m=floor_warn_thresh_m,
-            pin_init_fl0=False,
-            init_state=init_state,
-            b2_w_cap=b2_w_cap,
-            max_passes=decoupled_max_passes,
-            drift_gate_h_ratio=drift_gate_h_ratio,
-            drift_gate_dc=drift_gate_dc,
-            drift_gate_use_df_chi2=drift_gate_use_df_chi2,
-            drift_gate_alpha=drift_gate_alpha,
-            drift_prior_relax_on_strong=drift_prior_relax_on_strong,
-        )
+        ctx["_pipe_ref"] = pipe
+        ctx["_segment_mask_ref"] = segment_mask
+        try:
+            x_opt, total_nfev, conv_log, drift_report, fl_info = _solve_ctx_decoupled_v32(
+                ctx,
+                ctx["x0"],
+                max_nfev,
+                enforce_floor_zero=enforce_floor_zero,
+                floor_warn_thresh_m=floor_warn_thresh_m,
+                pin_init_fl0=False,
+                init_state=init_state,
+                b2_w_cap=b2_w_cap,
+                max_passes=decoupled_max_passes,
+                drift_gate_h_ratio=drift_gate_h_ratio,
+                drift_gate_dc=drift_gate_dc,
+                drift_gate_use_df_chi2=drift_gate_use_df_chi2,
+                drift_gate_alpha=drift_gate_alpha,
+                drift_prior_relax_on_strong=drift_prior_relax_on_strong,
+            )
+        finally:
+            ctx.pop("_pipe_ref", None)
+            ctx.pop("_segment_mask_ref", None)
         raw_y_floor_m = float(fl_info["raw_y_floor_m"])
         free_eye_height_m = float(fl_info["free_eye_height_m"])
         floor_enforced_zero = False
@@ -5826,6 +6216,9 @@ def run_r8_body_legs_solve(
         suggested_floor_offset_m = float(fl_info["suggested_floor_offset_m"])
         floor_warning_message = str(fl_info["floor_warning_message"])
         hips_width_meta = dict(fl_info["hips_width_meta"])
+        # Sync expanded bounds from pure-physics locked lower-body mountings/offsets/bones
+        lb_expected = ctx["lb"].copy()
+        ub_expected = ctx["ub"].copy()
         if not ctx["lock_cal_bones"]:
             whp_col = int(ctx["idx_map"]["bones_start"]) + 5
             w_used = float(hips_width_meta["hips_width_used_m"])
@@ -5912,6 +6305,8 @@ def run_r8_body_legs_solve(
         "imu_y_bias_mps2": dict(ctx.get("imu_y_bias_mps2", {})),
         "r_stand_meta": dict(ctx.get("r_stand_meta", {})),
         "knee_standalone": dict(ctx.get("knee_standalone", {})),
+        "lower_body_solver": dict(ctx.get("lower_body_result", {})),
+        "lower_body_locks": dict(ctx.get("lower_body_locks", {})),
         "active_imus": list(ctx["active_imus"]),
         "svf_edges": list(ctx["svf_edges"]),
         "r6_mode_effective": str(ctx["r6_mode_effective"]),

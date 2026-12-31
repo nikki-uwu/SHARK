@@ -473,6 +473,36 @@ def _extract_r2_phys_m(ch_data: dict[str, Any], rw: np.ndarray) -> np.ndarray:
     return rw * sig_arr
 
 
+def _normalize_svf_rw_by_drive(
+    ch_name: str,
+    ch_data: dict[str, Any],
+    rw: np.ndarray,
+) -> np.ndarray:
+    """Normalize SVF residual by quadrature noise + joint-accel motion energy.
+
+    Prevents healthy high-energy walking bouts from falsely tripping quiet-dominated
+    MAD/chi2 or 0.5 s burst detectors while preserving sensitivity to real slips,
+    offset jumps, and flips on both quiet and dynamic bouts.
+    """
+    if not ch_name.startswith("SVF_") or "drive_mps2" not in ch_data:
+        return rw
+    drv = np.asarray(ch_data["drive_mps2"], dtype=np.float64)
+    if drv.shape != (rw.shape[0],):
+        return rw
+    sig_raw = ch_data.get("sigma")
+    if sig_raw is None:
+        return rw
+    sig_arr = np.asarray(sig_raw, dtype=np.float64)
+    dim_sqrt = math.sqrt(float(max(1, rw.shape[1])))
+    sig_3d = np.maximum(sig_arr * dim_sqrt, 1e-6)
+    if sig_3d.ndim == 1 and sig_3d.shape[0] == rw.shape[0]:
+        rel = np.where(np.isfinite(drv), drv / sig_3d, 0.0)
+    else:
+        rel = np.where(np.isfinite(drv), drv / float(np.median(sig_3d)), 0.0)
+    denom = np.sqrt(1.0 + rel * rel)
+    return rw / denom[:, None]
+
+
 def _score_channel_bouts(
     ch_name: str,
     ch_data: dict[str, Any],
@@ -484,11 +514,14 @@ def _score_channel_bouts(
     Applies uniform weight-aware mean_sq + weighted lag-1/lag-2 ACF + Kish n_eff
     to BOTH R1_HEAD and R3_FLOOR_L/R (Item 1). For R2_LEG_L/R, also records
     physical-meter bout RMS and MAD z-scores strictly invariant to base_r2 (Item 7).
+    For SVF_* channels with joint-accel drive_mps2 metadata, normalizes by
+    quadrature noise + motion energy so healthy walking bouts are not rejected.
     """
     rw_raw = np.asarray(ch_data["raw_whitened"], dtype=np.float64)
     wb = np.asarray(ch_data["w_bal"], dtype=np.float64)
     ts = np.asarray(ch_data["t_s"], dtype=np.float64)
-    rw = rw_raw[:, None] if rw_raw.ndim == 1 else rw_raw
+    rw_unnorm = rw_raw[:, None] if rw_raw.ndim == 1 else rw_raw
+    rw = _normalize_svf_rw_by_drive(ch_name, ch_data, rw_unnorm)
     dim = rw.shape[1]
     flags = _channel_flags(ch_name)
 
@@ -1584,7 +1617,8 @@ def _detect_channel_magnitude_steps(
     rw_raw = np.asarray(ch_data["raw_whitened"], dtype=np.float64)
     wb = np.asarray(ch_data["w_bal"], dtype=np.float64)
     ts = np.asarray(ch_data["t_s"], dtype=np.float64)
-    rw = rw_raw[:, None] if rw_raw.ndim == 1 else rw_raw
+    rw_unnorm = rw_raw[:, None] if rw_raw.ndim == 1 else rw_raw
+    rw = _normalize_svf_rw_by_drive(ch_name, ch_data, rw_unnorm)
     finite = np.all(np.isfinite(rw), axis=1) & np.isfinite(wb) & np.isfinite(ts)
     act = finite & (wb > 1e-12)
     if int(np.sum(act)) < 200:

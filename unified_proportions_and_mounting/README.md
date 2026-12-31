@@ -1,8 +1,14 @@
-# Unified Proportions & Mounting Calibration (`v4.0`)
+# Unified Proportions & Mounting Calibration (`v4.1`)
 
-Offline Python reference implementation of SHARK's decoupled multi-pass calibration solver (`R1..R12`, standalone `10 Hz` `knee_solver.py`, and two-pass `Untwist + Refit` `P8` 3D leg mounting) for joint body proportions (`FTS`), mounting azimuth/tilt (`AM`), 3D strap lever arms, mid-session slip rejection, flip verification, and Fisher observability export.
+Offline Python reference implementation of SHARK's decoupled multi-pass calibration solver (`R1..R12`, standalone `10 Hz` `knee_solver.py`, decoupled Stages `0-5` `lower_body_solver.py`, and two-pass `Untwist + Refit` `P8` 3D leg mounting) for joint body proportions (`FTS`), mounting azimuth/tilt (`AM`), 3D strap lever arms, mid-session slip rejection, flip verification, and Fisher observability export.
 
-This folder (`unified_proportions_and_mounting/`, renamed from `_v3_4`) contains the `25`-module `v4.0` solver verified by `final.sha`. For prior `v3.4` evolution history, verification tables, honest falsifications, and independent review trail, see [PROTOTYPE_V34_BUILD_REPORT.md](PROTOTYPE_V34_BUILD_REPORT.md), the research report [UNIFIED_PROPORTIONS_AND_MOUNTING_V34_20261225.md](../results/research/UNIFIED_PROPORTIONS_AND_MOUNTING_V34_20261225.md), and the companion offline forensic workbook [SHARK_IMU_MICROSCOPE_GEMINI.md](../SHARK_IMU_Microscope/gemini-version/SHARK_IMU_MICROSCOPE_GEMINI.md).
+This folder (`unified_proportions_and_mounting/`, renamed from `_v3_4`) contains the `26`-module `v4.1` solver verified by `final.sha`. For prior `v3.4` evolution history, verification tables, honest falsifications, and independent review trail, see [PROTOTYPE_V34_BUILD_REPORT.md](PROTOTYPE_V34_BUILD_REPORT.md), the research report [UNIFIED_PROPORTIONS_AND_MOUNTING_V34_20261225.md](../results/research/UNIFIED_PROPORTIONS_AND_MOUNTING_V34_20261225.md), and the companion offline forensic workbook [SHARK_IMU_MICROSCOPE_GEMINI.md](../SHARK_IMU_Microscope/gemini-version/SHARK_IMU_MICROSCOPE_GEMINI.md).
+
+## What Changed in `v4.1`
+
+- **Decoupled lower-body closure (`lower_body_solver.py`):** Stages `0-5` solve and lock `lowerLegRotatingLength` (Stage 1 planted-ankle pivot velocity integration), `upperLegLength` and thigh hip-socket offsets/relative yaws (Stage 2), pelvis `M_hip` (Stage 3 using `p8` thigh `+X` bend axes with pure knee-flexion purity sign voting plus `Cue A` and Stage 4 `w > 0` sign guards), `hipsWidth` via the orthogonal difference equation (Stage 4), and 3D `u_mid` via the orthogonal sum equation (Stage 5). `p8` (`leg_evidence.py`) stays intact for `M_th` and `M_an`.
+- **Rigid lower-body locking (`r8_body_legs_solve.py`, `r12_strap_offsets_obs.py`):** `R8` locks `hipsWidth`, `upperLegLength`, `lowerLegRotatingLength`, `M_hip`, shared relative yaws, and the four board-frame lower-body offsets when observed. `R12` passes the locked lower-body offsets verbatim with status `LOCKED_LOWER_BODY`.
+- **Energy-gated `R10` slip check (`r10_bad_segment_reject.py`) & viewer parity (`viewer/`):** Drive-energy metadata exported from `R8` improves `R10` segment attribution; `viewer/viewer_pipeline.py` and `viewer/export_evidence_offsets.py` export locked lower-body metadata cleanly.
 
 ## What Changed in `v4.0`
 
@@ -95,8 +101,9 @@ Inside **Stage R8** (`schedule_mode="decoupled_v32"`, `_solve_ctx_decoupled_v32`
 | [r5_regimes_autoid.py](r5_regimes_autoid.py) | Scale-free continuous motion regimes (`stand_anchor`, stillness, drop fraction) and blind Auto-ID |
 | [r6_pose_balance.py](r6_pose_balance.py) | DenseWeight `cKDTree` pose-space balancing and band-specific filter-tail / derivative masks |
 | [r7_coarse_search.py](r7_coarse_search.py) | Scale-free 72-bin full-circle `S^1` coarse heading initialization and excitation check |
-| [r8_body_legs_solve.py](r8_body_legs_solve.py) | Decoupled body/legs NLLS solver (`decoupled_v32`), Pass 1 `knee_solver.py` wiring, `SVF` drift gate, shared `bartlett_lag2_inflation` |
+| [r8_body_legs_solve.py](r8_body_legs_solve.py) | Decoupled body/legs NLLS solver (`decoupled_v32`), Pass 1 `knee_solver.py` + `lower_body_solver.py` lock wiring, `p8` leg mounts kept intact, `SVF` drift gate, shared `bartlett_lag2_inflation` |
 | [knee_solver.py](knee_solver.py) | Standalone `10 Hz` two-tracker knee offset and relative-yaw solver (24-angle global scan + Cauchy refinement) |
+| [lower_body_solver.py](lower_body_solver.py) | Decoupled Stages `0-5` lower-body closure (`lowerLegRotatingLength`, `upperLegLength`, `M_hip`, `hipsWidth`, 3D `u_mid`) |
 | [leg_evidence.py](leg_evidence.py) | Two-pass `Untwist + Refit` 3D leg mounting solver with mandatory safety guards and `COS_POWER = 2.0` default |
 | [leg_mount_p8_adapter.py](leg_mount_p8_adapter.py) | Read-only adapter to [offline_leg_mount_3d.py](../tools/offline_leg_mount_3d.py) (`P8` solve via `leg_evidence.py`, fast `R11` cache, `R12` `6x6` `H_dyn`) |
 | [calibration_bones.py](calibration_bones.py) | Shared helper for merging calibrated/solved bone dictionaries |
@@ -105,11 +112,11 @@ Inside **Stage R8** (`schedule_mode="decoupled_v32"`, `_solve_ctx_decoupled_v32`
 | [shoulder_inertia.py](shoulder_inertia.py) | Shoulder/arm inertia helper used by `r9_arms_solve.py` |
 | [autoid_optional.py](autoid_optional.py) | Optional Auto-ID helper module |
 | [gap_filler.py](gap_filler.py) | Local Whittaker / rotation gap interpolation on the `100 Hz` preconditioning grid |
-| [final.sha](final.sha) | Alphabetical SHA-256 manifest of all `25` top-level `.py` modules (LF line endings) |
+| [final.sha](final.sha) | Alphabetical SHA-256 manifest of all `26` top-level `.py` modules (LF line endings) |
 | [r9_arms_solve.py](r9_arms_solve.py) | Decoupled L/R arm solver (`1.5 Hz` `ARM_CHA`, `pos_scale=1.0` polish, central-FD, `ARM_CHA` Fisher drift gate) |
 | [r10_bad_segment_reject.py](r10_bad_segment_reject.py) | Bout outlier rejection plus `SVF` GLR/CUSUM yaw-slip and upright `g_pcb` tilt-slip attribution |
 | [r11_flip_check.py](r11_flip_check.py) | 180-deg basin flip audit and escape with `P8` + `w_S_unif` parity and cached contexts |
-| [r12_strap_offsets_obs.py](r12_strap_offsets_obs.py) | Band-2 `4.2 Hz` strap polish (quiet BCLS + Rao check) and decoupled Fisher observability / `PROVISIONAL_HOLD` |
+| [r12_strap_offsets_obs.py](r12_strap_offsets_obs.py) | Band-2 `4.2 Hz` strap polish (quiet BCLS + Rao check), `LOCKED_LOWER_BODY` passthrough, and decoupled Fisher observability / `PROVISIONAL_HOLD` |
 
 ---
 
@@ -148,7 +155,7 @@ Every identifier and default below is verified verbatim against the promoted sou
 
 - **`p2a_leg_mode = "p8_3d"`:** Adapts [offline_leg_mount_3d.py](../tools/offline_leg_mount_3d.py) with exact `Ry`-invariant dual-spin kinematics (`P8_TAU_EFF_S = TAU_EFF_S`, `_CAUCHY_C = 2.5`):
   - **Obs A1 (`SIGMA_TW_RAD`):** Knee hinge twist axis alignment.
-  - **Obs A2 (`SIGMA_DROLL_RAD`):** Screw-home-canceling differential thigh/shin roll.
+  - **Obs A2 (`SIGMA_DROLL_RAD`):** Screw-home-canceling differential thigh/ankle roll.
   - **Obs B (`SIGMA_PLANE_TH_RAD`, `SIGMA_PLANE_SH_RAD`):** 3D knee flexion plane.
   - **Obs C:** Bilateral calm straight-stance gravity gauge (`Ry(alpha) @ exp([dx, 0, dz])`, with `clip_refit_alpha` refitting yaw if tilt hits bounds).
 - **`R11` & `R12` parity with `P8` + `w_S_unif`:** Under `decoupled_v32 + p8_3d`, `R11` uses precomputed `build_p8_fast_scan_cache` / `eval_p8_dynamic_pair` (`54x` faster, `<= 1.1e-13` parity vs exact `P8`) plus `w_S_unif` (closing the `dy = 180 deg` thigh-flip blind spot that legacy `R6_KNEE` and `SVF` missed), while `R12` injects `P8`'s `6x6` dynamic Fisher matrix (`H_dyn`, Obs A1+A2+B) for honest leg local observability (`0/4` on unbent standing captures) and freezes both static local mount blocks (`dy_cols | dxz_cols`) when computing dynamic `sigma_global_deg`.

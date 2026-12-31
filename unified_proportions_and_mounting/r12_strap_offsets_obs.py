@@ -388,8 +388,38 @@ def _run_band2_strap_polish(
     bcls_applied_edges: list[str] = []
     shin_visual_preview: dict[str, np.ndarray] = {}
 
+    lb_locks = r8_out.get("lower_body_locks") or {}
+    locked_lb_edges = {
+        (str(e[0]), str(e[1])) for e in (lb_locks.get("locked_edges") or [])
+    }
+
     for p, c in cand_edges:
         ename = f"{p}_{c}"
+        # Pass locked lower-body offsets straight through verbatim (0.000 mm diff!)
+        if (p, c) in locked_lb_edges and (p, c) in (r8_out.get("u_edges_m") or {}):
+            u_p_lk, u_c_lk = r8_out["u_edges_m"][(p, c)]
+            u_p = np.asarray(u_p_lk, dtype=np.float64).copy()
+            u_c = np.asarray(u_c_lk, dtype=np.float64).copy()
+            if c in ("L_SH", "R_SH"):
+                shin_visual_preview[c] = _shin_option_b_visual_preview(u_c)
+            edges_out[ename] = {
+                "edge": (p, c),
+                "u_p_m": u_p,
+                "u_c_m": u_c,
+                "n_samples": 0,
+                "strap_gamma": 1.0,
+                "min_comp_gamma": 1.0,
+                "gamma_6": np.ones(6, dtype=np.float64),
+                "bcls_applied": False,
+                "bcls_status": "skipped_locked_lower_body",
+                "bcls_cond": float("nan"),
+                "quiet_dt_p_s": 0.0,
+                "quiet_dt_c_s": 0.0,
+                "infl_edge": 1.0,
+                "rao_z": float("nan"),
+                "status": "LOCKED_LOWER_BODY",
+            }
+            continue
         if p not in slot_cache or c not in slot_cache:
             continue
         sp = slot_cache[p]

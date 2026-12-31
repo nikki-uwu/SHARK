@@ -8,8 +8,12 @@ import tempfile
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
-PROJECT = HERE.parents[1]
 FINAL = HERE.parent
+PROJECT = next(
+    (p for p in HERE.parents if (p / "sessions_highrate").is_dir()),
+    HERE.parents[1],
+)
+VIEWER_CACHE_DIR = FINAL.parent / "viewer_cache"
 SESSIONS = PROJECT / "sessions_highrate"
 DEFAULT_IDS = ("042358", "042708", "223204", "225949")
 AM_IDS = {"042708", "225949"}
